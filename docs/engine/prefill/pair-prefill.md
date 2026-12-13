@@ -104,17 +104,21 @@ one-way/byte counters.
 `STRIX_PAIR_LINK_ONE_WAY=0` restores the symmetric exchange (a full-size scratch payload in
 the unused direction). The ranks agree the mode before any piece (`agree_wire_mode`, or
 `agree_link` for a session without a wire descriptor): one-way only when both allow it, so a
-one-sided `=0` makes both ranks exchange symmetrically. `STRIX_PAIR_LINK_DEVICE_CRC=0`
-restores the host CRC with its copies on the rank that sets it (the wire does not change, so
-the ranks may differ). The run prints one `qwen-pair link:` line. `pieces`, `one-way` and
-`device-tx-bytes` / `device-rx-bytes` count the device exchange's own operations; the
+one-sided `=0` makes both ranks exchange symmetrically. Setting `STRIX_PAIR_LINK_DEVICE_CRC=0`
+on either rank selects host CRC on both ranks for routed pieces.
+
+On a one-way host route with host CRC and no sender recheck, the communicator copies
+the device snapshot into pinned memory once. It uses the same CRC32C for the piece
+prefix and the transport trailer. The receiver still checks the delivered bytes.
+Sender rechecks, mixed routes and symmetric exchanges retain separate staging.
+The host-only `usb4auto` link sends directly from the pipe's staging.
+
+The run prints one `qwen-pair link:` line. `pieces`, `one-way` and
+`device-tx-bytes` / `device-rx-bytes` count the device exchange's own operations. The
 `host-route-*`, `gpu-route-*` and `mix-route-*` fields count every routed piece by the path its
-size took in the route table (`strix/pair/piece_routes.hpp`). Zero device bytes next to
-host-route pieces is the table's choice for that size, not a link that failed to open; the
-`transport routes:` line at startup states the table and the route of a full seam piece. A
-host-route piece is staged by the communicator, and unless its CRC is computed on the device
-the pipe's own staging copies it as well; `--transport usb4auto` sends the same bytes from
-the pipe's staging alone.
+size took in the route table (`strix/pair/piece_routes.hpp`). Host-route pieces can account
+for all traffic even when the device link is open. The `transport routes:` line at startup
+states the table and the route of a full seam piece.
 
 The link is shared (`pair::DeviceLink`, `src/xport/pair_device_link.hpp`). The Gemma 4 pair
 uses it too: its default transport stays `usb4auto` (host path, unchanged), and

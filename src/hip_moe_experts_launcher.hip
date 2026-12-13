@@ -56,8 +56,11 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "moe_core/route_validation.hpp"
+#include "moe_core/lockstep_partition_hip.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
 #include "strix/moe/exact_rows_plan.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include "dist/lockstep_capture_hip.hpp"
 #include "strix/moe_rot_lut_rows_plan.hpp"
 #include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/moe/wave_rows.hpp"
@@ -1442,6 +1445,27 @@ void launch_typed(
     auto* accumulation = workspace + 2ULL * config.intermediate_size;
     auto* local_status = reinterpret_cast<std::uint32_t*>(accumulation + config.hidden_size);
     const auto* status = producer_status ? producer_status : local_status;
+    if (auto* pair = dist::lockstep::ExecutionScope::checked(hip_execution_stream())) {
+        if constexpr (std::is_same_v<Storage, std::uint16_t>) {
+            if (config.wave_rows && !h256 && !tensors.fused_gate_up && !wave_rows_dot2(config, tensors) &&
+                !rot_lut_routed_banks(config, tensors, temporary) && (hip_graph_status() || hip_deferred_moe_status())) {
+                auto* slots = reinterpret_cast<float*>(temporary.address +
+                    wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
+                if (weight_kind(tensors.gate.manifest->ggml_type) != WeightKind::q4_k ||
+                    weight_kind(tensors.up.manifest->ggml_type) != WeightKind::q4_k ||
+                    weight_kind(tensors.down.manifest->ggml_type) != WeightKind::q5_1)
+                    throw std::invalid_argument("split experts require packed Q4_K gate/up and Q5_1 down");
+                dist::lockstep::enqueue_packed_experts({config.hidden_size, config.intermediate_size,
+                    config.expert_count, config.top_k, 1U, reinterpret_cast<const void*>(tensors.gate.runtime->address),
+                    reinterpret_cast<const void*>(tensors.up.runtime->address),
+                    reinterpret_cast<const void*>(tensors.down.runtime->address), input, routes, weights,
+                    reinterpret_cast<std::uint16_t*>(output.address), slots, accumulation, pair->routed.serial_plan,
+                    producer_status});
+                return;
+            }
+        }
+        throw std::invalid_argument("split experts require native BF16 wave rows with deferred status");
+    }
 
     check_hip(
         hipMemsetAsync(
@@ -2520,7 +2544,11 @@ PreparedMoeExperts prepare_moe_experts(
         moe_q4k_a8::validate_a8_down_content(context.resources->model_weights->model_content_identity);
     }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    if (config.q51_slot_parallel_down) require_q51_slot_eager_stream(hip_execution_stream());
+    // A row of a retained union reuses the ordinary tensor/range preflight.
+    // The standalone launcher consumes producer status and remains eager.
+    if (config.q51_slot_parallel_down &&
+        (consume_producer_status || !dist::lockstep::WindowRecording::owns(hip_execution_stream())))
+        require_q51_slot_eager_stream(hip_execution_stream());
 #endif
     if (config.deferred_moe_status != (hip_deferred_moe_status()!=nullptr))
         throw std::invalid_argument("deferred MoE launcher requires matching owned eager completion scope");
@@ -3576,6 +3604,8 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
 
 #undef STRIX_KNOWN_MOE_Q51_DOWN_ROWS
 
+#include "moe_core/hip_moe_lockstep_a8.inc"
+
 // Incumbent ordered merge and BF16 finite scan for every row in one launch.
 // header[0] already holds every pre-merge status (down kernel block (0,0)).
 template <class View = KnownMoeRowsDevice>
@@ -3586,14 +3616,28 @@ __global__ void known_moe_rows_merge_kernel(View view, KnownMoeCsrDevice csr,
     const auto out = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (out >= hidden_size) return;
     for (std::uint32_t slot = 0; slot < top_k; ++slot) if (view.routes[row][slot] >= experts) return;
-    float dots[10];
-#pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) dots[slot] = view.rawdots[row][static_cast<std::uint64_t>(slot) * hidden_size + out];
     float current = 0.0F;
+    if constexpr (requires { view.sum(out); }) {
+        current = view.sum(row * hidden_size + out);
+    } else {
+        if constexpr (requires { view.valid(top_k); }) {
+            if (!view.valid(top_k)) {
+                if (!out) atomicOr(view.status[row], 1U);
+                return;
+            }
+        }
+        float dots[10];
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
-        const float weight = view.route_weights[row][slot];
-        asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
+        for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+            if constexpr (requires { view.dot(row, top_k, slot, hidden_size, out); })
+                dots[slot] = view.dot(row, top_k, slot, hidden_size, out);
+            else dots[slot] = view.rawdots[row][static_cast<std::uint64_t>(slot) * hidden_size + out];
+        }
+#pragma unroll
+        for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+            const float weight = view.route_weights[row][slot];
+            asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
+        }
     }
     view.accumulation[row][out] = current;
     if ((__float_as_uint(current) & 0x7fffffffU) >= 0x7f7f8000U) atomicOr(view.status[row], 8U);
@@ -3689,7 +3733,10 @@ hipStream_t known_moe_rows_stream() {
     if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
         scope->stream == hipStreamPerThread || !scope->deferred_moe_status.arena_base)
         throw std::invalid_argument("known-window routed rows require explicit eager D1 scope");
-    require_q51_slot_eager_stream(scope->stream);
+    // The retained union uses a fixed by-value view table and the owner's
+    // persistent D1 arena. Ordinary slot launches remain eager only.
+    if (!dist::lockstep::WindowRecording::owns(scope->stream))
+        require_q51_slot_eager_stream(scope->stream);
     return scope->stream;
 }
 // striped_weights: the caller checks the row stripes against every weight tensor once.
@@ -3913,6 +3960,13 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     // assignment read their row directly (no staged copy, no barrier), same bits.
     static const bool singleton = envcfg::flag("STRIX_MOE_WINDOW_SINGLETON", false);
     window.singleton_direct = window.single_read && singleton;
+    std::optional<quantized_pair::Visit> visit;
+    if (auto* pair = dist::lockstep::ExecutionScope::checked(stream)) {
+        if (count > 8U || first.a8_down_request || first.request.gate_type != 12U || first.request.up_type != 12U)
+            throw std::invalid_argument("lockstep A8 union requires Q4_K gate/up and float Q5_1 down");
+        visit.emplace(pair->routed, config, p.narrow(count), active, stream);
+        window.local_batches = [&](const auto& all) { return visit->select(all); };
+    }
 
     moe_q4k_a8::known_rows::enqueue_window(first.request,
         std::span<const moe_q4k_a8::Bindings>(p.quantized_bindings.data(), count), p.workspace, window, stream, active);
@@ -3935,15 +3989,21 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
             p.narrow(count), p.csr, count, 1U, weights, config.intermediate_size, config.hidden_size);
     } else {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
-            dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k), dim3(256), 0, stream,
-            p.narrow(count), p.csr, count, groups, weights, config.intermediate_size, config.hidden_size);
+            dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k / (visit ? 2U : 1U)),
+            dim3(256), 0, stream, p.narrow(count), visit ? visit->local : p.csr, count, groups,
+            weights, config.intermediate_size, config.hidden_size);
     }
     check_hip(hipGetLastError(), "known-window routed rows shared-decode Q5_1 down");
     }
     const auto finish = [&]<class View, class CombineView>(const View& view, const CombineView* combined) {
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_merge_kernel<View>), dim3((config.hidden_size + 255U) / 256U, active),
-            dim3(256), 0, stream, view, p.csr, config.hidden_size, config.expert_count, config.top_k);
-        check_hip(hipGetLastError(), "known-window routed rows ordered merge");
+        const auto merge = [&]<class Source>(const Source& source) {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_merge_kernel<Source>),
+                dim3((config.hidden_size + 255U) / 256U, active), dim3(256), 0, stream,
+                source, p.csr, config.hidden_size, config.expert_count, config.top_k);
+            check_hip(hipGetLastError(), "known-window routed rows ordered merge");
+        };
+        if (visit) visit->exchange(merge);
+        else merge(view);
         if (combined) {
             if (before_commit && *before_commit) (*before_commit)();
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_rows_commit_combine_kernel<true, View, CombineView>),
@@ -4616,6 +4676,7 @@ struct ExactKnownRows {
     Addr<const float> weights;
     Addr<std::uint16_t> output;
     Addr<float> slots, accumulation;
+    const unsigned* upstream = nullptr;
     WeightKind gate_kind = WeightKind::f32, up_kind = WeightKind::f32, down_kind = WeightKind::f32;
     const void* gate = nullptr; const void* up = nullptr; const void* down = nullptr;
     q51_known_rows::ExactUnionLayout layout{};
@@ -4826,6 +4887,7 @@ bool rot_lut_window_layer(std::span<const ExecutionDispatchContext> rows, const 
     return true;
 }
 #include "moe_core/hip_moe_exact_rows.inc"
+#include "moe_core/hip_moe_lockstep.inc"
 #include "moe_core/hip_moe_rot_lut_rows.inc"
 // The window union plan (Summary, status, counts / touched list, offsets, pair lists of q51_known_rows::ExactUnionLayout):
 // one exact_rows_plan_kernel block, or the clear + count + scan + fill + summary dispatches (STRIX_MOE_EXACT_PLAN_FUSED=0,
@@ -5080,8 +5142,16 @@ bool exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     constexpr bool wide = std::is_same_v<Addr<float>, ExactCohortAddr<float>>;
     exact_rows_plan<wide>(active, x.routes, x.weights, K, E, count, active, x.arena, x.layout, stream,
         "known-window exact routed rows clear", "known-window exact routed rows summary");
+    std::optional<routed_pair::Visit> visit;
+    if constexpr (!wide) {
+        if (auto* pair = dist::lockstep::ExecutionScope::checked(stream); !prefill && pair) {
+            visit.emplace(pair->routed, x, active, H, K, E, status, stream);
+            counts = visit->list;
+            summary = &visit->plan->local;
+        }
+    }
     const bool stage_h32 = wave_rows_stage_h32(config, x.gate_kind, x.up_kind, x.down_kind);
-    const dim3 gate_up_grid((I + 7U) / 8U, std::min(E, active * K), 2U);
+    const dim3 gate_up_grid((I + 7U) / 8U, visit ? visit->touched_cap() : std::min(E, active * K), 2U);
     const bool stage_weights = wide && serve::cohort_exact_weight_reuse("moeweights");
     const auto aligned_weights = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 4U == 0U; };
     const auto gate_up_q4 = [&]<unsigned Ahead>() {
@@ -5127,6 +5197,25 @@ bool exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 #undef STRIX_EXACT_GATE_UP
     check_hip(hipGetLastError(), "known-window exact routed rows gate/up");
     const dim3 activation_grid((I + kThreads - 1U) / kThreads, active * K);
+    if constexpr (!wide) {
+        if (visit) {
+            auto& pair = *dist::lockstep::ExecutionScope::checked(stream);
+            const bool ahead = wave_rows_ahead_enabled() && I % 256U == 0U;
+            if (pair.down_columns) {
+                visit->project_columns(x, I, ahead, pair);
+            } else {
+                STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<routed_pair::Shard>, activation_grid,
+                    dim3(kThreads), 0, stream, visit->shard(x.slots), K, I, status);
+                check_hip(hipGetLastError(), "lockstep expert activation");
+                visit->down(x, I, ahead);
+            }
+            STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel<Addr>, dim3((H + kThreads - 1U) / kThreads, count),
+                dim3(kThreads), 0, stream, exact_read_view(x.accumulation), x.output, H, active, status);
+            check_hip(hipGetLastError(), "lockstep expert commit");
+            if (!hip_graph_status()) enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+            return true;
+        }
+    }
     if (stage_h32) {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<Addr, true>),
             activation_grid, dim3(kThreads), 0, stream, x.slots, K, I, status);
@@ -5235,6 +5324,43 @@ void stored_rot_lut_window_rows(std::span<const ExecutionDispatchContext> rows, 
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 }
 } // namespace
+
+void dist::lockstep::enqueue_packed_experts(const PackedExpertRows& rows) {
+    if (!rows.width || rows.width % 256U || !rows.intermediate || rows.intermediate % 32U ||
+        !rows.rows || rows.rows > 8U || !rows.gate || !rows.up || !rows.down || !rows.input ||
+        !rows.routes || !rows.weights || !rows.output || !rows.slots || !rows.accumulation || !rows.plan ||
+        (!hip_deferred_moe_status() && (!hip_graph_status() || !ExecutionScope::current())) ||
+        (rows.upstream && !ExecutionScope::current()))
+        throw std::invalid_argument("invalid packed expert rows");
+    if (const auto* pair = ExecutionScope::current()) {
+        const auto& w = pair->routed;
+        if (w.width != rows.width || w.top_k != rows.top_k || w.experts != rows.experts || w.max_rows < rows.rows)
+            throw std::invalid_argument("packed expert rows exceed lockstep geometry");
+    }
+    HipMoeExpertsLauncherConfig config;
+    config.hidden_size = rows.width;
+    config.intermediate_size = rows.intermediate;
+    config.expert_count = rows.experts;
+    config.top_k = rows.top_k;
+    config.deferred_moe_status = true;
+    config.wave_rows = true;
+    ExactKnownRows<> x;
+    x.hidden = {rows.input, rows.width};
+    x.routes = {rows.routes, rows.top_k, 1U};
+    x.weights = {rows.weights, rows.top_k, 1U};
+    x.output = {rows.output, rows.width};
+    x.slots = {rows.slots, 2ULL * rows.top_k * rows.intermediate, 2ULL * rows.intermediate};
+    x.accumulation = {rows.accumulation, rows.width};
+    x.upstream = rows.upstream;
+    x.gate_kind = x.up_kind = WeightKind::q4_k;
+    x.down_kind = WeightKind::q5_1;
+    x.gate = rows.gate;
+    x.up = rows.up;
+    x.down = rows.down;
+    x.arena = reinterpret_cast<std::uintptr_t>(rows.plan);
+    x.layout = q51_known_rows::exact_union_layout(std::max(rows.rows, 2U), rows.experts, rows.top_k);
+    if (!exact_known_rows_enqueue(config, x, rows.rows, rows.rows)) throw std::logic_error("packed expert union declined");
+}
 
 // prompt_kquant_wmma (fast component kFastPrefillMoeKQuant, FAST opt-in, unqualified): the same admitted full-T rows on
 // the K-quant FP16 WMMA envelope (known_rows::enqueue_kquant_prompt). The union workspace gets the exact chain's

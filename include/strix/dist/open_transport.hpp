@@ -16,6 +16,8 @@ namespace strix::dist {
 struct OpenTransportOptions {
     TransportSpellings spellings = pair_transport;
     Usb4AutoOptions usb;
+    bool replay_coherent = false;
+    unsigned direct_limit = 0; // zero keeps the full negotiated GPU-direct set
 };
 struct OpenedTransport {
     std::unique_ptr<Transport> host;
@@ -44,7 +46,11 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
         if (usb4_gpu_direct_streams(usb, *result.host, &why) == 0U)
             result.receipt += "; gpu-direct unavailable (" + why + "): host path only";
         else {
-            result.direct = usb4_gpu_direct(usb, result.usb4_topology, *result.host, {}, &direct_receipt);
+            GpuDirectSetup setup;
+            setup.replay_coherent = options.replay_coherent;
+            if (options.direct_limit && options.direct_limit < setup.max_streams)
+                setup.max_streams = options.direct_limit;
+            result.direct = usb4_gpu_direct(usb, result.usb4_topology, *result.host, setup, &direct_receipt);
             result.receipt += "; usb4 " + direct_receipt;
         }
     }
@@ -64,6 +70,7 @@ struct PairOptions {
     std::chrono::milliseconds timeout{std::chrono::seconds(180)};  // connect / first-stream wait
     std::uint16_t transport_capabilities = all_transport_capabilities;
     bool print_receipt = false;  // "usb4 topology: <receipt>" on stderr
+    bool replay_coherent = false;
 };
 // Opens one rank of a two-rank pair. The caller may use opened.host for startup handshakes before it hands the result
 // to the Communicator.
@@ -71,6 +78,7 @@ inline OpenedTransport open_pair(const std::string& spec, std::uint32_t rank, co
     OpenTransportOptions options;
     options.usb.rank = rank;
     options.usb.timeout = pair.timeout;
+    options.replay_coherent = pair.replay_coherent;
     options.usb.transport_capabilities = pair.transport_capabilities;
     auto opened = open_transport(spec, options);
     if (pair.print_receipt && !opened.receipt.empty()) std::fprintf(stderr, "usb4 topology: %s\n", opened.receipt.c_str());

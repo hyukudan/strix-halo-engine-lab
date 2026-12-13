@@ -77,18 +77,24 @@ de transferencias en un sentido y de bytes.
 `STRIX_PAIR_LINK_ONE_WAY=0` recupera el intercambio simétrico (una carga de relleno de tamaño
 completo en el sentido no usado). Los rangos acuerdan el modo antes de cualquier pieza
 (`agree_wire_mode`, o `agree_link` en una sesión sin descriptor de protocolo): unidireccional
-solo cuando ambos lo permiten, así que un `=0` en un solo rango hace simétricos a los dos. `STRIX_PAIR_LINK_DEVICE_CRC=0`
-recupera el CRC de host con sus copias en el rango que lo fija (el protocolo no cambia, así
-que los rangos pueden diferir). La ejecución imprime una línea
+solo cuando ambos lo permiten, así que un `=0` en un solo rango hace simétricos a los dos.
+Si cualquiera de los rangos fija `STRIX_PAIR_LINK_DEVICE_CRC=0`, ambos calculan el CRC
+de las piezas enrutadas en el host.
+
+En una ruta de host unidireccional con CRC de host y sin segunda comprobación del emisor,
+el comunicador copia la instantánea del dispositivo una sola vez a memoria bloqueada.
+Usa el mismo CRC32C para el prefijo de la pieza y el campo final del transporte. El receptor
+sigue comprobando los bytes recibidos. La segunda comprobación del emisor, las rutas mixtas
+y los intercambios simétricos conservan la preparación por separado. El enlace de host
+`usb4auto` envía directamente desde el búfer del pipe.
+
+La ejecución imprime una línea
 `qwen-pair link:`. `pieces`, `one-way` y `device-tx-bytes` / `device-rx-bytes` cuentan las
-operaciones propias del intercambio de dispositivo; los campos `host-route-*`, `gpu-route-*` y
+operaciones propias del intercambio de dispositivo. Los campos `host-route-*`, `gpu-route-*` y
 `mix-route-*` cuentan cada pieza enrutada por el camino que su tamaño tomó en la tabla de rutas
-(`strix/pair/piece_routes.hpp`). Cero bytes de dispositivo junto a piezas por la ruta de host es
-la elección de la tabla para ese tamaño, no un enlace que no se abrió; la línea
-`transport routes:` del arranque indica la tabla y la ruta de una pieza completa. Una pieza por
-la ruta de host la prepara el comunicador y, salvo que su CRC se calcule en el dispositivo,
-la copia también la preparación propia del pipe; `--transport usb4auto` envía los mismos bytes
-solo desde la preparación del pipe.
+(`strix/pair/piece_routes.hpp`). La ruta de host puede llevar todo el tráfico aunque el
+enlace de dispositivo esté abierto. La línea `transport routes:` del arranque indica la
+tabla y la ruta de una pieza completa.
 
 El enlace es compartido (`pair::DeviceLink`, `src/xport/pair_device_link.hpp`). La pareja de
 Gemma 4 también lo usa: su transporte predeterminado sigue siendo `usb4auto` (camino de host,

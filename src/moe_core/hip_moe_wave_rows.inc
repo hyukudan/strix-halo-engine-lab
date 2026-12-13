@@ -65,7 +65,13 @@ __global__ void exact_grouped_activation_kernel(Addr<float> slots, std::uint32_t
     const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= intermediate_size) return;
     const auto p = static_cast<std::uint32_t>(blockIdx.y);
-    routed_activation_element<StageH32>(slots.at(p / top_k, p % top_k), index, intermediate_size);
+    if constexpr (requires { slots.owns(p); }) {
+        if (!slots.owns(p)) return;
+    }
+    auto* workspace = slots.at(p / top_k, p % top_k);
+    routed_activation_element<StageH32>(workspace, index, intermediate_size);
+    if constexpr (requires { slots.send(p, index, intermediate_size, workspace[index]); })
+        slots.send(p, index, intermediate_size, workspace[index]);
 }
 
 template <typename Word, unsigned Alignment>

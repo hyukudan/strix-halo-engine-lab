@@ -17,7 +17,7 @@ using namespace strix;
 static_assert(ple_resident_row_bytes(30U, 16U) == 32U && ple_resident_row_bytes(8U, 64U) == 68U);
 static_assert(!ple_resident_row_bytes(8U, 16U) && ple_resident_row_bytes(7U, 64U) == 48U &&
               !ple_resident_row_bytes(7U, 16U) &&
-              !ple_resident_row_bytes(20U, 64U) && ple_stored_row_bytes(20U, 64U) == 36U);
+              ple_resident_row_bytes(20U, 64U) == 36U && ple_stored_row_bytes(20U, 64U) == 36U);
 
 // Host emulation of the device hash + gather kernel body (src/hip_ple_launcher.hip) for one row set:
 // the same n-gram cut, mixing, head row and table addressing. Returns false where the kernel sets
@@ -178,7 +178,7 @@ void graph_mode_over_resources() {
     expect(mode(true) == GraphMode::refused, "an unowned table binding is refused");
     weights.tensors[0].allocation_generation = 1;
     manifest.tensors[1].ggml_type = 20;
-    expect(mode(true) == GraphMode::refused, "IQ4_NL has no device gather");
+    expect(mode(true) == GraphMode::device, "IQ4_NL is a device format");
     manifest.tensors[1].ggml_type = 8;
     expect(mode(true) == GraphMode::device, "Q8_0 is a device format");
     manifest.tensors[1].dimensions = {h.head_dim, h.minimum_table_rows - 1U};
@@ -210,9 +210,9 @@ void graph_mode_over_resources() {
     const auto split = [&](bool launcher) { return assess_graph_ple_mode(resources, h, launcher, true).mode; };
     expect(split(true) == GraphMode::device, "a device table keeps the device mode");
     expect(split(false) == GraphMode::host_prefix, "no launcher device path: the eager host prefix");
-    manifest.tensors[1].ggml_type = 20;
+    manifest.tensors[1].ggml_type = 21;
     expect(split(true) == GraphMode::host_prefix && mode(true) == GraphMode::refused,
-           "IQ4_NL: the eager host prefix when allowed, refused otherwise");
+           "unsupported device table uses the host prefix when allowed");
     prefetch.active = true;
     expect(split(true) == GraphMode::host_prefix, "the eager PLE step consumes the lookup in flight");
     prefetch.active = false;
@@ -252,7 +252,7 @@ int main() try {
     rejects([&]{ h.head_vocab_sizes[1] = 14; }, [&]{ h.head_vocab_sizes[1] = 13; });
     rejects([&]{ h.eos_token_id = 64; }, [&]{ h.eos_token_id = 1; });
     rejects([&]{ args.position_offset = 0; }, [&]{ args.position_offset = 8; });
-    // Table formats: head_dim 16 is not a whole Q8_0 block, and only BF16 / Q8_0 are resident-gathered.
+    // A 16-feature head cannot hold a whole quantized block.
     auto validate_type = [&](std::uint32_t type) {
         validate_graph_ple_bindings(h, 64, 128, table, args, status, gathered, previous, next, type);
     };
@@ -271,7 +271,8 @@ int main() try {
     validate_type(7U);  // Q5_1: 24 rows x 24 bytes fit the same view
     table.bytes = 24U * 24U; validate_type(7U); refuses(8U);
     table.bytes = 24U * 24U - 1U; refuses(7U);
-    refuses(20U);
+    table.bytes = 24U * 18U; validate_type(20U);
+    --table.bytes; refuses(20U);
     table.bytes = 24U * 64U;
     validate_type(30U);
     validate_type(8U);  // a larger resident view still holds the Q8_0 rows

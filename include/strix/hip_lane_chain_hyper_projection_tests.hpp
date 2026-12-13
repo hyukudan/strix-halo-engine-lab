@@ -9,6 +9,9 @@ struct Span {std::uintptr_t address=0;std::uint64_t bytes=0;};
 // normalized FP32 and Q8/F32 weights; callers retain all owners through drain.
 void enqueue(Shape,Span normalized,Span down,Span inject,Span low,Span injection,
     std::uint32_t opw,std::uint32_t prefetch,bool reference_rows8,hipStream_t);
+// Known-window Q8_0 projection. A zero group selects the staged reference.
+// If injection is requested, reuse the first "streams" down rows as its weights.
+void enqueue_window(Shape, Span normalized, Span down, Span low, Span injection, unsigned group, hipStream_t);
 // Diagnostic reassociated FP32 projection. This is not the ordered reference
 // numerical identity and is not selected by any production launcher.
 enum class SplitKVariant { p1_r4, p1_r2, p2_r4, p1_r4_fp64 };

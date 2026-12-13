@@ -15,6 +15,7 @@
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/weight/rot_lut_family.hpp"
@@ -23,6 +24,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/family_unbound_levers.hpp"
+#include <bit>
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
@@ -61,6 +63,7 @@ struct RequestedOptions {
     Environment environment;
     bool permit_generation_defaults = true;
     bool paired_prefill = false;
+    bool lockstep = false;
 };
 struct PrefillCapabilities {
     bool a8_runtime = false;
@@ -136,6 +139,9 @@ inline void validate_http_serving_memory(const Options& o,const PrefillMemory& m
 struct EffectiveConfig {
     RecurrentStateType recurrent_state = RecurrentStateType::f32;
     Options options;
+    // Present only when an automatic eager prompt precedes a resident
+    // lockstep decode graph. The original, validated graph ceilings live here.
+    std::optional<Options> graph_decode;
     unsigned prefill_option_mask = 0U;
     OptimizationProfileResolution organization;
     Environment environment;
@@ -1116,6 +1122,76 @@ inline bool capability_prompt_resolved(const Options& o) noexcept {
     return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
 }
 
+inline std::uint64_t lockstep_graph_peak(const DecodeExecutionOptions& execution) {
+    return prefill_checked_add(execution.graph_workspace_bytes,
+        prefill_checked_add(execution.graph_executable_bytes, execution.graph_capture_peak_bytes));
+}
+
+// HipSerialGraph charges its entire retained scratch allocation to the
+// workspace ceiling. The prompt already owns that same arena. Credit just
+// the compiled extent, leaving allocator padding and auxiliary space charged.
+inline std::uint64_t lockstep_graph_growth(const DecodeExecutionOptions& execution, std::uint64_t shared_scratch) {
+    if (shared_scratch > execution.graph_workspace_bytes)
+        throw std::invalid_argument("lockstep graph workspace cannot hold the prompt scratch arena");
+    return lockstep_graph_peak(execution) - shared_scratch;
+}
+
+// Admission follows the resolved executor. A FAST/TURBO prompt can feed
+// the same graph as EXACT. The quantized verify union still has float down.
+inline void validate_lockstep_decode(const Options& o, bool replay, bool split_down) {
+    const auto tier = o.product_profile.profile;
+    const bool accelerated = tier == profile::Name::fast || tier == profile::Name::turbo;
+    if (tier != profile::Name::standard && !accelerated)
+        throw std::invalid_argument("lockstep requires EXACT, FAST or TURBO");
+    const bool floating = o.moe_wave_rows && !o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down &&
+        !o.q51_slot_parallel_down;
+    if (!o.mtp.enabled) {
+        if (!replay || o.execution.mode != DecodeExecutionMode::graph || !floating || o.deferred_moe_status ||
+            o.numerical_profile != DecodeNumericalProfile::exact_v5 || o.attention_kv_storage != AttentionKvStorage::bf16 ||
+            o.moe_decode_dot2 || o.qsa_decode_split_k)
+            throw std::invalid_argument("lockstep target-only decode requires the BF16 wave-row device graph");
+        o.execution.validate(o.residency == HipModelResidencyMode::resident_copy, o.prefix_cache_roundtrip);
+        return;
+    }
+    const bool quantized = accelerated && o.q4k_a8g32_gate_up && o.grouped_exact_q51_down && o.q51_slot_parallel_down;
+    // Both union launchers require float down and exclude Q5_K A8 gate/up.
+    // These arithmetic choices live in the profile, separate from the layout flags.
+    const bool compatible = !numerical_profile_q51_a8_down(o.numerical_profile) &&
+        !numerical_profile_q80_a8_down(o.numerical_profile) && !numerical_profile_q5k_a8_gateup(o.numerical_profile);
+    if (!o.mtp.window_expert_union || !o.mtp.window_prefix || !o.deferred_moe_status ||
+        !compatible || (!floating && !quantized))
+        throw std::invalid_argument("lockstep needs a full floating-point or FAST/TURBO Q4_K MTP window with float down");
+    if (split_down && quantized)
+        throw std::invalid_argument("split down and tile balancing require a floating-point expert union");
+}
+
+// The maximum window in PairHello alone cannot distinguish a fixed R8
+// owner from 2/4/8, or a tiled prompt from a memory-induced fallback.
+// The link compares a fixed-size digest even if the lists have different lengths.
+inline std::vector<std::uint64_t> lockstep_schedule(const Options& o, std::uint64_t prompt_execution,
+    std::uint64_t prefill_identity, std::uint64_t schedule) {
+    const auto& m = o.mtp;
+    std::vector<std::uint64_t> words{
+        prompt_execution, prefill_identity, schedule, numerical_profile_pair_identity(numerical_profile_pair(o)),
+        static_cast<unsigned>(o.product_profile.profile), static_cast<unsigned>(o.attention_kv_storage),
+        o.known_prefix_prefill_rows, static_cast<unsigned>(o.known_prefix_output_policy),
+        m.enabled, m.window_rows, m.candidate_depth, m.window_prefix, m.window_expert_union,
+        m.window_hyper_mix, m.window_qsa_rows, m.decode_policy.require_width_identity,
+        m.draft_chain, m.draft_exact, m.draft_q4, static_cast<unsigned>(m.draft_head_iu4),
+        m.draft_context_vocab, m.ngram_draft, m.ngram_off, m.ngram_context, m.ngram_copy_edit,
+        m.ngram_lookup_first, m.ngram_wide_only, m.burst_depth, static_cast<unsigned>(m.history_copy),
+        static_cast<unsigned>(m.paged_lookup), m.confidence_depth.enabled(),
+        std::bit_cast<std::uint32_t>(m.confidence_depth.threshold()),
+        std::bit_cast<std::uint32_t>(m.enabled ? mtp_draft_min_probability(m) : 0.0F),
+        m.enabled ? spec::configured_mtp_depth_policy().fixed_depth : 0U};
+    for (const auto* rows : {&o.known_prefix_tail_rows, &o.known_prefix_ladder_tail_rows,
+                             &m.window_rows_set, &m.copy_wide_rows}) {
+        words.push_back(rows->size());
+        words.insert(words.end(), rows->begin(), rows->end());
+    }
+    return words;
+}
+
 inline bool automatic_prefill_runtime_admitted(const Options& o, const gguf::FileInfo& info,
     bool a8_runtime) {
     const auto tier = lever_tier(o.product_profile.profile);
@@ -1513,7 +1589,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         (void)qsa_score_ring_rows_override(exact_environment("STRIX_QSA_SCORE_RING_ROWS"));
     // A drafter bundle found beside the model keeps the automatic prompt route: it adds exact MTP decode to it.
     const bool bundle_default = o.mtp_native_bundle && !o.route_owned_beyond_mtp;
-    if ((o.route_owned && !bundle_default) || o.any_low_level_flag || o.known_prefix_window || o.prompt_lookup || o.http_serve ||
+    const bool graph_prompt = request.lockstep && !o.mtp.enabled && o.execution.mode == DecodeExecutionMode::graph &&
+        o.graph_budget_only && o.residency == HipModelResidencyMode::resident_copy && capability_prompt &&
+        model.name == model_data::qwen4_35b_a3b::name;
+    if ((o.route_owned && !bundle_default && !graph_prompt) || o.any_low_level_flag || o.known_prefix_window || o.prompt_lookup || o.http_serve ||
         o.prefix_cache_roundtrip || !o.serving_prefix_files.empty() || ((o.mtp.supplied || o.mtp.enabled) && !bundle_default) ||
         !o.mtp.cohort.empty() || (o.teacher_forced_score && !o.teacher_prompt_route) ||
         !o.raw_recording_path.empty() || !o.validation_final_state_path.empty()) return decline("explicit-route");
@@ -1534,8 +1613,16 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         return decline("memory-observation-unavailable");
     const auto call_costs = load_prompt_call_costs(request.environment, !o.teacher_prompt_route);
     auto candidate = o;
+    if (graph_prompt) {
+        o.execution.validate(true, o.prefix_cache_roundtrip);
+        // Keep the graph's resolved KV and weight policies. Only the prompt
+        // uses the ordinary eager D1 owner, including its serial suffix.
+        candidate.execution = {};
+        candidate.route_owned = candidate.route_owned_beyond_mtp = candidate.route_owned_beyond_serve = false;
+        candidate.graph_budget_only = false;
+    }
     auto organization = resolve_optimization_profile(candidate, model, info, manifest, verified_content,
-        capabilities.a8_runtime, false);
+        capabilities.a8_runtime, false, graph_prompt);
     if (!organization.automatic_applied) return decline(organization.reason);
     if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
     // SCHED bit 256 (prompt packet) changes prompt bits: on the exact prompt arithmetic the run is refused here, never
@@ -1629,6 +1716,13 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 }
                 settle_known_prefill_prompt_ladder(candidate);
                 const auto add = prefill_checked_add;
+                if (graph_prompt) {
+                    const auto extra = lockstep_graph_growth(o.execution, required.serial_scratch);
+                    required.runtime_payload = add(required.runtime_payload, extra);
+                    required.device_base = add(required.device_base, extra);
+                    required.organization["lockstep_graph_peak_bytes"] = lockstep_graph_peak(o.execution);
+                    required.organization["lockstep_graph_growth_bytes"] = extra;
+                }
                 std::uint64_t native_gtt = 0;
                 if (wide_owner) {
                     candidate.known_prefill_workspace_budget = add(required.workspace, required.tails);
@@ -1704,6 +1798,11 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 if (candidate.prefill_profile_automatic) result.sources["--prefill-numerical-profile"] = OptionSource::automatic;
                 if (rows == 2048U && rows != primary_rows && !measured)
                     result.sources["--known-prefix-tail-rows"] = OptionSource::automatic;
+                if (graph_prompt) {
+                    result.graph_decode.emplace(std::move(o));
+                    result.graph_decode->context_tokens = candidate.context_tokens;
+                    result.graph_decode->unqualified_context = candidate.unqualified_context;
+                }
                 result.options = std::move(candidate);
                 result.organization = std::move(organization);
                 if (measured) {
@@ -1718,7 +1817,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
               catch (const std::runtime_error&) { failed_reason = "insufficient-memory"; }
               catch (const std::exception& error) {
                   failed_reason = "candidate-not-admitted";
-                  if (bundle_default || o.teacher_prompt_route) failed_reason += std::string(": ") + error.what();
+                  if (bundle_default || o.teacher_prompt_route || graph_prompt) failed_reason += std::string(": ") + error.what();
               }
             if (!result.tile_fallback.empty()) result.tile_fallback += ',';
             result.tile_fallback += "T" + std::to_string(rows) + ':' + failed_reason;
@@ -1727,7 +1826,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     } catch (const std::overflow_error&) { return decline("memory-overflow"); }
       catch (const std::runtime_error&) { return decline("insufficient-memory"); }
       catch (const std::exception& error) {
-          return decline(bundle_default || o.teacher_prompt_route ? std::string("candidate-not-admitted: ") + error.what()
+          return decline(bundle_default || o.teacher_prompt_route || graph_prompt ? std::string("candidate-not-admitted: ") + error.what()
                                                                  : "candidate-not-admitted");
       }
     return result;
@@ -3034,8 +3133,21 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         result.environment[std::string(profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         break;
     }
-    resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
-    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, request.paired_prefill, result.error);
+    const bool partitioned = request.paired_prefill || request.lockstep;
+    resolve_moe_decode_dot2(o, capabilities.target_qualified, partitioned, result.error);
+    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, partitioned, result.error);
+    if (request.lockstep && request.options.execution.mode == DecodeExecutionMode::graph) {
+        auto& schedule = result.graph_decode ? *result.graph_decode : o;
+        // Graph aggregate status replaces eager D1. Never select eager-only
+        // arithmetic for the device-input executor, including on FAST/TURBO.
+        schedule.prompt_capability = false;
+        auto graph_profile = resolve_capability_profile(schedule, model, info, manifest,
+            qwen_lever::Mode::exact, capabilities.a8_runtime, false);
+        schedule.deferred_moe_status = false;
+        if (!graph_profile.automatic_applied || !schedule.moe_wave_rows)
+            throw std::invalid_argument("graph did not admit exact expert wave rows");
+        if (!result.graph_decode) result.organization = std::move(graph_profile);
+    }
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;

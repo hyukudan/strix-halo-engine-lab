@@ -49,6 +49,20 @@ struct PreparedBf16Args {
     unsigned split_fill = 0U;
 };
 
+// Shift only the head address. Query and cache row strides, relative
+// bias pitch and lane selection are unchanged. Cache stores always run
+// on the original bindings before a reader takes a subrange.
+template <class Shape>
+inline void rebase_prepared_heads(PreparedBf16Args& args, unsigned first) {
+    const auto query = std::size_t{first} * Shape::group;
+    args.queries += query * Shape::dim;
+    args.output += query * Shape::dim;
+    if (args.keys) args.keys += std::size_t{first} * Shape::dim;
+    if (args.values) args.values += std::size_t{first} * Shape::dim;
+    if (args.relative_bias.logits) args.relative_bias.logits += query * args.relative_bias.extent;
+    if (args.sinks.logits) args.sinks.logits += query;
+}
+
 // Launch count of the batch split planner for `live_requests` x `kv_heads` (0 = off, or a WMMA route whose kernels
 // keep the incumbent partition).
 inline unsigned prepared_lane_split_fill(const attn::HipDecodeWmma& wmma, unsigned live_requests, unsigned kv_heads) {
@@ -343,7 +357,7 @@ PreparedBf16Args bind_prepared_bf16(unsigned kv_heads, unsigned window, unsigned
 template <class Policy, class Lanes>
 hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
     unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
-    bool filter_short = false);
+    bool filter_short = false, unsigned groups = 0U);
 
 // Eager and captured scalar appends use the same lane arguments and combine
 // records as a prepared cohort. The device position belongs to the replay.
@@ -569,8 +583,14 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
             }
             if (epilogue && epilogue->admits()) {
                 using Gated = PreparedBf16StepEpiloguePolicy<Policy>;
-                const auto status = launch<Gated, true>({attention, device_position, epilogue->gate_logits,
-                    epilogue->gated, epilogue->tickets}, heads, stream, workspace.data(), max_splits);
+                const auto groups = epilogue->groups;
+                if (!groups.valid(kv_heads)) return hipErrorInvalidValue;
+                auto local = attention;
+                rebase_prepared_heads<typename Policy::Shape>(local, groups.first);
+                const auto offset = std::size_t{groups.first} * Policy::Shape::group * dim;
+                const auto active = groups.count ? groups.count * Policy::Shape::group : heads;
+                const auto status = launch<Gated, true>({local, device_position, epilogue->gate_logits + offset,
+                    epilogue->gated + offset, epilogue->tickets}, active, stream, workspace.data(), max_splits);
                 epilogue->gated_written = status == hipSuccess;
                 return status;
             }
@@ -924,9 +944,11 @@ void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::siz
 template <class Policy, class Lanes>
 hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, unsigned count,
     unsigned splits, hipStream_t stream, float* workspace, std::size_t lane_ws, attn::HipDecodeWmma wmma,
-    bool filter_short) {
+    bool filter_short, unsigned groups) {
     using Shape = typename Policy::Shape;
-    const dim3 grid(count, base.kv_heads, splits);
+    const unsigned active = groups ? groups : base.kv_heads;
+    if (active > base.kv_heads || (groups && wmma.enabled)) return hipErrorInvalidValue;
+    const dim3 grid(count, active, splits);
     constexpr bool can_pack = packed_decode::supported<Policy> &&
         requires(const Lanes& table) { table.continues_window(1U); };
     // A policy with kPackedDecodeOnly never instantiates the flash_lanes fallback (it spills at its head dim): with
@@ -973,7 +995,7 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         }
     }
     if (status != hipSuccess || splits <= 1U) return status;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>), dim3(count, base.kv_heads * Shape::group),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Lanes>), dim3(count, active * Shape::group),
                          dim3(Shape::dim / 4U), 0, stream, base, lanes, static_cast<const float*>(workspace), lane_ws);
     return hipGetLastError();
 }
@@ -1168,7 +1190,8 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
                                           const PreparedGqaAttentionRows& image, Lanes lanes,
                                           const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
                                           std::span<float> workspace, unsigned eager_splits = 0U,
-                                          attn::HipDecodeWmma wmma = {}, bool kv_stored = false) {
+                                          attn::HipDecodeWmma wmma = {}, bool kv_stored = false,
+                                          PreparedHeadRange groups = {}) {
     using Shape = typename Policy::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
@@ -1197,7 +1220,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
                                      : step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
-    if (paged && kv_stored) return hipErrorInvalidValue;
+    if (!groups.valid(kv_heads) || (paged && (kv_stored || groups.count))) return hipErrorInvalidValue;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {
         if constexpr (paged) {
             const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
@@ -1250,8 +1273,23 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         const auto route = wmma.for_window(count, visible);
         // The captured shape bounds the panel count, but live positions
         // decide which singleton rows reach the crossover on every replay.
+        auto local = base;
+        auto readers = lanes;
+        const unsigned active = route.enabled ? 0U : groups.count;
+        if constexpr (std::is_same_v<Lanes, PreparedBf16StepLanes>) {
+            if (active) {
+                // A separate gate can read the entire output. Define the
+                // unused half even though only local heads reach the join.
+                status = hipMemsetAsync(base.output, 0, std::size_t{count} * heads * dim * sizeof(float), stream);
+                if (status != hipSuccess) return status;
+                rebase_prepared_heads<Shape>(local, groups.first);
+                const auto offset = std::size_t{groups.first} * dim * sizeof(std::uint16_t);
+                readers.keys.offset += offset;
+                readers.values.offset += offset;
+            }
+        } else if (active) return hipErrorInvalidValue;
         status = launch_prepared_lane_attention<Policy>(
-            base, lanes, count, splits, stream, ws, lane_ws, route, route.enabled);
+            local, readers, count, splits, stream, ws, lane_ws, route, route.enabled, active);
         if (status != hipSuccess) return status;
     }
     return hipSuccess;

@@ -11,6 +11,13 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include "strix/dist/lockstep_witness_hip.hpp"
+#include "dist/lockstep_capture_hip.hpp"
+#include "dist/lockstep_position_hip.hpp"
+#include "strix/spec/block/window_tap.hpp"
+#include <map>
+#include <atomic>
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/batch_nested_prefill.hpp"
@@ -1845,7 +1852,9 @@ struct HipKnownPrefixWindow::Impl {
                 },
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     auto& self=*static_cast<Impl*>(object);
-                    self.ple_window->launch(rows,self.resident_row_tokens());
+                    if (self.pair_execution && self.pair_execution->replay && dist::lockstep::WindowFrontier::get())
+                        self.ple_window->enqueue_staged_verify();
+                    else self.ple_window->launch(rows,self.resident_row_tokens());
                 }});
         }
     }
@@ -1958,6 +1967,20 @@ struct HipKnownPrefixWindow::Impl {
             },
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 const auto& self=*static_cast<Impl*>(object);
+                if (!self.prefill)
+                    dist::lockstep::LogitWitness::record(true, static_cast<unsigned>(rows.size()), hip_execution_stream(),
+                        [&](unsigned r) { return resolve_dispatch_read(rows[r], 0); });
+                if(auto* binding=dist::lockstep::ExecutionScope::checked(hip_execution_stream())) {
+                    if(!self.greedy_replies || rows.size()>8U) throw std::invalid_argument("unsupported split head window");
+                    std::array<const void*,8> input{};
+                    for(std::size_t r=0;r<rows.size();++r) {
+                        const auto row=resolve_dispatch_read(rows[r],0);
+                        if(row.bytes<2ULL*binding->routed.width) throw std::invalid_argument("undersized split head row");
+                        input[r]=reinterpret_cast<const void*>(row.address);
+                    }
+                    binding->greedy(std::span(input).first(rows.size()),self.greedy_replies);
+                    return;
+                }
                 if(self.screened_head && self.screened_head->usable() && self.greedy_replies &&
                     self.screened_fp32_scratch) {
                     const auto stream=strix::hip_execution_stream();
@@ -2263,7 +2286,9 @@ struct HipKnownPrefixWindow::Impl {
         std::vector<CapturedLauncher> launchers;
         std::array<KnownWindowR2Entry,3> recorded_r2;
         std::vector<KnownWindowRowsEntry> recorded_rows;
+        mutable std::map<std::pair<std::size_t, unsigned>, std::uint64_t> programs;
     };
+#include "dist/lockstep_window.inc"
     std::vector<std::unique_ptr<PreparedCapture>> prepared_captures;
     bool executing=false;
     // The resident window being executed: its device drafts and, once collected, the actual input tokens.
@@ -3311,6 +3336,10 @@ struct HipKnownPrefixWindow::Impl {
                 active_resident_tokens.fill(0U);active_resident_tokens[0]=tokens.front();
                 hip_check(hipStreamWaitEvent(scope.stream,resident->ready,0),"join MTP resident drafts");
             }
+            if (pair_execution && capture && !prefill) {
+                execution_scope.mtp_window_begin = session.next_position;
+                execution_scope.mtp_window_rows = block_rows;
+            }
             const HipLaunchScope active(execution_scope);
             lap("scope");
             KnownWindowExecutionHooks hooks;
@@ -3356,8 +3385,9 @@ struct HipKnownPrefixWindow::Impl {
             hooks.position_reader_implementations = position_readers;
             hooks.record_actual_window_lineage=static_cast<bool>(capture);
             fused_hc_step=SIZE_MAX;folded_steps.clear();
-            const bool detach=!prefill && shared_detach_enabled(), fuse_hc=!prefill && hc_inject_fusion_enabled(),
-                fold=!prefill && (inject_norm_enabled() || combine_inject_enabled() || commit_combine_enabled());
+            const bool detach=!prefill && !pair_execution && shared_detach_enabled(),
+                fuse_hc=!prefill && !pair_execution && hc_inject_fusion_enabled(),
+                fold=!prefill && !pair_execution && (inject_norm_enabled() || combine_inject_enabled() || commit_combine_enabled());
             if(detach || fuse_hc || fold)
                 hooks.before_step=[&,detach,fuse_hc,fold](std::size_t i,const std::vector<std::vector<ExecutionDispatchContext>>& contexts) {
                     // Folded steps first; the shared-expert join (at the MoE combine) precedes a fold started there.
@@ -3466,6 +3496,27 @@ struct HipKnownPrefixWindow::Impl {
                     observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
                 const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
                 try {
+                    if(pair_execution) {
+                        auto& input = *static_cast<dist::lockstep::WindowInputs*>(pair_inputs.get());
+                        if (tokens.empty() || tokens.size() > std::size(input.tokens))
+                            throw std::invalid_argument("unsupported lockstep verify width");
+                        input.position = first_position;
+                        const auto live = resident ? resident_row_tokens() : tokens;
+                        if (live.size() != tokens.size()) throw std::invalid_argument("resident window input count differs");
+                        std::copy(live.begin(), live.end(), input.tokens);
+                        if (ple_window && pair_execution->replay) {
+                            for (std::size_t step = 0; step < run.steps(); ++step) {
+                                if (window.mode[step] == KnownWindowStepMode::ple_rows)
+                                    ple_window->stage_verify(run.step_rows(step), live);
+                            }
+                        }
+                        hip_check(hipMemcpyAsync(pair_storage.get(), &input, sizeof(input), hipMemcpyHostToDevice,
+                            scope.stream), "update retained window inputs");
+                        const dist::lockstep::WindowFrontier frontier(pair_device);
+                        run_pair_regions(run,*observed,*capture);
+                        run.complete();
+                        return run.publish();
+                    }
                     // Window launchers bake the frontier (QSA rows positions, row-0 embedding token): host scalars.
                     const spec::MtpWindowGraphKey key{block_rows,0U,
                         resources.session_state_layout->context_tokens,window.window_execution_identity,
@@ -3499,7 +3550,8 @@ struct HipKnownPrefixWindow::Impl {
             };
             const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
                 !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
-            auto result=graph ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
+            const bool paired=pair_execution && capture && !prefill;
+            auto result=(graph || paired) ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :
                 execute_known_prefix_window_eager(window, serial, resources, scratch, session, tokens,
                     capture?std::span<const CompiledLaunchPlan* const>(observed->pointers):std::span<const CompiledLaunchPlan* const>(launch_pointers),
@@ -3809,6 +3861,27 @@ void HipKnownPrefixWindow::reset_cancelled_prefill() {
         for (const auto& entry : s.prefill_union_workspace) clear(entry.second);
     hip_check(hipStreamSynchronize(s.scope.stream),"complete cancelled prefill reset");
     s.prefill_union_rows=0;s.last_union_observation.reset();s.pending_union_summary={};s.completion_status={};
+}
+bool HipKnownPrefixWindow::requires_window_verification() const noexcept {
+    return impl_->pair_execution != nullptr || dist::lockstep::LogitWitness::requires_window();
+}
+void HipKnownPrefixWindow::bind_lockstep(dist::lockstep::Execution& binding, std::function<bool(std::size_t)> tap) {
+    auto& i=*impl_;
+    if(i.executing || i.failed || i.prefill || i.pair_execution || i.scope.stream!=binding.stream)
+        throw std::invalid_argument("lockstep needs a fresh verify owner on the pair stream");
+    void* host = nullptr;
+    hip_check(hipHostMalloc(&host, sizeof(dist::lockstep::WindowInputs), hipHostMallocMapped | hipHostMallocCoherent),
+        "allocate retained window inputs");
+    i.pair_inputs.reset(host);
+    void* device = nullptr;
+    hip_check(hipMalloc(&device, sizeof(dist::lockstep::WindowInputs)), "bind retained window inputs");
+    i.pair_storage.reset(device);
+    void* grid = nullptr;
+    hip_check(hipMalloc(&grid, dist::lockstep::WindowRecording::grid_bytes), "bind retained grid counters");
+    i.pair_grid.reset(grid);
+    i.pair_device = static_cast<dist::lockstep::WindowInputs*>(device);
+    i.pair_execution=&binding;
+    i.pair_host_tap=std::move(tap);
 }
 void HipKnownPrefixWindow::set_window_step_observer(PrefillStepObserver observer) {
     impl_->window_observer=std::move(observer);

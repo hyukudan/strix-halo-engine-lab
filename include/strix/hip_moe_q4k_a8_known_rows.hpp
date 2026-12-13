@@ -5,6 +5,7 @@
 #include "strix/moe_prompt_pass_plan.hpp"
 #include "strix/moe_routed_merge.hpp"
 #include <array>
+#include <functional>
 #include <span>
 #include <stdexcept>
 
@@ -86,6 +87,9 @@ struct WindowRows {
     std::uint32_t down_type = 0;
     DeviceBytes down_weights{};
     std::array<DeviceBytes, max_cohort_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
+    // Optional ordered view of a subset of the just-built union. The caller
+    // owns both the alternative table and the matching down and merge steps.
+    std::function<CsrRows(const CsrRows&)> local_batches;
     bool single_read = false; // Narrow Q4_K gate/up with the float Q5_1 down consumer.
     bool singleton_direct = false; // single_read only: one-assignment batches read their row directly (same bits).
 };

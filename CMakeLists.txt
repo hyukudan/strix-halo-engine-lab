@@ -5864,6 +5864,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
     target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_core
         strix_serve strix_device_hip strix_device strix_dist)
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_lockstep strix_spec_dflash strix_draft_runner strix_hip_token_sampling)
     target_include_directories(strix-inkling2-mini-pair PRIVATE src)
     strix_target_warnings(strix-inkling2-mini-pair)
     target_compile_options(strix-inkling2-mini-pair PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
@@ -6995,7 +6996,7 @@ int main() { return 0; }"
         target_include_directories(strix-hip-mtp-model-qualification PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         # Same link closure as strix-hip-decode-token: the runner compiles the same main.
         target_link_libraries(strix-hip-mtp-model-qualification PRIVATE
-            strix_hip_runtime strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
+            strix_hip_runtime strix_lockstep strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
             strix_qwen_model_description strix_device_profile strix_native_batch_owner
             strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
         # Large state snapshots are diagnostic-only. Prefer the system SHA-256
@@ -7630,6 +7631,7 @@ int main() { return 0; }"
             target_compile_options(strix-hip-moe-known-rows-tests PRIVATE
                 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
             strix_target_warnings(strix-hip-moe-known-rows-tests)
+            add_test(NAME strix-hip-moe-known-rows-partition COMMAND strix-hip-moe-known-rows-tests partition)
             foreach(rows 2 4 8)
                 foreach(batched 0 1)
                     add_test(NAME strix-hip-moe-known-rows-${rows}-batched-${batched}
@@ -7681,6 +7683,8 @@ int main() { return 0; }"
         target_compile_options(strix-hip-token-sampling-device-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG})
         strix_target_warnings(strix-hip-token-sampling-device-tests)
         add_test(NAME strix-hip-token-sampling-device-tests COMMAND strix-hip-token-sampling-device-tests)
+        add_test(NAME strix-hip-known-window-hc-grid-replay COMMAND strix-hip-known-window-tests --hc-grids)
+        set_tests_properties(strix-hip-known-window-hc-grid-replay PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1")
         add_test(NAME strix-hip-known-window-hc-persistent-tests COMMAND strix-hip-known-window-tests --hc-rows)
         set_tests_properties(strix-hip-known-window-hc-persistent-tests PROPERTIES ENVIRONMENT "STRIX_HC_PERSISTENT=1;STRIX_HC_PERSISTENT_INJECT=1")
         add_test(NAME strix-hip-known-window-fold-tests COMMAND strix-hip-known-window-tests --window-folds)
