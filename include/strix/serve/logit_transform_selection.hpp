@@ -115,10 +115,9 @@ public:
         throw MtpSelectionError(error.what());
     }
 
-    // Stage directly in the receipt. Moving a vector during seal can allocate
-    // an iterator proxy in a noexcept constructor on checked STL builds.
-    // Finish all fallible work before the backend commit, then transfer just
-    // the owning pointer. Only the newest sealed receipt may publish.
+    // Seals the staged rows. Every allocation the publication needs is made here, before the backend commits the
+    // rows: an allocation failure is a refusal of this request (MtpSelectionError, nothing staged, nothing committed)
+    // and Receipt::publish() after the commit cannot fail. Only the newest sealed receipt may be published.
     std::unique_ptr<MtpSelectionReceipt> seal() override try {
         return std::make_unique<Receipt>(state_, sampler_, std::exchange(staged_, {}), std::move(trial_),
                                          std::exchange(trial_live_, false));
@@ -166,9 +165,6 @@ private:
     };
     class Receipt final : public MtpSelectionReceipt {
     public:
-        Receipt(std::shared_ptr<State> state, std::shared_ptr<TokenSampler> sampler)
-            : state_(std::move(state)), sampler_(std::move(sampler)) {}
-        std::vector<TokenDecision>& rows() noexcept { return rows_; }
         // Stages the publication: a pointer to the count of every row whose token the reply already holds, a
         // detached node for every new token, and the reply's buckets grown for them (unobservable when the receipt
         // is dropped: no entry is added). May throw std::bad_alloc; it changes nothing the selection reads.
@@ -214,11 +210,6 @@ private:
         bool published_ = false;
     };
     static_assert(noexcept(std::declval<Receipt&>().publish()));
-
-    Receipt& pending() {
-        if (!pending_) pending_ = std::make_unique<Receipt>(state_, sampler_);
-        return *pending_;
-    }
 
     LogitTransform transform_;
     std::size_t prompt_size_;  // absolute draw positions include every original prompt ID
