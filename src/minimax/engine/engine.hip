@@ -462,6 +462,7 @@ LoadReport Engine::Impl::load() {
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
     if (model_fast_i4 && !resident.grouped) setup_fast_i4();
+    if (w4a4.enabled && moe_opt) setup_w4a4();
     route_levers();  // shared route receipt: requested vs effective, part of the rank fingerprint
     LoadReport r;
     r.seconds = secs(t0, Clock::now());
@@ -473,6 +474,25 @@ LoadReport Engine::Impl::load() {
     index_layouts_loaded = layouts;
     index_weights_ready = true;
     return r;
+}
+
+// STRIX_MOE_EXPERT_GEMM=w4a4: the resident step tables of every layer the model's [moe.a4_policy] keeps at A4, and the
+// pass buffers, at load. Same tables and bits as the former first-use build inside the prefill (one build per layer and
+// bank, the same rule); the first prompt no longer runs the step search (a synchronous device search) in its prefill.
+void Engine::Impl::setup_w4a4() {
+    const auto t0 = Clock::now();
+    auto& st = w4a4_state;
+    if (!st.pass.ready()) hip_ok(st.pass.create(opt.max_rows, kExpertLocal), "w4a4 buffers");
+    unsigned built = 0;
+    for (unsigned L = kFirstMoe; L < kLayers; ++L) {
+        const Layer& y = layers[L];
+        if (!w4a4.layer(L) || !y.moe) continue;
+        (void)w4a4_layer(st.routed, L, y.experts_raw.data(), kExperts);
+        (void)w4a4_layer(st.shared, L, &y.shared_raw, 1U);
+        ++built;
+    }
+    std::printf("mm rank %u: w4a4 (identity %s): step tables of %u layers built at load in %.2f s\n", opt.rank,
+                defaults::kRotatedW4a4Identity, built, secs(t0, Clock::now()));
 }
 
 // Allocate once, after the ordinary context/slots/workspace. Allocation failure is fatal;

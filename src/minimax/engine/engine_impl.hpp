@@ -955,6 +955,28 @@ struct Engine::Impl {
             pass.release();
         }
     } w4a4_state;
+    std::uint64_t w4a4_encodes = 0, w4a4_reuses = 0;  // routed passes that encoded / reused the layer's codes
+    void w4a4_report() const {  // with the prefill timeline (STRIX_MM_PF_TIMELINE): the encode / reuse split since load
+        if (w4a4.enabled)
+            std::printf("pftimeline rank %u: w4a4 layer codes encoded %llu, reused %llu (passes since load)\n", opt.rank,
+                        static_cast<unsigned long long>(w4a4_encodes), static_cast<unsigned long long>(w4a4_reuses));
+    }
+    // The resident step table of layer L of one bank (routed or shared): built by setup_w4a4 at load; a layer missing
+    // there (none in production) is built here, synchronously, as before.
+    const strix::moe_core::exl3_rot::Layer& w4a4_layer(std::map<unsigned, strix::moe_core::exl3_rot::Layer>& cached, unsigned L,
+                                                       const mmoe::ExpertSlices* slices, unsigned experts_n) {
+        auto it = cached.find(L);
+        if (it == cached.end()) {
+            strix::moe_core::exl3_rot::Layer l;
+            hip_ok(strix::moe_core::exl3_rot::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr),
+                   "w4a4 layer steps");
+            it = cached.emplace(L, l).first;
+        }
+        return it->second;
+    }
+    // STRIX_MOE_EXPERT_GEMM=w4a4: every A4 layer's step tables and the pass buffers at load (the step search is a
+    // synchronous device search per layer; the first prompt no longer pays it inside its prefill).
+    void setup_w4a4();
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;

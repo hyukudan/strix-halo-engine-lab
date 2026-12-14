@@ -21,9 +21,12 @@
 // the resident steps (stream mode). Both modes run the same real-weight arithmetic, so the codes are the ones the steps were
 // searched on. FAST / TURBO class only.
 //
-// Cost (prediction, not a measurement): a layer's image is decoded and transformed on every pass (the experts are not
-// resident in this form): about 70 integer / FP32 operations per weight element, plus the 4-bit trellis read.
+// Cost (prediction, not a measurement): a layer's image is decoded and transformed once per run of passes of that layer
+// on one stream (the experts are not resident in this form; exl3_rot_residency.hpp CodesResidency reuses the codes for
+// the next chunk of a layer-major group): about 70 integer / FP32 operations per weight element, plus the 4-bit trellis
+// read, for every expert of the bank whatever the chunk's rows.
 #include "core/iu4a4_rot.hpp"
+#include "moe_core/exl3_rot_residency.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
 #include "moe_core/routed_iu4a4.hpp"
 
@@ -256,6 +259,7 @@ struct Layer {
     Matrix* tables{};  // device [3][experts]: gate, up, down
     float* steps{};    // device csr::step_table_floats
     unsigned experts{}, hidden{}, inter{};
+    std::uint64_t serial{};  // next_layer_serial() of build_layer (the CodesResidency key); 0 = not built
     [[nodiscard]] Bank bank() const noexcept { return {tables, tables + experts, tables + 2U * std::size_t{experts}}; }
     [[nodiscard]] bool built() const noexcept { return tables != nullptr; }
 };
@@ -289,6 +293,7 @@ inline hipError_t build_layer(Layer& layer, const Slices* host, unsigned experts
         (void)hipFree(l.steps);
         return r;
     }
+    l.serial = next_layer_serial();
     layer = l;
     return hipSuccess;
 }
@@ -312,6 +317,7 @@ struct Pass {
     std::uint8_t* base{};
     unsigned capacity{}, hidden{}, inter{};
     std::size_t off_ws{}, off_eo{}, off_status{}, off_codes{}, bytes{};
+    mutable CodesResidency held{};  // the layer whose codes the scratch holds (stream-ordered, one owner)
     static constexpr std::size_t align(std::size_t v) noexcept { return csr::align256(v); }
     hipError_t create(unsigned cap, unsigned h, unsigned i) {
         if (base || cap == 0U || !supported(h, i)) return hipErrorInvalidValue;
@@ -329,16 +335,31 @@ struct Pass {
     }
     // Raw slot rows of the last pass: eo[row * TopK + slot][hidden] (FP32, unweighted).
     [[nodiscard]] const float* eo() const noexcept { return reinterpret_cast<const float*>(base + off_eo); }
-    // Encode the layer's codes, run the routed pass over `rows` prompt rows (ids device [rows][TopK]) and publish a bad status
-    // as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
+    [[nodiscard]] bool admits(const Layer& layer) const noexcept {
+        return base && layer.built() && layer.experts == Experts && layer.hidden == hidden && layer.inter == inter;
+    }
+    // The layer's codes in the scratch: enqueued unless the scratch already holds this layer's codes from this stream
+    // (CodesResidency; same bytes). *encoded (optional) says whether this call enqueued the encode.
+    hipError_t encode(const Layer& layer, hipStream_t s, bool* encoded = nullptr) const {
+        if (encoded) *encoded = false;
+        if (!admits(layer)) return hipErrorInvalidValue;
+        if (held.holds(layer.serial, s)) return hipSuccess;
+        held.clear();  // the scratch is being overwritten: a failure below leaves it holding nothing
+        if (const hipError_t e = enqueue_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, base + off_codes, s); e != hipSuccess)
+            return e;
+        held.hold(layer.serial, s);
+        if (encoded) *encoded = true;
+        return hipSuccess;
+    }
+    // Encode the layer's codes (encode: once per layer and stream), run the routed pass over `rows` prompt rows (ids device
+    // [rows][TopK]) and publish a bad status as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
     template <class Input, class Act>
     hipError_t run(const Layer& layer, const std::uint32_t* ids, unsigned rows, const Input& input, const Act& act, unsigned* flag,
                    unsigned mask, hipStream_t s) const {
-        if (!base || !layer.built() || layer.experts != Experts || layer.hidden != hidden || layer.inter != inter || rows == 0U || rows > capacity)
-            return hipErrorInvalidValue;
+        if (!admits(layer) || rows == 0U || rows > capacity) return hipErrorInvalidValue;
         auto* codes = base + off_codes;
         auto* status = reinterpret_cast<unsigned*>(base + off_status);
-        if (const hipError_t e = enqueue_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, codes, s); e != hipSuccess) return e;
+        if (const hipError_t e = encode(layer, s); e != hipSuccess) return e;
         if (const hipError_t e = hipMemsetAsync(status, 0, sizeof(unsigned), s); e != hipSuccess) return e;
         const csr::Image image = csr::stream_image(codes, layer.steps, Experts, hidden, inter, true);
         const routed_iu4a4::Buffers b{reinterpret_cast<unsigned*>(base), base + off_ws, reinterpret_cast<float*>(base + off_eo), status};
@@ -415,6 +436,15 @@ struct RoutedWithShared {
         capacity = 0;
     }
     [[nodiscard]] bool ready() const noexcept { return aux != nullptr; }
+    // Both banks' codes (Pass::encode: once per layer and stream). run() calls it too; an engine calls it first to time the
+    // encode apart from the pass. *encoded (optional): whether any bank enqueued an encode.
+    hipError_t encode(const Layer& routed_layer, const Layer& shared_layer, hipStream_t s, bool* encoded = nullptr) const {
+        bool r = false, sh = false;
+        hipError_t e = routed.encode(routed_layer, s, &r);
+        if (e == hipSuccess) e = shared.encode(shared_layer, s, &sh);
+        if (encoded) *encoded = r || sh;
+        return e;
+    }
     template <class Input, class Act>
     hipError_t run(const Layer& routed_layer, const Layer& shared_layer, const std::uint32_t* routes, unsigned rows, const Input& input,
                    const Act& act, unsigned* flag, unsigned mask, float* out, hipStream_t s) const {

@@ -363,6 +363,7 @@ bool Engine::Impl::prefill_resume(unsigned budget, std::uint32_t* next) {
             mmoe::prefill_moe_device_check();  // invalid routes met by a device-planned MoE call (failed exchange)
             if (task.shadow) task.shadow->print("mm", opt.rank);
             if (tl) tl->report(opt.rank);
+            if (tl) w4a4_report();
             tl = nullptr;
             ++prof.calls;
             task.open = false;
@@ -577,6 +578,7 @@ std::vector<std::uint32_t> Engine::Impl::prefill_slots(std::span<const Engine::P
         if (model_fast_i4) jit_collect(true);
         mmoe::prefill_moe_device_check();
         if (tl) tl->report(opt.rank);
+        if (tl) w4a4_report();
         tl = nullptr;
         ++prof.calls;
         task.open = false;

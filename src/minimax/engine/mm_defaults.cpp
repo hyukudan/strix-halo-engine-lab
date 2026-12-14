@@ -260,7 +260,13 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         throw std::invalid_argument(std::string("--profile ") + env(kProductProfileEnv) + " selects the FAST bundle " + kFastBundle.profile + "; " +
                                     kBaselineEnv + "=1 (--baseline) is the exact baseline: drop one of the two");
     const fp::Getenv bundle_env = fp::profile_switch(kFastBundle, p.bundle_from_profile ? "1" : "", env);
-    p.canonical = fp::expand(kFastBundle, bundle_env, fp::nest_admit(turbo_tier, [i4](const fp::Member&) { return !i4; }));
+    // An explicit STRIX_MM_PF_MSA_FLASH_LAYERS (environment, not a profile row) names the flash member's layers: on an I4
+    // base it is an explicit request for that member as STRIX_MM_PF_MSA_FLASH is ("an explicit value still wins"), so
+    // the bundle admits it there; the other members keep the EXL3-only admission. Exact / no bundle: no effect.
+    const bool flash_layers_explicit = fp::set(env("STRIX_MM_PF_MSA_FLASH_LAYERS"));
+    p.canonical = fp::expand(kFastBundle, bundle_env, fp::nest_admit(turbo_tier, [i4, flash_layers_explicit, &flash](const fp::Member& m) {
+        return !i4 || (flash_layers_explicit && std::strcmp(m.env, flash.env) == 0);
+    }));
     if (p.bundle_from_profile) p.canonical.erase(kFastBundle.env);  // requested by the word, not by the switch
     const auto it = p.canonical.find(flash.env);
     const std::string mode = it != p.canonical.end() ? it->second : "0";
@@ -293,7 +299,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
                          ? std::string(msa_flash_policy(p.msa_flash_layers))
                          : std::string("msa-flash-bf16") + (p.msa_flash == 2 ? "-2term" : p.msa_flash == 3 ? "-rg4" : "") + "-l" + p.msa_flash_layers;
     const bool incompatible_bundle = i4 && !turbo_tier && fp::switch_on(bundle_env(kFastBundle.env));
-    if (incompatible_bundle && !fp::set(raw)) {
+    if (incompatible_bundle && !fp::set(raw) && !flash_layers_explicit) {
         p.note = std::string(flash.policy) + " not selected by " + (p.bundle_from_profile ? std::string("--profile ") + env(kProductProfileEnv) : std::string(kFastBundle.env)) +
                  (p.rotated_w4a4 ? " on STRIX_MOE_EXPERT_GEMM=w4a4" : " on STRIX_MMX_MODEL_FORMAT=fast_i4");
         p.declines.push_back({"msa_flash", flash.value, "0", profile::DeclineOrigin::conflict, {}, p.note});
@@ -1047,6 +1053,25 @@ bool apply_implicit_profile(const std::string& app, int argc, char** argv) {
     return true;
 }
 
+bool export_cli_words(int argc, char** argv) {
+    bool word = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--baseline") { (void)export_env(kBaselineEnv, "1", 1); (void)export_env("STRIX_SESSION_CACHE", "0", 1); }
+        // Product profile: the CLI value wins over an inherited variable (CLI > environment).
+        if (a == "--profile" && i + 1 < argc && profile::is_name(argv[i + 1])) {
+            (void)export_env(kProductProfileEnv, argv[++i], 1);
+            word = true;
+        } else if (a.starts_with("--profile=")) {
+            const auto value = a.substr(10);
+            (void)product_option(a, {}, nullptr);  // validate the attached product word before exporting it
+            (void)export_env(kProductProfileEnv, value.c_str(), 1);
+            word = true;
+        }
+    }
+    return word;
+}
+
 bool print_or_apply(const std::string& app, int argc, char** argv) {
     std::vector<std::string> args;
     bool print = false;
@@ -1054,20 +1079,16 @@ bool print_or_apply(const std::string& app, int argc, char** argv) {
         if (std::strcmp(argv[i], kPrintFlag) == 0) print = true;
         else args.emplace_back(argv[i]);
     }
+    (void)export_cli_words(argc, argv);  // also called at app entry, before any resolver reads (idempotent)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--baseline") { (void)export_env(kBaselineEnv, "1", 1); (void)export_env("STRIX_SESSION_CACHE", "0", 1); }
-        // Product profile and TURBO weight toggle: the CLI value wins over an inherited variable (CLI > environment).
+        // Product profile words: exported by export_cli_words() above (the value is skipped here).
         if (a == "--profile" && i + 1 < argc && profile::is_name(argv[i + 1])) {
-            (void)export_env(kProductProfileEnv, argv[++i], 1);
+            ++i;
             continue;
         }
-        if (a.starts_with("--profile=")) {
-            const auto value = a.substr(10);
-            (void)product_option(a, {}, nullptr);  // validate the attached product word before exporting it
-            (void)export_env(kProductProfileEnv, value.c_str(), 1);
-            continue;
-        }
+        if (a.starts_with("--profile=")) continue;
+        // TURBO weight toggle: the CLI value wins over an inherited variable (CLI > environment).
         if (a == profile::turbo::kWeightsOption || a == profile::turbo::kBitsOption || a == profile::turbo::kPackOption) {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             const auto key = a == profile::turbo::kWeightsOption ? profile::turbo::kWeightsEnv :

@@ -274,5 +274,10 @@ inline constexpr const char* kImplicitProductProfile = "fast";
 // names none (no '--profile' token, no inherited STRIX_MM_PRODUCT_PROFILE) and asks for no exact reference
 // (--baseline, STRIX_MM_BASELINE, STRIX_BASELINE, STRIX_MM_PREFILL_IDENTITY=fp32). Returns whether it exported.
 bool apply_implicit_profile(const std::string& app, int argc, char** argv);
+// App entry, before ANY resolver reads the environment (rank: before the layer-cut arguments, whose pair identity runs
+// prefill_policy()): exports the CLI words every resolver reads, '--profile NAME' / '--profile=NAME' (the CLI value
+// wins over an inherited STRIX_MM_PRODUCT_PROFILE) and '--baseline'. print_or_apply() calls it too (idempotent), so the
+// words reach the same values on every path. Returns whether it exported a product profile word.
+bool export_cli_words(int argc, char** argv);
 
 }  // namespace strix::minimax::defaults

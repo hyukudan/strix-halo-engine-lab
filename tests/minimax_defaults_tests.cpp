@@ -1675,6 +1675,102 @@ static void test_rotated_w4a4() {
     }
 }
 
+// An explicit STRIX_MM_PF_MSA_FLASH_LAYERS is an explicit request for the flash member on an I4 base (w4a4, fast_i4);
+// without it the EXL3-only admission still declines it; the other bundle members keep their admission.
+static void test_w4a4_explicit_flash_layers() {
+    const auto declined_flash = [](const md::PrefillPolicy& p) {
+        for (const auto& d : p.declines)
+            if (d.lever == "msa_flash") return true;
+        return false;
+    };
+    for (const auto* tier : {"fast", "turbo"}) {
+        EnvMap base{{md::kProductProfileEnv, tier}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"}};
+        auto asked = base;
+        asked["STRIX_MM_PF_MSA_FLASH_LAYERS"] = "0-59";
+        const auto p = md::prefill_policy(lookup(asked));
+        check(p.rotated_w4a4 && p.msa_flash == 1 && p.msa_flash_requested == 1 && p.msa_flash_layers == "0-59" && !declined_flash(p),
+              std::string(tier) + ": explicit flash layers admit msa_flash on rotated W4A4");
+        check(p.policies.find("msa-flash") != std::string::npos &&
+                  md::prefill_identity(lookup(asked)).find("msa-flash") != std::string::npos &&
+                  md::prefill_identity(lookup(asked)) != md::prefill_identity(lookup(base)),
+              std::string(tier) + ": the admitted flash member enters the policies and the cache identity");
+        if (std::string_view(tier) == "fast") {
+            // Negative control: the same request without the layers keeps the EXL3-only decline.
+            const auto q = md::prefill_policy(lookup(base));
+            check(q.msa_flash == 0 && declined_flash(q) && q.note.find("w4a4") != std::string::npos,
+                  "fast: W4A4 without explicit flash layers keeps the decline");
+            check(!p.router_wmma, "fast: explicit flash layers admit only the flash member");
+        }
+    }
+    {   // fast_i4 base: the same explicit request is admitted.
+        EnvMap i4{{md::kProductProfileEnv, "fast"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}, {"STRIX_MM_PF_MSA_FLASH_LAYERS", "40-59"}};
+        const auto p = md::prefill_policy(lookup(i4));
+        check(p.fast_i4 && p.msa_flash == 1 && p.msa_flash_layers == "40-59", "fast_i4: explicit flash layers admit msa_flash");
+    }
+    {   // No bundle (exact, or the bundle switch off): explicit layers alone never turn the member on.
+        EnvMap exact{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_PF_MSA_FLASH_LAYERS", "0-59"}};
+        check(md::prefill_policy(lookup(exact)).msa_flash == 0, "exact: flash layers alone keep msa_flash off");
+        EnvMap off{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"},
+                   {"STRIX_MM_PF_MSA_FLASH_LAYERS", "0-59"}};
+        check(md::prefill_policy(lookup(off)).msa_flash == 0, "bundle switch 0: flash layers alone keep msa_flash off");
+    }
+}
+
+// Last group: changes the process environment. export_cli_words() makes '--profile fast' visible to every resolver
+// before the rank's layer-cut arguments run prefill_policy() (w4a4 used to be refused there without the variable).
+static void test_export_cli_words() {
+    const char* keys[] = {md::kProductProfileEnv, md::kBaselineEnv, "STRIX_SESSION_CACHE", "STRIX_MOE_EXPERT_GEMM"};
+    EnvMap saved;
+    for (const char* key : keys) {
+        if (const char* value = std::getenv(key)) saved.emplace(key, value);
+        (void)::unsetenv(key);
+    }
+    const auto words = [](std::vector<std::string> args) {
+        args.insert(args.begin(), "strix-minimax-rank");
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return md::export_cli_words(static_cast<int>(argv.size()), argv.data());
+    };
+    const md::Lookup process = [](const char* k) -> const char* {
+        const char* v = std::getenv(k);
+        return v != nullptr && *v != '\0' ? v : nullptr;
+    };
+    (void)::setenv("STRIX_MOE_EXPERT_GEMM", "w4a4", 1);
+    {   // Negative control: no word exported -> the w4a4 tier check refuses (the old ordering).
+        bool refused = false;
+        try { (void)md::prefill_policy(process); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "w4a4 without a visible profile word is refused");
+    }
+    for (const std::vector<std::string>& args : {std::vector<std::string>{"M", "0", "usb4-auto", "O", "--profile", "fast"},
+                                                 std::vector<std::string>{"M", "0", "usb4-auto", "O", "--profile=fast"}}) {
+        check(words(args) && std::getenv(md::kProductProfileEnv) != nullptr &&
+                  std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              "export_cli_words exports the product word");
+        bool ok = true;
+        try { ok = md::prefill_policy(process).rotated_w4a4; } catch (const std::exception&) { ok = false; }
+        check(ok, "w4a4 resolves after export_cli_words with --profile fast alone");
+        (void)::unsetenv(md::kProductProfileEnv);
+    }
+    (void)::setenv(md::kProductProfileEnv, "exact", 1);
+    check(words({"M", "--profile", "fast"}) && std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+          "the CLI word wins over an inherited product word");
+    (void)::unsetenv(md::kProductProfileEnv);
+    check(!words({"M", "--profile", "s:prompt.u32:8"}) && std::getenv(md::kProductProfileEnv) == nullptr,
+          "the old timing spelling exports no product word");
+    check(!words({"M", "--baseline"}) && std::getenv(md::kBaselineEnv) != nullptr && std::string(std::getenv(md::kBaselineEnv)) == "1",
+          "--baseline is exported at entry");
+    {
+        bool refused = false;
+        (void)::setenv(md::kProductProfileEnv, "fast", 1);
+        try { (void)md::prefill_policy(process); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "w4a4 with --baseline is still refused");
+    }
+    for (const char* key : keys) {
+        (void)::unsetenv(key);
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1710,6 +1806,8 @@ int main(int argc, char** argv) {
         test_router_wmma();
         test_turbo_product_profile();
         test_unbound_levers();
+        test_w4a4_explicit_flash_layers();
+        test_export_cli_words();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;
