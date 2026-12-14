@@ -2,16 +2,17 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
-//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6                      (one command, any family)
-//       [--family generic|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6                (one command, any family)
+//       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
 //       [--no-factor-cache] [--threads N] [--jobs N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
-// --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes the routed expert banks 4-bit
-// and the dense projections and the vocabulary head 6-bit, 6 or 4 code every matrix at that width. --family names the
+// --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
+// 325+6 codes routed expert banks rot-lut325 (3.25-bit), and both keep dense projections and the vocabulary head
+// 6-bit; 6 or 4 code every matrix at that width. --family names the
 // tensor naming map (the family's own, so the pack names what that family's binding admits; generic: the common GGUF
 // and safetensors layer names). Without --out the pack is written as <checkpoint stem>.rotlut-pack beside the
 // checkpoint, where an engine's sibling discovery finds it (strix/weight/rot_lut_family.hpp). --print-plan writes
@@ -54,8 +55,11 @@
 // pack bytes are the same for any --threads and --jobs (the coder's result never depends on its thread count).
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
+#include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "hy4/hy4_rot_lut.hpp"
 #include "inkling2/inkling2_mini_multipliers.hpp"
+#include "minimax/engine/mm_hybrid_rot_lut.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/qwen_rot_lut.hpp"
 #include "strix/weight/pack_source.hpp"
@@ -122,8 +126,7 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|6|4 [--family generic|hy4|inkling2-mini|ernie|qwen] "
-    "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
     "[--jobs N] [--report TSV]\n"
@@ -165,7 +168,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes 4+6, 325+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -289,8 +292,28 @@ std::string json(std::string_view s) {
 // The tensor naming map of --family over an open checkpoint (the family's own classifier, never a copy of it).
 rl::family::Classifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
     using strix::profile::Name;
+    const auto stage_of_hybrid_role = [](strix::weight::hybrid_rot_lut::Role role) -> std::optional<rl::family::Stage> {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        if (role == hy::Role::head) return rl::family::Stage::head;
+        if (role == hy::Role::routed_expert) return rl::family::Stage::moe;
+        if (role == hy::Role::dense || role == hy::Role::shared_expert || role == hy::Role::drafter)
+            return rl::family::Stage::dense;
+        return std::nullopt;
+    };
     if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
     if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
+    if (family == "glm")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::glm::hybrid_rot_lut::classify(tensor).role);
+        };
+    if (family == "minimax")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
+        };
+    if (family == "deepseek41")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
+        };
     if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
     if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
     if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
@@ -306,7 +329,7 @@ rl::family::Classifier classifier_of(const std::string& family, const wei::PackC
             if (site->site == rl::Site::head) return rl::family::Stage::head;
             return rl::routed(site->site) ? rl::family::Stage::moe : rl::family::Stage::dense;
         };
-    usage("unknown --family " + family + " (generic, hy4, inkling2-mini, ernie, qwen)");
+    usage("unknown --family " + family + " (generic, glm, minimax, deepseek41, hy4, inkling2-mini, ernie, qwen)");
 }
 
 std::vector<PlanLine> generate_plan(const Job& job, const wei::PackCheckpoint& checkpoint) {
