@@ -21,15 +21,15 @@ constexpr Words table(const std::array<std::int8_t, 16>& levels) {
 }
 inline constexpr auto kXTable = table(rl::kX);
 inline constexpr auto kYTable = table(rl::kY);
-// The signed levels of the integer walk, sixteen bytes in two words.
-struct Bytes16 { unsigned long long lo, hi; };
-constexpr Bytes16 signed_table(const std::array<std::int8_t, 16>& levels) {
-    Bytes16 t{};
-    for (unsigned i = 0; i < 8; ++i) {
-        t.lo |= static_cast<unsigned long long>(static_cast<std::uint8_t>(levels[i])) << (8 * i);
-        t.hi |= static_cast<unsigned long long>(static_cast<std::uint8_t>(levels[8 + i])) << (8 * i);
-    }
-    return t;
+// The signed levels of the integer walk, sixteen bytes packed into four words for __byte_perm.
+constexpr Words signed_table(const std::array<std::int8_t, 16>& levels) {
+    const auto word = [&](unsigned base) {
+        unsigned value = 0;
+        for (unsigned j = 0; j < 4; ++j)
+            value |= static_cast<unsigned>(static_cast<std::uint8_t>(levels[base + j])) << (8 * j);
+        return value;
+    };
+    return {word(0), word(4), word(8), word(12)};
 }
 inline constexpr auto kXLevels = signed_table(rl::kX);
 inline constexpr auto kYLevels = signed_table(rl::kY);
@@ -69,23 +69,21 @@ struct Warp32Of {
                            __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 16U) & 15U), 16) * scale,
                            __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 24U) & 15U), 16) * scale);
     }
-    // Four nibbles, one per byte, to their four signed level bytes.
+    // Four nibbles, one per byte, to their four signed level bytes via __byte_perm / prmt.b32.
     template <bool Y>
     __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
-        constexpr auto t = Y ? Tables::y_levels : Tables::x_levels;
-        unsigned out = 0;
-        #pragma unroll
-        for (unsigned j = 0; j < 32; j += 8) {
-            const unsigned n = (nibbles >> j) & 15U;
-            out |= static_cast<unsigned>(((n & 8U ? t.hi : t.lo) >> (8U * (n & 7U))) & 255U) << j;
-        }
-        return out;
+        constexpr Words t = Y ? Tables::y_levels : Tables::x_levels;
+        // Keeping bit 3 clear lets ptxas skip the 0x7777 mask on prmt and CSE sel across X/Y in rot-lut275.
+        const unsigned lo3 = nibbles & 0x07070707U;
+        const unsigned sel = __byte_perm(lo3 | (lo3 >> 4U), 0U, 0x4420U);
+        unsigned lo = 0, hi = 0, mask = 0;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(t.a), "r"(t.b), "r"(sel));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(t.c), "r"(t.d), "r"(sel));
+        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(nibbles << 4U));
+        return (hi & mask) | (lo & ~mask);
     }
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
-        #pragma unroll
-        for (unsigned j = 0; j < 32; j += 8)
-            sum += static_cast<int>(static_cast<signed char>(levels >> j)) * static_cast<int>(static_cast<signed char>(codes >> j));
-        return sum;
+        return __dp4a(static_cast<int>(levels), static_cast<int>(codes), sum);
     }
 };
 using Warp32 = Warp32Of<Tables325>;
