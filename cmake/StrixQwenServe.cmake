@@ -10,7 +10,7 @@
 function(strix_add_qwen_cli_options target)
     add_library(${target} STATIC EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/apps/hip_decode_options.cpp")
     target_compile_definitions(${target} PRIVATE ${ARGN})
-    target_link_libraries(${target} PRIVATE strix_core)
+    target_link_libraries(${target} PRIVATE strix_core strix_qwen_model_description)
     strix_target_warnings(${target})
 endfunction()
 

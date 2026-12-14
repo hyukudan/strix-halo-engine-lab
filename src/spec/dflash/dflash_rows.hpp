@@ -9,6 +9,7 @@
 #include "dflash_math.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
+#include "strix/core/row_index.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/round_frontier.hpp"
@@ -54,13 +55,32 @@ struct WidenGraphTaps {
     unsigned* failure;
     [[nodiscard]] static STRIX_DFLASH_HD float value(const exec::DraftGraphInput& input, unsigned width,
                                                       std::size_t i) {
-        return i / width < input.tap_rows
-            ? row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]) : 0.0F;
+        const auto row = i / width;
+        if (row >= input.tap_rows) return 0.0F;
+        return row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]);
     }
 
-    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+    STRIX_DFLASH_HD void clear(std::size_t i) const {
         if (i == 0U && input->clear_failure) *failure = 0U;
+    }
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        clear(i);
         output[i] = value(*input, width, i);
+    }
+};
+
+struct WidenRingGraphTaps : WidenGraphTaps {
+    unsigned mask;
+    core::rows::RowIndex32 index;
+    WidenRingGraphTaps(WidenGraphTaps base, unsigned slot_mask, std::size_t elements)
+        : WidenGraphTaps(base), mask(slot_mask), index(base.width, elements) {}
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        clear(i);
+        const auto [row, column] = index(static_cast<std::uint32_t>(i));
+        // Only the source address wraps. Rotary, KV and graph publication keep the absolute tap_begin.
+        const auto slot = (input->tap_begin + row) & mask;
+        output[i] = row < input->tap_rows
+            ? row_ops::decode_bf16(input->taps[std::size_t{slot} * width + column]) : 0.0F;
     }
 };
 

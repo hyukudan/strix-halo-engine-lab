@@ -1,9 +1,10 @@
 # Block drafter levers
 
-The resident block drafter (`src/spec/dflash/dflash_resident.hpp`) reads four levers. They are rows of
-`profile::drafter::kLevers` (`include/strix/profile/drafter.hpp`) and resolve through the shared profile resolver over the
-entry point's lookup. All four are off by default on every tier. An explicit `1` that the tier, the backend or a sibling
-lever does not allow is refused at startup. It is never switched off silently.
+The resident block drafter and its post-mix adapter use `profile::drafter::kLevers`
+(`include/strix/profile/drafter.hpp`). CLI and HTTP resolve the switches from the same table.
+The table defaults to off on every tier. A model can supply the shortlist default described below.
+Incompatible head and attention requests are refused at startup. The post-mix receipt records the
+requested and effective schedules.
 
 | Switch | Lever | Class | Runs under | Identity of `1` | Pending |
 |---|---|---|---|---|---|
@@ -11,6 +12,50 @@ lever does not allow is refused at startup. It is never switched off silently.
 | `STRIX_DFLASH_SPLIT_HALF` | `draft.split-half` | bit-changing (schedule of `draft.split-kv-window`) | TURBO, HIP, with `STRIX_DRAFT_SPLITKV_WINDOW=1` | `split-kv-window-wmma@1+half-tiles@1` | device fixture (half-tile records == stored 16-row records), ISA reading of the G = 8 program |
 | `STRIX_DFLASH_SHORTLIST_HEAD` | `draft.shortlist-head` | bit-changing | FAST / TURBO, HIP | `shortlist-head-fma8-reference@1` | acceptance receipt against the full head; binding to the shared LM-head family |
 | `STRIX_DFLASH_RAGGED_HEAD` | `draft.ragged-head` | EXACT schedule | every tier and backend | `v1` (incumbent) | timing receipt |
+| `STRIX_DFLASH_TAP_RING` | `draft.tap-ring` | EXACT candidate | post-mix, finite window | `post-mix-tap-ring@1` | tap, proposal and target identity across wrap |
+| `STRIX_DFLASH_TAP_BATCH` | `draft.tap-batch` | EXACT candidate | post-mix, multiple rows in a step | `post-mix-tap-batch@1` | padded and compact copies, end-to-end timing |
+| `STRIX_DFLASH_TAP_TAIL` | `draft.tap-tail` | EXACT candidate | post-mix, known prompt with a finite window | `post-mix-tap-tail@1` | long, short and restored requests on one lane |
+| `STRIX_DFLASH_SURVIVAL_FEEDBACK` | `draft.survival-feedback` | EXACT schedule candidate | adaptive greedy block verification with width cuts | `draft-survival-feedback@1` | target identity and timing by acceptance regime |
+
+## Post-mix storage, copies and draft width
+
+Set one switch to `1` before startup. Unset it or set it to `0` to restore that schedule.
+See the [same-build A/B procedure](../../../tools/bench/post_mix_ab.md) for admission, identity and timing checks.
+`--baseline` suppresses all four. The model's existing draft route and profile restrictions still apply.
+The schedules remain experimental pending same-build device checks. None changes the target's arithmetic.
+
+* **Tap ring.** Allocate the next power of two covering the preceding context window and a full draft
+  block when it saves storage. Otherwise keep the flat allocation. Logical positions, rotary indices and
+  committed frontiers stay absolute. A speculative overwrite retires the old position even on rejection.
+  A restart invalidates old taps. Missing history after restore delays drafting until the window is complete.
+  `taps.ring` is the physical slot count, or zero for flat storage. `taps.positions` is the logical capacity
+  and `taps.bytes` covers only the raw tap plane.
+* **Step-local copies.** Resolve every row and coalesce runs with a common pitch, producer, allocation
+  generation, layer and element type. Flush before the target reuses its step storage. Discontinuities
+  split runs. Compare `taps.rows` with `taps.launches` and check `taps.pitched` for padded allocations.
+  A serial producer can have equal row and launch counts with this switch enabled.
+  The ring and batch copies and the ring graph reader use a shared integer
+  [row index](../../../include/strix/core/row_index.hpp). The host computes an exact division plan
+  once per launch. A high-word product and at most one remainder correction recover the local
+  coordinates. Runs split before the element count exceeds 32 bits. Wider graph shapes stay eager.
+  A power-of-two mask wraps only the physical slot. Source pitches and address arithmetic retain
+  their full width.
+* **Prompt tail.** The server receives a new prompt length at admission. Keep position zero as a sequence
+  marker and skip rows before the first draft's window. On a long prompt, even the row-context lookups
+  of an early tile can be skipped after inspecting its first row. CLI already limits copies to that suffix.
+  Prefix restoration does not supply missing tap data. Check `taps.tail` and `taps.rows` over a cold request,
+  a warm request and a shorter unrelated request.
+* **Survival feedback.** Start each request with the existing logistic forecast. At each draft depth compare
+  the decayed odds of observed matches with the odds predicted on those same trials, adding one hit and
+  one miss to both. Multiply the next forecast's odds by the ratio. The proposal cut and the launch planner
+  use the same forecast. Only leading matches and the first observed rejection count. Unverified tails,
+  foreign proposals and the new anchor of a carried pass supply no evidence. The `survival_feedback`
+  receipt reports `reached` trials, `accepted` matches, and sums of squared errors before and after the
+  correction. Divide each sum by `reached` only when positive. A lower error alone establishes no speed gain.
+  `by_depth` contains the same evidence at each observed one-based draft depth. The `prior_sum` and
+  `forecast_sum` fields sum the conditional predictions on those rows. `adjusted` counts predictions
+  changed by feedback. A carried window keeps the original pass's depth. Missing depths have no trials.
+  The counters cover the lifetime of the owner, while every new request starts with fresh calibration.
 
 ## `STRIX_DFLASH_SPLIT_HALF`
 

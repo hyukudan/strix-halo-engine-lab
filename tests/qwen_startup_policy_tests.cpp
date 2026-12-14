@@ -18,6 +18,61 @@ int main() try {
         return initialize_prefill_config({options, env});
     };
     {
+        const auto snapshot = [](const char* value) {
+            return requested_prefill_environment([=](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_PROMPT_TILE_MAX" ? value : nullptr;
+            });
+        };
+        for (const auto* off : {"", "0", "00"})
+            check(snapshot(off).empty(), "tile cap off preserves the previous environment");
+        for (const auto* bad : {"-1", "4", "8192K"}) {
+            bool refused = false;
+            try { (void)snapshot(bad); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "invalid tile cap refused at startup");
+        }
+        auto env = snapshot("2048");
+        env["STRIX_QPF2K_T16K_SINGLE_PASS"] = "1";
+        auto options = plain;
+        const auto route = resolve_prompt_route(options, env, {}, PromptRouteShape{11000U});
+        check(route.primary_rows == 2048U && !route.t16k_single_pass && !route.t16k_policy_source,
+              "cap removes the wider owner and its single-pass exemption");
+        env["STRIX_QPF2K_DEFAULTS"] = "0";
+        check(resolve_prompt_route(options, env, {}, PromptRouteShape{11000U}).primary_rows == 8192U,
+              "organization defaults off suppresses the cap");
+        env.erase("STRIX_QPF2K_DEFAULTS");
+        options.baseline = true;
+        check(resolve_prompt_route(options, env, {}, PromptRouteShape{11000U}).primary_rows == 8192U,
+              "baseline suppresses the cap");
+    }
+    {
+        Environment requested{{"STRIX_DFLASH_TAP_RING", "1"}, {"STRIX_DFLASH_TAP_BATCH", "0"},
+                              {"STRIX_DFLASH_TAP_TAIL", "1"}, {"STRIX_DFLASH_SURVIVAL_FEEDBACK", "1"},
+                              {"STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT", "1"}, {"STRIX_PREFIX_CACHE_REPLAY_TAIL", "64"}};
+        const auto snapshot = requested_prefill_environment([&](const char* key) -> const char* {
+            const auto it = requested.find(key);
+            return it == requested.end() ? nullptr : it->second.c_str();
+        });
+        auto options = plain;
+        options.http_serve = true;
+        options.dflash_directory = "drafter";
+        const auto json = serve::parse_json(effective_config_json(resolve(options, snapshot)));
+        const auto* draft = json.find("dflash_schedule_requests");
+        check(draft && draft->find("tap_ring")->as_bool() && draft->find("tap_tail")->as_bool() &&
+              !draft->find("tap_batch")->as_bool() && draft->find("survival_feedback")->as_bool() &&
+              draft->find("admission")->as_string() == "runtime-admission-required", "schedule inspection");
+        const auto* prefix = json.find("prefix_cache");
+        check(prefix && prefix->find("replay_tail_requested")->as_string() == "64" &&
+              prefix->find("replay_admission")->as_string() == "runtime-admission-required", "replay inspection");
+        const auto no_budget = serve::parse_json(effective_config_json(resolve(options, {{"STRIX_PREFIX_CACHE_REPLAY_TAIL", "64"}})));
+        check(no_budget.find("prefix_cache")->find("replay_admission")->as_string() == "no-intermediate-budget",
+              "suffix replay requires an intermediate budget");
+        options.baseline = true;
+        check(serve::parse_json(effective_config_json(resolve(options, snapshot))).find("dflash_schedule_requests")
+              ->find("admission")->as_string() == "baseline", "baseline suppresses draft schedules");
+        check(!serve::parse_json(effective_config_json(resolve(plain))).find("dflash_schedule_requests"),
+              "unrequested drafter changed inspection");
+    }
+    {
         namespace pr = qwen::profile;
         const auto lookup = [](const char*) -> const char* { return nullptr; };
         const auto fast = pr::resolve(pr::Name::fast, {{},lookup,false});

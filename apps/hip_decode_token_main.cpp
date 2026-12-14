@@ -1287,7 +1287,8 @@ static int run_decode_entry(
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
-            "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
+            "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"
@@ -1472,7 +1473,7 @@ static int run_decode_entry(
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
-        auto described_model = strix::qwen_description::resolve_described_model(weights);
+        auto described_model = strix::qwen_description::resolve_described_model(weights, options.native_positions);
         strix::decode_cli::bind_moe_expansion(options, described_model);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1594,7 +1595,7 @@ static int run_decode_entry(
     const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
-    auto model = strix::qwen_description::resolve_described_model(info);
+    auto model = strix::qwen_description::resolve_described_model(info, options.native_positions);
     strix::decode_cli::bind_moe_expansion(options, model);
     if (options.product_profile.moe_expansion.active() && (coop_rank || target_input_export || strix::qwen_pp::pipe_enabled()))
         throw std::invalid_argument("--moe-topk excludes cooperative execution, target export and paired prefill");

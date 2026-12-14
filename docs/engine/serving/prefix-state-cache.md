@@ -161,6 +161,22 @@ Diagnostics: `STRIX_PREFIX_CACHE_LOOKUP=0` captures without ever restoring (ever
 The receipt gains `prefix_state_cache` (serial route: identity, geometry, main request, follow-ups,
 store counters) or `mtp_tiled_prompt.prefix_cache` (MTP route).
 
+### Bounded replay after a suffix rewrite
+
+`STRIX_PREFIX_CACHE_REPLAY_TAIL=N` is an opt-in startup hint for a client that may replace up to `N`
+trailing tokens. It requires a positive intermediate checkpoint budget
+(`STRIX_PREFIX_CACHE_INTERMEDIATE_LIMIT`, or `--prefix-cache-intermediate-limit` on the serve launcher).
+The default `0` restores the existing selection. An unset budget still uses the full grid and a zero
+budget still keeps required marks only. This hint never enables a cache or increases its memory budget.
+
+With `n` prompt tokens and `N > 0`, prefer the deepest eligible capture point at or below `n - N`.
+When the checkpoint also matches the token at that point, stay strictly below it. Snap verified
+message seams back by the same rule. Try at most as many partial history renders as the intermediate budget
+and skip media prompts. Keep the existing root, joiner and final points. The existing ladder fills
+unused slots. The HIP owner can select only certified full prompt blocks. The CUDA owner keeps the
+same chunk stops and publishes a subset. Restore still validates the original identity, token prefix
+and boundary token. Compare restored tokens and cold publication cost at the same capacity before use.
+
 ## What a checkpoint holds
 
 A checkpoint at block boundary P = kÂ·T is the session state after the first P prompt tokens:

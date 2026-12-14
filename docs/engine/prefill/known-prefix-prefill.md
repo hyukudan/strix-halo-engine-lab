@@ -8,6 +8,27 @@ The entire T-row striped arena is reserved before its allocation. Execution is s
 
 The old `--known-prefix-rows 2|4|8` selector and all defaults remain unchanged. T cannot be combined with that explicit selector or prompt lookup. Output policy remains explicit: all-rows is the default, terminal-row is optional, and state-only is permitted only with zero generated tokens. No padding tokens or invented terminal prediction are used.
 
+## Bound the automatic tile
+
+`STRIX_PROMPT_TILE_MAX` sets a ceiling, in rows, on automatic CLI and HTTP prefill tiles.
+For example, `STRIX_PROMPT_TILE_MAX=8192` keeps the ordinary load-time fit checks while
+excluding larger primary and measured candidates. A limit of 3000 permits the existing T2048
+owner and smaller fallbacks. A limit of 16384 still needs an eligible shape to select T16384.
+The limit never forces a larger tile, changes the context request or supplies a memory budget.
+An explicit `--known-prefix-prefill-rows` still uses its manual contract.
+
+The shared planner ranks measured trials against the permitted incumbent at the same prompt shape.
+Ties keep the incumbent. The admitted tile can be smaller if memory or the slot reservation requires
+it. Check `prompt_tile_limit` (policy `prompt-tile-max@1`), `T` and the fallback or serving notice
+in `--print-effective-config`. The limit constrains the primary owner. A kernel inside a tile may
+use a different row count. The arithmetic policy stays fixed.
+
+Unset the variable or set it to `0` to restore normal admission. Positive values below the smallest
+supported tile (16), non-decimal values and overflow are refused. `--baseline` and
+`STRIX_QPF2K_DEFAULTS=0` suppress the automatic policy. YaRN does not admit a nonzero ceiling.
+This is an experimental schedule. Verify all IDs, logits and state under the selected profile
+before comparing complete-workload medians. A lower ceiling alone establishes no performance claim.
+
 ## Measure and select single-device HIP call sizes
 
 Sweep 1024, 2048, 4096, 8192, 16384 and 32768 rows per call with the explicit tile control. Use the same model, profile, prefill options, device and output policy. At each prompt length, record the median time for the complete prefill, including the tail. Compare outputs and state before using a measurement. T32768 remains experimental pending native qualification.

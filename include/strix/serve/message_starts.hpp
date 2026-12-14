@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace strix::serve {
 
@@ -17,6 +18,24 @@ struct MessageStartIdentity {
     std::string_view cache_salt;
     bool operator==(const MessageStartIdentity&) const = default;
 };
+
+// Inspect partial renderings newest first. In the guarded mode cap attempts as well as results, since a
+// template may never produce a valid seam. Only the mark planner may round a verified seam to a capture point.
+template <class Previous>
+[[nodiscard]] std::vector<std::uint32_t> verified_message_starts(
+    std::size_t messages, std::uint64_t limit, std::uint32_t block, bool guarded, Previous&& previous) {
+    std::vector<std::uint32_t> cuts;
+    if (!block) return cuts;
+    auto attempts = limit;
+    while (messages > 1U && cuts.size() < limit && (!guarded || attempts)) {
+        --messages;
+        if (guarded) --attempts;
+        const auto cut = previous();
+        if (cut && (guarded || *cut % block == 0U) && (cuts.empty() || *cut < cuts.back())) cuts.push_back(*cut);
+    }
+    std::reverse(cuts.begin(), cuts.end());
+    return cuts;
+}
 
 // `head` is the same template rendered with only the messages before the
 // candidate and with its generation suffix disabled. Prove the byte seam and

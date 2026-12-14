@@ -46,6 +46,10 @@ void assert_matches(const ModelContract& baked, const model_description::ModelDe
 // a foreign file exactly as before). Admission of a non-Flash-Next contract is a separate, opt-in step
 // (admit_described_qwen_contract).
 [[nodiscard]] ModelContract resolve_gguf_contract(const gguf::FileInfo& file);
+// For requests beyond the default native extent, require positive checkpoint
+// evidence for the selected geometry and its unscaled positional contract.
+// The header can corroborate a described limit, never raise it.
+[[nodiscard]] std::uint64_t verified_native_positions(const gguf::FileInfo& file);
 inline void validate_file(const ModelContract& baked, const std::string& description_path, const gguf::FileInfo& weights) {
     assert_matches(baked, model_description::load(description_path));
     (void)assert_gguf_matches(baked, weights);

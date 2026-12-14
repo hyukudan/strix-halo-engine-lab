@@ -44,8 +44,13 @@ inline std::optional<model_description::ModelDescription> refuse_unless_describe
 // The run's contract from the GGUF header: Flash Next unless the header names another described contract, which
 // is admitted by the HIP default list (qwen4-35b-a3b) or through STRIX_QWEN_DESCRIBED_MODELS. A non-default
 // contract, or any run with the switch set, prints one startup receipt line on stderr.
-inline strix::ModelContract resolve_described_model(const strix::gguf::FileInfo& info) {
+inline strix::ModelContract resolve_described_model(const strix::gguf::FileInfo& info,
+    std::uint64_t native_positions = RotaryDescriptor::original_max) {
     auto model = resolve_gguf_contract(info);
+    // Recheck the execution header even if the optional description audit is
+    // disabled. A different file cannot inherit a larger preflight extent.
+    if (native_positions > RotaryDescriptor::original_max && verified_native_positions(info) != native_positions)
+        throw std::invalid_argument("native rotary context differs from the preflight checkpoint");
     const char* admitted = strix::envcfg::lookup_unrecorded("STRIX_QWEN_DESCRIBED_MODELS");
     if (const auto refusal = strix::admit_described_qwen_contract(model, admitted); !refusal.empty())
         throw std::invalid_argument(refusal);
