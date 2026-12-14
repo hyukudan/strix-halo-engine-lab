@@ -347,6 +347,145 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     return f;
 }
 
+// Fast verified inverse factor via Reverse-Cholesky + deterministic 32-probe Rademacher check:
+//   P H P = L~ L~^T  (one lower Cholesky, K^3/6 MACs)
+//   U = P L~^-1 P    (one lower triangular inversion, K^3/6 MACs; U upper, U^T U = H^-1)
+//   max_{r < 32, i < K} |(U^T (U (H z_r)) - z_r)_i| < bound  (O(K^2) Freivalds check, deterministic SplitMix64 probes)
+// Total work is K^3/3 MACs + O(K^2) vs ~5/3 K^3 MACs in verified_inverse_factor (~5x-8x faster at K = 5120).
+// Mathematically identical to verified_inverse_factor (unique SPD Cholesky factor U); differs only by ~1e-13 FP64
+// rounding and stays bitwise deterministic across thread counts and ISAs (contraction off).
+inline Factor verified_inverse_factor_reverse(std::vector<double> h, std::size_t k, double damp = kDefaultDamp, unsigned threads = 1U,
+                                              double bound = kIdentityBound) {
+    if (k == 0U || h.size() != k * k) throw std::invalid_argument("rot-lut calib: moments must be K x K");
+    Factor f;
+    f.k = k;
+    f.dead.assign(k, 0U);
+    double live_sum = 0.0;
+    std::size_t live = 0;
+    for (std::size_t i = 0; i < k; ++i) {
+        if (h[i * k + i] == 0.0) {
+            f.dead[i] = 1U;
+        } else {
+            live_sum += h[i * k + i];
+            ++live;
+        }
+    }
+    parallel_for(k, threads, [&](std::size_t i) {
+        for (std::size_t j = 0; j < i; ++j) h[j * k + i] = h[i * k + j];
+    });
+    const double mean = live != 0U ? live_sum / static_cast<double>(live) : 1.0;
+    for (std::size_t i = 0; i < k; ++i) {
+        if (f.dead[i]) h[i * k + i] = mean;
+        h[i * k + i] += damp * mean;
+    }
+    f.h = std::move(h);
+    // Reverse order: hr(i, j) = H(k - 1 - i, k - 1 - j) for lower triangle j <= i.
+    std::vector<double> hr(k * k, 0.0);
+    parallel_for(k, threads, [&](std::size_t i) {
+        const double* src = f.h.data() + (k - 1U - i) * k;
+        double* dst = hr.data() + i * k;
+        for (std::size_t j = 0; j <= i; ++j) dst[j] = src[k - 1U - j];
+    });
+    core::gptq::cholesky_lower(hr, k, threads);  // P H P = L~ L~^T
+    // Forward substitution: column c of L~^-1 (rows >= c), contiguous, four columns per task.
+    std::vector<double> li(k * k, 0.0);
+    parallel_for((k + 3U) / 4U, threads, [&](std::size_t task) {
+        const std::size_t c0 = task * 4U, n = std::min<std::size_t>(4U, k - c0);
+        double* y[4] = {};
+        for (std::size_t m = 0; m < n; ++m) {
+            y[m] = li.data() + (c0 + m) * k;
+            y[m][c0 + m] = 1.0 / hr[(c0 + m) * k + c0 + m];
+        }
+        for (std::size_t i = c0 + 1U; i < k; ++i) {
+            const double* row = hr.data() + i * k;
+            const std::size_t above = std::min(n, i - c0);
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            const std::size_t joint = c0 + above - 1U;
+            for (std::size_t p = c0; p < joint; ++p)
+                for (std::size_t m = 0; m <= p - c0; ++m) acc[m] += row[p] * y[m][p];
+            if (above == 4U) {
+                double a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+                for (std::size_t p = joint; p < i; ++p) {
+                    const double r = row[p];
+                    a0 += r * y[0][p];
+                    a1 += r * y[1][p];
+                    a2 += r * y[2][p];
+                    a3 += r * y[3][p];
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+                acc[3] = a3;
+            } else {
+                for (std::size_t p = joint; p < i; ++p)
+                    for (std::size_t m = 0; m < above; ++m) acc[m] += row[p] * y[m][p];
+            }
+            for (std::size_t m = 0; m < above; ++m) y[m][i] = -acc[m] / row[i];
+        }
+    });
+    std::vector<double>().swap(hr);
+    // U = P L~^-1 P (upper triangular): U[i][j] = L~^-1[k - 1 - i][k - 1 - j] = li[(k - 1 - j) * k + (k - 1 - i)] for j >= i.
+    f.u.assign(k * k, 0.0);
+    parallel_for(k, threads, [&](std::size_t i) {
+        double* ui = f.u.data() + i * k;
+        const std::size_t ri = k - 1U - i;
+        for (std::size_t j = i; j < k; ++j) ui[j] = li[(k - 1U - j) * k + ri];
+    });
+    std::vector<double>().swap(li);
+    // Deterministic 32-probe Rademacher verification of U^T (U (H Z)) - Z in O(K^2):
+    // Z, W, Y, V are k x 32 row-major, so H and U are each streamed once across all 32 probes.
+    constexpr std::size_t kProbes = 32U;
+    std::vector<double> z(k * kProbes), w(k * kProbes, 0.0), y(k * kProbes, 0.0);
+    std::uint64_t state = 0x517cc1b727220a95ULL ^ static_cast<std::uint64_t>(k);
+    for (std::size_t i = 0; i < k; ++i) {
+        std::uint64_t x = (state += 0x9e3779b97f4a7c15ULL);
+        x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+        x ^= x >> 31U;
+        for (std::size_t r = 0; r < kProbes; ++r) z[i * kProbes + r] = ((x >> r) & 1ULL) ? 1.0 : -1.0;
+    }
+    // W = H Z
+    parallel_for(k, threads, [&](std::size_t i) {
+        const double* hi = f.h.data() + i * k;
+        double* wi = w.data() + i * kProbes;
+        for (std::size_t j = 0; j < k; ++j) detail::axpy(hi[j], z.data() + j * kProbes, wi, kProbes);
+    });
+    // Y = U W (U upper)
+    parallel_for(k, threads, [&](std::size_t p) {
+        const double* up = f.u.data() + p * k;
+        double* yp = y.data() + p * kProbes;
+        for (std::size_t q = p; q < k; ++q) detail::axpy(up[q], w.data() + q * kProbes, yp, kProbes);
+    });
+    // V = U^T Y and max |V - Z| (V[i] = sum_{p <= i} U[p][i] Y[p]), tiled by 64 columns so U is read sequentially by row.
+    constexpr std::size_t kColChunk = 64U;
+    std::vector<double> worst(k, 0.0);
+    parallel_for((k + kColChunk - 1U) / kColChunk, threads, [&](std::size_t task) {
+        const std::size_t i0 = task * kColChunk, i1 = std::min(k, i0 + kColChunk);
+        std::vector<double> v((i1 - i0) * kProbes, 0.0);
+        for (std::size_t p = 0; p < i1; ++p) {
+            const double* up = f.u.data() + p * k;
+            const double* yp = y.data() + p * kProbes;
+            for (std::size_t i = std::max(i0, p); i < i1; ++i)
+                detail::axpy(up[i], yp, v.data() + (i - i0) * kProbes, kProbes);
+        }
+        for (std::size_t i = i0; i < i1; ++i) {
+            const double* vi = v.data() + (i - i0) * kProbes;
+            const double* zi = z.data() + i * kProbes;
+            double m = 0.0;
+            for (std::size_t r = 0; r < kProbes; ++r) {
+                const double d = vi[r] - zi[r];
+                m = std::max(m, std::isfinite(d) ? std::fabs(d) : HUGE_VAL);
+            }
+            worst[i] = m;
+        }
+    });
+    f.identity_error = *std::max_element(worst.begin(), worst.end());
+    if (!(f.identity_error < bound))
+        throw std::runtime_error("rot-lut calib: inverse factor fails |U^T U H - I| < bound (" +
+                                 std::to_string(f.identity_error) + "); raise damp");
+    return f;
+}
+
 namespace detail {
 // The shrunk, damped moments of one expert: own(i, j) and pool(i, j) read the lower triangles (j <= i) of the expert's
 // raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; rows = the expert's row

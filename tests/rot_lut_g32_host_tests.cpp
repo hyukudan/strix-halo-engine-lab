@@ -593,6 +593,25 @@ void inverse_identity(std::mt19937& rng) {
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j <= i; ++j) singular[i * k + j] = 1.0;  // rank one
     check(throws([&] { (void)calib::verified_inverse_factor(singular, k, 0.0); }), "a singular matrix without damp throws");
+    // Reverse-Cholesky + 32-probe Rademacher check: agrees with verified_inverse_factor to FP64 rounding and keeps
+    // thread independence and refusals.
+    const auto rev = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 3U);
+    const auto rev1 = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U);
+    check(rev.identity_error < calib::kIdentityBound, "reverse factor: |U^T U H z - z| < 1e-5");
+    check(rev.u == rev1.u && rev.identity_error == rev1.identity_error, "reverse factor independent of thread count");
+    check(rev.dead == factor.dead && rev.h == factor.h, "reverse factor keeps damped H and dead mask");
+    double max_u_diff = 0.0, max_u_norm = 0.0;
+    for (std::size_t idx = 0; idx < k * k; ++idx) {
+        max_u_diff = std::max(max_u_diff, std::fabs(rev.u[idx] - factor.u[idx]));
+        max_u_norm = std::max(max_u_norm, std::fabs(factor.u[idx]));
+    }
+    check(max_u_diff <= 1e-11 * max_u_norm, "reverse factor U matches verified_inverse_factor to 1e-11 relative");
+    std::printf("reverse factor: reported identity error %.3g, max |U_rev - U| / |U| = %.3g\n",
+                rev.identity_error, max_u_diff / std::max(max_u_norm, 1e-30));
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U, 1e-30); }),
+          "reverse factor: a missed bound throws");
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(singular, k, 0.0); }),
+          "reverse factor: a singular matrix without damp throws");
 }
 
 // An input that never fired takes the mean diagonal of the inputs that did: the damping of the live inputs follows

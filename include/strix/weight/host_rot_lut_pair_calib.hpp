@@ -49,17 +49,30 @@ namespace pair = core::rot_lut_pair;
 inline constexpr std::size_t kBlock = pair::kGroup;
 
 // H' = R H R^T for the block rotation of the pair formats. h: k x k, full (both triangles), k a multiple of 64.
-inline void rotate_moments(std::vector<double>& h, std::size_t k) {
+// Threaded row pass + L1-tiled 64x64 column pass; bitwise identical to the single-threaded scalar loop.
+inline void rotate_moments(std::vector<double>& h, std::size_t k, unsigned threads = 1U) {
     if (k == 0U || k % kBlock != 0U || h.size() != k * k) throw std::invalid_argument("rot-lut pair calib: moments must be K x K, K % 64 == 0");
-    for (std::size_t i = 0; i < k; ++i)
-        for (std::size_t j = 0; j < k; j += kBlock) pair::rotate64(std::span<double, kBlock>(h.data() + i * k + j, kBlock));
-    std::array<double, kBlock> column;
-    for (std::size_t j = 0; j < k; ++j)
-        for (std::size_t i = 0; i < k; i += kBlock) {
-            for (std::size_t r = 0; r < kBlock; ++r) column[r] = h[(i + r) * k + j];
-            pair::rotate64(column);
-            for (std::size_t r = 0; r < kBlock; ++r) h[(i + r) * k + j] = column[r];
+    calib::parallel_for(k, threads, [&](std::size_t i) {
+        double* row = h.data() + i * k;
+        for (std::size_t j = 0; j < k; j += kBlock) pair::rotate64(std::span<double, kBlock>(row + j, kBlock));
+    });
+    const std::size_t col_tiles = k / kBlock;
+    calib::parallel_for(col_tiles, threads, [&](std::size_t tj) {
+        const std::size_t j0 = tj * kBlock;
+        std::array<double, kBlock * kBlock> tile;
+        for (std::size_t i0 = 0; i0 < k; i0 += kBlock) {
+            for (std::size_t r = 0; r < kBlock; ++r) {
+                const double* src = h.data() + (i0 + r) * k + j0;
+                for (std::size_t c = 0; c < kBlock; ++c) tile[c * kBlock + r] = src[c];
+            }
+            for (std::size_t c = 0; c < kBlock; ++c)
+                pair::rotate64(std::span<double, kBlock>(tile.data() + c * kBlock, kBlock));
+            for (std::size_t r = 0; r < kBlock; ++r) {
+                double* dst = h.data() + (i0 + r) * k + j0;
+                for (std::size_t c = 0; c < kBlock; ++c) dst[c] = tile[c * kBlock + r];
+            }
         }
+    });
 }
 
 // The verified inverse factor of an input's moments in the pair basis. moments: k x k with the lower triangle filled
@@ -67,10 +80,11 @@ inline void rotate_moments(std::vector<double>& h, std::size_t k) {
 inline calib::Factor make_factor(std::vector<double> moments, std::size_t k, double damp, unsigned threads = 1U) {
     if (k == 0U || k % kBlock != 0U || moments.size() != k * k)
         throw std::invalid_argument("rot-lut pair calib: moments must be full, width x width, width % 64 == 0");
-    for (std::size_t i = 0; i < k; ++i)
+    calib::parallel_for(k, threads, [&](std::size_t i) {
         for (std::size_t j = 0; j < i; ++j) moments[j * k + i] = moments[i * k + j];
-    rotate_moments(moments, k);
-    return calib::verified_inverse_factor(std::move(moments), k, damp, threads);
+    });
+    rotate_moments(moments, k, threads);
+    return calib::verified_inverse_factor_reverse(std::move(moments), k, damp, threads);
 }
 
 // Per group of a factor: V = U_BB^-1 (upper) and the block metric M = V V^T, both 64 x 64 row-major.
