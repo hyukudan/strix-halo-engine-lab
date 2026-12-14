@@ -69,6 +69,12 @@ inline constexpr std::uint32_t trailer_host_control = 2U; // sent by exchange_ho
 // later blocking send or receive.
 [[nodiscard]] std::unique_ptr<Transport> tcp_listen(std::uint16_t port, std::chrono::milliseconds timeout);
 [[nodiscard]] std::unique_ptr<Transport> tcp_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout);
+// RoCEv2 (RDMA) host transport: one RC queue pair per rank over the pair link, opened on the same spellings as TCP
+// (rdma-listen:P / rdma-connect:H:P). The control descriptor stays a TCP socket (QP info exchange, RTS barrier,
+// peer-death detection). Built when CMake finds the rdma-core headers and libibverbs (STRIX_USE_RDMA_TRANSPORT, Linux);
+// otherwise both throw std::invalid_argument at open and the other transports are unaffected.
+[[nodiscard]] std::unique_ptr<Transport> rdma_listen(std::uint16_t port, std::chrono::milliseconds timeout);
+[[nodiscard]] std::unique_ptr<Transport> rdma_connect(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout);
 // Host path of USB4 streams: `devices` are stream device files, opened read-write (both ranks list the
 // paired streams in the same order). A message is split over the streams at 64-byte boundaries, in
 // proportion to integer weights (equal when none are given; the trailer ends up in the last part); each

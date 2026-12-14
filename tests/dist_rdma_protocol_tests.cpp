@@ -1,0 +1,320 @@
+// The RoCE v2 backend's rules, without RDMA hardware, rdma-core or a GPU (src/dist_rdma.cpp builds for real only
+// where rdma-core is present, so these are what the public CI sees of it):
+//  - device and GID selection: an IPv4 address as its RoCE v2 GID, the sysfs GID text, and the choice of entry
+//    (RoCE v2 only; a forced index; no match);
+//  - the host transport's immediate: sequence and path round-trip, and the always-on sequence check modulo 2^30;
+//  - the handshake: every setting both ranks must share (zero-copy included) fails at open by name when they differ;
+//  - GPU-direct pipelining: the parts cover every message exactly, in 4 KiB multiples, within the immediate's part
+//    field; the part immediates round-trip; a message's last part stays unpublished until its header check; queue
+//    sizes cover every granted slot's parts; the identity header and the setup check;
+//  - the decode Channel's zero-copy grant never lets the peer into an RX slot whose consumers have not retired;
+//  - the opt-in zero-copy calls on Transport: a backend without them declines and exchange_direct is plain
+//    exchange(), and the borrowing wrapper forwards every one of them (a wrapper that drops them would turn
+//    zero-copy off without any other symptom).
+
+#include "dist_rdma_protocol.hpp"
+#include "xport/borrowed_transport.hpp"
+#include "xport/zero_copy_grant.hpp"
+
+#include "strix/dist/transport.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace rp = strix::dist::rdma_protocol;
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) {
+        ++failures;
+        std::cerr << "FAIL: " << what << '\n';
+    }
+}
+bool mentions(const std::string& text, const std::string& word) { return text.find(word) != std::string::npos; }
+
+void test_gid() {
+    const auto gid = rp::ipv4_mapped_gid("192.0.2.7");
+    expect(gid.has_value(), "a dotted quad parses");
+    if (gid) {
+        const rp::Gid want{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 7};
+        expect(*gid == want, "an IPv4 address maps to ::ffff:a.b.c.d");
+    }
+    expect(rp::ipv4_mapped_gid("0.0.0.0").has_value() && rp::ipv4_mapped_gid("255.255.255.255").has_value(), "the range ends parse");
+    for (const char* bad : {"", "1.2.3", "1.2.3.4.5", "256.0.0.1", "01.2.3.4", "1.2.3.4 ", " 1.2.3.4", "a.b.c.d", "::1", "1..2.3", "1.2.3.", "1234.1.1.1"})
+        expect(!rp::ipv4_mapped_gid(bad).has_value(), std::string("not an IPv4 address: '") + bad + "'");
+
+    const auto parsed = rp::parse_sysfs_gid("0000:0000:0000:0000:0000:ffff:c000:0207\n");
+    expect(parsed.has_value() && gid && *parsed == *gid, "the sysfs GID text of an IPv4-mapped address parses to the same GID");
+    const auto link_local = rp::parse_sysfs_gid("fe80:0000:0000:0000:0a1B:2c3d:4e5f:6a7b");
+    expect(link_local.has_value() && (*link_local)[0] == 0xfe && (*link_local)[1] == 0x80 && (*link_local)[9] == 0x1b &&
+               (*link_local)[15] == 0x7b, "hex digits of either case parse, in byte order");
+    for (const char* bad : {"", "fe80::1", "fe80:0000:0000:0000:0000:0000:0000", "fe80:0000:0000:0000:0000:0000:0000:000g",
+                            "fe80-0000:0000:0000:0000:0000:0000:0000"})
+        expect(!rp::parse_sysfs_gid(bad).has_value(), std::string("not a sysfs GID: '") + bad + "'");
+
+    if (!gid || !link_local) return;
+    const std::vector<rp::GidEntry> table{
+        {0, *link_local, "IB/RoCE v1"}, {1, *link_local, "RoCE v2"}, {2, *gid, "IB/RoCE v1"}, {3, *gid, "RoCE v2"}, {4, *gid, ""}};
+    const auto picked = rp::pick_gid(table, *gid, -1);
+    expect(picked.has_value() && table[*picked].index == 3, "the address's RoCE v2 entry is chosen, not its RoCE v1 entry");
+    const auto forced = rp::pick_gid(table, *gid, 1);
+    expect(forced.has_value() && table[*forced].index == 1, "a forced index picks that index whatever its address");
+    expect(!rp::pick_gid(table, *gid, 2).has_value(), "a forced index of a RoCE v1 entry is not taken");
+    const auto other = rp::ipv4_mapped_gid("198.51.100.1");
+    expect(other && !rp::pick_gid(table, *other, -1).has_value(), "an address with no entry picks nothing");
+}
+
+void test_host_immediate() {
+    for (const std::uint64_t s : {std::uint64_t{1}, std::uint64_t{0x3fffffff}, std::uint64_t{0x40000000}, std::uint64_t{0x123456789}}) {
+        for (const rp::HostPath path : {rp::HostPath::window, rp::HostPath::big, rp::HostPath::direct}) {
+            const std::uint32_t imm = rp::host_imm(s, path);
+            expect(rp::host_path(imm) == path, "the path survives the immediate (sequence " + std::to_string(s) + ")");
+            expect(rp::host_sequence_matches(imm, s), "the receiver's own count matches its sequence (sequence " + std::to_string(s) + ")");
+            expect(!rp::host_sequence_matches(imm, s + 1) && !rp::host_sequence_matches(imm, s - 1),
+                   "a neighbouring count does not match (sequence " + std::to_string(s) + ")");
+        }
+    }
+    expect(rp::host_sequence_matches(rp::host_imm(5, rp::HostPath::big), 5 + (std::uint64_t{1} << 30)),
+           "the check is modulo 2^30: the path bits never leak into the sequence");
+}
+
+void test_host_handshake() {
+    const rp::HostConfig mine{3, 256U << 20U, 4, 4U << 20U, 1};
+    expect(rp::host_config_mismatch(mine, mine).empty(), "identical settings connect");
+    auto theirs = mine;
+    theirs.version = 1;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "version"), "a protocol version mismatch is named");
+    theirs = mine;
+    theirs.slot_bytes = 128U << 20U;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_SLOT_MIB"), "a slot size mismatch names its setting");
+    theirs = mine;
+    theirs.window_slots = 0;
+    theirs.window_slot_bytes = 0;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_WINDOW_MIB"), "a window on one rank only names its setting");
+    theirs = mine;
+    theirs.window_slots = 8;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_WINDOW_SLOTS"), "a window slot-count mismatch names its setting");
+    theirs = mine;
+    theirs.direct = 0;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_DIRECT"),
+           "a zero-copy mismatch names its setting (register_direct is collective: one rank alone would hang)");
+    theirs = mine;
+    theirs.window_slot_bytes = 8U << 20U;
+    expect(mentions(rp::host_config_mismatch(mine, theirs), "STRIX_RDMA_WINDOW_MIB"), "a window slot-size mismatch names its setting");
+    rp::HostConfig off = mine;
+    off.window_slots = 0;
+    off.window_slot_bytes = 0;
+    rp::HostConfig off_other = off;
+    off_other.window_slot_bytes = 4U << 20U;  // the size is irrelevant while the window is off on both ranks
+    expect(rp::host_config_mismatch(off, off_other).empty(), "with the window off on both ranks its size is not compared");
+}
+
+void test_gpu_parts() {
+    const std::size_t targets[] = {0, 4U << 10U, 64U << 10U, 96U << 10U, 1U << 20U};
+    const std::size_t sizes[] = {0, 1, 64, 20480, (32U << 10U) - 1, 32U << 10U, 40960, 89088, 163840, 262144,
+                                 1048576, 8U << 20U, (8U << 20U) + 1, 22020096, 64U << 20U};
+    for (const std::size_t target : targets) {
+        for (const std::size_t bytes : sizes) {
+            const std::string at = " (" + std::to_string(bytes) + " bytes, target " + std::to_string(target) + ")";
+            const std::size_t part = rp::gpu_part_size(bytes, target);
+            const std::uint32_t parts = rp::gpu_part_count(bytes, target);
+            expect(parts >= 1 && parts <= rp::kGpuMaxParts, "the part count fits the immediate's part field" + at);
+            expect(bytes == 0 || static_cast<std::size_t>(parts - 1) * part < bytes, "no part is empty" + at);
+            expect(static_cast<std::size_t>(parts) * part >= bytes, "the parts cover the whole message" + at);
+            if (target == 0 || bytes < rp::kGpuMinSplit) {
+                expect(parts == 1 && part == bytes, "below the split threshold, or with pipelining off, one write" + at);
+            } else {
+                expect(parts >= 2, "a split message has at least two parts (the first's copy-out overlaps the second)" + at);
+                expect(part % 4096 == 0, "parts are 4 KiB multiples" + at);
+            }
+        }
+    }
+    expect(rp::gpu_part_count(163840, 96U << 10U) == 2 && rp::gpu_part_size(163840, 96U << 10U) == 81920,
+           "160 KB at the default target moves as two 80 KiB parts (the measured best)");
+
+    for (const std::uint64_t s : {std::uint64_t{1}, std::uint64_t{0xffffff}, std::uint64_t{0x1000000}, std::uint64_t{0x123456789}}) {
+        for (const std::uint32_t part : {0U, 1U, 126U}) {
+            for (const bool last : {false, true}) {
+                const std::uint32_t imm = rp::gpu_imm(s, part, last);
+                const rp::GpuImm f = rp::gpu_imm_fields(imm);
+                expect(f.part == part && f.last == last, "part and last survive the immediate");
+                expect(rp::gpu_imm_expected(imm, s, part), "the receiver expecting this part accepts it");
+                expect(!rp::gpu_imm_expected(imm, s + 1, part) && !rp::gpu_imm_expected(imm, s, part + 1),
+                       "the wrong exchange or the wrong part is refused");
+                expect(rp::gpu_imm_expected(imm, s + (std::uint64_t{1} << 24), part), "the sequence check is modulo 2^24");
+            }
+        }
+    }
+
+    for (const std::uint32_t depth : {2U, 4U, 8U, 32U}) {
+        const rp::GpuQueueDepths q = rp::gpu_queue_depths(depth);
+        expect(q.receive >= depth * rp::kGpuMaxParts, "receives cover every granted slot's parts (depth " + std::to_string(depth) + ")");
+        expect(q.send >= depth * (rp::kGpuMaxParts + 1), "sends cover every slot's parts and header (depth " + std::to_string(depth) + ")");
+        expect(q.completion >= q.send && q.completion >= q.receive, "completion queues hold every work request (depth " + std::to_string(depth) + ")");
+    }
+}
+
+void test_gpu_part_publication() {
+    rp::GpuPartCount count;
+    expect(count.published() == 0 && !count.checked(), "nothing published, nothing to check");
+    count.arrived(false);
+    count.arrived(false);
+    expect(count.published() == 2, "parts before the last are published as they land");
+    count.arrived(true);
+    expect(count.published() == 2, "the last part waits for the header check");
+    count.arrived(false);
+    count.arrived(true);
+    expect(count.published() == 2, "a later message's parts wait behind an unchecked earlier message");
+    expect(count.checked() && count.published() == 4, "the check releases the first message and the next one's parts up to its own last");
+    expect(count.checked() && count.published() == 5, "the second check releases the rest");
+    expect(!count.checked(), "no message is left to check");
+    std::uint64_t previous = 0;
+    rp::GpuPartCount monotone;
+    for (int i = 0; i < 1000; ++i) {
+        monotone.arrived(i % 3 == 2);
+        if (i % 7 == 0) (void)monotone.checked();
+        expect(monotone.published() >= previous, "the published count never goes back");
+        previous = monotone.published();
+    }
+}
+
+void test_gpu_header_and_setup() {
+    const rp::GpuHeader mine{rp::kGpuHeaderMagic, 7, 163840, 3, 11, 5, 42, {0, 0}};
+    expect(rp::same_exchange(mine, mine), "the same exchange matches");
+    auto peer = mine;
+    peer.magic = 0;
+    expect(!rp::same_exchange(peer, mine), "a header without the magic does not match");
+    for (int field = 0; field < 6; ++field) {
+        peer = mine;
+        switch (field) {
+        case 0: ++peer.sequence; break;
+        case 1: ++peer.bytes; break;
+        case 2: ++peer.plan; break;
+        case 3: ++peer.request; break;
+        case 4: ++peer.tag; break;
+        default: ++peer.layer; break;
+        }
+        expect(!rp::same_exchange(peer, mine), "an exchange differing in field " + std::to_string(field) + " does not match");
+    }
+
+    const rp::GpuConfig config{4, 8U << 20U, 8U << 20U, 96U << 10U};
+    expect(rp::gpu_config_mismatch(config, config).empty(), "identical GPU-direct settings connect");
+    auto other = config;
+    other.depth = 8;
+    expect(mentions(rp::gpu_config_mismatch(config, other), "STRIX_RDMA_GPU_DEPTH"), "a depth mismatch names its setting");
+    other = config;
+    other.part_bytes = 64U << 10U;
+    expect(mentions(rp::gpu_config_mismatch(config, other), "STRIX_RDMA_GPU_PART_KIB"),
+           "a part size mismatch fails at setup, by name (the ranks would split messages differently)");
+}
+
+void test_channel_grant() {
+    // RX sequence q lands in physical slot (q - 1) % slots; it may be written once the previous occupant, q - slots,
+    // has retired (q - slots <= released), or when q is the exchange being published (the channel invariant).
+    for (unsigned slots = 2; slots <= 9; ++slots) {
+        for (std::uint64_t sequence = 1; sequence <= 40; ++sequence) {
+            for (std::uint64_t released = 0; released < sequence; ++released) {
+                const std::uint64_t grant = strix::xport::zero_copy_grant(sequence, released, slots);
+                expect(grant >= sequence, "the exchange being published is always granted");
+                for (std::uint64_t q = sequence + 1; q <= grant; ++q)
+                    expect(q <= released + slots, "a granted RX sequence's slot has retired (slots " + std::to_string(slots) +
+                                                       ", sequence " + std::to_string(sequence) + ", released " +
+                                                       std::to_string(released) + ", granted " + std::to_string(q) + ")");
+            }
+        }
+    }
+}
+
+// A host transport that records the zero-copy calls it receives (and copies `out` into `in` for an exchange).
+class RecordingTransport final : public strix::dist::Transport {
+public:
+    void send(std::span<const std::byte>) override {}
+    void receive(std::span<std::byte>) override {}
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        ++exchanges;
+        std::copy(out.begin(), out.end(), in.begin());
+    }
+    int register_direct(std::span<const std::byte> tx, std::span<std::byte> rx) override {
+        registered_tx = tx.size();
+        registered_rx = rx.size();
+        return 3;
+    }
+    void unregister_direct(int id) override { unregistered = id; }
+    [[nodiscard]] bool direct_capable() const noexcept override { return true; }
+    void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t s, std::uint64_t g,
+                         bool r) override {
+        ++direct;
+        sequence = s;
+        grant = g;
+        reuse_ordered = r;
+        exchange(out, in);
+    }
+    [[nodiscard]] std::string name() const override { return "recording"; }
+    int exchanges = 0, direct = 0, unregistered = -1;
+    std::size_t registered_tx = 0, registered_rx = 0;
+    std::uint64_t sequence = 0, grant = 0;
+    bool reuse_ordered = false;
+};
+class PlainTransport final : public strix::dist::Transport {
+public:
+    void send(std::span<const std::byte>) override {}
+    void receive(std::span<std::byte>) override {}
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        ++exchanges;
+        std::copy(out.begin(), out.end(), in.begin());
+    }
+    [[nodiscard]] std::string name() const override { return "plain"; }
+    int exchanges = 0;
+};
+
+void test_direct_calls() {
+    std::vector<std::byte> tx(64, std::byte{7}), rx(64);
+    PlainTransport plain;
+    expect(!plain.direct_capable() && plain.register_direct(tx, rx) == -1, "a backend without zero-copy declines it");
+    plain.exchange_direct(tx, rx, 1, 1);
+    expect(plain.exchanges == 1 && rx == tx, "exchange_direct on a backend without zero-copy is plain exchange()");
+
+    RecordingTransport recording;
+    strix::xport::BorrowedTransport<> borrowed(recording);
+    expect(borrowed.direct_capable(), "the borrowing wrapper forwards direct_capable()");
+    expect(borrowed.register_direct(tx, std::span<std::byte>(rx).first(32)) == 3 && recording.registered_tx == 64 &&
+               recording.registered_rx == 32, "the borrowing wrapper forwards register_direct() and its regions");
+    std::fill(rx.begin(), rx.end(), std::byte{0});
+    borrowed.exchange_direct(tx, rx, 41, 44, true);
+    expect(recording.direct == 1 && recording.sequence == 41 && recording.grant == 44 && recording.reuse_ordered && rx == tx,
+           "the borrowing wrapper forwards exchange_direct() with its sequence, grant and reuse ordering");
+    borrowed.exchange_direct(tx, rx, 42, 44);
+    expect(recording.direct == 2 && !recording.reuse_ordered, "exchange_direct() defaults to waiting for the send (reuse_ordered false)");
+    borrowed.unregister_direct(3);
+    expect(recording.unregistered == 3, "the borrowing wrapper forwards unregister_direct()");
+}
+
+} // namespace
+
+int main() try {
+    test_gid();
+    test_host_immediate();
+    test_host_handshake();
+    test_gpu_parts();
+    test_gpu_part_publication();
+    test_gpu_header_and_setup();
+    test_channel_grant();
+    test_direct_calls();
+    if (failures != 0) {
+        std::cerr << failures << " RDMA protocol check(s) failed\n";
+        return 1;
+    }
+    std::cout << "dist rdma protocol tests passed\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "dist rdma protocol tests: " << e.what() << '\n';
+    return 1;
+}

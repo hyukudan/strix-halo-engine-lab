@@ -224,6 +224,19 @@ struct GpuDirectSetup {
     std::chrono::milliseconds timeout{30000};
     bool replay_coherent = false;
 };
+// GPU-direct over RDMA (dist_rdma.cpp): device arenas registered with the NIC through dma-buf, a queue pair of its own
+// beside `host`'s (which must be the RDMA host transport of the pair; both ranks call this at the same point, after
+// the host transport is up). STRIX_RDMA_GPU_DEPTH / STRIX_RDMA_GPU_SLOT_MIB set the defaults below
+// (rdma_gpu_direct_setup_from_env); both ranks must agree, the setup checks it.
+struct RdmaGpuDirectSetup {
+    std::uint32_t depth = 4;                          // slots per direction (2..32)
+    std::size_t slot_bytes = std::size_t{8} << 20U;   // capacity(): larger messages are chunked by the communicator
+    std::size_t part_bytes = std::size_t{96} << 10U;  // pipelining: target part size (32 KiB+ messages in >= 2 even parts; 0: one write)
+    std::chrono::milliseconds timeout{30000};
+};
+[[nodiscard]] RdmaGpuDirectSetup rdma_gpu_direct_setup_from_env();
+[[nodiscard]] std::unique_ptr<DeviceExchange> rdma_gpu_direct(Transport& host, RdmaGpuDirectSetup setup = {},
+                                                              std::string* receipt = nullptr);
 [[nodiscard]] std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, const Usb4Topology& topology,
                                                               Transport& control, GpuDirectSetup setup, std::string* receipt = nullptr);
 

@@ -2571,8 +2571,13 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // small readiness pools; "ready" falls back to fused above its limit.
     if (const char* v = strix::envcfg::text("STRIX_DIST_STAGING"); v && std::string(v) == "copy") fused_ = false;
     const unsigned staging_flags = fused_ ? hipHostMallocCoherent : hipHostMallocDefault;
-    check(strix::host_pin::allocate(reinterpret_cast<void**>(&send_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned send buffer");
-    check(strix::host_pin::allocate(reinterpret_cast<void**>(&receive_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned receive buffer");
+    // A zero-copy transport (Transport::direct_capable) has the NIC pin these two buffers: they come from pages it can
+    // reference (host_pin::allocate_io), never the runtime's driver pages (HSA_USERPTR_FOR_PAGED_MEM=0). Other
+    // transports keep exactly the old allocation.
+    direct_staging_ = transport_ && transport_->direct_capable();
+    const auto staging_alloc = direct_staging_ ? &strix::host_pin::allocate_io : &strix::host_pin::allocate;
+    check(staging_alloc(reinterpret_cast<void**>(&send_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned send buffer");
+    check(staging_alloc(reinterpret_cast<void**>(&receive_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned receive buffer");
     if (d2h_kernel_bytes_) {
         const auto status = hipHostGetDevicePointer(&send_device_alias_, send_host_, 0);
         if (status != hipSuccess) {
@@ -2667,14 +2672,18 @@ void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
     const auto chunk = pipeline_ ? pipeline_->chunk : 0;
     const bool overlap_default = pipeline_ && pipeline_->crc_overlap_default;
     if (grow_pipeline) pipeline_.reset();
+    if (direct_id_ >= 0) transport_->unregister_direct(direct_id_);  // both ranks resize at the same point
+    direct_id_ = -1;
+    direct_tried_ = false;  // registered again, collectively, at the next host-path exchange
     check(strix::host_pin::release(send_host_), "release send capacity");
     send_host_ = nullptr;
     check(strix::host_pin::release(receive_host_), "release receive capacity");
     receive_host_ = nullptr;
     send_device_alias_ = nullptr;
     const unsigned flags = fused_ ? hipHostMallocCoherent : hipHostMallocDefault;
-    check(strix::host_pin::allocate(reinterpret_cast<void**>(&send_host_), bytes + sizeof(Trailer), flags), "grow pinned send buffer");
-    check(strix::host_pin::allocate(reinterpret_cast<void**>(&receive_host_), bytes + sizeof(Trailer), flags), "grow pinned receive buffer");
+    const auto staging_alloc = direct_staging_ ? &strix::host_pin::allocate_io : &strix::host_pin::allocate;
+    check(staging_alloc(reinterpret_cast<void**>(&send_host_), bytes + sizeof(Trailer), flags), "grow pinned send buffer");
+    check(staging_alloc(reinterpret_cast<void**>(&receive_host_), bytes + sizeof(Trailer), flags), "grow pinned receive buffer");
     if (d2h_kernel_bytes_) check(hipHostGetDevicePointer(&send_device_alias_, send_host_, 0), "grow send alias");
     if (chunk && grow_pipeline) pipeline_ = std::make_unique<Pipeline>(bytes, chunk, overlap_default, transport_.get());
     max_bytes_ = bytes;
@@ -3022,6 +3031,7 @@ Communicator::~Communicator() {
     if (producer_flag_) (void)hipHostFree(producer_flag_);
     if (staged_receive_host_) (void)strix::host_pin::release(staged_receive_host_);
     if (staged_send_host_) (void)strix::host_pin::release(staged_send_host_);
+    if (direct_id_ >= 0 && transport_) transport_->unregister_direct(direct_id_);
     (void)strix::host_pin::release(send_host_);
     (void)strix::host_pin::release(receive_host_);
     if (pre_copy_) (void)hipEventDestroy(pre_copy_);
@@ -3718,9 +3728,22 @@ void Communicator::start_host(hipStream_t stream, const void* local, std::size_t
                                                 latency::mark("crc_tx_wire_end");
                                             },
                                             &on_wire);
-        else
-            transport_->exchange(std::span<const std::byte>(send_host_, bytes_ + sizeof(Trailer)),
-                                 std::span<std::byte>(receive_host_, bytes_ + sizeof(Trailer)));
+        else {
+            const std::span<const std::byte> out(send_host_, bytes_ + sizeof(Trailer));
+            const std::span<std::byte> in(receive_host_, bytes_ + sizeof(Trailer));
+            // Zero-copy (Transport::register_direct): registered once, collectively, at the first host-path
+            // exchange (both ranks reach the same one). The grant is this exchange's own number: the receive buffer
+            // is free now (the reuse wait above), and a stale grant never covers a later message, so a resized or
+            // freed buffer can never be written by the peer.
+            if (!direct_tried_) {
+                direct_tried_ = true;
+                direct_id_ = transport_->register_direct(
+                    std::span<const std::byte>(send_host_, max_bytes_ + sizeof(Trailer)),
+                    std::span<std::byte>(receive_host_, max_bytes_ + sizeof(Trailer)));
+            }
+            if (direct_id_ >= 0) transport_->exchange_direct(out, in, sequence + 1U, sequence + 1U);
+            else transport_->exchange(out, in);
+        }
         latency::mark("transport_end");
         stats_.last_received = std::chrono::steady_clock::now();
         peer_wait_.observe(tag_.kind, stats_.last_staged, stats_.last_received);

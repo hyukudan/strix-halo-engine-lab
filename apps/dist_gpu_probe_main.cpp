@@ -1,8 +1,9 @@
 // Two-rank micro-benchmark of device-buffer exchanges through the communicator: the host path (D2H, wire, H2D) and
 // the GPU-direct path (device to device over streams in gpu_direct mode).
 //   strix-dist-gpu-probe RANK [SIZES...]          (both ranks with the same sizes and environment)
-// Environment: STRIX_PROBE_PATH=host|gpu|both|gpu4 (default both; gpu4: every stream in gpu_direct mode, TCP over Ethernet
-// for the rendezvous only, STRIX_PROBE_RENDEZVOUS=HOST:PORT of rank 0), STRIX_PROBE_GPU_LINKS=N (gpu_direct streams used),
+// Environment: STRIX_PROBE_PATH=host|gpu|both|gpu4|rdma (default both; gpu4: every stream in gpu_direct mode, TCP over Ethernet
+// for the rendezvous only, STRIX_PROBE_RENDEZVOUS=HOST:PORT of rank 0; rdma: the host path over the RoCEv2 transport, rank 0
+// listens on STRIX_PROBE_RENDEZVOUS's PORT and rank 1 connects to HOST:PORT), STRIX_PROBE_GPU_LINKS=N (gpu_direct streams used),
 // STRIX_PROBE_DEPTH=2|4|8 (slots per direction), STRIX_PROBE_PAUSE_US=N (idle gap before each exchange, not timed), STRIX_PROBE_LOAD=1 (a stream filling 1 GiB in a loop, as load
 // on the memory system), STRIX_PROBE_ITERATIONS=N, STRIX_PROBE_LABEL=text, STRIX_DIST_GPU_TIMING=1 (GPU breakdown),
 // STRIX_PROBE_MIX="P1 P2 ..." (path both: after the gpu-direct arm, one arm per host share P % of a mixed route
@@ -108,7 +109,17 @@ int main(int argc, char** argv) try {
     setup.depth = strix::env_number<std::uint32_t>("STRIX_PROBE_DEPTH", 4U);
     setup.max_streams = strix::env_number<std::uint32_t>("STRIX_PROBE_GPU_LINKS", 8U);
     std::string receipt;
-    if (path == "gpu4") {
+    if (path == "rdma" || path == "rdma-gpu") {
+        // The host path (D2H, wire, H2D, checks) over RDMA: the same measurement as the USB4 host arm, no GPU-direct arm.
+        const auto rv = env("STRIX_PROBE_RENDEZVOUS", "");
+        const auto c = rv.rfind(':');
+        if (c == std::string::npos) throw std::invalid_argument("STRIX_PROBE_RENDEZVOUS=HOST:PORT (rank 0's RDMA address)");
+        const auto port = static_cast<std::uint16_t>(std::stoul(rv.substr(c + 1)));
+        control = rank == 0U ? strix::dist::rdma_listen(port, options.timeout) : strix::dist::rdma_connect(rv.substr(0, c), port, options.timeout);
+        // The GPU-direct arm over RDMA as well (STRIX_PROBE_RDMA_GPU=0: the host arm only); both ranks the same.
+        if (path == "rdma-gpu" || strix::env_flag_default_on("STRIX_PROBE_RDMA_GPU"))
+            direct = strix::dist::rdma_gpu_direct(*control, strix::dist::rdma_gpu_direct_setup_from_env(), &receipt);
+    } else if (path == "gpu4") {
         const auto rv = env("STRIX_PROBE_RENDEZVOUS", "");
         const auto c = rv.rfind(':');
         if (c == std::string::npos) throw std::invalid_argument("STRIX_PROBE_RENDEZVOUS=HOST:PORT (rank 0's Ethernet address)");
@@ -279,9 +290,9 @@ int main(int argc, char** argv) try {
     };
     using Borrowed = strix::xport::BorrowedTransport<
         strix::xport::BorrowedAbort::base_default, strix::xport::BorrowedState::base_default>;
-    if (path != "gpu" && path != "gpu4") {
+    if (path != "gpu" && path != "gpu4" && path != "rdma-gpu") {
         strix::dist::Communicator host({rank, 2U, 1U, 1U}, std::make_unique<Borrowed>(*control), largest);
-        run(host, "host");
+        run(host, path == "rdma" ? "rdma-host" : "host");
     }
     if (direct && strix::env_flag_default_off("STRIX_PROBE_DIAG"))
         for (std::size_t b : {std::size_t{20480}, std::size_t{163840}, std::size_t{1} << 20U})
@@ -300,6 +311,8 @@ int main(int argc, char** argv) try {
             for (std::size_t b : {std::size_t{20480}, std::size_t{163840}, std::size_t{1} << 20U})
                 std::cout << "rank " << rank << " after DMA: " << const_cast<strix::dist::DeviceExchange*>(gpu.device_exchange())->diagnose(b) << std::endl;
     }
+    // The transport counters (RDMA: direct / fallback / received zero-copy messages), one line per rank.
+    if (path == "rdma" || path == "rdma-gpu") std::cout << "{\"label\":\"" << label << "\",\"rank\":" << rank << ",\"transport_state\":\"" << control->state() << "\"}" << std::endl;
     const auto exit_gate = env("STRIX_PROBE_EXIT_GATE", "");
     if (!exit_gate.empty()) {
         { std::ofstream ready(exit_gate + ".ready"); ready << ::getpid() << '\n'; }

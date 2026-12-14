@@ -200,6 +200,9 @@ private:
     std::size_t max_bytes_;
     std::byte* send_host_ = nullptr;
     std::byte* receive_host_ = nullptr;
+    int direct_id_ = -1;         // Transport::register_direct of send_host_/receive_host_; -1 = not registered
+    bool direct_staging_ = false;  // send_host_/receive_host_ from host_pin::allocate_io (a zero-copy transport)
+    bool direct_tried_ = false;  // registration attempted (collectively, at the first host-path exchange)
     void* send_device_alias_ = nullptr;
     std::size_t d2h_kernel_bytes_ = 0; // STRIX_DIST_HOST_D2H_KERNEL_BYTES, default off; at most 1 MiB
     std::size_t staged_ready_bytes_ = 0, staged_prepared_bytes_ = 0;

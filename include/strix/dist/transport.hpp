@@ -38,6 +38,27 @@ public:
         (void)eager_bytes;
         exchange(out, in);
     }
+    // Zero-copy (optional). Both ranks call register_direct at the same point with regions of the same sizes:
+    // this rank sends from `tx` and receives into `rx`. A backend that accepts returns an id (>= 0): exchange_direct
+    // may then move a message straight from the sender's `out` into the receiver's `in`, without the backend's own
+    // staging copies. -1 (the default) declines: exchange_direct is then plain exchange(). unregister_direct(id) on
+    // both ranks at the same point, after the last exchange_direct and before the regions are freed.
+    virtual int register_direct(std::span<const std::byte> /*tx*/, std::span<std::byte> /*rx*/) { return -1; }
+    // Whether register_direct may accept: callers then allocate the regions from pages the NIC can pin
+    // (host_pin::allocate_io: engine-owned anonymous pages, never the runtime's driver pages).
+    [[nodiscard]] virtual bool direct_capable() const noexcept { return false; }
+    virtual void unregister_direct(int /*id*/) {}
+    // exchange() with zero-copy allowed. `out` lies in a registered TX region and `in` in the same pair's RX region,
+    // at the offset the peer's `in` has in its RX region too (symmetric layouts). `sequence` numbers the caller's
+    // messages (equal on both ranks, increasing); `grant` lets the peer write this caller's messages up to that
+    // number straight into this rank's RX region: the caller promises those receive buffers are free. A message
+    // without the peer's grant takes the backend's ordinary path. Same bytes, order and integrity as exchange().
+    // `reuse_ordered`: the caller orders the reuse of `out` after the peer's next message itself, so the backend need
+    // not wait for the write to leave `out` before returning; false (the default) returns only once it has.
+    virtual void exchange_direct(std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t /*sequence*/,
+                                 std::uint64_t /*grant*/, bool /*reuse_ordered*/ = false) {
+        exchange(out, in);
+    }
     [[nodiscard]] virtual std::string name() const = 0;
     // Deadline for a pending control exchange. Zero declines detached
     // service, which needs periodic progress independently of backend work.

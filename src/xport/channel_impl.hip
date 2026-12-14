@@ -1,11 +1,13 @@
 // Template implementation; included by each engine instantiation TU.
 #include "channel_hip.hpp"
+#include "strix/pinned_host.hpp"
 #include "strix/dist/deadline.hpp"
 #include "channel_publish_hip.hpp"
 #include "wire.hpp"
 #include "small_progress.hpp"
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
+#include "zero_copy_grant.hpp"
 #include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
@@ -276,12 +278,25 @@ void Channel<Traits>::init() {
     if (options_.capacity == 0 || options_.capacity > 0xFFFFFFFFULL) throw std::invalid_argument("glmxfer: capacity");
     if (options_.depth < 2 || options_.depth > 64) throw std::invalid_argument("glmxfer: depth must be 2..64");
     stride_ = (options_.capacity + sizeof(Trailer) + 4095) & ~std::size_t{4095};
-    const std::size_t total = stride_ * options_.depth;
+    // Zero-copy: on a direct-capable transport, for a channel that allows it (ChannelOptions::zero_copy; <ENV>DIRECT=0
+    // declines), the host-coherent slots come from pages the NIC can pin, with one spare slot (see ChannelOptions).
+    // register_direct is collective: both ranks take part whenever the transport and the channel allow zero-copy
+    // (the same on both: the transport's handshake checks its own setting), and a rank whose <ENV>DIRECT=0 declines
+    // inside it, so both decline together instead of one rank waiting in an exchange the other never joins.
+    const bool direct_collective = options_.zero_copy && transport_->direct_capable() &&
+                                   options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
+    direct_slots_ = direct_collective && env_u64((std::string(Traits::kEnvironment) + "DIRECT").c_str(), 1U, 1U) != 0;
+    slots_ = options_.depth + (direct_slots_ ? 1U : 0U);
+    const std::size_t total = stride_ * slots_;
     const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
     // A constructor that throws never runs ~Channel: whatever was allocated so far is released here.
     try {
     auto slots = [&](Memory m, std::byte** host, std::byte** dev, void** alloc, const char* what) {
-        if (m != Memory::host_coherent) {
+        if (m == Memory::host_coherent && direct_slots_) {
+            hip_check(strix::host_pin::allocate_io(alloc, total, flags), what);
+            *host = static_cast<std::byte*>(*alloc);
+            hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(dev), *host, 0), what);
+        } else if (m != Memory::host_coherent) {
             hip_check(hipExtMallocWithFlags(alloc, total, m == Memory::device_fine ? hipDeviceMallocFinegrained : hipDeviceMallocUncached), what);
             *host = *dev = static_cast<std::byte*>(*alloc);
         } else {
@@ -320,6 +335,11 @@ void Channel<Traits>::init() {
         rx_trace_.reserve(std::size_t{1} << 20);
     }
     if (options_.crc && options_.crc_deferred) crc_worker_ = std::make_unique<CrcWorker>(options_.crc_cpu);
+    // Collective (both ranks construct the pair's channel at the same point), before the progress thread exists.
+    if (direct_slots_)
+        direct_id_ = transport_->register_direct(std::span<const std::byte>(tx_host_, total), std::span<std::byte>(rx_host_, total));
+    else if (direct_collective)
+        (void)transport_->register_direct({}, {});  // this rank declines; the peer learns it in the same exchange
     thread_ = std::thread([this] { run(); });
     if (options_.progress_cpu >= 0) dist::pin_worker(thread_, options_.progress_cpu);
     } catch (...) {
@@ -341,8 +361,10 @@ void Channel<Traits>::release_buffers() noexcept {
     (void)hipFree(gate_dev_);
     (void)hipHostFree(flags_host_);
     if (options_.rx_memory != Memory::host_coherent) (void)hipFree(rx_alloc_);
+    else if (direct_slots_) (void)strix::host_pin::release(rx_alloc_);
     else (void)hipHostFree(rx_alloc_);
     if (options_.tx_memory != Memory::host_coherent) (void)hipFree(tx_alloc_);
+    else if (direct_slots_) (void)strix::host_pin::release(tx_alloc_);
     else (void)hipHostFree(tx_alloc_);
     (void)hipFree(counter_dev_);
     fx_host_ = nullptr;
@@ -366,6 +388,8 @@ Channel<Traits>::~Channel() {
     }
     if (thread_.joinable()) thread_.join();
     crc_worker_.reset();
+    if (direct_id_ >= 0 && transport_ != nullptr) transport_->unregister_direct(direct_id_);  // before the slots go
+    direct_id_ = -1;
     bool retired = true;
     if (flags_host_ != nullptr) {
         // A completed job can still have a queued reader. Poison only on
@@ -391,9 +415,9 @@ Channel<Traits>::~Channel() {
 }
 
 template<class Traits>
-std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + ((sequence - 1) % options_.depth) * stride_; }
+std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + ((sequence - 1) % slots_) * stride_; }
 template<class Traits>
-std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + ((sequence - 1) % options_.depth) * stride_; }
+std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + ((sequence - 1) % slots_) * stride_; }
 
 template<class Traits>
 void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
@@ -560,6 +584,8 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
         hip_check(hipStreamWriteValue64(options_.stream, publication.flag, publication.sequence, 0), "publish write");
     }
     Job job{s, bytes, tag, false};
+    job.recorded = recording_ != nullptr;
+    job.released = job.recorded ? 0 : released_;
     if (head_next_ != 0) {
         job.head = head_next_;
         head_next_ = 0;
@@ -916,6 +942,20 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
                         link.exchange(out, in);
                 };
                 exchange_frame_direct(wire, tx, rx, job.bytes, t, p);
+            } else if (direct_id_ >= 0 && !job.seal && !job.recorded && job.head == 0) {
+                // Zero-copy (design: Phase 1b). The peer may write this rank's RX slots up to the grant: slot s is
+                // free once TX s is seen (the channel invariant this thread already relies on to fill rx_slot(s)),
+                // and slots up to released + depth hold sequences whose consumers retired before this publication.
+                // The spare slot orders TX reuse (ChannelOptions::zero_copy): the transport need not wait for this
+                // write's send completion before the RX flag goes out.
+                struct DirectLink {
+                    dist::Transport& transport;
+                    std::uint64_t sequence, grant;
+                    void exchange(std::span<const std::byte> out, std::span<std::byte> in) const {
+                        transport.exchange_direct(out, in, sequence, grant, true);
+                    }
+                } direct{*transport_, job.sequence, zero_copy_grant(job.sequence, job.released, slots_)};
+                exchange_frame(direct, tx_slot(job.sequence), rx, job.bytes, t);
             } else {
                 exchange_frame(link, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
                                job.bytes - job.head, t);

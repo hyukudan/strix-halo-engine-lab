@@ -52,7 +52,7 @@ class ChannelCommunicator {
 public:
     ChannelCommunicator(Legacy* legacy, Channel* channel, Runtime& runtime)
         : legacy_(legacy), channel_(channel), runtime_(runtime),
-          consumers_(channel ? channel->options().depth : 0U), armed_(consumers_.size()) {}
+          consumers_(channel ? channel->slot_count() : 0U), armed_(consumers_.size()) {}
     ChannelCommunicator(const ChannelCommunicator&) = delete;
     ChannelCommunicator& operator=(const ChannelCommunicator&) = delete;
     ~ChannelCommunicator() {
@@ -101,6 +101,7 @@ public:
         const auto i = static_cast<std::size_t>((held_ - 1U) % consumers_.size());
         // Same stream as the posting stream: stream order already retires the consumer before the next producer.
         armed_[i] = static_cast<unsigned char>(stream != channel_->options().stream);
+        if (!armed_[i]) channel_->note_released(held_);  // retired by stream order before the next publication
         if (armed_[i]) {
             external_pending_ = true;
             runtime_.record(consumers_[i], stream);
