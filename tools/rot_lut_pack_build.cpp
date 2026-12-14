@@ -79,6 +79,7 @@
 #include "strix/weight/rot_lut_pack_hip.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -431,8 +432,21 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     return 0;
 }
 
-// The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks).
-std::string factor_key(const PlanLine& line) { return (rl::pair_width(line.bits) ? "pair:" : "g32:") + line.input; }
+// The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks),
+// cone pool, tau and damp.
+std::string factor_key(const PlanLine& line, std::size_t columns, double damp) {
+    const auto hex64 = [](double v) {
+        char buf[17];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(v)));
+        return std::string(buf);
+    };
+    std::string key = rl::pair_width(line.bits) ? "pair|" : "g32|";
+    key += std::to_string(line.input.size()) + ":" + line.input + "|";
+    key += std::to_string(line.cone.size()) + ":" + line.cone + "|";
+    const double tau = line.cone.empty() ? 0.0 : line.tau.value_or(rl::calib::cone_tau(columns));
+    key += hex64(tau) + "|" + hex64(damp);
+    return key;
+}
 
 struct Statistics {
     wei::calib::MomentSet set;
@@ -579,33 +593,40 @@ int build(const Args& a, const Job& job) {
                                              std::to_string(source.columns));
                 return input;
             };
-            const auto* input = full(line.input);
-            if (!line.cone.empty()) {
-                // A routed expert: its own moments (none when no row was routed to it) shrunk towards the bank's.
-                const auto* pooled = full(line.cone);
-                wei::calib::require_rows(*pooled, "calibration");
-                tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
-                auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
-                                                       source.columns, tau, recipe.damp);
-                factor = std::make_shared<const rl::calib::Factor>(make_factor(std::move(moments), 0.0));
-                const rl::build::Cone cone{line.cone, tau};
-                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
-            } else {
-                wei::calib::require_rows(*input, "calibration");
+            const auto cached_factor = [&](const std::string& key, auto&& build_factor) {
                 if (cache) {
-                    const auto slot = cache->inputs.find(factor_key(line));
+                    const auto slot = cache->inputs.find(key);
                     if (slot != cache->inputs.end()) {
                         if (slot->second.factor) {
                             factor = slot->second.factor;
                             factor_reused = true;
                         } else {
-                            factor = std::make_shared<const rl::calib::Factor>(make_factor(input->h, recipe.damp));
+                            factor = std::make_shared<const rl::calib::Factor>(build_factor());
                             slot->second.factor = factor;
                         }
                         if (--slot->second.uses == 0U) cache->inputs.erase(slot);
+                        return;
                     }
                 }
-                if (!factor) factor = std::make_shared<const rl::calib::Factor>(make_factor(input->h, recipe.damp));
+                factor = std::make_shared<const rl::calib::Factor>(build_factor());
+            };
+            const auto* input = full(line.input);
+            const std::string key = factor_key(line, source.columns, recipe.damp);
+            if (!line.cone.empty()) {
+                // A routed expert: its own moments (none when no row was routed to it) shrunk towards the bank's.
+                const auto* pooled = full(line.cone);
+                wei::calib::require_rows(*pooled, "calibration");
+                tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
+                cached_factor(key, [&] {
+                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
+                                                           source.columns, tau, recipe.damp);
+                    return make_factor(std::move(moments), 0.0);
+                });
+                const rl::build::Cone cone{line.cone, tau};
+                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
+            } else {
+                wei::calib::require_rows(*input, "calibration");
+                cached_factor(key, [&] { return make_factor(input->h, recipe.damp); });
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
             }
         }
@@ -678,8 +699,9 @@ int build(const Args& a, const Job& job) {
             FactorCache cache;
             if (a.factor_cache) {
                 for (const auto& line : plan)
-                    if (!line.done && !line.input.empty() && line.cone.empty() && statistics.set.find(line.input))
-                        ++cache.inputs[factor_key(line)].uses;
+                    if (!line.done && !line.input.empty())
+                        if (const auto* input = statistics.set.find(line.input))
+                            ++cache.inputs[factor_key(line, input->width, a.recipe.damp)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
             for (auto& line : plan)
