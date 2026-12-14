@@ -2286,10 +2286,9 @@ int main(int argc, char** argv) {
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
             std::printf("rank %u: exchange module %s\n", opt.rank, exchanger->name().c_str());
         }
-        // Unset loads the module and enables it on USB4 outside baseline mode.
-        const char* pfx_base = ::strix::levers::raw("STRIX_MM_BASELINE");
-        const bool pfx_default_on = std::string_view(argv[3]).starts_with("usb4") &&
-                                    (pfx_base == nullptr || std::string_view(pfx_base) != "1");
+        // Unset loads the module and enables it on USB4 outside baseline mode (the resolver's baseline rule, shared
+        // with the server: any STRIX_MM_BASELINE value but 0, or STRIX_BASELINE=1).
+        const bool pfx_default_on = strix::minimax::defaults::rank_pfx_default(argv[3]);
         auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, true, pfx_default_on);
         if (pfx) {
             g_pfx = pfx.get();

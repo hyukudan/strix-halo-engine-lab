@@ -8,6 +8,7 @@
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
+#include "strix/qwen_router_bf16.hpp"
 
 namespace strix::decode_cli {
 // Shared CLI/admission tensor checks, before any device allocation.
@@ -53,6 +54,25 @@ inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Opti
     catalog.prefill_hc_recompute_default = !options.baseline &&
         options.product_profile.profile == profile::Name::turbo &&
         (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;
+}
+
+// The serial route buffers of one load: the fused route status word and the shared-expert gate slot behind the
+// router's top-k weights. Both change the serial arena (execution_buffers.cpp), so every compile of the load takes
+// them from here: the decode plan, its prefill sibling (sibling executions share one arena layout), the graph plan
+// and the host planner that sizes and identifies them before HIP setup. Geometry comes from the manifest; the
+// switches are the launchers' own (STRIX_MOE_ROUTE_VALIDATE_FUSED, STRIX_ROUTER_SHARED_GATE; the baseline keeps both off).
+struct SerialRouteBuffers {
+    bool moe_route_validation = false;
+    bool shared_router_gate = false;
+};
+inline SerialRouteBuffers serial_route_buffers(const Options& options, const ModelManifest& manifest,
+    bool moe_expansion_active) {
+    SerialRouteBuffers buffers;
+    buffers.moe_route_validation = (moe_expansion_active && options.parallel_moe_router) ||
+        (!options.baseline && strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true));
+    buffers.shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", true) && qwen_shared_router_gate_present(manifest);
+    return buffers;
 }
 
 // Host plan construction only: no launcher objects, registration or HIP calls.
@@ -185,7 +205,9 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     buffer_request.moe_expansion = binding_request.moe_expansion;
-    buffer_request.moe_route_validation = buffer_request.moe_expansion.active() && options.parallel_moe_router;
+    const auto route_buffers = serial_route_buffers(options, manifest, buffer_request.moe_expansion.active());
+    buffer_request.moe_route_validation = route_buffers.moe_route_validation;
+    buffer_request.shared_router_gate = route_buffers.shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;

@@ -52,8 +52,11 @@ namespace rows = hb::rows;
 class Lane final : public sv::CohortBackend {
 public:
     enum class Role { solo, tensor_lead, tensor_follow };
-    Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo)
-        : forward_(forward), options_(options), speculative_(speculative), role_(role) {}
+    // window_band: the longest prompt that takes the prompt windows (hy4 profile prompt_window_band); a longer one
+    // runs the verify rows. Unbounded for every route that resolved its cells at its longest prompt.
+    Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo,
+         std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound)
+        : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band) {}
 
     std::uint32_t lanes() const override { return 1U; }
     std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
@@ -114,7 +117,8 @@ public:
         if (feed) feed->install(tokens);
         std::vector<float> exact;
         const auto* logits = &exact;
-        if (options_.prompt_rows != 0U) logits = &forward_.prefill({tokens.begin(), tokens.end()});
+        if (options_.prompt_rows != 0U && tokens.size() <= window_band_)
+            logits = &forward_.prefill({tokens.begin(), tokens.end()});
         else exact = rows::prefill_verify_rows(forward_, tokens, rows::kMaxVerifyRows, feed != nullptr);
         request_.remember(selection, *logits);
         anchor_ = prompt_anchor(*logits, selection.sampler.get(), tokens.size());
@@ -226,6 +230,7 @@ private:
     std::uint32_t last_row_ = 0;
     std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
+    std::uint64_t window_band_ = ::strix::hy4::profile::kNoPromptBound;
 };
 
 class Engine final : public sv::GenerationEngine {
@@ -233,11 +238,13 @@ class Engine final : public sv::GenerationEngine {
     hb::Forward forward_;
     bool speculation_;
     std::string block_source_;
+    std::uint64_t window_band_;
 
 public:
-    Engine(hb::ForwardOptions options, bool speculation, std::string block_source)
+    Engine(hb::ForwardOptions options, bool speculation, std::string block_source,
+           std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound)
         : options_(std::move(options)), forward_(options_), speculation_(speculation),
-          block_source_(std::move(block_source)) {}
+          block_source_(std::move(block_source)), window_band_(window_band) {}
 
     std::uint64_t context_tokens() const override { return options_.context; }
     bool supports_sampling() const override { return kSerialSamples; }
@@ -252,7 +259,7 @@ public:
         const auto available = options_.context - static_cast<std::uint32_t>(job.prompt.size());
         const auto length = std::min(available, job.max_tokens);
         const bool speculative = speculation_ && length > 1U && available - length >= rows::kMaxVerifyRows;
-        Lane lane(forward_, options_, speculative);
+        Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_);
         sv::CohortConfig config;
         config.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms
         config.max_draft = 0;
@@ -595,7 +602,26 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     hp::Regime regime{hp::device_of(prop.gcnArchName), topology, context - 1U};
     regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
     regime.slots = options.slots;  // expanded prompt attention is qualified for a single slot
-    const auto resolved = hp::resolve(regime, options.profile);
+    auto resolved = hp::resolve(regime, options.profile);
+    // One slot on one node: the lane picks the prompt route per request, so the prompt-window cells resolve at the
+    // longest prompt of their gate band instead of being declined for every request of a longer context (hy4 profile
+    // prompt_window_band). Adopted only when nothing but those cells changes; an explicit --prompt-rows, the layer
+    // pair, TP and several slots keep the resolution above. STRIX_HY4_SERVE_PROMPT_BAND=0 restores it here too.
+    std::uint64_t window_band = hp::kNoPromptBound;
+    if (const auto band = hp::prompt_window_band(regime.device, topology);
+        band != 0U && regime.prompt_tokens > band && options.pair_cut == 0U && !options.tensor_pair &&
+        options.slots <= 1U && !options.prompt_rows.has_value() &&
+        ::strix::envcfg::flag("STRIX_HY4_SERVE_PROMPT_BAND", true)) {
+        auto banded_regime = regime;
+        banded_regime.prompt_tokens = band;
+        auto banded = hp::resolve(banded_regime, options.profile);
+        if (hp::differs_only_in_prompt_windows(*resolved, *banded)) {
+            resolved = std::move(banded);
+            window_band = band;
+            std::cerr << "hy4 serve prompt windows: prompts up to " << band << " tokens (the gate band); longer "
+                         "prompts of context " << context << " take the verify rows\n";
+        }
+    }
     if (!hp::pf_mha_slot_decline(*resolved).empty())
         ::strix::profile::record_decline({"STRIX_HY4_PF_MHA", "1", "0", ::strix::profile::DeclineOrigin::backend,
             ::strix::profile::decline_regime("prefill", context, options.slots), "hy4-slots-share-one-forward"}, std::cerr);
@@ -708,7 +734,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     SessionAssets assets;
     assets.tokenizer = std::move(tokenizer);
     assets.execution_identity = std::move(execution_identity);
-    assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)));
+    assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)),
+                                             window_band);
     return assets;
 }
 } // namespace strix::hy4::serve

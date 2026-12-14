@@ -119,6 +119,19 @@ inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(Prefill
     prefill_option_bit(PrefillOption::qsa_threshold) |
     prefill_option_bit(PrefillOption::qsa_kv_f16v);
 
+// Options a governed MTP owner (explicit sidecar, verified bundle, automatic YaRN profile) does not run: each was
+// gated without MTP. The single-request resolver and the serving resolver both take this one list. An option leaves
+// it with its MTP gate; a new option must be classified here (the assertion below).
+[[nodiscard]] constexpr unsigned governed_mtp_prefill_exclusion(unsigned mask) noexcept {
+    return prefill_option_bit(PrefillOption::hc_output_wmma) | prefill_option_bit(PrefillOption::index_proj_wmma) |
+        prefill_option_bit(PrefillOption::gdn_fp16_chunk) | prefill_option_bit(PrefillOption::index_score_wmma) |
+        prefill_option_bit(PrefillOption::qsa_attend_tr8) | prefill_option_bit(PrefillOption::ple_rows_f16) |
+        prefill_option_bit(PrefillOption::gdn_gates_f16) | prefill_option_bit(PrefillOption::prompt_packet) |
+        prefill_option_bit(PrefillOption::qsa_threshold) | prefill_option_bit(PrefillOption::qsa_kv_f16v) |
+        (mask & kPrefillGdnChunkRev3);
+}
+static_assert(governed_mtp_prefill_exclusion(0U) == (kPrefillOptionsReady | kPrefillOptionsCandidates));
+
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {
     return (fast_components & kFastPrefillQsa) &&

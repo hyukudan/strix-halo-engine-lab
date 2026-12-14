@@ -249,6 +249,9 @@ std::uint16_t transport_capabilities(const std::string& transport, const Lookup&
 // HTTP startup default before STRIX_MM_PFX=on|load|off is applied by pfx::open.
 // Inspection supplies a lookup. Startup records the resolved flag in the process registry.
 bool serve_pfx_default(const Cli& cli, const Lookup& inspection = {});
+// The rank binary's default for the same module: on over USB4 outside baseline mode. One baseline rule with the
+// server (STRIX_MM_BASELINE set and not 0, or STRIX_BASELINE=1), so a baseline arm never keeps the module loaded.
+bool rank_pfx_default(std::string_view transport, const Lookup& inspection = {});
 
 // Canonical text, one key=value per line: CLI shape, route/build switches, every item and resolved serve policy.
 // Serve configuration validates scheduler and DSpark policy, independently of process environment export.

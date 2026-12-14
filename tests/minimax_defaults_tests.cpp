@@ -714,6 +714,14 @@ void test_single_slot_prefill() {
     check(!md::serve_pfx_default(multi, lookup({{"STRIX_MM_SERVE_PFX", "0"}})) &&
               !md::serve_pfx_default(multi, lookup({{"STRIX_BASELINE", "1"}})) &&
               !md::serve_pfx_default(multi, lookup({{md::kBaselineEnv, "1"}})), "PFX opt-out and baselines");
+    // The rank binary takes the same baseline rule (it read STRIX_MM_BASELINE == "1" only: "on", or the generic
+    // STRIX_BASELINE=1 the server honours, left the module enabled on a baseline arm).
+    check(md::rank_pfx_default("usb4-auto", lookup(fast)) && md::rank_pfx_default("usb4gpu:0", lookup({})) &&
+              !md::rank_pfx_default("tcp-listen:1234", lookup(fast)), "rank PFX default follows the transport");
+    check(!md::rank_pfx_default("usb4-auto", lookup({{md::kBaselineEnv, "1"}})) &&
+              !md::rank_pfx_default("usb4-auto", lookup({{md::kBaselineEnv, "on"}})) &&
+              !md::rank_pfx_default("usb4-auto", lookup({{"STRIX_BASELINE", "1"}})) &&
+              md::rank_pfx_default("usb4-auto", lookup({{md::kBaselineEnv, "0"}})), "rank PFX baselines match the server");
     multi.transport = "tcp-listen:1234";
     check(!md::serve_pfx_default(multi, lookup(fast)), "TCP keeps the communicator default");
     for (const char* key : {"STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_EXCHANGE_FMT"}) {

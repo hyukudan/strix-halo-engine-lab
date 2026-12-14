@@ -722,6 +722,8 @@ void refreshed_selector_proofs() {
     struct Wiring { const char* id; const char* path; const char* required; };
     constexpr Wiring wiring[] = {
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "md::serve_pfx_default(cli)"},
+        // The rank binary's module default takes the same baseline rule from the resolver (minimax_defaults_tests).
+        {"serve-prefill-schedule", "apps/minimax_rank_main.cpp", "strix::minimax::defaults::rank_pfx_default(argv[3])"},
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "shared.policy.context_rows = long_contexts ? eng.capacity() : 0U"},
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows"},
         {"serve-cycle-pack", "include/strix/session/cycle_pack.hpp", R"("STRIX_SERVE_CYCLE_PACK", lever::Exactness::bitwise, false)"},

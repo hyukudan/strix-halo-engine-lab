@@ -1226,6 +1226,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_Q8_STORE_EPILOGUE` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_ROUTER_BF16` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_ROWS_EXPERT_UNION` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_SERVE_PROMPT_BAND` | flag | on | unclassified | `docs/models/hy4-flash/README.es.md` |
 | `STRIX_HY4_TP_DRAFT` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_TP_JOIN_BF16` | flag | on | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_TP_SERVE_SPEC` | flag | on | operational | `docs/models/hy4-flash/README.es.md` |

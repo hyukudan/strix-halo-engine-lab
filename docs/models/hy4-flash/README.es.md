@@ -154,6 +154,13 @@ recibo de despliegue.
 
 En `strix-serve --model hy4_flash` indica el primer fragmento con `--asset PART1.gguf`
 y deja el otro junto a él. Las opciones nativas van después del separador `--`.
+Con un slot, el servidor resuelve las celdas FAST de ventanas del prompt (`prompt_rows`, `pf_mha`) en el
+prompt más largo de su banda de puerta (32.568 tokens en gfx1151) y elige la ruta por petición: un prompt
+dentro de la banda usa las ventanas, igual que el binario de rango, y uno más largo (con un `--ctx` mayor)
+usa las filas de verificación. Antes, un contexto mayor que la banda (por defecto, el `context_length` del
+pack) declinaba esas celdas en todas las peticiones. EXACT, un `--prompt-rows` explícito, varios slots, el
+par por capas y el par tensorial conservan su resolución. `STRIX_HY4_SERVE_PROMPT_BAND=0` restaura la
+resolución en el prompt más largo admitido.
 En el par por capas,
 `--profile fast|turbo` con `--prompt-rows R` (o la proyección Q8 FP16 explícita del prompt) ejecuta el prompt en ventanas; EXACT y el
 FAST por defecto conservan las filas de verificación. En el par tensorial, `--profile fast|turbo`, `--prompt-rows R`

@@ -180,6 +180,14 @@ prompt attention (`pf_mha`) remains limited to one slot. With multiple slots the
 prompt attention and reports the reason. An explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
 The single-slot serial route accepts seeded sampling. Logit transforms require a cohort route.
 
+One-slot serving resolves the FAST prompt-window cells (`prompt_rows`, `pf_mha`) at the longest prompt of
+their gate band (32,568 tokens on gfx1151) and chooses the prompt route per request: a prompt inside the
+band runs the prompt windows, as the rank binary does for it, and a longer prompt of a larger `--ctx` runs
+the verify rows. Before, a context beyond the band (the pack's `context_length` is the default) declined
+those cells for every request. EXACT, an explicit `--prompt-rows`, several slots, the layer pair and the
+tensor pair keep their resolution. `STRIX_HY4_SERVE_PROMPT_BAND=0` restores the resolution at the longest
+admitted prompt. Startup prints the band when it applies.
+
 On one node, DFly2 discovery and `--dfly FILE|beside|off` also apply with multiple slots.
 While one request is active the selector can use that slot's DFly2 arm. Each slot shares its own
 target KV with its draft layers and retains its last committed hidden row and sparse key selections.
