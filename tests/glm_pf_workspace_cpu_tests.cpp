@@ -1,6 +1,8 @@
 #include "glm/prefill/glm_pf_load_admission.hpp"
 #include "glm/engine/glm_kvshard_exchange.hpp"
 #include "glm/load/glm_rank_defaults.hpp"
+#include "glm/prefill/glm_pf_kda_scratch.hpp"
+#include "glm/prefill/glm_pf_variants.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -61,9 +63,55 @@ void admission_matrix(pf::CapacityPolicy policy, bool initial_sharded, bool shar
         if (admitted) check(same_layout(selected, expected[first]));
     }
 }
+// KDA prefill scratch (glm_pf_kda_scratch.hpp): the planner and the constructor size from one description. The
+// constructor allocates exactly prep_floats + beta_floats when prep_scratch() and nothing otherwise, and its runtime
+// tally (own_.bytes == device_bytes) adds kda.bytes() as the only KDA scratch term, so these identities are the parity.
+void kda_scratch_plan_checks() {
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20;
+    // The default scan of the variant table is the fused one: the default path owns no prep scratch.
+    const auto* scan = pf::pf_variant_find("STRIX_GLM_PF_KDA_SCAN");
+    check(scan != nullptr && pf::pf_variant_parse(*scan, nullptr) == pf::kKdaScanFusedPrep);
+    check(!pf::kda_scan_needs_prep_scratch(pf::pf_variant_parse(*scan, nullptr)));
+    for (const char* v : {"5", "3", "1"}) check(pf::kda_scan_needs_prep_scratch(pf::pf_variant_parse(*scan, v)));
+    for (const unsigned heads : {32U, 64U}) {
+        for (const unsigned rows : {1U, 512U, 4096U, 8192U}) {
+            const std::uint64_t prep = std::uint64_t{rows} * heads * 4U * 128U, beta = std::uint64_t{rows} * heads,
+                                staging = 3U * std::uint64_t{rows} * heads * 128U;
+            for (const unsigned version : {1U, 3U, 5U, 6U}) {
+                const auto plan = pf::kda_scratch_plan(rows, heads, version);
+                check(plan.scan_version == version);
+                check(plan.prep_scratch() == (version != 6U));
+                // Constructor allocation == planner bytes, buffer by buffer.
+                const std::uint64_t allocated = plan.prep_scratch() ? (plan.prep_floats + plan.beta_floats) * 4U : 0U;
+                check(plan.bytes() == allocated);
+                check(plan.prep_floats == (version == 6U ? 0U : prep) && plan.beta_floats == (version == 6U ? 0U : beta));
+                // Against the incumbent layout (prep + beta + three staging blocks always allocated).
+                check(plan.bytes() + plan.saved_bytes == (prep + beta + staging) * 4U);
+                // A plan admits its own version, and every version when it owns the scratch.
+                for (const unsigned other : {1U, 3U, 5U, 6U}) {
+                    const bool admitted = plan.admits(other);
+                    check(admitted == (other == 6U || version != 6U));
+                    bool refused_late = false;
+                    try { pf::check_kda_scratch(plan, other); }
+                    catch (const std::logic_error& e) {
+                        refused_late = std::string(e.what()).find("needs the prep scratch") != std::string::npos;
+                    }
+                    check(refused_late == !admitted);
+                }
+            }
+        }
+    }
+    // TP2 rank (32 KDA heads) at the automatic 8192 rows: 513 MiB prep + beta and 384 MiB staging no longer allocated.
+    const auto fused = pf::kda_scratch_plan(8192, 32, 6), unfused = pf::kda_scratch_plan(8192, 32, 5);
+    check(fused.bytes() == 0 && fused.saved_bytes == 897U * MiB);
+    check(unfused.bytes() == 513U * MiB && unfused.saved_bytes == 384U * MiB);
+    check(pf::kda_scratch_plan(4096, 32, 6).saved_bytes == 897U * MiB / 2U);  // 256 + 0.5 + 192 MiB
+    std::cout << "PASS: KDA prefill scratch plan (fused scan owns none, planner == constructor, late switch refused)\n";
+}
 }
 
 int main() {
+    kda_scratch_plan_checks();
     using Scratch = pf::ScratchPolicy;
     check(pf::parse_scratch_policy(nullptr) == Scratch::automatic);
     check(pf::parse_scratch_policy("auto") == Scratch::automatic);

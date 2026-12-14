@@ -22,6 +22,7 @@
 #include "glm/prefill/glm_pf_moe.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include "glm/prefill/glm_pf_exact_moe.hpp"
+#include "glm/prefill/glm_pf_kda_scratch.hpp"
 #include "glm/prefill/glm_pf_kda_wmma.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm/prefill/glm_prefill.hpp"
@@ -151,25 +152,28 @@ class GlmPfPath final : public PrefillPath {
 public:
     GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb, bool prefill_iu4)
         : Hk_(kda_heads), Hm_(mla_heads), I_(kExpertI * kda_heads / kKdaHeads), cap_(cap), Rmax_(max_rows),
-          Qmax_(attention_scratch_rows(max_rows)), tb_(tb),
+          Qmax_(attention_scratch_rows(max_rows)), tb_(tb), kda_plan_(kda_scratch_plan(max_rows, kda_heads, kda_scan_active_version())),
           moe_route_(prefill_moe_route(tb, I_ == kMoeInter, exact_moe_enabled(), capacity_layout().routed)),
-          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4)),
+          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4, kda_plan_)),
           attention_window_(Qmax_ < max_rows ? Qmax_ : 0), xmoe_plan_(max_rows) {
         check_geometry(kda_heads, mla_heads, cap, max_rows);
         const std::size_t R = Rmax_, C = static_cast<std::size_t>(Hk_) * kKdaDim;
-        tq_ = own_.alloc<float>(R * C);
-        tk_ = own_.alloc<float>(R * C);
-        tv_ = own_.alloc<float>(R * C);
         qkv_ = own_.alloc<float>(R * 3 * C);
         f_ = own_.alloc<float>(R * C);
         g_ = own_.alloc<float>(R * C);
         b_ = own_.alloc<float>(R * Hk_);
         ta_ = own_.alloc<float>(R * kKdaDim);
         tb128_ = own_.alloc<float>(R * kKdaDim);
-        scr_ = own_.alloc<float>(R * Hk_ * 4 * kKdaDim);
-        beta_ = own_.alloc<float>(R * Hk_);
+        if (kda_plan_.prep_scratch()) {  // scan v1 / v3 / v5 only: v6 fuses the prep and reads neither
+            scr_ = own_.alloc<float>(kda_plan_.prep_floats);
+            beta_ = own_.alloc<float>(kda_plan_.beta_floats);
+        }
         o_ = own_.alloc<float>(R * std::max<std::size_t>(C, static_cast<std::size_t>(Hm_) * kMlaDim));
         y1_ = own_.alloc<float>(R * C);
+        // Contiguous KDA projection staging (pack form) borrows f / g / y1 of the same call (glm_pf_kda_scratch.hpp).
+        tq_ = f_;
+        tk_ = g_;
+        tv_ = y1_;
         qa_ = own_.alloc<float>(R * kQLora);
         qr_ = own_.alloc<float>(R * kQLora);
         q_ = own_.alloc<float>(R * Hm_ * kMlaDim);
@@ -248,12 +252,16 @@ public:
     }
     // Exact bytes the constructor allocates, also used by both admission checks.
     static std::uint64_t device_bytes(unsigned Hk, unsigned Hm, std::uint64_t /*cap*/, unsigned Rmax, PrefillMoeRoute route,
-                                      unsigned attention_rows, bool prefill_iu4) {
+                                      unsigned attention_rows, bool prefill_iu4, const KdaScratchPlan& kda) {
         const std::uint64_t R = Rmax, C = std::uint64_t{Hk} * kKdaDim, I = std::uint64_t{kExpertI} * Hk / kKdaHeads;
-        const std::uint64_t f = 3 * C + 3 * C + 2 * C + Hk + 2 * kKdaDim + std::uint64_t{Hk} * 4 * kKdaDim + Hk +
+        if (kda.prep_floats != (kda.prep_scratch() ? R * Hk * 4 * kKdaDim : 0) || kda.beta_floats != (kda.prep_scratch() ? R * Hk : 0))
+            throw std::logic_error("glm pf path: KDA scratch plan of another geometry");
+        // qkv 3C, f / g 2C, b, ta / tb128; the prep scratch + beta come from the KDA plan (none under scan v6) and the
+        // contiguous q / k / v staging borrows f / g / y1 (no bytes).
+        const std::uint64_t f = 3 * C + 2 * C + Hk + 2 * kKdaDim +
                                 std::max<std::uint64_t>(C, std::uint64_t{Hm} * kMlaDim) + C + 2 * kQLora + std::uint64_t{Hm} * kMlaDim +
                                 2 * kKvLora + std::uint64_t{kIdxHeads} * kIdxDim + 2 * kIdxDim + kIdxHeads + kHidden;
-        std::uint64_t b = R * f * 4 + indexer_workspace_bytes(Rmax) + R * kMaxTokens * 4 + R * 4;
+        std::uint64_t b = R * f * 4 + kda.bytes() + indexer_workspace_bytes(Rmax) + R * kMaxTokens * 4 + R * 4;
         b += R * kHidden * 2;  // xt_ (x16 tiles)
         b += std::uint64_t{attention_rows} * Hm * (2 * kKvLora + kEStride) * 4;
         if (route.legacy_arena) b += prefill_moe_workspace_bound(Rmax);
@@ -343,6 +351,7 @@ public:
         const D::KdaDev kd{H, w.conv, w.A_log, w.dt_bias, w.o_norm};
         float* S = st.S + static_cast<std::size_t>(slot) * H * kKdaDim * kKdaDim;
         float* cv = st.conv + static_cast<std::size_t>(slot) * 3 * C * 3;
+        check_kda_scratch(kda_plan_, kda_scan_active_version());  // a late scan switch on a v6-sized path is refused
         kda_prefill(kd, qkv_, f_, g_, b_, S, cv, scr_, beta_, o_, y1_, c.flag, R, c.stream);
         linear(c, w.o, y1_, y, R, C, kHidden);
     }
@@ -743,6 +752,7 @@ private:
     unsigned Rmax_;
     const unsigned Qmax_;
     TierB tb_;
+    const KdaScratchPlan kda_plan_;  // sized before path_bytes_ (same description as prefill_budget)
     int kv_tile_mode_ = tile::kOff;
     std::set<unsigned> kv_tile_receipts_;
     const PrefillMoeRoute moe_route_;
@@ -781,7 +791,7 @@ private:
     exact_moe::iu4::Scratch iu4_scratch_{};
     std::vector<std::uint32_t> route_ids_;
     std::vector<float> route_weights_;
-    float *tq_, *tk_, *tv_, *qkv_, *f_, *g_, *b_, *ta_, *tb128_, *scr_, *beta_, *o_, *y1_;
+    float *tq_ = nullptr, *tk_ = nullptr, *tv_ = nullptr, *qkv_, *f_, *g_, *b_, *ta_, *tb128_, *scr_ = nullptr, *beta_ = nullptr, *o_, *y1_;
     float *qa_, *qr_, *q_, *kva_, *lat_, *qI_, *key_, *gate_, *wh_, *qt_, *e_, *ob_, *sh_;
     std::uint32_t *keys_, *tok_, *ntok_;
     void* exact_ws_ = nullptr;
@@ -828,7 +838,8 @@ PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64
     PrefillBudget b;
     b.moe_route = prefill_moe_route(tierb, kExpertI * kda_heads / kKdaHeads == kMoeInter, exact_moe_enabled(), capacity_layout().routed);
     b.attention_rows = attention_scratch_rows(max_rows);
-    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4);
+    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4,
+                                     kda_scratch_plan(max_rows, kda_heads, kda_scan_active_version()));
     b.workspace = tierb == TierB::wmma ? GlmPfPath::workspace_bytes(kda_heads, mla_heads, max_rows) : 0;
     if (kv_shard) b.workspace += kKvShardPrefillTemporaryBytes;
     // Covers both explicit/default pipeline 2, including seqpar auto admission.
