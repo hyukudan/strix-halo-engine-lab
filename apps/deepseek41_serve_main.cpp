@@ -4645,7 +4645,7 @@ struct CohortEngineOps {
     CohortEngineOps(BatchForward& forward, SlotPrefill& prefill, Watchdog& watchdog, const Args& a,
                     CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
         : fwd(forward), device(prefill), dog(watchdog), context(a.context),
-          pooled(a.pool != 0U && a.slots > forward.row_limit()), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots), d1_prefix(a.slots),
+          room(forward, a.pool, pool_rule(a.context)), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots), d1_prefix(a.slots),
           logits(forward, forward.model().config.vocab_size, a.slots), drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
         step_rows.reserve(fwd.row_limit());
         refresh_pool();
@@ -4658,7 +4658,9 @@ struct CohortEngineOps {
     std::uint32_t task_slot = 0;
     Watchdog& dog;
     std::uint32_t context = 0;
-    bool pooled = false;
+    // KV room per request follows the allocator: any pool (requested, or the wide cohort's automatic one) reserves
+    // prompt + max_tokens + 1 positions per request, whatever the slot count is against the step's row limit.
+    serve::CohortSlotRoom<BatchForward> room;
     const std::uint64_t pool_bytes;
     std::atomic<std::uint64_t> pool_free_bytes{0};
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
@@ -4744,25 +4746,20 @@ struct CohortEngineOps {
         if (pool_bytes) pool_free_bytes.store(fwd.pool_free_bytes(), std::memory_order_relaxed);
     }
     void bind_slot(std::uint32_t slot, std::span<const std::uint32_t> traits) {
-        if (!pooled || traits.size() != 1U || traits.front() == 0U)
-            throw std::invalid_argument("cohort route: invalid KV reservation");
-        if (!fwd.reserve(slot, traits.front())) throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
+        if (traits.size() != 1U) throw std::invalid_argument("cohort route: invalid KV reservation");
+        room.bind(slot, traits.front());
         refresh_pool();
     }
     void reserve(std::uint32_t slot) {
-        if (pooled && fwd.capacity(slot) != 0U) fwd.reset(slot);
-        else {
-            if (!fwd.reserve(slot, context))
-                throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
-            refresh_pool();
-        }
+        room.reserve(slot);
+        refresh_pool();
         hist.at(slot).clear();
         d1_prefix.at(slot) = false;
         if (active.size() <= slot) active.resize(static_cast<std::size_t>(slot) + 1U, false);
         if (!active[slot]) active[slot] = true, ++active_n;
     }
     void release(std::uint32_t slot) {
-        fwd.release(slot);
+        room.release(slot);
         refresh_pool();
         hist.at(slot).clear();
         d1_prefix.at(slot) = false;
@@ -5033,15 +5030,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto* replay = strix::envcfg::text("STRIX_DS41_DECODER_REPLAY");
     const bool forced_replay = replay && *replay && std::string_view(replay) != "0";
     const serve::PrefixCompatibility compatibility{forced_replay ? 1U : (band.max ? band.min : 0U)};
-    hooks.prepare = [options = a.sampler_options, pooled = ops.pooled, context = a.context, compatibility, &prefill,
-                     largest = fwd.pool_free_positions()](const serve::GenerationJob&, serve::CohortRequest& request) {
+    hooks.prepare = [options = a.sampler_options, &room = ops.room, compatibility, &prefill](
+                        const serve::GenerationJob&, serve::CohortRequest& request) {
         request.sampler_options = options;
         compatibility.constrain(request, prefill->prompt_route(request.prompt));
-        if (pooled) {
-            const auto need = serve::reservation_positions(pool_rule(context), request.prompt.size(), request.max_tokens);
-            if (need > largest) throw std::invalid_argument("prompt + max_tokens exceed the KV pool");
-            request.traits = {static_cast<std::uint32_t>(need)};
-        }
+        if (room.pooled()) request.traits = {room.request_positions(request.prompt.size(), request.max_tokens)};
     };
     hooks.scheduler_admin = true;
     hooks.scheduler_metrics = true;
@@ -5060,9 +5053,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     // whole prompts (its pieces ride the verify step instead).
     cc.prompt_piece_rows = phase.enabled ? 0U : a.piece_rows();
     auto scheduling = dsv::ds41_cohort_scheduling(cc);
-    if (ops.pooled) {
-        scheduling.request_fits = [&fwd](const serve::CohortRequest& request) {
-            return request.traits.empty() || request.traits.front() <= fwd.pool_free_positions();
+    if (ops.room.pooled()) {
+        scheduling.request_fits = [&room = ops.room](const serve::CohortRequest& request) {
+            return request.traits.empty() || room.fits(request.traits.front());
         };
     }
     scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");

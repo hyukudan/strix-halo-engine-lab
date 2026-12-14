@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -522,6 +523,186 @@ void test_wide_cohort() {
     check(sv::cohort_pool_positions(0U, slots, pass_rows, cfg.capacity) == 0U &&
               sv::cohort_pool_positions(std::nullopt, pass_rows, pass_rows, cfg.capacity) == 0U,
           "explicit zero and narrow cohort keep dedicated positions");
+}
+
+// BatchForward's KV allocator (reserve / release / reset / capacity / pool_free_positions): a pool of `pool` positions
+// plus 16 per slot, first fit in units of 8 with 8 of slack per reservation; without a pool every slot owns the context.
+struct FakeKvPool {
+    FakeKvPool(std::uint32_t slots, std::uint32_t context, std::uint32_t pool)
+        : max(context), pooled(pool != 0U), held(slots, 0U), begin(slots, 0U), units(slots, 0U) {
+        if (pooled) free[0] = std::uint64_t{pool} + 16U * slots;
+    }
+    bool reserve(std::uint32_t slot, std::uint32_t positions) {
+        if (positions > max) return false;
+        if (!pooled) {
+            held.at(slot) = max;
+            return true;
+        }
+        const std::uint64_t need = (std::uint64_t{positions} + 7U) / 8U * 8U + 8U;
+        release(slot);
+        const auto it = std::find_if(free.begin(), free.end(), [&](const auto& f) { return f.second >= need; });
+        if (it == free.end()) return false;
+        const auto at = it->first, left = it->second - need;
+        free.erase(it);
+        if (left != 0U) free[at + need] = left;
+        begin[slot] = at;
+        units[slot] = need;
+        held[slot] = positions;
+        live_now += 1U;
+        peak_live = std::max(peak_live, live_now);
+        full_context += positions == max ? 1U : 0U;
+        return true;
+    }
+    void release(std::uint32_t slot) {
+        if (!pooled || units.at(slot) == 0U) return;
+        auto it = free.emplace(begin[slot], units[slot]).first;
+        if (it != free.begin()) {
+            const auto prev = std::prev(it);
+            if (prev->first + prev->second == it->first) {
+                prev->second += it->second;
+                free.erase(it);
+                it = prev;
+            }
+        }
+        const auto next = std::next(it);
+        if (next != free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            free.erase(next);
+        }
+        units[slot] = 0U;
+        held[slot] = 0U;
+        live_now -= 1U;
+    }
+    void reset(std::uint32_t) { ++resets; }
+    [[nodiscard]] std::uint32_t capacity(std::uint32_t slot) const { return held.at(slot); }
+    [[nodiscard]] std::uint64_t pool_free_positions() const {
+        std::uint64_t best = 0;
+        for (const auto& [at, len] : free) best = std::max(best, len);
+        return best >= 16U ? (best - 8U) / 8U * 8U : 0U;
+    }
+
+    std::uint32_t max;
+    bool pooled;
+    std::vector<std::uint32_t> held;
+    std::vector<std::uint64_t> begin, units;
+    std::map<std::uint64_t, std::uint64_t> free;
+    std::uint64_t resets = 0, live_now = 0, peak_live = 0, full_context = 0;
+};
+
+// The serve binding of the cohort's KV room (CohortEngineOps: bind_slot / reserve / release over CohortSlotRoom).
+struct PoolOps : FakeOps {
+    PoolOps(std::uint32_t slots, std::uint32_t context, std::uint32_t pool_positions)
+        : FakeOps(slots), pool(slots, context, pool_positions), room(pool, pool_positions, sv::ReservationRule{context, 1U, 1U, 1U}) {}
+    void bind_slot(std::uint32_t slot, std::span<const std::uint32_t> traits) {
+        check(traits.size() == 1U, "one reservation word per request");
+        room.bind(slot, traits.front());
+    }
+    void reserve(std::uint32_t slot) {
+        room.reserve(slot);
+        FakeOps::reserve(slot);
+    }
+    void release(std::uint32_t slot) {
+        room.release(slot);
+        FakeOps::release(slot);
+    }
+    FakeKvPool pool;
+    sv::CohortSlotRoom<FakeKvPool> room;
+};
+
+// A position pool reserves per request whatever the slot count is against the step's row limit: an explicit pool
+// with slots <= row_limit used to take the whole context for every slot from a pool that holds fewer contexts.
+void test_pool_binding(std::uint32_t slots) {
+    constexpr std::uint32_t pass_rows = 8U, context = 4096U;
+    const std::string name = "pool binding (slots " + std::to_string(slots) + ", row limit 8)";
+    {
+        // Saturation and release on the allocator binding: a pool of 48 positions (+ 16 per slot) and requests of
+        // 40 positions (48 units each).
+        FakeKvPool pool(slots, context, 48U);
+        sv::CohortSlotRoom<FakeKvPool> room(pool, 48U, sv::ReservationRule{context, 1U, 1U, 1U});
+        const auto whole = pool.pool_free_positions();
+        const auto fit = static_cast<std::uint32_t>((48U + 16U * slots) / 48U);
+        check(room.pooled(), name + ": the room follows the allocator's pool");
+        check(room.request_positions(31U, 8U) == 40U, name + ": a request reserves prompt + max_tokens + 1");
+        bool refused = false;
+        try {
+            (void)room.request_positions(context, 8U);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused, name + ": a request no empty pool holds is refused at admission");
+        for (std::uint32_t slot = 0; slot < fit; ++slot) {
+            check(room.fits(40U), name + ": room before saturation");
+            room.bind(slot, 40U);
+            room.reserve(slot);  // the fresh request keeps its bound reservation
+            check(pool.capacity(slot) == 40U, name + ": the slot holds its request's positions, not the context");
+        }
+        check(pool.resets == fit && pool.full_context == 0U, name + ": no slot took the whole context from the pool");
+        check(!room.fits(40U), name + ": the pool is saturated");
+        bool no_room = false;
+        try {
+            room.bind(fit, 40U);
+        } catch (const std::runtime_error&) {
+            no_room = true;
+        }
+        check(no_room, name + ": a reservation past saturation is refused");
+        room.release(0U);
+        check(room.fits(40U), name + ": a release returns its positions");
+        room.bind(fit, 40U);
+        check(pool.capacity(fit) == 40U && pool.capacity(0U) == 0U, name + ": the freed range is reused");
+        for (std::uint32_t slot = 0; slot <= fit; ++slot) room.release(slot);
+        check(pool.pool_free_positions() == whole && pool.live_now == 0U, name + ": every range returns and merges");
+    }
+    {
+        // Dedicated slots: no per-request reservation, every slot owns the context.
+        FakeKvPool pool(slots, context, 0U);
+        sv::CohortSlotRoom<FakeKvPool> room(pool, 0U, sv::ReservationRule{context, 1U, 1U, 1U});
+        check(!room.pooled() && room.request_positions(31U, 8U) == 0U && room.fits(context),
+              name + ": dedicated slots reserve nothing per request");
+        bool invalid = false;
+        try {
+            room.bind(0U, 40U);
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        room.reserve(0U);
+        check(invalid && pool.capacity(0U) == context, name + ": a dedicated slot holds the context");
+    }
+    // The decoder over the binding: a pool of two contexts serves every slot at once (prompt + max_tokens + 1 each),
+    // and a pool that holds two requests makes the others wait for a release.
+    for (const std::uint32_t pool_positions : {2U * context, 32U}) {
+        PoolOps ops(slots, context, pool_positions);
+        ops.row_limit = pass_rows;
+        auto cfg = config(slots, 0U);
+        cfg.capacity = context;
+        cfg.row_limit = pass_rows;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto schedule = ds::ds41_cohort_scheduling(cfg);
+        schedule.request_fits = [&](const CohortRequest& r) { return r.traits.empty() || ops.room.fits(r.traits.front()); };
+        CohortDecoder dec(*backend, std::move(schedule));
+        const auto prompt = prompt_of(5U, 3U);
+        const auto expected = solo(prompt, 8U);
+        for (std::uint32_t i = 0; i < slots + 2U; ++i) {
+            auto r = request(i + 1U, prompt, 8U);
+            r.traits = {ops.room.request_positions(r.prompt.size(), r.max_tokens)};
+            check(r.traits.front() == 14U, name + ": the request's pooled reservation");
+            dec.submit(std::move(r));
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == slots + 2U, name + ": every pooled request finishes");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == expected,
+                  name + ": pooled lane equals solo" + (result.error.empty() ? "" : " (" + result.error + ")"));
+        check(ops.pool.full_context == 0U, name + ": no request took the whole context");
+        if (pool_positions == 32U) {
+            // 14 positions = 24 units; 32 + 16 x slots units in the pool
+            const auto fit = (32U + 16U * slots) / 24U;
+            check(ops.pool.peak_live == std::min<std::uint64_t>(fit, slots), name + ": the pool bounds the live requests");
+        } else {
+            check(ops.pool.peak_live == slots, name + ": every slot is served from the pool at once");
+        }
+        check(ops.pool.live_now == 0U, name + ": every reservation was released");
+    }
 }
 
 void test_group() {
@@ -1663,6 +1844,7 @@ int main() {
     test_decode_overlap(8U, 7U);
     test_concurrent(0);
     test_wide_cohort();
+    for (const auto slots : {4U, 8U, 12U}) test_pool_binding(slots);  // slots <, ==, > the step's row limit
     test_group();
     test_opt_in_prefill_burst();
     test_stepped_joiner(true);
