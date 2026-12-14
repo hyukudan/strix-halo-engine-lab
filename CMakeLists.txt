@@ -670,10 +670,20 @@ if(STRIX_ENABLE_CUDA)
     endif()
     set_target_properties(strix_rot_lut_pack_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
 endif()
+# Optional HIP accelerator of the H64 pair plain coder (strix/weight/rot_lut_pack_hip.hpp, any HIP target incl.
+# gfx1151): the host search instantiated on the device, bitwise the CPU coder's payload and error sums. Without
+# STRIX_ENABLE_HIP_RUNTIME the library is host only and reports compiled() == false.
+add_library(strix_rot_lut_pack_hip STATIC src/weight/rot_lut_pack_hip.cpp)
+target_link_libraries(strix_rot_lut_pack_hip PRIVATE strix-weight)
+target_include_directories(strix_rot_lut_pack_hip PUBLIC include PRIVATE src)
+target_compile_features(strix_rot_lut_pack_hip PUBLIC cxx_std_20)
+target_compile_options(strix_rot_lut_pack_hip PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_strix_rlp_warn}>")
+# Its device half (src/core/rot_lut_pair_coder.hip) is added with the HIP runtime targets below.
 # Matrices of a checkpoint (+ optional input moments) -> one checked pack of rot-lut4-g32-v1 / rot-lut6-g32-v1 entries.
 add_executable(strix-rot-lut-pack-build tools/rot_lut_pack_build.cpp)
 # --family binds each family's own tensor naming map (ERNIE's reads its checkpoint schema inventory).
-target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight strix_rot_lut_pack_cuda Threads::Threads)
+target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight strix_rot_lut_pack_cuda strix_rot_lut_pack_hip
+    Threads::Threads)
 target_include_directories(strix-rot-lut-pack-build PRIVATE src include)
 strix_target_warnings(strix-rot-lut-pack-build)
 # Coder timing on synthetic rows (factor + coding seconds, image hash): no model, no device.
@@ -6111,6 +6121,44 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     set_target_properties(strix_hip_rot_lut PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_hip_rot_lut PUBLIC strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
     strix_target_warnings(strix_hip_rot_lut)
+    # Device half of the H64 pair plain coder (strix_rot_lut_pack_hip, defined with strix-rot-lut-pack-build).
+    # No contraction and IEEE denormals: the FP32 rotation and the FP64 scale search round exactly as the host coder.
+    target_sources(strix_rot_lut_pack_hip PRIVATE src/core/rot_lut_pair_coder.hip)
+    target_compile_definitions(strix_rot_lut_pack_hip PRIVATE STRIX_ROT_LUT_PACK_HIP_ENABLED=1)
+    target_include_directories(strix_rot_lut_pack_hip PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_link_libraries(strix_rot_lut_pack_hip PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+    target_compile_options(strix_rot_lut_pack_hip PRIVATE
+        "$<$<COMPILE_LANGUAGE:HIP>:-O3;${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee>")
+    if(NOT MSVC)
+        set(_strix_rlp_hip_warn -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+        if(STRIX_WARNINGS_AS_ERRORS)
+            list(APPEND _strix_rlp_hip_warn -Werror)
+        endif()
+        target_compile_options(strix_rot_lut_pack_hip PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:${_strix_rlp_hip_warn}>")
+    endif()
+    set_target_properties(strix_rot_lut_pack_hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+        HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    # The tool links the HIP objects of the coder, so it links as HIP and needs the device targets too.
+    set_target_properties(strix-rot-lut-pack-build PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    if(STRIX_CHECK_KERNEL_SCRATCH)
+        strix_check_kernel_scratch(strix-rot-lut-pack-build)
+    endif()
+    if(BUILD_TESTING)
+        # Host C++ only: links the coder library and the HIP runtime. --bench prints CPU vs device coder timings.
+        add_executable(strix-hip-rot-lut-pack-coder-tests tests/hip_rot_lut_pack_coder_tests.cpp)
+        target_compile_definitions(strix-hip-rot-lut-pack-coder-tests PRIVATE __HIP_PLATFORM_AMD__=1)
+        target_include_directories(strix-hip-rot-lut-pack-coder-tests SYSTEM PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+        target_include_directories(strix-hip-rot-lut-pack-coder-tests PRIVATE include src)
+        target_link_libraries(strix-hip-rot-lut-pack-coder-tests PRIVATE strix_rot_lut_pack_hip strix-weight
+            "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads)
+        set_target_properties(strix-hip-rot-lut-pack-coder-tests PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        strix_target_warnings(strix-hip-rot-lut-pack-coder-tests)
+        if(NOT MSVC)
+            target_compile_options(strix-hip-rot-lut-pack-coder-tests PRIVATE -ffp-contract=off)
+        endif()
+        add_test(NAME strix-hip-rot-lut-pack-coder-tests COMMAND strix-hip-rot-lut-pack-coder-tests)
+        set_tests_properties(strix-hip-rot-lut-pack-coder-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+    endif()
     add_executable(strix-hip-rot-lut325-bench EXCLUDE_FROM_ALL tools/bench/rot_lut325_bandwidth.cpp)
     target_compile_definitions(strix-hip-rot-lut325-bench PRIVATE __HIP_PLATFORM_AMD__=1)
     target_include_directories(strix-hip-rot-lut325-bench SYSTEM PRIVATE "${STRIX_HIP_INCLUDE_DIR}")

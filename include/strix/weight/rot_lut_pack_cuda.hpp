@@ -6,25 +6,17 @@
 // search without contraction (--fmad=false), the same tie rules. Its payload equals the CPU payload byte for byte;
 // tests/cuda_core/rot_lut_pack_coder_tests.cpp checks that. Builds without STRIX_ENABLE_CUDA keep compiled() false
 // and code_pair_matrix() throws std::runtime_error.
+#include "strix/weight/rot_lut_pack_device.hpp"
+
 #include <cstddef>
-#include <cstdint>
 #include <span>
-#include <vector>
 
 namespace strix::weight::rot_lut::cuda_pack {
 
-struct PairCoderOptions {
-    int device = 0;
-    // Device bytes of one streamed slab of FP32 source rows (rounded to whole tile rows, at least one tile row).
-    // Peak device memory is about 1.1x this value, independent of the matrix size.
-    std::size_t max_chunk_bytes = std::size_t{256} << 20U;
-};
-
-struct PairCoderResult {
-    std::vector<std::uint8_t> payload;  // the image, exactly the format's pack(shape, w)
-    std::size_t chunks = 0;             // streamed slabs
-    std::size_t peak_device_bytes = 0;  // device allocation of the slab buffers
-};
+// The slab budget and result every device pair coder shares (strix/weight/rot_lut_pack_device.hpp). This coder
+// leaves has_error_sums false: the caller measures the image with build::pair_coded_matrix.
+using device_pack::PairCoderOptions;
+using device_pack::PairCoderResult;
 
 [[nodiscard]] bool compiled() noexcept;
 

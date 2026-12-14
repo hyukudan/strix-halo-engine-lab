@@ -6,12 +6,15 @@
 //   kTileBytes, kMagic, kScaleOffset, kName (the prefix of its error texts)
 //   level_x(code), level_y(code)          signed levels of a pair code
 //   nearest(a, b, scale)                  the magnitude code closest to (a, b) >= 0 at this scale (its own tie rule)
+//                                         (level_x, level_y, nearest, with_signs, the seeds, encode and store are
+//                                         also read on the device: strix/core/rot_lut_pair_fit.hpp)
 //   with_signs(code, x_negative, y_negative)
 //   kSeedRms, kSeedPeak, kSeedFlat, kSeedTail   start scales of the plain search, as factors of rms or peak
 //   store(tile, lane, group), load(tile, lane), copy(from_tile, from_lane, to_tile, to_lane)   code bytes of a lane
 //   encode(Pairs) -> Group, decode(Group) -> Pairs
 // The bytes a format produced before it was expressed this way are unchanged: the sums keep their order and types.
 #include "strix/core/rot_lut_pair.hpp"
+#include "strix/core/rot_lut_pair_fit.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 
 #include <algorithm>
@@ -54,61 +57,15 @@ struct Body {
         return {static_cast<std::size_t>(t), (row % n) * l + g % l};
     }
 
-    // Plain search of one rotated group: three start scales, up to four alternations of nearest codes and the
-    // least-squares scale rounded to the stored grid, the least squared error kept (the earlier code on ties).
-    struct Fit {
-        Pairs best{};
-        double error = std::numeric_limits<double>::infinity();
-
-        void refine(const float* x, double target) {
-            std::uint16_t previous = 0xffffU;
-            for (unsigned iter = 0; iter < 4; ++iter) {
-                Pairs trial{};
-                if (!encode_scale(target, trial.scale) || trial.scale == previous) break;
-                previous = trial.scale;
-                const double scale = weight::ieee_half::decode(trial.scale) * kUnit;
-                double dot = 0;
-                unsigned norm = 0;
-                for (unsigned i = 0; i < kGroup; i += 8) {
-                    for (unsigned j = 0; j < 4; ++j) {
-                        const float u = x[i + j], v = x[i + j + 4];
-                        const double a = std::abs(u), b = std::abs(v);
-                        const unsigned code = F::nearest(a, b, scale);
-                        const int lx = F::level_x(code), ly = F::level_y(code);
-                        norm += static_cast<unsigned>(lx * lx + ly * ly);
-                        dot += a * lx + b * ly;
-                        trial.code[i / 2 + j] = static_cast<std::uint8_t>(F::with_signs(code, u < 0, v < 0));
-                    }
-                }
-                // Squared error minus the constant input energy. Keep the
-                // earlier code on ties, including the canonical all-zero group.
-                const double e = scale * (scale * norm - 2 * dot);
-                if (e < error) {
-                    error = e;
-                    best = trial.scale ? trial : Pairs{};
-                }
-                target = dot / (norm * static_cast<double>(kUnit));
-            }
-        }
-    };
-
+    // Plain search of one rotated group (strix/core/rot_lut_pair_fit.hpp, the source the device coders share).
     static Group quantize_rotated(std::span<const float, kGroup> x) {
-        double energy = 0, peak = 0;
-        for (const double v : x) {
-            if (!std::isfinite(v)) invalid("nonfinite input or rotation");
-            energy += v * v;
-            peak = std::max(peak, std::abs(v));
+        Pairs best;
+        switch (fit::search<F>(x.data(), best)) {
+        case fit::Status::ok: break;
+        case fit::Status::nonfinite: invalid("nonfinite input or rotation");
+        case fit::Status::overflow: throw std::overflow_error(std::string(F::kName) + ": scale outside finite range");
         }
-        if (energy == 0) return {};
-        Fit fit;
-        const double rms = std::sqrt(energy / kGroup);
-        fit.refine(x.data(), rms * F::kSeedRms);
-        fit.refine(x.data(), peak * F::kSeedPeak);
-        // A flat magnitude vector (e.g. an isolated spike) has a dedicated
-        // diagonal code. Otherwise seed a wider grid for the tails.
-        fit.refine(x.data(), rms * (peak < 1.5 * rms ? F::kSeedFlat : F::kSeedTail));
-        if (!std::isfinite(fit.error)) throw std::overflow_error(std::string(F::kName) + ": scale outside finite range");
-        return F::encode(fit.best);
+        return F::encode(best);
     }
 
     static Group quantize(std::span<const float, kGroup> source) {

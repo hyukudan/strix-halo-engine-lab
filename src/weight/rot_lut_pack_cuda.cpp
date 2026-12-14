@@ -1,8 +1,5 @@
 #include "strix/weight/rot_lut_pack_cuda.hpp"
 
-#include "strix/core/rot_lut275.hpp"
-#include "strix/core/rot_lut325.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -27,24 +24,20 @@ bool compiled() noexcept {
 
 void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns,
                       const PairCoderOptions& options, PairCoderResult& out, unsigned bits) {
-    if (bits != 325U && bits != 275U) throw std::invalid_argument("rot-lut pair CUDA coder: width word must be 325 or 275");
-    const std::string name = bits == 275U ? "rot-lut275" : "rot-lut325";
-    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
-        throw std::invalid_argument(name + " CUDA coder: bad matrix size");
-    const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
-    if ((bits == 275U ? core::rot_lut275::Shape{r, k, 1U}.bytes() : core::rot_lut325::Shape{r, k, 1U}.bytes()) == 0U)
-        throw std::invalid_argument(name + " CUDA coder: a matrix needs complete 64-column groups and tiles");
+    const std::string name = device_pack::pair_format_name(bits);
+    const auto shape = device_pack::pair_matrix_shape(w, rows, columns, bits, "CUDA coder");
     for (const float v : w)
         if (!std::isfinite(v)) throw std::invalid_argument(name + ": nonfinite input or rotation");
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
     std::string detail;
-    switch (code_pair_matrix_cuda(bits, w, r, k, options, out, detail)) {
+    switch (code_pair_matrix_cuda(bits, w, shape.rows, shape.columns, options, out, detail)) {
     case 0: return;
     case 1: throw std::invalid_argument(name + ": nonfinite input or rotation");
     case 2: throw std::overflow_error(name + ": scale outside finite range");
     default: throw std::runtime_error(name + " CUDA coder: " + detail);
     }
 #else
+    (void)shape;
     (void)options;
     (void)out;
     throw std::runtime_error(name + " CUDA coder: not built (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");

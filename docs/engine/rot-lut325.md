@@ -219,6 +219,19 @@ entry per matrix: storage `strix.rot_lut325_h64`, coder label
 the fixed-table coder. The coder reads no statistics, so such lines
 code side by side under `--jobs` and the pack bytes do not depend on
 the job count. A pack with a 3.25-bit entry has first gate TURBO.
+
+`--hip` / `--hip-device N` (a `STRIX_ENABLE_HIP_RUNTIME` build, any
+HIP target including gfx1151) or `--cuda` / `--cuda-device N` (a
+`STRIX_ENABLE_CUDA` build) code these plain lines on a GPU; give at
+most one. Both write the CPU coder's payload byte for byte, stream
+the source in bounded slabs (256 MiB by default) and throw the CPU
+coder's exception for the same first failing group. The HIP coder
+runs the host search itself (`strix/core/rot_lut_pair_fit.hpp`), one
+lane per pair with the host's FP64 summation order, and returns the
+image's error sums, so the reported weight error needs no host
+decode. A build without the backend refuses the flag by name.
+`strix-hip-rot-lut-pack-coder-tests` checks payload and error bits
+against the CPU coder (`--bench` adds CPU and device timings).
 The [hybrid overlay](hybrid-rot-lut-overlay.md#routed-replacement)
 binds such entries as routed expert banks.
 

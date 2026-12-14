@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,18 @@
 #define STRIX_R275_HD __host__ __device__
 #else
 #define STRIX_R275_HD
+#endif
+// The codebook trait below is device-visible for HIP (the HIP pair coder). CUDA translation units read it on the host
+// only, as rot_lut325::PairCodebook.
+#if defined(__HIPCC__)
+#define STRIX_R275_CODER_HD __host__ __device__
+#else
+#define STRIX_R275_CODER_HD
+#endif
+#if defined(__HIP_DEVICE_COMPILE__)
+#define STRIX_R275_CODER_UNROLL _Pragma("unroll")
+#else
+#define STRIX_R275_CODER_UNROLL
 #endif
 
 namespace strix::core::rot_lut275 {
@@ -79,6 +92,64 @@ struct Group {
     std::uint32_t mask{};
     std::uint16_t scale{};  // positive finite binary16, low three bits zero
 };
+// The 2.75-bit codebook and lane bytes as host and device coders read them (strix/core/rot_lut_pair_fit.hpp).
+struct PairCodebook {
+    using Group = rot_lut275::Group;
+    static constexpr unsigned kTileBytes = rot_lut275::kTileBytes, kMagic = rot_lut275::kMagic;
+    using Shape = rot_lut_pair::Shape<kTileBytes>;
+    static constexpr unsigned kScaleOffset = rot_lut275::kScaleOffset;
+    static constexpr const char* kName = "rot-lut275";
+    // Start scales: the usage-weighted RMS level of the codebook, its top level, the diagonal point of a flat
+    // magnitude vector, and a wider grid for the tails.
+    static constexpr double kSeedRms = 64.0 / kRmsLevel, kSeedPeak = 64.0 / kTopLevel, kSeedFlat = 64.0 / kFlatLevel,
+                            kSeedTail = 64.0 / (0.8 * kRmsLevel);
+
+    STRIX_R275_CODER_HD static constexpr int level_x(unsigned code) { return rot_lut275::level_x(code); }
+    STRIX_R275_CODER_HD static constexpr int level_y(unsigned code) { return rot_lut275::level_y(code); }
+    STRIX_R275_CODER_HD static constexpr unsigned with_signs(unsigned code, bool x_negative, bool y_negative) {
+        return code | (x_negative ? 8U : 0U) | (x_negative != y_negative ? 16U : 0U);
+    }
+    // The eight magnitude points, the lowest index on ties.
+    STRIX_R275_CODER_HD static unsigned nearest(double a, double b, double scale) {
+        unsigned code = 0;
+        double distance = std::numeric_limits<double>::infinity();
+        STRIX_R275_CODER_UNROLL
+        for (unsigned c = 0; c < 8U; ++c) {
+            const double dx = a - scale * kX[c], dy = b - scale * kY[c];
+            const double d = dx * dx + dy * dy;
+            if (d < distance) {
+                distance = d;
+                code = c;
+            }
+        }
+        return code;
+    }
+    STRIX_R275_CODER_HD static Group encode(const Pairs& pairs) {
+        Group group{};
+        if (!pairs.scale) return group;
+        group.scale = pairs.scale;
+        STRIX_R275_CODER_UNROLL
+        for (unsigned strip = 0; strip < 8U; ++strip)
+            STRIX_R275_CODER_UNROLL
+            for (unsigned j = 0; j < 4U; ++j) {
+                const unsigned code = pairs.code[4U * strip + j];
+                group.words[strip / 2U] |= (code & 15U) << (8U * j + 4U * (strip & 1U));
+                group.mask |= ((code >> 4U) & 1U) << (8U * j + strip);
+            }
+        return group;
+    }
+    // The code bytes of one lane (its scale field is the tile's, written by the caller).
+    STRIX_R275_CODER_HD static void store(std::uint8_t* tile, unsigned lane, const Group& group) {
+        STRIX_R275_CODER_UNROLL
+        for (unsigned w = 0; w < 4U; ++w)
+            STRIX_R275_CODER_UNROLL
+            for (unsigned b = 0; b < 4U; ++b)
+                tile[kNibbleBytes * lane + 4U * w + b] = static_cast<std::uint8_t>(group.words[w] >> (8U * b));
+        STRIX_R275_CODER_UNROLL
+        for (unsigned b = 0; b < 4U; ++b) tile[kMaskOffset + kMaskBytes * lane + b] = static_cast<std::uint8_t>(group.mask >> (8U * b));
+    }
+};
+
 [[nodiscard]] Group quantize(std::span<const float, kGroup> source);
 // The same search on a group that is already rotated (the calibrated coder's start point).
 [[nodiscard]] Group quantize_rotated(std::span<const float, kGroup> rotated);
@@ -138,3 +209,5 @@ void window(View matrix, unsigned expert, unsigned first_row, unsigned rows, uns
 }  // namespace strix::core::rot_lut275
 
 #undef STRIX_R275_HD
+#undef STRIX_R275_CODER_HD
+#undef STRIX_R275_CODER_UNROLL

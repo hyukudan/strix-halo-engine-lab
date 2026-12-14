@@ -2,55 +2,16 @@
 
 #include "core/rot_lut_pair_body.hpp"
 
-#include <limits>
+#include <algorithm>
 
 namespace strix::core::rot_lut325 {
 namespace {
 
-constexpr unsigned word_offset(unsigned lane, unsigned word) {
-    // One 128-bit and one 64-bit load per lane. Both planes start on
-    // cache-line boundaries even for a single-tile matrix.
-    return word < 4 ? 16 * lane + 4 * word : 16 * kLanes + 8 * lane + 4 * (word - 4);
-}
-
-// The 3.25-bit format as the shared bodies read it (core/rot_lut_pair_body.hpp).
-struct Format {
-    using Shape = rot_lut325::Shape;
-    using Group = rot_lut325::Group;
+// The 3.25-bit format as the shared bodies read it (core/rot_lut_pair_body.hpp): the host/device codebook
+// (PairCodebook, strix/core/rot_lut325.hpp) and the host-only reads of a lane.
+struct Format : PairCodebook {
     using Image = rot_lut325::Image;
-    static constexpr unsigned kTileBytes = rot_lut325::kTileBytes, kMagic = rot_lut325::kMagic;
-    static constexpr unsigned kScaleOffset = rot_lut325::kScaleOffset;
-    static constexpr const char* kName = "rot-lut325";
-    static constexpr double kSeedRms = 64.0 / 51.0, kSeedPeak = 64.0 / 124.0, kSeedFlat = 64.0 / 12.0, kSeedTail = 64.0 / 41.0;
 
-    static constexpr int level_x(unsigned code) { return rot_lut325::level_x(code); }
-    static constexpr int level_y(unsigned code) { return rot_lut325::level_y(code); }
-    static constexpr unsigned with_signs(unsigned code, bool x_negative, bool y_negative) {
-        return code | (x_negative ? 2U : 0U) | (y_negative ? 32U : 0U);
-    }
-    // At fixed scale each of the four subgrids separates into two binary
-    // decisions per coordinate. Only four distances per pair, not 64.
-    static unsigned nearest(double a, double b, double scale) {
-        unsigned code = 0;
-        double distance = std::numeric_limits<double>::infinity();
-        for (unsigned c = 0; c < 4; ++c) {
-            const unsigned ix = 4 * c + unsigned{2 * a > scale * (kX[4 * c] + kX[4 * c + 1])};
-            const unsigned iy = c + 4 * unsigned{2 * b > scale * (kY[c] + kY[c + 4])};
-            const double dx = a - scale * kX[ix], dy = b - scale * kY[iy];
-            const double d = dx * dx + dy * dy;
-            if (d < distance) {
-                distance = d;
-                code = ix | (iy << 2U);
-            }
-        }
-        return code;
-    }
-
-    static void store(std::uint8_t* tile, unsigned lane, const Group& group) {
-        for (unsigned w = 0; w < 6; ++w)
-            for (unsigned b = 0; b < 4; ++b)
-                tile[word_offset(lane, w) + b] = static_cast<std::uint8_t>(group.words[w] >> (8 * b));
-    }
     static Group load(const std::uint8_t* tile, unsigned lane) {
         Group result{};
         for (unsigned w = 0; w < 6; ++w)
@@ -60,22 +21,6 @@ struct Format {
     static void copy(const std::uint8_t* a, unsigned from, std::uint8_t* b, unsigned to) {
         std::copy_n(a + 16 * from, 16, b + 16 * to);
         std::copy_n(a + 16 * kLanes + 8 * from, 8, b + 16 * kLanes + 8 * to);
-    }
-
-    // words[0..2] and words[3..5] each hold four strips. Strips 0..2 of a half are the low six bits of the bytes of
-    // one word, the fourth strip is the two high bits of the same bytes of all three.
-    static Group encode(const Pairs& pairs) {
-        Group group{};
-        if (!pairs.scale) return group;
-        group.scale = pairs.scale;
-        for (unsigned strip = 0; strip < 8; ++strip)
-            for (unsigned j = 0; j < 4; ++j) {
-                const unsigned code = pairs.code[4 * strip + j] & 63U, base = strip / 4 * 3, s = strip % 4;
-                if (s < 3) group.words[base + s] |= code << (8 * j);
-                else
-                    for (unsigned w = 0; w < 3; ++w) group.words[base + w] |= ((code >> (2 * w)) & 3U) << (8 * j + 6);
-            }
-        return group;
     }
     static Pairs decode(const Group& group) {
         Pairs pairs{};

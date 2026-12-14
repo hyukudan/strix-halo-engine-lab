@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,18 @@
 #define STRIX_R325_HD __host__ __device__
 #else
 #define STRIX_R325_HD
+#endif
+// The codebook trait below is device-visible for HIP (the HIP pair coder). CUDA translation units read it on the host
+// only: nvcc would need --expt-relaxed-constexpr for the std::array tables and std::numeric_limits it uses.
+#if defined(__HIPCC__)
+#define STRIX_R325_CODER_HD __host__ __device__
+#else
+#define STRIX_R325_CODER_HD
+#endif
+#if defined(__HIP_DEVICE_COMPILE__)
+#define STRIX_R325_CODER_UNROLL _Pragma("unroll")
+#else
+#define STRIX_R325_CODER_UNROLL
 #endif
 
 namespace strix::core::rot_lut325 {
@@ -64,6 +77,71 @@ struct Group {
     std::array<std::uint32_t, 6> words{};
     std::uint16_t scale{};  // positive finite binary16, low three bits zero
 };
+// The 3.25-bit codebook and lane bytes as host and device coders read them (strix/core/rot_lut_pair_fit.hpp).
+// Byte offset of word w of a lane: one 128-bit and one 64-bit load per lane. Both planes start on cache-line
+// boundaries even for a single-tile matrix.
+STRIX_R325_HD constexpr unsigned word_offset(unsigned lane, unsigned word) {
+    return word < 4U ? 16U * lane + 4U * word : 16U * kLanes + 8U * lane + 4U * (word - 4U);
+}
+struct PairCodebook {
+    using Group = rot_lut325::Group;
+    static constexpr unsigned kTileBytes = rot_lut325::kTileBytes, kMagic = rot_lut325::kMagic;
+    using Shape = rot_lut_pair::Shape<kTileBytes>;
+    static constexpr unsigned kScaleOffset = rot_lut325::kScaleOffset;
+    static constexpr const char* kName = "rot-lut325";
+    static constexpr double kSeedRms = 64.0 / 51.0, kSeedPeak = 64.0 / 124.0, kSeedFlat = 64.0 / 12.0, kSeedTail = 64.0 / 41.0;
+
+    STRIX_R325_CODER_HD static constexpr int level_x(unsigned code) { return rot_lut325::level_x(code); }
+    STRIX_R325_CODER_HD static constexpr int level_y(unsigned code) { return rot_lut325::level_y(code); }
+    STRIX_R325_CODER_HD static constexpr unsigned with_signs(unsigned code, bool x_negative, bool y_negative) {
+        return code | (x_negative ? 2U : 0U) | (y_negative ? 32U : 0U);
+    }
+    // At fixed scale each of the four subgrids separates into two binary
+    // decisions per coordinate. Only four distances per pair, not 64.
+    STRIX_R325_CODER_HD static unsigned nearest(double a, double b, double scale) {
+        unsigned code = 0;
+        double distance = std::numeric_limits<double>::infinity();
+        STRIX_R325_CODER_UNROLL
+        for (unsigned c = 0; c < 4U; ++c) {
+            const unsigned ix = 4U * c + unsigned{2 * a > scale * (kX[4U * c] + kX[4U * c + 1U])};
+            const unsigned iy = c + 4U * unsigned{2 * b > scale * (kY[c] + kY[c + 4U])};
+            const double dx = a - scale * kX[ix], dy = b - scale * kY[iy];
+            const double d = dx * dx + dy * dy;
+            if (d < distance) {
+                distance = d;
+                code = ix | (iy << 2U);
+            }
+        }
+        return code;
+    }
+    // words[0..2] and words[3..5] each hold four strips. Strips 0..2 of a half are the low six bits of the bytes of
+    // one word, the fourth strip is the two high bits of the same bytes of all three.
+    STRIX_R325_CODER_HD static Group encode(const Pairs& pairs) {
+        Group group{};
+        if (!pairs.scale) return group;
+        group.scale = pairs.scale;
+        STRIX_R325_CODER_UNROLL
+        for (unsigned strip = 0; strip < 8U; ++strip)
+            STRIX_R325_CODER_UNROLL
+            for (unsigned j = 0; j < 4U; ++j) {
+                const unsigned code = pairs.code[4U * strip + j] & 63U, base = strip / 4U * 3U, s = strip % 4U;
+                if (s < 3U) group.words[base + s] |= code << (8U * j);
+                else
+                    STRIX_R325_CODER_UNROLL
+                    for (unsigned w = 0; w < 3U; ++w) group.words[base + w] |= ((code >> (2U * w)) & 3U) << (8U * j + 6U);
+            }
+        return group;
+    }
+    // The code bytes of one lane (its scale field is the tile's, written by the caller).
+    STRIX_R325_CODER_HD static void store(std::uint8_t* tile, unsigned lane, const Group& group) {
+        STRIX_R325_CODER_UNROLL
+        for (unsigned w = 0; w < 6U; ++w)
+            STRIX_R325_CODER_UNROLL
+            for (unsigned b = 0; b < 4U; ++b)
+                tile[word_offset(lane, w) + b] = static_cast<std::uint8_t>(group.words[w] >> (8U * b));
+    }
+};
+
 [[nodiscard]] Group quantize(std::span<const float, kGroup> source);
 // The same search on a group that is already rotated (the calibrated coder's start point).
 [[nodiscard]] Group quantize_rotated(std::span<const float, kGroup> rotated);
@@ -131,3 +209,5 @@ void window(View matrix, unsigned expert, unsigned first_row, unsigned rows, uns
 }  // namespace strix::core::rot_lut325
 
 #undef STRIX_R325_HD
+#undef STRIX_R325_CODER_HD
+#undef STRIX_R325_CODER_UNROLL

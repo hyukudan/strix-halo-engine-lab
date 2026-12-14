@@ -33,6 +33,7 @@
 // Home: shared (host packing).
 #include "core/iu4r.hpp"
 #include "core/sha256.hpp"
+#include "strix/core/rot_lut_pair_fit.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
 #include "strix/weight/host_rot_lut_pair_calib.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
@@ -264,27 +265,39 @@ struct PairFormat275 {
     static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut275::View::open(payload).unpack(out); }
 };
 
-// The CodedMatrix of a finished pair image of w (the format's pack bytes from any coder, e.g. the optional CUDA coder
-// of strix/weight/rot_lut_pack_cuda.hpp). relative_weight_error is measured on the decoded weights in the source
-// basis.
-template <class P>
-inline CodedMatrix pair_coded_matrix_of(std::span<const float> w, std::size_t rows, std::size_t columns,
-                                        std::vector<std::uint8_t> payload) {
+// The CodedMatrix of a finished pair image of w (the format's pack bytes from any coder, e.g. the optional CUDA / HIP
+// coders of strix/weight/rot_lut_pack_cuda.hpp, rot_lut_pack_hip.hpp). relative_weight_error is measured on the
+// decoded weights in the source basis: per group in FP64 (rot_lut_pair::fit::group_error), the groups of a row added
+// in order, then the rows in order, so a device coder that returns those sums reports the same bits without a host
+// decode.
+inline CodedMatrix pair_coded_matrix_of_sums(unsigned bits, std::size_t rows, std::size_t columns,
+                                             std::vector<std::uint8_t> payload, double error, double energy) {
     CodedMatrix out;
-    out.bits = P::kBits;
+    out.bits = bits;
     out.rows = rows;
     out.columns = columns;
     out.entry.payload = std::move(payload);
-    std::vector<float> decoded(w.size());
-    P::unpack(out.entry.payload, decoded);
-    double error = 0.0, energy = 0.0;
-    for (std::size_t i = 0; i < w.size(); ++i) {
-        const double d = static_cast<double>(decoded[i]) - static_cast<double>(w[i]);
-        error += d * d;
-        energy += static_cast<double>(w[i]) * static_cast<double>(w[i]);
-    }
     out.relative_weight_error = energy > 0.0 ? error / energy : 0.0;
     return out;
+}
+template <class P>
+inline CodedMatrix pair_coded_matrix_of(std::span<const float> w, std::size_t rows, std::size_t columns,
+                                        std::vector<std::uint8_t> payload) {
+    namespace fit = core::rot_lut_pair::fit;
+    std::vector<float> decoded(w.size());
+    P::unpack(payload, decoded);
+    double error = 0.0, energy = 0.0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        double row_error = 0.0, row_energy = 0.0;
+        for (std::size_t i = row * columns; i < (row + 1U) * columns; i += core::rot_lut_pair::kGroup) {
+            const auto group = fit::group_error(w.data() + i, decoded.data() + i);
+            row_error += group.error;
+            row_energy += group.energy;
+        }
+        error += row_error;
+        energy += row_energy;
+    }
+    return pair_coded_matrix_of_sums(P::kBits, rows, columns, std::move(payload), error, energy);
 }
 inline CodedMatrix pair_coded_matrix(std::span<const float> w, std::size_t rows, std::size_t columns,
                                      std::vector<std::uint8_t> payload) {

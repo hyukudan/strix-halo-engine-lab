@@ -2,50 +2,16 @@
 
 #include "core/rot_lut_pair_body.hpp"
 
-#include <limits>
+#include <algorithm>
 
 namespace strix::core::rot_lut275 {
 namespace {
 
-// The 2.75-bit format as the shared bodies read it (core/rot_lut_pair_body.hpp).
-struct Format {
-    using Shape = rot_lut275::Shape;
-    using Group = rot_lut275::Group;
+// The 2.75-bit format as the shared bodies read it (core/rot_lut_pair_body.hpp): the host/device codebook
+// (PairCodebook, strix/core/rot_lut275.hpp) and the host-only reads of a lane.
+struct Format : PairCodebook {
     using Image = rot_lut275::Image;
-    static constexpr unsigned kTileBytes = rot_lut275::kTileBytes, kMagic = rot_lut275::kMagic;
-    static constexpr unsigned kScaleOffset = rot_lut275::kScaleOffset;
-    static constexpr const char* kName = "rot-lut275";
-    // Start scales: the usage-weighted RMS level of the codebook, its top level, the diagonal point of a flat
-    // magnitude vector, and a wider grid for the tails.
-    static constexpr double kSeedRms = 64.0 / kRmsLevel, kSeedPeak = 64.0 / kTopLevel, kSeedFlat = 64.0 / kFlatLevel,
-                            kSeedTail = 64.0 / (0.8 * kRmsLevel);
 
-    static constexpr int level_x(unsigned code) { return rot_lut275::level_x(code); }
-    static constexpr int level_y(unsigned code) { return rot_lut275::level_y(code); }
-    static constexpr unsigned with_signs(unsigned code, bool x_negative, bool y_negative) {
-        return code | (x_negative ? 8U : 0U) | (x_negative != y_negative ? 16U : 0U);
-    }
-    // The eight magnitude points, the lowest index on ties.
-    static unsigned nearest(double a, double b, double scale) {
-        unsigned code = 0;
-        double distance = std::numeric_limits<double>::infinity();
-        for (unsigned c = 0; c < 8; ++c) {
-            const double dx = a - scale * kX[c], dy = b - scale * kY[c];
-            const double d = dx * dx + dy * dy;
-            if (d < distance) {
-                distance = d;
-                code = c;
-            }
-        }
-        return code;
-    }
-
-    static void store(std::uint8_t* tile, unsigned lane, const Group& group) {
-        for (unsigned w = 0; w < 4; ++w)
-            for (unsigned b = 0; b < 4; ++b)
-                tile[kNibbleBytes * lane + 4 * w + b] = static_cast<std::uint8_t>(group.words[w] >> (8 * b));
-        for (unsigned b = 0; b < 4; ++b) tile[kMaskOffset + kMaskBytes * lane + b] = static_cast<std::uint8_t>(group.mask >> (8 * b));
-    }
     static Group load(const std::uint8_t* tile, unsigned lane) {
         Group result{};
         for (unsigned w = 0; w < 4; ++w)
@@ -58,18 +24,6 @@ struct Format {
         std::copy_n(a + kMaskOffset + kMaskBytes * from, kMaskBytes, b + kMaskOffset + kMaskBytes * to);
     }
 
-    static Group encode(const Pairs& pairs) {
-        Group group{};
-        if (!pairs.scale) return group;
-        group.scale = pairs.scale;
-        for (unsigned strip = 0; strip < 8; ++strip)
-            for (unsigned j = 0; j < 4; ++j) {
-                const unsigned code = pairs.code[4 * strip + j];
-                group.words[strip / 2] |= (code & 15U) << (8 * j + 4 * (strip & 1U));
-                group.mask |= ((code >> 4U) & 1U) << (8 * j + strip);
-            }
-        return group;
-    }
     static Pairs decode(const Group& group) {
         Pairs pairs{};
         pairs.scale = group.scale;
