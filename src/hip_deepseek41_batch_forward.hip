@@ -187,8 +187,8 @@ std::uint64_t BatchForward::pool_bytes() const noexcept {
     return n;
 }
 std::uint64_t BatchForward::pool_free_bytes() const {
-    return batch_pool_free_bytes(impl_->pool_free, impl_->roles, impl_->options.layers,
-                                ds41::attn::kKvEntryBytes + ds41::attn::kIdxEntryBytes);
+    return batch_pool_free_bytes(impl_->pool_free, impl_->roles, impl_->state_uses,
+                                 ds41::attn::kKvEntryBytes + ds41::attn::kIdxEntryBytes);
 }
 std::uint64_t BatchForward::pool_free_positions() const {
     std::uint64_t best = 0;
@@ -244,7 +244,7 @@ bool BatchForward::reserve(std::uint32_t slot, std::uint32_t positions) {
     s.pool_units = units;
     s.capacity = positions;
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
-        if (!m.roles[l].owns_kv) continue;
+        if (!m.state_uses[l].kv || !m.roles[l].owns_kv) continue;
         auto& L = s.layers[l];
         const std::uint64_t ratio = m.roles[l].ratio, first = begin / ratio, entries = units / ratio;
         L.kv = m.kv_arena[l].p + first * attn::kKvEntryBytes;
@@ -301,26 +301,34 @@ void BatchForward::import_state(std::uint32_t slot, const AttentionState& s) {
     if (s.position >= S.capacity) fail("the slot has no room (reserve it first)");
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];
+        const auto& u = m.state_uses[l];
         auto& L = S.layers[l];
         const auto& T = s.layers[l];
-        if (T.owns_kv != r.owns_kv || (r.owns_kv && T.ratio != r.ratio) || T.ring.size() != L.ring.bytes()) fail("layer " + std::to_string(l) + " differs");
-        check(hipMemcpyAsync(L.ring.p, T.ring.data(), T.ring.size(), hipMemcpyHostToDevice, m.stream), "import ring");
-        if (!r.owns_kv) continue;
-        const std::size_t entries = s.position / r.ratio;
-        if (T.kv.size() != entries * attn::kKvEntryBytes || T.idx_keys.size() != entries * attn::kIdxEntryBytes) fail("caches of layer " + std::to_string(l));
-        check(hipMemsetAsync(L.kv, 0, L.kv_bytes, m.stream), "import kv");
-        check(hipMemsetAsync(L.idx, 0, L.idx_bytes, m.stream), "import idx");
-        check(hipMemcpyAsync(L.kv, T.kv.data(), T.kv.size(), hipMemcpyHostToDevice, m.stream), "import kv");
-        check(hipMemcpyAsync(L.idx, T.idx_keys.data(), T.idx_keys.size(), hipMemcpyHostToDevice, m.stream), "import idx");
-        for (int k = 0; k < 2; ++k) {
-            check(hipMemsetAsync(L.carry[k].p, 0, L.carry[k].bytes(), m.stream), "import carry");
-            check(hipMemsetAsync(L.carry_valid[k].p, 0, L.carry_valid[k].bytes(), m.stream), "import carry");
+        if (!u.ring && !u.kv && !u.compressor) continue;
+        if (T.owns_kv != r.owns_kv || (r.owns_kv && T.ratio != r.ratio)) fail("layer " + std::to_string(l) + " differs");
+        if (u.ring) {
+            if (T.ring.size() != L.ring.bytes()) fail("layer " + std::to_string(l) + " differs");
+            check(hipMemcpyAsync(L.ring.p, T.ring.data(), T.ring.size(), hipMemcpyHostToDevice, m.stream), "import ring");
         }
-        L.carry_cur = 0;
-        if (r.ratio == 2U && T.carry_valid) {
-            if (T.carry.size() * 4U != L.carry[0].bytes()) fail("carry of layer " + std::to_string(l));
-            check(hipMemcpyAsync(L.carry[0].p, T.carry.data(), L.carry[0].bytes(), hipMemcpyHostToDevice, m.stream), "import carry");
-            check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(L.carry_valid[0].p), 1, 1, m.stream), "import carry");
+        if (u.kv) {
+            const std::size_t entries = s.position / r.ratio;
+            if (T.kv.size() != entries * attn::kKvEntryBytes || T.idx_keys.size() != entries * attn::kIdxEntryBytes) fail("caches of layer " + std::to_string(l));
+            check(hipMemsetAsync(L.kv, 0, L.kv_bytes, m.stream), "import kv");
+            check(hipMemsetAsync(L.idx, 0, L.idx_bytes, m.stream), "import idx");
+            check(hipMemcpyAsync(L.kv, T.kv.data(), T.kv.size(), hipMemcpyHostToDevice, m.stream), "import kv");
+            check(hipMemcpyAsync(L.idx, T.idx_keys.data(), T.idx_keys.size(), hipMemcpyHostToDevice, m.stream), "import idx");
+        }
+        if (u.compressor) {
+            for (int k = 0; k < 2; ++k) {
+                check(hipMemsetAsync(L.carry[k].p, 0, L.carry[k].bytes(), m.stream), "import carry");
+                check(hipMemsetAsync(L.carry_valid[k].p, 0, L.carry_valid[k].bytes(), m.stream), "import carry");
+            }
+            L.carry_cur = 0;
+            if (r.ratio == 2U && T.carry_valid) {
+                if (T.carry.size() * 4U != L.carry[0].bytes()) fail("carry of layer " + std::to_string(l));
+                check(hipMemcpyAsync(L.carry[0].p, T.carry.data(), L.carry[0].bytes(), hipMemcpyHostToDevice, m.stream), "import carry");
+                check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(L.carry_valid[0].p), 1, 1, m.stream), "import carry");
+            }
         }
     }
     S.hasher->reset();
@@ -341,24 +349,28 @@ AttentionState BatchForward::export_state(std::uint32_t slot, std::uint32_t kv_f
     std::vector<std::uint32_t> valid(m.options.layers, 0U);
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];
+        const auto& u = m.state_uses[l];
         const auto& L = S.layers[l];
         auto& T = s.layers[l];
         T.owns_kv = r.owns_kv;
         T.owns_index = r.owns_index;
         T.ratio = r.ratio;
         T.topk_known = false;
-        T.ring.resize(L.ring.bytes());
-        check(hipMemcpyAsync(T.ring.data(), L.ring.p, L.ring.bytes(), hipMemcpyDeviceToHost, m.stream), "export ring");
-        if (!r.owns_kv) continue;
-        if (kv_from % r.ratio != 0U) throw std::invalid_argument("deepseek41 batch forward: export_state: kv_from not a multiple of a ratio");
-        const std::size_t first = kv_from / r.ratio, entries = S.position / r.ratio - first;
-        T.kv.resize(entries * attn::kKvEntryBytes);
-        T.idx_keys.resize(entries * attn::kIdxEntryBytes);
-        if (entries != 0U) {
-            check(hipMemcpyAsync(T.kv.data(), L.kv + first * attn::kKvEntryBytes, T.kv.size(), hipMemcpyDeviceToHost, m.stream), "export kv");
-            check(hipMemcpyAsync(T.idx_keys.data(), L.idx + first * attn::kIdxEntryBytes, T.idx_keys.size(), hipMemcpyDeviceToHost, m.stream), "export idx");
+        if (u.ring) {
+            T.ring.resize(L.ring.bytes());
+            check(hipMemcpyAsync(T.ring.data(), L.ring.p, L.ring.bytes(), hipMemcpyDeviceToHost, m.stream), "export ring");
         }
-        if (r.ratio == 2U) {
+        if (u.kv) {
+            if (kv_from % r.ratio != 0U) throw std::invalid_argument("deepseek41 batch forward: export_state: kv_from not a multiple of a ratio");
+            const std::size_t first = kv_from / r.ratio, entries = S.position / r.ratio - first;
+            T.kv.resize(entries * attn::kKvEntryBytes);
+            T.idx_keys.resize(entries * attn::kIdxEntryBytes);
+            if (entries != 0U) {
+                check(hipMemcpyAsync(T.kv.data(), L.kv + first * attn::kKvEntryBytes, T.kv.size(), hipMemcpyDeviceToHost, m.stream), "export kv");
+                check(hipMemcpyAsync(T.idx_keys.data(), L.idx + first * attn::kIdxEntryBytes, T.idx_keys.size(), hipMemcpyDeviceToHost, m.stream), "export idx");
+            }
+        }
+        if (u.compressor && r.ratio == 2U) {
             T.carry.resize(L.carry[L.carry_cur].n);
             check(hipMemcpyAsync(T.carry.data(), L.carry[L.carry_cur].p, L.carry[L.carry_cur].bytes(), hipMemcpyDeviceToHost, m.stream), "export carry");
             check(hipMemcpyAsync(&valid[l], L.carry_valid[L.carry_cur].p, 4U, hipMemcpyDeviceToHost, m.stream), "export carry");
@@ -366,18 +378,26 @@ AttentionState BatchForward::export_state(std::uint32_t slot, std::uint32_t kv_f
     }
     check(hipStreamSynchronize(m.stream), "export state");
     for (std::uint32_t l = 0; l < m.options.layers; ++l)
-        if (m.roles[l].owns_kv && m.roles[l].ratio == 2U) s.layers[l].carry_valid = valid[l] != 0U;
+        if (m.state_uses[l].compressor && m.roles[l].ratio == 2U) s.layers[l].carry_valid = valid[l] != 0U;
     return s;
 }
 
-const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows) { return run_step(rows, 0U, {}, 0U, nullptr); }
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows) {
+    if (impl_->options.first_layer != 0U)
+        throw std::logic_error("deepseek41 batch forward: a pipeline TAIL only runs step_boundary");
+    return run_step(rows, 0U, {}, 0U, nullptr);
+}
 
 const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
                                                     std::span<TokenSampler* const> samplers) {
+    if (impl_->options.first_layer != 0U)
+        throw std::logic_error("deepseek41 batch forward: a pipeline TAIL only runs step_boundary");
     return run_step(rows, 0U, {}, 0U, nullptr, sampled_rows, samplers);
 }
 
 std::vector<ds41::pipe::Boundary> BatchForward::step_front(std::span<const BatchRow> rows, std::uint32_t cut) {
+    if (impl_->options.first_layer != 0U)
+        throw std::logic_error("deepseek41 batch forward: a pipeline TAIL cannot run step_front");
     if (cut == 0U || cut >= impl_->options.layers) throw std::invalid_argument("deepseek41 batch forward: a FRONT step stops at a layer in [1, layers)");
     std::vector<ds41::pipe::Boundary> out;
     (void)run_step(rows, 0U, {}, cut, &out);
@@ -388,6 +408,8 @@ const std::vector<std::uint32_t>& BatchForward::step_boundary(std::span<const Ba
                                                               std::span<const ds41::pipe::Boundary> boundaries) {
     if (first_layer == 0U || first_layer >= impl_->options.layers)
         throw std::invalid_argument("deepseek41 batch forward: a pipeline TAIL step starts at a layer in [1, layers)");
+    if (impl_->options.first_layer != 0U && first_layer != impl_->options.first_layer)
+        throw std::invalid_argument("deepseek41 batch forward: step_boundary cut differs from the loaded first_layer");
     if (boundaries.empty()) throw std::invalid_argument("deepseek41 batch forward: a pipeline TAIL step needs the boundaries of its segments");
     return run_step(rows, first_layer, boundaries, 0U, nullptr);
 }

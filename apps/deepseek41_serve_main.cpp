@@ -395,6 +395,7 @@ std::uint32_t max_serve_slots(const Args& a) {
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
     strix::deepseek41::BatchForwardOptions o;
+    o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.context;
     o.slots = a.slots;

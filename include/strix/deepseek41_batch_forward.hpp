@@ -18,6 +18,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -58,6 +59,15 @@ std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, 
         if (roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
     return bytes;
 }
+template<class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, const Uses& uses,
+                                       std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (std::size_t l = 0; l < uses.size(); ++l)
+        if (uses[l].kv && roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
+    return bytes;
+}
 template<class Ranges, class Roles>
 std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, unsigned layers,
                                    std::uint64_t entry_bytes) {
@@ -68,9 +78,23 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, un
     }
     return bytes;
 }
+template<class Ranges, class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, const Uses& uses,
+                                    std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, units] : ranges) {
+        (void)begin;
+        bytes += batch_pool_storage_bytes(units, roles, uses, entry_bytes);
+    }
+    return bytes;
+}
 
 
 struct BatchForwardOptions {
+    // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
+    // head, and allocates only the live-in attention state of the cut before first_layer (strix/ds41_stage_state.hpp).
+    std::uint32_t first_layer = 0;
     std::uint32_t layers = 40;
     std::uint32_t max_positions = 4096;  // per request
     std::uint32_t slots = 8;             // requests that can hold state at once

@@ -5,7 +5,9 @@
 // attention state, the window rollback and reset. Cut 20 holds nothing before layer 20; cut 23 holds the caches and
 // the selection of source 20 and nothing else; a whole forward and a FRONT hold what they held before.
 #include "strix/deepseek41_attention_host.hpp"
+#include "strix/deepseek41_batch_forward.hpp"
 #include "strix/deepseek41_model.hpp"
+#include "strix/deepseek41_plan.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
 #include "strix/ds41_stage_state.hpp"
@@ -169,6 +171,49 @@ int main() {
     };
     expect(throws(20U, 41U, pipe::plan_boundary(attrs, 20U)) && throws(20U, 20U, pipe::plan_boundary(attrs, 20U)), "a range outside the plan is refused");
     expect(throws(20U, n, pipe::plan_boundary(attrs, 23U)) && throws(23U, n, none), "the boundary plan of another cut is refused");
+
+    // BatchForward TAIL live-layer pool sizing and decode plan: cuts 20 and 22 hold only KV source 20 (ratio 1),
+    // dropping the three ratio-2 sources (2, 8, 14) -> 1.0x vs 2.5x entries per position, and omit [0, first_layer) weights.
+    {
+        const std::uint64_t entry = attn::kKvEntryBytes + attn::kIdxEntryBytes;
+        const std::uint64_t units = 65536U;
+        const auto whole_pool = strix::deepseek41::batch_pool_storage_bytes(units, roles, all, entry);
+        expect(whole_pool == strix::deepseek41::batch_pool_storage_bytes(units, roles, n, entry),
+               "BatchForward pool bytes with whole uses matches legacy overload");
+        const auto uses20 = pipe::layer_state_uses(roles, 20U, n, pipe::plan_boundary(attrs, 20U));
+        const auto uses22 = pipe::layer_state_uses(roles, 22U, n, pipe::plan_boundary(attrs, 22U));
+        const auto pool20 = strix::deepseek41::batch_pool_storage_bytes(units, roles, uses20, entry);
+        const auto pool22 = strix::deepseek41::batch_pool_storage_bytes(units, roles, uses22, entry);
+        expect(pool20 == units * entry && pool22 == units * entry,
+               "BatchForward TAIL pool at cut 20 and cut 22 allocates only KV source 20 (ratio 1)");
+        expect(whole_pool - pool20 == 3U * (units / 2U) * entry,
+               "BatchForward TAIL pool drops ratio-2 KV sources 2/8/14");
+        const std::map<std::uint64_t, std::uint64_t> free_ranges{{0U, units / 2U}};
+        expect(strix::deepseek41::batch_pool_free_bytes(free_ranges, roles, uses20, entry) == (units / 2U) * entry,
+               "BatchForward TAIL pool_free_bytes respects live-in state_uses");
+
+        strix::deepseek41::TargetModel tm;
+        tm.config = config;
+        tm.layers = attrs;
+        for (const auto& t : strix::deepseek41::expected_target_tensors(config)) {
+            strix::ManifestTensor mt;
+            mt.name = t.name;
+            mt.dimensions = t.dimensions;
+            mt.ggml_type = t.ggml_type;
+            mt.role = t.role;
+            mt.residency = t.residency;
+            mt.layer = t.layer;
+            tm.manifest.tensors.push_back(std::move(mt));
+        }
+        const auto tail_plan = strix::deepseek41::build_decode_plan(tm, 22U, n, false, true);
+        bool any_below = false, saw_embed = false, saw_head = false;
+        for (const auto& step : tail_plan.steps) {
+            if (step.op == strix::deepseek41::Op::embed) saw_embed = true;
+            if (step.op == strix::deepseek41::Op::head) saw_head = true;
+            if (step.layer >= 0 && static_cast<std::uint32_t>(step.layer) < 22U) any_below = true;
+        }
+        expect(!any_below && !saw_embed && saw_head, "BatchForward TAIL plan [22, 40) omits embed and layers 0..21");
+    }
     if (failures != 0) {
         std::fprintf(stderr, "ds41 stage state tests: %d failure(s)\n", failures);
         return 1;

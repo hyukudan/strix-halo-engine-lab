@@ -43,29 +43,41 @@ std::uint64_t resident_weight_bytes(const TargetModel& model, const Plan& plan, 
     return total;
 }
 
-// Device state of one request: per layer the window ring and, for the layers that own compressed KV, its caches and
-// the two ratio-2 carries.
-std::uint64_t slot_state_bytes(const BatchForwardOptions& options) {
+std::vector<ds41::pipe::LayerStateUse> batch_layer_state_uses(const TargetModel& model, const BatchForwardOptions& options) {
+    if (options.layers == 0U || options.first_layer >= options.layers)
+        throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
+    const auto roles = ds41::attn::released_plan();
+    ds41::pipe::BoundaryPlan cut;
+    if (options.first_layer != 0U) cut = ds41::pipe::plan_boundary(model.layers, options.first_layer);
+    return ds41::pipe::layer_state_uses(roles, options.first_layer, options.layers, cut);
+}
+
+// Device state of one request: for a whole forward every layer [0, layers); for a pipeline TAIL (first_layer > 0)
+// its own layers [first_layer, layers) plus only the live-in KV/index mirrors of the cut before first_layer.
+std::uint64_t slot_state_bytes(const TargetModel& model, const BatchForwardOptions& options) {
     namespace attn = ds41::attn;
     const auto roles = attn::released_plan();
+    const auto uses = batch_layer_state_uses(model, options);
     std::uint64_t n = 0;
     for (std::uint32_t l = 0; l < options.layers; ++l) {
-        n += std::uint64_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes;
-        if (roles[l].owns_kv) {
+        const auto& u = uses[l];
+        if (u.ring) n += std::uint64_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes;
+        if (u.kv && options.pool_positions == 0U) {
             const std::uint64_t entries = options.max_positions / roles[l].ratio + 1U;
-            if (options.pool_positions == 0U) n += entries * (attn::kKvEntryBytes + attn::kIdxEntryBytes);
-            n += 2U * (2U * attn::kHeadDim * 4U + 4U);
+            n += entries * (attn::kKvEntryBytes + attn::kIdxEntryBytes);
         }
+        if (u.compressor) n += 2U * (2U * attn::kHeadDim * 4U + 4U);
     }
     return n;
 }
 
 // KV pool: position units of the arenas (the pool's positions plus a slack of 16 per slot: a reservation is rounded up
 // to a multiple of 8 plus 8, so every ratio's entry range starts aligned and holds positions / ratio + 1 entries).
-std::uint64_t pool_bytes_for(const BatchForwardOptions& options) {
+std::uint64_t pool_bytes_for(const TargetModel& model, const BatchForwardOptions& options) {
     namespace attn = ds41::attn;
     const auto roles = attn::released_plan();
-    return batch_pool_storage_bytes(pool_units(options), roles, options.layers,
+    const auto uses = batch_layer_state_uses(model, options);
+    return batch_pool_storage_bytes(pool_units(options), roles, uses,
                                     attn::kKvEntryBytes + attn::kIdxEntryBytes);
 }
 
@@ -74,6 +86,7 @@ std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOp
     namespace attn = ds41::attn;
     const auto& c = model.config;
     const auto roles = attn::released_plan();
+    const auto uses = batch_layer_state_uses(model, options);
     const std::uint64_t W = BatchForward::configured_row_limit(), D = attn::kHeadDim;
     const std::uint64_t H = c.hidden_size, hc = c.hc_mult, I = c.moe_intermediate_size, K = c.num_experts_per_tok, V = c.vocab_size;
     std::uint64_t max_count = 1;
@@ -82,8 +95,8 @@ std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOp
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         if (roles[l].owns_kv) max_count = std::max<std::uint64_t>(max_count, options.max_positions / roles[l].ratio + 1U);
         if (roles[l].candidate_source) source_ratio = roles[l].ratio;
-        if (roles[l].owns_index) n += W * attn::kTopK * 4U + W * 4U;
-        if (roles[l].owns_kv) n += 2U * W * D * 4U;  // compressor inputs
+        if (uses[l].topk) n += W * attn::kTopK * 4U + W * 4U;
+        if (uses[l].compressor) n += 2U * W * D * 4U;  // compressor inputs
     }
     const std::uint64_t cand_bytes = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
                                                         : (max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
@@ -257,8 +270,8 @@ batch_rows::Residency residency(const TargetModel& model, const Plan& plan, cons
     f.weights = resident_weight_bytes(model, plan, options);
     f.trellis = tb.total();
     f.hybrid = hb.total();
-    f.state_per_slot = slot_state_bytes(options);
-    f.pool = pool_bytes_for(options);
+    f.state_per_slot = slot_state_bytes(model, options);
+    f.pool = pool_bytes_for(model, options);
     f.workspace = workspace_bytes_for(model, options);
     f.slots = options.slots;
     return batch_rows::rank_residency(f, BatchForward::configured_row_limit(), held_at_load, options.resident_pending);
@@ -268,28 +281,32 @@ batch_rows::Residency residency(const TargetModel& model, const Plan& plan, cons
 
 BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
     namespace hy = strix::weight::hybrid_rot_lut;
+    if (options.layers == 0U || options.first_layer >= options.layers)
+        throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     const auto model = validate_target(read_file(gguf));
-    const auto plan = build_decode_plan(model, 0, options.layers);
+    const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
     const auto tb = trellis_bytes_for(model, plan, options);
     const hy::Overlay overlay = hy::process_request().on()
                                     ? hy::Overlay::probe(ds41::hybrid_rot_lut::kFamily, hy::process_request())
                                     : hy::Overlay{};
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, overlay);
-    return {resident_weight_bytes(model, plan, options), slot_state_bytes(options), workspace_bytes_for(model, options),
-            pool_bytes_for(options), tb.total(), hb.total()};
+    return {resident_weight_bytes(model, plan, options), slot_state_bytes(model, options), workspace_bytes_for(model, options),
+            pool_bytes_for(model, options), tb.total(), hb.total()};
 }
 
 BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForwardOptions& options) : impl_(std::make_unique<Impl>()) {
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
+    if (options.layers == 0U || options.first_layer >= options.layers)
+        throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
     if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
         throw std::invalid_argument("deepseek41 batch forward: world 2 needs a communicator and rank 0 or 1");
     if (options.slots == 0U || options.slots > BatchForward::max_slots) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
     m.model = validate_target(read_file(gguf));
-    m.plan = build_decode_plan(m.model, 0, options.layers);
+    m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
     // An unusable STRIX_DS41_RANK_BUDGET_MIB is refused at load, whatever the step limit (STRIX_DS41_BATCH_ROWS was
     // refused when the limit was resolved).
     (void)batch_rows::parse_budget_mib(::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"));
@@ -473,7 +490,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     loaded();  // end-of-load publication: the one wait for every tensor queued above
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
-    m.expert_bytes /= std::max<std::uint32_t>(options.layers, 1U);  // per layer (every layer has the same expert shapes)
+    m.expert_bytes /= std::max<std::uint32_t>(options.layers - options.first_layer, 1U);  // per active layer (every layer has the same expert shapes)
     // trellis sites (default off), prepared as in DeviceForward; the Q8_0 / packed copies stay loaded (prefill)
     if (const auto spec = ds41::trellis_env_spec(); !spec.empty()) {  // STRIX_DS41_TRELLIS or STRIX_DS41_TRELLIS_MIX
         m.trellis_pack = std::make_unique<ds41::TrellisPack>(spec);
@@ -599,16 +616,22 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_SHEXP_TP=1 with expert TP (STRIX_DS41_EXPERT_TP, default on "
                                     "since P16) is not a declared identity; set STRIX_DS41_EXPERT_TP=0 or leave SHEXP_TP unset");
     if (options.engram_direct_io) {
-        std::vector<ds41::EngramTable> tables;
-        for (const auto l : m.model.engram.layer_ids) {
-            const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
-            tables.push_back({t->absolute_offset, t->byte_size / 264U});
+        bool has_engram_layer = false;
+        for (const auto l : m.model.engram.layer_ids)
+            if (l >= options.first_layer && l < options.layers) has_engram_layer = true;
+        if (has_engram_layer) {
+            std::vector<ds41::EngramTable> tables;
+            for (const auto l : m.model.engram.layer_ids) {
+                const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
+                tables.push_back({t->absolute_offset, t->byte_size / 264U});
+            }
+            m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
         }
-        m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), ds41::engram_reader_threads(64U), true);  // 64 on the pair since P15
     }
 
     namespace attn = ds41::attn;
     m.roles = attn::released_plan();
+    m.state_uses = batch_layer_state_uses(m.model, options);
     const std::size_t W = m.row_capacity;
     std::uint32_t source_ratio = 0;
     for (std::uint32_t l = 0; l < options.layers; ++l) {
@@ -620,20 +643,23 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     for (auto& s : m.slots) {
         for (std::uint32_t l = 0; l < options.layers; ++l) {
             const auto& r = m.roles[l];
+            const auto& u = m.state_uses[l];
             Impl::LayerState L;
-            L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
-            m.state_bytes += L.ring.bytes();
-            if (r.owns_kv) {
+            if (u.ring) {
+                L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
+                m.state_bytes += L.ring.bytes();
+            }
+            if (u.kv && options.pool_positions == 0U) {
                 const std::size_t entries = options.max_positions / r.ratio + 1U;
-                if (options.pool_positions == 0U) {
-                    L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
-                    L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
-                    L.kv = L.kv_cache.p;
-                    L.idx = L.idx_cache.p;
-                    L.kv_bytes = L.kv_cache.bytes();
-                    L.idx_bytes = L.idx_cache.bytes();
-                    m.state_bytes += L.kv_cache.bytes() + L.idx_cache.bytes();
-                }
+                L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
+                L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
+                L.kv = L.kv_cache.p;
+                L.idx = L.idx_cache.p;
+                L.kv_bytes = L.kv_cache.bytes();
+                L.idx_bytes = L.idx_cache.bytes();
+                m.state_bytes += L.kv_cache.bytes() + L.idx_cache.bytes();
+            }
+            if (u.compressor) {
                 for (int k = 0; k < 2; ++k) {
                     L.carry[k] = Dev<float>(2U * attn::kHeadDim);
                     L.carry_valid[k] = Dev<std::uint32_t>(1);
@@ -653,14 +679,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.kv_arena.resize(options.layers);
         m.idx_arena.resize(options.layers);
         for (std::uint32_t l = 0; l < options.layers; ++l)
-            if (m.roles[l].owns_kv) {
+            if (m.state_uses[l].kv && m.roles[l].owns_kv) {
                 m.kv_arena[l] = Dev<std::uint8_t>(units / m.roles[l].ratio * attn::kKvEntryBytes);
                 m.idx_arena[l] = Dev<std::uint8_t>(units / m.roles[l].ratio * attn::kIdxEntryBytes);
             }
     }
     m.scratch.resize(options.layers);
     for (std::uint32_t l = 0; l < options.layers; ++l)
-        if (m.roles[l].owns_index) {
+        if (m.state_uses[l].topk) {
             m.scratch[l].idx = m.track<std::uint32_t>(W * attn::kTopK);
             m.scratch[l].idx_count = m.track<std::uint32_t>(W);
             check(hipMemsetAsync(m.scratch[l].idx.p, 0, m.scratch[l].idx.bytes(), m.stream), "top-k");
@@ -669,7 +695,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.ckv.resize(options.layers);
     m.cscore.resize(options.layers);
     for (std::uint32_t l = 0; l < options.layers; ++l)
-        if (m.roles[l].owns_kv) {
+        if (m.state_uses[l].compressor) {
             m.ckv[l] = m.track<float>(W * attn::kHeadDim);
             m.cscore[l] = m.track<float>(W * attn::kHeadDim);
         }
@@ -696,7 +722,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.streams[0] = m.track<float>(W * hc * H);
     m.streams[1] = m.track<float>(W * hc * H);
     if (options.capture_main_hidden) {
-        if (options.layers < 4U) throw std::invalid_argument("deepseek41 batch forward: capture_main_hidden needs at least 4 layers");
+        if (options.layers < 4U || options.first_layer > options.layers - 3U)
+            throw std::invalid_argument("deepseek41 batch forward: capture_main_hidden needs layers [layers - 3, layers)");
         for (auto& cap : m.capture) cap = m.track<float>(W * hc * H);
     }
     m.x = m.track<float>(W * H);
@@ -891,8 +918,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool hybrid_ok = m.hybrid.on()
                                ? (m.hybrid.device_bytes() + m.hybrid_head_rows_bytes == expected_hybrid.total())
                                : (m.hybrid_head_rows_bytes == 0U);
-    if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(options) ||
-        weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options) || pool_bytes() != pool_bytes_for(options) ||
+    if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(m.model, options) ||
+        weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options) || pool_bytes() != pool_bytes_for(m.model, options) ||
         m.trellis_device != expected_trellis.total() || !hybrid_ok)
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     m.control = Dev<std::uint8_t>(2U * control_bytes);
@@ -957,8 +984,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
+    if (options.layers == 0U || options.first_layer >= options.layers)
+        throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     const auto model = validate_target(read_file(gguf));
-    auto sizes = resident_weight_sizes(model, build_decode_plan(model, 0, options.layers), options);
+    auto sizes = resident_weight_sizes(model, build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true), options);
     // Host-side mirror of file_form_weights(): drop every tensor the load may convert (the same default-on
     // switches as Impl's load; an overlay may pack any site), so the result never claims a converted tensor.
     const auto env_on = [](const char* name) { const char* v = ::strix::envcfg::lookup_unrecorded(name); return !(v && *v == '0'); };

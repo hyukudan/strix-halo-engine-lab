@@ -45,6 +45,9 @@ using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 
 struct StageOptions {
+    // Matches strix-cuda-ds41-multi-front's default (--cut 22, RTX FRONT [0, 22) + pair TAIL [22, 40)).
+    // Note: --hetero-cut 20 (paired with --cut 20 on FRONT) avoids carrying layer 20's KV/topk/candidate mirrors
+    // across the cut (constant 82,092 B/row seam at any context; see docs/models/deepseek-v4.1/pipeline-stages.md).
     std::uint32_t cut = 22;
     std::uint32_t rank = 0, world = 1;
     std::string listen;          // rank 0: HOST:PORT the FRONT connects to (empty with local)
