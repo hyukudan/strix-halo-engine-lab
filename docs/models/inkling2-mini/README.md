@@ -475,10 +475,15 @@ endpoint is refused, and so is the same `host:port` given twice: one worker
 is not two replicas). Only the router executes the replica form: each
 worker is a one-device launch, and `strix-serve --model inkling2-mini
 --device-count 2 --placement replica -- --checkpoint MODEL.safetensors` is refused, since one
-process would start one worker. Inkling has no native route in the `strix`
-CLI (`strix run|serve inkling2-mini` with model arguments is not a
-supported entry point; `strix inspect inkling2-mini` prints metadata
-only), so the standalone entry point is `strix-serve`.
+process would start one worker. In the `strix` CLI, `strix run
+inkling2-mini --backend hip|cuda --asset MODEL.safetensors -- --prompt TEXT
+--generate N` is a registered route: it starts the native generation CLI of
+the selected backend (`strix-inkling2-mini-hip` or
+`strix-inkling2-mini-cuda`, the `cli-generate` rows of the support matrix)
+with the tier word and the caller's arguments. `strix serve inkling2-mini`
+has no registered worker route and is refused, and `strix inspect
+inkling2-mini` prints metadata only, so the standalone serving entry point
+is `strix-serve`.
 `strix-serve --model inkling2-mini --device-count 2 --placement replica
 --print-effective-config` prints the same placement as the router. To roll
 back, start the router without `--description`, or serve from one node.
