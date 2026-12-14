@@ -42,9 +42,11 @@ void indexer_select_rows(const dev::DsaSlot& slot, unsigned t0, const float* qI,
                          unsigned kpool_cap, std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s);
 // Capacity-independent workspace: keys [C][kIndexerKeyStride]. Same canonical
 // list, with stable top-512 carried across fixed pool windows; no submit allocation.
+// merge_v: cross-window merge schedule, 1 or 2 (same lists); 0 = STRIX_GLM_PF_MERGE (default 1).
 void indexer_select_rows_bounded(const dev::DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,
                                  std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s, unsigned score_v = 0,
-                                 const std::function<const float*(unsigned, unsigned)>& pool_window = {});
+                                 const std::function<const float*(unsigned, unsigned)>& pool_window = {},
+                                 unsigned merge_v = 0);
 // Explicit versions for bitwise gates and paired timing: scores 1/2/3 (same keys), select 1/2 (same lists). The default
 // entry point runs scores 3 + select 2; STRIX_GLM_PF_IDX=2 / STRIX_GLM_PF_SELECT=1 restore the previous ones.
 void indexer_select_rows_versions(const dev::DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,

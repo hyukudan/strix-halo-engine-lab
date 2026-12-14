@@ -1139,6 +1139,120 @@ __global__ __launch_bounds__(kSel2Threads) void idx_select_rows_v2_kernel(const 
         strix::attn_core::select::QuadStorage{hist, ws, sh_digit, sh_rem});
 }
 
+// Merge v2 (STRIX_GLM_PF_MERGE=2, opt-in): the list of idx_merge_window_kernel (an integer set / order property: the
+// top-k keys of the composite view retained[0, old) then window[0, added), ties broken by view order, survivors in view
+// order; the same retained IDs, compact list and final expansion) with the select v2 schedule: 256 threads, the radix
+// digit search as one wave scan of the 256 counts, compaction 1024 keys per round as 4 consecutive view entries per
+// thread with exclusive counts from a wave scan plus per-wave totals (4 barriers per round instead of 40).
+static_assert(kIdxPools % kSel2Threads == 0, "merge v2 expands kIdxPools / kSel2Threads retained pools per thread");
+__global__ __launch_bounds__(kSel2Threads) void idx_merge_window_v2_kernel(std::uint32_t* keys_all, unsigned cap, unsigned t0,
+                                                                          unsigned pool_begin, bool last,
+                                                                          std::uint32_t* tokens_all, std::uint32_t* n_all) {
+    using Policy = strix::attn_core::select::QuadPolicy<kKpool, kSel2Threads, kSel2Waves>;
+    __shared__ unsigned hist[256];
+    __shared__ unsigned ws[kSel2Waves];
+    __shared__ unsigned sh_digit, sh_rem;
+    __shared__ unsigned retained_keys[kIdxPools], retained_ids[kIdxPools];
+    const unsigned l = threadIdx.x, row = blockIdx.x, t = t0 + row;
+    const unsigned P = (t + 1) / kKpool;
+    std::uint32_t* tokens = tokens_all + static_cast<std::size_t>(row) * kMaxTokens;
+    if (P <= kIdxPools) {
+        strix::attn_core::select::all_tokens<kSel2Threads>(l, t, tokens, n_all + row);
+        return;
+    }
+    std::uint32_t* keys = keys_all + static_cast<std::size_t>(row) * cap;
+    const unsigned old = pool_begin < kIdxPools ? pool_begin : kIdxPools;
+    const unsigned remaining = P > pool_begin ? P - pool_begin : 0U;
+    const unsigned added = remaining < kIndexerPoolWindow ? remaining : kIndexerPoolWindow;
+    const unsigned count = old + added, k = count < kIdxPools ? count : kIdxPools;
+    for (unsigned p = l; p < old; p += kSel2Threads) {
+        retained_keys[p] = keys[p];
+        retained_ids[p] = tokens[p];
+    }
+    __syncthreads();
+    const bool all = count <= kIdxPools;  // every view entry survives (v1: K* = 0 and the count test)
+    unsigned prefix = 0, mask = 0, rem = k;
+    for (int shift = 24; !all && shift >= 0; shift -= 8) {
+        hist[l] = 0;
+        __syncthreads();
+        for (unsigned p = l; p < count; p += kSel2Threads) {
+            const unsigned key = p < old ? retained_keys[p] : keys[kIdxPools + p - old];
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255U], 1U);
+        }
+        __syncthreads();
+        // thread l holds digit 255 - l; the chosen digit is where the descending count first reaches rem (v1's walk)
+        const unsigned h = hist[255 - l];
+        unsigned tot;
+        const unsigned above = strix::attn_core::select::sel2_excl_scan<Policy>(h, ws, tot);
+        if (above < rem && above + h >= rem) {
+            sh_digit = 255 - l;
+            sh_rem = rem - above;
+        }
+        __syncthreads();
+        prefix |= sh_digit << shift;
+        mask |= 255U << shift;
+        rem = sh_rem;
+        __syncthreads();  // sh_* and hist are rewritten by the next pass
+    }
+    const unsigned kstar = prefix, take_eq = rem;
+    unsigned carry_eq = 0, carry_out = 0;
+    // Outputs land at [0, k) with k <= kIdxPools: never a window key still to be read at kIdxPools + p - old.
+    for (unsigned base = 0; base < count; base += 4 * kSel2Threads) {
+        unsigned key[4], eq_n = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned p = base + 4 * l + i;
+            key[i] = p < count ? (p < old ? retained_keys[p] : keys[kIdxPools + p - old]) : 0U;
+            eq_n += (p < count && key[i] == kstar) ? 1U : 0U;
+        }
+        unsigned eq_tot;
+        unsigned eq_rank = carry_eq + strix::attn_core::select::sel2_excl_scan<Policy>(eq_n, ws, eq_tot);
+        bool sel[4];
+        unsigned sel_n = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned p = base + 4 * l + i;
+            const bool eq = p < count && key[i] == kstar;
+            sel[i] = p < count && (all || key[i] > kstar || (eq && eq_rank < take_eq));
+            eq_rank += eq ? 1U : 0U;
+            sel_n += sel[i] ? 1U : 0U;
+        }
+        unsigned sel_tot;
+        unsigned at = carry_out + strix::attn_core::select::sel2_excl_scan<Policy>(sel_n, ws, sel_tot);
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i)
+            if (sel[i]) {
+                const unsigned p = base + 4 * l + i;
+                keys[at] = key[i];
+                tokens[at] = p < old ? retained_ids[p] : pool_begin + p - old;
+                ++at;
+            }
+        carry_eq += eq_tot;
+        carry_out += sel_tot;
+    }
+    if (!last) return;
+    __syncthreads();  // the compact list is complete
+    // Read every retained ID before expansion overwrites the compact list.
+    unsigned pool[kIdxPools / kSel2Threads];
+#pragma unroll
+    for (unsigned j = 0; j < kIdxPools / kSel2Threads; ++j) {
+        const unsigned at = l + j * kSel2Threads;
+        pool[j] = at < carry_out ? tokens[at] : 0U;
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < kIdxPools / kSel2Threads; ++j) {
+        const unsigned at = l + j * kSel2Threads;
+        if (at < carry_out)
+            for (unsigned jj = 0; jj < kKpool; ++jj) tokens[at * kKpool + jj] = pool[j] * kKpool + jj;
+    }
+    if (l == 0) {
+        unsigned n = carry_out * kKpool;
+        for (unsigned pos = P * kKpool; pos <= t; ++pos) tokens[n++] = pos;
+        n_all[row] = n;
+    }
+}
+
 // ---------------------------------------------------------------- MLA (R13), split in four row-parallel stages
 // (a) q-tilde = mla_absorb_kernel per row.
 __global__ void mla_absorb_rows_kernel(const float* q, const std::uint16_t* kv_b, unsigned heads, float* qt) {
@@ -2629,6 +2743,12 @@ unsigned idx_version() {  // default v3 (bitwise == v2, -35..-44 % at t0 4096..2
     }();
     return v;
 }
+unsigned merge_version() {  // default v1; STRIX_GLM_PF_MERGE=2: wave-scan cross-window merge (same lists; opt-in pending device A/B)
+    static const unsigned v = [] {
+        return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_MERGE"));
+    }();
+    return v;
+}
 unsigned select_version() {  // default v2 (same lists as v1, -60..-85 % at t0 4096..28672); STRIX_GLM_PF_SELECT=1: v1
     static const unsigned v = [] {
         return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_SELECT"));
@@ -2827,12 +2947,14 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
 
 void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,
                                  std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s, unsigned score_v,
-                                 const std::function<const float*(unsigned, unsigned)>& pool_window) {
+                                 const std::function<const float*(unsigned, unsigned)>& pool_window, unsigned merge_v) {
     static_assert(kIdxPools == kIndexerRetainedPools);
     if (C == 0) return;
     const unsigned Pmax = (t0 + C) / kKpool;
     if (score_v == 0) score_v = idx_version();
     if (score_v < 1 || score_v > 3) throw std::invalid_argument("glm pf bounded scores: unsupported version");
+    if (merge_v == 0) merge_v = merge_version();
+    if (merge_v != 1 && merge_v != 2) throw std::invalid_argument("glm pf bounded merge: unsupported version");
     if (Pmax <= kIndexerPoolWindow) {
         // Keep the existing single-window kernels and selector controls; the
         // fixed arena is already large enough for every score of these rows.
@@ -2869,7 +2991,10 @@ void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* 
                     pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             ok(hipGetLastError(), "glm pf bounded scores");
         }
-        STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        if (merge_v == 2)
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_v2_kernel<<<C, kSel2Threads, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        else
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
         ok(hipGetLastError(), "glm pf bounded merge");
     }
     idx_mark(1, s);
