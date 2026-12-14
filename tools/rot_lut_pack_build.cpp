@@ -320,35 +320,33 @@ std::string json(std::string_view s) {
 }
 
 // The tensor naming map of --family over an open checkpoint (the family's own classifier, never a copy of it).
-rl::family::Classifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
+ap::RoleClassifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
     using strix::profile::Name;
-    const auto stage_of_hybrid_role = [](strix::weight::hybrid_rot_lut::Role role) -> std::optional<rl::family::Stage> {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        if (role == hy::Role::head) return rl::family::Stage::head;
-        if (role == hy::Role::routed_expert) return rl::family::Stage::moe;
-        if (role == hy::Role::dense || role == hy::Role::shared_expert || role == hy::Role::drafter)
-            return rl::family::Stage::dense;
-        return std::nullopt;
+    const auto wrap_stage = [](rl::family::Classifier classify) -> ap::RoleClassifier {
+        return [classify = std::move(classify)](std::string_view tensor) -> std::optional<ap::Classification> {
+            if (const auto stage = classify(tensor)) return ap::Classification{*stage, {}};
+            return std::nullopt;
+        };
     };
-    if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
-    if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
+    if (family == "generic") return wrap_stage([](std::string_view tensor) { return ap::generic_stage(tensor); });
+    if (family == "dflash") return wrap_stage([](std::string_view tensor) { return ap::dflash_stage(tensor); });
     if (family == "glm")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::glm::hybrid_rot_lut::classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::glm::hybrid_rot_lut::classify(tensor).role);
         };
     if (family == "minimax")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
         };
     if (family == "deepseek41")
-        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
-            return stage_of_hybrid_role(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
+        return [](std::string_view tensor) {
+            return ap::hybrid_classification(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
         };
-    if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
-    if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
-    if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
+    if (family == "hy4") return wrap_stage(strix::hy4::rot_lut_request(Name::turbo, {}).classify);
+    if (family == "inkling2-mini") return wrap_stage(strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify);
+    if (family == "ernie") return wrap_stage(strix::ernie::rot_lut_request(Name::turbo, {}).classify);
     if (family == "qwen")
-        return [&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {
+        return wrap_stage([&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {
             const auto* raw = checkpoint.find(tensor);
             if (!raw) return std::nullopt;
             strix::ManifestTensor manifest;
@@ -358,7 +356,7 @@ rl::family::Classifier classifier_of(const std::string& family, const wei::PackC
             if (!site) return std::nullopt;
             if (site->site == rl::Site::head) return rl::family::Stage::head;
             return rl::routed(site->site) ? rl::family::Stage::moe : rl::family::Stage::dense;
-        };
+        });
     usage("unknown --family " + family + " (generic, glm, minimax, deepseek41, hy4, inkling2-mini, ernie, qwen)");
 }
 

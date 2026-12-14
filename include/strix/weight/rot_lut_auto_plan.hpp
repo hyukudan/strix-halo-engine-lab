@@ -19,6 +19,7 @@
 // gate, not a qualified placement (docs/formats/rot-lut.md "Placement guidance").
 // Home: shared (backend-neutral pack building).
 #include "strix/spec/dflash/linears.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
@@ -26,6 +27,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -126,10 +128,27 @@ inline constexpr const auto& kDflashLinears = spec::dflash::kLayerLinearNames;
 struct Line {
     std::string tensor;  // the pack entry name (BANK#EXPERT for an expert of a bank)
     unsigned bits = 0;
-    std::string role;    // head | dense | expert
+    std::string role;    // pack entry role label (head | dense | shared-expert | drafter | routed-expert | expert)
     family::Stage stage = family::Stage::dense;
     std::uint64_t rows = 0, columns = 0;
 };
+struct Classification {
+    family::Stage stage = family::Stage::dense;
+    std::string role;  // pack entry role label; empty defaults to head | dense | expert by stage
+};
+using RoleClassifier = std::function<std::optional<Classification>(std::string_view)>;
+
+// Maps a hybrid sidecar overlay role (strix/weight/hybrid_rot_lut_overlay.hpp) to its auto-plan stage class (for bit
+// width selection) and its exact overlay pack role label (preserving shared-expert, drafter and routed-expert so
+// Overlay::open admits the generated pack).
+[[nodiscard]] inline std::optional<Classification> hybrid_classification(hybrid_rot_lut::Role role) {
+    namespace hy = hybrid_rot_lut;
+    if (role == hy::Role::head) return Classification{family::Stage::head, std::string(hy::role_name(role))};
+    if (role == hy::Role::routed_expert) return Classification{family::Stage::moe, std::string(hy::role_name(role))};
+    if (role == hy::Role::dense || role == hy::Role::shared_expert || role == hy::Role::drafter)
+        return Classification{family::Stage::dense, std::string(hy::role_name(role))};
+    return std::nullopt;
+}
 struct Skipped {
     std::string tensor, reason;
 };
@@ -151,10 +170,10 @@ struct Options {
 };
 
 // The plan of `checkpoint` under `classify`. Index and header reads only: no payload is decoded.
-[[nodiscard]] inline Plan make(const PackCheckpoint& checkpoint, const family::Classifier& classify, const Options& options = {}) {
+[[nodiscard]] inline Plan make(const PackCheckpoint& checkpoint, const RoleClassifier& classify, const Options& options = {}) {
     Plan out;
     if (!classify) return out;
-    const auto role_of = [](family::Stage stage) -> std::string {
+    const auto default_role = [](family::Stage stage) -> std::string {
         return stage == family::Stage::head ? "head" : stage == family::Stage::dense ? "dense" : "expert";
     };
     const auto payload_bytes_of = [](unsigned bits, std::uint64_t rows, std::uint64_t columns) -> std::uint64_t {
@@ -163,13 +182,13 @@ struct Options {
         return rot_lut_payload_bytes(storage_of(bits), rows, columns, bytes) ? bytes : 0U;
     };
     std::array<std::vector<Line>, family::kStages> staged;
-    const auto admit = [&](const std::string& entry, family::Stage stage, std::string_view listed) {
+    const auto admit = [&](const std::string& entry, const Classification& classified, std::string_view listed) {
         PackMatrixSource source;
         if (const auto status = resolve_pack_matrix(checkpoint, entry, source); !status) {
             out.skipped.push_back({std::string(listed), status.detail});
             return false;
         }
-        const unsigned bits = bits_of(options.mix, stage);
+        const unsigned bits = bits_of(options.mix, classified.stage);
         std::uint64_t bytes = 0;
         if (pair_width(bits)) {
             if (source.rows > UINT32_MAX || source.columns > UINT32_MAX) {
@@ -186,7 +205,9 @@ struct Options {
             out.skipped.push_back({std::string(listed), status.detail});
             return false;
         }
-        staged[static_cast<std::size_t>(stage)].push_back({entry, bits, role_of(stage), stage, source.rows, source.columns});
+        const std::string role = classified.role.empty() ? default_role(classified.stage) : classified.role;
+        staged[static_cast<std::size_t>(classified.stage)].push_back(
+            {entry, bits, role, classified.stage, source.rows, source.columns});
         out.payload_bytes += bytes;
         out.weights += std::uint64_t{source.rows} * source.columns;
         return true;
@@ -196,17 +217,17 @@ struct Options {
         constexpr std::string_view trellis = ".trellis";
         const bool exl3 = tensor.name.ends_with(trellis);
         const std::string classed = exl3 ? tensor.name.substr(0, tensor.name.size() - trellis.size()) + ".weight" : tensor.name;
-        const auto stage = classify(classed);
-        if (!stage) continue;
-        if (!exl3 && tensor.shape.rank == 3U && *stage == family::Stage::moe) {
+        const auto classified = classify(classed);
+        if (!classified) continue;
+        if (!exl3 && tensor.shape.rank == 3U && classified->stage == family::Stage::moe) {
             const auto experts = tensor.shape.dims[0];
             if (experts == 0U || experts > 65536U) {
                 out.skipped.push_back({tensor.name, "expert bank with an unsupported expert count"});
                 continue;
             }
             // Every expert of a bank has the bank's shape and encoding: the first one decides for the bank.
-            if (!admit(packed_expert_name(tensor.name, 0U), *stage, tensor.name)) continue;
-            auto& lines = staged[static_cast<std::size_t>(*stage)];
+            if (!admit(packed_expert_name(tensor.name, 0U), *classified, tensor.name)) continue;
+            auto& lines = staged[static_cast<std::size_t>(classified->stage)];
             const Line first = lines.back();
             const std::uint64_t bytes = payload_bytes_of(first.bits, first.rows, first.columns);
             for (std::uint64_t expert = 1; expert < experts; ++expert) {
@@ -218,7 +239,7 @@ struct Options {
             }
             continue;
         }
-        (void)admit(tensor.name, *stage, tensor.name);
+        (void)admit(tensor.name, *classified, tensor.name);
     }
     if (options.whole_dflash_layers) {
         auto& dense = staged[static_cast<std::size_t>(family::Stage::dense)];
@@ -244,6 +265,16 @@ struct Options {
         out.lines.insert(out.lines.end(), std::make_move_iterator(lines.begin()), std::make_move_iterator(lines.end()));
     }
     return out;
+}
+
+[[nodiscard]] inline Plan make(const PackCheckpoint& checkpoint, const family::Classifier& classify, const Options& options = {}) {
+    if (!classify) return {};
+    return make(checkpoint,
+                RoleClassifier([&](std::string_view tensor) -> std::optional<Classification> {
+                    if (const auto stage = classify(tensor)) return Classification{*stage, {}};
+                    return std::nullopt;
+                }),
+                options);
 }
 
 // The plan in the PLAN file form of strix-rot-lut-pack-build (TENSOR BITS ROLE), one matrix per line.

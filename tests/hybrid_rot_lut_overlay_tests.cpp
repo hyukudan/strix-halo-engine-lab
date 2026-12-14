@@ -7,6 +7,7 @@
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/pack_source.hpp"
+#include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
@@ -1051,6 +1052,103 @@ void test_glm_routed_plan() {
     check(!glm::plan_routed(sites, 3U, 3U, 45U, experts, hidden, width).replaces(3U), "glm routed plan: a layer the run does not hold");
 }
 
+// Auto-planned packs for DS41, GLM and MiniMax preserve exact overlay roles (shared-expert, drafter, routed-expert)
+// so Overlay::open admits them without declining on role mismatch.
+void test_auto_plan_hybrid_roles(const std::string& dir) {
+    namespace ap = strix::weight::rot_lut::auto_plan;
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    namespace mm = strix::minimax::hybrid_rot_lut;
+
+    const auto write_st = [&](const std::string& path, const std::vector<std::pair<std::string, const SourceMatrix*>>& tensors) {
+        std::string header = "{";
+        std::size_t offset = 0;
+        for (const auto& [name, m] : tensors) {
+            if (header.size() > 1U) header += ",";
+            header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(m->rows) + "," +
+                      std::to_string(m->columns) + "],\"data_offsets\":[" + std::to_string(offset) + "," +
+                      std::to_string(offset + m->bf16.size()) + "]}";
+            offset += m->bf16.size();
+        }
+        header += "}";
+        while (header.size() % 8U != 0U) header += ' ';
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        check(f != nullptr, "auto plan fixture open");
+        if (!f) return;
+        const std::uint64_t len = header.size();
+        unsigned char pre[8];
+        for (unsigned i = 0; i < 8U; ++i) pre[i] = static_cast<unsigned char>((len >> (8U * i)) & 0xffU);
+        bool ok = std::fwrite(pre, 1, 8, f) == 8U && std::fwrite(header.data(), 1, header.size(), f) == header.size();
+        for (const auto& [name, m] : tensors)
+            ok = ok && std::fwrite(m->bf16.data(), 1, m->bf16.size(), f) == m->bf16.size();
+        ok = std::fclose(f) == 0 && ok;
+        check(ok, "auto plan fixture write");
+    };
+
+    const SourceMatrix m = make_source(16U, 256U, 91U);
+    const auto check_family = [&](const std::string& tag, const hy::Family& family, const std::vector<std::string>& tensors,
+                                  ap::Mix mix, bool include_routed) {
+        std::vector<std::pair<std::string, const SourceMatrix*>> items;
+        for (const auto& t : tensors) items.emplace_back(t, &m);
+        const std::string ckpt_path = dir + "/auto-" + tag + ".safetensors";
+        write_st(ckpt_path, items);
+        wei::PackCheckpoint ckpt;
+        check(static_cast<bool>(wei::PackCheckpoint::open(ckpt_path, ckpt)), tag + ": open fixture");
+        wei::Digest256 ckpt_digest{};
+        check(static_cast<bool>(ckpt.digest(ckpt_digest)), tag + ": digest fixture");
+
+        ap::Options opts;
+        opts.mix = mix;
+        const ap::Plan plan = ap::make(ckpt,
+                                       ap::RoleClassifier([&](std::string_view tensor) {
+                                           return ap::hybrid_classification(family.classify(tensor).role);
+                                       }),
+                                       opts);
+        check(plan.lines.size() == tensors.size() && plan.skipped.empty(), tag + ": every tensor planned");
+
+        std::vector<Entry> entries;
+        for (const auto& line : plan.lines) {
+            const hy::Role expected = family.classify(line.tensor).role;
+            check(line.role == hy::role_name(expected),
+                  tag + ": plan role for " + line.tensor + " is '" + line.role + "', expected '" +
+                      std::string(hy::role_name(expected)) + "'");
+            if (!include_routed && expected == hy::Role::routed_expert) continue;
+            entries.push_back({line.tensor, line.role, line.bits, static_cast<std::size_t>(line.rows),
+                               static_cast<std::size_t>(line.columns)});
+        }
+        const std::string pack_path = dir + "/auto-" + tag + ".rotlut-pack";
+        (void)write_pack(pack_path, ckpt_digest, entries);
+        hy::Request req = request_for(pack_path, ckpt_digest, hy::Tier::turbo);
+        if (include_routed) req.routed = (mix == ap::Mix::lut325_6), req.routed275 = (mix == ap::Mix::lut275_6);
+        const Opened opened = open(family, req);
+        check(opened.overlay.on() && opened.overlay.sites().size() == entries.size(),
+              tag + ": Overlay::open admits the auto-planned pack without role mismatch: " + opened.log);
+        for (const auto& e : entries) {
+            const hy::AdmittedSite* site = opened.overlay.find(e.tensor);
+            check(site != nullptr && site->role == family.classify(e.tensor).role,
+                  tag + ": admitted site keeps family role for " + e.tensor);
+        }
+    };
+
+    // DS41 (GGUF names: head, dense, shared-expert).
+    check_family("ds41-gguf", ds::kFamily,
+                 {"output.weight", "blk.0.attn_q_a.weight", "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_down_shexp.weight"},
+                 ap::Mix::lut6, false);
+    // GLM (module names: head, dense, shared-expert, MTP layer-45 drafter, routed-expert 325).
+    check_family("glm", glm::kFamily,
+                 {"lm_head.weight", "model.language_model.layers.3.self_attn.q_proj.weight",
+                  "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight",
+                  "model.language_model.layers.45.self_attn.q_proj.weight",
+                  "model.language_model.layers.45.mlp.shared_experts.up_proj.weight",
+                  "model.language_model.layers.9.mlp.experts.0.gate_proj.weight"},
+                 ap::Mix::lut325_6, true);
+    // MiniMax (module names: head, dense, shared-expert).
+    check_family("minimax", mm::kFamily,
+                 {"language_model.lm_head.weight", "language_model.model.layers.2.self_attn.o_proj.weight",
+                  "language_model.model.layers.5.mlp.shared_experts.down_proj.weight"},
+                 ap::Mix::lut6, false);
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -1085,6 +1183,7 @@ int main() {
         test_routed(dir.string(), checkpoint);
         test_glm_routed_plan();
         test_ds41_routed(dir.string(), checkpoint);
+        test_auto_plan_hybrid_roles(dir.string());
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';
