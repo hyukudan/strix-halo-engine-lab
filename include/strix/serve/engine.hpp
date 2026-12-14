@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/serve/cache_retention.hpp"
 
 #include "strix/profile/decline.hpp"
 #include "strix/serve/chat_template.hpp"
@@ -137,7 +138,6 @@ struct GenerationProgress {
 
 // One generation on the engine. on_tokens runs on the engine thread after each completed decode
 // step with the newly verified tokens (stop tokens included); returning false stops generation.
-enum class CacheRetention : std::uint8_t { server_policy, retain, no_store };
 
 // Internal typed family data, never populated from a public session identifier.
 // Admission must validate the concrete type before acquiring model state.

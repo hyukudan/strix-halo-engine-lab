@@ -78,7 +78,8 @@ unset(ARG_TEST_ARGS)
 include("${STRIX_ROOT}/cmake/StrixStateCache.cmake")
 # The Qwen HIP spec defaults it resolves call the shared context cost switch (spec::set_context_cost).
 include("${STRIX_ROOT}/cmake/StrixSpec.cmake")
-target_link_libraries(strix-cluster-serve-cli-parity-tests PRIVATE strix_state_cache strix_spec strix_device)
+include("${STRIX_ROOT}/tests/ds41_prefix_readers.cmake")
+target_link_libraries(strix-cluster-serve-cli-parity-tests PRIVATE strix_state_cache ds41_prefix_readers strix_spec strix_device)
 target_link_libraries(strix-deepseek41-pair-defaults-tests PRIVATE strix_device)
 target_link_libraries(strix-optimization-table PRIVATE strix_device)
 target_compile_definitions(strix-cluster-serve-cli-parity-tests PRIVATE

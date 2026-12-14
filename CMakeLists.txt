@@ -8919,7 +8919,7 @@ endif()
 # deepseek41 trimmed-model host reference (integration): plan interpreter over the formats/MoE pieces.
 add_library(strix_ds41_runtime STATIC src/deepseek41_host_forward.cpp src/deepseek41_attention_host.cpp src/ds41_weight_overlay.cpp
     src/deepseek41_attention_state.cpp src/deepseek41_prefix_cache.cpp src/deepseek41_pair_defaults.cpp)
-target_link_libraries(strix_ds41_runtime PUBLIC strix_ds41_layer strix_ds41_formats strix_ds41_attention strix_family_deepseek41 strix_state_cache PRIVATE strix_device)
+target_link_libraries(strix_ds41_runtime PUBLIC strix_ds41_layer strix_ds41_formats strix_ds41_attention strix_family_deepseek41 strix_state_cache PRIVATE strix_device strix_ds41_trellis)
 strix_target_warnings(strix_ds41_runtime)
 if(NOT MSVC)
     target_compile_options(strix_ds41_runtime PRIVATE -ffp-contract=off)

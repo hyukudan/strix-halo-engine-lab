@@ -1,6 +1,7 @@
 // Compile the actual serve binding against host sizing/transport doubles. No HIP headers or model weights.
 #include "strix/deploy/binding.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/engine_profile.hpp"

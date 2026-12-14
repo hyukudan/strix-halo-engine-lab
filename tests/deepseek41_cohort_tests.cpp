@@ -6,21 +6,33 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "replica_test_transport.hpp"
+#include "strix/serve/api.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/deployment.hpp"
+#include "strix/serve/final_logit_rows.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/session_reservation.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cache_retention.hpp"
+#include "strix/deepseek41_prefill.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/dist/transport.hpp"
+#include "strix/serve/replicated_cohort.hpp"
 #ifdef STRIX_DS41_TEST_PAIR
 #include "strix/dist/communicator.hpp"
-#include "strix/serve/replicated_cohort.hpp"
 #include <hip/hip_runtime.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
+#include <string_view>
 #include <cstring>
 #include <cstdint>
 #include <future>
@@ -596,7 +608,7 @@ CohortResult run_one(CohortDecoder& dec, CohortRequest r) {
 void test_home() {
     const std::string name = "shared KV home";
     FakeOps ops(2);
-    const auto cfg = config(2, 7);
+    const auto cfg = config(2, 0);
     auto backend = ds::make_ds41_cohort(ops, cfg);
     CohortLaneStore home(*backend, retention());
     auto sched = ds::ds41_cohort_scheduling(cfg);
@@ -727,6 +739,65 @@ void test_live_decode_route() {
                   result.native_steps == 0U, "short request used the cohort while the long request was live");
         }
     }
+}
+
+void test_prefix_producers() {
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    FakeOps ops(2);
+    auto cfg = config(2U, 7U);
+    ds::Ds41CohortDecoder<FakeOps> d(ops, cfg);
+    check(!d.decode_rows_reusable(), "lookup windows lack prompt parity");
+    const auto p = prompt_of(32U, 9U);
+    const auto id = d.prefill_slot_first(0U, p, true);
+    check(d.capture_slot_state(0U, p.size(), Purpose::prompt).owner != nullptr, "prompt-only checkpoint");
+    Rows out(1);
+    d.decode_slots({0U}, Rows{id}, out);
+    bool refused = false;
+    try {
+        (void)d.capture_slot_state(0U, p.size() + 1U, Purpose::prompt);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused && ops.captures == 1U, "cannot relabel a consumed speculative reply as prefill");
+    const auto view = d.capture_slot_state(0U, p.size() + 1U, Purpose::view);
+    check(view.owner != nullptr, "producer-specific view survives");
+    d.release_slot(0U);
+    check(!d.restore_slot_state(1U, view, p.size() + 1U) && ops.restores == 0U,
+          "restoring a speculative view cannot turn it into a fresh prompt");
+    d.release_slot(1U);
+
+    strix::deepseek41::PrefillOptions prefill;
+    prefill.prompt_q8_f16 = true;
+    const sv::PrefixCompatibility fixed{};
+    for (const auto n : {255U, 256U, 257U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        const auto pin = strix::deepseek41::DevicePrefill::prompt_route_of(prefill, n);
+        fixed.constrain(r, pin);
+        check(r.reuse == (n < 256U) && r.retain == r.reuse, "only the unpinned route may use an untagged home");
+    }
+    const sv::PrefixCompatibility band{4096U};
+    for (const auto n : {4095U, 4096U, 8128U, 8192U, 8193U, 32768U, 32769U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        band.constrain(r, 0U);
+        check(r.reuse == (n < 4096U) && r.retain == r.reuse, "length-dependent producer or a cut through its band");
+    }
+    cfg.prefix_block = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.lane_home = &home;
+    CohortDecoder decoder(*backend, scheduling);
+    for (const auto n : {255U, 256U, 257U}) {
+        auto r = request(n, prompt_of(n, 5U), 3U);
+        fixed.constrain(r, strix::deepseek41::DevicePrefill::prompt_route_of(prefill, n));
+        decoder.submit(std::move(r));
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 3U && decoder.burst_prefix_checkpoints() == 0U, "no cross-pin burst checkpoint");
+    for (const auto& r : results)
+        check(r.error.empty() && r.restored == 0U && r.ids == solo(prompt_of(static_cast<std::uint32_t>(r.id), 5U), 3U),
+              "cross-pin extension runs cold with the same ids");
 }
 
 void test_capture_position() {
@@ -909,6 +980,31 @@ ds::CohortDecoderConfig draft_config(std::uint32_t ranks) {
     return cfg;
 }
 
+void test_speculative_prefix_producer() {
+    // A verification pass can leave state different from prefill of the same
+    // consumed reply. A prompt checkpoint is still useful to the next turn.
+    DraftOps ops(8U, 0U, 1U);
+    const auto cfg = draft_config(1U);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    check(!backend->decode_rows_reusable(), "DSpark verification rows are not prefill checkpoints");
+    CohortLaneStore home(*backend, retention());
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.lane_home = &home;
+    if (scheduling.lane_speculation.enabled)
+        backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+    CohortDecoder dec(*backend, scheduling);
+    const auto prompt = prompt_of(40, 3);
+    const auto a = run_one(dec, request(1U, prompt, 9U));
+    check(a.error.empty() && a.ids == solo(prompt, 9U) && ops.draft_calls > 0U, "verified cold continuation");
+    auto next = prompt;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    next.push_back(4U);
+    const auto b = run_one(dec, request(2U, next, 6U));
+    check(b.error.empty() && b.ids == solo(next, 6U), "restored prompt and recomputed reply agree with cold");
+    check(b.restored > 0U && b.restored <= prompt.size() && home.stats().terminal_kept == 0U,
+          "only prefill rows may be restored across speculative requests");
+}
+
 void test_dspark_binding() {
     for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
         for (const auto ranks : {0U, 1U}) {
@@ -990,7 +1086,453 @@ void test_sampled_window_offsets() {
     check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 4U, "independent commits for greedy and sampled windows");
 }
 
+auto host_pair() {
 #ifdef STRIX_DS41_TEST_PAIR
+    return strix::dist::memory_pair();
+#else
+    auto wire = std::make_shared<strix::test::Wire>();
+    return std::pair{std::make_unique<strix::test::QueueTransport>(wire, 0), std::make_unique<strix::test::QueueTransport>(wire, 1)};
+#endif
+}
+
+// The forward owns half the vocabulary. The two test workers exchange only
+// the requested row, at the same point as a split-head device gather.
+std::vector<float> target_row(std::uint32_t top) {
+    std::vector<float> result(kVocab, -3.0F);
+    result[top] = 2.0F;
+    result[(top + 1U) % kVocab] = 1.75F;
+    result[(top + 2U) % kVocab] = 1.25F;
+    return result;
+}
+
+struct ScoreOps : SteppingOps {
+    explicit ScoreOps(std::uint32_t slots, strix::dist::Transport* peer = nullptr, unsigned rank = 0)
+        : SteppingOps(slots, 4U), logits(*this, kVocab, slots), link(peer), owner(rank) {}
+
+    sv::FinalLogitRows<ScoreOps> logits;
+    strix::dist::Transport* link;
+    unsigned owner;
+    std::vector<std::vector<float>> reads;
+    Rows draws;
+
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        const auto top = FakeOps::prefill(slot, tokens, at);
+        logits.prompt() = target_row(top);
+        return top;
+    }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        FakeOps::prefill_group(slots, prompts, firsts);
+        auto output = logits.prompts(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) output[i] = target_row(firsts[i]);
+    }
+    bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
+        if (!SteppingOps::prefill_advance(slot, rows, next)) return false;
+        logits.prompt() = target_row(next);
+        return true;
+    }
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        logits.step(rows);
+        return FakeOps::step(rows);
+    }
+    void gather(std::uint32_t row, std::span<const float> prompt, std::span<float> out) {
+        if (prompt.empty()) std::ranges::copy(target_row(ids.at(row)), out.begin());
+        else std::ranges::copy(prompt, out.begin());
+        if (link) {
+            const auto left = out.first(kVocab / 2U);
+            const auto right = out.subspan(kVocab / 2U);
+            const auto missing = owner ? left : right;
+            std::ranges::fill(missing, -100.0F);
+            link->exchange(std::as_bytes(owner ? right : left), std::as_writable_bytes(missing));
+        }
+    }
+    void read_target_logits(std::uint32_t row, std::span<const float> prompt, std::span<float> out) {
+        gather(row, prompt, out);
+        reads.emplace_back(out.begin(), out.end());
+    }
+    std::uint32_t draw(std::uint32_t row, std::span<const float> prompt, std::uint64_t position,
+                       strix::TokenSampler* sampler) {
+        std::array<float, kVocab> out;
+        gather(row, prompt, out);
+        draws.push_back(sampler->decide(out, position, nullptr).token);
+        return draws.back();
+    }
+    std::uint32_t sample_prefill_token(std::span<const float> prompt, std::uint64_t position, strix::TokenSampler* sampler) {
+        return draw(0U, prompt, position, sampler);
+    }
+    std::uint32_t sample_decode_token(std::uint32_t row, std::uint64_t position, strix::TokenSampler* sampler) {
+        return draw(row, {}, position, sampler);
+    }
+    std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        return logits.sample(row, position, &sampler);
+    }
+    std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        return sample_decode_token(row, position, &sampler);
+    }
+};
+
+// A complete host worker. Its checkpoint describes the committed context and
+// the next input. A real binding must also drain the device and attest any
+// additional sampling, recurrent and drafter state before it can return one.
+struct HostOwner {
+    FakeOps ops{8};
+    sv::DeploymentCallbacks endpoint;
+    std::uint64_t staged = 0, published = 0;
+
+    HostOwner() {
+        endpoint.execution_identity = [] { return "ds41-host"; };
+        endpoint.capacity_provider = [] { return sv::fixed_slot_capacity(8, 0, 0, std::nullopt); };
+    }
+
+    sv::CohortReplicaOwner binding(strix::test::QueueTransport& wire, std::uint32_t rank) {
+        sv::ClusterHandoffHooks hooks;
+        hooks.quiesce = [this](sv::ClusterOwnership) -> std::optional<sv::ClusterCheckpoint> {
+            const auto& ctx = ops.ctx.front();
+            if (std::any_of(ops.reserved.begin() + 1, ops.reserved.end(), [](bool live) { return live; }))
+                return std::nullopt;
+            if (!ops.reserved.front()) return sv::ClusterCheckpoint{0, 0, 11, 12};
+            std::uint64_t digest = 1;
+            for (const auto token : ctx) digest = 37 * digest + token;
+            return sv::ClusterCheckpoint{7, ctx.size(), 11, 12, digest, 1U + next_id(ctx), 1};
+        };
+        hooks.stage = [this](sv::ClusterOwnership, std::uint64_t epoch) { staged = epoch; };
+        hooks.context = this;
+        hooks.publish = [](void* context, sv::ClusterOwnership, std::uint64_t epoch) noexcept {
+            static_cast<HostOwner*>(context)->published = epoch;
+        };
+        hooks.abort = [&wire] { wire.abort("DS41 owner stopped"); };
+        sv::ClusterAdmission admission;
+        admission.peer_instance = "peer";
+        admission.timeout = std::chrono::seconds(5);
+        admission.reserve = [](sv::ClusterOwnership, const sv::HttpRequest&) { return std::make_shared<int>(1); };
+        return {endpoint, {"ds", rank, 8, strix::profile::Name::standard, true, true}, 123,
+                {11, 12, true, true, true}, std::move(hooks), std::move(admission)};
+    }
+};
+
+void test_cohort_ownership() {
+    using namespace std::chrono_literals;
+    using Role = sv::ClusterOwnership;
+    using Mode = sv::ClusterExecutionMode;
+    auto wire = std::make_shared<strix::test::Wire>();
+    strix::test::QueueTransport left(wire, 0), right(wire, 1);
+    auto cfg = config(8, 0);
+    auto other = cfg;
+    other.rank = 1;
+    HostOwner a, b;
+    auto base = ds::ds41_cohort_replica(cfg, 1024, left, "ds41-host");
+    check(!base.handoff && base.collective_reads && base.local_proposals && base.lane_state_budget_bytes == 1024,
+          "ordinary sharded deployment retains the shared lane home and no worker split");
+    auto reject = [&](sv::CohortReplicaOwner owner, std::uint64_t cache, const ds::CohortDecoderConfig& c,
+                      std::string_view identity, const char* reason) {
+        bool refused = false;
+        try {
+            (void)ds::ds41_cohort_replica(c, cache, left, identity, std::move(owner));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused && !a.endpoint.cluster, reason);
+    };
+    auto valid = a.binding(left, 0);
+    auto bad = valid;
+    bad.resident.whole_weights = false;
+    reject(bad, 0, cfg, "ds41-host", "sharded experts cannot detach");
+    auto partial = valid;
+    partial.resident.whole_kv = false;
+    reject(partial, 0, cfg, "ds41-host", "missing shadow KV cannot detach");
+    auto wide = valid;
+    wide.worker.lockstep_slots = 9;
+    reject(wide, 0, cfg, "ds41-host", "unavailable width cannot detach");
+    auto unproved = valid;
+    unproved.worker.exact = false;
+    reject(unproved, 0, cfg, "ds41-host", "unqualified exact owner");
+    reject(valid, 1, cfg, "ds41-host", "distributed lane home cannot change owners");
+    reject(valid, 0, other, "ds41-host", "wrong worker rank");
+    reject(valid, 0, cfg, "other", "different worker execution identity");
+    auto drafted = config(8, 7);
+    drafted.draft_ranks = 2;
+    reject(valid, 0, drafted, "ds41-host", "split draft state cannot detach");
+
+    auto lead = ds::ds41_cohort_replica(cfg, 0, left, "ds41-host", valid);
+    auto follow = b.binding(right, 1);
+    follow.admission.request_split = [&lead](auto timeout) { return lead.handoff->request(Role::local, timeout); };
+    auto peer = ds::ds41_cohort_replica(other, 0, right, "ds41-host", std::move(follow));
+    auto local = ds::make_ds41_cohort(a.ops, cfg);
+    auto remote = ds::make_ds41_cohort(b.ops, other);
+    sv::ReplicatedCohort pair(*local, left, lead);
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, right, peer); });
+    try {
+        sv::CohortSessionHooks session;
+        sv::GenerationQueue queue;
+        pair.bind_handoff(session, queue);
+        const auto& worker = a.endpoint.cluster->worker;
+        sv::ClusterPolicy policy;
+        policy.curve.local_ms.assign(8, 10.0);  // synthetic prices, never deployment defaults
+        policy.curve.lockstep_ms.assign(8, 12.0);
+        policy.long_prefill_tokens = 4096;
+        for (std::uint32_t c = 2; c <= 8; ++c) {
+            sv::ClusterDemand demand;
+            demand.requests = c;
+            demand.lockstep_capable = c <= worker.lockstep_slots;
+            demand.lockstep_exact = worker.exact;
+            demand.can_split = worker.can_split;
+            policy.memory_fit_single_node = false;
+            check(sv::choose_cluster_mode(policy, demand).mode == Mode::sharded_required, "one capacity group");
+            policy.memory_fit_single_node = true;
+            check(sv::choose_cluster_mode(policy, demand).mode == Mode::replicated_dp, "independent workers at crossover");
+            policy.curve.lockstep_ms[c - 1] = 4;
+            check(sv::choose_cluster_mode(policy, demand).mode == Mode::lockstep_pair, "qualified joint worker width");
+            check(!pair.handoff(Role::local, c), "a live joint cohort drains before splitting");
+        }
+
+        Rows ctx{3, 5, 7};
+        pair.prefill(0, ctx, true);
+        check(!b.endpoint.cluster->acquire(false, "old", {}), "stale peer cannot acquire a worker");
+        auto incoming = std::async(std::launch::async, [&] { return b.endpoint.cluster->acquire(false, "peer", {}); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (!session.ownership_pending() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+        session.service_ownership(1);
+        auto lease = incoming.get();
+        check(lease && lease.epoch == 1 && lead.handoff->valid(Role::local, 1) && peer.handoff->valid(Role::local, 1),
+              "follower admission and the forward owner publish the same split");
+        check(!pair.handoff(Role::joint, 1), "queued local work pins ownership");
+        lease = {};
+        auto advance = [&] {
+            const sv::CohortGroup group{0, 1};
+            const std::uint32_t token = next_id(ctx), kept = 1;
+            std::uint32_t top = 0;
+            pair.verify({&group, 1}, {&token, 1}, {&top, 1});
+            pair.commit({&kept, 1});
+            ctx.push_back(token);
+            check(top == next_id(ctx) && a.ops.ctx.front() == ctx, "one exact continuation per input across handoff");
+        };
+        advance();
+        check(!pair.handoff(Role::joint, 1), "stale peer continuation cannot join");
+        remote->prefill(0, ctx, true);  // independent catch-up, outside the ownership protocol
+        check(pair.handoff(Role::joint, 1), "matching live continuation can rejoin");
+        advance();
+        pair.close();
+    } catch (...) {
+        left.abort("DS41 ownership fixture");
+        throw;
+    }
+    check(replica.get() > 0 && a.ops.ctx == b.ops.ctx && a.published == 2 && b.published == 2 &&
+          a.staged == a.published && b.staged == b.published, "both ranks resume joint execution at epoch two");
+    const auto status = a.endpoint.cluster->status();
+    check(status.find("state_tx_bytes")->as_int() == 0 && status.find("splits")->as_int() == 1 &&
+          status.find("joins")->as_int() == 1, "endpoint reports physical ownership changes without shipping KV");
+}
+
+void test_target_rows() {
+    ScoreOps ops(3);
+    auto cfg = config(3U, 1U);
+    cfg.group = {3U, 128U, 64U};
+    auto target = ds::make_ds41_cohort(ops, cfg);
+    check(target->supports_final_logits(), "score reader is bound");
+    const Rows a{1, 2, 4}, b{2, 3, 5};
+    const std::array members{sv::CohortPrompt{2U, a}, sv::CohortPrompt{0U, b}};
+    target->prefill_group(members);
+    check(std::ranges::equal(target->read_final_logits(2U), target_row(next_id(a))) &&
+          std::ranges::equal(target->read_final_logits(0U), target_row(next_id(b))),
+          "grouped scores follow prompt order, independent of slot number");
+    target->prefill(0U, a, false);
+    check(std::ranges::equal(target->read_final_logits(0U), target_row(next_id(ops.ctx[0]))),
+          "continued prompt scores replace the preceding group");
+    const std::array groups{sv::CohortGroup{2U, 2U, false}, sv::CohortGroup{0U, 2U, true}};
+    const std::array inputs{1U, 2U, 5U, 6U};
+    std::array<std::uint32_t, 4> top{};
+    target->verify(groups, inputs, top);
+    check(std::ranges::equal(target->read_final_logits(0U), target_row(top[2])) &&
+          std::ranges::equal(target->read_row_logits(0U, 1U), target_row(top[3])),
+          "verify scores use packed offsets after another lane's draft window");
+    target->commit(std::array{1U, 2U});
+    bool stale = false;
+    try { (void)target->read_final_logits(0U); }
+    catch (const std::logic_error&) { stale = true; }
+    check(stale, "commit expires target score rows");
+    ds::Ds41CohortDecoder<ScoreOps> decoder(ops, cfg);
+    decoder.prefill_slot_begin(1U, prompt_of(10U, 3U));
+    std::uint32_t next = 0;
+    check(!decoder.prefill_slot_advance(1U, 4U, next) && decoder.prefill_slot_advance(1U, 10U, next),
+          "stepped first-token prompt");
+    std::array<float, kVocab> out{};
+    decoder.read_slot_logits(0U, out);
+    check(std::ranges::equal(out, target_row(next)), "stepped prompt returns its own final row");
+    const std::array tail{ds::CohortRow{1U, 1U}, ds::CohortRow{1U, 2U}};
+    const auto ids = ops.step(tail);
+    ops.logits.select_last_prompt_row();
+    decoder.read_slot_logits(0U, out);
+    check(std::ranges::equal(out, target_row(ids.back())), "resumed prompt ending in alignment rows uses the last row");
+    bool invalid = false;
+    try { decoder.read_slot_logits(0U, std::span(out).first(3)); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid, "truncated readback refused");
+    (void)ops.logits.prompt();
+    invalid = false;
+    try { decoder.read_slot_logits(0U, out); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid, "unfilled prompt cannot reuse a stale score row");
+}
+
+Rows serial_transform(const sv::GenerationJob& job) {
+    auto state = job.prompt;
+    Rows result;
+    strix::TokenCounts committed;
+    auto sampler = sv::make_job_sampler(job.sampling);
+    while (result.size() < job.max_tokens) {
+        auto row = target_row(next_id(state));
+        if (job.constraint) sv::apply_logit_transform(row, job.constraint->transform, job.prompt, committed);
+        const auto selected = sampler ? sampler->decide(row, state.size(), nullptr).token
+            : static_cast<std::uint32_t>(std::ranges::max_element(row) - row.begin());
+        ++committed[selected];
+        result.push_back(selected);
+        state.push_back(selected);
+    }
+    return result;
+}
+
+// The HTTP parser and shared scheduler exercise the same backend as direct
+// jobs. No socket, device, model file or separately reimplemented sampler.
+void check_transform_http(sv::ApiConfig api, sv::GenerationQueue& queue, sv::CohortSession& server) {
+    using namespace std::chrono_literals;
+    struct Response final : sv::HttpResponseWriter {
+        int status = 0;
+        std::string body;
+        void send(int code, std::string_view, std::string_view data,
+                  const std::vector<std::pair<std::string, std::string>>&) override {
+            status = code;
+            body = data;
+        }
+        bool begin_stream(int, std::string_view, const std::vector<std::pair<std::string, std::string>>&) override {
+            return false;
+        }
+        bool write(std::string_view) override { return false; }
+        void end_stream() override {}
+        bool client_gone() const override { return false; }
+    };
+    api.model_id = "ds";
+    auto tokenizer = sv::BpeTokenizer::from_parts({"a","b","c","d","e","f","g","h","i","j","k"},
+        std::vector<std::int32_t>(kVocab, 1), {}, "qwen35");
+    sv::ApiService http(api, tokenizer, queue, 4096, true);
+    http.set_state("ready");
+    const auto completion = [&](std::string body) {
+        sv::HttpRequest req;
+        req.method = "POST";
+        req.target = req.path = "/v1/completions";
+        req.body = std::move(body);
+        Response response;
+        auto work = std::async(std::launch::async, [&] { http.handle(req, response); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (work.wait_for(1ms) != std::future_status::ready && std::chrono::steady_clock::now() < until)
+            server.runtime().step(false);
+        if (work.wait_for(0ms) != std::future_status::ready) queue.shutdown();
+        work.get();
+        return response;
+    };
+    const auto biased = completion(R"({"model":"ds","prompt":[3,4],"max_tokens":4,"temperature":0.8,"seed":97,)"
+        R"("top_k":1,"presence_penalty":0.5,"frequency_penalty":0.25,"repetition_penalty":1.5,"logit_bias":{"2":80}})");
+    check(biased.status == 200 && biased.body.find(R"("text":"cccc")") != std::string::npos,
+          "sampled HTTP penalties and bias select four forced tokens: " + biased.body);
+    const auto neutral = completion(R"({"model":"ds","prompt":[3,4],"max_tokens":3,"temperature":0,)"
+        R"("presence_penalty":0,"frequency_penalty":0,"repetition_penalty":1,"logit_bias":{}})");
+    check(neutral.status == 200, "neutral HTTP penalties use the greedy route");
+    const auto scores = completion(R"({"model":"ds","prompt":[3,4],"max_tokens":1,"logprobs":3})");
+    check(scores.status == 400 && scores.body.find("logprobs") != std::string::npos,
+          "a transform reader does not enable HTTP logprobs");
+}
+
+void check_phase_scores(sv::ReplicatedCohort& pair) {
+    const Rows base{1, 2}, scored{4, 2, 1}, plain{1, 5, 6}, input{3};
+    pair.prefill(0U, base, true);
+    const std::array prompts{
+        sv::CohortPrompt{1U, scored, true, 6U, true, scored.size(), true},
+        sv::CohortPrompt{2U, plain, true, 6U, true, plain.size(), false}};
+    const std::array groups{sv::CohortGroup{0U, 1U, true}};
+    std::array<std::uint32_t, 1> top{};
+    pair.verify_with_prompts(prompts, groups, input, top);
+    const auto* reply = pair.phase_reply(1U);
+    const auto* greedy = pair.phase_reply(2U);
+    check(reply && reply->logits == target_row(next_id(scored)) && greedy && greedy->logits.empty(),
+          "phased prompt keeps its requested row over later prompt and decode forwards");
+    check(std::ranges::equal(pair.read_final_logits(0U), target_row(next_id({1, 2, 3}))),
+          "phased prompt and incumbent read distinct rows");
+    pair.commit(std::array{1U});
+    for (unsigned lane = 0; lane < 3U; ++lane) pair.release(lane);
+}
+
+void test_served_transforms() {
+    auto [lead, follow] = host_pair();
+    ScoreOps a(4U, lead.get()), b(4U, follow.get(), 1U);
+    auto cfg = config(4U, 1U);
+    cfg.group = {4U, 256U, 64U};
+    auto local = ds::make_ds41_cohort(a, cfg);
+    auto peer_cfg = cfg;
+    peer_cfg.rank = 1U;
+    auto remote = ds::make_ds41_cohort(b, peer_cfg);
+    local->set_phase_program({true, 32U});
+    remote->set_phase_program({true, 32U});
+    const auto options = ds::ds41_cohort_replica(cfg, 0, *lead, "ds41-host");
+    const auto other = ds::ds41_cohort_replica(peer_cfg, 0, *follow, "ds41-host");
+    sv::ReplicatedCohort pair(*local, *lead, options);
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, other); });
+    try {
+        sv::GenerationQueue queue;
+        sv::CohortSession server(queue, pair, ds::ds41_cohort_scheduling(cfg));
+        server.set_fake_clock(1.0);
+        sv::ApiConfig api;
+        api.sampling_policy = "sampling-v1";
+        server.configure_api(api);
+        check(api.engine_logit_transforms && api.engine_sampled_transforms && !api.engine_logprobs,
+              "only the bound transform and sampling capabilities are advertised");
+        std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+        std::vector<Rows> expected;
+        // Four concurrent jobs plus a seeded ordinary sampler reusing a released slot.
+        for (unsigned i = 0; i < 5U; ++i) {
+            sv::GenerationJob job;
+            job.prompt = prompt_of(12U + i, 3U + i);
+            job.max_tokens = 13;
+            if (i >= 2U) {
+                job.sampling.seeded = true;
+                job.sampling.seed = 123U + i;
+                job.sampling.temperature = 0.8;
+                job.sampling.top_k = 4;
+            }
+            if (i > 0U && i < 4U) {
+                auto spec = std::make_shared<sv::ConstraintSpec>();
+                spec->prompt_ids = job.prompt;
+                spec->transform = {0.5, 0.75, 1.5, {{1U, 3.0}, {8U, 1.25}}};
+                job.constraint = std::move(spec);
+            }
+            expected.push_back(i == 0U ? solo(job.prompt, 13U) : serial_transform(job));
+            if (job.constraint) check(expected.back() != solo(job.prompt, 13U), "transform oracle changes at least one id");
+            tickets.push_back(queue.submit(std::move(job)));
+        }
+        for (unsigned step = 0; step < 100U && (queue.snapshot().running || queue.snapshot().queued); ++step)
+            server.runtime().step(false);
+        for (std::size_t i = 0; i < tickets.size(); ++i) {
+            bool done = false;
+            const auto actual = tickets[i]->wait(std::chrono::milliseconds(0), done, false);
+            check(done && tickets[i]->error().empty() && actual == expected[i],
+                  "paired transform ids equal the serial reference for lane " + std::to_string(i) + ": " + tickets[i]->error());
+            check(tickets[i]->stats().constraint.has_value() == (i > 0U && i < 4U), "only transformed requests publish a receipt");
+        }
+        check(a.reads.size() == 3U * 13U, "only active transforms use the full score reader");
+        check_transform_http(api, queue, server);
+        check(a.reads.size() == 3U * 13U + 4U, "only the transformed HTTP request gathers scores");
+        check_phase_scores(pair);
+        pair.close();
+    } catch (...) {
+        lead->abort("paired transform fixture");
+        throw;
+    }
+    check(replica.get() > 0 && a.reads == b.reads && a.reads.size() == 3U * 13U + 4U + 2U,
+          "one identical full row per transformed token on both ranks, none for greedy");
+    check(a.draws.size() >= 13U && a.draws == b.draws, "ordinary seeded sampling stays on the resident sampler");
+    FakeOps blind(1);
+    auto backend = ds::make_ds41_cohort(blind, config(1, 0));
+    check(!backend->supports_final_logits(), "sampling-only and greedy bindings cannot advertise a full reader");
+}
+
 void test_seeded_pair_routes() {
     struct SamplingOps : OverlapOps {
         using OverlapOps::OverlapOps;
@@ -1019,7 +1561,7 @@ void test_seeded_pair_routes() {
         std::optional<std::uint32_t> first;
     };
     const auto run = [](sv::DecodeRoute route, unsigned requests) {
-        auto [lead, follow] = strix::dist::memory_pair();
+        auto [lead, follow] = host_pair();
         SamplingOps a(4U), b(4U);
         auto cfg = config(4U, 0U);
         cfg.decode_route = route;
@@ -1066,7 +1608,7 @@ void test_seeded_pair_routes() {
 
 void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_proposals = true,
                       bool automatic = false) {
-    auto [lead, follow] = strix::dist::memory_pair();
+    auto [lead, follow] = host_pair();
     DraftOps a(8U, 0U, ranks), b(8U, 1U, ranks);
     a.link = lead.get();
     b.link = follow.get();
@@ -1111,7 +1653,6 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
               "only the rollback arm exchanges lead-owned proposals");
     }
 }
-#endif
 
 }  // namespace
 
@@ -1134,12 +1675,16 @@ int main() {
     test_burst_prefix(false);
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
+    test_prefix_producers();
     test_live_decode_route();
+    test_speculative_prefix_producer();
     test_dspark_binding();
     test_served_width_policy();
     test_mixed_sampling();
     test_sampled_window_offsets();
-#ifdef STRIX_DS41_TEST_PAIR
+    test_target_rows();
+    test_cohort_ownership();
+    test_served_transforms();
     test_seeded_pair_routes();
     test_dspark_pair(1U, 2U, false);
     test_dspark_pair(1U, 2U, true, true);
@@ -1149,7 +1694,6 @@ int main() {
         test_dspark_pair(requests, 1U);
         test_dspark_pair(requests, 0U);
     }
-#endif
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

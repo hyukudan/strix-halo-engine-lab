@@ -25,8 +25,18 @@ deployment's environment (pack paths), listed below.
 | `STRIX_DIST_STAGING` | `fused` (P17.4): the TP o_b product writes the pinned send buffer, the add reads the pinned receive buffer (host-path routes) | `=copy` | R1 -0.2..-0.4 ms/token, batch N=1..2 -0.25 ms/step, R6 / N=8 equal; bitwise in layouts 1 and 2bq |
 | `STRIX_DS41_EXPERT_TP`, `EXPERT_SLOTS`, `ROUTES_FAST`, `F16_PAIR` | on (P16) | `=0` | |
 
-Unchanged (off unless set): the tpserve prefill
-(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill).
+The server's device prefill borrows the batch forward's expert partition.
+It defaults to EP. With `STRIX_DS41_EXPERT_TP=1` both phases use TP and
+the duplicated boundary block. A conflicting `STRIX_DS41_PREFILL_EXPERT_TP`
+value fails before placement. Shared tensors must match the rank, world,
+split axis, row order, packing and byte count. A standalone prefill can
+select its own partition.
+
+Every distributed prefill votes on `STRIX_DS41_PREFILL_LEASE` while the
+communicator owns the transport. If either side declines, both continue
+on the communicator. Reuse requires two persistent votes and matching
+resident generations. Each new pair uses a fresh generation. A stale
+round or invalid offer fails before the transport changes hands.
 
 Steps of 9–16 rows are compared per request with its lone run (tokens, rank-local
 logits digests, final state) in the two-node identity receipt of the integration.
@@ -328,6 +338,26 @@ The earlier trellis mix-B (shexp + head sites, K4 dense / K5 head) passed its qu
 gives the same bits. Serve: `--prefill-path device --dspark <DSpark.gguf> --dspark-vocab auto:<vocab>`.
 
 ## HTTP service boundaries
+
+The default text cohort route supports repetition, presence and frequency
+penalties and `logit_bias` for greedy and seeded requests through the
+[shared transform selection](../../engine/serving/serving.md#logprobs-and-logit-transforms).
+The native compatibility route rejects active transforms. Neutral fields keep
+the ordinary selection path. Check `/v1/capabilities` for support on the selected route.
+
+Device prefill reports `prefill_admission` with the requested rows, admitted
+capacity and normal piece width. Automatic sizing reports both votes in
+`rank_rows` and both host memory readings in `rank_mem_available_gib`, in rank
+order. Missing readings are `null`. A capacity decline identifies the limiting
+rank. A wide whole-prompt buffer can still serve smaller pieces beside
+decoding requests.
+
+Both routes publish the resolved tier and a worker identity that includes
+the target and drafter digests.
+Pooled workers report free KV bytes from the allocator and the pool's layout.
+Dedicated slots publish unknown KV credit. Point a router at the leader of a
+sharded pair. The [ownership hooks](../../engine/serving/adaptive-cluster.md#ownership-and-observation)
+require a separate complete worker on each rank and remain inactive on this launch.
 
 Device serving now defaults to a 250 ms soft service target and stable short-first
 admission/waiting-prefill selection. These additions still require both-rank GPU and

@@ -126,9 +126,21 @@ void test_hc(std::mt19937& rng) {
     for (int j = 0; j < 4; ++j) worst = std::max({worst, std::fabs(mix.pre[j] - pre[j]), std::fabs(mix.post[j] - post[j])});
     for (int j = 0; j < 16; ++j) worst = std::max(worst, std::fabs(mix.comb[j] - comb[j]));
     expect(worst < 2e-6, "hyper-connection mix within 2e-6 of the double oracle: " + std::to_string(worst));
+    // The sample drawn by normal_distribution varies across standard libraries.
+    // The last sweep normalizes columns. Compare finite-sweep rows with the oracle
+    // and check double stochasticity separately on the same input after convergence.
+    const auto converged = hc_mixes(stream, site, 256, 1e-6F, 1e-20F);
     for (int j = 0; j < 4; ++j) {
-        double rs = 0.0, cs = 0.0;
-        for (int k = 0; k < 4; ++k) { rs += mix.comb[j * 4 + k]; cs += mix.comb[k * 4 + j]; }
+        double row20 = 0.0, col20 = 0.0, ref20 = 0.0, rs = 0.0, cs = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            row20 += mix.comb[j * 4 + k];
+            col20 += mix.comb[k * 4 + j];
+            ref20 += comb[j * 4 + k];
+            rs += converged.comb[j * 4 + k];
+            cs += converged.comb[k * 4 + j];
+        }
+        expect(std::fabs(col20 - 1.0) < 1e-5 && std::fabs(row20 - ref20) < 4 * 2e-6,
+               "20-step Sinkhorn columns and reference row sums");
         expect(std::fabs(cs - 1.0) < 1e-5 && std::fabs(rs - 1.0) < 1e-3, "Sinkhorn comb is doubly stochastic");
         expect(mix.pre[j] > 0.0F && mix.pre[j] < 1.0F + 2e-6F && mix.post[j] > 0.0F && mix.post[j] < 2.0F, "pre/post ranges");
     }

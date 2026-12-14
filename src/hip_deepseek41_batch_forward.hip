@@ -154,12 +154,15 @@ std::uint64_t BatchForward::weight_bytes() const noexcept {
 
 bool BatchForward::expert_tp() const noexcept { return impl_->expert_tp; }
 
-std::map<std::string, std::pair<const void*, std::uint64_t>> BatchForward::file_form_weights() const {
+weight::BorrowedShards BatchForward::file_form_weights() const {
     const auto& m = *impl_;
-    std::map<std::string, std::pair<const void*, std::uint64_t>> out;
-    for (const auto& [name, d] : m.weights)
-        if (!m.f8.contains(name) && !m.router_bf16.contains(name) && !m.cb4.contains(name) && !m.uniform.contains(name))
-            out.emplace(name, std::make_pair(static_cast<const void*>(d.p), static_cast<std::uint64_t>(d.bytes())));
+    weight::BorrowedShards out;
+    for (const auto& [name, d] : m.weights) {
+        if (m.f8.contains(name) || m.router_bf16.contains(name) || m.cb4.contains(name) || m.uniform.contains(name)) continue;
+        const auto layout = ds41::expert_tp::shard_layout(name, m.options.world, m.options.rank, m.expert_tp,
+                                                         m.expert_tp && ds41::expert_tp::packed_from_env());
+        out.emplace(name, weight::BorrowedShard{d.p, d.bytes(), layout});
+    }
     return out;
 }
 

@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/ds41_fast_profile.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/family_unbound_levers.hpp"
@@ -538,6 +539,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     bool automatic_cohort = false;
     if (app == App::serve) {
         const auto route = last_value(user, "--serve-route");
+        if (last_value(user, "--prefill-path") != "rows") {
+            const auto* decode = env("STRIX_DS41_EXPERT_TP");
+            const auto* prompt = env("STRIX_DS41_PREFILL_EXPERT_TP");
+            (void)ds41::expert_tp::prefill_mode(set(decode) && *decode == '1', prompt ? prompt : "", true, false);
+        }
+        if ((route == "cohort" || route == "auto") && (has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb")))
+            throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
         const bool cache_special = last_value(user, "--cache-profile") == "agent" ||
             has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb") ||
             has(user, "--prefix-before-tail") || has(user, "--prefix-inrun-snapshots") ||

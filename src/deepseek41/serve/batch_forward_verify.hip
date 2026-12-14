@@ -107,40 +107,51 @@ void BatchForward::Impl::publish_sampled_tokens(std::span<std::uint32_t> tokens,
     }
 }
 
-std::uint32_t BatchForward::sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler) {
+ExecutionBufferAddress BatchForward::gather_target_row(std::uint32_t index, std::span<const float> prompt) {
     auto& m = *impl_;
     const auto vocab = m.model.config.vocab_size;
-    if (!m.options.sampling || logits.size() != vocab || (m.options.rank == 0U) != (sampler != nullptr))
-        throw std::invalid_argument("deepseek41 batch forward: invalid prefill sampling input");
     const auto sl = m.head_slice;
-    check(hipMemcpyAsync(m.logits.p + sl.first, logits.data() + sl.first, std::size_t{sl.count} * sizeof(float),
-                         hipMemcpyHostToDevice, m.stream), "upload prefill sampled logits");
-    return sample_resident_token(0U, position, sampler);
-}
-
-std::uint32_t BatchForward::sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler) {
-    auto& m = *impl_;
-    if (!m.options.sampling || row >= stats_.rows || (m.options.rank == 0U) != (sampler != nullptr))
-        throw std::invalid_argument("deepseek41 batch forward: invalid decode sampling input");
-    const auto vocab = m.model.config.vocab_size;
-    if (m.head_rows_valid) {  // Projected HEADOUT slices already contain this row.
-        const auto sl = m.head_slice;
+    if (!m.options.sampling || (prompt.empty() ? index >= stats_.rows : index != 0U || prompt.size() != vocab))
+        throw std::invalid_argument("deepseek41 batch forward: invalid target score row");
+    auto* row = m.logits.p + std::size_t{index} * vocab;
+    if (!prompt.empty()) {
+        check(hipMemcpyAsync(row + sl.first, prompt.data() + sl.first, std::size_t{sl.count} * sizeof(float),
+                             hipMemcpyHostToDevice, m.stream), "upload prefill logits");
+    } else if (m.head_rows_valid) {  // Projected HEADOUT slices already contain this row.
         const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
-        check(hipMemcpyAsync(m.logits.p + std::size_t{row} * vocab + sl.first, logits + std::size_t{row} * pitch,
+        check(hipMemcpyAsync(row + sl.first, logits + std::size_t{index} * pitch,
                              std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
-              "sample HEADOUT row");
+              "read HEADOUT row");
     }
-    return sample_resident_token(row, position, sampler);
-}
-
-std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::uint64_t position, TokenSampler* sampler) {
-    auto& m = *impl_;
-    const auto vocab = m.model.config.vocab_size;
     prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
     m.gather_sampled_logits(wire, std::span(&index, 1U));
+    return {{}, reinterpret_cast<std::uintptr_t>(row), std::uint64_t{vocab} * sizeof(float), 0U};
+}
+
+void BatchForward::read_target_logits(std::uint32_t index, std::span<const float> prompt, std::span<float> out) {
+    const auto vocab = impl_->model.config.vocab_size;
+    if (out.size() != vocab) throw std::invalid_argument("deepseek41 batch forward: invalid target vocabulary width");
+    const auto row = gather_target_row(index, prompt);
+    read_hip_logits_row(row, vocab, impl_->stream, out);
+}
+
+std::uint32_t BatchForward::sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler) {
+    if (logits.empty()) throw std::invalid_argument("deepseek41 batch forward: missing prefill logits");
+    return sample_resident_token(0U, logits, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_decode_token(std::uint32_t index, std::uint64_t position, TokenSampler* sampler) {
+    return sample_resident_token(index, {}, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::span<const float> prompt,
+                                                   std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    if ((m.options.rank == 0U) != (sampler != nullptr))
+        throw std::invalid_argument("deepseek41 batch forward: invalid sampler owner");
+    const auto vocab = m.model.config.vocab_size;
+    const DeviceSampleRow row{gather_target_row(index, prompt), position};
     check(hipStreamSynchronize(m.stream), "gather sampled logits");
-    const auto address = reinterpret_cast<std::uintptr_t>(m.logits.p + std::size_t{index} * vocab);
-    const DeviceSampleRow row{{{}, address, std::uint64_t{vocab} * sizeof(float), 0U}, position};
     std::uint32_t token = vocab;
     std::exception_ptr error;
     if (sampler) {

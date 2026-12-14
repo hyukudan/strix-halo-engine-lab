@@ -894,6 +894,10 @@ void test_batched_sampled_windows() {
     cfg.max_draft = 5U;
     cfg.verify_first_device_draft = true;
     CohortDecoder on(device, cfg), off(reference, cfg);
+    // The planner prices draft windows from elapsed time. Give both arms
+    // the same clock when comparing their exact draft and acceptance counts.
+    on.set_fake_clock(1.0);
+    off.set_fake_clock(1.0);
     for (std::uint32_t lane = 0; lane < 3U; ++lane) {
         CohortRequest request;
         request.id = 7U + lane;

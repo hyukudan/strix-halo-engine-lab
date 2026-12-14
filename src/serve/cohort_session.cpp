@@ -1,4 +1,5 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cache_retention.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
 #include "strix/serve/step_budget.hpp"
@@ -485,7 +486,7 @@ void CohortSession::turn(SessionRuntime& owner) {
                 request.max_tokens = job.max_tokens;
                 request.stop = job.stop_tokens;
                 request.sampling = job_sampling_policy(job.sampling);
-                request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
+                request.retain = CacheWrites{job.cache_retention}.allowed();  // reuse stays the backend's (no_store keeps reads)
                 request.cache_conversation = job.cache_conversation;
                 if (cohort_.visible_prefill()) {
                     auto ticket = owner.reservation()->ticket;

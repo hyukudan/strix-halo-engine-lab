@@ -13,7 +13,8 @@ endif()
 add_library(ds41_prefix_io_fixture STATIC
     "${REPO_ROOT}/src/deepseek41_prefix_cache.cpp"
     "${REPO_ROOT}/src/deepseek41_attention_state.cpp")
-target_link_libraries(ds41_prefix_io_fixture PUBLIC strix_state_cache)
+include("${REPO_ROOT}/tests/ds41_prefix_readers.cmake")
+target_link_libraries(ds41_prefix_io_fixture PUBLIC strix_state_cache PRIVATE ds41_prefix_readers)
 target_compile_features(ds41_prefix_io_fixture PUBLIC cxx_std_20)
 target_compile_definitions(ds41_prefix_io_fixture PUBLIC STRIX_DS41_PREFIX_IO_TESTING)
 if(MSVC)
