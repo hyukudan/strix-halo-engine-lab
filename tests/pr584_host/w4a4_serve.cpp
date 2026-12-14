@@ -160,7 +160,7 @@ int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden
     return 0;
 }
 int enqueue_stream_gguf(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full, const float* table,
-                        std::uint8_t* codes, hipStream_t) {
+                        std::uint8_t* codes, hipStream_t, rot::WeightRule, rot::WeightRule) {
     require(pool.contains(codes, stream_layout(experts, hidden, inter, full).bytes) &&
             pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "image overflow");
     require(*table == *w.gate.base && *w.gate.base == *w.up.base && *w.up.base == *w.down.base,
@@ -872,7 +872,7 @@ void stripes(bool gate_only = false) {
             csr::hip::traced_base.reset();
         };
         routed.begin_prompt();
-        csr::hip::searches = 0;
+        w4a4::csr::hip::searches = 0;
         pass(l, parts);
         pass(l, parts);
         require(csr::hip::searches == parts && routed.settle(nullptr).encodes == 2U * parts - 1U,
@@ -892,7 +892,7 @@ void stripes(bool gate_only = false) {
         require(two.commit() && two.w4a4_window.stripe == width && two.w4a4_window.keep_tail &&
                 pool.peak + two.w4a4_window.staging + 4U * kGiB <= pool.host, "missing or over-budget tail image");
         routed.begin_prompt();
-        csr::hip::searches = 0;
+        w4a4::csr::hip::searches = 0;
         for (unsigned piece = 0; piece < 8; ++piece) pass(l, 2);
         require(routed.settle(nullptr).encodes == 2 && csr::hip::searches == 2,
                 "two-part layer rebuilt codes between pieces or reused incompatible steps");
@@ -900,7 +900,7 @@ void stripes(bool gate_only = false) {
         Admission wide(rank, fallback);
         require(wide.commit() && !wide.w4a4_window.stripe, "failed to restore a full layer after pressure");
         routed.begin_prompt();
-        csr::hip::searches = 0;
+        w4a4::csr::hip::searches = 0;
         pass(l, 1);
         require(routed.settle(nullptr).encodes == 1 && csr::hip::searches == 1,
                 "full image reused steps laid out by stripe");
@@ -968,6 +968,53 @@ void projections() {
     stripes(true);
 }
 
+// Step tables built at load are the run's first-use tables: each selected
+// layer gets its private physical table and no prompt searches it again. A
+// decline outside memory keeps the tables and their layout; a memory decline
+// frees them.
+void load() {
+    for (auto policy : {extra, cache::a8_layers("1-3,36-38,4:down,6-8:down").value()}) {
+        pool.reset(32U * kGiB, 32U * kGiB, 2U * kMiB);
+        Rank rank;
+        rank.cache_limit = 0;
+        const auto mask = rank.layers(policy);
+        cache::Window window;
+        require(rank.check_w4a4(mask, prompt, window).empty() && window.tables == rank.w4a4_routed->steps().selected &&
+                !window.stripe && !window.keep_tail, "load plan without every private table");
+        const auto selected = rank.w4a4_routed->steps().selected;
+        const auto tensor = [&](std::uint32_t l, const char*) -> const std::uint8_t* {
+            rank.labels[l] = static_cast<std::uint8_t>(l);
+            return &rank.labels[l];
+        };
+        bool refused = false;
+        w4a4::csr::hip::searches = 0;
+        try {
+            rank.w4a4_routed->prebuild(mask, tensor, [](std::uint64_t) { return false; }, nullptr);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        require(refused && w4a4::csr::hip::searches == 0U, "load built a table the budget refused");
+        rank.release_w4a4();
+        require(rank.check_w4a4(mask, prompt, window).empty(), "load plan after refusal");
+        w4a4::csr::hip::searches = 0;
+        rank.w4a4_routed->prebuild(mask, tensor, [](std::uint64_t) { return true; }, nullptr);
+        require(w4a4::csr::hip::searches == selected && rank.w4a4_routed->steps().held == selected, "load searched the wrong tables");
+        Admission first(rank, policy);
+        require(first.commit() && first.w4a4_window.tables == selected, "admission after load");
+        run(rank, first.mask, 0, 0);
+        rank.release_w4a4(true);
+        require(rank.w4a4_routed->steps().held == selected, "a decline outside memory dropped the step tables");
+        Admission again(rank, policy);
+        require(again.commit(), "admission after a kept-table decline");
+        run(rank, again.mask, 0, 0);
+        rank.release_w4a4(false);
+        require(rank.w4a4_routed->steps().held == 0U, "a memory decline kept the step tables");
+        Admission cold(rank, policy);
+        require(cold.commit(), "cold admission after a memory decline");
+        run(rank, cold.mask, selected, 0);
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view test = argc == 2 ? argv[1] : "";
@@ -978,7 +1025,8 @@ int main(int argc, char** argv) {
         else if (test == "stripes") stripes();
         else if (test == "projections") projections();
         else if (test == "incumbent") policy(0U);
-        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections or incumbent");
+        else if (test == "load") load();
+        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections, incumbent or load");
         pool.reset(0, 0);
         return 0;
     } catch (const std::exception& e) {

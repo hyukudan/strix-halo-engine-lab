@@ -1392,10 +1392,6 @@ struct DevicePrefill::Impl : LayerTemps {
 
 namespace {
 
-const char* expert_kind_tensor(const std::string& kind) {
-    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
-}
-
 // Sizing, the memory guard and binding must all use the same interpretation
 // of the batch forward's expert slices. Standalone prefill owns its layout.
 bool prefill_expert_tp(const PrefillOptions& options) {
@@ -2354,6 +2350,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // the same words on both ranks: the same decision
     const auto agreed = ds41::w4a4_cache::agree(w4a4_vote, Vote::unpack(peer[2]), mine[3], peer[3], mine[5], peer[5]);
     bool w4a4_pair = d1_w4a4 && agreed.rows != 0U;
+    bool w4a4_alloc_failed = false;  // either rank's allocation failed: a memory decline, the tables go too
     if (d1_w4a4 && !w4a4_pair) {
         if (mine[2] != 0U && peer[2] != 0U && (mine[3] != peer[3] || mine[5] != peer[5]))
             w4a4::decline_once("the ranks disagree on W4A4 layers (check STRIX_DS41_W4A4_A8_LAYERS and STRIX_DS41_W4A4_MIN_ROWS)");
@@ -2372,6 +2369,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         o.communicator->exchange_host(std::as_bytes(std::span(ok)), std::as_writable_bytes(std::span(peer_ok)),
             strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315741U, 0U});
         w4a4_pair = ok[0] != 0U && peer_ok[0] != 0U;
+        w4a4_alloc_failed = !w4a4_pair;
         if (!w4a4_pair)
             w4a4::decline_once(("both ranks need their W4A4 allocation (this rank: " + (allocated.empty() ? std::string("allocated") : allocated) +
                                 "; peer: " + (peer_ok[0] != 0U ? "allocated" : "failed") + ")").c_str());
@@ -2386,7 +2384,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         m.w4a4_pair_mask = w4a4_pair ? mine[3] : 0U;
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
         m.w4a4_pair_down = w4a4_pair ? mine[5] : 0U;
-        if (!w4a4_pair) m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
+        if (!w4a4_pair) m.release_w4a4(!w4a4_alloc_failed && !ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
     // a group pass) declines W4A4 again instead of inheriting the agreement. The memory stays (resident codes).

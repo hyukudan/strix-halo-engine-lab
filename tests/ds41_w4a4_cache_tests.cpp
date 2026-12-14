@@ -313,8 +313,8 @@ int main() {
             const auto a8 = cache::a8_layers("1-3,36-38").value();
             std::vector<std::uint8_t> built(40U, 0U);
             if (at_load) built = cache::load_mask(widest(32768U, 8U, 0U), 8192U, a8);
-            const auto warm = cache::layer_mask(std::vector<std::uint32_t>(40U, 512U), 8192U, a8);
-            expect(cache::layer_bits(warm) == 0U, "the warm-up admits no layer");
+            const auto warmup = cache::layer_mask(std::vector<std::uint32_t>(40U, 512U), 8192U, a8);
+            expect(cache::layer_bits(warmup) == 0U, "the warm-up admits no layer");
             if (cache::memory_short(warmup_reason)) std::fill(built.begin(), built.end(), std::uint8_t{0});  // release(st, keep_steps = false)
             unsigned n = 0;
             const auto run = cache::layer_mask(planned(32500U, 8U, 0U), 8192U, a8);
@@ -326,12 +326,13 @@ int main() {
         expect(searches(false, cache::kNoLayers) == 16U, "STRIX_DS41_W4A4_STEPS_AT_LOAD=0: the first long prompt searches 16");
         expect(searches(true, cache::kShortMemory) == 16U, "negative control: a memory decline frees them, the next prompt searches again");
     }
-    {  // The load-time admission: tables + scratch + widest window, all or nothing (Impl::prebuild_w4a4_steps).
-        const std::uint64_t tables = 16U * (cache::step_table_bytes(192U, 5120U, 2304U) + 256U);
-        const auto need = [&](unsigned rows) { return tables + missing(rows); };
-        const auto at = [&](std::uint64_t room) { return cache::plan_window(base, 1024U, cap, room, need, pending); };
-        expect(at(need(cap) + pending(cap)).rows == cap, "room for tables and the widest window: built at load");
-        expect(at(need(cap) + pending(cap) - 1U).rows != cap, "negative control: one byte short: not the widest, nothing built at load");
+    {  // The load-time admission: every private table + scratch + widest window, all or nothing (Impl::prebuild_w4a4_steps).
+        const cache::StepTables load{16U, 0U, cache::allocation_charge(cache::step_table_bytes(192U, 5120U, 2304U) + 256U)};
+        const auto at = [&](std::uint64_t room) { return cache::plan_window(base, chunk, cap, room, fixed, load, pending); };
+        const auto all = fixed + pending(cap) + load.bytes * load.selected;
+        expect(at(all).rows == cap && at(all).tables == load.selected, "room for every table and the widest window: built at load");
+        expect(at(all - 1U).rows != cap || at(all - 1U).tables != load.selected,
+               "negative control: one byte short: not every table with the widest window, nothing built at load");
     }
 
     if (failures != 0) return 1;

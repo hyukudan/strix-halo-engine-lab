@@ -58,7 +58,9 @@ plan = read("src/moe_core/device_plan.hpp")
 (out / "w4a4_admission.inc").write_text(
     section(source, "    [[nodiscard]] bool distributed() const", "    // The MoE geometry") +
     section(source, "    [[nodiscard]] std::unique_ptr<ds41::PrefillMoe> make_moe_scratch(",
-            "    std::unique_ptr<ds41::WeightOverlay> overlay;").replace("::strix::host_memory::read_meminfo()", "snapshot()"))
+            # The load-time step build reads process options and env policy; the
+            # fixture drives Routed::prebuild directly (ds41-w4a4-serve-load).
+            "    // STRIX_DS41_W4A4_STEPS_AT_LOAD (default on)").replace("::strix::host_memory::read_meminfo()", "snapshot()"))
 (out / "w4a4_vote.inc").write_text(
     section(source, "    const auto agreed = ds41::w4a4_cache::agree(", "    if (w4a4_pair && !m.snap_next.empty())") +
     function("if (d1_w4a4) {"))
