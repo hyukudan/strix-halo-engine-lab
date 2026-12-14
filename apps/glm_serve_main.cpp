@@ -1578,6 +1578,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (opt.prefill_hc_wmma)
             std::printf("rank %u configured prefill mHC projection %s\n", opt.rank, rd::kHcWmmaIdentity.data());
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         std::future<std::shared_ptr<const sv::BpeTokenizer>> pending_tokenizer;

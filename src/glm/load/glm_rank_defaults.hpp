@@ -331,6 +331,10 @@ struct Effective {
     std::string wire_bf16_source = "default";
     std::uint32_t world = 2;
     bool kv_shard = false, kv_shard_auto = false;
+    // The sharded KV layout is a FAST identity (kvshard::numerical_identity: the rank merge changes the reduction
+    // order). kv_shard_fast: the request's tier admits it (--profile fast or turbo, baseline off). Under EXACT and
+    // QUALITY an explicit 1 is refused and `auto` only chooses among the replicated (contract-preserving) layouts.
+    bool kv_shard_fast = false;
     Value identity, prefill_requested, mtp, mtp_spec, spec, decode_xch, max_rows;
     Value prefill_units;  // STRIX_GLM_SERVE_PREFILL_UNITS (serving-only)
     // Split-producer chunk frames of the decode exchanges (xport/split_frame.hpp; STRIX_XPORT_SPLIT_ROWS = 0 | 1 | unset).
@@ -630,6 +634,13 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
         product->find("attn_wmma")->value == "1";
 }
 
+// Numerical tier rule of the sharded KV layout (a FAST identity): only a lossy tier of a non-baseline run admits it.
+// EXACT (no tier word or --profile exact), QUALITY (its arithmetic base is EXACT) and --baseline do not.
+[[nodiscard]] inline bool kv_shard_tier_admits(const Effective& e) noexcept {
+    if (e.baseline || !e.product) return false;
+    return e.product->profile == strix::profile::Name::fast || e.product->profile == strix::profile::Name::turbo;
+}
+
 inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& facts = {}, const PrefillWork& work = {}) {
     Effective e;
     e.baseline = baseline_requested(r, env);
@@ -775,6 +786,10 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     e.kv_shard = shard_policy == "1";
     e.kv_shard_auto = shard_policy == "auto";
+    e.kv_shard_fast = kv_shard_tier_admits(e);
+    if (e.kv_shard && !e.kv_shard_fast)
+        throw std::invalid_argument(std::string("STRIX_GLM_KV_SHARD=1 selects the FAST identity ") + kvshard::numerical_identity +
+                                    ": requires --profile fast or turbo and baseline off (auto keeps the replicated layouts)");
     if (e.kv_shard || e.kv_shard_auto) {
         if (e.mtp.value != "0" || e.spec.value != "0" || e.prefill == "ref" || r.xch == "xfer")
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft requires --mtp 0 --mtp-spec 0 --spec 0, chunked prefill and internal transport");
@@ -947,7 +962,11 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
                                                          : "exl3 (default)") + "\n";
         s += "effective " + lowprec::iu4::describe(kIu4StoredI4) + (i4 ? " (selected)" : " (not selected)") + "\n";
     }
-    if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
+    if (e.kv_shard_auto)
+        s += std::string("effective kv-shard-policy=auto (") +
+             (e.kv_shard_fast ? "pending calibrated load + unified prefill admission and rank vote"
+                              : "replicated layouts only: the sharded layout is FAST and this tier is not; refused when none fits") +
+             ")\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
     line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32)" : "fp32", e.wire_bf16_source});

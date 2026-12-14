@@ -477,6 +477,8 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     kv_shard_auto = shard_policy == "auto";
     const bool shard_requested = shard_policy == "1";
+    if (shard_requested && !opt.kv_shard_fast)
+        throw std::invalid_argument("STRIX_GLM_KV_SHARD=1 is a FAST identity: the tier (Options::kv_shard_fast) does not admit it");
     if (shard_requested || kv_shard_auto) {
         if (resident.grouped || opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
             opt.external_exchange || c == nullptr || opt.pf_pipeline != 1)
@@ -1400,7 +1402,9 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         unsigned phase = capacity_skip;
         pf::CapacityLayout selected;
         const bool initial_sharded = kv_shard != nullptr;
-        const bool admitted = pf::select_capacity_layout(pf_policy, initial_sharded, kv_shard_auto,
+        // `auto` reaches the sharded (FAST) pass only when the tier admits it; otherwise it chooses among the
+        // replicated layouts and refuses cleanly when none fits.
+        const bool admitted = pf::select_capacity_layout(pf_policy, initial_sharded, kv_shard_auto && opt.kv_shard_fast,
             [&](pf::CapacityLayout layout) {
                 last_votes = {};
                 std::exception_ptr install_error;

@@ -4719,6 +4719,8 @@ keys, and merges the FP32 attention partials in fixed rank order. Because this c
 order, its declared numerical identity differs from the default bitwise exact replicated profile.
 Sharding is off by default (`STRIX_GLM_KV_SHARD` unset = `0`). With `STRIX_GLM_KV_SHARD=auto` startup selects sharding only when replicated-state
 admission fails and sharded admission succeeds. `=1` forces sharding; `=0` forces replication.
+Only `--profile fast` or `turbo` admit the sharded (FAST) layout: under EXACT, QUALITY or `--baseline`, `=1` is
+refused and `auto` chooses among the replicated layouts only.
 The current scope requires `STRIX_GLM_PF_PIPELINE=1`, one request, chunked prefill and no MTP
 or speculation. See the [KV storage and GLM token sharding guide](engine/kv-sharding.md) for
 engine layout comparisons, measured capacity and timing, startup verification and limits.

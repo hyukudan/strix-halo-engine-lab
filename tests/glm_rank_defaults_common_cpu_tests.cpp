@@ -587,6 +587,7 @@ void test_kv_shard_draft() {
     request.mtp = false;
     request.mtp_spec = false;
     request.prefill = "gemv";
+    request.product.profile = profile::Name::fast;  // the sharded layout is a FAST identity (test_kv_shard_tier_matrix)
     const Env absent, off{{"STRIX_GLM_KV_SHARD", "0"}}, on{{"STRIX_GLM_KV_SHARD", "1"}};
     const auto original = rd::resolve(request, lookup(absent));
     const auto disabled = rd::resolve(request, lookup(off));
@@ -618,6 +619,49 @@ void test_kv_shard_draft() {
     bool rejected = false;
     try { (void)rd::resolve(request, lookup(on)); } catch (const std::invalid_argument&) { rejected = true; }
     CHECK(rejected);
+}
+
+// G06: STRIX_GLM_KV_SHARD x tier. The sharded layout is a FAST identity, so only FAST and TURBO (baseline off) admit
+// it: an explicit 1 is refused under EXACT and QUALITY, and auto there keeps the replicated layouts only. 0 is the
+// unchanged replicated run at every tier.
+void test_kv_shard_tier_matrix() {
+    struct Tier {
+        const char* word;
+        bool fast;
+    };
+    for (const Tier tier : {Tier{nullptr, false}, Tier{"exact", false}, Tier{"quality", false}, Tier{"fast", true},
+                            Tier{"turbo", true}}) {
+        for (const bool baseline : {false, true}) {
+            std::vector<std::string> args{"--decode", "1", "--mtp", "0", "--mtp-spec", "0", "--prefill", "gemv"};
+            if (tier.word != nullptr) args.insert(args.end(), {"--profile", tier.word});
+            if (baseline) args.emplace_back("--baseline");
+            const bool admits = tier.fast && !baseline;
+            for (const char* value : {"0", "1", "auto"}) {
+                const Env env{{"STRIX_GLM_KV_SHARD", value}};
+                const std::string_view v = value;
+                bool refused = false;
+                rd::Effective e;
+                try { e = rd::resolve(rd::scan(args), lookup(env)); }
+                catch (const std::invalid_argument& error) {
+                    refused = true;
+                    CHECK(std::string(error.what()).find(strix::glm::kvshard::numerical_identity) != std::string::npos);
+                }
+                CHECK(refused == (v == "1" && !admits));
+                if (refused) continue;
+                CHECK(e.kv_shard_fast == admits);
+                CHECK(e.kv_shard == (v == "1"));
+                CHECK(e.kv_shard_auto == (v == "auto"));
+                const auto text = rd::print(e);
+                if (v == "auto") {
+                    CHECK((text.find("replicated layouts only") != std::string::npos) == !admits);
+                    CHECK((text.find("pending calibrated load") != std::string::npos) == admits);
+                }
+                if (v == "0") CHECK(text.find("effective kv-shard") == std::string::npos);
+                CHECK((text.find(std::string("effective kv-shard=") + strix::glm::kvshard::numerical_identity) !=
+                       std::string::npos) == (v == "1"));
+            }
+        }
+    }
 }
 
 void test_kv_shard_speed_contract() {
@@ -653,6 +697,7 @@ void test_kv_shard_speed_contract() {
 
     rd::Request r;
     r.decode = true; r.mtp = false; r.mtp_spec = false; r.prefill = "gemv";
+    r.product.profile = profile::Name::fast;
     const Env automatic{{"STRIX_GLM_KV_SHARD", "auto"}};
     const auto e = rd::resolve(r, lookup(automatic));
     CHECK(e.kv_shard_auto && !e.kv_shard);
@@ -794,6 +839,7 @@ int main() {
     test_prefill_wire_admission();
     test_weight_only_requests();
     test_kv_shard_draft();
+    test_kv_shard_tier_matrix();
     test_kv_shard_speed_contract();
     test_common_default_rows();
     test_glm_exports_and_precedence();

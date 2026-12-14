@@ -27,7 +27,8 @@ cual se publica). Ficheros y revisiones: [reproducir](../../reproduce.md#models-
 
 La división de GLM por tokens es un perfil FAST de memoria calificado. Está desactivada por defecto;
 `STRIX_GLM_KV_SHARD=auto` (con `STRIX_GLM_PF_PIPELINE=1`) selecciona la división solo después de que todos los candidatos replicados
-de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Exige una solicitud,
+de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Solo `--profile fast` o `turbo` admiten la organización dividida:
+con EXACT, QUALITY o `--baseline`, `=1` se rechaza y `auto` conserva las organizaciones replicadas. Exige una solicitud,
 `STRIX_GLM_PF_PIPELINE=1`, prefill por chunks y ausencia de MTP o especulación. FAST cambia el
 orden de suma, por lo que no es bit a bit igual al perfil exacto replicado predeterminado.
 Consulte la [guía de almacenamiento KV y división por tokens](../../engine/kv-sharding.es.md)

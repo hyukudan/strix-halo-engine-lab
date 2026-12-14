@@ -559,6 +559,7 @@ int main(int argc, char** argv) {
         opt.prefill_hc_wmma = eff.prefill_hc_wmma;
         opt.prefill_hc_bank = eff.prefill_hc_bank;
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
