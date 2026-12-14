@@ -14,7 +14,7 @@ import sys
 import hashlib
 
 from .common import file_sha, read_id_text
-from .records import STEP_HEADER
+from .step_record import STEP_HEADER
 
 
 def _step_heads(data):

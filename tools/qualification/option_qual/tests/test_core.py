@@ -66,6 +66,35 @@ def _rows(n, vocab, rng, noise=0.0, base=None, labels=None):
 
 
 class RecordTests(unittest.TestCase):
+    def test_validator_needs_only_the_standard_library(self):
+        import subprocess
+        import sys
+        from tools.qualification.option_qual.records import STEP_HEADER, STEP_MAGIC
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data, ids = Path(tmp) / "steps", Path(tmp) / "ids"
+            data.write_bytes(STEP_HEADER.pack(STEP_MAGIC, 0, 7, 0, 0, 1) + bytes(4))
+            ids.write_text("0")
+            command = [sys.executable, "-B", "-S", "-m", "tools.qualification.option_qual.validate"]
+            validated = subprocess.check_output([*command, data, ids, "1"], cwd=Path(__file__).resolve().parents[4])
+            self.assertEqual(json.loads(validated), {"rows": 1, "problem": None, "sha256": common.file_sha(data)})
+
+    def test_historical_source_from_crlf_export(self):
+        from tools.qualification.option_qual.tests import historical
+
+        parts = [[0, 1], "replaced\n", [2, 3]]
+        self.assertEqual(historical.reconstruct(b"one\r\ntwo\r\nthree\r\n", parts),
+                         b"one\nreplaced\nthree\n")
+
+    def test_historical_source_refuses_corrupt_fixture(self):
+        from unittest import mock
+        from tools.qualification.option_qual.tests import historical
+
+        with mock.patch.dict(historical.PARTS, {"cd13ad369/plan.py": ["# changed\n"]}), \
+                mock.patch.object(historical.subprocess, "check_output", return_value=b""):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                historical.source("cd13ad369", "plan")
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
