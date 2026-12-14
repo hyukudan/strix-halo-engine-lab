@@ -21,8 +21,8 @@ import struct
 
 import numpy as np
 
-STEP_MAGIC = 0x42434C47
-STEP_HEADER = struct.Struct("<6I")
+from .step_record import STEP_HEADER, STEP_MAGIC
+
 SPOOL_MAGIC, SPOOL_SELECTED, SPOOL_FOOTER = b"TMLLOG01", b"TMLLOG02", b"TMLEOF01"
 
 

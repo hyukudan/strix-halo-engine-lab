@@ -17,7 +17,7 @@
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/cohort_small_plan.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/dispatch_resources.hpp"
 #include <functional>

@@ -1,5 +1,6 @@
 #include "strix/minimax/model_description.hpp"
-#include "engine/mm_common.hpp"
+#include "engine/mm_dimensions.hpp"
+#include "strix/weight/admission.hpp"
 #include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>

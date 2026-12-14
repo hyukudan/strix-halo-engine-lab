@@ -4,6 +4,7 @@
 #include "strix/fnv.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/core/profile_defaults.hpp"
 #include "strix/profile/quality.hpp"
 #include "strix/turbo.hpp"
 
@@ -1292,38 +1293,6 @@ inline void check_peer(const Resolution& resolution, const HostExchange& exchang
     }
 }
 
-using Lookup = std::function<const char*(const char*)>;
-inline const char* environment(const Lookup& env, std::string_view key);
-
-// Shared defaults row; adapters retain application-specific admission and exports.
-enum class DefaultEvidence { unspecified, incumbent, policy, pending };
-struct DefaultItem {
-    const char* name;
-    const char* env;
-    const char* on;
-    const char* off;
-    const char* receipt;
-    bool app_sets = true;
-    bool in_baseline = true;
-    DefaultEvidence evidence = DefaultEvidence::unspecified;
-};
-enum class DefaultSource { on, baseline, env, cli };
-struct DefaultValue {
-    std::string value;
-    DefaultSource source = DefaultSource::on;
-};
-inline DefaultValue resolve_default(const DefaultItem& row, bool baseline, const Lookup& env,
-                                    std::optional<std::string_view> cli = std::nullopt) {
-    if (cli) return {std::string(*cli), DefaultSource::cli};
-    if (const char* value = environment(env, row.env))
-        return {value, DefaultSource::env};
-    if (baseline && row.in_baseline) return {row.off, DefaultSource::baseline};
-    return {row.on, DefaultSource::on};
-}
-template <class Visit>
-void for_each_default(std::span<const DefaultItem> rows, bool baseline, const Lookup& env, Visit&& visit) {
-    for (const auto& row : rows) visit(row, resolve_default(row, baseline, env));
-}
 using Pairs = std::vector<std::pair<std::string, std::string>>;
 // Where an identity-variant request came from (receipt provenance only: every origin is admitted by the same rule).
 enum class VariantOrigin { cli, toml, serve };
@@ -1379,12 +1348,6 @@ inline void request_variant(const Engine& engine, Inputs& inputs, std::string_vi
                                     "' (declared: " + (declared.empty() ? "none" : declared) + ")");
     }
     inputs.variants.push_back({std::string(match->id), version, origin});
-}
-
-inline const char* environment(const Lookup& env, std::string_view key) {
-    const std::string k(key);
-    if (env) return env(k.c_str());
-    return envcfg::lookup_unrecorded(k.c_str());
 }
 
 inline constexpr char kPresetEnv[] = "STRIX_INTERNAL_MODEL_PRESET";
