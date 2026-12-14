@@ -270,7 +270,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_SHARED_ACT_MERGED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_SHARED_ELEMENTWISE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_COHORT_SHARED_EXPERT` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_COHORT_SMALL_UNION_TRIM` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_COHORT_SMALL_UNION_TRIM` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_STEP_ROWS` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_TAIL_REPAIR` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_TRACE_STEPS` | flag | off | diagnostic | `docs/engine/scheduling/multi-request-cohort.md` |
@@ -510,6 +510,9 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DSPARK_MARKOV` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_MEMLOG` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_DSPARK_SHORTLIST` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_SHORTLIST_ROWS` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_SHORTLIST_SLOTS` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_TRACE` | text | site | diagnostic | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_VOCAB` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_WIDE_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
@@ -705,13 +708,13 @@ Removal candidates, not proven dead.
 | `STRIX_F16_IU4_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/toggles.es.md` |
-| `STRIX_F16_Q8A8_COLFAST` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_COLFAST` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_ROWS4` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_STAGE_HOLD` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_STAGE_HOLD` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
