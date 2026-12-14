@@ -154,6 +154,7 @@
 #include "strix/core/pack_residency.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_pipeline_identity.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
@@ -5330,6 +5331,13 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     event(stopped);
 }
 
+// The expert partition the serve forward will select (BatchForward: ds41::expert_tp::decode_enabled over two ranks),
+// before any device work. main() sets the serve default (off) before every inspection path.
+bool serve_expert_tp_requested() {
+    namespace tp = strix::ds41::expert_tp;
+    return tp::decode_enabled(tp::ranks, tp::inter, false);
+}
+
 void describe(const Args& a) {
     namespace fs = std::filesystem;
     serve::Json out = serve::Json::object();
@@ -5346,7 +5354,9 @@ void describe(const Args& a) {
     serve::Json mode = serve::Json::object();
     mode.set("name", serve::Json(a.tp ? "ep2-tp" : "ep2"));
     mode.set("world", serve::Json(2));
-    mode.set("numerical_profile", serve::Json("ds41-exact-v1 (A8 x Q8_0 sites, K-split wo_b, canonical (shared + low) + high)"));
+    // What the two-rank forward of this launch would run (the serve default keeps the exact partition; an expert-TP
+    // request, STRIX_DS41_EXPERT_TP=1, changes the bits and is named as such).
+    mode.set("numerical_profile", serve::Json(strix::ds41::pipe::describe_numerical_profile(serve_expert_tp_requested())));
     if (const auto ns = strix::ds41::trellis_weights_namespace(); !ns.empty()) mode.set("trellis", serve::Json(ns));
     mode.set("transports", serve::Json(serve::Json::Array{serve::Json("usb4_host_auto"), serve::Json("usb4_gpu_auto")}));
     serve::Json ranks = serve::Json::array();
@@ -5656,6 +5666,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         o.engine_name = "strix-deepseek41-serve";
         o.backend = "hip";
         o.roles = {"whole"};
+        o.parts.numerics = std::string(strix::ds41::pipe::stage_numeric_identity(serve_expert_tp_requested()));
         o.max_positions = a.context;
         serve::Json launch = serve::Json::object();
         launch.set("whole", serve::Json(serve::Json::Array{serve::Json("{executable}"), serve::Json("{model}"), serve::Json("--group-manifest"),
