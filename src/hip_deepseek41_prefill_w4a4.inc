@@ -204,6 +204,7 @@ public:
         const auto n = scratch_count(stripe, keep_tail_);
         if (scratch_.n < n) scratch_ = Dev<std::uint8_t>(n);
         if (status_.n == 0U) {
+            if (!fits(missing_bytes(stripe, keep_tail_))) throw std::runtime_error("memory changed before W4A4 status");
             status_ = Dev<unsigned>(layers_.size());
             check(hipMemset(status_.p, 0, layers_.size() * 4U), "w4a4 status init");
         }

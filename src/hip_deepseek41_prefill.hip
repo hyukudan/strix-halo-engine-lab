@@ -327,9 +327,12 @@ struct LayerTemps {
 };
 
 // Gate/up are one transaction. A failure leaves the existing pair intact.
-void reserve_shared_fast(Dev<float>& gate, Dev<float>& up, std::size_t elements) {
+void reserve_shared_fast(Dev<float>& gate, Dev<float>& up, std::size_t elements, auto before_buffer) {
     if (gate.n >= elements && up.n >= elements) return;
-    Dev<float> new_gate(elements), new_up(elements);
+    before_buffer(2U);
+    Dev<float> new_gate(elements);
+    before_buffer(1U);
+    Dev<float> new_up(elements);
     gate = std::move(new_gate);
     up = std::move(new_up);
 }
@@ -1155,9 +1158,10 @@ struct DevicePrefill::Impl : LayerTemps {
         return ds41::w4a4_cache::Memory{free, total, ::strix::host_memory::read_meminfo(), uma};
     }
     static constexpr auto kSharedElements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * w4a4::kInter;
+    static constexpr auto kSharedCharge = ds41::w4a4_cache::allocation_charge(kSharedElements * sizeof(float) + 256U);
     [[nodiscard]] std::uint64_t pending_shared_bytes() const {
         if (sh_gate.n >= kSharedElements && sh_up.n >= kSharedElements) return 0U;
-        return 2U * ds41::w4a4_cache::allocation_charge(kSharedElements * sizeof(float) + 256U);
+        return 2U * kSharedCharge;
     }
     [[nodiscard]] std::uint64_t pending_moe_bytes(unsigned rows) const {
         return moe_storage().pending(rows, w4a4::pass_bytes(rows), expert_end - expert_first,
@@ -1262,32 +1266,41 @@ struct DevicePrefill::Impl : LayerTemps {
                                              unsigned cache_layers) {
         const auto rows = window.rows;
         const auto fixed = w4a4_routed->missing_bytes(window.stripe, window.keep_tail) + window.new_steps;
-        // A fresh reading already reflects every successful allocation. Hold
-        // back the projections, MoE storage and host work still outstanding.
-        const auto fits = [&](std::uint64_t bytes) {
+        // Even unpublished temporaries are already in the free counters.
+        // Test the remaining buffers at each allocation, including between
+        // gate and up and between the slot arena and the packed joint input.
+        const auto room = [&](std::uint64_t bytes) {
             const auto mem = w4a4_memory();
-            const auto later = pending_shared_bytes() + pending_moe_bytes(rows) + window.staging;
-            return mem && mem->above_floor() && ds41::w4a4_cache::fits(bytes, later, mem->available());
+            return mem && mem->above_floor() && ds41::w4a4_cache::fits(bytes, window.staging, mem->available());
         };
-        const auto fits_or_evict = [&](std::uint64_t bytes) {
-            return fits(bytes) || (w4a4_routed->evict_cache(stream) && fits(bytes));
+        const auto pending = [&] { return pending_shared_bytes() + pending_moe_bytes(rows); };
+        const auto fits = [&](std::uint64_t bytes) { return room(bytes + pending()); };
+        const auto require_room = [&](std::uint64_t bytes, const char* reason) {
+            if (!room(bytes) && !(w4a4_routed->evict_cache(stream) && room(bytes))) throw std::runtime_error(reason);
         };
         try {
-            if (!fits_or_evict(fixed)) return "memory changed before W4A4 allocation";
+            require_room(fixed + pending(), "memory changed before W4A4 allocation");
             w4a4_routed->allocate(window, fits);
-            if ((pending_shared_bytes() || pending_moe_bytes(rows)) && !fits_or_evict(0U))
-                return "memory changed before shared MoE allocation";
-            reserve_shared_fast(sh_gate, sh_up, kSharedElements);
+            reserve_shared_fast(sh_gate, sh_up, kSharedElements, [&](unsigned remaining) {
+                require_room(remaining * kSharedCharge + pending_moe_bytes(rows), "memory changed before shared projection");
+            });
             if (moe_persist) {
+                std::unique_ptr<ds41::PrefillMoe> next;
                 if (!moe_storage().covers(rows, w4a4::pass_bytes(rows))) {
                     if (moe) check(hipStreamSynchronize(stream), "w4a4 MoE workspace");
-                    auto next = make_moe_scratch(moe_weights(0U), rows, w4a4::pass_bytes(rows));
-                    if (distributed() && options.row_split) next->reserve_joint();
-                    moe = std::move(next);
-                } else if (distributed() && options.row_split) moe->reserve_joint();
+                    require_room(pending_moe_bytes(rows), "memory changed before MoE workspace");
+                    next = make_moe_scratch(moe_weights(0U), rows, w4a4::pass_bytes(rows));
+                }
+                auto& moe_arena = next ? *next : *moe;
+                if (distributed() && options.row_split && !moe_arena.has_joint()) {
+                    require_room(ds41::w4a4_cache::MoeStorage::joint_charge(moe_arena.chunk_rows(), w4a4::kTopK, w4a4::kHidden),
+                                 "memory changed before MoE joint input");
+                    moe_arena.reserve_joint();
+                }
+                if (next) moe = std::move(next);
             }
             w4a4_routed->place_cache(mask, cache_layers, stream, fits);
-            if (!fits_or_evict(0U)) return "memory changed during W4A4 allocation";
+            require_room(pending(), "memory changed during W4A4 allocation");
         } catch (const std::runtime_error& e) {
             clear_allocation_error();
             return std::string("allocation failed: ") + e.what();
@@ -4250,7 +4263,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (ds41::q8_0_a8_fast_core_supported(product(wg, H, I, xc, xd, out, pass)) &&
                         ds41::q8_0_a8_fast_core_supported(product(wu, H, I, xc, xd, out, pass)) &&
                         ds41::q8_0_a8_fast_core_supported(product(wd, I, H, m.sh_codes.p, m.sh_deltas.p, out, no))) {
-                        reserve_shared_fast(m.sh_gate, m.sh_up, std::size_t{kSharedFastRows} * I);
+                        reserve_shared_fast(m.sh_gate, m.sh_up, std::size_t{kSharedFastRows} * I, [](unsigned) {});
                         for (std::uint32_t r = 0; r < no; r += kSharedFastRows) {
                             const std::uint32_t n = std::min(kSharedFastRows, no - r);
                             const std::int8_t* c0 = xc + std::size_t{r} * H;

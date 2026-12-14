@@ -456,6 +456,19 @@ void pressure() {
         require(a.commit() && !pool.error && pool.live + a.w4a4_window.staging <= 4U * kGiB && a.w4a4_vote.rows == 1024U,
                 "unknown device must retain the larger reserve");
     }
+    // Drop to the floor immediately after each mandatory allocation.
+    // No next buffer may be attempted, even inside a replacement pair.
+    for (unsigned after = 1U; after <= 22U; ++after) {
+        pool.reset(12U * kGiB, 12U * kGiB, 2U * kMiB);
+        Rank rank;
+        Admission a(rank);
+        pool.pressure_at = after;
+        pool.remaining = 4U * kGiB;
+        require(!a.commit() && pool.attempts == after && a.exchange.votes == 1U,
+                "pressure between allocations must stop and veto the pair");
+        require(!rank.moe && !rank.w4a4_routed->steps().held && rank.sh_gate.n == rank.sh_up.n &&
+                pool.free(pool.host) >= 4U * kGiB && !pool.error, "pressure left partial storage or an error");
+    }
     for (auto after : {8U, 23U, 24U}) {
         pool.reset(21U * kGiB, 21U * kGiB);
         Rank rank;

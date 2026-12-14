@@ -362,10 +362,12 @@ For D1 the ranks vote the switch with the D1 fingerprint, agree on the
 layer mask, down-only mask and threshold, and take the smaller window
 and cache cap.
 Each rank can use a different number of physical step tables and a
-different local image width. Before a second vote both ranks recheck
-memory and allocate required storage, including the joint inputs on
-the split route. A W4A4 veto or required allocation failure releases
-W4A4 storage on both ranks and leaves D1 on the incumbent experts with
+different local image width. During allocation each rank checks both
+free counters before every buffer, including between shared gate and
+up projections and between the MoE arena and joint input. The budget
+includes pending host staging. The second vote coordinates fallback.
+A veto or required allocation failure releases W4A4 storage on both
+ranks and leaves D1 on the incumbent experts with
 a `strix-decline/v1` diagnostic. A successful vote admits `d1+w4a4` for
 this request only. A single rank checks its own budget at request entry.
 
@@ -377,7 +379,9 @@ the borrowed expert count and `keep_tail=1` means the remaining experts
 have their own buffer for this layer. The summary counts each range
 encode separately. The `ds41-w4a4-serve-*` host tests exercise startup
 sizing, concurrent views, allocation failures, expert ownership, reuse
-and D1 votes with simulated readings.
+and D1 votes with simulated readings. Dropping available memory to the
+reserve after each mandatory allocation in the masked 12 GiB case
+stops the next allocation and vetoes the pair.
 Native timing, model fidelity and end-to-end memory pressure require
 separate device checks.
 
