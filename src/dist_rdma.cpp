@@ -1525,9 +1525,9 @@ public:
     }
     ~RdmaGpuDirect() override {
         if (tx_direct_count_ != 0 || tx_copy_count_ != 0)
-            std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions)\n",
+            std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions, %llu evicted)\n",
                          static_cast<unsigned long long>(tx_direct_count_), static_cast<unsigned long long>(tx_copy_count_),
-                         tx_regions_.size());
+                         tx_regions_.size(), static_cast<unsigned long long>(tx_regions_.evictions()));
         stop_and_join();  // a no-op after retire_cancelled()
         release();
     }
@@ -1582,9 +1582,9 @@ public:
         // until the send completed. Otherwise the copy into TX slot (s - 1) % depth, as before.
         // Below STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES the slot copy is cheaper than the buffer lookup and the wait for the
         // send completion that a send from the caller's buffer costs (measured: 64 B / 20 KB +4% when sent directly).
-        if (const TxRegion* region = tx_direct_ && bytes >= tx_direct_min_ ? tx_region(local, bytes) : nullptr) {
+        if (const TxRegion* region = tx_direct_ && bytes >= tx_direct_min_ ? tx_region(local, bytes, s) : nullptr) {
             job.tx_addr = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(local));
-            job.tx_lkey = region->mr->lkey;
+            job.tx_lkey = region->handle->lkey;
             tx_from_caller_[(s - 1) % kEvents] = 1;
             ++tx_direct_count_;
         } else {
@@ -1657,15 +1657,13 @@ private:
     [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept { return rp::gpu_part_size(bytes, setup_.part_bytes); }
     [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept { return rp::gpu_part_count(bytes, setup_.part_bytes); }
     // A caller allocation registered for direct sends, keyed by its range and HIP buffer id (a freed and reallocated
-    // range gets a new id, so a stale registration is never used). Caller thread only.
-    struct TxRegion {
-        std::uintptr_t base = 0;
-        std::size_t size = 0;
-        unsigned long long id = 0;
-        ibv_mr* mr = nullptr;
-        bool failed = false;  // not exportable or not registrable: the copy path, without retrying
-    };
-    const TxRegion* tx_region(const void* local, std::size_t bytes) {
+    // range gets a new id, so a stale registration is never used). Caller thread only. The cache is bounded
+    // (rp::SendRegionCache): at kTxRegions entries the least recently used one whose sends have completed is
+    // deregistered, so a caller that sends from ever new allocations does not keep an ever growing set of them pinned.
+    // `failed`: not exportable or not registrable, the copy path without retrying.
+    static constexpr std::size_t kTxRegions = 64;
+    using TxRegion = rp::SendRegionCache<ibv_mr*>::Entry;
+    const TxRegion* tx_region(const void* local, std::size_t bytes, std::uint64_t sequence) {
         hipDeviceptr_t base = nullptr;
         std::size_t size = 0;
         unsigned long long id = 0;
@@ -1674,23 +1672,28 @@ private:
         if (hipPointerGetAttribute(&id, HIP_POINTER_ATTRIBUTE_BUFFER_ID, ptr) != hipSuccess) return nullptr;
         const auto b = reinterpret_cast<std::uintptr_t>(base);
         if (reinterpret_cast<std::uintptr_t>(local) + bytes > b + size) return nullptr;
-        for (auto& r : tx_regions_)
-            if (r.base == b && r.size == size && r.id == id) return r.failed ? nullptr : &r;
+        const auto release = [](ibv_mr* mr) { (void)ibv_dereg_mr(mr); };
+        if (TxRegion* hit = tx_regions_.find(b, size, id)) {
+            if (hit->failed) return nullptr;
+            hit->last_send = sequence;
+            return hit;
+        }
         // A new allocation: any registration overlapping it belongs to a freed buffer (its sends are done: finish()
-        // kept its stream behind them). Release it, so the freed pages are not kept pinned and the cache stays bounded.
-        std::erase_if(tx_regions_, [&](TxRegion& r) {
-            if (r.base >= b + size || b >= r.base + r.size) return false;
-            if (r.mr != nullptr) (void)ibv_dereg_mr(r.mr);
-            return true;
-        });
-        TxRegion* found = &tx_regions_.emplace_back();
-        *found = TxRegion{b, size, id, nullptr, true};
+        // kept its stream behind them). Release it, so the freed pages are not kept pinned.
+        tx_regions_.drop_overlapping(b, size, release);
+        // Room for it: a region may go once the NIC has read its last send, which tx_done states (the progress thread
+        // publishes it as it reaps send completions; a failed exchange publishes the top value: nothing is in flight).
+        const std::uint64_t sent_through = std::atomic_ref<std::uint64_t>(flags_host_[kTxDone]).load(std::memory_order_acquire);
+        TxRegion* found = tx_regions_.admit(b, size, id, sent_through, release);
+        if (found == nullptr) return nullptr;  // every cached region has a send in flight: this exchange takes the slot copy
         int fd = -1;
         if (hipMemGetHandleForAddressRange(&fd, base, size, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess) return nullptr;
-        found->mr = ibv_reg_dmabuf_mr(host_.pd_, 0, size, static_cast<std::uint64_t>(b), fd, IBV_ACCESS_LOCAL_WRITE);
+        ibv_mr* const mr = ibv_reg_dmabuf_mr(host_.pd_, 0, size, static_cast<std::uint64_t>(b), fd, IBV_ACCESS_LOCAL_WRITE);
         ::close(fd);
-        if (found->mr == nullptr) return nullptr;
+        if (mr == nullptr) return nullptr;
+        found->handle = mr;
         found->failed = false;
+        found->last_send = sequence;
         return found;
     }
     struct Info {
@@ -2075,8 +2078,7 @@ private:
 
     void release() noexcept {
         if (qp_) (void)ibv_destroy_qp(qp_);
-        for (auto& r : tx_regions_) if (r.mr) (void)ibv_dereg_mr(r.mr);
-        tx_regions_.clear();
+        tx_regions_.clear([](ibv_mr* mr) { (void)ibv_dereg_mr(mr); });
         if (send_cq_) (void)ibv_destroy_cq(send_cq_);
         if (recv_cq_) (void)ibv_destroy_cq(recv_cq_);
         if (tx_mr_) (void)ibv_dereg_mr(tx_mr_);
@@ -2113,7 +2115,7 @@ private:
     std::array<unsigned char, kEvents> tx_from_caller_{};
     std::array<std::uint64_t, kEvents> parts_base_{};  // per sequence: parts of all earlier exchanges (caller thread)
     std::uint64_t parts_started_ = 0;  // per sequence: sent from the caller's buffer (finish waits tx_done)
-    std::vector<TxRegion> tx_regions_;
+    rp::SendRegionCache<ibv_mr*> tx_regions_{kTxRegions};
     bool tx_direct_ = envcfg::flag("STRIX_RDMA_GPU_TX_DIRECT", true);
     std::size_t tx_direct_min_ = envcfg::number<std::size_t>("STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES", 131072, 0, std::size_t{1} << 30);
     std::uint64_t tx_direct_count_ = 0, tx_copy_count_ = 0;  // caller thread

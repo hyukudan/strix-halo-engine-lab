@@ -131,6 +131,8 @@ way as the other backends.
   - `start`: a message of at least `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` is sent straight from the caller's buffer
     (its allocation registered once through dma-buf, keyed by the HIP buffer id); a smaller one is copied on the
     device into the TX slot, once the slot's previous send has completed. Either way an event marks the data ready.
+    At most 64 caller allocations stay registered: the least recently used one whose sends have completed is
+    deregistered to make room, and while every one of them has a send in flight a new allocation takes the slot copy.
   - The progress thread waits for that event and for the peer's grant (its RX slot is free), writes a 64-byte
     identity header inline into the peer's header ring, then the payload. A message of at least 32 KiB moves as
     even parts (`STRIX_RDMA_GPU_PART_KIB`), each a write whose immediate carries the sequence, the part index and a

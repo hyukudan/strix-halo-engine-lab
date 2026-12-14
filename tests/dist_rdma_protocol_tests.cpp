@@ -390,6 +390,80 @@ void test_direct_registration_rollback() {
     expect(attempt(true, false) && live == 2, "an agreed registration keeps them");
 }
 
+// The bounded cache of caller buffers registered for direct sends (rp::SendRegionCache, RdmaGpuDirect::tx_region):
+// never more than its capacity, the least recently used idle entry makes room, and a region whose send the NIC has
+// not completed is never released.
+void test_send_region_cache() {
+    std::vector<int> released;
+    const auto release = [&](int handle) { released.push_back(handle); };
+    rp::SendRegionCache<int> cache(3U);
+    const auto add = [&](std::uintptr_t base, int handle, std::uint64_t sequence, std::uint64_t sent_through) {
+        auto* entry = cache.admit(base, 0x1000U, base, sent_through, release);
+        if (entry == nullptr) return false;
+        entry->handle = handle;
+        entry->failed = false;
+        entry->last_send = sequence;
+        return true;
+    };
+    expect(add(0x10000U, 1, 1U, 0U) && add(0x20000U, 2, 2U, 0U) && add(0x30000U, 3, 3U, 0U) && cache.size() == 3U,
+           "regions are admitted up to the capacity");
+    // Full, and the sends of all three are still in flight (tx_done = 0): nothing may be released.
+    expect(!add(0x40000U, 4, 4U, 0U) && cache.size() == 3U && released.empty() && cache.evictions() == 0U,
+           "a full cache of busy regions admits nothing and releases nothing");
+    // Sends 1 and 2 completed. Region 1 is then used again (exchange 5), so region 2 is the least recently used idle one.
+    auto* first = cache.find(0x10000U, 0x1000U, 0x10000U);
+    expect(first != nullptr && first->handle == 1, "an admitted region is found again by range and buffer id");
+    if (first != nullptr) first->last_send = 5U;
+    expect(add(0x40000U, 4, 6U, 2U) && released == std::vector<int>{2} && cache.size() == 3U && cache.evictions() == 1U,
+           "the least recently used region whose send completed makes room");
+    expect(cache.find(0x20000U, 0x1000U, 0x20000U) == nullptr && cache.find(0x10000U, 0x1000U, 0x10000U) != nullptr,
+           "the evicted region is gone, the busy one stays");
+    // tx_done = 3: region 3 is idle, regions 1 (send 5) and 4 (send 6) are not, whatever their recency.
+    expect(add(0x50000U, 5, 7U, 3U) && released == std::vector<int>{2, 3}, "only an idle region is evicted");
+    expect(!add(0x60000U, 6, 8U, 4U) && released.size() == 2U, "regions with sends past tx_done are kept");
+    // A poisoned tx_done (a failed exchange) means nothing is in flight.
+    expect(add(0x60000U, 6, 8U, rp::kGpuFlagPoison) && released.size() == 3U && cache.size() == 3U, "after a failure every region is idle");
+    // A long run of new allocations stays within the capacity and releases every registration it replaces.
+    released.clear();
+    for (std::uint64_t s = 9U; s < 209U; ++s) {
+        const auto base = static_cast<std::uintptr_t>(0x100000U + s * 0x10000U);
+        expect(add(base, static_cast<int>(s), s, s - 1U), "a new allocation is admitted once the earlier sends completed");
+        if (cache.size() > cache.capacity()) {
+            expect(false, "the cache grew past its capacity");
+            break;
+        }
+    }
+    expect(cache.size() == 3U && released.size() == 200U, "200 new allocations: 3 kept, 200 registrations released");
+
+    // An allocation that could not be registered is remembered without a registration: evicting it releases nothing.
+    rp::SendRegionCache<int> mixed(2U);
+    released.clear();
+    auto* failed = mixed.admit(0x1000U, 0x100U, 1U, 0U, release);
+    expect(failed != nullptr && failed->failed, "a new entry is failed until its registration is stored");
+    auto* good = mixed.admit(0x2000U, 0x100U, 2U, 0U, release);
+    if (good != nullptr) {
+        good->handle = 7;
+        good->failed = false;
+        good->last_send = 9U;
+    }
+    expect(mixed.admit(0x3000U, 0x100U, 3U, 0U, release) != nullptr && released.empty() && mixed.size() == 2U,
+           "a failed entry makes room and has nothing to release");
+    expect(mixed.find(0x2000U, 0x100U, 2U) != nullptr, "the registered, busy entry was kept");
+    // A reallocated range: every overlapping entry belongs to a freed buffer.
+    mixed.drop_overlapping(0x2080U, 0x1000U, release);
+    expect(released == std::vector<int>{7} && mixed.size() == 0U, "entries overlapping a new allocation are released");
+    rp::SendRegionCache<int> last(0U);
+    expect(last.capacity() == 1U, "a cache holds at least one region");
+    auto* only = last.admit(0x1000U, 0x100U, 1U, 0U, release);
+    if (only != nullptr) {
+        only->handle = 11;
+        only->failed = false;
+    }
+    released.clear();
+    last.clear(release);
+    expect(released == std::vector<int>{11} && last.size() == 0U, "clearing releases every registration");
+}
+
 // The two-phase cancellation of the GPU-direct exchange (RdmaGpuDirect: signal_cancel / retire_cancelled), on the
 // pieces it is built from. A progress word poisoned by a cancellation from another thread stays poisoned whatever
 // the progress thread publishes around it, and the progress thread is joined once, by whoever asks first, with every
@@ -464,6 +538,7 @@ int main() try {
     test_direct_calls();
     test_gpu_cancellation();
     test_direct_registration_rollback();
+    test_send_region_cache();
     if (failures != 0) {
         std::cerr << failures << " RDMA protocol check(s) failed\n";
         return 1;

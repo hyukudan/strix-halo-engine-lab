@@ -18,6 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace strix::dist::rdma_protocol {
 
@@ -283,6 +284,76 @@ public:
 private:
     std::uint64_t arrived_ = 0;
     std::deque<std::uint64_t> unchecked_ends_;  // cumulative part counts at the end of each unchecked message
+};
+
+// Caller buffers kept registered for sends straight from them (RdmaGpuDirect), bounded to `capacity` entries. An
+// entry is one allocation: its range and buffer id, its registration (`Handle`), and the last exchange sent from it.
+// A registration may be released only once the NIC has finished reading the buffer, which the host can tell: the
+// progress thread publishes the last exchange whose send completed (`sent_through`). At capacity the least recently
+// used entry with no send in flight makes room; when every entry still has one, nothing is admitted and the caller
+// takes the copy path for that exchange. An allocation that could not be registered is remembered as `failed` (it has
+// no registration to release) so it is not tried again on every send. One thread only (the exchange's caller).
+template <class Handle> class SendRegionCache {
+public:
+    struct Entry {
+        std::uintptr_t base = 0;
+        std::size_t size = 0;
+        unsigned long long id = 0;
+        Handle handle{};
+        bool failed = false;
+        std::uint64_t last_send = 0;  // the last exchange sent from this buffer (0: none yet)
+        std::uint64_t used = 0;       // recency
+    };
+    explicit SendRegionCache(std::size_t capacity) : capacity_(std::max<std::size_t>(capacity, 1U)) {}
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::uint64_t evictions() const noexcept { return evictions_; }
+
+    // The entry of exactly this allocation, or null. The pointer is valid until the next call that changes the cache.
+    [[nodiscard]] Entry* find(std::uintptr_t base, std::size_t size, unsigned long long id) noexcept {
+        for (auto& entry : entries_)
+            if (entry.base == base && entry.size == size && entry.id == id) {
+                entry.used = ++tick_;
+                return &entry;
+            }
+        return nullptr;
+    }
+    // A new allocation at [base, base + size): every entry overlapping it belongs to a buffer that was freed.
+    template <class Release> void drop_overlapping(std::uintptr_t base, std::size_t size, Release&& release) {
+        std::erase_if(entries_, [&](Entry& entry) {
+            if (entry.base >= base + size || base >= entry.base + entry.size) return false;
+            if (!entry.failed) release(entry.handle);
+            return true;
+        });
+    }
+    // A new entry for this allocation, marked failed until the caller stores its registration. Null: the cache is
+    // full and every entry has a send in flight (last_send > sent_through); nothing was released.
+    template <class Release>
+    [[nodiscard]] Entry* admit(std::uintptr_t base, std::size_t size, unsigned long long id, std::uint64_t sent_through,
+                               Release&& release) {
+        if (entries_.size() >= capacity_) {
+            auto victim = entries_.end();
+            for (auto it = entries_.begin(); it != entries_.end(); ++it)
+                if ((it->failed || it->last_send <= sent_through) && (victim == entries_.end() || it->used < victim->used))
+                    victim = it;
+            if (victim == entries_.end()) return nullptr;
+            if (!victim->failed) release(victim->handle);
+            entries_.erase(victim);
+            ++evictions_;
+        }
+        entries_.push_back(Entry{base, size, id, Handle{}, true, 0U, ++tick_});
+        return &entries_.back();
+    }
+    template <class Release> void clear(Release&& release) {
+        for (auto& entry : entries_)
+            if (!entry.failed) release(entry.handle);
+        entries_.clear();
+    }
+
+private:
+    std::size_t capacity_;
+    std::vector<Entry> entries_;
+    std::uint64_t tick_ = 0, evictions_ = 0;
 };
 
 // The 64-byte identity header written inline ahead of each message; the receiver compares the peer's with its own
