@@ -873,6 +873,9 @@ public:
     [[nodiscard]] virtual bool lane_state_files() const { return false; }
     virtual void save_lane_state(const session::RankState& state, const std::string& file);
     [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
+    // The files save_lane_state(state, file) has completed on this rank when it returns (a pair names its own rank's
+    // share). The home digests them into the saved turn's manifest and checks them again before load_lane_state.
+    [[nodiscard]] virtual std::vector<std::string> lane_state_local_files(const std::string& file) const { return {file}; }
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,

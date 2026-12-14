@@ -6,6 +6,7 @@
 
 #include "strix/pair/lockstep.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/session/checkpoint_io.hpp"
 #include "strix/session/kv.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -681,6 +683,17 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
     local_.save_lane_state(share->local, file + ".r0");
     const auto words = path_words(share->handle, file);
     defer(kRecLaneSave, words, {});
+    // The caller publishes the saved turn when this returns, so rank 1's share must be complete by then: the first
+    // message delivers the record, and rank 1 answers the second only after it applied it. A rank 1 that could not
+    // write its share has stopped the pair instead, and the second message throws.
+    if (!local_only()) {
+        send(kOpFlush, 0U, 0U, {});
+        send(kOpFlush, 0U, 0U, {});
+    }
+}
+
+std::vector<std::string> ReplicatedCohort::lane_state_local_files(const std::string& file) const {
+    return local_.lane_state_local_files(file + ".r0");
 }
 
 session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
@@ -1269,6 +1282,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     if (records[at] == kRecLaneSave) {
                         const auto it = lane_states.find(handle);
                         if (it == lane_states.end()) throw pair::ProtocolError("cohort replica: save of an unknown lane state");
+                        // The home writes every saved turn into a new directory it created on rank 0's disk: this
+                        // rank's share goes under the same path on its own disk.
+                        if (const auto parent = std::filesystem::path(file).parent_path(); !parent.empty())
+                            session::checkpoint_io::create_directories(parent, true);
                         local.save_lane_state(it->second.state, file);
                         it->second.used = ++lane_tick;
                     } else {

@@ -324,9 +324,11 @@ public:
         const auto& rows_of = *static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
         std::vector<std::uint8_t> bytes(rows_of.size() * 4U);
         if (!rows_of.empty()) std::memcpy(bytes.data(), rows_of.data(), bytes.size());
+        if (fail_lane_save) throw std::runtime_error("lane state share not written");
         lane_state_file::write(file, "fake-lane-rows-v1 " + file_tag, bytes);
         log.push_back("Lw");
     }
+    bool fail_lane_save = false;
     strix::session::RankState load_lane_state(const std::string& file) override {
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1 " + file_tag);
         auto rows_of = std::make_shared<std::vector<std::uint32_t>>(bytes.size() / 4U);
@@ -762,7 +764,20 @@ void run_resident_conversation(bool local_ops) {
 
 // The home's disk tier over a pair: rank 0 saves a kept turn (its share at .r0, rank 1 its own at .r1 by the same
 // handle), a new pair loads it (each rank reads its share), and the follow-up restores it: ids == solo on both ranks,
-// the same lane operations on both ranks, and each rank's file under its own layout key.
+// the same lane operations on both ranks, and each rank's file under its own layout key. Both shares sit in the one
+// generation the manifest names, and rank 1's is on disk when save_turn returns; a save whose rank 1 share fails
+// publishes nothing, so the turn saved before it still loads.
+std::filesystem::path lane_generation(const std::string& dir) {
+    std::filesystem::path found;
+    unsigned count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+        if (entry.is_directory() && entry.path().filename().string().rfind("gen-", 0) == 0U) {
+            found = entry.path();
+            ++count;
+        }
+    check(count == 1U, "lane files: one generation directory (" + std::to_string(count) + ")");
+    return found;
+}
 void run_lane_files() {
     const std::string dir = (std::filesystem::temp_directory_path() / "strix-replica-lane-files").string();
     std::filesystem::remove_all(dir);
@@ -800,7 +815,7 @@ void run_lane_files() {
     turn.metadata = {"conv", "chat-v1", "pair", ""};
     turn.max_state_bytes = 1U << 16;
     CohortResult a, b;
-    bool saved = false, loaded = false;
+    bool saved = false, loaded = false, complete_at_return = false;
     {
         Pair link;
         FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
@@ -816,13 +831,46 @@ void run_lane_files() {
             CohortDecoder dec(rep, cfg);
             a = run_one(dec, make(1, p, 6));
             saved = home.save_turn(turn, dir);
+            // before anything else is sent: the published turn already has rank 1's share
+            complete_at_return = saved && std::filesystem::exists(lane_generation(dir) / "lane.r1");
             rep.close();
         }
         follower.thread.join();
         check(follower.error.empty() && be0.log == be1.log, "lane files: rank 1 saved its share in step (" + follower.error + ")");
     }
-    check(saved && std::filesystem::exists(dir + "/lane.r0") && std::filesystem::exists(dir + "/lane.r1") &&
-              std::filesystem::exists(dir + "/turn"), "lane files: turn + one share per rank on disk");
+    const auto generation = lane_generation(dir);
+    check(saved && complete_at_return && std::filesystem::exists(generation / "lane.r0") &&
+              std::filesystem::exists(generation / "lane.r1") && std::filesystem::exists(generation / "turn") &&
+              std::filesystem::exists(dir + "/manifest"),
+          "lane files: manifest + turn + one share per rank in one generation, complete when the save returns");
+    {   // A later turn whose rank 1 share cannot be written: the save throws, nothing is published.
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        be1.fail_lane_save = true;
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        bool threw = false;
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            auto longer = p;
+            longer.push_back(5);
+            (void)run_one(dec, make(3, longer, 4));
+            try {
+                (void)home.save_turn(turn, dir);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+        }
+        follower.thread.join();
+        check(threw && !follower.error.empty(), "lane files: a rank 1 share that cannot be written fails the save");
+        check(lane_generation(dir) == generation, "lane files: the failed save left the published generation in place");
+    }
     auto next = p;
     next.insert(next.end(), a.ids.begin(), a.ids.end());
     for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % vocab);

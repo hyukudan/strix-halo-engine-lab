@@ -154,6 +154,7 @@ public:
         if (!rows.empty()) std::memcpy(bytes.data(), rows.data(), bytes.size());
         lane_state_file::write(file, "fake-lane-rows-v1", bytes);
         ++saves;
+        if (fail_save) throw std::runtime_error("device read-back failed");  // after the share reached the disk
     }
     session::RankState load_lane_state(const std::string& file) override {
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1");
@@ -163,6 +164,7 @@ public:
         return {std::shared_ptr<const Rows>(std::move(rows)), bytes.size()};
     }
     int saves = 0, loads = 0;
+    bool fail_save = false;
 
     bool reusable = false, decline = false, fail = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
@@ -620,6 +622,19 @@ void test_session_named() {
     check(refused_ids.empty() && !error.empty(), "session: a named job is refused without a turn hook");
 }
 
+// The one generation directory of a saved session (a save removes the generations it replaced).
+std::filesystem::path generation_of(const std::string& dir) {
+    std::filesystem::path found;
+    unsigned count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+        if (entry.is_directory() && entry.path().filename().string().rfind("gen-", 0) == 0U) {
+            found = entry.path();
+            ++count;
+        }
+    check(count == 1U, "files: one generation directory beside the manifest (" + std::to_string(count) + ")");
+    return found;
+}
+
 // Disk tier: a turn kept by one home is saved, a fresh home (a new process) loads it, and the follow-up restores it:
 // ids == solo, and a corrupt turn file or another conversation is refused.
 void test_turn_files() {
@@ -690,10 +705,11 @@ void test_turn_files() {
     check(error.empty() && b_ids == solo(second.prompt, 5), "files: the follow-up of a loaded turn == solo");
     check(sess.lane_store()->stats().turn_hits == 1, "files: the follow-up restored the loaded turn");
     {   // a corrupt lane file: the load throws and admits nothing
+        const auto lane = (generation_of(dir) / "lane").string();
         std::vector<std::uint8_t> raw;
-        session::checkpoint_io::read(dir + "/lane", raw, session::checkpoint_io::DirectIo::buffered, false);
+        session::checkpoint_io::read(lane, raw, session::checkpoint_io::DirectIo::buffered, false);
         raw[raw.size() / 2U] ^= 0x5AU;
-        session::checkpoint_io::atomic_write(dir + "/lane", std::as_bytes(std::span(raw)));
+        session::checkpoint_io::atomic_write(lane, std::as_bytes(std::span(raw)));
         LaneBackend be2(2);
         be2.reusable = true;
         GenerationQueue q2;
@@ -707,6 +723,212 @@ void test_turn_files() {
         check(corrupt && s2.lane_store()->stats().entries == 0U, "files: a corrupt share is refused, nothing admitted");
     }
     std::filesystem::remove_all(dir);
+}
+
+// A saved turn is one generation: its tokens, its lane state and its attachments are published together by one
+// manifest replacement. Turn B saved over turn A either fails and leaves A whole, or succeeds and leaves B whole; a
+// lane state, a turn file or an attachment of another generation under the published manifest is refused.
+void test_turn_generations() {
+    namespace fs = std::filesystem;
+    namespace io = session::checkpoint_io;
+    const auto dir = (fs::temp_directory_path() / "strix-cohort-lane-generation-test").string();
+    const auto aside = fs::temp_directory_path() / "strix-cohort-lane-generation-aside";
+    fs::remove_all(dir);
+    fs::remove_all(aside);
+    auto turn_of = [](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+        if (job.session_id.empty()) return {};
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {job.session_id, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return t;
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(true);
+    hooks.turn = turn_of;
+    CohortTurn turn;
+    turn.metadata = {"gen", "chat-v1", "one-node", ""};
+    turn.max_state_bytes = 1U << 16;
+    // What a home keeps for the conversation: the turn's tokens, the lane rows saved with them and the attachment.
+    struct Kept {
+        Rows tokens, lane;
+        std::string note;
+        bool operator==(const Kept&) const = default;
+    };
+    const auto kept_of = [&](const CohortLaneStore& home, const Rows& probe) {
+        Kept kept;
+        if (const auto snap = home.named(probe, turn)) {
+            kept.tokens = snap->state.tokens;
+            kept.lane = *static_cast<const Rows*>(snap->state.ranks.front().owner.get());
+        }
+        return kept;
+    };
+    const auto note = [](const std::string& text) {
+        CohortTurnAttachment attachment{"note", {}};
+        for (const char c : text) attachment.bytes.push_back(static_cast<std::byte>(c));
+        return attachment;
+    };
+    struct Process {  // one home with its backend, as a process holds them
+        LaneBackend be{2};
+        GenerationQueue queue;
+        std::unique_ptr<CohortSession> sess;
+        Process(const CohortConfig& c, const CohortSessionHooks& h) {
+            be.reusable = true;
+            sess = std::make_unique<CohortSession>(queue, be, c, h);
+        }
+    };
+    GenerationJob first;
+    first.prompt = prompt_of(14, 5);
+    first.max_tokens = 5;
+    first.session_id = "gen";
+    std::string error;
+    Process only_a(cfg, hooks), both(cfg, hooks);
+    Rows a_ids;
+    for (auto* process : {&only_a, &both}) {
+        auto ticket = process->queue.submit(first);
+        drain_owner(process->sess->runtime(), process->queue);
+        a_ids = finished(ticket, error);
+    }
+    GenerationJob second = first;
+    second.prompt.insert(second.prompt.end(), a_ids.begin(), a_ids.end());
+    second.prompt.push_back(4);
+    second.prompt.push_back(8);
+    Rows probe = second.prompt;  // the conversation past both turns: it finds whichever turn a home holds
+    {
+        auto ticket = both.queue.submit(second);
+        drain_owner(both.sess->runtime(), both.queue);
+        const auto b_ids = finished(ticket, error);
+        probe.insert(probe.end(), b_ids.begin(), b_ids.end());
+        probe.push_back(9);
+    }
+    Kept a = kept_of(*only_a.sess->lane_store(), probe), b = kept_of(*both.sess->lane_store(), probe);
+    a.note = "turn A";
+    b.note = "turn B";
+    check(!a.tokens.empty() && !a.lane.empty() && b.tokens.size() > a.tokens.size() && b.lane.size() > a.lane.size(),
+          "generations: two different kept turns of one conversation");
+    const auto save_a = [&] {
+        const auto attachment = note(a.note);
+        return only_a.sess->lane_store()->save_turn(turn, dir, std::span(&attachment, 1U));
+    };
+    const auto save_b = [&] {
+        const auto attachment = note(b.note);
+        return both.sess->lane_store()->save_turn(turn, dir, std::span(&attachment, 1U));
+    };
+    // A new process loads the directory: what it holds afterwards, or nothing and `refused` when the load throws.
+    const auto load = [&](bool& refused) {
+        Process fresh(cfg, hooks);
+        std::vector<CohortTurnAttachment> attachments;
+        refused = false;
+        try {
+            if (!fresh.sess->lane_store()->load_turn(turn, dir, &attachments)) return Kept{};
+        } catch (const std::runtime_error&) {
+            refused = true;
+            check(fresh.sess->lane_store()->stats().entries == 0U, "generations: a refused load admits nothing");
+            return Kept{};
+        }
+        Kept kept = kept_of(*fresh.sess->lane_store(), probe);
+        if (attachments.size() == 1U && attachments.front().name == "note")
+            for (const auto byte : attachments.front().bytes) kept.note.push_back(static_cast<char>(byte));
+        return kept;
+    };
+    bool refused = false;
+    check(save_a() && load(refused) == a && !refused, "generations: turn A saved and loaded with its lane state and attachment");
+
+    // The backend fails after its share of B reached the disk: A is still the published turn.
+    both.be.fail_save = true;
+    bool threw = false;
+    try {
+        (void)save_b();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    both.be.fail_save = false;
+    check(threw && load(refused) == a && !refused, "generations: a backend failure while saving B leaves A whole");
+    (void)generation_of(dir);  // and the abandoned generation is gone
+
+    // Every filesystem step of saving B fails once, at each of its occurrences: a new process then loads A whole or B
+    // whole, never one turn's tokens with the other's lane state, and B only when its manifest was published.
+    unsigned kept_a = 0, kept_b = 0, completed = 0;
+    for (const auto op : {io::Operation::create, io::Operation::write, io::Operation::sync, io::Operation::replace,
+                          io::Operation::directory_sync}) {
+        for (unsigned skip = 0; skip < 64U; ++skip) {
+            check(save_a(), "generations: A published again");
+            io::faults() = {};
+            io::faults().fail = op;
+            io::faults().skip = skip;
+            threw = false;
+            try {
+                (void)save_b();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            io::faults() = {};
+            const Kept got = load(refused);
+            const std::string at = " (operation " + std::to_string(static_cast<int>(op)) + ", occurrence " + std::to_string(skip) + ")";
+            check(!refused && (got == a || got == b), "generations: an interrupted save leaves one whole turn" + at);
+            if (!threw) {
+                check(got == b, "generations: a completed save publishes B" + at);
+                ++completed;
+                break;
+            }
+            // Only a failure after the manifest replacement (the directory sync behind it) may leave B published.
+            if (op != io::Operation::directory_sync) check(got == a, "generations: a failed save of B leaves A" + at);
+            ++(got == a ? kept_a : kept_b);
+        }
+    }
+    check(completed == 5U && kept_a >= 5U, "generations: every operation failed at least once and then completed (" +
+                                              std::to_string(kept_a) + " kept A, " + std::to_string(kept_b) + " kept B)");
+
+    // Files of generation A under the manifest of generation B: each one is refused, and B loads again once its own
+    // file is back.
+    check(save_a(), "generations: A published for the exchange");
+    fs::create_directories(aside);
+    for (const char* name : {"lane", "turn", "attachment.note"}) fs::copy_file(generation_of(dir) / name, aside / name);
+    check(save_b() && load(refused) == b && !refused, "generations: B replaces A");
+    const auto published = generation_of(dir);  // A's generation was removed with the publication
+    for (const char* name : {"lane", "turn", "attachment.note"}) {
+        const auto own = aside / (std::string("b-") + name);
+        fs::copy_file(published / name, own);
+        fs::copy_file(aside / name, published / name, fs::copy_options::overwrite_existing);
+        check(load(refused) == Kept{} && refused, std::string("generations: A's ") + name + " under B's manifest is refused");
+        fs::copy_file(own, published / name, fs::copy_options::overwrite_existing);
+    }
+    check(load(refused) == b && !refused, "generations: B loads again with its own files");
+    {   // a file the manifest records is missing
+        fs::rename(published / "attachment.note", aside / "moved");
+        check(load(refused) == Kept{} && refused, "generations: a missing file of the generation is refused");
+        fs::rename(aside / "moved", published / "attachment.note");
+    }
+    {   // a directory saved before generations (turn and lane side by side, no manifest) cannot be matched
+        const auto legacy = (fs::temp_directory_path() / "strix-cohort-lane-generation-legacy").string();
+        fs::remove_all(legacy);
+        fs::create_directories(legacy);
+        fs::copy_file(aside / "lane", fs::path(legacy) / "lane");
+        fs::copy_file(aside / "turn", fs::path(legacy) / "turn");
+        Process fresh(cfg, hooks);
+        std::string why;
+        try {
+            (void)fresh.sess->lane_store()->load_turn(turn, legacy);
+        } catch (const std::runtime_error& ex) {
+            why = ex.what();
+        }
+        check(why.find("manifest") != std::string::npos && fresh.sess->lane_store()->stats().entries == 0U,
+              "generations: a session saved without a manifest is refused by name (" + why + ")");
+        fs::remove_all(legacy);
+    }
+    {   // an attachment name is a plain name: nothing is written for a bad one, B stays published
+        const CohortTurnAttachment bad{"../note", {}};
+        bool invalid = false;
+        try {
+            (void)both.sess->lane_store()->save_turn(turn, dir, std::span(&bad, 1U));
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        check(invalid && load(refused) == b && !refused, "generations: an attachment path is refused, B untouched");
+    }
+    fs::remove_all(dir);
+    fs::remove_all(aside);
 }
 
 // The session command line on the shared trunk: prompt -> generate -> save (process 1); load -> suffix -> generate
@@ -780,6 +1002,52 @@ void test_session_cli() {
     check(r.restored == history.size() - 1U, "cli: the continuation restored the saved turn (" + std::to_string(r.restored) + ")");
     check(read_token_file((base / "out.u32").string()) == r.suffix_ids && fs::exists(base / "out.fnv64"),
           "cli: the output files hold the continuation");
+    {   // Another session saved into the same directory. Interrupted, it leaves the first session whole: its history
+        // with its own turn and lane state. Completed, the first session's id no longer loads from there.
+        const auto other_prompt = prompt_of(11, 9);
+        write_u32(base / "other.u32", other_prompt);
+        auto other = o;
+        other.id = "cli-other";
+        other.prompt = (base / "other.u32").string();
+        other.save = (base / "saved").string();
+        const auto reload = [&](std::string& why) {
+            LaneBackend be3(2);
+            be3.reusable = true;
+            GenerationQueue q3;
+            CohortSession s3(q3, be3, cfg, hooks);
+            auto again = o;
+            again.load = (base / "saved").string();
+            why.clear();
+            try {
+                return run_cohort_cli(s3, q3, again, turn_of).history;
+            } catch (const std::runtime_error& ex) {
+                why = ex.what();
+                return std::vector<std::uint32_t>{};
+            }
+        };
+        const auto save_other = [&] {
+            LaneBackend be3(2);
+            be3.reusable = true;
+            GenerationQueue q3;
+            CohortSession s3(q3, be3, cfg, hooks);
+            (void)run_cohort_cli(s3, q3, other, turn_of);
+        };
+        session::checkpoint_io::faults() = {};
+        session::checkpoint_io::faults().fail = session::checkpoint_io::Operation::replace;
+        session::checkpoint_io::faults().skip = 2;  // the lane share and the turn are written, the history is not
+        bool interrupted = false;
+        try {
+            save_other();
+        } catch (const std::exception&) {
+            interrupted = true;
+        }
+        session::checkpoint_io::faults() = {};
+        std::string why;
+        check(interrupted && reload(why) == history && why.empty(),
+              "cli: a save of another session that fails leaves the saved session and its history whole (" + why + ")");
+        save_other();
+        check(reload(why).empty() && !why.empty(), "cli: a session replaced by another one is refused under its old id");
+    }
     auto control = o;
     control.prompt = (base / "prompt.u32").string();
     control.suffix = (base / "suffix.u32").string();
@@ -806,6 +1074,7 @@ int main() {
         test_home_refuses_backend_without_state();
         test_session_named();
         test_turn_files();
+        test_turn_generations();
         test_session_cli();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
