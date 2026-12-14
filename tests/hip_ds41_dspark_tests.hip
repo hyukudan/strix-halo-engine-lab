@@ -593,6 +593,72 @@ void test_batch_one_pass(const Files& f) {
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
 }
 
+// STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE: the candidate chain admitted on the device against the host form (the counts
+// downloaded mid-draft), the same build and weights. Single drafts (full vocabulary at depths 5 and 3, an extras-only
+// vocabulary) and batched drafts (one draft per context and one pass over mixed domains) must give the same tokens and
+// confidence bits; the device form must have run with no refusal (finite logits).
+void test_markov_gate(const Files& f) {
+    const auto model = load_model(f);
+    const std::uint32_t lanes = 9U;
+    const auto hidden_rows = normal_values(static_cast<std::size_t>(136) * main_width, 1.0F, 93);
+    Vocab restricted;
+    restricted.core = 0;
+    for (std::uint32_t id = 0; id < 40000U; id += 2U) restricted.extra.push_back(id);
+    std::vector<DeviceDrafter::DraftRequest> requests;
+    for (std::uint32_t i = 0; i < lanes; ++i) requests.push_back({i, 2000U + 29U * i, 1U + i % block_size});
+    setenv("STRIX_DS41_DSPARK_MARKOV", "cand", 1);
+    struct Out { std::vector<Draft> single, serial, one_pass; DeviceDrafter::MarkovGateStats stats; };
+    const auto run = [&](const char* gate_value) {
+        setenv("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", gate_value, 1);
+        Out out;
+        {
+            DeviceDrafter d(model->w);
+            d.append_hidden(std::span<const float>(hidden_rows).first(static_cast<std::size_t>(130) * main_width), 130);
+            out.single.push_back(d.draft(1000U, false));
+            out.single.push_back(d.draft(out.single[0].tokens[2], false, nullptr, 3U));
+            d.set_vocabulary(restricted);
+            out.single.push_back(d.draft(1001U, false));
+            out.stats = d.markov_gate_stats();
+        }
+        for (const char* one_pass : {"0", "1"}) {
+            setenv("STRIX_DS41_DSPARK_BATCH_1PASS", one_pass, 1);
+            DeviceDrafter d(model->w);
+            build_batch_contexts(d, lanes, hidden_rows, true);
+            auto drafts = d.draft_batch(requests);
+            const auto st = d.markov_gate_stats();
+            out.stats.device_chains += st.device_chains;
+            out.stats.refused += st.refused;
+            (one_pass[0] == '1' ? out.one_pass : out.serial) = std::move(drafts);
+        }
+        unsetenv("STRIX_DS41_DSPARK_BATCH_1PASS");
+        return out;
+    };
+    const auto host = run("0"), dev = run("1");
+    unsetenv("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE");
+    const auto bits = [](const std::vector<Draft>& a, const std::vector<Draft>& b, const std::vector<std::uint32_t>& depth) {
+        std::size_t bad = a.size() != b.size() ? 1U : 0U;
+        for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            bad += a[i].tokens[0] != b[i].tokens[0] ? 1U : 0U;
+            for (std::uint32_t j = 0; j < depth[i]; ++j) {
+                bad += a[i].tokens[j + 1U] != b[i].tokens[j + 1U] ? 1U : 0U;
+                bad += std::memcmp(&a[i].confidence[j], &b[i].confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+            }
+        }
+        return bad;
+    };
+    std::vector<std::uint32_t> lane_depth;
+    for (const auto& r : requests) lane_depth.push_back(r.depth);
+    report("markov device gate: single drafts (full, depth 3, restricted) = host form", bits(dev.single, host.single, {block_size, 3U, block_size}));
+    report("markov device gate: batched one draft per context = host form", bits(dev.serial, host.serial, lane_depth));
+    report("markov device gate: batched one pass = host form", bits(dev.one_pass, host.one_pass, lane_depth));
+    report("markov device gate: form device, chains admitted on the device (" + std::to_string(dev.stats.device_chains) + "), none refused",
+           std::string(dev.stats.form) == "device" && dev.stats.device_chains > 0U && dev.stats.refused == 0U &&
+                   std::string(host.stats.form) == "host" && host.stats.device_chains == 0U
+               ? 0U
+               : 1U);
+    setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
+}
+
 // Bench mode STRIX_DS41_DSPARK_BENCH=batch: draft_batch over STRIX_DS41_DSPARK_BENCH_LANES contexts (default 8) at depth
 // STRIX_DS41_DSPARK_BENCH_DEPTH (default 1), with the process's STRIX_DS41_DSPARK_BATCH_* settings (one arm per run; an
 // A/B alternates runs). Prints the call's wall times and an FNV-1a of every lane's tokens and confidence bits, which
@@ -686,6 +752,7 @@ int main() try {
         test_two_ranks(f);
         test_cand(f);
         test_batch_one_pass(f);
+        test_markov_gate(f);
     }
     else std::cout << "real drafter checks skipped (set STRIX_DS41_Q2_GGUF and STRIX_DS41_DSPARK_GGUF)\n";
     if (failures) {

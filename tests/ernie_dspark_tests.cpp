@@ -1,7 +1,8 @@
 // ERNIE DSpark on the shared DSpark binding (include/strix/spec/dspark_block_forward.hpp) on a synthetic deterministic target: the tap mean,
 // the Markov readout order, the accept rule, the committed-context order, and the whole shared speculation loop
 // (ParallelBlockDrafter + BlockDrafter + BlockSpeculator) emitting exactly the plain greedy ids whatever the drafter gets right,
-// and the lane form (draft_lanes, strix/ernie/dspark_lanes.hpp) giving every lane its one-lane proposals.
+// and the lane form (draft_lanes, strix/ernie/dspark_lanes.hpp) giving every lane its one-lane proposals, and the device
+// candidate chain hooks (chain_lanes / markov_chain) taking over or falling back lane by lane.
 #include "strix/ernie/draft.hpp"
 #include "strix/ernie/dspark_lanes.hpp"
 #include "strix/spec/dspark/dspark_block_forward.hpp"
@@ -348,6 +349,138 @@ void test_lanes_refuse() {
                  rig.device.run_lanes_calls == 0U,
              "a round without proposals runs no pass");
 }
+
+// The device candidate chain (DsparkDevice::chain_lanes / markov_chain, STRIX_ERNIE_DSPARK_MARKOV_CAND): forward_lanes and
+// the one-lane binding take an admitted lane's chain picks as its proposals and read a refused lane (or every lane when the
+// chain does not run) row by row with select_lanes / select. A chain that reproduces the row readout leaves every lane's
+// ids equal to the one-lane ids and runs no row readout; a refused lane alone is read row by row; a wrong chain changes the
+// ids (negative control: the proposals really come from the chain).
+struct ChainLaneDevice : LaneDevice {
+    enum class Mode { agree, refuse_odd, off, wrong };
+    ChainLaneDevice(unsigned slots, unsigned per_pass, Mode m) : LaneDevice(slots, per_pass), mode(m) {}
+    Mode mode;
+    std::uint64_t chain_calls = 0, chain_admitted = 0, chain_refused = 0;
+    bool chain_lanes(std::span<const unsigned> which, std::span<const unsigned> rows, std::span<const unsigned> depth,
+                     std::span<const std::uint32_t> anchors, std::span<std::uint32_t> out, std::span<std::uint8_t> admitted) {
+        ++chain_calls;
+        DS_CHECK(which.size() == depth.size() && which.size() == anchors.size() && which.size() == admitted.size(), "chain shape");
+        if (mode == Mode::off) return false;
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < which.size(); ++i) {
+            DS_CHECK(depth[i] >= 1U && depth[i] <= rows.size(), "lane depth");
+            if (mode == Mode::refuse_odd && which[i] % 2U == 1U) {
+                admitted[i] = 0U;
+                ++chain_refused;
+            } else {
+                std::uint32_t prev = anchors[i];
+                for (unsigned j = 0; j < depth[i]; ++j) {
+                    prev = pick(blocks.at(which[i]), rows[j], prev) + (mode == Mode::wrong && j == 1U ? 1U : 0U);
+                    out[at + j] = prev;
+                }
+                admitted[i] = 1U;
+                ++chain_admitted;
+            }
+            at += depth[i];
+        }
+        DS_CHECK(at == out.size(), "chain outputs");
+        return true;
+    }
+    bool markov_chain(std::uint32_t anchor, std::span<const unsigned> rows, std::vector<std::uint32_t>& out) {
+        const unsigned block = 0U, depth = static_cast<unsigned>(rows.size());
+        std::uint8_t ok = 0U;
+        out.assign(rows.size(), 0U);
+        if (!chain_lanes(std::span(&block, 1U), rows, std::span(&depth, 1U), std::span(&anchor, 1U), std::span(out),
+                         std::span(&ok, 1U)))
+            return false;
+        return ok != 0U;
+    }
+};
+
+void test_chain_lanes() {
+    using Mode = ChainLaneDevice::Mode;
+    const auto policy = strix::ernie::dspark_block_policy;
+    for (const Mode mode : {Mode::agree, Mode::refuse_odd, Mode::off, Mode::wrong}) {
+        for (const unsigned lanes : {1U, 2U, 4U, 8U}) {
+            for (const unsigned per_pass : {1U, 3U, 8U}) {
+                LaneRig one(lanes, 1U);
+                ChainLaneDevice dev(lanes, per_pass, mode);
+                std::vector<ds::BlockForwardBinding<ChainLaneDevice>> bindings;
+                bindings.reserve(lanes);
+                for (unsigned s = 0; s < lanes; ++s) bindings.emplace_back(dev, policy, 127U);
+                ernie_lanes::Scratch scratch;
+                bool any_differs = false;
+                for (unsigned round = 0; round < 4U; ++round) {
+                    for (unsigned s = 0; s < lanes; ++s) {
+                        const unsigned rows = round == 0U ? 5U + 3U * s : 1U + (s + round) % 4U;
+                        one.commit(s, rows, round);
+                        const auto first = bindings[s].committed_rows();
+                        for (unsigned r = 0; r < rows; ++r) dev.taps[s][first + r] = mix(round * 977ULL + s * 131ULL + first + r);
+                        bindings[s].committed(rows, first);
+                    }
+                    std::vector<std::vector<float>> anchor_rows(lanes, std::vector<float>(2U));
+                    std::vector<std::vector<std::uint32_t>> want(lanes), got(lanes);
+                    std::vector<ernie_lanes::LaneRequest> requests;
+                    for (unsigned s = 0; s < lanes; ++s) {
+                        const auto anchor = static_cast<std::uint32_t>(mix(round * 7ULL + s) % 50000U);
+                        anchor_rows[s] = {float(anchor % 4096U), float((s + 1U) * (round + 3U))};
+                        const unsigned k = 1U + (s * 3U + round) % 7U;
+                        const auto position = one.bindings[s].committed_rows();
+                        one.device.select_slot(s);
+                        one.device.embedding = anchor_rows[s];
+                        sp::ParallelBlockDrafter drafter(policy, one.bindings[s]);
+                        drafter.start(anchor, position);
+                        drafter.draft({}, k, want[s]);
+                        got[s].assign(k, 0xffffffffU);
+                        requests.push_back({s, anchor, position, anchor_rows[s], got[s]});
+                    }
+                    const auto selects_before = dev.select_calls;
+                    ernie_lanes::forward_lanes(dev, policy, std::span<const ernie_lanes::LaneRequest>(requests),
+                                               [&](unsigned slot) -> ds::BlockForwardBinding<ChainLaneDevice>& { return bindings[slot]; },
+                                               scratch);
+                    for (unsigned s = 0; s < lanes; ++s) {
+                        if (mode == Mode::wrong) {
+                            any_differs = any_differs || got[s] != want[s];
+                            continue;
+                        }
+                        DS_CHECK(got[s] == want[s], "mode %d C%u per_pass %u round %u lane %u: chain ids differ from one-lane ids",
+                                 static_cast<int>(mode), lanes, per_pass, round, s);
+                    }
+                    if (mode == Mode::agree)
+                        DS_CHECK(dev.select_calls == selects_before, "an admitted pass runs no row readout");
+                    if (mode == Mode::off) DS_CHECK(dev.select_calls > selects_before, "no chain: the row readout runs");
+                    if (mode == Mode::refuse_odd && per_pass >= 2U && lanes >= 2U)
+                        DS_CHECK(dev.select_calls > selects_before, "refused lanes are read row by row");
+                }
+                if (mode == Mode::wrong) DS_CHECK(any_differs, "negative control: a wrong chain must change the ids");
+                if (mode == Mode::refuse_odd && per_pass >= 2U && lanes >= 2U)
+                    DS_CHECK(dev.chain_refused > 0U && dev.chain_admitted > 0U, "both kinds of lane");
+            }
+        }
+    }
+    // the one-lane binding (BlockForwardBinding::forward): the chain gives the proposals, select is not called; refused or
+    // off: the incumbent readout
+    for (const Mode mode : {Mode::agree, Mode::off, Mode::refuse_odd}) {
+        LaneRig one(1U, 1U);
+        ChainLaneDevice dev(1U, 1U, mode);
+        ds::BlockForwardBinding<ChainLaneDevice> binding(dev, policy, 127U);
+        one.commit(0U, 9U, 5U);
+        for (unsigned r = 0; r < 9U; ++r) dev.taps[0][r] = mix(5ULL * 977ULL + r);
+        binding.committed(9U, 0U);
+        const std::vector<float> row{3.0F, 4.0F};
+        one.device.embedding = row;
+        dev.embedding = row;
+        std::vector<std::uint32_t> want, got;
+        sp::ParallelBlockDrafter a(policy, one.bindings[0]), b(policy, binding);
+        a.start(4242U, 9U);
+        b.start(4242U, 9U);
+        a.draft({}, 6U, want);
+        b.draft({}, 6U, got);
+        DS_CHECK(got == want, "one-lane chain mode %d", static_cast<int>(mode));
+        DS_CHECK((dev.select_calls == 0U) == (mode != Mode::off), "one-lane select calls %llu in mode %d",
+                 static_cast<unsigned long long>(dev.select_calls), static_cast<int>(mode));
+    }
+    std::printf("chain_lanes: admitted / refused / off lanes == one-lane ids; a wrong chain changes them\n");
+}
 }  // namespace
 
 int main() {
@@ -357,6 +490,7 @@ int main() {
     test_loop_equals_plain();
     test_lanes_equal_one_lane();
     test_lanes_refuse();
+    test_chain_lanes();
     std::puts("ernie dspark tests OK");
     return 0;
 }

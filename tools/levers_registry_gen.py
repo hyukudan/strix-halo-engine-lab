@@ -90,6 +90,20 @@ SITE_TIERS = {
     # docs/optimizations.md#mm-dspark-tp2: output-split placement of the MiniMax drafter's dense linears over the pair;
     # every output is still one rank's whole dot product in the kernel's order, so the drafts are unchanged bit for bit.
     "STRIX_MM_DSPARK_TP2": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: where the candidate Markov chain's admission is decided (host wait or
+    # device test of the same counts); the same drafts bit for bit (tests/dspark_markov_gate_tests.cpp). Default off.
+    "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE": "exact",
+    # Draft-only identities, opt-in (default off): the target verifies every drafted row, so served ids are the exact
+    # path's whatever the drafts (tests/dspark_shortlist_domain_tests.cpp, tests/dspark_markov_cand_plan_tests.cpp,
+    # tests/ernie_dspark_tests.cpp). Acceptance and timing receipts pending.
+    # docs/models/deepseek-v4.1/dspark-drafter.md: the DSpark shortlist head (static + control + prompt/stream slots).
+    "STRIX_DS41_DSPARK_SHORTLIST": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_ROWS": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_SLOTS": "exact",
+    # docs/models/ernie-5.5-flash-preview/engine-bind.md: the device candidate Markov chain of the ERNIE DSpark readout.
+    "STRIX_ERNIE_DSPARK_MARKOV_CAND": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_C": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_H": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
     # docs/optimizations.md#mm-pf-lds-input: the MT8 PIPE A rows staged once per CTA in LDS; same fragments, K chains

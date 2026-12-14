@@ -21,10 +21,16 @@
 //   void run_lanes(std::span<const LaneBlock> lanes);              // one block pass over the lanes' rows
 //   void select_lanes(std::span<const unsigned> blocks, unsigned row, std::span<const std::uint32_t> prev,
 //                     std::span<std::uint32_t> out);               // Markov readout of row `row` of those blocks
+// and optionally the whole readout of a pass in one call (the device candidate chain, DsparkDevice::chain_lanes):
+//   bool chain_lanes(std::span<const unsigned> blocks, std::span<const unsigned> rows, std::span<const unsigned> depth,
+//                    std::span<const std::uint32_t> anchors, std::span<std::uint32_t> out, std::span<std::uint8_t> admitted);
+// false: nothing ran (every lane is read row by row); admitted[i] = 0: lane i alone is read row by row (select_lanes
+// over the same pass), so a refused chain gives that lane the full readout's proposals.
 
 #include "strix/spec/block/block_parallel.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -55,6 +61,17 @@ struct Scratch {
     std::vector<std::uint32_t> ids, row, chain, prev, picks;
     std::vector<LaneBlock> blocks;
     std::vector<unsigned> order, live;
+    // chain_lanes of one pass: the lanes' blocks, depths, anchors, the proposal rows, the picks and the admissions.
+    std::vector<unsigned> chain_blocks, chain_depth, chain_rows;
+    std::vector<std::uint32_t> chain_anchor, chain_out;
+    std::vector<std::uint8_t> chain_ok;
+};
+
+// The device reads a whole pass's Markov readout in one call (chain_lanes).
+template <class Device>
+concept ChainLanes = requires(Device& d, std::span<const unsigned> u, std::span<const std::uint32_t> a,
+                              std::span<std::uint32_t> o, std::span<std::uint8_t> ok) {
+    { d.chain_lanes(u, u, u, a, o, ok) } -> std::convertible_to<bool>;
 };
 
 // The number of block passes forward_lanes runs for `lanes` drafting lanes at `pass_lanes` lanes per pass.
@@ -106,6 +123,38 @@ void forward_lanes(Device& device, const spec::BlockPolicy& policy, std::span<co
             depth = std::max(depth, static_cast<std::uint32_t>(lane.ids.size()));
         }
         device.run_lanes(std::span<const LaneBlock>(scratch.blocks));
+        // The whole readout of the pass on the device when the device offers it: an admitted lane's ids are final.
+        scratch.chain_ok.assign(count, 0U);
+        if constexpr (ChainLanes<Device>) {
+            scratch.chain_blocks.clear();
+            scratch.chain_depth.clear();
+            scratch.chain_anchor.clear();
+            scratch.chain_rows.clear();
+            for (unsigned b = 0; b < count; ++b) {
+                const auto& lane = lanes[scratch.order[first + b]];
+                scratch.chain_blocks.push_back(b);
+                scratch.chain_depth.push_back(static_cast<unsigned>(lane.ids.size()));
+                scratch.chain_anchor.push_back(lane.anchor);
+            }
+            for (std::uint32_t j = 0; j < depth; ++j) scratch.chain_rows.push_back(spec::proposal_row(policy, j));
+            std::size_t total = 0;
+            for (const auto d : scratch.chain_depth) total += d;
+            scratch.chain_out.assign(total, 0U);
+            if (device.chain_lanes(std::span<const unsigned>(scratch.chain_blocks), std::span<const unsigned>(scratch.chain_rows),
+                                   std::span<const unsigned>(scratch.chain_depth),
+                                   std::span<const std::uint32_t>(scratch.chain_anchor), std::span<std::uint32_t>(scratch.chain_out),
+                                   std::span<std::uint8_t>(scratch.chain_ok))) {
+                std::size_t at = 0;
+                for (unsigned b = 0; b < count; ++b) {
+                    const auto& lane = lanes[scratch.order[first + b]];
+                    if (scratch.chain_ok[b] != 0U)
+                        std::copy_n(scratch.chain_out.begin() + static_cast<std::ptrdiff_t>(at), lane.ids.size(), lane.ids.begin());
+                    at += lane.ids.size();
+                }
+            } else {
+                scratch.chain_ok.assign(count, 0U);
+            }
+        }
         // Markov readout, row by row across the pass: lane b reads proposal_row(j) with prev = its own pick of j - 1.
         scratch.chain.resize(count);  // the last pick of each lane of the pass (the anchor before row 0)
         for (std::size_t b = 0; b < count; ++b) scratch.chain[b] = lanes[scratch.order[first + b]].anchor;
@@ -113,10 +162,12 @@ void forward_lanes(Device& device, const spec::BlockPolicy& policy, std::span<co
             scratch.live.clear();
             scratch.prev.clear();
             for (unsigned b = 0; b < count; ++b) {
+                if (scratch.chain_ok[b] != 0U) continue;  // read by the device chain
                 if (lanes[scratch.order[first + b]].ids.size() <= j) continue;
                 scratch.live.push_back(b);
                 scratch.prev.push_back(scratch.chain[b]);
             }
+            if (scratch.live.empty()) break;  // every remaining lane was read by the device chain (rows only shrink)
             scratch.picks.assign(scratch.live.size(), 0U);
             device.select_lanes(std::span<const unsigned>(scratch.live), spec::proposal_row(policy, j),
                                 std::span<const std::uint32_t>(scratch.prev), std::span<std::uint32_t>(scratch.picks));
