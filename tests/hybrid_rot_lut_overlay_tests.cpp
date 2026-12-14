@@ -813,9 +813,18 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
     using Role = hy::Role;
     check(ds::classify("blk.7.ffn_gate_exps.weight#0").role == Role::routed_expert && ds::classify("layers.1.ffn.experts.0.w1.weight").role == Role::routed_expert &&
               ds::classify("layers.1.ffn.shared_experts.w2.weight").role == Role::shared_expert && ds::classify("layers.1.attn.wkv.weight").role == Role::dense &&
-              ds::classify("output.weight").role == Role::head && ds::classify("blk.3.attn_q.weight").role == Role::dense &&
-              ds::classify("layers.1.attn_norm.weight").role == Role::unknown && ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
-          "ds41 classify: both namings");
+              ds::classify("output.weight").role == Role::head && ds::classify("lm_head.weight").role == Role::head &&
+              ds::classify("head.weight").role == Role::head && ds::classify("blk.3.attn_q.weight").role == Role::dense &&
+              ds::classify("layers.2.indexer.wq_b.weight").role == Role::dense &&
+              ds::classify("layers.2.attn.indexer.wk.weight").role == Role::dense &&
+              ds::classify("layers.2.indexer.weights_proj.weight").role == Role::dense &&
+              ds::classify("layers.1.attn_norm.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.k_norm.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.index_kpool_compress_ape.weight").role == Role::unknown &&
+              ds::classify("layers.2.attn.sinks.weight").role == Role::unknown &&
+              ds::classify("layers.1.ffn.gate.weight").role == Role::unknown &&
+              ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
+          "ds41 classify: both namings (including lm_head, head and indexer)");
     check(ds::routed_identity(hy::kRoutedBits) == ds::kRoutedIdentity325 && ds::routed_identity(hy::kRouted275Bits) == ds::kRoutedIdentity275 &&
               ds::routed_identity(6U).empty(),
           "ds41 routed identities by width");
@@ -1134,6 +1143,11 @@ void test_auto_plan_hybrid_roles(const std::string& dir) {
     check_family("ds41-gguf", ds::kFamily,
                  {"output.weight", "blk.0.attn_q_a.weight", "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_down_shexp.weight"},
                  ap::Mix::lut6, false);
+    // DS41 (released safetensors names: lm_head, attn, indexer, shared_experts, routed experts 275).
+    check_family("ds41-safetensors", ds::kRoutedFamily,
+                 {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.2.indexer.wq_b.weight",
+                  "layers.0.ffn.shared_experts.w1.weight", "layers.0.ffn.experts.0.w1.weight"},
+                 ap::Mix::lut275_6, true);
     // GLM (module names: head, dense, shared-expert, MTP layer-45 drafter, routed-expert 325).
     check_family("glm", glm::kFamily,
                  {"lm_head.weight", "model.language_model.layers.3.self_attn.q_proj.weight",

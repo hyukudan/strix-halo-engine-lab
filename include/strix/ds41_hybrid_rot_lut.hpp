@@ -36,7 +36,9 @@ namespace strix::ds41::hybrid_rot_lut {
 
 namespace hy = weight::hybrid_rot_lut;
 
-inline constexpr hy::Family kFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", hy::classify_gguf_names,
+[[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept;
+
+inline constexpr hy::Family kFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
                                     hy::mask(hy::Role::head), 0};
 
 // ---- routed replacement ----------------------------------------------------------------------------------------------------
@@ -103,15 +105,20 @@ namespace detail {
     return std::nullopt;
 }
 
-// Both namings: a routed matrix by parse_routed; then the GGUF map, and for the released names the shared expert
-// (layers.L.ffn.shared_experts.wN.weight) and the attention projections (layers.L.attn.*.weight, norms excluded).
+// Both namings: a routed matrix by parse_routed; then the GGUF map, and for the released safetensors names the head
+// (lm_head.weight, head.weight), shared expert (layers.L.ffn.shared_experts.wN.weight), attention projections
+// (layers.L.attn.w*.weight) and sparse-attention indexer projections (layers.L.*indexer.*.weight, norms/sinks/ape excluded).
 [[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
     if (parse_routed(tensor)) return {hy::Role::routed_expert, 0U, 0U};
     if (tensor.find('#') != std::string_view::npos) return {};
     if (const hy::Site site = hy::classify_gguf_names(tensor); site.role != hy::Role::unknown) return site;
-    if (!tensor.starts_with("layers.") || !tensor.ends_with(".weight") || tensor.find("norm") != std::string_view::npos) return {};
+    if (tensor == "lm_head.weight" || tensor == "head.weight") return {hy::Role::head, 0U, 0U};
+    if (!tensor.starts_with("layers.") || !tensor.ends_with(".weight") || tensor.find("norm") != std::string_view::npos ||
+        tensor.find("sinks") != std::string_view::npos || tensor.find("_ape.") != std::string_view::npos)
+        return {};
     if (tensor.find(".ffn.shared_experts.w") != std::string_view::npos) return {hy::Role::shared_expert, 0U, 0U};
-    if (tensor.find(".attn.w") != std::string_view::npos) return {hy::Role::dense, 0U, 0U};
+    if (tensor.find(".attn.w") != std::string_view::npos || tensor.find(".indexer.") != std::string_view::npos)
+        return {hy::Role::dense, 0U, 0U};
     return {};
 }
 

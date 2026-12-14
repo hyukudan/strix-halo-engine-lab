@@ -340,7 +340,7 @@ ap::RoleClassifier classifier_of(const std::string& family, const wei::PackCheck
         };
     if (family == "deepseek41")
         return [](std::string_view tensor) {
-            return ap::hybrid_classification(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
+            return ap::hybrid_classification(strix::ds41::hybrid_rot_lut::classify(tensor).role);
         };
     if (family == "hy4") return wrap_stage(strix::hy4::rot_lut_request(Name::turbo, {}).classify);
     if (family == "inkling2-mini") return wrap_stage(strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify);
