@@ -560,6 +560,27 @@ static void clone_weight(const cc::DenseWeight& src, cc::DenseWeight& dst, std::
     dst.data = p;
 }
 
+// Sinks of a graph (nodes nothing depends on): the read-ahead lane keeps them at main chain + one side branch.
+static std::size_t graph_sinks(cudaGraph_t g) {
+    std::size_t n = 0, ne = 0;
+    CK(cudaGraphGetNodes(g, nullptr, &n));
+    std::vector<cudaGraphNode_t> nodes(n);
+    CK(cudaGraphGetNodes(g, nodes.data(), &n));
+#if CUDART_VERSION >= 13000
+    CK(cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &ne));
+    std::vector<cudaGraphNode_t> from(ne), to(ne);
+    std::vector<cudaGraphEdgeData> data(ne);  // PDL edges carry edge data: reading them without it is refused
+    CK(cudaGraphGetEdges(g, from.data(), to.data(), data.data(), &ne));
+#else
+    CK(cudaGraphGetEdges(g, nullptr, nullptr, &ne));
+    std::vector<cudaGraphNode_t> from(ne), to(ne);
+    CK(cudaGraphGetEdges(g, from.data(), to.data(), &ne));
+#endif
+    std::size_t sinks = 0;
+    for (cudaGraphNode_t v : nodes) sinks += std::find(from.begin(), from.end(), v) == from.end() ? 1 : 0;
+    return sinks;
+}
+
 static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int reps, bool pdl) {
     constexpr int S = 3;
     std::mt19937 rng(777);
@@ -612,7 +633,7 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
     chain();
     CK(cudaStreamSynchronize(s));
     struct Arm {
-        std::size_t nodes = 0;
+        std::size_t nodes = 0, sinks = 0;
         std::uint64_t bytes = 0;
         double us = 0;
         std::vector<float> out;
@@ -626,6 +647,7 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
         CK(cudaStreamEndCapture(s, &g));
         arm[m].bytes = cc::nvfp4_take_readahead_bytes();
         CK(cudaGraphGetNodes(g, nullptr, &arm[m].nodes));
+        arm[m].sinks = graph_sinks(g);
         cudaGraphExec_t ge;
         CK(cudaGraphInstantiate(&ge, g, 0));
         for (const Set& t : sets)
@@ -684,8 +706,12 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
     const bool added = eligible ? arm[0].bytes == 0 && arm[1].bytes > 0 && arm[1].nodes == arm[0].nodes + (3 * S - 1)
                                 : arm[0].bytes == 0 && arm[1].bytes == 0 && arm[1].nodes == arm[0].nodes;
     expect(same, "read-ahead: graph outputs bitwise equal off vs on");
+    // STRIX_CUDA_READAHEAD_LANE (default on): the side nodes form one chain, so the graph ends in 2 sinks, not 1 + nodes.
+    if (eligible)
+        expect(arm[0].sinks == 1 && arm[1].sinks == 2, "read-ahead lane: one side branch (2 graph sinks with read-ahead, 1 without)");
     expect(added, eligible ? "read-ahead: one side node per GEMV after the first (on), none (off)"
                            : "read-ahead: no side node for consumers above the stream-bound rows");
+    std::printf("RA sinks off %zu on %zu\n", arm[0].sinks, arm[1].sinks);
     std::printf("RA rows %u win %llu us pdl %d: nodes off %zu on %zu, last head %.1f MB | bitwise %s | off %.2f us on %.2f us "
                 "per chain (%+.1f %%)\n",
                 rows, win_ns / 1000, pdl ? 1 : 0, arm[0].nodes, arm[1].nodes, arm[1].bytes / 1048576.0, same ? "yes" : "NO",

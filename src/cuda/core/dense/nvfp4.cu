@@ -491,10 +491,31 @@ bool readahead_on() {
     return on;
 }
 
-// Per (device, stream): the last GEMV node captured and its capture id.
+// Per (device, stream): the last GEMV node captured, the last read-ahead node of the same capture (lane) and its id.
 struct ReadaheadSite {
     unsigned long long capture = 0;
     cudaGraphNode_t gemv = nullptr;
+    cudaGraphNode_t lane = nullptr;
+};
+
+// STRIX_CUDA_READAHEAD_LANE: bitwise (prefetch-only nodes; no kernel, argument or stream-order change on the main chain);
+// default ON. Each read-ahead node also depends on the previous read-ahead node of the same capture, so a decode graph
+// carries one side branch instead of one leaf branch per GEMV (256 in the Qwen 27B step). RTX PRO 6000 (WDDM), nsys,
+// Qwen 27B NVFP4 raw decode: the graph's exit gap (last node -> next stream op) 79.9 -> 2.9 us; interleaved 3 x 3, ids
+// equal: 11.445..11.451 -> 11.359..11.373 ms/step. =0 restores one leaf branch per read-ahead node.
+inline constexpr ::strix::lever::Decl readahead_lane_lever{
+    .name = "cuda_readahead_lane", .env = "STRIX_CUDA_READAHEAD_LANE", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "prefetch-only graph topology; Qwen 27B decode ids equal, interleaved A/B"};
+bool readahead_lane_on() {
+    static const bool on = ::strix::lever::select(readahead_lane_lever, {}).on;
+    return on;
+}
+
+struct ReadaheadPoint {
+    cudaGraph_t graph = nullptr;
+    cudaGraphNode_t after = nullptr, lane = nullptr;
+    std::pair<int, cudaStream_t> key{};
+    unsigned long long capture = 0;
 };
 std::mutex readahead_mutex;
 std::map<std::pair<int, cudaStream_t>, ReadaheadSite> readahead_sites;
@@ -509,33 +530,39 @@ cudaError_t capture_info(cudaStream_t s, cudaStreamCaptureStatus* st, unsigned l
 }
 
 // Before a GEMV is captured: when the previous GEMV on this stream belongs to the same capture, add the read-ahead node
-// (depends on that GEMV only, nothing depends on it: a leaf of the graph, so the stream order is unchanged).
+// (depends on that GEMV and, with the lane lever, on the previous read-ahead node of the capture; nothing on the main
+// chain depends on it, so the stream order is unchanged).
 // Consumer rows: the rule's stream-bound tiles are RB 1..3 (rows <= 24, launch_by_rows). RB4 (rows 25..32) is bound by
 // its row work: no-model verify chain, RTX PRO 6000 at 528 W, bitwise 4/4: rows 24 -3.3 / -2.7 % with the side node,
 // rows 32 +2.1 / +1.6 % (tests/cuda_core/nvfp4_test.cu --readahead 24 / 32), so RB4 consumers get none
 // (kNvfp4ReadaheadMaxRows, cuda_core/nvfp4.hpp).
-cudaError_t readahead_graph(cudaStream_t s, cudaGraph_t* graph, cudaGraphNode_t* after, int* l2) {
+cudaError_t readahead_graph(cudaStream_t s, ReadaheadPoint* at, int* l2) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     unsigned long long id = 0;
     const cudaGraphNode_t* deps = nullptr;
     std::size_t ndeps = 0;
-    cudaError_t e = capture_info(s, &st, &id, graph, &deps, &ndeps);
+    cudaError_t e = capture_info(s, &st, &id, &at->graph, &deps, &ndeps);
     if (e != cudaSuccess || st != cudaStreamCaptureStatusActive) return e;
     int device = 0;
     if ((e = cudaGetDevice(&device)) != cudaSuccess) return e;
+    at->key = {device, s};
+    at->capture = id;
     {
         std::lock_guard<std::mutex> lock(readahead_mutex);
-        const auto it = readahead_sites.find({device, s});
-        if (it != readahead_sites.end() && it->second.capture == id) *after = it->second.gemv;
+        const auto it = readahead_sites.find(at->key);
+        if (it != readahead_sites.end() && it->second.capture == id) {
+            at->after = it->second.gemv;
+            if (readahead_lane_on()) at->lane = it->second.lane;
+        }
     }
-    if (*after == nullptr) return cudaSuccess;
+    if (at->after == nullptr) return cudaSuccess;
     if ((e = cudaDeviceGetAttribute(l2, cudaDevAttrL2CacheSize, device)) != cudaSuccess) return e;
     return cudaSuccess;
 }
 
 template <class Args>
-cudaError_t add_readahead_node(cudaGraph_t graph, cudaGraphNode_t after, void (*kernel)(Args), Args& a,
-                               unsigned long long pieces, unsigned long long bytes) {
+cudaError_t add_readahead_node(const ReadaheadPoint& at, void (*kernel)(Args), Args& a, unsigned long long pieces,
+                               unsigned long long bytes) {
     void* args[] = {&a};
     cudaKernelNodeParams p{};
     p.func = reinterpret_cast<void*>(kernel);
@@ -544,7 +571,13 @@ cudaError_t add_readahead_node(cudaGraph_t graph, cudaGraphNode_t after, void (*
     p.sharedMemBytes = 0;
     p.kernelParams = args;
     cudaGraphNode_t node = nullptr;
-    if (const auto e = cudaGraphAddKernelNode(&node, graph, &after, 1, &p); e != cudaSuccess) return e;
+    const cudaGraphNode_t deps[2] = {at.after, at.lane};
+    if (const auto e = cudaGraphAddKernelNode(&node, at.graph, deps, at.lane ? 2 : 1, &p); e != cudaSuccess) return e;
+    {
+        std::lock_guard<std::mutex> lock(readahead_mutex);
+        auto& site = readahead_sites[at.key];
+        if (site.capture == at.capture) site.lane = node;
+    }
     g_readahead_last.store(bytes);
     return cudaSuccess;
 }
@@ -553,11 +586,10 @@ static_assert(kNvfp4ReadaheadMaxRows == 24, "read-ahead row bound = the RB3 tile
 cudaError_t readahead_before(const Jobs& jobs, std::uint32_t in, std::uint32_t rows, int tiles_per_block,
                              std::uint32_t gx, std::uint32_t maxks, bool fused, cudaStream_t s) {
     if (!readahead_on() || !::strix::decode::readahead_rows_ok(rows, kNvfp4ReadaheadMaxRows)) return cudaSuccess;
-    cudaGraph_t graph = nullptr;
-    cudaGraphNode_t after = nullptr;
+    ReadaheadPoint at{};
     int l2 = 0;
-    const auto e = readahead_graph(s, &graph, &after, &l2);
-    if (e != cudaSuccess || after == nullptr) return e;
+    const auto e = readahead_graph(s, &at, &l2);
+    if (e != cudaSuccess || at.after == nullptr) return e;
     ReadaheadArgs a{};
     a.g.jobs = static_cast<unsigned>(jobs.n);
     a.g.chunks = in >> 7;
@@ -581,7 +613,7 @@ cudaError_t readahead_before(const Jobs& jobs, std::uint32_t in, std::uint32_t r
     if (a.pieces == 0) return cudaSuccess;
     unsigned long long bytes = 0;
     for (unsigned long long b = 0; b < lead; ++b) bytes += ::strix::decode::readahead_block_records(a.g, b) * kNvfp4RecordBytes;
-    return add_readahead_node(graph, after, fp4_readahead, a, a.pieces, bytes);
+    return add_readahead_node(at, fp4_readahead, a, a.pieces, bytes);
 }
 
 // After a GEMV kernel was captured: remember its node (the stream's single dependency right after the launch).
@@ -597,7 +629,9 @@ cudaError_t readahead_after(cudaStream_t s) {
     int device = 0;
     if ((e = cudaGetDevice(&device)) != cudaSuccess) return e;
     std::lock_guard<std::mutex> lock(readahead_mutex);
-    readahead_sites[{device, s}] = ReadaheadSite{id, ndeps == 1 ? deps[0] : nullptr};
+    auto& site = readahead_sites[{device, s}];
+    const cudaGraphNode_t lane = site.capture == id ? site.lane : nullptr;  // a new capture starts a new lane
+    site = ReadaheadSite{id, ndeps == 1 ? deps[0] : nullptr, lane};
     return cudaSuccess;
 }
 
@@ -657,11 +691,10 @@ cudaError_t rows_readahead_before(RowsReadahead a, unsigned gy, std::uint32_t ro
 #if !defined(STRIX_CUDA_NATIVE_NVFP4)
     if (!cuda::arch::current_device_at_least<9>()) return cudaSuccess;
 #endif
-    cudaGraph_t graph = nullptr;
-    cudaGraphNode_t after = nullptr;
+    ReadaheadPoint at{};
     int l2 = 0;
-    const auto status = readahead_graph(s, &graph, &after, &l2);
-    if (status != cudaSuccess || after == nullptr) return status;
+    const auto status = readahead_graph(s, &at, &l2);
+    if (status != cudaSuccess || at.after == nullptr) return status;
 
     constexpr unsigned record_bytes = Nvfp4 ? kNvfp4RecordBytes : 16 * Mxfp8Decoder::kChunk;
     unsigned long long total_bytes = 0;
@@ -684,7 +717,7 @@ cudaError_t rows_readahead_before(RowsReadahead a, unsigned gy, std::uint32_t ro
         if (bytes == budget) break;
     }
     if (bytes == 0) return cudaSuccess;
-    return add_readahead_node(graph, after, rows_readahead<Nvfp4>, a, a.pieces, bytes);
+    return add_readahead_node(at, rows_readahead<Nvfp4>, a, a.pieces, bytes);
 }
 
 using WorkspaceKey = std::pair<int, cudaStream_t>;
