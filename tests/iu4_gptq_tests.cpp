@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -211,10 +212,59 @@ void rotation_tests() {
     check(refused, "iu4r: K % 256 != 0 refused");
 }
 
+// cholesky_lower (blocked panels, rows split across threads) == the column-by-column loop, bit for bit: every entry is
+// the same sequential sum in the same order. Sizes around the 64-column panel and the 512-column chunk, odd thread counts.
+void cholesky_tests() {
+    namespace gq = strix::core::gptq;
+    const auto column_loop = [](std::vector<double>& a, std::size_t k) {
+        for (std::size_t j = 0; j < k; ++j) {
+            double d = a[j * k + j];
+            for (std::size_t p = 0; p < j; ++p) d -= a[j * k + p] * a[j * k + p];
+            const double l = std::sqrt(d);
+            a[j * k + j] = l;
+            for (std::size_t i = j + 1U; i < k; ++i) {
+                double s = a[i * k + j];
+                for (std::size_t p = 0; p < j; ++p) s -= a[i * k + p] * a[j * k + p];
+                a[i * k + j] = s / l;
+            }
+            for (std::size_t p = j + 1U; p < k; ++p) a[j * k + p] = 0.0;
+        }
+    };
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd;
+    for (const std::size_t k : {1U, 2U, 63U, 64U, 65U, 129U, 577U, 1100U}) {
+        const std::size_t rows = k + 5U;
+        std::vector<float> x(rows * k);
+        for (auto& v : x) v = nd(rng);
+        std::vector<double> h;
+        gq::accumulate_hessian(x.data(), rows, k, h);
+        for (std::size_t i = 0; i < k; ++i) {
+            h[i * k + i] += 0.25;
+            for (std::size_t j = i + 1U; j < k; ++j) h[i * k + j] = 3.5;  // the upper half is never read
+        }
+        auto ref = h;
+        column_loop(ref, k);
+        for (const unsigned threads : {1U, 3U, 8U}) {
+            auto got = h;
+            gq::cholesky_lower(got, k, threads);
+            check(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(double)) == 0, "cholesky_lower == column loop bitwise");
+        }
+    }
+    std::vector<double> indefinite{1.0, 0.0, 2.0, 1.0};  // [[1, 2], [2, 1]] (lower read)
+    bool refused = false;
+    try {
+        gq::cholesky_lower(indefinite, 2U, 4U);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    check(refused, "cholesky_lower refuses an indefinite matrix");
+}
+
 }  // namespace
 
 int main() {
     gptq_tests();
+    cholesky_tests();
     rotation_tests();
     null_tests();
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
