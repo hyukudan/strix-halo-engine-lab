@@ -10644,9 +10644,24 @@ if(STRIX_FAMILY_GLM5)
         add_executable(strix-glm5-host-cpu-tests tests/glm_host_cpu_tests.cpp)
         target_link_libraries(strix-glm5-host-cpu-tests PRIVATE strix_glm5_host)
         target_compile_options(strix-glm5-host-cpu-tests PRIVATE -ffp-contract=off -fno-fast-math)
+        # The declared-helper unit checks need no data and always run. The real-weight oracle cases come from
+        # tools/glm/export_host_case.py (model weights, not in the tree): set STRIX_GLM5_HOST_CASES_DIR to the exported
+        # directory to register them; without it that test is not registered (never a silent pass).
+        add_test(NAME strix-glm5-host-cpu-units COMMAND strix-glm5-host-cpu-tests --units-only)
+        set_tests_properties(strix-glm5-host-cpu-units PROPERTIES LABELS "cpu;glm" TIMEOUT 60)
+        set(STRIX_GLM5_HOST_CASES_DIR "" CACHE PATH "Exported GLM Tier A host cases (tools/glm/export_host_case.py)")
+        if(STRIX_GLM5_HOST_CASES_DIR)
+            if(NOT EXISTS "${STRIX_GLM5_HOST_CASES_DIR}/manifest.txt")
+                message(FATAL_ERROR "STRIX_GLM5_HOST_CASES_DIR has no manifest.txt: ${STRIX_GLM5_HOST_CASES_DIR}")
+            endif()
+            add_test(NAME strix-glm5-host-cpu-tests COMMAND strix-glm5-host-cpu-tests "${STRIX_GLM5_HOST_CASES_DIR}")
+            set_tests_properties(strix-glm5-host-cpu-tests PROPERTIES LABELS "cpu;glm;exactness" TIMEOUT 300)
+        endif()
         add_executable(strix-glm5-spec-cpu-tests tests/glm_spec_cpu_tests.cpp)
         target_link_libraries(strix-glm5-spec-cpu-tests PRIVATE strix_glm5_host strix_spec)
         target_compile_options(strix-glm5-spec-cpu-tests PRIVATE -ffp-contract=off -fno-fast-math)
+        add_test(NAME strix-glm5-spec-cpu-tests COMMAND strix-glm5-spec-cpu-tests)
+        set_tests_properties(strix-glm5-spec-cpu-tests PROPERTIES LABELS "cpu;glm;exactness" TIMEOUT 900)
         # load memory accounting (design notes): probe / admission / cost model / trace + watchdog / PackReader
         # streaming a synthetic multi-GiB pack (page cache and RSS bounded); host-only, Linux
         add_executable(strix-glm5-mem-cpu-tests tests/glm_mem_cpu_tests.cpp src/glm/engine/glm_mem.cpp src/glm/engine/glm_pack.cpp)
@@ -10654,6 +10669,11 @@ if(STRIX_FAMILY_GLM5)
         target_compile_features(strix-glm5-mem-cpu-tests PRIVATE cxx_std_20)
         target_link_libraries(strix-glm5-mem-cpu-tests PRIVATE Threads::Threads strix_deploy strix-weight)
         strix_target_warnings(strix-glm5-mem-cpu-tests)
+        if(UNIX)
+            # Writes a synthetic 4 GiB pack under the test's temporary directory (GLM_MEM_TEST_GIB overrides the size).
+            add_test(NAME strix-glm5-mem-cpu-tests COMMAND strix-glm5-mem-cpu-tests)
+            set_tests_properties(strix-glm5-mem-cpu-tests PROPERTIES LABELS "cpu;glm;memory" TIMEOUT 600 RUN_SERIAL TRUE)
+        endif()
         # PackReader input validation: malformed model directories (shard names, data_offsets, header length, element
         # sizes, read ranges) are refused with an error; a valid pack reads as before (host-only, Linux)
         if(UNIX)

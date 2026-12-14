@@ -2,7 +2,7 @@
 // tools/glm/export_host_case.py (mHC L3, KDA L4 rank 0 x 12 steps, MLA + indexer L3 rank 0 x 9 tokens, router L3),
 // plus unit checks of the declared helpers (ordered keys, top-k ties, rollback truncation).
 // Not a bitwise gate: fp32 host vs float64 oracle, max relative error per block must stay <= 2e-4.
-// usage: glm_host_cpu_tests CASES_DIR
+// usage: glm_host_cpu_tests CASES_DIR | --units-only (the declared-helper unit checks, no exported cases needed)
 #include "glm/host/glm_host.hpp"
 
 #include <cmath>
@@ -156,10 +156,14 @@ void moe_case(const std::string& root) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s CASES_DIR\n", argv[0]);
+        std::fprintf(stderr, "usage: %s CASES_DIR | --units-only\n", argv[0]);
         return 2;
     }
     units();
+    if (std::string(argv[1]) == "--units-only") {
+        std::printf("units only (no real-weight cases): failures: %d\n", failures);
+        return failures ? 1 : 0;
+    }
     hc_case(argv[1]);
     kda_case(argv[1]);
     mla_case(argv[1]);

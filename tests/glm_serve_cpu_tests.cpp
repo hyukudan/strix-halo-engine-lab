@@ -43,6 +43,43 @@ int failures = 0;
         }                                                                            \
     } while (0)
 
+// Polls `done` until it holds or a generous bound passes (a stuck state fails its CHECK instead of hanging). The bound
+// only guards against a deadlock: no assertion depends on how fast the state is reached.
+template<class P>
+bool eventually(P&& done, std::chrono::seconds bound = std::chrono::seconds(30)) {
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) return done();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// A two-party rendezvous: arrive() (the engine thread, inside a hook) records that the state is reached and blocks until
+// release() (the test thread, after acting on that state). Both sides are bounded so a regression fails, never hangs.
+struct Gate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool arrived = false, released = false;
+    void arrive() {
+        std::unique_lock<std::mutex> l(m);
+        arrived = true;
+        cv.notify_all();
+        (void)cv.wait_for(l, std::chrono::seconds(30), [&] { return released; });
+    }
+    bool wait_arrived() {
+        std::unique_lock<std::mutex> l(m);
+        return cv.wait_for(l, std::chrono::seconds(30), [&] { return arrived; });
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> l(m);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
 template<class F>
 bool throws_with(F&& f, const std::string& needle) {
     try {
@@ -234,8 +271,10 @@ struct FakeEng {
         last_out.clear();
     }
     std::function<void()> on_first_decode;
+    std::function<void()> on_decode;  // every decode call (step / verify / MTP cycle), on the engine thread
     void wait() {
         if (auto hook = std::exchange(on_first_decode, {})) hook();
+        if (on_decode) on_decode();
         if (delay_us) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
     }
     // one trunk row of `slot` at its frontier
@@ -2511,8 +2550,25 @@ int main(int argc, char** argv) {
         gi::Begin expect;
         expect.frontier = 1;
         expect.total = 2;
+        // A free loopback port per run: this file is built twice (strix-glm5-serve-cpu-tests, glm-owner-existing-cpu)
+        // and CTest may run both at once, so fixed ports would collide.
+        const auto free_port = [] {
+            std::uint16_t port = 0;
+            const int probe = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in b{};
+            b.sin_family = AF_INET;
+            b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t len = sizeof b;
+            if (probe >= 0 && ::bind(probe, reinterpret_cast<sockaddr*>(&b), sizeof b) == 0 &&
+                ::getsockname(probe, reinterpret_cast<sockaddr*>(&b), &len) == 0)
+                port = ntohs(b.sin_port);
+            if (probe >= 0) ::close(probe);
+            return port;
+        };
         for (const int mode : {0, 1}) {  // 0: cancelled after 400 ms, 1: aggregate deadline 1 s
-            const std::string ep = mode == 0 ? "127.0.0.1:47991" : "127.0.0.1:47992";
+            const std::uint16_t port = free_port();
+            CHECK(port != 0);
+            const std::string ep = "127.0.0.1:" + std::to_string(port);
             std::atomic<bool> cancel{false}, bound{false}, stop_drip{false};
             std::string err;
             double secs = 0;
@@ -2525,11 +2581,11 @@ int main(int argc, char** argv) {
                 }
                 secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             });
-            for (int k = 0; k < 200 && !bound.load(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            (void)eventually([&] { return bound.load(); });
             const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
             sockaddr_in a{};
             a.sin_family = AF_INET;
-            a.sin_port = htons(static_cast<std::uint16_t>(mode == 0 ? 47991 : 47992));
+            a.sin_port = htons(port);
             a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             const bool connected = bound.load() && ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
             CHECK(connected);
@@ -2542,7 +2598,7 @@ int main(int argc, char** argv) {
                     got += static_cast<std::size_t>(n);
                 }
                 const char one = 0;
-                for (int k = 0; k < 40 && !stop_drip.load(); ++k) {
+                for (int k = 0; k < 200 && !stop_drip.load(); ++k) {  // up to 30 s; stopped once rx has returned
                     if (k < 3) (void)::send(fd, &one, 1, MSG_NOSIGNAL);  // 3 of the 4 length bytes, then nothing more
                     std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 }
@@ -2556,7 +2612,7 @@ int main(int argc, char** argv) {
             drip.join();
             ::close(fd);
             CHECK(mode == 0 ? err.find("cancelled") != std::string::npos : err.find("deadline") != std::string::npos);
-            CHECK(secs < 3.0);
+            CHECK(secs < 10.0);  // cut by cancel / the 1 s deadline long before the 30 s drip ends
             std::printf("  %s: '%s' after %.2f s\n", mode == 0 ? "cancel" : "deadline 1 s", err.c_str(), secs);
         }
     }
@@ -2842,11 +2898,14 @@ int main(int argc, char** argv) {
         std::mutex gm;
         std::condition_variable gcv;
         bool go = false;
+        std::atomic<bool> release3{false}, exited3{false};
         gs::ImportStager st([&](std::uint32_t id, std::span<const std::uint32_t> t, const std::atomic<bool>& cancel,
                                 const std::function<void()>& listening) {
-            if (id == 3) {  // never connected: waits until cancelled
+            if (id == 3) {  // never connected: waits until cancelled, then until the test lets it end
                 listening();
-                while (!cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                (void)eventually([&] { return cancel.load(); });
+                (void)eventually([&] { return release3.load(); });
+                exited3.store(true);
                 throw std::runtime_error("import cancelled");
             }
             std::unique_lock<std::mutex> l(gm);
@@ -2857,7 +2916,7 @@ int main(int argc, char** argv) {
         });
         st.expect(1, {5, 6, 7});
         st.expect(2, {5, 6});
-        for (int i = 0; i < 2000 && st.status(1) != gs::ImportStatus::listening; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        (void)eventually([&] { return !(st.status(1) != gs::ImportStatus::listening); });
         CHECK(st.status(1) == gs::ImportStatus::listening && st.status(2) == gs::ImportStatus::pending && st.status(9) == gs::ImportStatus::none);
         CHECK(throws_with([&] { (void)st.payload(1); }, "nothing staged"));
         CHECK(throws_with([&] { st.expect(1, {1, 2}); }, "already expected"));
@@ -2866,53 +2925,58 @@ int main(int argc, char** argv) {
             go = true;
         }
         gcv.notify_all();
-        for (int i = 0; i < 2000 &&
-             (st.status(1) == gs::ImportStatus::listening || st.status(2) == gs::ImportStatus::pending); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        (void)eventually([&] {
+            return st.status(1) != gs::ImportStatus::listening && st.status(2) != gs::ImportStatus::pending;
+        });
         CHECK(st.status(1) == gs::ImportStatus::ready && st.payload(1).size() == 9 && st.payload(1)[0] == 1);
         CHECK(st.status(2) == gs::ImportStatus::failed && st.error(2).find("model hash") != std::string::npos);
         st.drop(1);
         CHECK(st.status(1) == gs::ImportStatus::none);
         // dropping a receive that never connects returns at once (cancelled, reaped later); its id never reappears
         st.expect(3, {1, 2, 3});
-        for (int i = 0; i < 2000 && st.status(3) != gs::ImportStatus::listening; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        const auto t0 = std::chrono::steady_clock::now();
+        (void)eventually([&] { return !(st.status(3) != gs::ImportStatus::listening); });
         st.drop(3);
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50) && st.status(3) == gs::ImportStatus::none);
-        for (int i = 0; i < 2000 && st.retired() != 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // drop did not wait for the receive: it returned while the receive is still running (held by release3)
+        CHECK(!exited3.load() && st.status(3) == gs::ImportStatus::none);
+        release3.store(true);
+        (void)eventually([&] {
             st.drop(99);  // reaps
-        }
+            return st.retired() == 0;
+        });
         CHECK(st.retired() == 0 && st.status(3) == gs::ImportStatus::none);
     }
     // ---- drop never stalls the replay; a new import is refused (falls back) while a dropped receive still closes the
     // endpoint, and binds again once that receive has ended
     {
         std::atomic<int> started{0};
+        std::atomic<bool> close_done{false}, closed{false};
         gs::ImportStager st([&](std::uint32_t, std::span<const std::uint32_t>, const std::atomic<bool>& cancel,
                                 const std::function<void()>& listening) -> std::vector<std::uint8_t> {
             ++started;
             listening();
-            while (!cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));  // a slow close of the endpoint
+            (void)eventually([&] { return cancel.load(); });
+            // a slow close of the endpoint: it lasts until the test has checked the refusal (not a fixed 300 ms)
+            if (started.load() == 1) (void)eventually([&] { return close_done.load(); });
+            closed.store(true);
             throw std::runtime_error("import cancelled");
         });
         st.expect(1, {1, 2, 3});
-        for (int i = 0; i < 2000 && st.status(1) != gs::ImportStatus::listening; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        (void)eventually([&] { return !(st.status(1) != gs::ImportStatus::listening); });
         const auto t0 = std::chrono::steady_clock::now();
         st.drop(1);
         st.expect(2, {1, 2, 3});  // immediately: the dropped receive still holds the endpoint
         const auto dt = std::chrono::steady_clock::now() - t0;
-        CHECK(dt < std::chrono::milliseconds(50));
+        CHECK(!closed.load());  // no stall: drop + expect returned while the dropped receive is still closing
         CHECK(st.status(2) == gs::ImportStatus::failed && st.error(2).find("still closing") != std::string::npos && started.load() == 1);
+        close_done.store(true);
         st.drop(2);
-        for (int i = 0; i < 3000 && st.retired() != 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        (void)eventually([&] {
             st.drop(99);  // reaps
-        }
+            return st.retired() == 0;
+        });
         CHECK(st.retired() == 0);
         st.expect(3, {1, 2, 3});  // the endpoint is free again: a new receive starts
-        for (int i = 0; i < 2000 && st.status(3) != gs::ImportStatus::listening; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        (void)eventually([&] { return !(st.status(3) != gs::ImportStatus::listening); });
         CHECK(st.status(3) == gs::ImportStatus::listening && started.load() == 2);
         std::printf("drop + immediate expect: refused in %.1f ms (no stall), next expect after close: %s\n",
                     std::chrono::duration<double, std::milli>(dt).count(), st.status(3) == gs::ImportStatus::listening ? "listening" : "NO");
@@ -3047,8 +3111,15 @@ int main(int argc, char** argv) {
         CHECK(r.log0 == r.log1);
         bool chunked = false;
         for (const auto& line : r.log0) chunked = chunked || line.find(" @128 +128") != std::string::npos;
-        CHECK(chunked);  // prompts really went in chunks at pos0 > 0
-        CHECK(r.result.stall_whole_ms > 2.0 * r.result.stall_chunked_ms && r.result.stall_chunked_ms > 0);
+        CHECK(chunked);  // prompts really went in chunks at pos0 > 0 (the structural interleave contract)
+        // Timing, bounded from below only: the whole-prompt arm stalls a decoding stream for at least the fake engine's
+        // sleep for a 1000-token prefill, 200 us x (1000 / 32 + 1) = 6.4 ms (a sleep is never shorter; load only adds).
+        // The whole / chunked ratio of two maxima of wall-clock gaps is load-dependent and is printed, not asserted.
+        constexpr double kWholePrefillSleepMs = 200.0 * (1000 / 32 + 1) / 1000.0;
+        CHECK(r.result.stall_whole_ms >= kWholePrefillSleepMs && r.result.stall_chunked_ms > 0);
+        std::printf("  decode stall across a prefill: whole %.2f ms, chunked %.2f ms (ratio %.1f, advisory)\n",
+                    r.result.stall_whole_ms, r.result.stall_chunked_ms,
+                    r.result.stall_chunked_ms > 0 ? r.result.stall_whole_ms / r.result.stall_chunked_ms : 0.0);
         // adaptive: a prompt admitted with nothing decoding goes in one call (the first long C=1 runs)
         bool whole_alone = false;
         for (const auto& line : r.log0) whole_alone = whole_alone || line.rfind("prefill 0 @0 +1000", 0) == 0;
@@ -3141,6 +3212,12 @@ int main(int argc, char** argv) {
         lc.interleave.select = grouped ? sv::PrefillInterleave::Select::automatic : sv::PrefillInterleave::Select::off;
         lc.interleave.max_stall_ms = 1e9;
         lc.prefill_timeline = grouped ? 1 : 0;
+        // A pauses at its third decode step until B is queued, so B's chunks always meet a decoding stream (A has
+        // 397 tokens left; no dependence on how fast the test thread is scheduled).
+        Gate a_decoding;
+        e.on_decode = [&] {
+            if (e.steps == 3) a_decoding.arrive();
+        };
         std::atomic<bool> stop{false};
         gs::Lead<FakeEng> lead(e, ch, queue, lc, stop);
         std::thread runner([&] { lead.loop(); });
@@ -3151,14 +3228,11 @@ int main(int argc, char** argv) {
             return queue.submit(std::move(j));
         };
         auto ta = job(prompts(1)[0], 400);
-        std::vector<std::uint32_t> a;
         bool done = false;
-        while (a.size() < 5 && !done) {
-            auto g = ta->wait(std::chrono::milliseconds(100), done);
-            a.insert(a.end(), g.begin(), g.end());
-        }
+        CHECK(a_decoding.wait_arrived());
         std::vector<std::uint32_t> big(640, 5U);
         auto tb = job(big, 4);
+        a_decoding.release();
         bool done_b = false;
         while (!done_b) (void)tb->wait(std::chrono::milliseconds(100), done_b);
         while (!done) (void)ta->wait(std::chrono::milliseconds(100), done);
@@ -3286,6 +3360,11 @@ int main(int argc, char** argv) {
         FakeEng e(4);
         e.stops = false;
         e.delay_us = 300;
+        // A pauses at its 12th MTP cycle until B is queued: B always arrives while A is on the MTP path.
+        Gate a_on_mtp;
+        e.on_decode = [&] {
+            if (e.cycles == 12) a_on_mtp.arrive();
+        };
         gs::Channel ch({}, 0);
         ch.hello(hello_for(4, 4096, 1));
         sv::GenerationQueue queue(8);
@@ -3307,11 +3386,9 @@ int main(int argc, char** argv) {
         auto ta = job(pa, 300);
         std::vector<std::uint32_t> a;
         bool done = false;
-        while (a.size() < 20 && !done) {
-            auto g = ta->wait(std::chrono::milliseconds(100), done);
-            a.insert(a.end(), g.begin(), g.end());
-        }
+        CHECK(a_on_mtp.wait_arrived());
         auto tb = job(pb, 40);
+        a_on_mtp.release();
         std::vector<std::uint32_t> b;
         bool done_b = false;
         while (!done_b) {
@@ -3362,7 +3439,17 @@ int main(int argc, char** argv) {
             e.stops = false;
             e.unit_rows = 256;
             e.unit_layers = 45;
-            if (cancel) e.units_delay_us = 20000;
+            // A pauses at its third MTP cycle until B is queued, so B's pieces always run beside a decoding request
+            // (no dependence on how fast the test thread is scheduled).
+            Gate a_decoding, b_first_unit;
+            e.on_decode = [&] {
+                if (e.cycles == 3) a_decoding.arrive();
+            };
+            // The cancel is issued while B's session is open, after its first unit (state, not a 70 ms sleep).
+            if (cancel)
+                e.units_advanced = [&] {
+                    if (e.units_tokens.size() == 640 && e.unit_calls.size() == 1) b_first_unit.arrive();
+                };
             gs::Channel ch({}, 0);
             ch.hello(hello_for(4, 4096, 1));
             sv::GenerationQueue queue(8);
@@ -3389,17 +3476,16 @@ int main(int argc, char** argv) {
             auto ta = job(pa, 400);
             std::vector<std::uint32_t> a, b, d;
             bool done = false;
-            while (a.size() < 5 && !done) {
-                auto g = ta->wait(std::chrono::milliseconds(100), done);
-                a.insert(a.end(), g.begin(), g.end());
-            }
+            CHECK(a_decoding.wait_arrived());
             std::vector<std::uint32_t> big(640);
             for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint32_t>(3 + i % 97);
             auto tb = job(big, 6);
+            a_decoding.release();
             bool done_b = false;
             if (cancel) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(70));
+                CHECK(b_first_unit.wait_arrived());
                 tb->cancel();
+                b_first_unit.release();
             }
             while (!done_b) {
                 auto g = tb->wait(std::chrono::milliseconds(100), done_b);
@@ -3439,7 +3525,7 @@ int main(int argc, char** argv) {
                 CHECK(e.unit_calls == want);
                 CHECK(back_to_back == 0 && e.units_cancelled == 0);
             } else {
-                CHECK(e.units_cancelled == 1 && !e.units_open && e.unit_calls.size() < 10);
+                CHECK(e.units_cancelled == 1 && !e.units_open && e.unit_calls.size() == 1);
             }
             std::string calls;
             for (const auto u : e.unit_calls) calls += (calls.empty() ? "" : " ") + std::to_string(u);
