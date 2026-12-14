@@ -81,6 +81,9 @@ std::uint64_t fnv(const std::vector<float>& v) {
     return h;
 }
 
+// While non-null, every Dev allocation adds its bytes here (DeviceForward::step_scratch_bytes: the window-sized buffers).
+std::uint64_t* dev_tally = nullptr;
+
 template <typename T>
 struct Dev {
     T* p = nullptr;
@@ -88,6 +91,7 @@ struct Dev {
     Dev() = default;
     explicit Dev(std::size_t count) : n(count) {
         check(hipMalloc(reinterpret_cast<void**>(&p), std::max<std::size_t>(count, 1) * sizeof(T)), "hipMalloc");
+        if (dev_tally != nullptr) *dev_tally += std::max<std::size_t>(count, 1) * sizeof(T);
     }
     ~Dev() {
         if (p != nullptr) (void)hipFree(p);
@@ -229,12 +233,12 @@ struct DirectLoader : strix::core::HipRangeWeightLoader {
 
 // FNV of the live window of a ring (slot = position % capacity): positions max(0, T - window) .. T - 1 in order (older
 // slots are never read again, and a prefill on the exact cone does not write them).
-std::uint64_t ring_window_hash(const std::uint8_t* ring, std::uint32_t positions) {
+std::uint64_t ring_window_hash(const std::uint8_t* ring, std::uint32_t capacity, std::uint32_t positions) {
     namespace attn = ds41::attn;
     std::uint64_t h = 14695981039346656037ULL;
     const std::uint32_t first = positions > attn::kWindow ? positions - attn::kWindow : 0U;
     for (std::uint32_t p = first; p < positions; ++p) {
-        const std::uint8_t* e = ring + std::size_t{p % AttentionHost::ring_capacity} * attn::kWindowEntryBytes;
+        const std::uint8_t* e = ring + std::size_t{p % capacity} * attn::kWindowEntryBytes;
         for (std::uint32_t i = 0; i < attn::kWindowEntryBytes; ++i) h = (h ^ e[i]) * 1099511628211ULL;
     }
     return h;
@@ -277,7 +281,7 @@ struct DeviceForward::Impl {
     // trellis LM head (ds41-trellis-k5-v1:head): the vocabulary slices this process computes (world 2: its own; world 1:
     // both, so one process gives the two ranks' bits) and their prepared row slices of the pack's head
     std::vector<std::pair<ds41::VocabSlice, const ds41::TrellisSite*>> trellis_head;
-    // STRIX_DS41_TRELLIS_HEADOUT: a step of R > 1 rows writes the head to head_rows ([slice k][max_window_rows][count],
+    // STRIX_DS41_TRELLIS_HEADOUT: a step of R > 1 rows writes the head to head_rows ([slice k][W][count],
     // contiguous rows, so the library writes in place and R5..7 go as 8 rows) instead of logits; R1 writes logits in place.
     // head_rows_valid: the last head step went to head_rows (argmax and device_logits_rows read it from there).
     bool headout = false, head_rows_valid = false;
@@ -304,6 +308,11 @@ struct DeviceForward::Impl {
     std::vector<std::uint32_t> history;  // tokens of positions [0, position) (export_state)
     hipStream_t stream = nullptr;
     std::uint32_t position = 0;
+    // The widest window (DeviceForwardOptions::window_rows; every window-sized buffer's row count) and the entries of
+    // every window ring (kWindow + W: a window's writes never reach a slot one of its rows still reads).
+    std::uint32_t W = DeviceForward::max_window_rows;
+    std::uint32_t ring_capacity = AttentionHost::ring_capacity;
+    std::uint64_t scratch_bytes = 0;  // DeviceForward::step_scratch_bytes
     // attention piece state (device): per-layer rings, the KV sources' caches and ratio-2 carries (ping-pong),
     // the candidate pool and each index source's selection
     std::array<ds41::attn::LayerAttention, 40> roles{};
@@ -512,6 +521,14 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
+    if (options.window_rows != 0U && (options.window_rows < max_window_rows || options.window_rows > max_verify_rows))
+        throw std::invalid_argument("deepseek41 device forward: window_rows 0 (= " + std::to_string(max_window_rows) + ") or " +
+                                    std::to_string(max_window_rows) + ".." + std::to_string(max_verify_rows));
+    m.W = options.window_rows == 0U ? max_window_rows : options.window_rows;
+    static_assert(AttentionHost::ring_capacity == ds41::attn::kWindow + max_window_rows, "the default ring is the 8-row window's");
+    m.ring_capacity = ds41::attn::kWindow + m.W;
+    if (m.W != max_window_rows && options.first_layer != 0U)
+        throw std::invalid_argument("deepseek41 device forward: a pipeline TAIL keeps window_rows 0 (its boundary carries at most 8 rows)");
     if (options.world != 1U && !m.distributed())
         throw std::invalid_argument("deepseek41 device forward: world must be 1 or the declared TP width");
     if (m.distributed() && (!options.communicator || options.rank >= options.world ||
@@ -803,7 +820,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
             }
         }
-        m.trellis->reserve(m.stream, max_window_rows);
+        m.trellis->reserve(m.stream, m.W);
         if (const int mode = ds41::trellis_oa_group_mode(); mode != 0)  // default on (=0: the per-group calls below)
             for (const auto& ta : m.trellis_attn)
                 if (!ta.o_a.empty()) {
@@ -822,7 +839,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             ++shared_layers;
             if (const auto* d = m.trellis_site(s.weights[2])) downs.push_back(d);
         }
-        ds41::trellis_shared_down_fused_admit(downs, shared_layers, m.shexp_tp, 8U);
+        ds41::trellis_shared_down_fused_admit(downs, shared_layers, m.shexp_tp, m.W);
     }
     if (options.trellis_shexp_tp && !m.shexp_tp)
         throw std::invalid_argument("deepseek41 device forward: STRIX_DS41_SHEXP_TP=1 needs STRIX_DS41_TRELLIS with the shexp class");
@@ -844,17 +861,26 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     namespace attn = ds41::attn;
     m.roles = attn::released_plan();  // the host forward's AttentionHost checks these roles against the model
     std::uint32_t max_count = 1, source_ratio = 0;
-    constexpr std::size_t W = max_window_rows;  // every activation buffer holds a verify window
+    const std::size_t W = m.W;  // every activation buffer holds a verify window
+    dev_tally = &m.scratch_bytes;  // the window-sized buffers from here to the shared routes (the caches are not)
+    struct TallyOff {
+        TallyOff() = default;
+        TallyOff(const TallyOff&) = delete;
+        TallyOff& operator=(const TallyOff&) = delete;
+        ~TallyOff() { dev_tally = nullptr; }
+    } tally_off;
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
         Impl::LayerState L;
-        L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
+        L.ring = Dev<std::uint8_t>(std::size_t{m.ring_capacity} * attn::kWindowEntryBytes);
         check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
         if (r.owns_kv) {
             const std::size_t entries = options.max_positions / r.ratio + 1U;
             max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
+            dev_tally = nullptr;
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
+            dev_tally = &m.scratch_bytes;
             check(hipMemsetAsync(L.kv_cache.p, 0, L.kv_cache.n, m.stream), "kv cache");
             check(hipMemsetAsync(L.idx_cache.p, 0, L.idx_cache.n, m.stream), "index cache");
             L.ckv = Dev<float>(W * attn::kHeadDim);
@@ -888,9 +914,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         const std::uint64_t gs = row_bytes(ds41::WeightFormat::iq2_xxs, c.hidden_size) * c.moe_intermediate_size;
         const std::uint64_t ds = row_bytes(ds41::WeightFormat::q2_k, c.moe_intermediate_size) * c.hidden_size;
         const std::uint64_t k = c.num_experts_per_tok;
+        dev_tally = nullptr;  // expert slots: not window-sized
         m.slot_gate = Dev<std::uint8_t>(k * gs);
         m.slot_up = Dev<std::uint8_t>(k * gs);
         m.slot_down = Dev<std::uint8_t>(k * ds);
+        dev_tally = &m.scratch_bytes;
         check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.slot_pinned), k * (2U * gs + ds), hipHostMallocDefault), "expert staging");
     }
     m.index_qprep = Dev<std::uint8_t>(std::size_t{W} * attn::hip::kIdxPrepBytes);
@@ -960,7 +988,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.route_w = Dev<float>(W * K);
     m.ids = Dev<std::uint32_t>(W * K);
     if (options.op_timing) {
-        m.op_ids = Dev<std::uint32_t>(std::size_t{options.layers} * max_window_rows * K);
+        m.op_ids = Dev<std::uint32_t>(std::size_t{options.layers} * W * K);
         check(hipMemset(m.op_ids.p, 0xff, m.op_ids.n * 4U), "op timing ids");
     }
     if (const int level = ds41::StepTrace::env_level(); level != 0) m.trace = std::make_unique<ds41::StepTrace>(level, options.rank);
@@ -1045,6 +1073,10 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     for (std::uint32_t r = 1; r <= W; ++r)  // the shared expert as expert 0 of a one-expert window of r rows
         m.shared_routes.emplace(r, std::make_unique<DeviceRoutes>(ds41::build_window_routes(std::vector<std::uint32_t>(r, 0U), r, 1U, 1U), m.stream));
+    dev_tally = nullptr;
+    if (m.W != max_window_rows)
+        std::fprintf(stderr, "deepseek41 device forward: window rows %u, ring %u entries, window-sized buffers %.2f MiB\n", m.W, m.ring_capacity,
+                     static_cast<double>(m.scratch_bytes) / 1048576.0);
     check(hipStreamSynchronize(m.stream), "setup");
     load_seconds_ = seconds_since(t_load);
 }
@@ -1068,10 +1100,13 @@ DeviceForward::~DeviceForward() {
 }
 
 const float* DeviceForward::device_logits() const noexcept { return impl_->logits.p; }
+std::uint32_t DeviceForward::window_rows() const noexcept { return impl_->W; }
+std::uint32_t DeviceForward::ring_capacity() const noexcept { return impl_->ring_capacity; }
+std::uint64_t DeviceForward::step_scratch_bytes() const noexcept { return impl_->scratch_bytes; }
 std::pair<const float*, std::size_t> DeviceForward::Impl::logits_rows(std::uint32_t slice_first, std::uint32_t vocab) const {
     // strix/ds41_head_rows.hpp: the one placement rule of both forwards.
     const auto at = ds41::head_rows_at(head_row_slices(), [this](std::size_t k) { return head_row_slice(k); },
-                                       head_rows_valid, slice_first, vocab, max_window_rows);
+                                       head_rows_valid, slice_first, vocab, W);
     return {(at.in_head_rows ? head_rows.p : logits.p) + at.offset, at.pitch};
 }
 DeviceForward::LogitsRows DeviceForward::device_logits_rows(std::uint32_t first) const {
@@ -1127,7 +1162,7 @@ std::vector<std::pair<std::string, std::uint64_t>> DeviceForward::state_hashes()
         const auto& L = m.attn[l];
         const std::string at = "@" + std::to_string(l);
         const auto ring = download(L.ring.p, L.ring.n, m.stream);
-        out.emplace_back("ring" + at, ring_window_hash(ring.data(), m.position));
+        out.emplace_back("ring" + at, ring_window_hash(ring.data(), m.ring_capacity, m.position));
         if (r.owns_kv) {
             const std::size_t entries = m.position / r.ratio;
             const auto kv = download(L.kv_cache.p, entries * attn::kKvEntryBytes, m.stream);
@@ -1175,6 +1210,7 @@ AttentionState DeviceForward::export_state() const {
         S.owns_index = r.owns_index;
         S.ratio = r.ratio;
         S.ring = download(L.ring.p, L.ring.n, m.stream);
+        if (m.ring_capacity != AttentionHost::ring_capacity) S.ring = reslot_window_ring(S.ring, m.ring_capacity, AttentionHost::ring_capacity, m.position);
         if (r.owns_kv) {
             const std::size_t entries = m.position / r.ratio;
             S.kv = download(L.kv_cache.p, entries * attn::kKvEntryBytes, m.stream);
@@ -1207,6 +1243,7 @@ void DeviceForward::import_state(const AttentionState& s) {
     if (s.position == 0U) fail("an empty state (start a fresh forward instead)");
     hipStream_t st = m.stream;
     std::vector<std::uint32_t> counts(m.options.layers, 0U);  // host sources of the top-k counts, alive until the sync
+    std::vector<std::vector<std::uint8_t>> rings(m.options.layers);  // re-slotted rings (window_rows above the default), alive until the sync
     for (const auto& src : m.cut.kv_sources) {  // TAIL: the mirrored caches of the KV sources before first
         if (m.first == 0U) break;
         const auto& r = m.roles[src.layer];
@@ -1225,8 +1262,11 @@ void DeviceForward::import_state(const AttentionState& s) {
         auto& L = m.attn[l];
         const auto& S = s.layers[l];
         if (S.owns_kv != r.owns_kv || S.owns_index != r.owns_index || (r.owns_kv && S.ratio != r.ratio)) fail("layer " + std::to_string(l) + " roles differ");
-        if (S.ring.size() != L.ring.n) fail("ring size of layer " + std::to_string(l));
-        check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
+        if (S.ring.size() != std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes) fail("ring size of layer " + std::to_string(l));
+        if (m.ring_capacity != AttentionHost::ring_capacity) {  // the state's slots (position % ring_capacity) into this forward's
+            rings[l] = reslot_window_ring(S.ring, AttentionHost::ring_capacity, m.ring_capacity, s.position);
+            check(hipMemcpyAsync(L.ring.p, rings[l].data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
+        } else check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
         if (r.owns_kv) {
             const std::size_t entries = s.position / r.ratio;
             if (S.kv.size() != entries * attn::kKvEntryBytes || S.idx_keys.size() != entries * attn::kIdxEntryBytes) fail("cache size of layer " + std::to_string(l));
@@ -1362,7 +1402,7 @@ std::vector<float> DeviceForward::window_logits() {
     if (m.head_rows_valid)  // trellis head with HEADOUT at R > 1: this process's slices are in head_rows ([slice][row][count])
         for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
             const auto& sl = m.head_row_slice(k);
-            const auto rows = download(m.head_rows.p + k * max_window_rows * sl.count, std::size_t{R} * sl.count, m.stream);
+            const auto rows = download(m.head_rows.p + k * m.W * sl.count, std::size_t{R} * sl.count, m.stream);
             for (std::uint32_t r = 0; r < R; ++r)
                 std::copy_n(rows.data() + std::size_t{r} * sl.count, sl.count, all.data() + std::size_t{r} * V + sl.first);
         }
@@ -1480,7 +1520,7 @@ void DeviceForward::collect_op_timing(const std::vector<double>& exchange) {
     auto& m = *impl_;
     const auto& c = m.model.config;
     const std::uint32_t R = m.rows, K = c.num_experts_per_tok;
-    const auto ids = download(m.op_ids.p, std::size_t{m.options.layers} * max_window_rows * K, m.stream);
+    const auto ids = download(m.op_ids.p, std::size_t{m.options.layers} * m.W * K, m.stream);
     const bool tp = m.distributed() && m.options.tp_attention;
     const std::uint32_t per_rank = m.expert_end - m.expert_first;
     op_timing_.assign(exchange.size(), OpTiming{});
@@ -1498,7 +1538,7 @@ void DeviceForward::collect_op_timing(const std::vector<double>& exchange) {
         if (s.op == Op::routed_experts && s.layer >= 0) {
             std::vector<bool> seen(per_rank, false);
             for (std::uint32_t k = 0; k < R * K; ++k) {
-                const auto e = ids[(std::size_t{static_cast<std::uint32_t>(s.layer)} * max_window_rows * K) + k];
+                const auto e = ids[(std::size_t{static_cast<std::uint32_t>(s.layer)} * m.W * K) + k];
                 if (e >= m.expert_first && e < m.expert_end && !seen[e - m.expert_first]) {
                     seen[e - m.expert_first] = true;
                     ++used;
@@ -1543,12 +1583,12 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     auto& m = *impl_;
     const auto& c = m.model.config;
     const auto R = static_cast<std::uint32_t>(window.size());
-    if (R == 0U || R > max_window_rows) throw std::invalid_argument("deepseek41 device forward: a step has 1..8 rows");
+    if (R == 0U || R > m.W) throw std::invalid_argument("deepseek41 device forward: a step has 1.." + std::to_string(m.W) + " rows");
     for (const auto t : window)
         if (t >= c.vocab_size) throw std::invalid_argument("deepseek41 device forward: token outside the vocabulary");
     if (m.position + R > m.options.max_positions) throw std::out_of_range("deepseek41 device forward: context full");
     const std::uint32_t H = c.hidden_size, hc = c.hc_mult, K = c.num_experts_per_tok, I = c.moe_intermediate_size;
-    const std::uint32_t V = c.vocab_size, W = max_window_rows;
+    const std::uint32_t V = c.vocab_size, W = m.W;
     const std::uint32_t position = m.position;  // of row 0
     const bool hashing = m.options.op_hashes && R == 1U;
     m.rows = R;
@@ -2432,7 +2472,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             v.rope = r.rope == attn::RopeKind::window ? rope_window : rope_compressed;
             v.pos = m.pos64.p;
             v.rows = R;
-            v.capacity = AttentionHost::ring_capacity;
+            v.capacity = m.ring_capacity;
             v.ring = m.attn[layer].ring.p;
             attn::hip::enqueue_window_write(v, st);
             break;
@@ -2552,7 +2592,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             const auto& r = m.roles[layer];
             attn::hip::AttentionView v{};
             v.rows = R;
-            v.capacity = AttentionHost::ring_capacity;
+            v.capacity = m.ring_capacity;
             v.topk = attn::kTopK;
             v.q = m.q.p;
             v.sink = m.devf(s.weights[0]);
@@ -2591,7 +2631,43 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 v.heads = c.num_attention_heads / 2U;
                 v.sink = m.devf(s.weights[0]) + m.options.rank * v.heads;
             }
-            attn::hip::enqueue_attention(v, st);
+            if (R <= attn::kMaxRows) {
+                attn::hip::enqueue_attention(v, st);
+                break;
+            }
+            // A window above kMaxRows rows (DeviceForwardOptions::window_rows): parts of at most kMaxRows consecutive rows,
+            // in order, each the call a narrower step makes for those rows (the window fold inserts only its own rows, so a
+            // later part reads the earlier parts' keys from the ring; the ring holds kWindow + W entries).
+            const std::size_t hd = std::size_t{v.heads} * attn::kHeadDim;
+            for (std::uint32_t first = 0; first < R; first += attn::kMaxRows) {
+                attn::hip::AttentionView part = v;
+                part.rows = std::min<std::uint32_t>(attn::kMaxRows, R - first);
+                part.q = v.q + first * hd;
+                part.rope = v.rope + first;
+                part.pos = v.pos + first;
+                if (v.idx != nullptr) part.idx = v.idx + std::size_t{first} * attn::kTopK;
+                if (v.idx_count != nullptr) part.idx_count = v.idx_count + first;
+                part.partial = v.partial + std::size_t{first} * attn::kHeads * attn::kMaxChunks * (2U + attn::kHeadDim);
+                part.o = v.o + first * hd;
+                part.tickets = v.tickets + std::size_t{first} * attn::hip::kAttnGroupCount;
+                if (v.codes != nullptr) {
+                    part.codes = v.codes + first * hd;
+                    part.deltas = v.deltas + first * hd / 32U;
+                    part.sums = v.sums + first * hd / 32U;
+                }
+                if (v.kv != nullptr) part.kv = v.kv + std::size_t{first} * attn::kHeadDim;
+                if (part.max_visible != 0U) {  // this part's last row
+                    const std::uint64_t last = std::uint64_t{position} + first + part.rows;
+                    const std::uint64_t win = last < attn::kWindow ? last : attn::kWindow;
+                    std::uint64_t sel = 0;
+                    if (r.ratio != 0U) {
+                        sel = last / m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
+                        if (sel > attn::kTopK) sel = attn::kTopK;
+                    }
+                    part.max_visible = static_cast<std::uint32_t>(win + sel);
+                }
+                attn::hip::enqueue_attention(part, st);
+            }
             break;
         }
         case Op::hc_post: {
@@ -2656,7 +2732,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             if (hashing) m.route_ids = download(m.ids.p, K, st);  // host copy only for the hash
             if (m.options.record_routes) routes_[layer] = download(m.ids.p, std::size_t{R} * K, st);
             if (m.options.op_timing)
-                check(hipMemcpyAsync(m.op_ids.p + std::size_t{layer} * max_window_rows * K, m.ids.p, std::size_t{R} * K * 4U,
+                check(hipMemcpyAsync(m.op_ids.p + std::size_t{layer} * W * K, m.ids.p, std::size_t{R} * K * 4U,
                                      hipMemcpyDeviceToDevice, st),
                       "op timing ids");
             break;
@@ -2990,7 +3066,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 m.head_rows_valid = ds41::head_rows_form(true, false, R);
                 const auto target = [&](std::size_t k) {
                     const auto& [sl, slice_head] = m.hybrid_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, max_window_rows, sl.count)
+                    float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, W, sl.count)
                                                  : m.logits.p + sl.first;
                     return ::strix::hip_rot_lut::IntegerTarget{&slice_head.view, y};
                 };
@@ -3000,8 +3076,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 m.head_rows_valid = R > 1U;
                 for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
                     const auto& [sl, site] = m.trellis_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + k * max_window_rows * sl.count : m.logits.p + sl.first;
-                    ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, max_window_rows, 5U, st);
+                    float* y = m.head_rows_valid ? m.head_rows.p + std::size_t{k} * W * sl.count : m.logits.p + sl.first;
+                    ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, W, 5U, st);
                 }
             } else if (!m.trellis_head.empty()) {  // trellis head (ds41-trellis-k5-v1:head): logits[row][slice] from F32 h
                 for (const auto& [sl, site] : m.trellis_head) ds41::enqueue_trellis_linear(*site, m.h.p, m.logits.p + sl.first, R, H, V, false, st);

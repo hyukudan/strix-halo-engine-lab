@@ -89,6 +89,15 @@ struct DeviceForwardOptions {
     std::uint32_t first_layer = 0;
     // false: no head and no argmax: a FRONT stage [0, layers) of a pipeline (export_boundary() after each step).
     bool head = true;
+    // Rows of the widest verify window this forward takes (DeviceForward::window_rows()): 0 = max_window_rows (8, the
+    // layout every other caller keeps: scratch, head rows and a window ring of AttentionHost::ring_capacity entries,
+    // byte for byte as before), else max_window_rows .. max_verify_rows. Above max_window_rows the step scratch, the
+    // trellis staging and the head rows hold window_rows rows and every layer's window ring holds kWindow + window_rows
+    // entries (slot = position % that capacity; export_state / import_state re-slot to AttentionHost::ring_capacity, so
+    // states stay interchangeable). Kernels are the same: the attention of a step above kMaxRows rows launches in parts
+    // of at most kMaxRows rows (each part the launch a narrower step makes), every other site takes its rows as a
+    // sixteen-row step of the batch forward does. A DSpark verify of K <= 10 drafts uses 16 (K + 1 = 11 rows).
+    std::uint32_t window_rows = 0;
     // trellis weights for the dense decode sites (ds41_trellis.hpp, identity ds41-trellis-k5-v1,
     // docs/models/deepseek-v4.1/trellis-k5-v1.md), off when empty: a pack directory (dense.L<l>.safetensors + dense.head.safetensors). The
     // selected sites run the trellis library on F32 activations (no A8 at those sites) instead of their Q8_0 / packed
@@ -135,12 +144,22 @@ public:
     const std::vector<float>& step(std::uint32_t token);
     [[nodiscard]] std::uint32_t next_token() const noexcept { return next_token_; }
 
-    // Verify window: tokens[0..R) at positions next_position() .. + R - 1 in one batched pass (R <= max_window_rows),
+    // Verify window: tokens[0..R) at positions next_position() .. + R - 1 in one batched pass (R <= window_rows()),
     // every row bitwise the row of R single steps. Returns each row's greedy token. The state then holds all R rows;
     // commit_window(kept) keeps rows [0, kept) and rolls the others back (position, the ratio-2 compressor carry, the
     // Engram history; ring and compressed entries of dropped rows are rewritten before any later read). No logits
     // are kept for R > 1 and op hashes cover single steps only.
+    // max_window_rows: the default window (DeviceForwardOptions::window_rows = 0); max_verify_rows: the widest window
+    // a forward may be built for (the sixteen-row step of the shared kernel sites, batch_rows::qualified_rows).
     static constexpr std::uint32_t max_window_rows = 8;
+    static constexpr std::uint32_t max_verify_rows = 16;
+    // The widest window this forward takes and the entries of its window rings (kWindow + window_rows()).
+    [[nodiscard]] std::uint32_t window_rows() const noexcept;
+    [[nodiscard]] std::uint32_t ring_capacity() const noexcept;
+    // Device bytes of the buffers sized by window_rows() (step scratch, rings above the default capacity, head rows,
+    // trellis staging is not included): what a wider window costs is step_scratch_bytes() of the wider forward minus
+    // that of a default one.
+    [[nodiscard]] std::uint64_t step_scratch_bytes() const noexcept;
     const std::vector<std::uint32_t>& step_window(std::span<const std::uint32_t> tokens);
     void commit_window(std::uint32_t kept);
     // New sequence: position 0, every ring, compressed/index cache, carry, selection and the Engram history cleared
