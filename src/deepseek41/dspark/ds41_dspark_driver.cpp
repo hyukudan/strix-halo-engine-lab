@@ -538,11 +538,16 @@ ChainPolicy chain_policy_from_env() {
         while (std::getline(ss, item, ',')) values.push_back(std::stod(item));
         if (values.size() != chain_drafts + 1U && values.size() != chain_drafts + 2U)
             throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS=v1,..,v11[,draft] (ms)");
+        // 0 = not measured (interpolated / extrapolated by the curve; e.g. R9..R11 on an 8-row route), R1 measured
         for (std::uint32_t R = 1; R <= chain_drafts + 1U; ++R) {
-            if (!(values[R - 1U] > 0.0)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS: positive costs");
+            if (!(values[R - 1U] >= 0.0) || (R == 1U && !(values[0] > 0.0)))
+                throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS: costs >= 0 (0 = not measured), v1 > 0");
             curve.verify[R] = values[R - 1U];
         }
-        if (values.size() == chain_drafts + 2U) curve.draft = values.back();
+        if (values.size() == chain_drafts + 2U) {
+            if (!(values.back() > 0.0)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS: draft > 0");
+            curve.draft = values.back();
+        }
     }
     p.cost = chain_costs(curve);
     return p;

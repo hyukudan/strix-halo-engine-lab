@@ -256,7 +256,8 @@ struct WindowPolicy {
 //   STRIX_DS41_DSPARK_CHAIN2_MIN_SURV=P  the gate's survival threshold, (0, 1], default 0.6
 //   STRIX_DS41_DSPARK_CHAIN2_CTX=ring|tail  block 2's context (ds41_dspark.hpp ChainContext), default ring
 //   STRIX_DS41_DSPARK_CHAIN2_COSTS=v1,..,v11[,draft]  verify ms of 1..11 row windows and the draft ms (default: the
-//                                        prediction below; the route's measured costs replace it where available)
+//                                        prediction below); 0 = not measured (interpolated, or extrapolated with the
+//                                        slope of the two largest measured sizes), v1 must be measured
 //   cap = min(10, the verify route's max rows - 1, rows left).
 struct ChainPolicy {
     spec::chain::Policy policy;

@@ -851,6 +851,12 @@ void test_chain_verify_and_choice() {
                !spec::chain::draft_second_block(gated, s_sure, 4, block_size),
            "gated: block 2 only after a confident, fully chosen block 1");
 
+    // the environment default is off (the incumbent), with the prediction cost table
+    if (::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2") == nullptr) {
+        const auto env = chain_policy_from_env();
+        expect(!env.on() && env.context == ChainContext::ring && env.max_drafts == chain_drafts && env.cost == chain_costs(default_chain_curve()),
+               "STRIX_DS41_DSPARK_CHAIN2 unset: off, ring context, prediction costs");
+    }
     // window choice with the default costs: cost(11) = 2 drafts + R11 against cost(6) = 1 draft + R6
     const auto cost = chain_costs(default_chain_curve());
     expect(std::fabs(cost[5] - 63.1F) < 1e-3F && std::fabs(cost[10] - 81.0F) < 1e-3F, "default chain costs: K=5 63.1 ms, K=10 81.0 ms (prediction)");

@@ -35,7 +35,31 @@ def default_costs() -> tuple[list[float], float]:
     return verify, 10.4
 
 
+def fill(verify: list[float]) -> list[float]:
+    """0 = not measured: interpolate, or extrapolate with the slope of the two largest measured sizes
+    (strix/spec/chain_window.hpp VerifyCurve::rows)."""
+    measured = [r for r in range(1, len(verify)) if verify[r] > 0]
+    if not measured:
+        sys.exit("--costs: no measured verify size")
+    out = list(verify)
+    for r in range(1, len(verify)):
+        if verify[r] > 0:
+            continue
+        lo = [m for m in measured if m < r]
+        hi = [m for m in measured if m > r]
+        if lo and hi:
+            a, b = lo[-1], hi[0]
+            out[r] = verify[a] + (verify[b] - verify[a]) * (r - a) / (b - a)
+        elif len(lo) >= 2:
+            a, b = lo[-2], lo[-1]
+            out[r] = verify[b] + (verify[b] - verify[a]) / (b - a) * (r - b)
+        else:
+            out[r] = verify[(lo or hi)[-1 if lo else 0]]
+    return out
+
+
 def window_costs(verify: list[float], draft: float) -> list[float]:
+    verify = fill(verify)
     return [(1 if k <= BLOCK else 2) * draft + verify[k + 1] for k in range(CHAIN + 1)]
 
 
@@ -117,7 +141,7 @@ def summarize(rows: list[dict], cost: list[float], thresholds: list[float]) -> d
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("traces", nargs="+", help="CLASS=TRACE.jsonl")
-    ap.add_argument("--costs", help="v1,..,v11,draft in ms (default: the prediction curve)")
+    ap.add_argument("--costs", help="v1,..,v11,draft in ms, 0 = not measured (default: the prediction curve)")
     ap.add_argument("--thresholds", default="0.3,0.4,0.5,0.6,0.7,0.8,0.9")
     ap.add_argument("--json", help="write the summary as JSON")
     a = ap.parse_args()
