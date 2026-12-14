@@ -2360,7 +2360,7 @@ template <class Site>
 bool launch_grouped_rows(const Site& site, std::uint32_t groups, bool a8, hipStream_t stream) {
     unsigned bound = 0U;
 #if defined(STRIX_Q8_ROWS_ROT_LUT)
-    bound = hip_rot_lut::bound_count();
+    bound = hip_rot_lut::bound_count() != 0U ? 1U : 0U;  // admits() reads only zero vs nonzero
 #endif
     if (!::strix::core::q8_grouped_rows::admits(a8, lane_admits(site), wide_kernel(), wide_stage(), bound, groups)) return false;
     constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
