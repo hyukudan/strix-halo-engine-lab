@@ -189,6 +189,34 @@ struct CombineLaunch {
     }
 };
 
+// Default tile burst per wave for the integer walk, and a backend-neutral selector that trims the burst when a
+// smaller value materially reduces CTA wave-tail quantization on the active device's CU/SM count (never hardcoded).
+inline constexpr unsigned kWalkWaves = 4U;
+inline constexpr unsigned kBurstTiles = 8U;
+
+[[nodiscard]] constexpr unsigned select_walk_burst(unsigned panels, unsigned ksteps, unsigned groups,
+                                                   unsigned cu_count, unsigned ctas_per_cu = 8U) noexcept {
+    const unsigned max_burst = ksteps >= kBurstTiles ? 1U : kBurstTiles / ksteps;
+    if (max_burst <= 1U || panels == 0U || groups == 0U || cu_count == 0U || ctas_per_cu == 0U) return max_burst;
+    const unsigned cap = cu_count * ctas_per_cu;
+    const auto grid_x_for = [&](unsigned b) noexcept { return 1U + (panels - 1U) / (kWalkWaves * b); };
+    const unsigned base_ctas = grid_x_for(max_burst) * groups;
+    if (base_ctas >= 4U * cap) return max_burst;
+    unsigned best_b = max_burst;
+    double best_waste = 2.0;
+    for (unsigned b = max_burst; b >= 1U; --b) {
+        const unsigned ctas = grid_x_for(b) * groups;
+        const unsigned waves = (ctas + cap - 1U) / cap;
+        const double waste = static_cast<double>(waves * cap - ctas) / static_cast<double>(waves * cap);
+        // Require a meaningful reduction (> 2 percentage points) before shrinking burst.
+        if (waste + 0.02 < best_waste) {
+            best_waste = waste;
+            best_b = b;
+        }
+    }
+    return best_b;
+}
+
 // CPU counterpart for the gather and ordered combine with host spans.
 void moe(View matrix, std::span<const float> x, unsigned inputs, Routes routes, std::span<float> output);
 

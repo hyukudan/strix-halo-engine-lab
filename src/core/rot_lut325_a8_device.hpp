@@ -9,7 +9,8 @@
 
 namespace strix::core::rot_lut325::device {
 
-inline constexpr unsigned kBurstTiles = 8;
+using rot_lut325::kBurstTiles;
+using rot_lut325::select_walk_burst;
 
 struct StageA8 {
     const float* input;  // [rows, 64 * groups]
@@ -128,6 +129,26 @@ struct Pair325 {
         half_levels<Ops>(w.a.x, w.a.y, w.a.z, level);
         half_levels<Ops>(w.a.w, w.b.x, w.b.y, level + 8);
     }
+    // Streaming dot of one group against four uint4 code vectors: decodes one word at a time without materializing
+    // a 16-VGPR level array (exact same 16 dot4 accumulations as levels() + group_dot()).
+    template <class Ops>
+    __device__ static __forceinline__ int dot_half(unsigned a, unsigned b, unsigned c, const uint4& q0, const uint4& q1, int dot) {
+        const unsigned d = fourth(a, b, c);
+        dot = Ops::dot4(Ops::template levels<false>(a & 0x0f0f0f0fU), q0.x, dot);
+        dot = Ops::dot4(Ops::template levels<true>((a >> 2U) & 0x0f0f0f0fU), q0.y, dot);
+        dot = Ops::dot4(Ops::template levels<false>(b & 0x0f0f0f0fU), q0.z, dot);
+        dot = Ops::dot4(Ops::template levels<true>((b >> 2U) & 0x0f0f0f0fU), q0.w, dot);
+        dot = Ops::dot4(Ops::template levels<false>(c & 0x0f0f0f0fU), q1.x, dot);
+        dot = Ops::dot4(Ops::template levels<true>((c >> 2U) & 0x0f0f0f0fU), q1.y, dot);
+        dot = Ops::dot4(Ops::template levels<false>(d & 0x0f0f0f0fU), q1.z, dot);
+        dot = Ops::dot4(Ops::template levels<true>((d >> 2U) & 0x0f0f0f0fU), q1.w, dot);
+        return dot;
+    }
+    template <class Ops>
+    __device__ static __forceinline__ int dot_group(const Words& w, const uint4 (&q)[4]) {
+        int dot = dot_half<Ops>(w.a.x, w.a.y, w.a.z, q[0], q[1], 0);
+        return dot_half<Ops>(w.a.w, w.b.x, w.b.y, q[2], q[3], dot);
+    }
 };
 
 template <class Ops>
@@ -144,6 +165,12 @@ __device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
     return dot;
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+#define STRIX_RLUT_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
+#else
+#define STRIX_RLUT_SCHED_BARRIER() ((void)0)
+#endif
+
 // Grid (panels / (4 * burst) rounded up, groups). A wave owns `burst`
 // consecutive panels of 32 / L output rows of one expert and walks them
 // once per Chunk pairs, so the route lists and the input rows of a chunk
@@ -151,7 +178,7 @@ __device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
 // output row only, so any Chunk, burst and grouping give the same bits.
 // An expert outside the bank poisons its pairs without a weight read.
 template <class Ops, class Epilogue, unsigned Chunk>
-__global__ void walk_a8(WalkA8 w) {
+__global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned kTileBytes = Format::kTileBytes;
     constexpr unsigned M = Epilogue::kMatrices;
@@ -179,6 +206,7 @@ __global__ void walk_a8(WalkA8 w) {
     }
     const std::size_t stride = std::size_t{w.ksteps} * kTileBytes;
     const std::size_t tile0 = (std::size_t{expert} * w.panels + panel0) * stride;
+    const std::size_t tile_end = tile0 + std::size_t{panel1 - panel0} * stride;
     #pragma unroll 1
     for (unsigned base = 0; base < count; base += Chunk) {
         unsigned input[Chunk];
@@ -189,28 +217,53 @@ __global__ void walk_a8(WalkA8 w) {
             input[c] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
         }
         std::size_t tile = tile0;
+        // Ahead=2 raw word prefetch: prime the first tile once per chunk and overlap each tile's decode + dot4
+        // with the next tile's global loads across both ksteps and consecutive panels.
+        typename Format::Words pref[M];
+        #pragma unroll
+        for (unsigned m = 0; m < M; ++m) pref[m] = Format::load(w.tiles[m] + tile, lane);
         #pragma unroll 1
         for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows) {
             float sum[M][Chunk]{};
             #pragma unroll 1
             for (unsigned step = 0; step < w.ksteps; ++step, tile += kTileBytes) {
-                unsigned level[M][16];
-                float scale[M];
+                typename Format::Words cur[M];
                 #pragma unroll
-                for (unsigned m = 0; m < M; ++m) {
-                    const auto t = Format::load(w.tiles[m] + tile, lane);
-                    Format::template levels<Ops>(t, level[m]);
-                    scale[m] = Ops::widen(half_bits(t.f)) * kUnit;
-                }
+                for (unsigned m = 0; m < M; ++m) cur[m] = pref[m];
+                const std::size_t fetch_tile = tile + kTileBytes < tile_end ? tile + kTileBytes : tile;
+                #pragma unroll
+                for (unsigned m = 0; m < M; ++m) pref[m] = Format::load(w.tiles[m] + fetch_tile, lane);
                 const unsigned g = step * lanes + within;
-                #pragma unroll
-                for (unsigned c = 0; c < Chunk; ++c) {
-                    const std::size_t at = std::size_t{input[c]} * w.groups + g;
-                    const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                if constexpr (Chunk == 1U) {
+                    // Single pair (decode hot path): load the 64-byte activation group once and stream-decode
+                    // each matrix into dot4 without materializing level[M][16] (saves up to 32 VGPRs).
+                    const std::size_t at = std::size_t{input[0]} * w.groups + g;
+                    const auto* qp = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                    const uint4 q[4]{qp[0], qp[1], qp[2], qp[3]};
                     const float x = w.steps[at];
                     #pragma unroll
-                    for (unsigned m = 0; m < M; ++m)
-                        sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level[m], q)), scale[m] * x, sum[m][c]);
+                    for (unsigned m = 0; m < M; ++m) {
+                        const float sc = Ops::widen(half_bits(cur[m].f)) * kUnit;
+                        const int dot = Format::template dot_group<Ops>(cur[m], q);
+                        sum[m][0] = fmaf(static_cast<float>(dot), sc * x, sum[m][0]);
+                        STRIX_RLUT_SCHED_BARRIER();
+                    }
+                } else {
+                    // Multi-pair chunk: process one matrix at a time with a single 16-word level buffer and
+                    // keep q loads serialized per c so Gated (M = 2) stays <= 96 VGPRs (full occ = 16).
+                    #pragma unroll
+                    for (unsigned m = 0; m < M; ++m) {
+                        unsigned level[16];
+                        Format::template levels<Ops>(cur[m], level);
+                        const float sc = Ops::widen(half_bits(cur[m].f)) * kUnit;
+                        #pragma unroll 1
+                        for (unsigned c = 0; c < Chunk; ++c) {
+                            const std::size_t at = std::size_t{input[c]} * w.groups + g;
+                            const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                            sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * w.steps[at], sum[m][c]);
+                        }
+                        STRIX_RLUT_SCHED_BARRIER();
+                    }
                 }
             }
             #pragma unroll
@@ -240,6 +293,12 @@ typename Runtime::Error launch_stage_a8(const StageA8Launch& a, typename Runtime
     return Runtime::last_error();
 }
 
+template <class Runtime>
+unsigned runtime_cu_count() {
+    if constexpr (requires { Runtime::multiprocessor_count(); }) return Runtime::multiprocessor_count();
+    else return 0U;
+}
+
 // Chunk 1 for a step of a few rows, where almost every expert holds one
 // pair. Chunk 4 once experts hold several (grouped prompt rows).
 template <class Ops, class Runtime, class Epilogue>
@@ -247,8 +306,9 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
     if (!a.valid(Epilogue::kMatrices)) return Runtime::invalid;
     const auto s = a.shape;
     const unsigned panels = s.rows / (kLanes / s.lanes());
-    // About eight tiles per matrix per wave: the setup of a wave is then a small part of its walk.
-    const unsigned ksteps = s.groups() / s.lanes(), burst = ksteps >= kBurstTiles ? 1U : kBurstTiles / ksteps;
+    // Target up to kBurstTiles tiles per matrix per wave, trimmed when a smaller burst avoids a large tail bubble.
+    const unsigned ksteps = s.groups() / s.lanes();
+    const unsigned burst = select_walk_burst(panels, ksteps, a.pairs.groups, runtime_cu_count<Runtime>());
     const WalkA8 w{{a.tiles[0].data(), a.tiles[Epilogue::kMatrices - 1].data()}, a.codes.data(), a.steps.data(),
                    a.out.data(),
                    {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.pair_inputs},

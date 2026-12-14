@@ -89,7 +89,7 @@ __device__ __forceinline__ void half_group(const Ops& ops, float (&sum)[Rows], u
     // Bound code size for wide verification windows. Do not index a
     // register array dynamically, which can create a private stack.
     const unsigned d = fourth(a, b, c);
-    constexpr unsigned unroll = Rows > 4 ? 1 : 4;
+    constexpr unsigned unroll = Rows > 1 ? 1 : 4;
     #pragma unroll unroll
     for (unsigned p = 0; p < 4; ++p) {
         const unsigned code = a;
@@ -115,8 +115,7 @@ __device__ __forceinline__ void reduce(float (&sum)[Rows], unsigned lanes) {
 template <class Ops, unsigned Rows, bool Routed>
 __global__ void project(Work w) {
     using Format = typename Ops::Format;
-    unsigned panel = blockIdx.x * kWaves + threadIdx.x / kLanes;
-    if constexpr (Rows == 1) panel = Ops::uniform_panel(panel);
+    unsigned panel = Ops::uniform_panel(blockIdx.x * kWaves + threadIdx.x / kLanes);
     if (panel >= w.panels) return;
     const unsigned lanes = 1U << w.lane_shift;
     const unsigned lane = threadIdx.x % kLanes, within = lane & (lanes - 1);

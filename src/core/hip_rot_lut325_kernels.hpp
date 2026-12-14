@@ -81,6 +81,19 @@ struct Runtime {
     using Stream = hipStream_t;
     static constexpr Error invalid = hipErrorInvalidValue, success = hipSuccess;
     static Error last_error() { return hipGetLastError(); }
+    static unsigned multiprocessor_count() {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0) return 0U;
+        static thread_local int cached_dev = -1;
+        static thread_local unsigned cached_cu = 0U;
+        if (dev == cached_dev) return cached_cu;
+        int count = 0;
+        if (hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || count <= 0)
+            return 0U;
+        cached_dev = dev;
+        cached_cu = static_cast<unsigned>(count);
+        return cached_cu;
+    }
 };
 
 }  // namespace strix::hip_rot_lut325

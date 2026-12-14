@@ -550,6 +550,24 @@ void integer() {
     std::vector<std::int8_t> codes(x.size());
     rl::stage_a8(x, 2 * rl::kGroup, codes, steps);
     check(std::isnan(steps[0]) && std::isfinite(steps[1]), "nonfinite group step");
+
+    // Tail-bubble-aware burst selection (backend-neutral, runtime CU count).
+    check(rl::select_walk_burst(1024U, 2U, 8U, 0U) == 4U, "unknown CU count keeps max burst");
+    check(rl::select_walk_burst(2048U, 1U, 8U, 0U) == 8U, "unknown CU count keeps max burst (ksteps=1)");
+    check(rl::select_walk_burst(320U, 9U, 6U, 40U) == 1U, "ksteps >= kBurstTiles stays at burst 1");
+    // 40-CU device (cap = 320 CTAs/wave): GLM TP2 gate/up (1024 panels, ksteps=2, 8 experts) and down (2048 panels, ksteps=1, 8 experts)
+    // trim burst from 4/8 (512 CTAs = 1.6 waves, 20% wave waste) to reduce tail waste below 10%.
+    const unsigned b_gu = rl::select_walk_burst(1024U, 2U, 8U, 40U);
+    const unsigned b_dn = rl::select_walk_burst(2048U, 1U, 8U, 40U);
+    const auto waste_of = [](unsigned panels, unsigned b, unsigned g, unsigned cap) {
+        const unsigned ctas = (1U + (panels - 1U) / (rl::kWalkWaves * b)) * g;
+        const unsigned waves = (ctas + cap - 1U) / cap;
+        return static_cast<double>(waves * cap - ctas) / static_cast<double>(waves * cap);
+    };
+    check(b_gu >= 1U && b_gu < 4U && waste_of(1024U, b_gu, 8U, 320U) < 0.10, "gate/up burst trims 40-CU tail waste");
+    check(b_dn >= 1U && b_dn < 8U && waste_of(2048U, b_dn, 8U, 320U) < 0.10, "down burst trims 40-CU tail waste");
+    // Large grid (>= 4 full waves) keeps max burst.
+    check(rl::select_walk_burst(2048U, 1U, 64U, 40U) == 8U, "large grid keeps max burst");
 }
 }  // namespace
 

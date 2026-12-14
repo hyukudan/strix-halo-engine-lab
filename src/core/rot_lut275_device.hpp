@@ -39,7 +39,7 @@ struct Pair275 {
                                                  const float4* v, unsigned lanes, unsigned stride, unsigned active) {
         unsigned a = w.a.x, b = w.a.y, c = w.a.z, mask = w.b;
         const unsigned d = w.a.w;
-        constexpr unsigned unroll = Rows > 4 ? 1 : 4;
+        constexpr unsigned unroll = Rows > 1 ? 1 : 4;
         #pragma unroll unroll
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned word = a;
@@ -65,6 +65,22 @@ struct Pair275 {
             level[4 * i + 2] = Ops::template levels<false>(odd);
             level[4 * i + 3] = Ops::template levels<true>(strip_second(odd, w.b, 2 * i + 1));
         }
+    }
+    // Streaming dot of one group against four uint4 code vectors: decodes one word at a time without materializing
+    // a 16-VGPR level array (exact same 16 dot4 accumulations as levels() + group_dot()).
+    template <class Ops>
+    __device__ static __forceinline__ int dot_group(const Words& w, const uint4 (&q)[4]) {
+        const unsigned word[4]{w.a.x, w.a.y, w.a.z, w.a.w};
+        int dot = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned even = strip_nibbles(word[i], 0), odd = strip_nibbles(word[i], 1);
+            dot = Ops::dot4(Ops::template levels<false>(even), q[i].x, dot);
+            dot = Ops::dot4(Ops::template levels<true>(strip_second(even, w.b, 2 * i)), q[i].y, dot);
+            dot = Ops::dot4(Ops::template levels<false>(odd), q[i].z, dot);
+            dot = Ops::dot4(Ops::template levels<true>(strip_second(odd, w.b, 2 * i + 1)), q[i].w, dot);
+        }
+        return dot;
     }
 };
 
