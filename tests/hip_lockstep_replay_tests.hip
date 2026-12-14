@@ -389,8 +389,8 @@ void selector(LockstepLink& link) {
         }
         link.quiesce(link.stream());
     }
-    require(!exchange.divergence_traps() && exchange.launches() == 96U && !link.prepost_misses(),
-            "MTP selector receipt");
+    require(!exchange.divergence_traps() && !exchange.hidden_drifts() && exchange.launches() == 96U &&
+            !link.prepost_misses(), "MTP selector receipt");
 }
 
 // Exercise the actual one-token FFN kernels without model assets. Only

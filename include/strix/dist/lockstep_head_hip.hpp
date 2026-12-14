@@ -36,7 +36,11 @@ public:
     [[nodiscard]] Views views(std::size_t bytes) override;
     void exchange(const std::uint16_t* hidden, unsigned width, unsigned count, unsigned step,
                   unsigned id_hash, void* stream) override;
+    // Steps whose packets disagreed on rows, depth, exchange or vocabulary (each failed its chain read).
     [[nodiscard]] unsigned divergence_traps() const;
+    // Steps whose ranks' replicated draft trunks produced different head input rows. Both ranks still selected the
+    // same token from the same exchanged partials; this only measures trunk agreement.
+    [[nodiscard]] unsigned hidden_drifts() const;
     [[nodiscard]] std::uint64_t launches() const noexcept;
 private:
     struct State;
