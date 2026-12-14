@@ -160,6 +160,23 @@ public:
         std::fill(unsettled_.begin(), unsettled_.end(), std::uint8_t{0});
         return freed;
     }
+    // After code eviction, a longer prompt can still need more Engram
+    // storage. Retire a suffix of private tables, keeping at least one.
+    // The new last table becomes shared and must be searched again even
+    // for the layer that previously held it exclusively.
+    bool trim_steps(std::uint64_t needed, hipStream_t st) {
+        auto keep = tables_;
+        std::uint64_t freed = 0;
+        while (keep > 1U && freed < needed) freed += layers_[--keep].n * sizeof(float) + 256U;
+        if (freed < needed || keep == tables_) return false;
+        check(hipStreamSynchronize(st), "w4a4 release step tables");
+        for (auto i = keep; i < tables_; ++i) layers_[i] = Dev<float>();
+        tables_ = keep;
+        for (unsigned l = 0; l < built_.size(); ++l)
+            if (holds(l) && wc::step_index(mask_, down_a8_, l) >= keep - 1U) built_[l] = 0U;
+        prepared_ = {};
+        return true;
+    }
     // The layers of `mask` whose passes read resident codes (after allocate).
     [[nodiscard]] unsigned cached_layers(const std::vector<std::uint8_t>& mask) const {
         unsigned n = 0;

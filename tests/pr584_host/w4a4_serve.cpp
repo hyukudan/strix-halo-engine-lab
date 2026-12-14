@@ -261,8 +261,8 @@ struct Rank {
     }
 #include "w4a4_admission.inc"
 
-    Mask layers(cache::A8Override excluded = extra) const {
-        return cache::layer_mask(planned_layer_rows(prompt), threshold, excluded);
+    Mask layers(cache::A8Override excluded = extra, unsigned rows = prompt) const {
+        return cache::layer_mask(planned_layer_rows(rows), threshold, excluded);
     }
 };
 
@@ -285,8 +285,9 @@ struct Admission {
     cache::Vote w4a4_vote;
     Exchange exchange;
 
-    explicit Admission(Rank& rank, cache::A8Override excluded = extra) : m(rank), mask(m.layers(excluded)) {
-        w4a4_memory = m.check_w4a4(mask, prompt, w4a4_window);
+    explicit Admission(Rank& rank, cache::A8Override excluded = extra, unsigned rows = prompt)
+        : m(rank), mask(m.layers(excluded, rows)) {
+        w4a4_memory = m.check_w4a4(mask, rows, w4a4_window);
         if (w4a4_memory.empty()) w4a4_vote = {threshold, w4a4_window.rows, m.w4a4_cache_fit(mask, w4a4_window)};
     }
     bool commit(cache::Vote other, std::optional<std::uint64_t> peer_down = {}) {
@@ -535,6 +536,48 @@ void run(Rank& rank, const Mask& mask, unsigned searches, unsigned hits) {
 }
 
 void reuse() {
+    // A longer prompt needs more Engram staging. Return only enough
+    // private steps to cover the growth, including the gate-only tail.
+    for (auto policy : {extra, cache::a8_layers("1-3,36-38,4:down,6-8:down").value()}) {
+        pool.reset(12U * kGiB, 12U * kGiB, 2U * kMiB);
+        Rank rank;
+        rank.cache_limit = 0;
+        constexpr unsigned short_rows = 8193U;
+        Admission first(rank, policy, short_rows);
+        require(first.commit() && first.w4a4_window.tables == 16U, "short-prompt tables");
+        run(rank, first.mask, 16, 0);
+        const auto local = rank.w4a4_rank_rows(short_rows, rank.options.rank);
+        rank.engram_pinned_bytes = rank.engram_requests(local) * ds41::engram_row_bytes;
+        pool.host = pool.device = pool.live + 4U * kGiB + 16U * kMiB;
+        const auto calls = pool.attempts;
+        Admission longer(rank, policy);
+        const auto lost = policy.down ? 2U : 1U;
+        require(longer.commit() && longer.w4a4_window.tables == 16U - lost && pool.attempts == calls &&
+                pool.free(pool.host) >= 4U * kGiB + longer.w4a4_window.staging, "step retirement for larger staging");
+        run(rank, longer.mask, lost + 1U, 0);
+        pool.host = pool.device = pool.live + 12U * kGiB;
+        require(Admission(rank, policy).commit() && rank.w4a4_routed->steps().held == 16U, "table regrowth");
+        run(rank, longer.mask, lost + 1U, 0);
+        run(rank, longer.mask, 0, 0);
+    }
+    // With only one shared table, a larger staging payload can require
+    // returning the previous window and allocating the minimum from cold.
+    pool.reset(12U * kGiB, 12U * kGiB, 2U * kMiB);
+    {
+        Rank rank;
+        for (auto& s : rank.streams) s = Dev<float>(16400U * 4U * w4a4::kHidden);
+        pool.host = pool.device = pool.live + 4U * kGiB + kBorrowMinimum + 64U * kMiB;
+        constexpr unsigned short_rows = 8193U;
+        Admission first(rank, extra, short_rows);
+        require(first.commit() && first.w4a4_window.tables == 1U && rank.moe->chunk_rows() == 2048U, "one-table window");
+        const auto local = rank.w4a4_rank_rows(short_rows, rank.options.rank);
+        rank.engram_pinned_bytes = rank.engram_requests(local) * ds41::engram_row_bytes;
+        pool.host -= pool.backing(rank.engram_pinned_bytes);
+        pool.device = pool.host;
+        Admission longer(rank);
+        require(longer.commit() && longer.w4a4_window.tables == 1U && rank.moe->chunk_rows() == 1024U &&
+                pool.free(pool.host) >= 4U * kGiB + longer.w4a4_window.staging, "one-table retry exceeded the floor");
+    }
     pool.reset(24U * kGiB, 24U * kGiB);
     {
         Rank rank;

@@ -304,9 +304,16 @@ The raw slots and packed joint inputs stay separate and live until the
 last consumer finishes. A cold request allocates the
 agreed window directly. An existing arena can serve a smaller window
 when both its workspace and its slots fit. A replacement must fit while
-the old allocation is still live. If a retained A8 arena prevents even
-a minimum plan and releasing it could admit one, prefill waits for the
-stream, frees the arena and repeats admission with fresh readings.
+the old allocation is still live.
+
+A longer prompt may need more staging than a warm plan leaves free.
+After evicting optional codes, prefill can return private step tables
+from the end and reuse the rest. The new last table and the layers that
+share it must rebuild their steps. If even one table and the current
+window prevent admission above the floor, prefill releases the layout
+and retries from cold. A retained A8 arena is released only if doing so
+could admit a minimum plan. Each release waits for the stream and
+admission reads both counters again.
 
 The planner first tries a full code image of the rank's experts. It
 tries whole chunks from the widest pass down to the base window,

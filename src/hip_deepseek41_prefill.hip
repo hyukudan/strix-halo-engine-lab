@@ -1163,7 +1163,8 @@ struct DevicePrefill::Impl : LayerTemps {
         return moe_storage().pending(rows, w4a4::pass_bytes(rows), expert_end - expert_first,
                                      w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
     }
-    [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows, ds41::w4a4_cache::Window& window) {
+    [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows,
+                                         ds41::w4a4_cache::Window& window, bool allow_trim = true) {
         namespace cache = ds41::w4a4_cache;
         const auto bits = cache::layer_bits(mask);
         if (!bits) return "no eligible layers at this row threshold and A8 policy";
@@ -1211,6 +1212,15 @@ struct DevicePrefill::Impl : LayerTemps {
             }
         }
         const auto chunk = std::min(options.chunk_rows, widest);
+        if (!window.rows && steps.held && mem->above_floor()) {
+            // Optional codes are gone. Reclaim private steps for a larger
+            // prompt before dropping the whole layout. Read both counters
+            // again after each release. At most one trim, then a cold retry.
+            const auto need = tight + pending(chunk);
+            if (!allow_trim || need <= mem->available() || !w4a4_routed->trim_steps(need - mem->available(), stream))
+                release_w4a4();
+            return check_w4a4(mask, prompt_rows, window, false);
+        }
         if (!window.rows && moe && moe_persist && !steps.held) {
             // A preceding A8 prompt may own an incompatible or oversized
             // arena. Release it only if a cold minimum could then fit.
