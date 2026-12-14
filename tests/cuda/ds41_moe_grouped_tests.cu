@@ -269,6 +269,57 @@ void run_case(const dc::MoeShape& shape, const Experts& w, const std::vector<std
     ok &= same_bits(gemv.raw, grouped.raw, label + " raw");
     ok &= same_bits(gemv.y, grouped.y, label + " y");
 
+    // C03: verify half_sums_kernel touches ONLY active slots of a restricted expert range (leaves poisoned inactive slots untouched).
+    if (rows == 128U) {
+        dc::MoeRoutesView rb;
+        rb.ids = did.get(); rb.rows = rows; rb.top_k = K; rb.experts = shape.experts; rb.split = split;
+        rb.first = 0; rb.end = 8; rb.base = 0; rb.scratch = parts.routes_scratch; rb.out = parts.routes;
+        dc::enqueue_moe_routes(rb, nullptr);
+        STRIX_CUDA_CHECK(cudaMemset(ac.get(), 0x55, ac.size()));
+        STRIX_CUDA_CHECK(cudaMemset(gscratch.get(), 0x5A, gscratch.size()));
+        STRIX_CUDA_CHECK(cudaMemset(raw.get(), 0x7f, raw.size() * 4U));
+        dc::RoutedGateUpView gu;
+        gu.shape = shape; gu.weights = {w.gate, w.up, w.down}; gu.routes = parts.routes; gu.max_union = 8;
+        gu.max_rows = 8; gu.x = xa8; gu.act = {ac.get(), ad.get(), as.get(), slots, I, I};
+        dc::RoutedDownView dn;
+        dn.shape = shape; dn.weights = gu.weights; dn.routes = parts.routes; dn.max_union = 8; dn.max_rows = 8;
+        dn.act = gu.act; dn.raw = raw.get();
+        dc::enqueue_routed_gate_up_grouped(gu, rows, gscratch.get(), nullptr);
+        dc::enqueue_routed_down_grouped(dn, rows, gscratch.get(), nullptr);
+        STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got_raw = raw.download();
+        const auto got_scratch = gscratch.download();
+        const std::size_t hs_bytes = 2U * std::size_t{slots} * (I / 16U);
+        const std::size_t hs_off = gscratch.size() - ((hs_bytes + 255U) & ~std::size_t{255U});
+        std::size_t active_slots = 0, inactive_slots = 0;
+        for (std::uint32_t s = 0; s < slots; ++s) {
+            const bool active = ids[s] < 8U;
+            if (active) {
+                ++active_slots;
+                for (std::uint32_t i = 0; i < H; ++i) {
+                    const std::size_t idx = std::size_t{s} * H + i;
+                    if (std::memcmp(&got_raw[idx], &gemv.raw[idx], sizeof(float)) != 0) {
+                        ok = false;
+                        expect(false, label + " C03 active slot raw mismatch");
+                        break;
+                    }
+                }
+            } else {
+                ++inactive_slots;
+                const std::size_t base = hs_off + std::size_t{s} * (I / 16U) * 2U;
+                bool untouched = true;
+                for (std::size_t b = 0; b < (I / 16U) * 2U; ++b)
+                    if (got_scratch[base + b] != 0x5AU) { untouched = false; break; }
+                if (!untouched) {
+                    ok = false;
+                    expect(false, label + " C03 inactive slot half_sums overwritten");
+                    break;
+                }
+            }
+        }
+        expect(active_slots > 0 && inactive_slots > 0, label + " C03 range had both active and inactive slots");
+    }
+
     // the layer driver (its own workspace carve): grouped from 64 rows vs GEMVs only
     std::vector<float> layer_y[2], layer_raw[2];
     for (int gi = 0; gi < 2; ++gi) {

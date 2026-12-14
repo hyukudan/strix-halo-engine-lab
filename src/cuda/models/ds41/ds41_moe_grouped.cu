@@ -167,17 +167,27 @@ __global__ __launch_bounds__(1024) void batches_kernel(const std::uint32_t* begi
     if (threadIdx.x < kMaxTiles) b.next[threadIdx.x] = 0U;
 }
 
-// 16-element half sums of the A8 activation codes of every routed slot (the Q2_K offset term).
-__global__ __launch_bounds__(256) void half_sums_kernel(const std::int8_t* codes, std::uint64_t halves, std::int16_t* out) {
-    const std::uint64_t i = std::uint64_t{blockIdx.x} * 256U + threadIdx.x;
-    if (i >= halves) return;
-    const int4 v = *reinterpret_cast<const int4*>(codes + i * 16U);
-    int s = 0;
-    s = __dp4a(v.x, 0x01010101, s);
-    s = __dp4a(v.y, 0x01010101, s);
-    s = __dp4a(v.z, 0x01010101, s);
-    s = __dp4a(v.w, 0x01010101, s);
-    out[i] = static_cast<std::int16_t>(s);
+// 16-element half sums of the A8 activation codes of ONLY the active routed slots of this launch
+// (routes.slots[0 .. begins[counts[0]] - 1]), avoiding redundant full-tile scans across expert ranges
+// and never reading uninitialized codes of slots outside this range (C03).
+__global__ __launch_bounds__(256) void half_sums_kernel(const std::int8_t* codes, const std::uint32_t* slots,
+                                                        const std::uint32_t* begins, const std::uint32_t* counts,
+                                                        std::uint32_t inter_halves, std::int16_t* out) {
+    const std::uint32_t active_entries = begins[counts[0]];
+    for (std::uint32_t entry = blockIdx.x; entry < active_entries; entry += gridDim.x) {
+        const std::uint64_t slot = slots[entry];
+        const std::uint64_t base = slot * inter_halves;
+        for (std::uint32_t h = threadIdx.x; h < inter_halves; h += 256U) {
+            const std::uint64_t off = base + h;
+            const int4 v = *reinterpret_cast<const int4*>(codes + off * 16U);
+            int s = 0;
+            s = __dp4a(v.x, 0x01010101, s);
+            s = __dp4a(v.y, 0x01010101, s);
+            s = __dp4a(v.z, 0x01010101, s);
+            s = __dp4a(v.w, 0x01010101, s);
+            out[off] = static_cast<std::int16_t>(s);
+        }
+    }
 }
 
 __device__ __forceinline__ void mma_s8(std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
@@ -578,6 +588,36 @@ void check_grouped(const MoeShape& s) {
         throw std::invalid_argument("ds41 cuda moe grouped: unsupported shape");
 }
 
+// Configure max dynamic shared memory once per (CUDA context, kernel variant) using the shared context table (C21).
+// Sets the full validated dynamic ceiling on first use so any shape order (small then large or vice versa) succeeds
+// without repeating cudaFuncSetAttribute on every expert range.
+template <bool kIq2>
+void configure_grouped_smem(std::size_t smem) {
+    const auto symbol = reinterpret_cast<const void*>(grouped_kernel<kIq2>);
+    int ceiling = 0;
+    const auto status = ::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), symbol,
+        [symbol, smem](int& out) {
+            int device = 0;
+            if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return e;
+            int optin = 0;
+            if (const auto e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+                e != cudaSuccess)
+                return e;
+            cudaFuncAttributes attr{};
+            if (const auto e = cudaFuncGetAttributes(&attr, symbol); e != cudaSuccess) return e;
+            if (optin <= 0 || attr.sharedSizeBytes >= static_cast<std::size_t>(optin)) return cudaErrorInvalidValue;
+            const int limit = optin - static_cast<int>(attr.sharedSizeBytes);
+            const int want = std::min(limit, static_cast<int>(kIq2 ? 99U * 1024U - 2048U : 99U * 1024U));
+            if (static_cast<std::size_t>(want) < smem) return cudaErrorInvalidValue;
+            out = want;
+            return ::strix::cuda_core::launch_smem::set_ceiling(symbol, want);
+        },
+        ceiling);
+    STRIX_CUDA_CHECK(status);
+    if (smem > static_cast<std::size_t>(ceiling)) STRIX_CUDA_CHECK(cudaErrorInvalidValue);
+}
+
 }  // namespace
 
 std::size_t routed_grouped_workspace_bytes(std::uint32_t rows, const MoeShape& shape) noexcept {
@@ -597,7 +637,7 @@ void enqueue_routed_gate_up_grouped(const RoutedGateUpView& v, std::uint32_t row
                           v.act.codes, v.act.deltas, v.act.sums, v.gate_out, v.up_out, nullptr,
                           dynamic_grid(v.max_union, v.shape)};
     const std::size_t smem = grouped_smem(true, v.shape);
-    STRIX_CUDA_CHECK(cudaFuncSetAttribute(grouped_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    configure_grouped_smem<true>(smem);
     grouped_kernel<true><<<dim3(v.shape.inter / 32U, grid_y(rows, v.shape, p.dynamic)), kGThreads, smem, stream>>>(p);
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
@@ -606,16 +646,21 @@ void enqueue_routed_down_grouped(const RoutedDownView& v, std::uint32_t rows, vo
     if (!rows || !v.max_union) return;
     const Batches b = carve_batches(scratch, rows, v.shape);
     batches_kernel<<<1, 1024, 0, stream>>>(v.routes.begins, v.routes.counts, b);
-    const std::uint64_t halves = std::uint64_t{rows} * v.shape.top_k * (v.shape.inter / 16U);
-    half_sums_kernel<<<static_cast<unsigned>((halves + 255U) / 256U), 256, 0, stream>>>(v.act.codes, halves, b.half_sums);
+    const std::uint32_t dyn = dynamic_grid(v.max_union, v.shape);
+    const std::uint32_t inter_halves = v.shape.inter / 16U;
+    const std::uint32_t max_entries = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(std::uint64_t{rows} * v.shape.top_k, std::uint64_t{v.max_union} * rows));
+    const unsigned half_blocks = dyn ? std::min<unsigned>(max_entries, std::max<unsigned>(v.max_union * 4U, 32U)) : max_entries;
+    half_sums_kernel<<<half_blocks, 256, 0, stream>>>(v.act.codes, v.routes.slots, v.routes.begins, v.routes.counts,
+                                                      inter_halves, b.half_sums);
     const GroupedParams p{v.weights.down, nullptr, v.weights.down_ptrs, nullptr,
                           v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
                           v.routes.experts, v.routes.rows, v.routes.slots, b, v.act.codes, v.act.deltas, 0.0F,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, v.raw, dynamic_grid(v.max_union, v.shape)};
+                          nullptr, nullptr, nullptr, nullptr, nullptr, v.raw, dyn};
     if (!v.weights.down_ptrs && reinterpret_cast<std::uintptr_t>(v.weights.down) % 16U)
         throw std::invalid_argument("ds41 cuda moe grouped: down weights not 16-byte aligned");
     const std::size_t smem = grouped_smem(false, v.shape);
-    STRIX_CUDA_CHECK(cudaFuncSetAttribute(grouped_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    configure_grouped_smem<false>(smem);
     grouped_kernel<false><<<dim3(v.shape.hidden / kRows, grid_y(rows, v.shape, p.dynamic)), kGThreads, smem, stream>>>(p);
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
