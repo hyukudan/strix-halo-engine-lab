@@ -254,8 +254,16 @@ template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_
     unsigned step, unsigned* slots, Reply* reply) {
     static_assert(sizeof(uint4) == spec::MtpSelectorSplit::stamp_bytes);
     const uint4 a = *left, b = *right;
-    const bool drift = spec::mtp_selector_drift(a, b);
-    if (drift && !threadIdx.x) atomicAdd(traps, 1U);
+    // Only a protocol mismatch poisons the fold. A draft hidden digest that differs between the ranks' replicated
+    // trunks still folds the same exchanged partials on both ranks (same token and probability everywhere): it is
+    // counted for the receipt and the proposal stands, verified by the target like every other.
+    const bool drift = spec::mtp_selector_protocol_drift(a, b);
+    if (!threadIdx.x) {
+        if (drift) {
+            atomicAdd(traps + spec::mtp_selector_protocol_trap, 1U);
+            reply->drift |= 1U << step; // published by the finish body's system fence before `completed`
+        } else if (spec::mtp_selector_hidden_drift(a, b)) atomicAdd(traps + spec::mtp_selector_hidden_trap, 1U);
+    }
     const spec::MtpOrderedParts<Partial> all{reinterpret_cast<const Partial*>(left + 1),
         reinterpret_cast<const Partial*>(right + 1), split, drift};
     mtp_draft_selector::draft_argmax_finish_body<Second>(all, count, step, slots, reply, nullptr, {}, nullptr);
@@ -597,6 +605,9 @@ const std::uint32_t* HipMtpDraftHead::device_token(std::uint32_t step) const {
 std::vector<std::uint32_t> HipMtpDraftHead::read(std::uint32_t count) const {
     const auto& p=*impl_;require(count<=p.config.max_depth,"MTP draft read exceeds depth");
     const auto status=__atomic_load_n(&p.reply->status,__ATOMIC_ACQUIRE);
+    // A paired selector step whose packets disagree fails its status too; name it first (a protocol fault, not a NaN).
+    const auto drift=__atomic_load_n(&p.reply->drift,__ATOMIC_ACQUIRE);
+    require(!(drift&(count>=32U?~0U:(1U<<count)-1U)),"MTP draft selector packets differ between ranks (rows, depth, exchange or vocabulary)");
     require(!(status&((count>=16U?0U:(1U<<(2U*count)))-1U)),"MTP draft head selected a non-finite row");
     std::vector<std::uint32_t> tokens(p.reply->tokens,p.reply->tokens+count);
     for(const auto token:tokens) require(token<p.config.vocab_size,"MTP draft head produced out-of-vocabulary token");

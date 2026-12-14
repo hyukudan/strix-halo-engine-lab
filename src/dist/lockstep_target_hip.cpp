@@ -160,6 +160,7 @@ void TargetSession::finish(std::ostream& receipt) {
             << " joins=" << t.joins << " draft_heads=" << t.drafts << " target_graphs=" << s.target->launches()
             << " target_captures=" << s.target->captures() << " draft_graphs=" << (s.draft ? s.draft->launches() : 0U)
             << " mtp_head_graphs=" << (s.selector ? s.selector->launches() : 0U)
+            << " mtp_head_hidden_drift=" << (s.selector ? s.selector->hidden_drifts() : 0U)
             << " draft_tp=" << unsigned(s.options.trunk)
             << " draft_joins=" << t.trunk << " pulse_us=" << s.options.pulse_us << " pulses=" << s.link.pulses()
             << " divergence_traps=" << traps << " prepost_misses=" << s.link.prepost_misses() << '\n';
