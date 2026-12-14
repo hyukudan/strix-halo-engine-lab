@@ -260,12 +260,12 @@ if constexpr(BWords>=4U)
     // the same final word (unsigned max, moe_core/swiglu_h_tiles.hpp). A stage too small for the table keeps the
     // per-group atomics.
     using HMax=strix::moe_core::swiglu_h::MaxPartials<T::Groups,Batch>;
-    constexpr bool LdsMax=!Compact&&!CodeImg&&sizeof(Stage)>=HMax::bytes+(H16?4U*Batch:0U);
+    constexpr bool LdsMax=H16&&!Compact&&!CodeImg&&sizeof(Stage)>=HMax::bytes+4U*Batch;
     static_assert(!H16||(LdsMax&&!Code&&!Panel),"FP16 h: plain f16x tiles with the LDS max table");
     const bool publish_max=!Compact&&!CodeImg&&(!Code||!view.code_activation_bf16); // CTA-uniform (kernel argument)
     [[maybe_unused]] std::uint32_t* const hmax=reinterpret_cast<std::uint32_t*>(&sb[0]);
     if constexpr(LdsMax)if(publish_max)__syncthreads();
-    [[maybe_unused]] float hkeep[RowTiles][8];
+    [[maybe_unused]] std::conditional_t<H16, float[RowTiles][8], int> hkeep{};
 #pragma unroll
     for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb)
 #pragma unroll

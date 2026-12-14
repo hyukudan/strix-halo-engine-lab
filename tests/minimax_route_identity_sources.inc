@@ -336,7 +336,7 @@
 {"src/moe_core/hip_moe_exact_rows.inc", 0x0f25a662f85fed01ULL},
 {"src/moe_core/hip_moe_f16x_down_body.inc", 0xb463a6b09253d483ULL},
 {"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x42a0750923f98a4cULL},
-{"src/moe_core/hip_moe_f16x_project_body.inc", 0xf41eda8f4be8d458ULL},
+{"src/moe_core/hip_moe_f16x_project_body.inc", 0x560fd3e405197b7fULL},
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0x51d12d9cdcbcb843ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0xd7cc6706983edc5dULL},
