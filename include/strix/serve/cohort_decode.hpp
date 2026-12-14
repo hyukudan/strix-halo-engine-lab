@@ -295,6 +295,16 @@ struct CohortSampleWindow {
     return a;
 }
 
+// The rows of a greedy window kept by a rank that cannot see the request's stop ids: `keep` (greedy_window_keep) cut
+// at the first non-finite flag. A flagged row aborts the request only if plain greedy processes it, which a stop id
+// before it prevents, so the rows before the first flag are the part a rank may commit eagerly; a decoder keep inside
+// them is clean, and one that reaches the flagged row is the request abort. `flags` holds one word per window row.
+[[nodiscard]] inline std::uint32_t finite_window_keep(std::uint32_t keep, std::span<const std::uint32_t> flags) {
+    std::uint32_t n = 0;
+    while (n < keep && n < flags.size() && flags[n] == 0U) ++n;
+    return n;
+}
+
 // Model proposals selected by the lanes' arbiters. Each job has its own
 // speculative state and outputs. A backend may execute the jobs together.
 struct CohortChainDraft {
