@@ -28,6 +28,22 @@ hm::Reading host(std::uint64_t total, std::uint64_t available) {
     return r;
 }
 
+// Impl::planned_layer_rows (src/hip_deepseek41_prefill.hip) on the DS41 geometry: encoder layers run every row, a decoder
+// layer the cone of plan_suffix_replay with its start rounded down to the window.
+std::vector<std::uint32_t> planned(std::uint32_t T, std::uint32_t window, std::uint32_t draft_rows) {
+    std::vector<std::uint32_t> r(40U, T);
+    strix::ds41::SuffixReplayGeometry g;
+    g.layers = 40U;
+    g.draft_rows = draft_rows;
+    for (const auto& pl : strix::ds41::plan_suffix_replay(g, 0U, T).layers)
+        if (pl.layer < 40U) r[pl.layer] = T - static_cast<std::uint32_t>(pl.out_begin / window * window);
+    return r;
+}
+std::vector<std::uint32_t> widest(std::uint32_t max_positions, std::uint32_t window, std::uint32_t draft_rows) {
+    return cache::widest_layer_rows(40U, max_positions, window, [&](std::uint32_t T) { return planned(T, window, draft_rows); });
+}
+unsigned missed_by_last = 0;
+
 }  // namespace
 
 int main() {
@@ -183,22 +199,58 @@ int main() {
                "negative control: another inter changes the bytes");
     }
     {
-        const auto measured_a8 = cache::a8_layers("0-3,20-39").value();
-        const auto at_load = cache::load_mask(40U, measured_a8);
-        expect(cache::layer_bits(at_load) == 0xFFFF0U, "load mask = the measured run's w4a4_mask ffff0");
-        expect(cache::layer_bits(cache::load_mask(40U, {})) == normal, "load mask without override = every policy A4 layer");
-        expect(cache::layer_bits(cache::load_mask(40U, {})) != 0xFFFF0U, "negative control: the override narrows the load mask");
-        // Every run's layer set (any threshold, any cone) is inside the load mask: the tables a run reads were built at load.
-        bool subset = true;
-        for (const auto& a8 : {A8Override{}, measured_a8, cache::a8_layers("4-35:down").value(), cache::a8_layers("1-3,36-38").value()})
-            for (const auto min : {0U, 1U, 4096U, 8192U, 16384U, 40000U})
-                for (const auto& rows : {full, cone, std::vector<std::uint32_t>(40U, 512U)}) {
-                    const auto run = cache::layer_bits(cache::layer_mask(rows, min, a8));
-                    subset = subset && (run & ~cache::layer_bits(cache::load_mask(40U, a8))) == 0U;
+        // The cluster witness (DeepSeek-V4.1-Flash-1017-Q2, STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38, 32.5K prompt): the run reported
+        // a8_layers=0-3,20-39 w4a4_mask=ffff0. Layers 0 and 39 are the policy's A8 layers and 1-3, 36-38 the override;
+        // 20-35 are A4 by policy but are decoder layers, whose cone of trailing rows never reaches MIN_ROWS = 8192.
+        const auto override_a8 = cache::a8_layers("1-3,36-38").value();
+        const auto at_load = cache::load_mask(widest(32768U, 8U, 0U), 8192U, override_a8);
+        expect(cache::layer_bits(at_load) == 0xFFFF0U, "load mask = the measured run's w4a4_mask ffff0 (16 layers)");
+        expect(cache::layer_bits(at_load) == cache::layer_bits(cache::layer_mask(planned(32500U, 8U, 0U), 8192U, override_a8)),
+               "load mask = the 32.5K run's own layer_mask");
+        expect(160U * cache::step_table_bytes(192U, 5120U, 2304U) < 32U * kGiB, "16 layers: 3.16 GiB per rank");
+        // Negative control: the previous rule (policy + override at any row count) built 32 layers (4-35), 6.33 GiB.
+        const auto any_rows = cache::layer_bits(cache::layer_mask(std::vector<std::uint32_t>(40U, 1U), 0U, override_a8));
+        expect(std::popcount(any_rows) == 32 && any_rows != cache::layer_bits(at_load),
+               "negative control: ignoring the rows builds 32 layers, 16 of them never read");
+        // Decoder layers (20-39) are never built at load at the default threshold, whatever the prompt length, window,
+        // drafter seed or override; nor is any layer outside the policy (0, 39) or inside the override.
+        bool decoders = true, policy = true, overrides = true;
+        for (const auto max : {8192U, 16384U, 32768U, 65536U, 131072U, 1048576U})
+            for (const auto w : {8U, 64U, 128U, 256U})
+                for (const auto draft : {0U, 128U})
+                    for (const auto& a8 : {A8Override{}, override_a8, cache::a8_layers("4-35:down").value()}) {
+                        const auto bits = cache::layer_bits(cache::load_mask(widest(max, w, draft), 8192U, a8));
+                        decoders = decoders && (bits >> 20U) == 0U;
+                        policy = policy && (bits & ~normal) == 0U;
+                        overrides = overrides && (bits & a8.all) == 0U;
+                    }
+        expect(decoders, "decoder layers 20-39 are never built at load at MIN_ROWS 8192");
+        expect(policy, "policy A8 layers (0, 39) are never built at load");
+        expect(overrides, "STRIX_DS41_W4A4_A8_LAYERS layers are never built at load");
+        // Without the cone every layer runs every row: the 32 policy layers left by the override are all read, all built.
+        const auto no_cone = [](std::uint32_t T) { return std::vector<std::uint32_t>(40U, T); };
+        expect(cache::layer_bits(cache::load_mask(cache::widest_layer_rows(40U, 32768U, 8U, no_cone), 8192U, override_a8)) == any_rows,
+               "no cone: every policy layer reaches the threshold and is built");
+        expect(cache::layer_bits(cache::load_mask(cache::widest_layer_rows(40U, 4096U, 8U, no_cone), 8192U, override_a8)) == 0U,
+               "max_positions below the threshold: nothing is built at load");
+        // Every fresh run's layer set is inside the load mask, at every prompt length up to max_positions, including a
+        // threshold inside the decoder cone, where the window's rounding decides; the widest_layer_rows period bound.
+        const std::uint32_t max = 6000U;
+        for (const auto w : {8U, 256U})
+            for (const auto draft : {0U, 128U})
+                for (const auto min : {0U, 1U, 2000U, 2600U, 2700U, 2800U, 2900U, 4096U, 8192U}) {
+                    const auto load = cache::layer_bits(cache::load_mask(widest(max, w, draft), min, {}));
+                    const auto last = cache::layer_bits(cache::load_mask(planned(max, w, draft), min, {}));
+                    bool subset = true, last_only = true;
+                    for (std::uint32_t T = 1U; T <= max; ++T) {
+                        const auto run = cache::layer_bits(cache::layer_mask(planned(T, w, draft), min, {}));
+                        subset = subset && (run & ~load) == 0U;
+                        last_only = last_only && (run & ~last) == 0U;
+                    }
+                    expect(subset, "a fresh run's layer mask is a subset of the load mask");
+                    if (!last_only) ++missed_by_last;
                 }
-        expect(subset, "a run's layer mask is a subset of the load mask");
-        expect((cache::layer_bits(cache::layer_mask(full, 8192U, {})) & ~cache::layer_bits(at_load)) != 0U,
-               "negative control: a run without the override needs tables the narrowed load mask lacks");
+        expect(missed_by_last != 0U, "negative control: the rows of max_positions alone miss a shorter prompt's decoder layer");
     }
     {
         expect(cache::memory_short(cache::kShortMemory) && cache::memory_short(cache::kMemoryQuery) &&
@@ -209,14 +261,14 @@ int main() {
         // The measured sequence: load, a 512-row warm-up (no layer reaches 8192 rows), then a 32.5K prompt. Model of Routed's
         // built flags: a table is searched (steps_ms > 0) only when its flag is clear at the layer's first pass.
         const auto searches = [&](bool at_load, const char* warmup_reason) {
-            const auto a8 = cache::a8_layers("0-3,20-39").value();
+            const auto a8 = cache::a8_layers("1-3,36-38").value();
             std::vector<std::uint8_t> built(40U, 0U);
-            if (at_load) built = cache::load_mask(40U, a8);
+            if (at_load) built = cache::load_mask(widest(32768U, 8U, 0U), 8192U, a8);
             const auto warm = cache::layer_mask(std::vector<std::uint32_t>(40U, 512U), 8192U, a8);
             expect(cache::layer_bits(warm) == 0U, "the warm-up admits no layer");
             if (cache::memory_short(warmup_reason)) std::fill(built.begin(), built.end(), std::uint8_t{0});  // release(st, keep_steps = false)
             unsigned n = 0;
-            const auto run = cache::layer_mask(full, 8192U, a8);
+            const auto run = cache::layer_mask(planned(32500U, 8U, 0U), 8192U, a8);
             for (std::size_t l = 0; l < run.size(); ++l)
                 if (run[l] != 0U && built[l] == 0U) ++n;
             return n;

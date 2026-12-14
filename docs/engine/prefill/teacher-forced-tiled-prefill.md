@@ -312,9 +312,15 @@ with resident codes and `cache_hits` those that needed no encode in
 this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
 
 `STRIX_DS41_W4A4_STEPS_AT_LOAD` (default on; `0` restores the
-first-pass search) builds the step tables of every layer the policy and
-`STRIX_DS41_W4A4_A8_LAYERS` give a W4A4 route at load, before the
-warm-up run, with the same kernel and inputs as a layer's first W4A4
+first-pass search) builds, at load and before the warm-up run, the step
+tables of every layer a fresh prompt of up to `max_positions` rows runs
+on W4A4: the run's own layer rule (the policy,
+`STRIX_DS41_W4A4_A8_LAYERS` and `STRIX_DS41_W4A4_MIN_ROWS`) applied to
+the most rows each layer plans for such a prompt. Decoder layers run only
+the cone of trailing rows (a few thousand), below the default 8192-row
+threshold, so they get no table: with `STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38`
+the load builds layers 4-19 (`w4a4_mask=ffff0`), not the 32 policy
+layers 4-35. It uses the same kernel and inputs as a layer's first W4A4
 pass. The bytes are the same, so the first long prompt reports
 `steps_ms=0.0` with the same logits. One FP32 step per output and 128
 inputs: 1,105,920 bytes per expert, 202.5 MiB per layer on an

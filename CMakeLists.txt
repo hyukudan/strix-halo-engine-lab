@@ -9368,6 +9368,7 @@ if(BUILD_TESTING)
     add_test(NAME strix-ds41-prefill-tuning-tests COMMAND strix-ds41-prefill-tuning-tests)
     add_executable(strix-ds41-w4a4-cache-tests tests/ds41_w4a4_cache_tests.cpp)
     target_include_directories(strix-ds41-w4a4-cache-tests PRIVATE include)
+    target_link_libraries(strix-ds41-w4a4-cache-tests PRIVATE strix_ds41_prefill)  # plan_suffix_replay: the load mask's rows
     target_compile_features(strix-ds41-w4a4-cache-tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_definitions(strix-ds41-w4a4-cache-tests PRIVATE _CRT_SECURE_NO_WARNINGS)

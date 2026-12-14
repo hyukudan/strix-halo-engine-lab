@@ -1041,8 +1041,9 @@ struct DevicePrefill::Impl {
         return allocate_w4a4(mask, window.rows, w4a4_cache_fit(mask, window));
     }
     // STRIX_DS41_W4A4_STEPS_AT_LOAD (default on): at load, while W4A4 is this process's route (STRIX_MOE_EXPERT_GEMM=w4a4,
-    // FAST MoE, resident experts), search the step tables of every layer the policy and STRIX_DS41_W4A4_A8_LAYERS give a
-    // W4A4 route (load_mask) with the same kernel and inputs as a layer's first pass (Routed::prebuild): the same bytes, so
+    // FAST MoE, resident experts), search the step tables of every layer a fresh prompt of up to max_positions rows can
+    // run on W4A4 (load_mask: the policy, STRIX_DS41_W4A4_A8_LAYERS and STRIX_DS41_W4A4_MIN_ROWS against each layer's
+    // widest planned rows) with the same kernel and inputs as a layer's first pass (Routed::prebuild): the same bytes, so
     // the first long prompt reports steps_ms=0. Admitted only when those tables, the codes scratch and the widest MoE window
     // of a max_positions prompt fit the free memory less the reserve together (check_w4a4), so the tables never take room a
     // later admission needs; else nothing is built here and the first W4A4 pass of each layer searches it, as before.
@@ -1065,7 +1066,12 @@ struct DevicePrefill::Impl {
                                                      static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size));
                 why != nullptr && why[0] != 0)
                 return why;
-        const auto mask = cache::load_mask(options.layers, *a8);
+        // The run's own mask rule (layer_mask) at the widest rows a fresh prompt gives each layer and the run's row
+        // threshold: the decoder layers' cone stays below STRIX_DS41_W4A4_MIN_ROWS, so they hold no table.
+        const auto widest = cache::widest_layer_rows(options.layers, options.max_positions, options.window_rows,
+                                                     [this](std::uint32_t T) { return planned_layer_rows(T); });
+        const auto mask = cache::load_mask(widest, w4a4_min_rows(), *a8);
+        if (cache::layer_bits(mask) == 0U) return cache::kNoLayers;
         ds41::w4a4_cache::Window window;
         const std::string why = check_w4a4(mask, options.max_positions, window);
         if (!why.empty() || window.rows != w4a4_capacity(options.max_positions)) {
