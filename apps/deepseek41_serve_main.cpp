@@ -179,6 +179,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "deepseek41/serve/ds41_cohort_dspark.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
@@ -453,11 +454,17 @@ void check_unit(BatchForward& fwd, std::uint32_t rank, strix::deepseek41::sched:
     if (peer.command != ack.command || !(mine == other)) poisoned(rank, "prefill task: unit completion differs between ranks");
 }
 
-// The drafter's device bytes on a drafting rank (DeviceDrafter::footprint over a.slots contexts + the speculator's
-// kept-row staging), against what the device actually lost while they were set up (logged before READY).
-std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, const Args& a, std::string* detail = nullptr) {
-    const auto f = strix::ds41::dspark::DeviceDrafter::footprint(w, a.slots);
-    const auto staging = strix::deepseek41::BatchSpeculator::staging_bytes(a.slots);
+// The drafter contexts this rank allocates (sched::dspark_context_slots): one per slot on a drafting rank of the
+// native route, the slots this rank owns on the cohort route; 0 = no drafter on this rank.
+std::uint32_t dspark_context_slots(const Args& a, std::uint32_t rank) {
+    return strix::deepseek41::sched::dspark_context_slots(a.cohort(), a.cohort_lane_spec, !a.dspark.empty(), a.slots, a.dspark_ranks, rank);
+}
+// The drafter's device bytes on a drafting rank (DeviceDrafter::footprint over its contexts + their kept-row
+// staging), against what the device actually lost while they were set up (logged before READY).
+std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, const Args& a, std::uint32_t rank, std::string* detail = nullptr) {
+    const auto contexts = dspark_context_slots(a, rank);
+    const auto f = strix::ds41::dspark::DeviceDrafter::footprint(w, contexts);
+    const auto staging = strix::deepseek41::BatchSpeculator::staging_bytes(contexts);
     const auto mib = [](std::uint64_t b) { return static_cast<double>(b) / 1048576.0; };
     if (detail) {
         char b[200];
@@ -474,8 +481,8 @@ std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, cons
 // prefill's own weights are known only once it loads.
 strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::uint32_t rank) {
     strix::deepseek41::batch_rows::Residency pending;
-    if (!a.dspark.empty() && (rank == 0U || a.dspark_ranks == 2U))
-        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a));
+    if (dspark_context_slots(a, rank) != 0U)
+        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a, rank));
     if (a.device_prefill && !a.prefill_rows_auto)
         pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context));
     return pending;
@@ -488,7 +495,7 @@ void log_dspark_resident(std::uint32_t rank, std::uint64_t free_before, std::uin
 }
 void log_dspark_memory(std::uint32_t rank, const strix::ds41::dspark::Weights& w, const Args& a, std::uint64_t free_before, std::uint64_t free_after) {
     std::string detail;
-    const auto est = dspark_footprint_bytes(w, a, &detail);
+    const auto est = dspark_footprint_bytes(w, a, rank, &detail);
     const auto fell = free_before > free_after ? free_before - free_after : std::uint64_t{0};
     std::fprintf(stderr, "rank %u: DSpark memory: footprint %.1f MiB (%s); device free fell by %.1f MiB\n", rank, static_cast<double>(est) / 1048576.0,
                  detail.c_str(), static_cast<double>(fell) / 1048576.0);
@@ -4604,50 +4611,23 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
 // this object only maintains the drafter's own context from target taps.
 namespace cohort_dspark = strix::ds41::dspark;
 
+// The drafter holds contexts and kept-row staging only for the slots this rank owns (ds41_cohort_dspark.hpp): a rank
+// of a two-drafter pair allocates half of them, addressed by the slot's rank-local index.
 struct CohortDspark {
-    CohortDspark(BatchForward& fwd, const Args& a, const cohort_dspark::Weights& weights)
-        : device(weights), taps(device, a.slots, tap_width(fwd), fwd.stream()), vocabulary(a.dspark_vocab),
-          vocab_at(a.slots) {
-        device.set_sequences(a.slots);
+    using Owned = strix::deepseek41::serve::OwnedDraftSlots;
+    CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary)
+        : device(weights), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
+        device.set_sequences(owned.count());
     }
 
     static std::size_t tap_width(const BatchForward& fwd) {
         const auto& c = fwd.model().config;
         return std::size_t{c.hc_mult} * c.hidden_size;
     }
-    void seed(std::uint32_t slot, std::span<const std::uint32_t> history,
-              const strix::deepseek41::DevicePrefill::DraftSeed& rows, void* stream) {
-        device.select(slot);
-        device.reset();
-        device.set_vocabulary(cohort_dspark::choose_vocabulary(vocabulary, history).vocabulary);
-        vocab_at.at(slot) = 0U;
-        taps.reset(slot);
-        const auto keep = std::min(rows.rows, cohort_dspark::DeviceTapStaging::capacity);
-        if (keep != 0U && std::uint64_t{rows.first} + rows.rows != history.size())
-            throw std::logic_error("cohort DSpark: prefill tap positions do not reach the slot frontier");
-        device.skip_to(history.size() - keep);
-        taps.stage(slot, rows.streams, rows.rows - keep, keep, stream);
-        taps.flush(slot);
-    }
-    void prepare_draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor) {
-        taps.flush(slot);
-        device.select(slot);
-        if (device.next() != history.size()) throw std::logic_error("cohort DSpark: tap rows do not reach the slot frontier");
-        auto& at = vocab_at.at(slot);
-        (void)device.add_vocabulary(history.subspan(at));
-        (void)device.add_vocabulary(std::span(&anchor, 1));
-        at = history.size();
-    }
-    cohort_dspark::Draft draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor,
-                              std::uint32_t depth) {
-        prepare_draft(slot, history, anchor);
-        return device.draft(anchor, false, nullptr, depth);
-    }
 
     cohort_dspark::DeviceDrafter device;
     cohort_dspark::DeviceTapStaging taps;
-    const std::string vocabulary;
-    std::vector<std::size_t> vocab_at;
+    strix::deepseek41::serve::CohortDraftContexts<cohort_dspark::DeviceDrafter, cohort_dspark::DeviceTapStaging> contexts;
 };
 
 // --serve-route cohort: the shared serving path. The engine operations of the DeepSeek cohort decoder
@@ -4691,21 +4671,19 @@ struct CohortEngineOps {
     std::atomic<std::uint64_t> draft_calls{0}, draft_batches{0}, draft_exchanges{0};
     std::atomic<double> draft_seconds{0.0}, draft_exchange_seconds{0.0};
 
-    [[nodiscard]] bool owns_draft(std::uint32_t slot) const {
-        return drafter && strix::spec::pair_round::slot_drafter_rank(slot, draft_ranks) == rank;
-    }
+    [[nodiscard]] bool owns_draft(std::uint32_t slot) const { return drafter && drafter->contexts.owns(slot); }
     void seed(std::uint32_t slot, const strix::deepseek41::DevicePrefill::DraftSeed& seed_rows) {
-        if (owns_draft(slot)) drafter->seed(slot, hist.at(slot), seed_rows, fwd.stream());
+        if (owns_draft(slot)) drafter->contexts.seed(slot, hist.at(slot), seed_rows, fwd.stream());
     }
     void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t) {
-        if (owns_draft(slot)) drafter->taps.stage(slot, fwd.captured_streams(), first, count, fwd.stream());
+        if (owns_draft(slot)) drafter->contexts.keep(slot, fwd.captured_streams(), first, count, fwd.stream());
     }
     cohort_dspark::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position,
                                std::uint32_t depth) {
         if (!owns_draft(slot) || hist.at(slot).size() != position)
             throw std::logic_error("cohort DSpark: draft without local committed target rows");
         const auto start = Clock::now();
-        auto out = drafter->draft(slot, hist[slot], anchor, depth);
+        auto out = drafter->contexts.draft(slot, hist[slot], anchor, depth);
         const auto end = Clock::now();
         gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
         draft_seconds.fetch_add(std::chrono::duration<double>(end - start).count(), std::memory_order_relaxed);
@@ -4728,10 +4706,8 @@ struct CohortEngineOps {
         const auto start = Clock::now();
         std::vector<cohort_dspark::DeviceDrafter::DraftRequest> requests;
         requests.reserve(lanes.size());
-        for (const auto& lane : lanes) {
-            drafter->prepare_draft(lane.slot, hist[lane.slot], lane.anchor);
-            requests.push_back({lane.slot, lane.anchor, lane.room});
-        }
+        for (const auto& lane : lanes)  // the drafter addresses the slot's rank-local context
+            requests.push_back({drafter->contexts.prepare_draft(lane.slot, hist[lane.slot], lane.anchor), lane.anchor, lane.room});
         out = drafter->device.draft_batch(requests);
         const auto end = Clock::now();
         gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
@@ -4937,11 +4913,13 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto route = serve::decode_route_name(a.decode_route);
     if (draft_ranks != 0U) dog.pause(true);
     std::unique_ptr<CohortDspark> drafter;
-    if (rank < draft_ranks) {
+    if (const auto contexts = dspark_context_slots(a, rank); contexts != 0U) {  // a rank that owns no slot loads none
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
         const auto free_before = fwd.device_memory().first;
-        drafter = std::make_unique<CohortDspark>(fwd, a, weights->weights);
+        drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank), a.dspark_vocab);
         log_dspark_memory(rank, weights->weights, a, free_before, fwd.device_memory().first);
+        std::fprintf(stderr, "rank %u: cohort DSpark contexts %u of %u slots (owner-local, drafter ranks %u)\n", rank, contexts, a.slots,
+                     draft_ranks);
     }
     auto prefill = make_prefill(a);
     if (!prefill) throw std::logic_error("cohort route: no device prefill");
@@ -5393,13 +5371,14 @@ void describe(const Args& a) {
         mem.set("kv_pool_bytes", serve::Json(f.pool));
         if (f.trellis != 0U) mem.set("trellis_bytes", serve::Json(f.trellis));  // + the library workspaces (queried at load)
         std::uint64_t dspark = 0;
-        if (dw && (r == 0U || a.dspark_ranks == 2U)) {
-            const auto df = strix::ds41::dspark::DeviceDrafter::footprint(dw->weights, a.slots);
+        if (const auto contexts = dspark_context_slots(a, r); dw && contexts != 0U) {
+            const auto df = strix::ds41::dspark::DeviceDrafter::footprint(dw->weights, contexts);
             mem.set("dspark_weights_bytes", serve::Json(df.weights));
             mem.set("dspark_scratch_bytes", serve::Json(df.scratch));
+            mem.set("dspark_contexts", serve::Json(static_cast<std::uint64_t>(contexts)));
             mem.set("dspark_context_bytes", serve::Json(df.contexts));
-            mem.set("dspark_staging_bytes", serve::Json(strix::deepseek41::BatchSpeculator::staging_bytes(a.slots)));
-            dspark = dspark_footprint_bytes(dw->weights, a);
+            mem.set("dspark_staging_bytes", serve::Json(strix::deepseek41::BatchSpeculator::staging_bytes(contexts)));
+            dspark = dspark_footprint_bytes(dw->weights, a, r);
         }
         // the target (BatchForward::footprint) + the drafter; the trellis library workspaces and hipMalloc rounding are not in it
         mem.set("total_bytes", serve::Json(f.weights + f.state_per_slot * a.slots + f.workspace + f.pool + f.trellis + dspark));

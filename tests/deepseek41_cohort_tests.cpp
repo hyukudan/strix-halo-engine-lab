@@ -6,6 +6,7 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "deepseek41/serve/ds41_cohort_dspark.hpp"
 #include "replica_test_transport.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -1835,9 +1836,210 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
     }
 }
 
+// The cohort route's drafter contexts are owner-local (ds41_cohort_dspark.hpp): a rank allocates one per slot it
+// owns and addresses it by the slot's rank-local index. The fakes are sized like the device objects and refuse any
+// index beyond what was allocated.
+struct FakeContextDevice {
+    struct Context {
+        std::uint64_t next = 0;
+        std::vector<std::uint32_t> added;
+        std::uint32_t resets = 0, drafts = 0;
+        std::uint32_t vocabulary_core = 0;
+    };
+    struct Draft {
+        std::uint32_t context, anchor, depth;
+    };
+    std::vector<Context> contexts;
+    std::uint32_t selected = 0;
+    void set_sequences(std::uint32_t count) { contexts.assign(count, {}); }
+    void select(std::uint32_t at) {
+        (void)contexts.at(at);
+        selected = at;
+    }
+    void reset() {
+        auto& c = contexts.at(selected);
+        const auto resets = c.resets + 1U;
+        c = {};
+        c.resets = resets;
+    }
+    void set_vocabulary(const strix::ds41::dspark::Vocab& v) { contexts.at(selected).vocabulary_core = v.core; }
+    void skip_to(std::uint64_t position) { contexts.at(selected).next = position; }
+    [[nodiscard]] std::uint64_t next() const { return contexts.at(selected).next; }
+    std::size_t add_vocabulary(std::span<const std::uint32_t> ids) {
+        auto& added = contexts.at(selected).added;
+        added.insert(added.end(), ids.begin(), ids.end());
+        return ids.size();
+    }
+    Draft draft(std::uint32_t anchor, bool, const void*, std::uint32_t depth) {
+        ++contexts.at(selected).drafts;
+        return {selected, anchor, depth};
+    }
+};
+struct FakeContextTaps {
+    static constexpr std::uint32_t capacity = 128U;
+    struct Staged {
+        std::uint32_t first, count;
+    };
+    FakeContextTaps(FakeContextDevice& d, std::uint32_t count) : device(d), pending(count) {}
+    FakeContextDevice& device;
+    std::vector<std::vector<Staged>> pending;
+    std::vector<Staged> staged;  // every stage call, in order
+    void reset(std::uint32_t at) { pending.at(at).clear(); }
+    void stage(std::uint32_t at, int, std::uint32_t first, std::uint32_t count, void*) {
+        if (count == 0U) return;
+        pending.at(at).push_back({first, count});
+        staged.push_back({first, count});
+    }
+    void flush(std::uint32_t at) {
+        for (const auto& s : pending.at(at)) device.contexts.at(at).next += s.count;
+        pending.at(at).clear();
+    }
+};
+struct FakeSeedRows {
+    int streams = 0;
+    std::uint32_t rows = 0;
+    std::uint64_t first = 0;
+};
+
+void test_owner_local_drafter() {
+    namespace pr = strix::spec::pair_round;
+    using Contexts = ds::CohortDraftContexts<FakeContextDevice, FakeContextTaps>;
+    const auto throws_logic = [](auto&& f) {
+        try {
+            f();
+        } catch (const std::logic_error&) {
+            return true;
+        } catch (...) {
+        }
+        return false;
+    };
+    // the count and the dense index, for every slot count and one or two drafters
+    for (std::uint32_t slots = 0; slots <= 33U; ++slots) {
+        for (const std::uint32_t ranks : {1U, 2U}) {
+            std::uint32_t total = 0;
+            for (std::uint32_t rank = 0; rank < 2U; ++rank) {
+                const ds::OwnedDraftSlots owned(slots, ranks, rank);
+                std::vector<bool> used(owned.count(), false);
+                std::uint32_t seen = 0;
+                for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                    const bool mine = pr::slot_drafter_rank(slot, ranks) == rank;
+                    check(owned.owns(slot) == mine, "owner-local contexts: ownership is the shared cohort's drafter rank");
+                    if (!mine) {
+                        check(throws_logic([&] { (void)owned.context(slot); }), "owner-local contexts: a slot of the other rank has no context");
+                        continue;
+                    }
+                    const auto at = owned.context(slot);
+                    check(at < owned.count() && !used.at(at), "owner-local contexts: each owned slot has its own allocated context");
+                    if (at < used.size()) used[at] = true;
+                    ++seen;
+                }
+                check(seen == owned.count(), "owner-local contexts: the allocation is exactly the owned slots");
+                check(!owned.owns(slots) && !owned.owns(slots + 1U), "owner-local contexts: no context beyond the slot count");
+                total += owned.count();
+            }
+            check(total == slots, "owner-local contexts: the ranks together hold one context per slot");
+        }
+    }
+    check(ds::OwnedDraftSlots(16U, 2U, 0U).count() == 8U && ds::OwnedDraftSlots(16U, 2U, 1U).count() == 8U &&
+              ds::OwnedDraftSlots(16U, 1U, 0U).count() == 16U && ds::OwnedDraftSlots(16U, 1U, 1U).count() == 0U,
+          "owner-local contexts: two drafters halve each rank's contexts, one drafter keeps them on rank 0");
+
+    for (const std::uint32_t ranks : {1U, 2U}) {
+        for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+            const std::uint32_t slots = 5U;
+            const ds::OwnedDraftSlots owned(slots, ranks, rank);
+            FakeContextDevice device;
+            device.set_sequences(owned.count());
+            FakeContextTaps taps(device, owned.count());
+            Contexts contexts(device, taps, owned, "full");
+            // every owned slot serves a request, in an order that interleaves the contexts
+            std::vector<Rows> hist(slots);
+            for (std::uint32_t slot = slots; slot-- != 0U;) {
+                if (!contexts.owns(slot)) {
+                    check(throws_logic([&] { contexts.seed(slot, hist[slot], FakeSeedRows{}, nullptr); }) &&
+                              throws_logic([&] { contexts.keep(slot, 0, 0U, 1U, nullptr); }) &&
+                              throws_logic([&] { (void)contexts.prepare_draft(slot, hist[slot], 1U); }),
+                          "owner-local contexts: a slot of the other rank is refused, never allocated");
+                    continue;
+                }
+                hist[slot].assign(10U + slot, 100U + slot);
+                contexts.seed(slot, hist[slot], FakeSeedRows{0, 4U, hist[slot].size() - 4U}, nullptr);
+                const auto& c = device.contexts.at(contexts.context(slot));
+                check(c.next == hist[slot].size() && c.resets == 1U && c.added.empty(), "owner-local contexts: a seed reaches the prompt frontier");
+            }
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                if (!contexts.owns(slot)) continue;
+                const auto at = contexts.context(slot);
+                // two kept rows, then a draft: the context holds the history and the anchor
+                hist[slot].push_back(200U + slot);
+                hist[slot].push_back(300U + slot);
+                contexts.keep(slot, 0, 0U, 2U, nullptr);
+                const auto got = contexts.draft(slot, hist[slot], 7U, 5U);
+                auto want = hist[slot];
+                want.push_back(7U);
+                check(got.context == at && got.anchor == 7U && got.depth == 5U && device.contexts[at].added == want &&
+                          device.contexts[at].next == hist[slot].size(),
+                      "owner-local contexts: a draft runs on the slot's own context with its history");
+                // the next draft adds only the new row and its anchor
+                hist[slot].push_back(400U + slot);
+                contexts.keep(slot, 0, 2U, 1U, nullptr);
+                check(contexts.prepare_draft(slot, hist[slot], 8U) == at, "owner-local contexts: the batch request addresses the local context");
+                want.push_back(400U + slot);
+                want.push_back(8U);
+                check(device.contexts[at].added == want, "owner-local contexts: only uncommitted ids are added");
+                // a draft whose kept rows are missing is refused
+                hist[slot].push_back(500U);
+                check(throws_logic([&] { (void)contexts.prepare_draft(slot, hist[slot], 9U); }),
+                      "owner-local contexts: a draft behind the slot frontier is refused");
+                hist[slot].pop_back();
+            }
+            // slot reuse: a new request restarts that slot's context and leaves the others as they were
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                if (!contexts.owns(slot)) continue;
+                const auto at = contexts.context(slot);
+                const auto before = device.contexts;
+                contexts.keep(slot, 0, 0U, 3U, nullptr);  // rows of the finished request still staged
+                const Rows prompt(300U, 9U);  // more prefill rows than the staging holds: its last 128
+                taps.staged.clear();
+                contexts.seed(slot, prompt, FakeSeedRows{0, 300U, 0U}, nullptr);
+                check(taps.staged.size() == 1U && taps.staged[0].first == 300U - FakeContextTaps::capacity &&
+                          taps.staged[0].count == FakeContextTaps::capacity,
+                      "owner-local contexts: a seed keeps the last staged rows of the prefill");
+                check(device.contexts[at].resets == before[at].resets + 1U && device.contexts[at].next == prompt.size() &&
+                          device.contexts[at].added.empty() && device.contexts[at].drafts == 0U,
+                      "owner-local contexts: a reused slot restarts its context at the new prompt");
+                (void)contexts.prepare_draft(slot, prompt, 3U);
+                check(device.contexts[at].added.size() == prompt.size() + 1U, "owner-local contexts: a reused slot adds its whole new history");
+                for (std::uint32_t other = 0; other < owned.count(); ++other) {
+                    if (other == at) continue;
+                    check(device.contexts[other].next == before[other].next && device.contexts[other].added == before[other].added &&
+                              device.contexts[other].resets == before[other].resets,
+                          "owner-local contexts: reusing a slot leaves the other contexts untouched");
+                }
+                check(throws_logic([&] { contexts.seed(slot, prompt, FakeSeedRows{0, 4U, 0U}, nullptr); }),
+                      "owner-local contexts: prefill rows short of the frontier are refused");
+            }
+        }
+    }
+    // a rank that owns no slot (the second drafter of a one-slot pair) builds no contexts
+    {
+        const ds::OwnedDraftSlots none(1U, 2U, 1U);
+        FakeContextDevice device;
+        FakeContextTaps taps(device, 0U);
+        bool refused = false;
+        try {
+            Contexts contexts(device, taps, none, "full");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(none.count() == 0U && refused, "owner-local contexts: a rank that owns no slot has no drafter state");
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_owner_local_drafter();
     test_stream_overlap_scope();
     test_decode_overlap(1U, 0U);
     test_decode_overlap(8U, 0U);

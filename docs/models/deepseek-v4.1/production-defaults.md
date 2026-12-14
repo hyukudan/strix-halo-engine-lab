@@ -194,6 +194,14 @@ the startup line `cohort DSpark coop requested R effective 0 reason=...`,
 in `--print-effective-config` carry requested, effective and the reason, an
 explicit `STRIX_DS41_DSPARK_COOP=1` is recorded as a declined setting, and the
 pair hello and worker identity carry the effective value.
+For the same reason a cohort rank allocates drafter contexts and kept-row
+staging only for the slots it owns: with a drafter on each rank that is half
+the slots per rank (rank 0 holds the extra one of an odd count), and a rank
+that owns no slot loads no drafter. The startup line
+`cohort DSpark contexts N of S slots`, the drafter residency used by step
+admission and `dspark_contexts` in the describe memory rows state the count.
+The native route keeps one context per slot on every drafting rank, because a
+cooperative draft and the peer's commits address any slot there.
 The shared text route accepts up to 64 logical slots. When there are more slots
 than physical rows, the scheduler rotates through the ready lanes in bounded
 passes. The batch CLI uses the same physical limit when splitting a wide cohort.

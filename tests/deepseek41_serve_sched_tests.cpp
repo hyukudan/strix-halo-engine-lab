@@ -482,8 +482,34 @@ void dspark_coop() {
            "the advertised bit separates the routes");
 }
 
+// The drafter contexts a rank allocates (sched::dspark_context_slots): per slot on the native route (cooperative
+// drafts address any slot), per owned slot on the cohort route.
+void dspark_contexts() {
+    // native route: unchanged, one context per slot on every drafting rank
+    expect(sc::dspark_context_slots(false, false, true, 16U, 2U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 2U, 1U) == 16U,
+           "native route, two drafters: every slot on both ranks (cooperative drafts)");
+    expect(sc::dspark_context_slots(false, false, true, 16U, 1U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 1U, 1U) == 0U,
+           "native route, one drafter: rank 0 only");
+    // cohort route: the slots the rank owns
+    expect(sc::dspark_context_slots(true, true, true, 16U, 2U, 0U) == 8U && sc::dspark_context_slots(true, true, true, 16U, 2U, 1U) == 8U,
+           "cohort route, two drafters: half the slots on each rank");
+    expect(sc::dspark_context_slots(true, true, true, 5U, 2U, 0U) == 3U && sc::dspark_context_slots(true, true, true, 5U, 2U, 1U) == 2U,
+           "cohort route, odd slot count: rank 0 owns the extra slot");
+    expect(sc::dspark_context_slots(true, true, true, 16U, 1U, 0U) == 16U && sc::dspark_context_slots(true, true, true, 16U, 1U, 1U) == 0U,
+           "cohort route, one drafter: all slots on rank 0, none on rank 1");
+    expect(sc::dspark_context_slots(true, true, true, 1U, 2U, 0U) == 1U && sc::dspark_context_slots(true, true, true, 1U, 2U, 1U) == 0U,
+           "cohort route, one slot: the second drafter owns nothing and loads nothing");
+    for (std::uint32_t slots = 0; slots <= 40U; ++slots)
+        expect(sc::dspark_context_slots(true, true, true, slots, 2U, 0U) + sc::dspark_context_slots(true, true, true, slots, 2U, 1U) == slots,
+               "cohort route: the pair holds one context per slot");
+    expect(sc::dspark_context_slots(true, false, true, 16U, 2U, 0U) == 0U, "cohort route without lane speculation: no drafter is loaded");
+    expect(sc::dspark_context_slots(false, false, false, 16U, 2U, 0U) == 0U && sc::dspark_context_slots(true, true, false, 16U, 2U, 0U) == 0U,
+           "no drafter: no contexts");
+}
+
 int main() {
     dspark_coop();
+    dspark_contexts();
     paired_admission();
     service_options();
     auto_rows();

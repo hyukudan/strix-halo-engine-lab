@@ -5,6 +5,7 @@
 #include "strix/serve/short_first.hpp"
 #include "strix/session/cache_identity.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -270,6 +271,18 @@ struct DsparkCoop {
     else if (drafter_ranks != 2U) out.reason = "cooperative drafts need a drafter on both ranks (--dspark-ranks 2)";
     else out.effective = true;
     return out;
+}
+
+// The drafter contexts (DeviceDrafter sequences and their kept-row staging, about 50 MiB each) a rank allocates. The
+// native route keeps one per slot on every drafting rank: a cooperative draft and the commits of the peer's slots
+// address any slot there. The cohort route drafts a slot only on its owner rank (spec::pair_round::slot_drafter_rank),
+// so a rank holds the contexts of the slots it owns, addressed by spec::pair_round::owned_slot_index; without lane
+// speculation that route loads no drafter at all.
+[[nodiscard]] constexpr std::uint32_t dspark_context_slots(bool cohort_route, bool cohort_lane_spec, bool drafter, std::uint32_t slots,
+                                                         std::uint32_t drafter_ranks, std::uint32_t rank) noexcept {
+    if (!drafter) return 0U;
+    if (!cohort_route) return rank == 0U || drafter_ranks == 2U ? slots : 0U;
+    return cohort_lane_spec ? ::strix::spec::pair_round::owned_slot_count(slots, drafter_ranks, rank) : 0U;
 }
 
 // The standard identity exposes the tier to the cluster policy. Hash the entire
