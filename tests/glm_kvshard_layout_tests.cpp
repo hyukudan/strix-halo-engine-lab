@@ -272,7 +272,7 @@ int main() {
         for (const auto capacity : {4ULL, 8ULL, 12ULL, 8192ULL, 8444ULL, 8448ULL, 65536ULL, 65540ULL}) mapping(capacity);
         selection(8192); selection(65536); selection(65539);
         snapshots(); partials(); dump_format();
-        for (const std::size_t pools : {0, 1, 2, 3, 4, 5, 511, 512, 513, 1024, 1025, 2049}) packed_keys(pools);
+        for (const std::size_t pools : {0U, 1U, 2U, 3U, 4U, 5U, 511U, 512U, 513U, 1024U, 1025U, 2049U}) packed_keys(pools);
         packed_pool_windows();
         rejects([] { (void)K::storage_tokens(0); });
         rejects([] { (void)K::storage_tokens(7); });
