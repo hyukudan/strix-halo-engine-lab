@@ -293,12 +293,149 @@ void gguf_q8_0_source() {
     std::filesystem::remove("q8_source.gguf");
 }
 
+// The released DeepSeek-V4.1-Flash-1214 layout (config.json quantization_config: fp8, weight_block_size [32, 32],
+// scale_fmt ue8m0, expert_dtype fp4), as a sharded checkpoint directory with its index:
+//   layers.L.ffn.experts.E.wN.weight  I8      [rows, columns / 2]        two E2M1 codes per byte, low nibble first
+//   layers.L.ffn.experts.E.wN.scale   F8_E8M0 [rows, columns / 32]       one scale per 32 columns of a row
+//   layers.L.attn.wq_a.weight         F8_E4M3 [rows, columns]
+//   layers.L.attn.wq_a.scale          F8_E8M0 [rows / 32, columns / 32]  one scale per 32 x 32 block
+// The expected values are computed here from the format statement (the reference converter's FP4 table and
+// 2^(e - 127)), not through the reader's decoders.
+void deepseek_v41_flash_1214_sources() {
+    namespace fs = std::filesystem;
+    const fs::path dir = "ds41-1214-fixture";
+    fs::remove_all(dir);
+    fs::create_directory(dir);
+    struct Tensor {
+        std::string name, dtype;
+        std::array<std::size_t, 2> shape;
+        std::vector<std::uint8_t> bytes;
+    };
+    const auto pattern = [](std::size_t n, std::uint32_t seed, unsigned modulus, unsigned offset) {
+        std::vector<std::uint8_t> out(n);
+        std::uint32_t state = seed;
+        for (auto& b : out) {
+            state = state * 1664525U + 1013904223U;
+            b = static_cast<std::uint8_t>(offset + (state >> 16U) % modulus);
+        }
+        return out;
+    };
+    constexpr std::size_t kExpertRows = 64, kExpertColumns = 128, kWideRows = 128, kWideColumns = 64;
+    constexpr std::size_t kFp8Rows = 64, kFp8Columns = 96;
+    std::vector<Tensor> tensors;
+    // gate (w1) and up (w3) are [inter, dim], down (w2) is [dim, inter]. Every nibble occurs, both zeros included.
+    tensors.push_back({"layers.0.ffn.experts.0.w1.weight", "I8", {kExpertRows, kExpertColumns / 2U},
+                       pattern(kExpertRows * kExpertColumns / 2U, 1U, 256U, 0U)});
+    tensors.push_back({"layers.0.ffn.experts.0.w1.scale", "F8_E8M0", {kExpertRows, kExpertColumns / 32U},
+                       pattern(kExpertRows * kExpertColumns / 32U, 2U, 12U, 115U)});
+    tensors.push_back({"layers.0.ffn.experts.0.w2.weight", "I8", {kWideRows, kWideColumns / 2U},
+                       pattern(kWideRows * kWideColumns / 2U, 3U, 256U, 0U)});
+    tensors.push_back({"layers.0.ffn.experts.0.w2.scale", "F8_E8M0", {kWideRows, kWideColumns / 32U},
+                       pattern(kWideRows * kWideColumns / 32U, 4U, 12U, 115U)});
+    auto fp8_codes = pattern(kFp8Rows * kFp8Columns, 5U, 256U, 0U);
+    for (auto& code : fp8_codes)
+        if ((code & 0x7fU) == 0x7fU) code = static_cast<std::uint8_t>(code & 0x80U);  // a weight holds no NaN code
+    tensors.push_back({"layers.0.attn.wq_a.weight", "F8_E4M3", {kFp8Rows, kFp8Columns}, fp8_codes});
+    tensors.push_back({"layers.0.attn.wq_a.scale", "F8_E8M0", {kFp8Rows / 32U, kFp8Columns / 32U},
+                       pattern(kFp8Rows / 32U * (kFp8Columns / 32U), 6U, 12U, 113U)});
+    // An FP8 linear without a scale plane, and one whose block scale is the E8M0 NaN.
+    tensors.push_back({"layers.0.attn.wkv.weight", "F8_E4M3", {32U, 32U}, std::vector<std::uint8_t>(32U * 32U, 0x38U)});
+    tensors.push_back({"layers.0.attn.wo_a.weight", "F8_E4M3", {32U, 32U}, std::vector<std::uint8_t>(32U * 32U, 0x38U)});
+    tensors.push_back({"layers.0.attn.wo_a.scale", "F8_E8M0", {1U, 1U}, {0xffU}});
+
+    const std::string shard = "model-00001-of-00001.safetensors";
+    const std::string quote = "\"";
+    std::string header = "{", index;
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        const std::string comma = i ? "," : "";
+        header += comma + quote + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[" + std::to_string(t.shape[0]) + "," +
+                  std::to_string(t.shape[1]) + "],\"data_offsets\":[" + std::to_string(offset) + "," +
+                  std::to_string(offset + t.bytes.size()) + "]}";
+        index += comma + quote + t.name + "\":\"" + shard + quote;
+        offset += t.bytes.size();
+    }
+    header += "}";
+    index = "{\"metadata\":{\"total_size\":" + std::to_string(offset) + "},\"weight_map\":{" + index + "}}";
+    while (header.size() % 8U) header += ' ';
+    {
+        std::ofstream out(dir / shard, std::ios::binary);
+        const std::uint64_t length = header.size();
+        for (unsigned i = 0; i < 8U; ++i) out.put(static_cast<char>((length >> (8U * i)) & 0xffU));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        for (const auto& t : tensors)
+            out.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+        std::ofstream manifest(dir / "model.safetensors.index.json", std::ios::binary);
+        manifest << index;
+        require(bool(out) && bool(manifest), "write the 1214 fixture");
+    }
+    {
+        wei::PackCheckpoint checkpoint;
+        const auto opened = wei::PackCheckpoint::open(dir.string(), checkpoint);
+        if (!opened) throw std::runtime_error("1214 fixture directory does not open: " + opened.detail);
+        constexpr std::array<float, 16> fp4{0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F,
+                                            -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F};  // convert.py FP4_TABLE
+        const auto same = [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); };
+        for (const std::size_t t : {std::size_t{0}, std::size_t{2}}) {
+            const auto& codes = tensors[t];
+            const auto& scales = tensors[t + 1U];
+            const std::size_t rows = codes.shape[0], columns = codes.shape[1] * 2U;
+            wei::PackMatrixSource source;
+            require(bool(wei::resolve_pack_matrix(checkpoint, codes.name, source)) &&
+                    source.encoding == wei::PackMatrixSource::Encoding::mxfp4 && source.rows == rows && source.columns == columns,
+                    "1214 FP4 expert binds with its .scale plane");
+            std::vector<float> values;
+            wei::Digest256 digest{}, again{};
+            require(bool(source.decode(values, &digest)) && values.size() == rows * columns, "1214 FP4 expert decodes");
+            for (std::size_t r = 0; r < rows; ++r)
+                for (std::size_t c = 0; c < columns; ++c) {
+                    const unsigned byte = codes.bytes[r * (columns / 2U) + c / 2U];
+                    const float scale = std::ldexp(1.0F, static_cast<int>(scales.bytes[r * (columns / 32U) + c / 32U]) - 127);
+                    require(same(values[r * columns + c], fp4[c % 2U ? byte >> 4U : byte & 15U] * scale),
+                            "1214 FP4 value = table[nibble] * 2^(scale - 127), low nibble first");
+                }
+            require(bool(source.digest(again)) && again.bytes == digest.bytes, "1214 FP4 decode and digest agree");
+        }
+        {
+            const auto& codes = tensors[4];
+            const auto& scales = tensors[5];
+            wei::PackMatrixSource source;
+            require(bool(wei::resolve_pack_matrix(checkpoint, codes.name, source)) &&
+                    source.encoding == wei::PackMatrixSource::Encoding::fp8_block32 && source.rows == kFp8Rows &&
+                    source.columns == kFp8Columns, "1214 FP8 linear binds with its 32 x 32 E8M0 .scale plane");
+            std::vector<float> values;
+            wei::Digest256 digest{}, again{};
+            require(bool(source.decode(values, &digest)) && values.size() == kFp8Rows * kFp8Columns, "1214 FP8 linear decodes");
+            for (std::size_t r = 0; r < kFp8Rows; ++r)
+                for (std::size_t c = 0; c < kFp8Columns; ++c) {
+                    const unsigned code = codes.bytes[r * kFp8Columns + c], e = (code >> 3U) & 15U, m = code & 7U;
+                    // E4M3: bias 7, subnormals m * 2^-9.
+                    const float magnitude = e == 0U ? std::ldexp(static_cast<float>(m), -9)
+                                                    : std::ldexp(1.0F + static_cast<float>(m) / 8.0F, static_cast<int>(e) - 7);
+                    const float scale = std::ldexp(1.0F, static_cast<int>(scales.bytes[r / 32U * (kFp8Columns / 32U) + c / 32U]) - 127);
+                    require(same(values[r * kFp8Columns + c], (code & 0x80U ? -magnitude : magnitude) * scale),
+                            "1214 FP8 value = e4m3(code) * 2^(scale - 127) per 32 x 32 block");
+                }
+            require(bool(source.digest(again)) && again.bytes == digest.bytes, "1214 FP8 decode and digest agree");
+        }
+        wei::PackMatrixSource source;
+        require(wei::resolve_pack_matrix(checkpoint, "layers.0.attn.wkv.weight", source).code == wei::Error::malformed,
+                "an FP8 linear without a scale plane is refused");
+        std::vector<float> values;
+        require(bool(wei::resolve_pack_matrix(checkpoint, "layers.0.attn.wo_a.weight", source)) &&
+                source.decode(values).code == wei::Error::malformed, "a NaN E8M0 block scale is refused");
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     try {
         shard_integrity_contract();
         moment_layers();
         mixed_group();
         gguf_q8_0_source();
+        deepseek_v41_flash_1214_sources();
         std::cout << "weight pack CPU reference tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
