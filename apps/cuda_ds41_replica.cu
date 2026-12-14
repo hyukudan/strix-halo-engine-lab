@@ -2192,6 +2192,13 @@ int main(int argc, char** argv) {
                 prompt.moe_site = {};
                 prompt.moe_site_graphs = false;
                 prompt.prompt_experts = resident;
+                // The grouped sweep reads resident experts outside any tier token (with_prompt_experts refuses an
+                // open one), so it does not inherit the per-token site fences of io.
+                prompt.before_segments = {};
+                prompt.after_segments = {};
+                struct NoTierToken {
+                    void end(std::uint32_t) noexcept {}
+                } no_tier_token;
                 for (std::uint32_t at = 0; at < count;) {
                     const auto n = std::min(wide ? o.prompt_rows : max_rows, count - at);
                     const std::vector<std::uint32_t> rows(tokens.begin() + at, tokens.begin() + at + n);
@@ -2200,10 +2207,7 @@ int main(int argc, char** argv) {
                     if (sampler) prompt.logits = io.logits = chat_logits || sample;
                     WindowTimes wt;
                     const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
-                    if (wide) {
-                        engram_gate(result);
-                        ordinary_rows(rows, result);
-                    }
+                    if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     qual_prompt(phase, pos, rows, result);
                     next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
