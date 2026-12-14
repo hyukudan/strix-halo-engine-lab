@@ -279,6 +279,32 @@ void test_real(const Files& f) {
     DraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);
     compare_drafts(dev1, host1, "draft at position 130");
+    // Chained windows (STRIX_DS41_DSPARK_CHAIN2): block 2 from d_5 at positions 135 .. 139, with the ring gap and with
+    // the scratch tail of block 1's entries; device = host reference bit for bit, the committed rings never written.
+    {
+        BlockTail tail;
+        const auto host_cap = draft_block(w, state, 1000U, state.rings[0].next, nullptr, &tail, false);
+        device.set_chain_capture(true);
+        const auto dev_cap = device.draft(1000U, false);
+        report("chain capture: block 1 tokens unchanged", dev_cap.tokens == host1.tokens && host_cap.tokens == host1.tokens ? 0U : 1U);
+        for (const auto ctx : {ChainContext::ring, ChainContext::tail}) {
+            const auto next = state.rings[0].next;
+            const auto host2 = draft_block(w, state, host1.tokens[block_size], next + block_size, ctx == ChainContext::tail ? &tail : nullptr,
+                                           nullptr, false);
+            const auto dev2 = device.draft_next_block(host1.tokens[block_size], ctx);
+            const std::vector<std::uint32_t> dt(dev2.tokens.begin(), dev2.tokens.end()), ht(host2.tokens.begin(), host2.tokens.end());
+            const std::vector<float> dc(dev2.confidence.begin(), dev2.confidence.end()), hc_(host2.confidence.begin(), host2.confidence.end());
+            const std::string label = ctx == ChainContext::tail ? "tail" : "ring";
+            report("chained block 2 (" + label + "): tokens and confidence equal the host reference", mismatches(dt, ht) + mismatches(dc, hc_));
+            std::size_t rings_bad = 0;
+            for (std::uint32_t s = 0; s < stages; ++s) rings_bad += mismatches(device.ring(s), state.rings[s].entries);
+            report("chained block 2 (" + label + "): committed rings untouched", rings_bad + (device.next() == next ? 0U : 1U));
+            std::cout << "chained block 2 (" << label << "):";
+            for (const auto t : dev2.tokens) std::cout << ' ' << t;
+            std::cout << "\n";
+        }
+        device.set_chain_capture(false);
+    }
     dump(dir, "draft1_logits.f32", host1.logits.data(), host1.logits.size() * 4U);
     dump(dir, "draft1_tokens.u32", host1.tokens.data(), host1.tokens.size() * 4U);
     dump(dir, "draft1_stage0.f32", host1.stage_out[0].data(), host1.stage_out[0].size() * 4U);

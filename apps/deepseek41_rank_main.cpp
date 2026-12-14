@@ -95,6 +95,7 @@
 // windows of the listed sizes, cycled; every N-th window keeps only some rows and the rest is fed again), printing per
 // row "wc rank r pos p rows R kept k argmax t slice s fnv": the FNV of each vocabulary slice of the head this process
 // computes (world 1: both). With R = 1 it is the R1 reference: every pos must have the same argmax and slice FNVs.
+// Sizes above 8 (up to 16) build the forward for a 16-row verify window (DeviceForwardOptions::window_rows).
 // --state-in FILE: start from a saved attention state (strix-deepseek41-longctx / --state-out) instead of position 0.
 // --aba N [--aba-flags filter,direct,seghpw,fold,f16,live,engtp]: the prompt + generation and the --window-rows windows 2N times in this
 // process from the same start (--state-in or position 0), the listed attention flags (STRIX_DS41_IDX_CAND_FILTER,
@@ -1733,6 +1734,10 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.record_routes = !a.routes_path.empty();
     o.first_layer = a.first_layer;
     o.head = a.role != "pipeline-record" && a.role != "pipeline-front";
+    // --window-check above 8 rows: the forward built for the widest verify window (DeviceForwardOptions::window_rows)
+    if (const auto widest = a.window_check.empty() ? 0U : *std::max_element(a.window_check.begin(), a.window_check.end());
+        widest > strix::deepseek41::DeviceForward::max_window_rows)
+        o.window_rows = strix::deepseek41::DeviceForward::max_verify_rows;
     o.capture_main_hidden = a.session_dspark || (a.role == "pipeline-stage" && !a.stage_dspark.empty() && (rank == 0U || a.stage_dspark_placement == "split"));  // the drafter input
     if (a.session_validate_only) {
         namespace ds = strix::deepseek41;
@@ -2279,7 +2284,7 @@ int main(int argc, char** argv) try {
             std::stringstream ws(next());
             for (std::string t; std::getline(ws, t, ',');) {
                 const auto r = static_cast<std::uint32_t>(std::stoul(t));
-                if (r == 0U || r > strix::deepseek41::DeviceForward::max_window_rows) throw std::invalid_argument("--window-check 1..8");
+                if (r == 0U || r > strix::deepseek41::DeviceForward::max_verify_rows) throw std::invalid_argument("--window-check 1..16");
                 a.window_check.push_back(r);
             }
         }

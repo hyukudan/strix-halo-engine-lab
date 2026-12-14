@@ -15,10 +15,13 @@
 //   STRIX_DS41_DSPARK_WINDOW=fixed:N    verify the first N drafts (0..5, default 5)
 //   STRIX_DS41_DSPARK_WINDOW=auto[:c0,..,c5]  choose_drafts on the confidence head with the window
 //                                       costs c_k (time of a k + 1 row window plus the draft step)
+//   STRIX_DS41_DSPARK_CHAIN2=0|1|2      chained 2-block windows (chain_policy_from_env; default 0 = off, the incumbent)
 
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
+#include "strix/spec/chain_window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -45,6 +48,16 @@ public:
     virtual Draft draft(std::uint32_t token) = 0;
     // Context tokens (prompt, committed tokens) for a restricted draft vocabulary; ignored by default.
     virtual void add_context(std::span<const std::uint32_t> ids) { (void)ids; }
+    // Chained windows (STRIX_DS41_DSPARK_CHAIN2): enable_chain(context) returns whether this drafter can draft a second
+    // block with that context (and prepares e.g. the block-1 tail capture); draft_next_block(token, context) is block 2
+    // of the window whose block 1 was the last draft(): from `token` (block 1's last draft) at positions
+    // next() + 5 .. next() + 9. Neither may change the appended (committed) context.
+    virtual bool enable_chain(ChainContext context) { (void)context; return false; }
+    virtual Draft draft_next_block(std::uint32_t token, ChainContext context) {
+        (void)token;
+        (void)context;
+        throw std::logic_error("this DSpark drafter has no chained block");
+    }
 };
 
 // The host reference drafter (ds41_dspark.hpp): bitwise the device drafter's tokens.
@@ -54,11 +67,16 @@ public:
     void append(std::span<const float> main_hidden, std::uint32_t rows) override;
     Draft draft(std::uint32_t token) override;
     void add_context(std::span<const std::uint32_t> ids) override;
+    bool enable_chain(ChainContext context) override;
+    Draft draft_next_block(std::uint32_t token, ChainContext context) override;
+    [[nodiscard]] const State& state() const noexcept { return state_; }
 
 private:
     const Weights& weights_;
     Vocab vocabulary_;
     State state_;
+    bool capture_tail_ = false;  // ChainContext::tail: draft() keeps block 1's per-stage entries
+    BlockTail tail_;
 };
 
 // Survival controller: P(d_i correct | d_1..d_{i-1} correct) per depth i, calibrated online from the
@@ -229,20 +247,69 @@ struct WindowPolicy {
 [[nodiscard]] bool dspark_enabled_from_env();
 [[nodiscard]] WindowPolicy window_policy_from_env();
 
+// Chained 2-block windows (K <= 10 drafts, an 11-row verify), opt-in. Never changes tokens: every draft is verified
+// greedily in the same target pass, rejected rows roll back, only committed rows are appended to the drafter.
+//   STRIX_DS41_DSPARK_CHAIN2=0           off (default): no second block, bit for bit and cost for cost the incumbent
+//   STRIX_DS41_DSPARK_CHAIN2=1           confidence-gated: when the window policy chose all 5 drafts of block 1 and
+//                                        prod sigmoid(c_0..c_4) >= MIN_SURV, draft block 2 and choose k in [5, cap]
+//                                        by choose_chain_drafts on the chain cost table
+//   STRIX_DS41_DSPARK_CHAIN2=2           forced: block 2 on every drafted window, k = cap (acceptance calibration)
+//   STRIX_DS41_DSPARK_CHAIN2_MIN_SURV=P  the gate's survival threshold, (0, 1], default 0.6
+//   STRIX_DS41_DSPARK_CHAIN2_CTX=ring|tail  block 2's context (ds41_dspark.hpp ChainContext), default ring
+//   STRIX_DS41_DSPARK_CHAIN2_COSTS=v1,..,v11[,draft]  verify ms of 1..11 row windows and the draft ms (default: the
+//                                        prediction below); 0 = not measured (interpolated, or extrapolated with the
+//                                        slope of the two largest measured sizes), v1 must be measured
+//   cap = min(10, the verify route's max rows - 1, rows left).
+struct ChainPolicy {
+    spec::chain::Policy policy;
+    ChainContext context = ChainContext::ring;
+    std::uint32_t max_drafts = chain_drafts;
+    // cost[k] (ms) = blocks_for(k) drafts + verify(k + 1 rows)
+    std::array<float, chain_drafts + 1U> cost{};
+    [[nodiscard]] bool on() const noexcept { return policy.mode != spec::chain::Mode::off; }
+};
+// The default cost curve (PREDICTION, not a receipt): verify R1 36.7 ms + 3.2 ms per row to R6 = 52.70 ms (the
+// measured pair R6), then +1.5 ms per row to R11 (60.2 ms); one draft 10.4 ms (the measured cand draft).
+[[nodiscard]] spec::chain::VerifyCurve default_chain_curve();
+[[nodiscard]] std::array<float, chain_drafts + 1U> chain_costs(const spec::chain::VerifyCurve& curve);
+[[nodiscard]] ChainPolicy chain_policy_from_env();
+
+// Rows of the target's verify window a DSpark rank builds its forward for (DeviceForwardOptions::window_rows; 0 = the
+// forward's default 8-row window, the incumbent layout byte for byte). A chained window needs chain_drafts + 1 = 11
+// rows, an explicit bench / oracle size `widest` its own; anything above default_rows takes wide_rows (16, the widest
+// window the forward admits). requested (--window-rows, 0 = automatic) names it instead and must cover the need.
+inline constexpr std::uint32_t verify_default_rows = 8, verify_wide_rows = 16;
+[[nodiscard]] constexpr std::uint32_t verify_window_rows(bool chaining, std::uint32_t widest, std::uint32_t requested) {
+    const std::uint32_t need = std::max(chaining ? chain_drafts + 1U : 1U, widest);
+    if (need > verify_wide_rows) throw std::invalid_argument("DSpark verify window: at most 16 rows");
+    if (requested != 0U) {
+        if (requested < verify_default_rows || requested > verify_wide_rows)
+            throw std::invalid_argument("--window-rows 8..16 (0 = automatic)");
+        if (requested < need) throw std::invalid_argument("--window-rows below the rows this run verifies (a chained window needs 11)");
+        return requested == verify_default_rows ? 0U : requested;
+    }
+    return need > verify_default_rows ? verify_wide_rows : 0U;
+}
+
 struct SpeculativeStats {
     std::uint32_t windows = 0, verified = 0, accepted = 0, target_steps = 0;
     std::array<std::uint32_t, block_size> accepted_at_depth{}; // windows whose drafts 1..j+1 were all accepted
     std::array<std::uint32_t, block_size> verified_at_depth{}; // windows that verified at least j+1 drafts
     std::array<std::uint32_t, block_size> reached_at_depth{};  // windows that verified draft j+1 after j correct drafts
     double draft_seconds = 0.0, target_seconds = 0.0;
+    // chained windows (STRIX_DS41_DSPARK_CHAIN2): windows with a second block, and per depth 1..10 of those windows
+    std::uint32_t chain_windows = 0, chain_accepted = 0;
+    std::array<std::uint32_t, chain_drafts> chain_reached{}, chain_hit{};
 };
 
 // Target-only greedy decoding: feeds the prompt, then `count` generated tokens are returned.
 [[nodiscard]] std::vector<std::uint32_t> generate_greedy(SpeculativeTarget& target, std::span<const std::uint32_t> prompt,
                                                          std::uint32_t count);
-// Speculative greedy decoding; returns the same tokens as generate_greedy.
+// Speculative greedy decoding; returns the same tokens as generate_greedy. chain (optional, off when null or mode 0):
+// chained 2-block windows of up to chain->max_drafts drafts.
 [[nodiscard]] std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Drafter& drafter,
                                                               std::span<const std::uint32_t> prompt, std::uint32_t count,
-                                                              const WindowPolicy& policy, SpeculativeStats* stats = nullptr);
+                                                              const WindowPolicy& policy, SpeculativeStats* stats = nullptr,
+                                                              const ChainPolicy* chain = nullptr);
 
 } // namespace strix::ds41::dspark

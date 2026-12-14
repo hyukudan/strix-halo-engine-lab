@@ -100,6 +100,14 @@ AttentionFrameSeal seal_attention_frame(const AttentionFrame& frame, std::span<s
 [[nodiscard]] AttentionState merge_attention_states(const AttentionState& front, const AttentionState& tail);
 [[nodiscard]] bool attention_layer_present(const AttentionLayerState& layer) noexcept;
 
+// A window ring of `from` entries (slot = position % from, entries of 528 B) after `positions` positions, as a ring of
+// `to` entries: the last min(positions, from, to) positions keep their bytes at slot position % to, every other slot is
+// zero. from, to >= kWindow, so the live window (the last kWindow positions, all a step reads) is kept whole; a decode
+// forward built for a wider verify window (DeviceForwardOptions::window_rows) exchanges its rings with states of
+// AttentionHost::ring_capacity entries through it. Throws std::invalid_argument on a ring of another size.
+[[nodiscard]] std::vector<std::uint8_t> reslot_window_ring(std::span<const std::uint8_t> ring, std::uint32_t from, std::uint32_t to,
+                                                           std::uint32_t positions);
+
 // Device bytes the decode attention state of one sequence of max_positions positions takes (rings, caches, carries,
 // top-k), for the released plan: the budget of a KV pool slot.
 [[nodiscard]] std::uint64_t attention_state_device_bytes(std::uint32_t max_positions, std::uint32_t layers = 40);

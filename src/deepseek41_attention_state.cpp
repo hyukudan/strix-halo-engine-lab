@@ -198,6 +198,19 @@ std::uint64_t AttentionState::bytes() const {
     return n;
 }
 
+std::vector<std::uint8_t> reslot_window_ring(std::span<const std::uint8_t> ring, std::uint32_t from, std::uint32_t to, std::uint32_t positions) {
+    namespace attn = ds41::attn;
+    constexpr std::size_t E = attn::kWindowEntryBytes;
+    if (from < attn::kWindow || to < attn::kWindow || ring.size() != std::size_t{from} * E)
+        throw std::invalid_argument("reslot window ring: capacities below the window or a ring of another size");
+    std::vector<std::uint8_t> out(std::size_t{to} * E, 0U);
+    const std::uint32_t keep = std::min({positions, from, to});
+    for (std::uint32_t p = positions - keep; p < positions; ++p)
+        std::copy_n(ring.begin() + static_cast<std::ptrdiff_t>(std::size_t{p % from} * E), E,
+                    out.begin() + static_cast<std::ptrdiff_t>(std::size_t{p % to} * E));
+    return out;
+}
+
 std::vector<std::uint8_t> canonical_attention_state_bytes(const AttentionState& state) {
     namespace attn = ds41::attn;
     auto out = state;

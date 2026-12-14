@@ -2,6 +2,7 @@
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/ds41_attention.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -102,10 +103,79 @@ std::vector<std::uint8_t> in_place(const strix::deepseek41::AttentionState& s, u
     return out;
 }
 
+// The window ring of a decode forward built for verify windows of up to W rows (DeviceForwardOptions::window_rows):
+// capacity kWindow + W. A model of the slot discipline: a step of R rows at position P writes the slots of P .. P + R - 1
+// before any row reads (the worst order), row r reads positions max(0, P + r - 127) .. P + r, then commit keeps
+// 1..R rows and the next step starts after them (dropped rows' slots are rewritten before any later read). Returns
+// false when some row would read a slot that holds another position.
+bool ring_discipline_holds(std::uint32_t capacity, std::uint32_t max_rows, std::mt19937& rng) {
+    namespace attn = strix::ds41::attn;
+    std::vector<std::int64_t> slot(capacity, -1);
+    std::uint32_t position = 0;
+    for (int window = 0; window < 4000; ++window) {
+        const std::uint32_t R = 1U + static_cast<std::uint32_t>(rng() % max_rows);
+        for (std::uint32_t r = 0; r < R; ++r) slot[(position + r) % capacity] = position + r;
+        for (std::uint32_t r = 0; r < R; ++r) {
+            const std::uint32_t p = position + r, first = p + 1U > attn::kWindow ? p + 1U - attn::kWindow : 0U;
+            for (std::uint32_t q = first; q <= p; ++q)
+                if (slot[q % capacity] != q) return false;
+        }
+        position += 1U + static_cast<std::uint32_t>(rng() % R);  // kept rows
+    }
+    return true;
+}
+
+void test_verify_window_ring(std::mt19937& rng) {
+    namespace attn = strix::ds41::attn;
+    namespace ds = strix::deepseek41;
+    constexpr std::size_t E = attn::kWindowEntryBytes;
+    // the capacity the forward uses for 8 (the default ring) and 16 rows holds; the default ring with 11 rows does not
+    expect(ds::AttentionHost::ring_capacity == attn::kWindow + 8U, "default ring = kWindow + 8");
+    for (const std::uint32_t W : {8U, 11U, 16U})
+        expect(ring_discipline_holds(attn::kWindow + W, W, rng), "ring of kWindow + " + std::to_string(W) + " holds windows of up to that many rows");
+    expect(!ring_discipline_holds(ds::AttentionHost::ring_capacity, 11U, rng), "negative control: the 136-entry ring loses keys at 11 rows");
+    // re-slotting: 136 -> 144 -> 136 keeps the last 136 positions byte for byte (the live window whole), other slots zero
+    for (const std::uint32_t positions : {1U, 100U, 128U, 136U, 137U, 144U, 1000U, 70001U}) {
+        std::vector<std::uint8_t> ring(std::size_t{ds::AttentionHost::ring_capacity} * E);
+        for (auto& b : ring) b = static_cast<std::uint8_t>(rng() | 1U);  // no zero bytes: a moved entry is recognizable
+        const auto wide = ds::reslot_window_ring(ring, ds::AttentionHost::ring_capacity, attn::kWindow + 16U, positions);
+        expect(wide.size() == std::size_t{attn::kWindow + 16U} * E, "wide ring size");
+        const auto back = ds::reslot_window_ring(wide, attn::kWindow + 16U, ds::AttentionHost::ring_capacity, positions);
+        const std::uint32_t keep = std::min(positions, ds::AttentionHost::ring_capacity);
+        std::size_t bad = 0;
+        for (std::uint32_t p = 0; p < positions; ++p) {
+            const bool kept = p + keep >= positions;
+            const auto* w = wide.data() + std::size_t{p % (attn::kWindow + 16U)} * E;
+            const auto* o = ring.data() + std::size_t{p % ds::AttentionHost::ring_capacity} * E;
+            if (kept && std::memcmp(w, o, E) != 0) ++bad;
+        }
+        std::size_t zero_slots = 0;
+        for (std::uint32_t sl = 0; sl < attn::kWindow + 16U; ++sl)
+            if (std::all_of(wide.begin() + static_cast<std::ptrdiff_t>(sl * E), wide.begin() + static_cast<std::ptrdiff_t>((sl + 1U) * E),
+                            [](std::uint8_t b) { return b == 0U; }))
+                ++zero_slots;
+        expect(bad == 0U, "re-slotted ring keeps the last positions, " + std::to_string(positions) + " positions");
+        expect(zero_slots == attn::kWindow + 16U - keep, "re-slotted ring: every other slot zero");
+        bool same = true;
+        for (std::uint32_t p = positions - keep; p < positions; ++p)
+            same = same && std::memcmp(back.data() + std::size_t{p % ds::AttentionHost::ring_capacity} * E,
+                                       ring.data() + std::size_t{p % ds::AttentionHost::ring_capacity} * E, E) == 0;
+        expect(same && (positions < ds::AttentionHost::ring_capacity || back == ring), "136 -> 144 -> 136 round trip");
+    }
+    bool refused = false;
+    try { (void)ds::reslot_window_ring(std::vector<std::uint8_t>(10U), 136U, 144U, 5U); }
+    catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "reslot refuses a ring of another size");
+}
+
 }  // namespace
 
 int main() {
     try {
+        {
+            std::mt19937 ring_rng(7);
+            test_verify_window_ring(ring_rng);
+        }
         namespace fs = std::filesystem;
         std::mt19937 rng(41);
         const fs::path dir = fs::temp_directory_path() / ("ds41-state-test-" + std::to_string(rng()));

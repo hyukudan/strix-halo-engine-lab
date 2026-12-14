@@ -180,6 +180,71 @@ draft matched, so the target needs no rollback; it is the protocol reference and
 Flags: `STRIX_DS41_DSPARK=1` (drafts on), `STRIX_DS41_DSPARK_WINDOW=fixed:N` (N = 0..5, default 5) or
 `auto[:c0,..,c5]` (`choose_drafts` on the confidence head with the window costs).
 
+## Chained 2-block windows (opt-in, `STRIX_DS41_DSPARK_CHAIN2`)
+
+Off by default. A chained window carries up to `chain_drafts = 10` drafts, so one target pass of up to 11 rows
+can commit up to 11 tokens. The policy is the shared engine-neutral header `strix/spec/chain_window.hpp`. DS41
+binds it in `ds41_dspark.hpp` (`draft_block`, `ChainDraft`, `verify_greedy_chain`, `choose_chain_drafts`) and in
+`ds41_dspark_driver.hpp` (`ChainPolicy`, `chain_policy_from_env`).
+
+- Block 1 is the usual draft from t at position p. Block 2 is a draft from d_5 at positions p+5..p+9 (RoPE at its
+  true positions). It proposes d_6..d_10.
+- The rings hold committed target rows only, so block 2 has no target rows for positions p..p+4. It has two
+  contexts:
+  - `ring`: the committed ring. Positions p..p+4 are a gap.
+  - `tail`: block 1's own per-stage block kv entries at positions p..p+4. They sit as a scratch tail between the
+    ring and block 2. On the device, block 1 writes those entries straight into a per-stage buffer (its own
+    attention reads them there, so the capture copies nothing). Only when block 2 is drafted, a scratch copy of
+    each stage's ring gets them in those slots (`DeviceDrafter::chain_scratch_bytes` = 210,672 B, allocated on
+    first use). A window without a second block pays no copy. The attention kernel is unchanged.
+
+  The attention window is 128 positions back from block 2's first position. Neither context writes a committed
+  ring, and neither drafter state nor rings are rolled back. Both contexts are a separate draft identity: the
+  drafter was not trained on them, so their acceptance must be measured.
+- Verify is unchanged in kind. Rows `t, d_1..d_k` (k <= 10) run in one target pass. `verify_greedy_chain` accepts
+  the matching prefix a. Only rows 0..a are committed and appended to the drafter; rows a+1..k roll back. Served
+  tokens equal target-only greedy.
+- `STRIX_DS41_DSPARK_CHAIN2=0` is the incumbent: no second block, no capture, the same windows.
+- `STRIX_DS41_DSPARK_CHAIN2=1` gates on block 1. When the window policy chose all five drafts and
+  `prod sigmoid(c_0..c_4) >= STRIX_DS41_DSPARK_CHAIN2_MIN_SURV` (default 0.6), block 2 is drafted. Then
+  `choose_chain_drafts` picks k in [5, cap] by expected tokens per cost. Cost is
+  `blocks_for(k)` drafts plus verify(k + 1 rows), taken from `STRIX_DS41_DSPARK_CHAIN2_COSTS=v1,..,v11[,draft]`
+  (ms). The default is a prediction curve: R1 36.7 ms, +3.2 ms per row to R6 = 52.70 ms, then +1.5 ms per row
+  to R11; one draft is 10.4 ms.
+- `STRIX_DS41_DSPARK_CHAIN2=2` drafts block 2 on every drafted window, with k = cap. This is for acceptance
+  calibration.
+- `STRIX_DS41_DSPARK_CHAIN2_CTX=ring|tail` picks block 2's context (default `ring`).
+- cap = min(10, the verify route's rows - 1, rows left). `strix-deepseek41-dspark-rank` verifies through
+  `DeviceForward`. With chaining on, it builds the forward for a 16-row verify window
+  (`DeviceForwardOptions::window_rows`, `verify_window_rows` in `ds41_dspark_driver.hpp`), so all ten drafts run in
+  one target pass (k = 10, 11 rows). With chaining off, the forward keeps the incumbent 8-row layout.
+  `--window-rows N` (8..16) names the width. `--bench-rows` or `--oracle-rows` sizes above 8 select 16 rows
+  automatically, so `--mode bench --bench-rows 1,...,11` measures V1..V11 on one forward.
+- The rank trace (`STRIX_DS41_DSPARK_TRACE`) records block 2's drafts and confidences (`d2`, `c2`).
+  `tools/bench/ds41_dspark_chain2_calib.py` scores all ten depths against the final greedy output, and gives
+  predicted rates for `CHAIN2=0/1/2` per content class. Those rates are predictions, not timing receipts.
+
+### Verify windows above eight rows (`DeviceForwardOptions::window_rows`)
+
+`DeviceForward` takes windows of up to `window_rows()` rows: 8 by default (`max_window_rows`), up to 16
+(`max_verify_rows`) when built wider. No kernel changes. The limits came from three places:
+
+- The window ring holds `kWindow + window_rows` entries. A window of R rows writes the slots of its R positions
+  before its rows read, so the ring must hold 128 + R entries. The default ring of 136 entries loses a live key
+  from R = 10 on. `export_state` and `import_state` re-slot to the 136-entry state layout
+  (`reslot_window_ring`), so states stay interchangeable.
+- The window-fold attention takes at most `kMaxRows` = 8 rows per call. A wider window runs the attention in parts
+  of at most 8 consecutive rows. Each part is the call a narrower step makes for those rows, and later parts read
+  the earlier parts' keys from the ring.
+- The step scratch, the trellis staging and the head rows hold `window_rows` rows. The other sites already take 16
+  rows, the same launches as a sixteen-row step of the batch forward: the Q8_0 / FP8 x A8 sixteen-row products,
+  the F16 / F8 lanes kernels, the router (parts of 8) and the route builder (up to 16).
+
+The 8-row default is the incumbent byte for byte: same buffers, ring and launches. Every kernel of the forward
+and the drafter translation units has identical gfx1151 machine code. `strix-deepseek41-rank --window-check`
+takes sizes up to 16 (wider sizes build the 16-row forward) and is the device gate. It checks every row's argmax
+and vocabulary-slice FNVs against the R1 run, with rejected rows rolled back.
+
 ## Tests
 
 - CPU (`strix-ds41-dspark-tests`): F16 and E4M3 codes, FP8 entries, the wave order, Sinkhorn and block
@@ -191,3 +256,14 @@ Flags: `STRIX_DS41_DSPARK=1` (drafts on), `STRIX_DS41_DSPARK_WINDOW=fixed:N` (N 
   synthetic data; with the model files, the whole drafter on the real weights: main rows, ring seeding
   over 130 positions (wrap-around), draft steps at positions 130, 133 and 7 (stage streams, head input,
   Markov embeddings, logits, tokens, confidence), appends after a verify, and a smoke timing.
+- Chained windows. CPU (`strix-ds41-dspark-tests`):
+  - block attention with the gap and with the tail, against the double oracle, plus bitwise identity at offset 0;
+  - `verify_greedy_chain` at every rejection depth a = 0..10;
+  - the driver in gated and forced modes, for both contexts, at every rejection depth: tokens equal greedy and
+    `CHAIN2=0`, and the committed rows equal the greedy rows;
+  - an 11-row window runtime with rollback;
+  - the `CHAIN2=0` identity and a negative control, a block 2 that writes the ring.
+
+  `strix-spec-chain-window-tests` covers the shared policy. GPU (`strix-hip-ds41-dspark-tests`, real weights):
+  device block 2 (ring and tail) equals `draft_block` on the host bit for bit, and the committed rings stay
+  untouched.

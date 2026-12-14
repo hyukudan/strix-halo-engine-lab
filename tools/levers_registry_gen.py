@@ -113,6 +113,12 @@ SITE_TIERS = {
     "STRIX_INTEL_REFERENCE_BATCH": "exact",
     "STRIX_INTEL_REFERENCE_REUSE": "exact",
     "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: chained 2-block DSpark windows, opt-in (default 0). Only which drafts
+    # the target verifies changes; every served token is the target's greedy token (tests/ds41_dspark_tests.cpp).
+    "STRIX_DS41_DSPARK_CHAIN2": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_CTX": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
