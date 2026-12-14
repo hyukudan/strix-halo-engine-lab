@@ -27,12 +27,12 @@ foreach(case idle keepalive header body write accept repeat refusal stop-refusal
     set_tests_properties(http-shutdown-${case} PROPERTIES TIMEOUT 8 LABELS "cpu;http;shutdown")
 endforeach()
 # Require both the exact exit code and exact diagnostic, including Release.
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sentinel.cmake" [=[
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sentinel.cmake" CONTENT [=[
 execute_process(COMMAND "${BINARY}" --check-sentinel RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 5)
 if(NOT rc EQUAL 1 OR NOT out STREQUAL "" OR NOT err STREQUAL "http shutdown check: false\n")
     message(FATAL_ERROR "shutdown negative sentinel mismatch: ${rc}: ${out}${err}")
 endif()
-]=])
+]=] @ONLY)
 add_test(NAME http-shutdown-checks COMMAND "${CMAKE_COMMAND}" "-DBINARY=$<TARGET_FILE:http_shutdown_tests>"
     -P "${CMAKE_CURRENT_BINARY_DIR}/sentinel.cmake")
 set_tests_properties(http-shutdown-checks PROPERTIES TIMEOUT 8)

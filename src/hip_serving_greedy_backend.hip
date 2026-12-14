@@ -3,7 +3,7 @@
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/generation_output_dispatch.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_serving_prefix_cache.hpp"
 #include "core/hip_screened_head.hpp"
 #include "strix/numeric/bf16_bits.hpp"

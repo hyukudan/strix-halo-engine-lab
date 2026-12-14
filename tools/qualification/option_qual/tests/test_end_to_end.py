@@ -193,17 +193,12 @@ class EndToEnd(unittest.TestCase):
     @staticmethod
     def _historical_module(commit, name):
         """Execute the recorded project implementation as an artifact compatibility oracle."""
-        import subprocess
         import types
+        from tools.qualification.option_qual.tests import historical
         mod = types.ModuleType("tools.qualification.option_qual._golden_" + name)
         mod.__package__ = "tools.qualification.option_qual"
         mod.__file__ = str(Path(run.__file__).with_name(name + ".py"))
-        try:
-            source = subprocess.check_output(
-                ["git", "show", f"{commit}:tools/qualification/option_qual/{name}.py"],
-                cwd=Path(run.__file__).parent, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.CalledProcessError):
-            raise unittest.SkipTest(f"revision {commit} is not in this checkout (compatibility oracle unavailable)")
+        source = historical.source(commit, name)
         exec(compile(source, f"{commit}/{name}.py", "exec"), mod.__dict__)
         return mod
 

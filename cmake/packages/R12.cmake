@@ -15,7 +15,7 @@ if(BUILD_TESTING AND TARGET strix_serve_json)
         set_tests_properties(r12_${case} PROPERTIES LABELS "host;R2")
     endforeach()
 
-    find_package(Python3 QUIET COMPONENTS Interpreter)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME receipt_schema COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/receipt-schema/check.py"

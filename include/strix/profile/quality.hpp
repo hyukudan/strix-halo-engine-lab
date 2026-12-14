@@ -1,19 +1,10 @@
 #pragma once
 
+#include "strix/core/profile_name.hpp"
+
 #include <string>
 
 namespace strix::profile {
-
-enum class Name : unsigned { standard = 0, fast = 1, quality = 2, turbo = 3 };  // `standard` prints as "default"
-inline const char* name(Name value) {
-    switch (value) {
-    case Name::standard: return "default";
-    case Name::fast: return "fast";
-    case Name::quality: return "quality";
-    case Name::turbo: return "turbo";
-    }
-    return "unknown";
-}
 
 // A native quality column can carry a distinct pack. A fallback has EXACT
 // arithmetic. A model preset has already projected its exact/fast base.
