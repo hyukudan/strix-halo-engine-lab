@@ -4,10 +4,11 @@
 //
 //   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6                (one command, any family)
 //       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//       [--cuda|--cuda-device N]
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--no-factor-cache] [--threads N] [--jobs N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--jobs N] [--cuda|--cuda-device N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
@@ -65,6 +66,7 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
+#include "strix/weight/rot_lut_pack_cuda.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -110,6 +112,8 @@ struct Args {
     rl::build::Recipe recipe;
     bool factor_cache = true;
     unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
+    bool cuda = false;
+    int cuda_device = 0;
     // One-command mode.
     std::optional<ap::Mix> mix;
     std::string family = "generic", print_plan, dflash, dflash_out;
@@ -126,10 +130,10 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
-    "[--jobs N] [--report TSV]\n"
+    "[--jobs N] [--cuda|--cuda-device N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
@@ -162,6 +166,11 @@ Args parse(int argc, char** argv) {
         else if (key == "--sweeps") a.recipe.options.cd_sweeps = static_cast<unsigned>(number(key, value(), 0.0, 64.0));
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
+        else if (key == "--cuda") a.cuda = true;
+        else if (key == "--cuda-device") {
+            a.cuda = true;
+            a.cuda_device = static_cast<int>(number(key, value(), 0.0, 1024.0));
+        }
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
@@ -181,7 +190,7 @@ Args parse(int argc, char** argv) {
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
-        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty())
+        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda)
             usage("--inspect takes only --weights");
         return a;
     }
@@ -197,6 +206,8 @@ Args parse(int argc, char** argv) {
         if (a.weights.empty() || a.plan.empty() || a.out.empty()) usage("--weights and --plan (or --auto) and --out are required");
     }
     if (!a.moments.empty() && a.heldout.empty()) usage("--moments requires at least one --heldout gate manifest");
+    if (a.cuda && !rl::cuda_pack::compiled())
+        throw std::invalid_argument("--cuda requested but this build has no CUDA coder (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");
     return a;
 }
 
@@ -435,6 +446,8 @@ int build(const Args& a, const Job& job) {
     if (const auto status = wei::PackCheckpoint::open(job.weights, checkpoint); !status)
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
+    if (a.cuda)
+        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
@@ -488,7 +501,16 @@ int build(const Args& a, const Job& job) {
         if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
         if (line.bits == rl::kPairBits) {
             const auto pair_started = Clock::now();
-            out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+            if (a.cuda) {
+                // Bitwise the CPU coder's payload (rot_lut_pack_cuda.hpp); the rows stream through the device.
+                rl::cuda_pack::PairCoderOptions options;
+                options.device = a.cuda_device;
+                rl::cuda_pack::PairCoderResult cuda_pair;
+                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair);
+                out.coded = rl::build::pair_coded_matrix(w, source.rows, source.columns, std::move(cuda_pair.payload));
+            } else {
+                out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+            }
             out.seconds = seconds_since(pair_started);
             return out;
         }
@@ -615,7 +637,7 @@ int build(const Args& a, const Job& job) {
     };
     for (auto& line : plan) {
         if (line.done) continue;
-        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights;
+        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !(a.cuda && line.bits == rl::kPairBits);
         while (!pending.empty() && (!pooled || pending.size() >= jobs)) commit_oldest();
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
         if (!pooled) {
