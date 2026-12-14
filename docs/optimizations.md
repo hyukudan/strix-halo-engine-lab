@@ -3747,7 +3747,8 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 - **Exactness evidence:** Target verify is unchanged, so committed tokens equal plain greedy (ids == greedy on every gated session); top-C v2 payloads == v1 == CPU, including ties, +/-0 and NaN.
 - **Off switch:** STRIX_MM_MARKOV=full (C/H/TOPC: 1024/2048/v1)
 - **Measured gain:** ~1.7 ms saved per draft; DSpark median tok/s +1.1 to +1.6 % across json/code/English/Spanish prompts, acceptance unchanged
-- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
+- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp), [shared form resolver](../src/minimax/dspark/markov_form.hpp), [serve drafts](../src/minimax/serve/minimax_device_draft.hpp)
+- **Serve:** the pair server binds the same form for paired-head drafts (startup rank agreement of form, C, |H|, exchange and check; `rank R: MiniMax dspark markov ... blocks= fallbacks= checks=` at shutdown). The measured gain above is the rank CLI's; serve native timing is pending.
 
 <a id="mm-pf-core-v4"></a>
 

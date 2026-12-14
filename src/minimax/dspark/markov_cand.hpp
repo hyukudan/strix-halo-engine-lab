@@ -1,7 +1,7 @@
 #pragma once
 // DSpark Markov chain over a candidate set (drafter numerics change acceptance only; target verify unchanged).
 //
-// Today (DeviceDrafter::apply_transition_bias_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
+// The full form (DeviceDrafter::apply_transition_bias_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
 // syncs the host, and exchanges 8 bytes with the peer. Here, once per draft:
 //   1. each rank selects, per block row k, the canonical SET of the C largest base logits of its half (value descending
 //      with -0 == +0, ties by lower id; exactly C; list order unspecified), packs their ids + values and the values of the H
@@ -51,7 +51,7 @@ public:
     // threshold in atomic order, then the ties ascending). v2: many CTAs per row (coarse 11-bit histogram -> candidates of
     // the boundary bin -> exact select over the candidates only -> ordered emit; ids ascending). Same canonical SET, same
     // scores per id, same counts / fallback flag, same hval; the chain is independent of the list order (`better` is a
-    // total order on (score, id)). STRIX_MM_MARKOV_TOPC=v1 (default) | v2, read at construction.
+    // total order on (score, id)). STRIX_MM_MARKOV_TOPC=v2 (default; baseline v1) | v1, read at construction.
     enum class TopC : unsigned char { v1, v2 };
     void set_topc(TopC t) noexcept { topc_ = t; }
     [[nodiscard]] TopC topc() const noexcept { return topc_; }

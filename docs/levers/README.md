@@ -1383,7 +1383,9 @@ Removal candidates, not proven dead.
 | `STRIX_MM_LOOKUP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_LOOKUP_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_MARKOV` | text | site | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_MM_MARKOV_C` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_CHECK` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_MM_MARKOV_H` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_TOPC` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_XCHG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_MODEL_DESCRIPTION_CHECK` | text | site | diagnostic | `docs/engine/adding-a-model.es.md` |
@@ -1450,7 +1452,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SERVE_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SERVE_SERVICE_MS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SERVE_SHORT_FIRST` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_SERVE_SLOT_DRAFT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_SERVE_SLOT_DRAFT` | flag | off | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_TIMELINE` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SESSION_DRAFT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MM_SHARED_FIRST` | flag | site | unclassified | **UNDOCUMENTED** |

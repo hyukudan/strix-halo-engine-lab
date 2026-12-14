@@ -352,6 +352,24 @@ public:
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
             run.dd = drafter.get();
+            // The drafter's Markov chain form, as the rank CLI resolves it (cand by default: one payload exchange per
+            // drafted block). Both ranks agree the form and the exchange shape before any draft; drafts only.
+            const auto markov = ds::process_markov(ms::serve_baseline(lookup), false);
+            if (markov.form == ds::MarkovForm::cand) {
+                const auto [v0, vn] = eng.vocab_range();
+                const auto& w = drafter->device_weights();
+                run.cand_markov = std::make_unique<ds::CandMarkov>(w.markov_w1, w.markov_w2, ds::vocab, v0, vn,
+                                                                   markov.candidates, markov.high_norm);
+                run.cand = {run.cand_markov.get(), markov.device_exchange, markov.check};
+            }
+            const auto markov_peer = eng.peer2(ds::markov_agreement_word(markov), ds::markov_agreement_sets(markov));
+            if (markov_peer[0] != ds::markov_agreement_word(markov) || markov_peer[1] != ds::markov_agreement_sets(markov)) {
+                eng.abort("dspark markov form mismatch");
+                throw std::runtime_error("STRIX_MM_MARKOV / _C / _H / _XCHG / _CHECK differ between the ranks");
+            }
+            std::printf("rank %u: dspark markov %s (C %u, |H| %u, exchange %s, check %u)\n", opt.rank,
+                        ds::markov_form_name(markov.form), markov.candidates, markov.high_norm,
+                        markov.device_exchange ? "device" : "host", markov.check ? 1U : 0U);
             std::printf("rank %u: dspark %s%s loaded in %.1f s (%.2f GB device, rings %.0f MB, %u slots)\n", opt.rank, dspark_dir.c_str(),
                         dspark_exl3.empty() ? "" : (" + EXL3 " + dspark_exl3).c_str(), secs(t0, Clock::now()),
                         static_cast<double>(drafter->weight_bytes()) / 1e9, static_cast<double>(drafter->ring_bytes()) / 1e6, opt.slots);

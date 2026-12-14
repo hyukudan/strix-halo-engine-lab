@@ -1449,10 +1449,14 @@ Long-context and append-fence native qualification remains pending.
 
 Rank `--spec ...:auto` uses the same frozen structural admission and the ordinary session as its plain
 oracle. `auto:legacy` preserves the previous automatic controller; `fixed:K` and diagnostics remain
-explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov remains
-applicable to promoted rank auto and explicit neural policies; serve still runs the full Markov chain.
-Passive grouped trailing taps, the net-cost active/probe controller and serve candidate
-Markov integration remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
+explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov applies
+to promoted rank auto and explicit neural policies and to serve's paired-head drafts (`draft` and
+the packed lane-speculation `draft_batch`): one payload exchange per drafted block, with the same
+`STRIX_MM_MARKOV*` resolver as the rank CLI. Both ranks agree the form, C, |H|, exchange and check at
+startup; a nonfinite logit falls back to the full chain on both ranks. Slot-owner drafts
+(`STRIX_MM_SERVE_SLOT_DRAFT`) keep their local chain. `STRIX_MM_MARKOV=full` restores the full chain.
+Drafts only: served tokens remain the target's greedy tokens. Serve native timing is pending.
+Passive grouped trailing taps and the net-cost active/probe controller remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
 
 The resolver defaults to `STRIX_MM_SERVE_SCHED=interleave`, `STRIX_MM_SERVE_SERVICE_MS=250`
 and `STRIX_MM_SERVE_SHORT_FIRST=1`. GPU exactness and HTTP load measurements appear below.

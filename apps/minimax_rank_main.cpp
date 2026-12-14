@@ -103,6 +103,7 @@
 #include "minimax/serve/minimax_speculation.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "markov_cand.hpp"
+#include "minimax/dspark/markov_form.hpp"
 #include "minimax/session/runtime.hpp"
 #include "strix/minimax/session_startup.hpp"
 #include "minimax_ngram.hpp"
@@ -702,25 +703,15 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
 // STRIX_MM_MARKOV_TOPC=v2 (default; baseline v1) | v1: the cand form's top-C selection kernels (same canonical set, same picks).
 // STRIX_MM_MARKOV_C / STRIX_MM_MARKOV_H: candidate-set size of the cand form (default 4096 / 8192; larger sets agree with the
 // full chain more often, offline res/approx1-K3.json: C4096/H8192 0 acceptance changes on 1857 anchors).
-unsigned markov_cand_env(const char* name, unsigned dflt) {
-    const char* e = std::getenv(name);
-    if (e == nullptr || *e == '\0') return dflt;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(e, &end, 10);
-    if (*end != '\0' || v == 0 || v > (1UL << 20)) throw std::invalid_argument(std::string(name) + " must be a positive integer");
-    return static_cast<unsigned>(v);
+bool mm_baseline();
+// The form, C / |H|, exchange and check: the shared resolver (minimax/dspark/markov_form.hpp), the one strix-minimax-serve
+// binds; read once (the mm_defaults table exports the values before any reader runs).
+const ds::MarkovConfig& markov_config() {
+    static const ds::MarkovConfig config =
+        ds::process_markov(mm_baseline(), true);
+    return config;
 }
-// STRIX_MM_MARKOV_XCHG=device (default: one device-to-device payload exchange) | host (the original 64 KiB control-channel
-// chunks through host memory). Same payload bytes either way -> same picks.
-bool markov_xchg_device() {
-    static const bool dev = [] {
-        const char* e = ::strix::levers::raw("STRIX_MM_MARKOV_XCHG");
-        const std::string m = e != nullptr && *e != '\0' ? e : "device";
-        if (m != "device" && m != "host") throw std::invalid_argument("STRIX_MM_MARKOV_XCHG must be device or host");
-        return m == "device";
-    }();
-    return dev;
-}
+bool markov_xchg_device() { return markov_config().device_exchange; }
 // STRIX_MM_DSPARK_DESKEW=1 (diagnostic, only with STRIX_MM_DSPARK_PROFILE): an 8-byte peer rendezvous after the head lap so
 // arrival skew between the ranks is reported as 'rendezvous' instead of landing in the first Markov exchange (full and cand alike).
 bool dspark_deskew() {
@@ -732,16 +723,10 @@ bool dspark_deskew() {
 // The four STRIX_MM_MARKOV* items live in the mm_defaults table: print_or_apply() exports their resolved values (explicit
 // env > STRIX_MM_BASELINE > default) before any reader runs, so the fallbacks below only matter without apply().
 bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return std::getenv(n); }); }
-std::string markov_mode() {
-    const char* e = ::strix::levers::raw("STRIX_MM_MARKOV");
-    const std::string m = e != nullptr && *e != '\0' ? e : (mm_baseline() ? "full" : "cand");
-    if (m != "full" && m != "cand" && m != "ab") throw std::invalid_argument("STRIX_MM_MARKOV must be full, cand or ab");
-    return m;
-}
 bool markov_cand_session() {
     static int n = 0;
-    const std::string m = markov_mode();
-    return m == "cand" || (m == "ab" && (n++ % 2) == 1);
+    const auto form = markov_config().form;
+    return form == ds::MarkovForm::cand || (form == ds::MarkovForm::ab && (n++ % 2) == 1);
 }
 std::unique_ptr<ds::CandMarkov> g_cand;
 // The candidate set (H by W2 row norms over the whole vocabulary, host sort) and the device buffers, built once per process.
@@ -752,7 +737,7 @@ void ensure_cand(mm::Engine& eng, ds::DeviceDrafter& dd) {
     const auto t0 = Clock::now();
     const auto [v0, vn] = eng.vocab_range();
     const auto& w = dd.device_weights();
-    const unsigned C = markov_cand_env("STRIX_MM_MARKOV_C", 4096), nh = markov_cand_env("STRIX_MM_MARKOV_H", 8192);
+    const unsigned C = markov_config().candidates, nh = markov_config().high_norm;
     g_cand = std::make_unique<ds::CandMarkov>(w.markov_w1, w.markov_w2, ds::vocab, v0, vn, C, nh);
     std::printf("rank %u: markov cand ready (C %u, |H| %u, exchange %s, topc %s, %u candidates, payload %.1f KB, setup %.1f ms)\n",
                 eng.rank(), C, nh, markov_xchg_device() ? "device" : "host",
@@ -844,7 +829,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
     const auto [v0, vn] = eng.vocab_range();
     SpecStats st;
     const bool use_cand = markov_cand_session();
-    const bool markov_check = ::strix::levers::raw("STRIX_MM_MARKOV_CHECK") == nullptr || ::strix::levers::raw("STRIX_MM_MARKOV_CHECK")[0] != '0';
+    const bool markov_check = markov_config().check;
     if (use_cand) ensure_cand(eng, dd);
     const ds::CandMarkov::Stats cs0 = g_cand ? g_cand->stats() : ds::CandMarkov::Stats{};
     std::vector<double> cost(ds::block + 1, 0.0);  // cost[k] = draft (k > 0) + verify of k + 1 rows, measured online
@@ -2572,7 +2557,7 @@ int main(int argc, char** argv) {
                 if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
                 for (const std::string& h : dspark_heads) eng.attach_draft_head(h);
                 drafter->set_profile(::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr);
-                if (markov_mode() != "full") ensure_cand(eng, *drafter);  // prewarm (cand or ab)
+                if (markov_config().form != ds::MarkovForm::full) ensure_cand(eng, *drafter);  // prewarm (cand or ab)
                 std::printf("rank %u: dspark %s loaded in %.1f s (%.2f GB device, ring %.0f MB)\n", opt.rank, dspark_dir.c_str(),
                             secs(t0, Clock::now()), static_cast<double>(drafter->weight_bytes()) / 1e9,
                             static_cast<double>(drafter->ring_bytes()) / 1e6);
