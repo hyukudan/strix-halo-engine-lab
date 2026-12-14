@@ -145,6 +145,24 @@ int main() {
         CHECK(n2.has_value() && *n2 == "002-b");
         s.finish("002-b", "{\"rc\":0}");
         CHECK(!s.take().has_value());
+        // C17: event-driven wait wakes promptly when a request arrives (no 50 ms polling sleep) and respects timeouts.
+        CHECK(!s.take_wait(std::chrono::milliseconds(15)).has_value());
+        {
+            std::chrono::steady_clock::time_point published{};
+            std::thread producer([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                put(sp / "queue" / "003-ev.tmp", "--ping\n");
+                published = std::chrono::steady_clock::now();
+                fs::rename(sp / "queue" / "003-ev.tmp", sp / "queue" / "003-ev.req");
+            });
+            const auto n3 = s.take_wait(std::chrono::seconds(2));
+            const auto taken = std::chrono::steady_clock::now();
+            producer.join();
+            CHECK(n3.has_value() && *n3 == "003-ev");
+            const auto wakeup_ms = std::chrono::duration<double, std::milli>(taken - published).count();
+            CHECK(wakeup_ms < 200.0);
+            s.finish("003-ev", "{\"rc\":0}");
+        }
         s.ready("{\"event\":\"ready\"}");
         CHECK(get(sp / "ready.json") == "{\"event\":\"ready\"}\n");
     }

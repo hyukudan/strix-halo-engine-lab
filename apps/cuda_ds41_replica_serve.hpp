@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -33,6 +35,20 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <poll.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+#endif
 
 namespace strix::ds41::replica_serve {
 
@@ -227,8 +243,10 @@ public:
             const auto name = e.path().stem().string();
             finish(name, "{\"name\":" + json_str(name) + ",\"rc\":3,\"error\":\"left in run/ by an earlier worker\"}");
         }
+        arm_watcher();
     }
     void release() {
+        close_watcher();
         if (!locked_) return;
         std::error_code ec;
         fs::remove(dir_ / "lock", ec);
@@ -236,20 +254,40 @@ public:
     }
     [[nodiscard]] const fs::path& dir() const noexcept { return dir_; }
 
-    // The lexicographically first DIR/queue/*.req moved to DIR/run/ (nullopt: none). Files that vanish or cannot be
-    // moved yet (a writer or a scanner holding them) are retried at the next poll.
-    std::optional<std::string> take() {
-        std::vector<std::string> names;
-        std::error_code ec;
-        for (fs::directory_iterator it(dir_ / "queue", ec), end; !ec && it != end; it.increment(ec))
-            if (it->path().extension() == ".req") names.push_back(it->path().stem().string());
-        std::sort(names.begin(), names.end());
-        for (const auto& n : names) {
-            std::error_code rc;
-            fs::rename(dir_ / "queue" / (n + ".req"), dir_ / "run" / (n + ".req"), rc);
-            if (!rc) return n;
+    // Wake a thread waiting in take_wait() (e.g. in-process notification or shutdown).
+    void notify() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            notified_ = true;
         }
-        return std::nullopt;
+        cv_.notify_one();
+#ifdef _WIN32
+        if (wake_event_) (void)SetEvent(wake_event_);
+#endif
+    }
+
+    // The lexicographically first DIR/queue/*.req moved to DIR/run/ (nullopt: none). Files that vanish or cannot be
+    // moved yet (a writer or a scanner holding them) are retried at the next check.
+    std::optional<std::string> take() {
+        bool saw_busy = false;
+        return take_impl(saw_busy);
+    }
+
+    // Event-driven wait for the next request in DIR/queue/ up to `max_wait` (C17): waits on OS directory change
+    // notifications (Windows FindFirstChangeNotificationW / Linux inotify) or condition-variable wakeups instead of
+    // fixed 50 ms polling sleeps, preserving lexicographical order and atomic rename claiming.
+    std::optional<std::string> take_wait(std::chrono::steady_clock::duration max_wait) {
+        const auto deadline = std::chrono::steady_clock::now() + max_wait;
+        for (;;) {
+            bool saw_busy = false;
+            if (auto got = take_impl(saw_busy)) return got;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return std::nullopt;
+            // Short retry when a .req exists but rename was temporarily blocked; bounded fallback otherwise.
+            const auto cap = saw_busy ? std::chrono::milliseconds(10) : std::chrono::milliseconds(250);
+            const auto step = std::min(deadline - now, std::chrono::steady_clock::duration(cap));
+            wait_queue_event(step);
+        }
     }
     [[nodiscard]] fs::path running(const std::string& name) const { return dir_ / "run" / (name + ".req"); }
     // The answer (done/NAME.json, atomic) and the request moved to done/.
@@ -262,8 +300,104 @@ public:
     void ready(const std::string& json) { write_atomic(dir_ / "ready.json", json + "\n"); }
 
 private:
+    std::optional<std::string> take_impl(bool& saw_busy) {
+        saw_busy = false;
+        std::vector<std::string> names;
+        std::error_code ec;
+        for (fs::directory_iterator it(dir_ / "queue", ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().extension() == ".req") names.push_back(it->path().stem().string());
+        std::sort(names.begin(), names.end());
+        for (const auto& n : names) {
+            std::error_code rc;
+            fs::rename(dir_ / "queue" / (n + ".req"), dir_ / "run" / (n + ".req"), rc);
+            if (!rc) return n;
+            saw_busy = true;
+        }
+        return std::nullopt;
+    }
+
+    void arm_watcher() noexcept {
+#ifdef _WIN32
+        const auto qdir = (dir_ / "queue").wstring();
+        watch_ = FindFirstChangeNotificationW(qdir.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+        wake_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+#elif defined(__linux__)
+        inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (inotify_fd_ >= 0) {
+            const auto qdir = (dir_ / "queue").string();
+            if (inotify_add_watch(inotify_fd_, qdir.c_str(), IN_MOVED_TO | IN_CREATE | IN_CLOSE_WRITE) < 0) {
+                ::close(inotify_fd_);
+                inotify_fd_ = -1;
+            }
+        }
+#endif
+    }
+
+    void close_watcher() noexcept {
+#ifdef _WIN32
+        if (watch_ != INVALID_HANDLE_VALUE) {
+            (void)FindCloseChangeNotification(watch_);
+            watch_ = INVALID_HANDLE_VALUE;
+        }
+        if (wake_event_) {
+            (void)CloseHandle(wake_event_);
+            wake_event_ = nullptr;
+        }
+#elif defined(__linux__)
+        if (inotify_fd_ >= 0) {
+            ::close(inotify_fd_);
+            inotify_fd_ = -1;
+        }
+#endif
+    }
+
+    void wait_queue_event(std::chrono::steady_clock::duration step) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(step).count();
+        const auto wait_ms = ms > 0 ? ms : (step.count() > 0 ? 1LL : 0LL);
+#ifdef _WIN32
+        if (watch_ != INVALID_HANDLE_VALUE) {
+            HANDLE handles[2]{watch_, wake_event_};
+            const DWORD count = wake_event_ ? 2U : 1U;
+            const DWORD r = WaitForMultipleObjects(count, handles, FALSE, static_cast<DWORD>(wait_ms));
+            if (r == WAIT_OBJECT_0) {
+                // Re-arm BEFORE the next take_impl() scan so arrivals during the scan cannot be lost.
+                if (!FindNextChangeNotification(watch_)) {
+                    (void)FindCloseChangeNotification(watch_);
+                    watch_ = INVALID_HANDLE_VALUE;
+                }
+            } else if (r == WAIT_OBJECT_0 + 1U && wake_event_) {
+                (void)ResetEvent(wake_event_);
+            }
+            return;
+        }
+#elif defined(__linux__)
+        if (inotify_fd_ >= 0) {
+            struct pollfd pfd{};
+            pfd.fd = inotify_fd_;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, static_cast<int>(wait_ms)) > 0 && (pfd.revents & POLLIN)) {
+                char buf[4096];
+                while (::read(inotify_fd_, buf, sizeof buf) > 0) {}
+            }
+            return;
+        }
+#endif
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] { return notified_; });
+        notified_ = false;
+    }
+
     fs::path dir_;
     bool locked_ = false;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool notified_ = false;
+#ifdef _WIN32
+    HANDLE watch_ = INVALID_HANDLE_VALUE;
+    HANDLE wake_event_ = nullptr;
+#elif defined(__linux__)
+    int inotify_fd_ = -1;
+#endif
 };
 
 }  // namespace strix::ds41::replica_serve

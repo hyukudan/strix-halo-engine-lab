@@ -3502,13 +3502,16 @@ int main(int argc, char** argv) {
             auto idle_from = std::chrono::steady_clock::now();
             std::uint32_t served = 0;
             for (;;) {
-                const auto name = spool.take();
+                const double idle_left_s = serve_idle_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_from).count();
+                const auto wait_for = idle_left_s > 0.0
+                    ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::min(idle_left_s, 1.0)))
+                    : std::chrono::steady_clock::duration::zero();
+                const auto name = spool.take_wait(wait_for);
                 if (!name) {
                     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_from).count() > serve_idle_s) {
                         emit("{\"event\":\"serve_idle_exit\",\"idle_s\":" + std::to_string(serve_idle_s) + "}");
                         break;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     continue;
                 }
                 const auto t_req = std::chrono::steady_clock::now();
