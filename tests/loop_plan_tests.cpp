@@ -186,7 +186,16 @@ void resolver() {
     check(loop::resolve(qwen, Name::fast, "auto", nullptr).passes == 1, "auto outside quality");
     check(loop::resolve(ink, Name::quality, nullptr, nullptr).passes == 3, "Inkling quality keeps native");
     check(loop::resolve(qwen, Name::fast, "3", nullptr).plan.order() == "0..7, (8..15)*3, 16..23", "explicit plan");
-    refuses("launch admission", "no engine executes", [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    refuses("launch admission", "common launchers", [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    // The refusal names the launcher gap and the native entry point; it never claims that no engine runs the depth.
+    refuses("launch admission names the native entry point", "strix-hip-qwen35-decode --loop N --loop-spec",
+            [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    try {
+        loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr));
+    } catch (const std::invalid_argument& e) {
+        check(std::string_view(e.what()).find("no engine executes") == std::string_view::npos,
+              "a run-time depth refusal does not deny the native engine binding");
+    }
     loop::admit(loop::resolve(ink, Name::fast, "3", nullptr));
     check(!loop::resolve(qwen, Name::fast, nullptr, nullptr).reported(), "default decisions are not reported");
     check(loop::resolve(qwen, Name::quality, nullptr, nullptr).reported(), "quality decisions are reported");
