@@ -9,6 +9,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
 #include "strix/ds41_flash_runs.hpp"
+#include "strix/ds41_kv16_mirror.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -526,6 +527,10 @@ std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uin
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
 unsigned prefill_window_drain() { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", 1U, 0U, 3U); }
+// STRIX_DS41_PREFILL_KV16_REUSE (read per call; default on, =0 off): a sequence's BF16 mirror of the compressed KV
+// entries is converted once per (KV source layer, entries) and reused by the layers that read that source, instead of
+// once per reading layer (strix/ds41_kv16_mirror.hpp; launches only, the same mirror bytes)
+bool prefill_kv16_reuse() { return strix::envcfg::flag("STRIX_DS41_PREFILL_KV16_REUSE", true, strix::EnvFlagMatch::exact); }
 bool prefill_o_low_a8_fused() {
     const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
     return !(v && v[0] == '0');
@@ -836,6 +841,7 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::uint8_t> prefill_ring;
     // ds41-attn-bf16flash-v1: BF16 mirrors of the ring (per entry, as written) and of the layer's compressed cache
     Dev<std::uint16_t> ring16, kv16;
+    ds41::Kv16Mirror kv16_held;  // what kv16 holds (never the per-layer ring16)
     // ds41-attn-bf16flash-v1: the flash calls' partials, chunk_rows x kHeads x (2 + kHeadDim) (one slot per row and head;
     // a call covers a run of a chunk's windows, ds41_flash_runs.hpp)
     Dev<float> flash_partial;
@@ -879,6 +885,7 @@ struct DevicePrefill::Impl : LayerTemps {
         std::vector<LayerState> attn;
         Dev<std::uint8_t> prefill_ring;
         Dev<std::uint16_t> ring16, kv16;  // ds41-attn-bf16flash-v1: the member's BF16 mirrors (prepare_flash_mirrors)
+        ds41::Kv16Mirror kv16_held;       // what kv16 holds
         std::uint32_t prefill_capacity = 0;
         std::uint32_t rows_done = 0, local_rows_done = 0;
         bool last_row_local = true;
@@ -2480,6 +2487,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());  // rows of this run, at positions [P0, P0 + T)
     const std::uint32_t P0 = start;
     m.flash_run = P0 == 0U || d1_resume;
+    // every run (fresh, extend, group pass, a run started again) converts its compressed-KV mirrors itself: nothing a
+    // previous run, an imported state or an abandoned run left in kv16 is trusted
+    m.kv16_held.invalidate();
+    for (auto& sq : m.group) sq.kv16_held.invalidate();
     bool flash_reported = false;
     const std::uint32_t max_rows = m.options.max_rows != 0U ? m.options.max_rows : m.options.max_positions;
     if (T == 0U || T > max_rows || std::uint64_t{P0} + T > m.options.max_positions)
@@ -3001,6 +3012,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // BF16 mirrors of member sg's ring / compressed entries (ds41-attn-bf16flash-v1; solo: the full-size ones)
     const auto seq_ring16 = [&](std::uint32_t sg) -> std::uint16_t* { return grp != nullptr ? m.group[sg].ring16.p : m.ring16.p; };
     const auto seq_kv16 = [&](std::uint32_t sg) -> std::uint16_t* { return grp != nullptr ? m.group[sg].kv16.p : m.kv16.p; };
+    const auto seq_kv16_held = [&](std::uint32_t sg) -> ds41::Kv16Mirror& { return grp != nullptr ? m.group[sg].kv16_held : m.kv16_held; };
+    const bool kv16_reuse = prefill_kv16_reuse();
     // group pass: this rank's dense route of (layer, site) (PrefillGroupPlan::dense); solo: none (the selectors decide)
     const auto grp_route = [&](std::uint32_t layer, std::uint32_t site) {
         return grp != nullptr ? grp->dense.at(std::size_t{layer} * ds41::kDenseSites + site) : prefill_plan::DenseRoute::none;
@@ -3606,6 +3619,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     ds41::enqueue_f16_rows(v, st);
                 };
                 if (r.owns_kv) {
+                    // this step writes the layer's compressed entries (its compressor, the peer's final entries): a mirror
+                    // of them is stale from here
+                    for (std::uint32_t sg = 0; sg < nseg; ++sg) seq_kv16_held(sg).source_written(s.layer);
                     f16(p + "attn_compressor_kv.weight", m.x.p, H, D, m.ckv.p, L0.x0);
                     if (r.ratio == 2U) f16(p + "attn_compressor_gate.weight", m.x.p, H, D, m.cscore.p, L0.x0);
                 }
@@ -3883,10 +3899,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (r.owns_kv) compress(Lof(w.seg), (mine ? m.ckv.p : m.peer_ckv.p) + at, (mine ? m.cscore.p : m.peer_cscore.p) + at, w.row0, w.rows);
                 }
                 if (m.flash_attn_at(layer) && r.ratio != 0U) {   // the layer's compressed entries so far, as BF16 (per member: its own cache)
+                    // once per (KV source, entries): the layers that read one source share its mirror (the source's
+                    // step above invalidated it before writing; STRIX_DS41_PREFILL_KV16_REUSE=0: every layer converts)
                     const std::uint32_t src_ratio = m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         const std::uint32_t entries = (grp != nullptr ? grp->seg_rows[sg] : P0 + T) / src_ratio;  // include restored entries
-                        if (entries != 0U)
+                        if (entries != 0U && seq_kv16_held(sg).claim(r.kv_source, entries, kv16_reuse))
                             attn::hip::enqueue_attention_flash_mirror({seq_attn(sg)[static_cast<std::size_t>(r.kv_source)].kv_cache.p, seq_kv16(sg), nullptr,
                                                                        entries, 0U, false}, st);
                     }
@@ -5000,6 +5018,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
         const auto& S = s.layers[l];
         check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
         if (r.owns_kv) {
+            m.kv16_held.source_written(static_cast<std::int32_t>(l));
             L.kv_cache.zero(st);
             L.idx_cache.zero(st);
             check(hipMemcpyAsync(L.kv_cache.p, S.kv.data(), S.kv.size(), hipMemcpyHostToDevice, st), "import kv");

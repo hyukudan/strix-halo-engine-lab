@@ -187,6 +187,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_JOINT_LAYER", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_JOINT_MAX_ROWS", PrefillLeverClass::construct},
+    {"STRIX_DS41_PREFILL_KV16_REUSE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_LEASE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_LEASE_PERSIST", PrefillLeverClass::reload},  // the Channel kept between runs outlives an arm
     {"STRIX_DS41_PREFILL_MEM_GUARD_GIB", PrefillLeverClass::reload},  // checked once before loading

@@ -118,6 +118,16 @@ the MoE half-sum ready path does.
 The read-ahead skips trellis sites (their own pack) and runs only in the Q8 o_b exchange windows, so with the trellis
 attention set it has little left to read in decode; it is kept on because it is exact and never slower.
 
+## Exact prefill schedule controls without a device receipt
+
+These change launches only. Each keeps the bytes of the form it replaces, established by the host or device fixture
+named in its row; none has a timing receipt yet, so no gain is stated and every row keeps a switch that restores the
+previous form for a same-build comparison.
+
+| setting | default | what changes | identity evidence |
+|---|---|---|---|
+| `STRIX_DS41_PREFILL_KV16_REUSE` | on (`=0`: every layer converts again; read per run) | with `ds41-attn-bf16flash-v1`, a sequence's BF16 mirror of the compressed KV entries is converted once per KV source layer (2, 8, 14, 20) and entry count, and reused by the layers that read that source, instead of once on each of the 38 layers with compressed keys. A run always starts from an invalid mirror, and the source's own step (its compressor, the peer's final entries) or an imported state invalidates it. The per-layer mirror of the window ring is not affected. | the mirror is a pure function of the source's entries; `strix-ds41-kv16-mirror-tests` replays the layer walk (fresh, odd lengths, extends, group members, import, an abandoned run, the cone) and compares every mirror word read with the per-layer form |
+
 ## Current two-node defaults (2026-10-26)
 
 The qualified two-node revision `481aeb0f` keeps these additional defaults. Each was gated on the nodes;
