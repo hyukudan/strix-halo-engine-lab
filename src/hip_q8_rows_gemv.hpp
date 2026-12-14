@@ -2358,11 +2358,13 @@ template <class Site> constexpr bool grouped_vopd_site() {
 template <class Site>
     requires(grouped_vopd_site<Site>())
 bool launch_grouped_rows(const Site& site, std::uint32_t groups, bool a8, hipStream_t stream) {
-    unsigned bound = 0U;
+    // bound_count() is a std::uint64_t: only "any bound" matters, so no narrowing (-Wshorten-64-to-32).
+    std::uint64_t bound = 0U;
 #if defined(STRIX_Q8_ROWS_ROT_LUT)
     bound = hip_rot_lut::bound_count();
 #endif
-    if (!::strix::core::q8_grouped_rows::admits(a8, lane_admits(site), wide_kernel(), wide_stage(), bound, groups)) return false;
+    if (!::strix::core::q8_grouped_rows::admits(a8, lane_admits(site), wide_kernel(), wide_stage(), bound != 0U ? 1U : 0U, groups))
+        return false;
     constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3((site.outputs + 3U) / 4U * (Site::rows / 16U), groups), dim3(128U), 0U, stream, site);
     return true;
