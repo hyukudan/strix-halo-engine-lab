@@ -821,20 +821,29 @@ struct VisionStack {
     explicit VisionStack(strix::vision::GgufWeights&& s) : source(std::move(s)) {}
 };
 
-// Loads and admits the vision GGUF (pinned size + SHA-256, strict validation, match to the target), builds the device
-// tower and the bridge. The weights are uploaded now when STRIX_VISION_RESIDENT (default on), else by the first image.
-// Throws std::exception on any refusal (the server then does not start). Nothing of the file is printed or copied.
+// Loads and admits the vision GGUF (strict validation + target match before full read; pinned size + SHA-256
+// enforced for the 1017 source revision while structurally validated 1214 vision checkpoints are accepted cleanly),
+// builds the device tower and the bridge. The weights are uploaded now when STRIX_VISION_RESIDENT (default on),
+// else by the first image. Throws std::exception on any refusal (the server then does not start).
 std::unique_ptr<VisionStack> make_vision_stack(const Args& a, const strix::deepseek41::Config& target, const serve::BpeTokenizer& tokenizer,
                                                const serve::media::Limits& limits) {
     namespace ds = strix::deepseek41;
     namespace vis = strix::vision;
     vis::HostBudget budget;
-    budget.exact_bytes = ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes;
+    budget.admit = [&](const strix::gguf::FileInfo& header) {
+        const auto vm = ds::validate_vision(header);
+        ds::require_vision_matches_target(vm.config, target);
+        if (vm.config.source_revision == ds::pinned_source_revision) {
+            const auto& pin = ds::pinned_file(ds::PinnedFileKind::vision_bf16);
+            if (header.file_size != pin.bytes)
+                throw std::invalid_argument(std::string(pin.file_name) + ": byte count differs from the admitted file");
+        }
+    };
     auto st = std::make_unique<VisionStack>(vis::GgufWeights{std::filesystem::path(a.vision), ds::vision_reader_limits(), budget});
     const auto sha = strix::sha256_bytes_fast(std::span<const std::byte>(st->source.bytes()));
-    ds::admit_file(ds::PinnedFileKind::vision_bf16, st->source.bytes().size(), sha);
     st->model = ds::validate_vision(st->source.info());
     ds::require_vision_matches_target(st->model.config, target);
+    ds::admit_vision_file(st->model.config, st->source.bytes().size(), sha);
     st->adapter = std::make_unique<ds::VisionAdapter>(st->model.config, strix::model_content_identity_hex(sha));
     st->adapter->bind(st->source, st->weights);
     const vis::EncoderConfig cfg = st->adapter->config();

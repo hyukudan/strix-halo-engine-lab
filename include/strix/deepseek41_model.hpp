@@ -173,8 +173,14 @@ inline constexpr std::array<PinnedFile, 3> pinned_files{{
 }};
 
 [[nodiscard]] const PinnedFile& pinned_file(PinnedFileKind kind) noexcept;
+[[nodiscard]] const PinnedFile* match_pinned_file(PinnedFileKind kind, std::uint64_t file_bytes,
+                                                  const ModelContentIdentity& file_sha256) noexcept;
+[[nodiscard]] bool is_pinned_filename(PinnedFileKind kind, std::string_view file_name) noexcept;
 [[nodiscard]] bool admitted_source_revision(std::string_view revision) noexcept;
-// Admission is by the raw file's SHA-256 and byte count only; throws std::invalid_argument on mismatch.
+// Strict pinned-artifact admission by raw file SHA-256 and byte count (1017 release pins); throws std::invalid_argument on mismatch.
 void admit_file(PinnedFileKind kind, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256);
+// Vision file admission: enforces strict pinned SHA-256 and byte count for the pinned 1017 source revision, while
+// admitting structurally validated 1214 vision checkpoints (checked by validate_vision + admitted_source_revision).
+void admit_vision_file(const VisionConfig& vision, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256);
 
 }  // namespace strix::deepseek41

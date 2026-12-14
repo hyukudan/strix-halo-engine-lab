@@ -476,6 +476,30 @@ int main() try {
                        "byte count mismatch", "byte count");
         expect_invalid([&] { admit_file(PinnedFileKind::draft_mxfp4, pin.bytes, identity_from_hex(pin.sha256_hex)); },
                        "the target hash does not admit the draft");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, identity_from_hex(pin.sha256_hex)) == &pin,
+               "match_pinned_file recognizes the 1017 target pin");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, other) == nullptr,
+               "match_pinned_file returns nullptr for non-pinned digest");
+        expect(is_pinned_filename(PinnedFileKind::target_q2, pin.file_name), "is_pinned_filename matches 1017 target");
+        expect(!is_pinned_filename(PinnedFileKind::target_q2, "DeepSeek-V4.1-Flash-1214-Q2.gguf"),
+               "is_pinned_filename does not pin 1214 target");
+
+        const auto& vpin = pinned_file(PinnedFileKind::vision_bf16);
+        VisionConfig v1017;
+        v1017.source_revision = std::string(pinned_source_revision);
+        admit_vision_file(v1017, vpin.bytes, identity_from_hex(vpin.sha256_hex));
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes - 1U, identity_from_hex(vpin.sha256_hex)); },
+                       "1017 vision enforces pinned byte count", "byte count");
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes, other); }, "1017 vision enforces pinned SHA-256", "SHA-256");
+
+        VisionConfig v1214;
+        v1214.source_revision = std::string(pinned_source_revision_1214);
+        admit_vision_file(v1214, vpin.bytes + 4096U, other);
+
+        VisionConfig vbad;
+        vbad.source_revision = "0000";
+        expect_invalid([&] { admit_vision_file(vbad, vpin.bytes, identity_from_hex(vpin.sha256_hex)); },
+                       "unadmitted vision source revision rejected", "source revision");
     }
 
     // Optional: the real files' headers (set the paths on a node).

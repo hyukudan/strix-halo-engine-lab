@@ -810,6 +810,20 @@ const PinnedFile& pinned_file(PinnedFileKind kind) noexcept {
     return pinned_files[0];
 }
 
+const PinnedFile* match_pinned_file(PinnedFileKind kind, std::uint64_t file_bytes,
+                                    const ModelContentIdentity& file_sha256) noexcept {
+    const std::string hex = model_content_identity_hex(file_sha256);
+    for (const auto& file : pinned_files)
+        if (file.kind == kind && file.bytes == file_bytes && hex == file.sha256_hex) return &file;
+    return nullptr;
+}
+
+bool is_pinned_filename(PinnedFileKind kind, std::string_view file_name) noexcept {
+    for (const auto& file : pinned_files)
+        if (file.kind == kind && file.file_name == file_name) return true;
+    return false;
+}
+
 bool admitted_source_revision(std::string_view revision) noexcept {
     for (const auto admitted : admitted_source_revisions)
         if (revision == admitted) return true;
@@ -821,6 +835,12 @@ void admit_file(PinnedFileKind kind, std::uint64_t file_bytes, const ModelConten
     require(file_bytes == pin.bytes, std::string(pin.file_name) + ": byte count differs from the admitted file");
     require(model_content_identity_hex(file_sha256) == pin.sha256_hex,
             std::string(pin.file_name) + ": SHA-256 differs from the admitted file");
+}
+
+void admit_vision_file(const VisionConfig& vision, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256) {
+    require(admitted_source_revision(vision.source_revision), "vision file comes from another source revision");
+    if (vision.source_revision == pinned_source_revision)
+        admit_file(PinnedFileKind::vision_bf16, file_bytes, file_sha256);
 }
 
 }  // namespace strix::deepseek41

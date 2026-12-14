@@ -49,6 +49,23 @@ int main() {
     expect(declared.has_value(), "the model declares a partition specification");
     if (!declared) return 1;
     const auto& spec = *declared;
+    // The 1214 description carries the same partition seam specification as 1017.
+    const auto desc1214 = strix::model_description::load(std::string(STRIX_SOURCE_DIR) + "/models/deepseek-v4.1-flash-1214.toml");
+    const auto decl1214 = strix::pair::partition::declared_spec(desc1214);
+    expect(decl1214.has_value(), "1214 declares a partition specification");
+    if (decl1214) {
+        expect(decl1214->seam_bytes_per_row == spec.seam_bytes_per_row, "1214 seam_bytes_per_row matches 1017");
+        expect(decl1214->seam_fixed_bytes == spec.seam_fixed_bytes, "1214 seam_fixed_bytes matches 1017");
+        expect(decl1214->seam_state.size() == spec.seam_state.size(), "1214 seam_state count matches 1017");
+        for (std::size_t i = 0; i < std::min(decl1214->seam_state.size(), spec.seam_state.size()); ++i) {
+            const auto& a = decl1214->seam_state[i];
+            const auto& b = spec.seam_state[i];
+            expect(a.producer == b.producer && a.last_reader == b.last_reader &&
+                       a.bytes_per_row == b.bytes_per_row && a.bytes_per_context_row == b.bytes_per_context_row &&
+                       a.fixed_bytes == b.fixed_bytes,
+                   "1214 seam_state[" + std::to_string(i) + "] matches 1017");
+        }
+    }
     expect(spec.layers == geo.layers, "layers");
     // the per-row and per-step base: residual streams + token id + FFN mix; header + step fields + the mix section
     expect(spec.seam_bytes_per_row == static_cast<double>(geo.stream_bytes_per_row() + 4U + geo.mix_floats() * 4U), "seam row = streams + token + mix");

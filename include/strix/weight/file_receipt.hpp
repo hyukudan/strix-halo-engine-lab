@@ -8,37 +8,90 @@
 
 namespace strix::weight {
 
-// Keep this file open through all downstream opens. Its key is the expected
-// identity for readers which need their own (e.g. direct I/O) handles.
-inline std::shared_ptr<const Source> admit_file(const std::string& path, const std::string& receipt,
-                                                std::uint64_t bytes, std::string_view sha256) {
+namespace detail {
+inline bool is_lower_sha256_hex(std::string_view s) noexcept {
+    if (s.size() != 64U) return false;
+    for (const char c : s) {
+        const bool digit = c >= '0' && c <= '9';
+        const bool hex = c >= 'a' && c <= 'f';
+        if (!digit && !hex) return false;
+    }
+    return true;
+}
+
+inline serve::Json parse_receipt_file(const std::string& receipt) {
     std::ifstream in(receipt, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read model receipt");
     std::string text(65537, char{});
     in.read(text.data(), static_cast<std::streamsize>(text.size()));
     if (!in.eof() || in.bad()) throw std::runtime_error("invalid or oversized model receipt");
     text.resize(static_cast<std::size_t>(in.gcount()));
-    const auto json = serve::parse_json_unique(text, 65536, 1024);
-    const auto field = [&](const char* name) -> const serve::Json& {
-        const auto* value = json.find(name);
-        if (!value) throw std::runtime_error(std::string("missing receipt field ") + name);
-        return *value;
-    };
-    std::shared_ptr<const Source> file;
-    if (auto status = open_source(path, file); !status) throw std::runtime_error(status.detail);
-    if (!source_file_key(*file) || file->size() != bytes || !field("match").as_bool() ||
-        field("bytes").number_source() != std::to_string(bytes) ||
-        field("mtime_ns").number_source() != std::to_string(source_mtime_ns(*file)) ||
-        field("sha256").as_string() != sha256 || field("admitted_sha256").as_string() != sha256)
-        throw std::runtime_error("model receipt does not match the admitted file");
-    const auto digest = file->identity();
+    return serve::parse_json_unique(text, 65536, 1024);
+}
+
+inline const serve::Json& receipt_field(const serve::Json& json, const char* name) {
+    const auto* value = json.find(name);
+    if (!value) throw std::runtime_error(std::string("missing receipt field ") + name);
+    return *value;
+}
+
+inline std::string digest_hex(const Digest256& digest) {
     constexpr char hex[] = "0123456789abcdef";
     std::string actual;
+    actual.reserve(64U);
     for (const auto byte : digest.bytes) {
         actual += hex[byte >> 4];
         actual += hex[byte & 15];
     }
-    if (actual != sha256) throw std::runtime_error("model content SHA-256 mismatch");
+    return actual;
+}
+}  // namespace detail
+
+// Reads and validates the admitted SHA-256 recorded in a model receipt (without hashing the model file yet).
+inline std::string read_receipt_sha256(const std::string& receipt) {
+    const auto json = detail::parse_receipt_file(receipt);
+    const std::string sha = detail::receipt_field(json, "sha256").as_string();
+    if (!detail::receipt_field(json, "match").as_bool() || !detail::is_lower_sha256_hex(sha) ||
+        detail::receipt_field(json, "admitted_sha256").as_string() != sha)
+        throw std::runtime_error("model receipt does not carry a valid admitted SHA-256");
+    return sha;
+}
+
+// Keep this file open through all downstream opens. Its key is the expected
+// identity for readers which need their own (e.g. direct I/O) handles.
+inline std::shared_ptr<const Source> admit_file(const std::string& path, const std::string& receipt,
+                                                std::uint64_t bytes, std::string_view sha256) {
+    const auto json = detail::parse_receipt_file(receipt);
+    std::shared_ptr<const Source> file;
+    if (auto status = open_source(path, file); !status) throw std::runtime_error(status.detail);
+    if (!source_file_key(*file) || file->size() != bytes || !detail::receipt_field(json, "match").as_bool() ||
+        detail::receipt_field(json, "bytes").number_source() != std::to_string(bytes) ||
+        detail::receipt_field(json, "mtime_ns").number_source() != std::to_string(source_mtime_ns(*file)) ||
+        detail::receipt_field(json, "sha256").as_string() != sha256 ||
+        detail::receipt_field(json, "admitted_sha256").as_string() != sha256)
+        throw std::runtime_error("model receipt does not match the admitted file");
+    if (detail::digest_hex(file->identity()) != sha256) throw std::runtime_error("model content SHA-256 mismatch");
+    return file;
+}
+
+// Admits a file against its own receipt (bytes, mtime_ns, match=true, matching sha256/admitted_sha256) and verifies
+// the open file's full SHA-256 against that receipt. Used for checkpoints without a single compiled-in release pin
+// (e.g. DeepSeek-V4.1-Flash-1214).
+inline std::shared_ptr<const Source> admit_file_from_receipt(const std::string& path, const std::string& receipt,
+                                                             std::string* sha256_out = nullptr) {
+    const auto json = detail::parse_receipt_file(receipt);
+    const std::string sha = detail::receipt_field(json, "sha256").as_string();
+    std::shared_ptr<const Source> file;
+    if (auto status = open_source(path, file); !status) throw std::runtime_error(status.detail);
+    const std::uint64_t bytes = file->size();
+    if (!source_file_key(*file) || bytes == 0U || !detail::receipt_field(json, "match").as_bool() ||
+        !detail::is_lower_sha256_hex(sha) || detail::receipt_field(json, "admitted_sha256").as_string() != sha ||
+        detail::receipt_field(json, "bytes").number_source() != std::to_string(bytes) ||
+        detail::receipt_field(json, "mtime_ns").number_source() != std::to_string(source_mtime_ns(*file)))
+        throw std::runtime_error("model receipt does not match the admitted file");
+    const std::string actual = detail::digest_hex(file->identity());
+    if (actual != sha) throw std::runtime_error("model content SHA-256 mismatch");
+    if (sha256_out != nullptr) *sha256_out = actual;
     return file;
 }
 

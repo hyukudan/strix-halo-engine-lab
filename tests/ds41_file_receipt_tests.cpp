@@ -48,5 +48,24 @@ int main() {
     check(good, false);
     std::ofstream(model) << "ab";
     check(good, false);
+
+    // Self-describing receipt admission (used for 1214 / non-1017 checkpoints): validates match, size, mtime, hex SHA-256 and content.
+    std::ofstream(model) << "abc";
+    std::shared_ptr<const Source> file2;
+    if (!open_source(model, file2)) return 1;
+    const auto prefix2 = "{\"sha256\":\"" + hash + "\",\"admitted_sha256\":\"" + hash +
+                         "\",\"bytes\":3,\"mtime_ns\":" + std::to_string(source_mtime_ns(*file2)) + ",";
+    std::ofstream(receipt) << prefix2 << good;
+    if (read_receipt_sha256(receipt) != hash) throw std::runtime_error("read_receipt_sha256 mismatch");
+    std::string out_sha;
+    const auto held2 = admit_file_from_receipt(model, receipt, &out_sha);
+    if (out_sha != hash || source_file_key(*held2) != source_file_key(*file2))
+        throw std::runtime_error("admit_file_from_receipt failed on valid file");
+    verify_admitted_file(held2);
+    std::ofstream(model) << "abd";
+    bool rejected = false;
+    try { (void)admit_file_from_receipt(model, receipt); }
+    catch (const std::runtime_error&) { rejected = true; }
+    if (!rejected) throw std::runtime_error("admit_file_from_receipt accepted tampered content");
     std::cout << "file receipt tests passed\n";
 }
