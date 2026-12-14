@@ -152,7 +152,9 @@ The route is the default with the WMMA HC output. `STRIX_QPF2K_HC_RECOMPUTE_NORM
 admits the route with the lane-chain output forms.
 
 - The projection runs as one block per 64 rows over all 320 low outputs (`STRIX_QPF2K_HC_PROJ_TILE`, 0 selects the
-  five-column-block form). Accumulator order, injection chains and the epilogue are those of the base kernel.
+  five-column-block form). `128` (opt-in) runs 16 waves per block, each with the 64-row block's accumulators, so the
+  weight pack is read once per 128 rows; it needs a rank that splits over 512 threads (Qwen4's 256) and otherwise
+  runs 64. A witness line `qpf2k HC projection tile: requested=128 rows=...` names the shape that ran. Accumulator order, injection chains and the epilogue are those of the base kernel.
 - A stream row pitch that is a multiple of 4096 bytes makes the rows of a block alias, because the consumers read
   many rows at the same column. With the engine's 20480-byte pitch the recompute step measured 10.49 ms against
   6.12 ms at 20608 bytes (8,192 rows). The folded inject + norm therefore also stores the stream row into the first

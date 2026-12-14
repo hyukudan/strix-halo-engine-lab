@@ -645,8 +645,8 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
     }
 }
 
-// ---- full-width recompute projection (recompute route only; STRIX_QPF2K_HC_PROJ_TILE = 64 (default) | 32 | 16 rows per
-// block, 0 = the five-column-block form above) ----
+// ---- full-width recompute projection (recompute route only; STRIX_QPF2K_HC_PROJ_TILE = 64 (default) | 128 | 32 | 16
+// rows per block, 0 = the five-column-block form above) ----
 // The recompute form of qpf2k_hc_projection_kernel rebuilds every normalized value in each of its five 64-output
 // column blocks. Here one block owns R = 16 RT rows and ALL kHcwRank low outputs, so each normalized value is formed once
 // (the same qpf2k_mul(qpf2k_mul(inverse, stream), weight)), staged once as FP16 and never stored: the stream rows are
@@ -657,10 +657,12 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
 // Block: W waves; wave w owns row tile w / WR and output tiles (w % WR) * CT .. + CT - 1. Thread (wave, rq, sub) forms
 // rows (wave * 4 + rq) * Q .. + Q - 1, values 4 sub .. 4 sub + 3 of the stage, and stages NB weight vectors.
 // LDS: weights 2 x kHcwRank x 40 halves (51.2 KB at rank 320), rows 2 x R x 40 halves, R x streams inverses.
+// 128 rows (opt-in, RecomputeProjectionTile<G, 8>): 16 waves, each with the 64-row CTA's accumulators, so the weight
+// pack is read once per 128 rows; on a rank that does not split over 512 threads (320) it runs the 64-row CTA.
 unsigned qpf2k_hc_proj_tile() {
     static const unsigned rows = [] {
         const unsigned n = static_cast<unsigned>(strix::envcfg::integer("STRIX_QPF2K_HC_PROJ_TILE", 64));
-        return n == 16U || n == 32U || n == 64U ? n : 0U;
+        return n == 16U || n == 32U || n == 64U || n == 128U ? n : 0U;
     }();
     return rows;
 }

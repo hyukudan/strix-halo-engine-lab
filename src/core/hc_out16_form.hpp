@@ -147,9 +147,12 @@ struct Out16PreloadForm : Out16Form<RowTiles, PackedUp, true> {
     }
 };
 
-// The forms the launcher can select (STRIX_QPF2K_HC_OUT16_FORM). 0 is the incumbent kernel and stays the default.
+// The forms the launcher can select (STRIX_QPF2K_HC_OUT16_FORM). 0 is the incumbent kernel. Unset is
+// kOut16ScheduleAuto: form 4 where all its conditions hold, else the incumbent (never form 3 or the Q8-decode forms,
+// which have no device win over the incumbent on record).
 enum class Out16Schedule : unsigned { incumbent = 0U, lds_barrier = 1U, packed_up = 2U, rows64 = 3U, preload = 4U };
 inline constexpr unsigned kOut16ScheduleMax = 4U;
+inline constexpr unsigned kOut16ScheduleAuto = 0xffffffffU;
 
 struct Out16Selection {
     unsigned row_tiles = 2U;
@@ -166,6 +169,8 @@ struct Out16Selection {
 // Out16PreloadForm::input_vectors stages) and the packed image is held; otherwise it runs form 3.
 [[nodiscard]] constexpr Out16Selection out16_selection(unsigned schedule, bool packed_image, bool fixed_layout,
                                                        bool preload_admitted = false) noexcept {
+    if (schedule == kOut16ScheduleAuto)
+        return packed_image && preload_admitted && !fixed_layout ? Out16Selection{4U, true, true, true} : Out16Selection{};
     if (schedule == 0U || schedule > kOut16ScheduleMax || fixed_layout) return {};
     return {schedule >= 3U ? 4U : 2U, schedule >= 2U && packed_image, true, schedule == 4U && packed_image && preload_admitted};
 }

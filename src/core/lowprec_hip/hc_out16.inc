@@ -25,15 +25,19 @@ bool qpf2k_hc_out16_vec8() {
     return on && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_VEC8");
 }
 
-// STRIX_QPF2K_HC_OUT16_FORM (default 0 = the incumbent kernel; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner
+// STRIX_QPF2K_HC_OUT16_FORM (unset = auto: form 4 where it applies, else 0; 0 = the incumbent kernel; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner
 // keep 0 whatever it says): 1 = LDS-only stage barriers, 2 = 1 + the packed FP16 up operand when the residency weight
 // bank holds it (else the Q8 decode), 3 = 2 on a 64-row CTA, 4 = 3 + the recompute input preload (one 16-byte stream
 // load per thread and stage issued during the K loop into an LDS stage the epilogue reads). 4 needs the packed image and
 // a recompute call with 16-byte aligned stream rows, else it runs 3. Written to be bit-identical to form 0 (same
-// operands, each accumulator's ascending K16 chain, the same stream bits into the same pinned FP32 multiplies); opt-in
-// until a same-build device receipt shows that identity and an ABAB a win.
+// operands, each accumulator's ascending K16 chain, the same stream bits into the same pinned FP32 multiplies).
+// Unset runs form 4 where all its conditions hold (packed image, admitted preload, no fixed-layout epilogue) and the
+// incumbent elsewhere (core/hc_out16_form.hpp, kOut16ScheduleAuto). On gfx1151 form 4 builds with 0 B scratch,
+// 0 spills, 249..253 VGPRs and 31,744 B LDS, and the Qwen4 32K ABBA against form 3 gave the same logits and state
+// hash at -103.9 ms (1x) and -97.4 ms (2x). 0..4 stay as explicit overrides.
 unsigned qpf2k_hc_out16_form() {
-    static const unsigned form = strix::envcfg::number<unsigned>("STRIX_QPF2K_HC_OUT16_FORM", 0U, 0U,
+    static const unsigned form = strix::envcfg::number<unsigned>("STRIX_QPF2K_HC_OUT16_FORM",
+        ::strix::core::hc::kOut16ScheduleAuto, 0U,
         ::strix::core::hc::kOut16ScheduleMax);
     return form != 0U && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_FORM") ? form : 0U;
 }

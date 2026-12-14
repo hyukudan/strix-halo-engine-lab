@@ -6836,8 +6836,11 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     if (Recompute && qpf2k_hc_proj_tile() != 0U) {
                         if constexpr (Recompute) {
                             const unsigned tile = std::max(qpf2k_hc_proj_tile(), 16U);
+                            // 128 rows (RT 8, 512 threads) where the geometry admits it, else 64.
+                            constexpr bool wide_tile = ::strix::core::hc::recompute_projection_admits_wide<G>();
+                            const unsigned row_tiles = ::strix::core::hc::recompute_projection_row_tiles<G>(tile);
                             // Full-width recompute projection: one block per row tile, same bytes (see hip_qpf2k_hc.inc).
-                            const dim3 tiles((wide.count + tile - 1U) / tile);
+                            const dim3 tiles(::strix::core::hc::recompute_projection_blocks(wide.count, row_tiles));
                             const auto launch = [&]<unsigned RT, unsigned LowMode>() {
                                 if constexpr (kFastPath || LowMode == 0U || LowMode == 4U) {
                                     using Tile = ::strix::core::hc::RecomputeProjectionTile<G, RT>;
@@ -6846,10 +6849,18 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                                 } else throw std::logic_error("HC recompute: low mode not compiled for this geometry");
                             };
+                            if (tile == 128U) {
+                                static std::atomic<bool> tile_witnessed{false};
+                                if (!tile_witnessed.exchange(true))
+                                    std::fprintf(stderr, "qpf2k HC projection tile: requested=128 rows=%u threads=%u (rows %u)\n",
+                                        16U * row_tiles, row_tiles == 8U ? 512U : 256U, wide.count);
+                            }
                             const auto shaped = [&]<unsigned LowMode>() {
-                                if (tile == 16U) launch.template operator()<1U, LowMode>();
-                                else if (tile == 32U) launch.template operator()<2U, LowMode>();
-                                else launch.template operator()<4U, LowMode>();
+                                if (row_tiles == 1U) launch.template operator()<1U, LowMode>();
+                                else if (row_tiles == 2U) launch.template operator()<2U, LowMode>();
+                                else if (row_tiles == 8U) {
+                                    if constexpr (wide_tile) launch.template operator()<8U, LowMode>();
+                                } else launch.template operator()<4U, LowMode>();
                             };
                             switch (low_mode) {
                             case 1U: shaped.template operator()<1U>(); break;
@@ -6931,7 +6942,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 std::uint64_t{4U} * config.hidden_size * H::up_row_bytes, wide.count, stream) : up);
             const dim3 grid((wide.count + 31U) / 32U, config.hidden_size / 128U);
             const bool vec8 = qpf2k_hc_out16_vec8();
-            // Schedule form (STRIX_QPF2K_HC_OUT16_FORM, default the incumbent kernel). The packed operand is the bank's
+            // Schedule form (STRIX_QPF2K_HC_OUT16_FORM; unset = form 4 where it applies, else the incumbent kernel). The packed operand is the bank's
             // FP16 image of this up tensor; without it the form keeps the Q8 decode. Inverse reuse and the vec8
             // epilogue stage through the incumbent's 32-row buffers and keep it.
             const void* packed_up = (weight_bank && !q8_bf16) ? ::strix::core::hc::find_weight_entry(
@@ -7883,7 +7894,8 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
         return {};
     const bool q8_bf16 = config.prefill_q8_bf16;
     const bool cache_up = qpf2k_hc_upcopy();
-    // The packed FP16 up operand of the out16 schedule forms 2 and 3 (the Q8 x BF16 output form does not read it).
+    // The packed FP16 up operand of the out16 schedule forms 2..4 and of the unset (auto) form; the Q8 x BF16 output
+    // form does not read it.
     const bool cache_up16 = qpf2k_hc_out16_form() >= 2U && !q8_bf16;
     const int device = hip_prefill_device();
     struct Cached {

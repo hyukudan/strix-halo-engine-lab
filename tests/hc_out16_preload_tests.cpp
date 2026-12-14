@@ -9,7 +9,7 @@
 //  - the stage schedule (form 3's two barriers per stage, the input written beside the lows, one B buffer instead of
 //    form 3's two) has no LDS race;
 //  - selection and admission: 4 runs only with the packed image, an admitted recompute call and a geometry of at
-//    least input_vectors stages, else form 3;
+//    least input_vectors stages, else form 3; unset (the default) runs 4 under the same conditions, else form 0;
 //  - negative controls: an unswizzled stage, an epilogue reading without the writer's swizzle, a dropped last vector,
 //    a stage count below the admission, the input written after the stage barrier, a dropped stream-start barrier and
 //    the single B buffer without its leading barrier are each rejected by the same checks.
@@ -67,6 +67,13 @@ static_assert(hc::out16_selection(3U, true, false, true) == hc::Out16Selection{4
               hc::out16_selection(2U, true, false, true) == hc::Out16Selection{2U, true, true} &&
               hc::out16_selection(1U, true, false, true) == hc::Out16Selection{2U, false, true} &&
               hc::out16_selection(0U, true, false, true).incumbent());
+// Unset (kOut16ScheduleAuto, the default): form 4 exactly where all its conditions hold, the incumbent elsewhere
+// (never form 3 or the Q8-decode forms).
+static_assert(hc::out16_selection(hc::kOut16ScheduleAuto, true, false, true) == hc::out16_selection(4U, true, false, true) &&
+              hc::out16_selection(hc::kOut16ScheduleAuto, false, false, true).incumbent() &&
+              hc::out16_selection(hc::kOut16ScheduleAuto, true, false, false).incumbent() &&
+              hc::out16_selection(hc::kOut16ScheduleAuto, true, true, true).incumbent() &&
+              hc::out16_selection(hc::kOut16ScheduleAuto, false, true, false).incumbent());
 // Admission: 16-byte aligned rows and stride and whole 128-feature blocks.
 static_assert(hc::Out16Vec8Stage::aligned_for_vec8(4096U, 16384U, 2048U) &&
               !hc::Out16Vec8Stage::aligned_for_vec8(4098U, 16384U, 2048U) &&
