@@ -1,15 +1,26 @@
 #pragma once
 // Hybrid sidecar overlay: a checked rot-lut pack (strix/weight/rot_lut_pack.hpp) that replaces the resident form of
-// the non-routed matrices of a large MoE model, next to the model's own resident weights. The routed expert banks
-// stay on the storage the family loads them in (its trellis / FP8 / Q4_K image); this contract never admits a pack
-// entry for one.
+// the non-routed matrices of a large MoE model (in place of them: see Residency below). The routed expert banks
+// stay on the storage the family loads them in (its trellis / FP8 / Q4_K image) unless the operator selects the
+// routed replacement below, which only a family with a routed launch site can serve.
 //
 //   role (pack label)   matrices                                         in the overlay
 //   head                the vocabulary projection                        yes
 //   dense               attention projections, dense FFN layers          yes
 //   shared-expert       the always-on expert of a MoE layer              yes
 //   drafter             a matrix read by draft passes only               yes (the target verifies every draft)
-//   routed-expert       routed expert banks                              never: the pack is refused as a whole
+//   routed-expert       routed expert banks                              only as rot-lut325 entries, only when selected
+//                                                                        (kRoutedEnv) and the family has a routed site;
+//                                                                        any other routed entry refuses the pack as a whole
+//
+// Routed replacement (kRoutedEnv=rot-lut325). A routed expert matrix coded as a rot-lut325 entry
+// (strix/weight/rot_lut_pack.hpp, 3.25 bit per weight, label routed-expert or expert) replaces the family's routed
+// bank: the family skips the incumbent bank at plan time (keeps_incumbent is false for a bound routed site, so the
+// incumbent bytes are never allocated) and assembles its resident bank from the entries (a tensor-parallel rank from
+// its window of each). The evaluation is the family's routed launch on the shared integer walk
+// (core::rot_lut325::kIntegerIdentity), for every pass. Off (the default), routed entries of an admitted pack stay
+// unbound and the routed banks are untouched. A family without a routed site refuses a pack that codes a routed
+// bank, as before.
 //
 // One contract for every family and backend. A family supplies its tensor naming map (Family::classify) and the
 // matrices its build has a launch site for; everything else is here: the switches, the tier rule, the pack admission
@@ -25,12 +36,22 @@
 //                                      checks every bound matrix's shape against the loaded model.)
 //   STRIX_HYBRID_ROT_LUT_PACK_ID       64 hex digits: pinned content identity of the pack (optional).
 //   STRIX_HYBRID_ROT_LUT_ROLES         comma list of head, dense, shared-expert, drafter (default: all four).
+//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325: bind the pack's rot-lut325 routed-expert entries in
+//                                      place of the family's routed banks (TURBO first gate; refused under EXACT).
 //   STRIX_HYBRID_ROT_LUT_WIDE          off (default) | f16: draft and prefill passes of 17 rows or more through the
 //                                      FP16 evaluation (its own numerical identity; decode and verify stay integer).
 //   STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN  0 (default) | 1: admit the overlay under the EXACT / quality profile as an
 //                                      explicit candidate arm. The run then has the pack's identity, not EXACT.
 //   STRIX_HYBRID_ROT_LUT_TIER          exact | fast | turbo | baseline: the tier of the run, exported by the family's
 //                                      defaults resolver. Unset is exact.
+//
+// Residency (replace, never add). A bound matrix whose label serves every pass of its site (head, dense,
+// shared-expert: route() never answers incumbent for them) supersedes the incumbent matrix it covers, so the family
+// does not keep both: it skips the incumbent at plan time, or releases it once the overlay matrix is resident and its
+// window verified (supersedes, keeps_incumbent). A drafter-labelled matrix serves draft passes only and its incumbent
+// stays. A tensor-parallel family uploads only its rank's rows of a row-split matrix (RowWindow, even_rows; the HIP
+// HybridDevice takes the head's window at load). Residency is the receipt of both: replaced_base_bytes,
+// overlay_bytes, net_saved_bytes, and the double-resident bytes a superseded incumbent left resident (a defect).
 //
 // Tier rule. A pack of 6-bit entries only (first gate "fast") needs FAST or TURBO; a pack with a 4-bit entry needs
 // TURBO; EXACT and quality need the explicit opt-in; a baseline run refuses the overlay. A refused request is a
@@ -48,6 +69,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,6 +81,7 @@ inline constexpr const char* kPackEnv = "STRIX_HYBRID_ROT_LUT_PACK";
 inline constexpr const char* kCheckpointEnv = "STRIX_HYBRID_ROT_LUT_CHECKPOINT";
 inline constexpr const char* kPackIdEnv = "STRIX_HYBRID_ROT_LUT_PACK_ID";
 inline constexpr const char* kRolesEnv = "STRIX_HYBRID_ROT_LUT_ROLES";
+inline constexpr const char* kRoutedEnv = "STRIX_HYBRID_ROT_LUT_ROUTED";
 inline constexpr const char* kWideEnv = "STRIX_HYBRID_ROT_LUT_WIDE";
 inline constexpr const char* kExactOptInEnv = "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN";
 inline constexpr const char* kTierEnv = "STRIX_HYBRID_ROT_LUT_TIER";
@@ -136,6 +159,7 @@ struct Request {
     std::optional<Digest256> checkpoint, pin;
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
+    bool routed = false;              // kRoutedEnv=rot-lut325: bind rot-lut325 routed-expert entries
     bool exact_opt_in = false;
     Tier tier = Tier::exact;
     [[nodiscard]] bool on() const noexcept { return !pack.empty(); }
@@ -162,6 +186,7 @@ struct Family {
     Site (*classify)(std::string_view tensor) = nullptr;
     RoleMask head_serves = 0;         // pack labels the family's head site launches (head; drafter with a draft head pass)
     RoleMask bound = 0;               // roles of the other matrices this build has a launch site for
+    bool routed_site = false;         // the build has a routed launch on rot-lut325 banks (the routed replacement)
     // Whether a matrix the family classifies as `family_role`, labelled `label` in the pack, has a launch site.
     [[nodiscard]] constexpr bool launches(Role family_role, Role label) const noexcept {
         return family_role == Role::head ? (head_serves & mask(label)) != 0U : (bound & mask(family_role) & mask(label)) != 0U;
@@ -202,6 +227,8 @@ struct AdmittedSite {
     std::uint32_t rows = 0, columns = 0;
     bool bound = false;  // the family has a launch site for the role and the request selects it
 };
+// Width word of a rot-lut325 site (AdmittedSite::bits), as in the pack tools.
+inline constexpr unsigned kRoutedBits = rot_lut::kPairBits;
 
 // An open, admitted overlay (or none). Every refusal is one strix-decline/v1 record written to `log` and to the
 // process log; the object is then off and the family keeps its incumbent matrices.
@@ -223,6 +250,11 @@ public:
     [[nodiscard]] const std::string& regime() const noexcept { return regime_; }
     // Maps a bound site (the checked container verifies its payload digest on this first access).
     [[nodiscard]] Status bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const;
+    // The same for a routed (rot-lut325) site: the tiles of one expert matrix.
+    [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) const;
+    // Admitted routed-expert sites, and how many of them are bound.
+    [[nodiscard]] std::size_t routed_sites() const noexcept { return routed_sites_; }
+    [[nodiscard]] std::size_t routed_bound() const noexcept { return routed_bound_; }
     // "hybrid_rot_lut family=glm tag=rot-lut6-g32-v1@... routed=exl3 sites=head:lm_head(6b,bound) ..."
     [[nodiscard]] std::string describe() const;
 
@@ -230,8 +262,79 @@ private:
     std::shared_ptr<const LowbitPack> pack_;
     rot_lut::PackSummary summary_;
     std::vector<AdmittedSite> sites_;
+    std::size_t routed_sites_ = 0, routed_bound_ = 0;
     Request request_;
     std::string family_, routed_storage_, regime_;
+};
+
+// ---- residency -------------------------------------------------------------------------------------------------------------
+// Whether a bound matrix labelled `label` serves every pass of its site, so that the incumbent it covers is never read.
+// A routed-expert site is bound only by the routed replacement, whose launch serves every pass of the bank.
+[[nodiscard]] constexpr bool supersedes(Role label) noexcept {
+    return label == Role::routed_expert || ((mask(label) & kOverlayRoles) != 0U && label != Role::drafter);
+}
+// The admitted site of `tensor` among `sites`, or nullptr.
+[[nodiscard]] inline const AdmittedSite* find_site(std::span<const AdmittedSite> sites, std::string_view tensor) noexcept {
+    for (const auto& site : sites)
+        if (site.tensor == tensor) return &site;
+    return nullptr;
+}
+// Whether the family keeps (loads, or does not release) its incumbent matrix for `tensor`: false only for a bound site
+// whose label supersedes it. Every tensor of an off overlay, and every tensor the pack does not bind, keeps it.
+[[nodiscard]] inline bool keeps_incumbent(std::span<const AdmittedSite> sites, std::string_view tensor) noexcept {
+    const AdmittedSite* site = find_site(sites, tensor);
+    return site == nullptr || !site->bound || !supersedes(site->role);
+}
+
+// Rows [first, first + count) of a row-split matrix that one rank keeps resident. Empty (count 0): the whole matrix.
+struct RowWindow {
+    std::uint32_t first = 0, count = 0;
+    [[nodiscard]] constexpr bool whole() const noexcept { return count == 0U; }
+};
+// Whether a non-empty window lies inside a matrix of `rows` rows.
+[[nodiscard]] constexpr bool inside(RowWindow window, std::uint64_t rows) noexcept {
+    return window.count != 0U && window.first <= rows && window.count <= rows - window.first;
+}
+// The even split of `rows` rows over `parts` ranks (rank r owns [r * rows / parts, +rows / parts)), the vocabulary
+// slices of a tensor-parallel head. Empty when the split is not even or the rank is not one of the parts.
+[[nodiscard]] constexpr RowWindow even_rows(std::uint32_t rows, unsigned rank, unsigned parts) noexcept {
+    if (parts == 0U || rank >= parts || rows % parts != 0U || rows == 0U) return {};
+    const std::uint32_t count = rows / parts;
+    return {rank * count, count};
+}
+
+// Device-memory receipt of an overlay load against the family's incumbent matrices. All byte counts are device
+// bytes. net_saved_bytes compares with the same run without the overlay (negative: the overlay costs memory);
+// saved_vs_additive_bytes compares with an overlay kept next to every incumbent with every rank holding whole matrices.
+struct Residency {
+    std::uint64_t replaced_base_bytes = 0;     // superseded incumbent bytes released or never loaded
+    std::uint64_t kept_base_bytes = 0;         // incumbent bytes a bound site still needs (a drafter label)
+    std::uint64_t double_resident_bytes = 0;   // superseded incumbent bytes still resident: the defect this receipt catches
+    std::uint64_t overlay_bytes = 0;           // device bytes the overlay holds
+    std::uint64_t trimmed_overlay_bytes = 0;   // rows of other ranks the overlay did not upload
+
+    // One bound site: its label, its incumbent's device bytes, the overlay bytes resident for it, the bytes it would
+    // hold with every row, and whether the family released (or never loaded) the incumbent.
+    void add(Role label, std::uint64_t base_bytes, std::uint64_t resident, std::uint64_t whole, bool base_released) noexcept {
+        overlay_bytes += resident;
+        trimmed_overlay_bytes += whole > resident ? whole - resident : 0U;
+        if (!supersedes(label)) kept_base_bytes += base_bytes;
+        else if (base_released) replaced_base_bytes += base_bytes;
+        else double_resident_bytes += base_bytes;
+    }
+    [[nodiscard]] std::int64_t net_saved_bytes() const noexcept {
+        return static_cast<std::int64_t>(replaced_base_bytes) - static_cast<std::int64_t>(overlay_bytes);
+    }
+    [[nodiscard]] std::uint64_t saved_vs_additive_bytes() const noexcept { return replaced_base_bytes + trimmed_overlay_bytes; }
+    [[nodiscard]] bool double_resident() const noexcept { return double_resident_bytes != 0U; }
+    // "replaced_base_bytes=... overlay_bytes=... net_saved_bytes=... kept_base_bytes=... trimmed_overlay_bytes=...
+    //  saved_vs_additive_bytes=... double_resident_bytes=..."
+    [[nodiscard]] std::string describe() const {
+        return "replaced_base_bytes=" + std::to_string(replaced_base_bytes) + " overlay_bytes=" + std::to_string(overlay_bytes) +
+               " net_saved_bytes=" + std::to_string(net_saved_bytes()) + " kept_base_bytes=" + std::to_string(kept_base_bytes) +
+               " trimmed_overlay_bytes=" + std::to_string(trimmed_overlay_bytes) + " saved_vs_additive_bytes=" +
+               std::to_string(saved_vs_additive_bytes()) + " double_resident_bytes=" + std::to_string(double_resident_bytes);
+    }
 };
 
 // The decline record of this lever (requested = the pack path or what was asked, effective = "incumbent").
@@ -322,7 +425,7 @@ inline Request request_from(const Lookup& env) {
         const char* name;
         const char* value;
     } parameters[] = {{kCheckpointEnv, env(kCheckpointEnv)}, {kPackIdEnv, env(kPackIdEnv)}, {kRolesEnv, env(kRolesEnv)},
-                      {kWideEnv, env(kWideEnv)}, {kExactOptInEnv, env(kExactOptInEnv)}};
+                      {kWideEnv, env(kWideEnv)}, {kExactOptInEnv, env(kExactOptInEnv)}, {kRoutedEnv, env(kRoutedEnv)}};
     if (const char* tier = env(kTierEnv); detail::is_set(tier)) request.tier = detail::parse_tier(tier);
     if (!on) {
         // A parameter without the pack would be read by nothing: refuse it by name instead of ignoring it.
@@ -344,6 +447,11 @@ inline Request request_from(const Lookup& env) {
         if (opt == "1") request.exact_opt_in = true;
         else if (opt != "0") detail::reject(kExactOptInEnv, opt, "expected 0 or 1");
     }
+    if (detail::is_set(parameters[5].value)) {
+        const std::string_view routed = parameters[5].value;
+        if (routed == "rot-lut325") request.routed = true;
+        else if (routed != "off") detail::reject(kRoutedEnv, routed, "expected off or rot-lut325");
+    }
     return request;
 }
 
@@ -357,6 +465,7 @@ inline const Request& process_request() {
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_CHECKPOINT"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_PACK_ID"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_ROLES"));
+        static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_ROUTED"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_WIDE"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_TIER"));
@@ -377,7 +486,7 @@ inline std::string tier_refusal(const Request& request) {
 inline std::string tier_refusal(const Request& request, std::string_view first_gate) {
     if (auto early = tier_refusal(request); !early.empty()) return early;
     if (!request.on() || request.tier != Tier::fast || first_gate == "fast") return {};
-    return "a pack with a 4-bit entry (first gate turbo) requires the TURBO profile";
+    return "a pack with a 4-bit or 3.25-bit entry (first gate turbo) requires the TURBO profile";
 }
 
 inline profile::Decline decline_of(std::string_view requested, profile::DeclineOrigin origin, std::string_view regime,
@@ -412,7 +521,9 @@ inline std::string describe(const Family& family, const Resolution& resolution) 
     if (!r.on()) return out + " off";
     return out + " pack=" + r.pack + " tier=" + std::string(tier_word(r.tier)) + " roles=" + roles_text(r.roles) +
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
-           (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" + std::string(family.routed_storage) +
+           (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
+           (r.routed && family.routed_site ? std::string("rot-lut325 (requested; in place of ") + std::string(family.routed_storage) + ")"
+                                           : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
 }
 

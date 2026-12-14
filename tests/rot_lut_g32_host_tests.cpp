@@ -8,6 +8,7 @@
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/formats/rot_lut_tile_plan.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
+#include "rot_lut_coder_golden.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1047,6 +1048,76 @@ void iso_var(std::mt19937& rng) {
     check(std::fabs(calib::softmax_uncertainty(p, 4U) - 0.625) < 1e-12, "head row weight 1 - sum p^2");
 }
 
+// The coder's bytes, pinned (tests/rot_lut_coder_golden.hpp): digests written by the coder before its exact fast
+// paths (the cell tables of the quotient searches, the hinted and pruned tier search, the side-by-side tier refit
+// without moments), equal on GCC and MSVC builds. Threads 1 .. 3 in turn: the bytes never depend on them.
+constexpr std::uint64_t kCoderGolden[] = {
+    0x4620aec992a60094ULL, 0xfee4495c07fa3a44ULL, 0xef41bcd9f88d28fbULL, 0x4bcfa4515c32872dULL,
+    0xe931de5c4c77d766ULL, 0xfae1e5125a71138aULL, 0x7f02babedbbcf2c3ULL, 0xfa5fea2b16c8d2dfULL,
+    0x2204727fdee0e58bULL, 0xe604e8993751ff2aULL, 0x27aa0fbcb2158b99ULL, 0x4781a16650b2731dULL,
+    0x9c09b74c17eceb2fULL, 0x5488eb696533e5d0ULL, 0x082f57f74058a52bULL, 0xdfd27d770966c20eULL,
+    0x834faca187b8dbf5ULL, 0xa496708b5051678fULL, 0x8278520e28a77582ULL, 0x4ca15be6864dbba8ULL,
+    0xf988b938330183a5ULL, 0x32b9db3622381486ULL, 0x6c6dd1beabe9718cULL, 0x621cbf3aceb2be34ULL,
+    0x6f833a47e4453d59ULL, 0xac0af89f0fa1c3efULL, 0x9da6bcb2d2c3c453ULL, 0x993798456ed4ad71ULL,
+    0x01d3f611db3dcd61ULL, 0xe45c244a34bb5b93ULL, 0x704e2b817a6dcdbcULL, 0xcb32810c91cf3707ULL,
+    0xca6dcd51aaa4030cULL, 0xf87fc8898f376c5bULL, 0x27dd49970ca1d8e7ULL, 0x04207eb87d20bf2dULL,
+    0x3ff22afac0d1b23bULL, 0x46d72b6e1ace17f8ULL, 0xa4f0d98b075a72deULL, 0xedbaa50611e14581ULL,
+    0xa84c3a1313bdcb3cULL, 0xf1a6bb9df0729f69ULL, 0x91d337857c93bc8fULL, 0x03f600faf0767737ULL,
+    0x99636e996caaa99eULL, 0xf5eaaa4cb1be08afULL, 0xd76747ac45ef16a5ULL, 0x76fa1d924ed6e38aULL,
+    0x088a6e3749e72864ULL, 0xa5a43ac76d94b9b6ULL, 0x2bd5035d65b79f59ULL, 0x28f5f919d5eb31b0ULL,
+    0xf4c1e73c0a0d84d8ULL, 0xc484133e5c620e0bULL, 0x979410982fe2e48eULL, 0x8f4a13020d809a23ULL,
+    0x883d9858600aeb9eULL, 0x1d276b99d00a0d7eULL, 0xdd71a7a548fa3e74ULL, 0x1f09b840e8c0a3a8ULL,
+    0xeff760f853b64510ULL, 0xd8be6ecf592c83afULL, 0x2095b804bb9ebfa9ULL, 0x1af4e2feadb954ccULL,
+    0xbe9fe8fca019351bULL, 0x95e13fc450538f5eULL, 0xb94080c5c4a35045ULL, 0x052a30da1297de90ULL,
+    0xf889a1f80e0c6581ULL, 0x7cc9de7d82bd6e5dULL, 0x62293cc83c1c0079ULL, 0x5c6f10becd6a02eeULL,
+    0x6a64fcec6b29048bULL, 0xe9a01cf98b21ffeeULL, 0xb1220bdc072a352bULL, 0x6c0e5a6967aa22ccULL,
+    0xe281d9b38fdb074eULL, 0xc09c3041166ea68dULL, 0x7fc0b393f9eda5afULL, 0xf7a35e91c6461c5aULL,
+    0xb04e210cbdafa193ULL, 0x8c999c5476ab86c2ULL, 0xdec2cca374b5a8cbULL, 0x581cdd7145e9b999ULL,
+    0x744d83282a9dd4f6ULL, 0x9f28ae5c1f7e7192ULL, 0x7d95fd69172adb55ULL, 0x010bb58de652e91eULL,
+    0x174446ee2b60d1f9ULL, 0xcc9653c52128f4f7ULL, 0x28b7613f093db087ULL, 0x8b4a75c61ef6d6c8ULL,
+    0x4ebccc538af7826cULL, 0x616dcdce6b9533d8ULL, 0xf37b4bd44eec58cdULL, 0x0461804fc223c8ceULL,
+    0x5a1d320e4e22f052ULL, 0x2b9e2811f1380e1eULL, 0xfee8a9e37a14215eULL, 0xa1a4094c4a1c5a2dULL,
+    0x5cc5746fd811071bULL, 0x47471de38bb6c3aeULL, 0x2bd7e37b5b4753ceULL, 0xa3c52a1fd3b79fabULL,
+    0x04075fb1f0fb5794ULL, 0xfb7f320bc5b833d0ULL, 0x076139d9b743d908ULL, 0xee611caf15cb9fd5ULL,
+    0xf20881f213ec0e5dULL, 0x76abaf8190d8ee4bULL, 0xd5bc731fa5189a08ULL, 0x2fce234e08a95fd6ULL,
+    0x2e5b8737dc9001c7ULL, 0xb5eaab56be206e68ULL, 0xae9378892df6bebbULL, 0x980d3a65c32d4861ULL,
+    0x54d4bada2cd0c6acULL, 0x880e029a9fa2eec1ULL, 0xb595aca96b5eace1ULL, 0xa564a2c3d2db85ddULL,
+    0x435283506d346ee6ULL, 0x8a79e54fa53ef149ULL, 0x0f25c4c6972c3332ULL, 0x49ef4bff2b6b266bULL,
+    0xa2ac1eb3eefa58b0ULL, 0xbbdbeb31d3afeb22ULL, 0x19b09db9e28151e4ULL, 0x104fc7e041f6efe6ULL,
+    0x7949bd015729efe0ULL, 0x3fc671ab55928130ULL, 0xd248a14cb7abc518ULL, 0x8ac86e7ef589c60aULL,
+    0x3732398e2f18fc3aULL, 0xa9e74551ba40dfbbULL, 0x83031366ff124747ULL, 0xf2f33ca6ccf02427ULL,
+    0x34ecffd7231cb778ULL, 0xa41a5f6dc35b901fULL, 0xbb078a6a74832bf6ULL, 0xa691d7e17ad2000bULL,
+    0xae4244e7984ae3e5ULL, 0x11dbae7946589dc8ULL, 0x76c3a7d8c1d11e1bULL, 0xc3d91dc677b12143ULL,
+    0xa85ce61283e7201bULL, 0x7ca7de1da36cc2a6ULL, 0x6bec2f0c5f2c0756ULL, 0x914f53ad2cab2067ULL,
+    0x558d2aa58c8ca7b8ULL, 0x4029f9a683d25576ULL, 0x0acb397cba847cc6ULL, 0x4deca9dc5f4bf30bULL,
+    0x1daa03e8ea99988bULL, 0x6d371e716d606ad2ULL, 0x88d9813dd558623cULL, 0xd8e1616bfafeb3ecULL,
+    0x703743c2c30640ccULL, 0x63c38bab1c6dcd83ULL, 0xf2f59d2d243202b7ULL, 0xbac600c5cf39c971ULL,
+    0xc33f55c25fa50fd0ULL, 0x232b3086721c28a7ULL, 0xa657f3bb2db123f9ULL, 0x626e1a11e3930493ULL,
+    0x6fcd1c40147c498fULL, 0x188c051f160b8044ULL, 0x6106fbd3595a436cULL, 0x5513f7eb40bb3215ULL,
+    0x0bcfe44506010c07ULL, 0xd8061bc51d2fe5f1ULL, 0x9cb6f15b3dcf9213ULL, 0xe0bfa76c5da811f9ULL,
+    0xca5dc47944db6b7dULL, 0x918c87a6d57a9e8cULL, 0x4b953a021ac7d71bULL, 0x558c048c771310c0ULL,
+    0xcf0f4e18a7293bafULL, 0x8709babf91b34d78ULL, 0x8dee073b414c7281ULL, 0x5190f641b2528fb1ULL,
+    0x89fdcf56dff49e23ULL, 0x7c330bb2862b6ec9ULL, 0xe4415476d8f9b72cULL, 0x79b13ddc717e8553ULL,
+    0x3959045cd5a3abf1ULL, 0x2a419423c98d0bf4ULL, 0x3a578a225950f5daULL, 0x81954fcc0db00d8bULL,
+    0x376a879a90ca95ccULL, 0x2e6cca77264fc2c0ULL, 0x5b7eac46a6890ed0ULL, 0x099898f638813c01ULL,
+    0x82f12dc7d715d177ULL, 0xa0d7db10a3b7b0dcULL,
+};
+
+void coder_golden() {
+    const auto cases = rot_lut_golden::cases();
+    check(cases.size() == std::size(kCoderGolden), "golden coder cases match the pinned table");
+    unsigned wrong = 0;
+    for (std::size_t i = 0; i < cases.size() && i < std::size(kCoderGolden); ++i) {
+        const auto& c = cases[i];
+        const std::uint64_t h = rot_lut_golden::run(c, 1U + static_cast<unsigned>(i % 3U));
+        if (h == kCoderGolden[i]) continue;
+        ++wrong;
+        std::printf("golden case %zu (bits %u kind %u %u x %u mode %u variant %u): %016llx, pinned %016llx\n", i, c.bits, c.kind,
+                    c.n, c.k, c.mode, c.variant, static_cast<unsigned long long>(h), static_cast<unsigned long long>(kCoderGolden[i]));
+    }
+    check(wrong == 0U, "the coder writes the pinned bytes for every golden case");
+}
+
 }  // namespace
 
 int main() {
@@ -1072,6 +1143,7 @@ int main() {
     routed_cone(rng);
     cone_from_full_moments(rng);
     iso_var(rng);
+    coder_golden();
     if (failures == 0) std::printf("rot_lut_g32_host_tests: all passed\n");
     return failures == 0 ? 0 : 1;
 }

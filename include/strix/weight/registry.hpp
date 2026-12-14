@@ -37,6 +37,11 @@ inline constexpr FormatId kRotLut325WeightStorage{"strix.rot_lut325_h64", 1};
     return id.name == kRotLut4G32WeightStorage.name ? 4U : id.name == kRotLut6G32WeightStorage.name ? 6U : 0U;
 }
 [[nodiscard]] inline bool is_rot_lut_storage(FormatId id) noexcept { return rot_lut_bits(id) != 0U; }
+// A pack entry of the H64 pair tiles is one [rows, columns] matrix (one expert of a routed bank): the tiles alone, no
+// tensor header and no row scales. Pack-only like the G32 storages, and admitted through the same loader.
+[[nodiscard]] inline bool is_rot_lut325_storage(FormatId id) noexcept {
+    return id.revision == 1U && id.name == kRotLut325WeightStorage.name;
+}
 inline constexpr std::uint64_t plain_linear = 1ull << 0;
 inline constexpr std::uint64_t quantized_linear = 1ull << 1;
 inline constexpr std::uint64_t transformed_linear = 1ull << 2;

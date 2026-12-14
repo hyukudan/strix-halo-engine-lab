@@ -121,8 +121,8 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
                 pf_router(x, w.moew, log, count, first, half_stream);
                 D::route(log, w.moew.bias, id, wt, count, half_stream);
                 strix::moe_core::route_tap(w.index, count, kTopE, kExperts, id, wt, half_stream);
-                if (pf->moe_by_row()) {
-                    const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
+                if (moe_rows_by_seam(w)) {
+                    const unsigned B = moe_seam_block(w);
                     for (unsigned r = 0; r < count; r += B) {
                         const CallCtx cr{&lib, c.rows.subspan(r, std::min(B, count - r)), slot_d + first + r,
                                          pos_d + first + r, flag, half_stream, false, nullptr};

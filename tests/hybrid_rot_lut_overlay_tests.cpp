@@ -9,6 +9,7 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -115,6 +116,10 @@ wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpo
     for (const auto& e : entries) {
         const SourceMatrix m = make_source(e.rows, e.columns, seed++);
         std::vector<float> w = m.values;
+        if (e.bits == rl::kPairBits) {  // a routed expert matrix as rot-lut325 tiles
+            rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {}, rl::build::code_pair_matrix(w, m.rows, m.columns));
+            continue;
+        }
         rl::build::Recipe recipe;
         recipe.bits = e.bits;
         recipe.threads = 1;
@@ -183,6 +188,18 @@ void test_request() {
               bad(hy::kRolesEnv, "lm"),
           "routed experts and unknown roles are not selectable");
     check(bad(hy::kWideEnv, "on") && bad(hy::kExactOptInEnv, "yes") && bad(hy::kTierEnv, "quality"), "unknown values refused");
+    {
+        // The routed replacement is its own explicit switch: off by default, one admitted word.
+        Env env = full;
+        check(!hy::request_from(lookup(env)).routed, "routed replacement is off by default");
+        env[hy::kRoutedEnv] = "rot-lut325";
+        check(hy::request_from(lookup(env)).routed, "routed replacement selected");
+        env[hy::kRoutedEnv] = "off";
+        check(!hy::request_from(lookup(env)).routed, "routed replacement off by word");
+        check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
+        const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
+        check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
+    }
     check(hy::roles_text(hy::kOverlayRoles) == "head,dense,shared-expert,drafter" && hy::roles_text(0) == "none", "roles text");
     check(hy::parse_role("expert") == hy::Role::routed_expert && hy::parse_role("shared-expert") == hy::Role::shared_expert &&
               hy::parse_role("x") == hy::Role::unknown && hy::mask(hy::Role::routed_expert) == 0U,
@@ -497,7 +514,348 @@ void test_decline_log(const std::string& pack6, const wei::Digest256& checkpoint
     profile::process_declines().clear();
 }
 
+// ---- residency: the overlay replaces the matrices it serves -------------------------------------------------------------
+// The incumbent allocations a family makes for its matrices, given the overlay's admitted sites (keeps_incumbent is the
+// plan-time rule; a family that loads first and binds after releases exactly the tensors this skips).
+struct Incumbent {
+    std::string tensor;
+    std::uint64_t bytes;
+};
+std::uint64_t allocate_incumbents(std::span<const hy::AdmittedSite> sites, const std::vector<Incumbent>& incumbents,
+                                  std::map<std::string, std::uint64_t>& allocated) {
+    std::uint64_t total = 0;
+    for (const auto& m : incumbents) {
+        const std::uint64_t bytes = hy::keeps_incumbent(sites, m.tensor) ? m.bytes : 0U;
+        allocated[m.tensor] = bytes;
+        total += bytes;
+    }
+    return total;
+}
+
+void test_resident_bytes() {
+    // lut4: 132 B per 256 weights, lut6: 196 B; FP32 row scale; FP16 table of 16 << bits halves at a 64-byte boundary.
+    const std::uint64_t glm_head4 = 154880ULL * 4U + 154880ULL * 16U * 132U;  // 4096 columns = 16 tiles
+    check(rl::resident_bytes(4U, 4096U, 154880U) == (glm_head4 + 63U) / 64U * 64U + 512U, "resident bytes: GLM head lut4");
+    const std::uint64_t half4 = 77440ULL * 4U + 77440ULL * 16U * 132U;
+    check(rl::resident_bytes(4U, 4096U, 77440U) == (half4 + 63U) / 64U * 64U + 512U, "resident bytes: GLM TP2 head slice lut4");
+    check(rl::resident_bytes(6U, 512U, 3U) == (3U * 4U + 3U * 2U * 196U + 63U) / 64U * 64U + 2048U, "resident bytes: lut6 with padding");
+    check(rl::resident_bytes(5U, 512U, 3U) == 0U && rl::resident_bytes(4U, 512U, 0U) == 512U, "resident bytes: other width / no rows");
+    // Two TP2 halves hold the whole payload once (plus one table and padding each), never twice.
+    const std::uint64_t whole = rl::resident_bytes(4U, 4096U, 154880U), halves = 2U * rl::resident_bytes(4U, 4096U, 77440U);
+    check(halves >= whole && halves - whole <= 64U + 512U, "resident bytes: two halves cost one head plus one table");
+}
+
+void test_row_windows() {
+    // GLM-5.3 TP2 head: 154880 rows, rank r owns [r * 77440, +77440), the trellis head's out-slice.
+    constexpr std::uint32_t vocab = 154880U;
+    for (const unsigned world : {1U, 2U, 4U}) {
+        std::vector<unsigned> owners(vocab, 0U);
+        for (unsigned rank = 0; rank < world; ++rank) {
+            const hy::RowWindow w = hy::even_rows(vocab, rank, world);
+            check(!w.whole() && w.count == vocab / world && w.first == rank * (vocab / world) && hy::inside(w, vocab),
+                  "even rows: rank " + std::to_string(rank) + " of " + std::to_string(world));
+            for (std::uint32_t r = w.first; r < w.first + w.count; ++r) ++owners[r];
+            // Exact row mapping: device row i of the window is vocabulary row first + i.
+            check(w.first + (w.count - 1U) == (rank + 1U) * (vocab / world) - 1U, "even rows: last row of the window");
+        }
+        check(std::all_of(owners.begin(), owners.end(), [](unsigned n) { return n == 1U; }),
+              "even rows: every vocabulary row is resident on exactly one rank (world " + std::to_string(world) + ")");
+    }
+    check(hy::even_rows(vocab + 1U, 0U, 2U).whole() && hy::even_rows(vocab, 2U, 2U).whole() && hy::even_rows(vocab, 0U, 0U).whole() &&
+              hy::even_rows(0U, 0U, 1U).whole(),
+          "even rows: an uneven split, a rank outside the world, no world, no rows");
+    check(!hy::inside({}, vocab) && !hy::inside({vocab - 10U, 11U}, vocab) && hy::inside({vocab - 10U, 10U}, vocab) &&
+              !hy::inside({vocab + 1U, 1U}, vocab),
+          "inside: empty, past the end, flush, beyond");
+}
+
+void test_residency(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace glm = strix::glm::hybrid_rot_lut;
+    check(hy::supersedes(hy::Role::head) && hy::supersedes(hy::Role::dense) && hy::supersedes(hy::Role::shared_expert) &&
+              !hy::supersedes(hy::Role::drafter) && hy::supersedes(hy::Role::routed_expert) && !hy::supersedes(hy::Role::unknown),
+          "supersedes: head, dense, shared-expert and a bound routed bank serve every pass; drafter and unknown do not");
+    // supersedes() agrees with route(): a superseding label never answers incumbent for a non-empty pass.
+    for (const hy::Role role : {hy::Role::head, hy::Role::dense, hy::Role::shared_expert, hy::Role::drafter})
+        for (const hy::Pass pass : {hy::Pass::decode, hy::Pass::verify, hy::Pass::draft, hy::Pass::prefill})
+            for (const unsigned rows : {1U, 4U, 17U, 64U, 65U, 512U})
+                for (const hy::WideRoute wide : {hy::WideRoute::off, hy::WideRoute::f16})
+                    if (hy::supersedes(role))
+                        check(hy::route(role, pass, rows, wide) != hy::Evaluation::incumbent,
+                              "supersedes: " + std::string(hy::role_name(role)) + " serves every pass");
+    check(hy::route(hy::Role::drafter, hy::Pass::decode, 1U, hy::WideRoute::off) == hy::Evaluation::incumbent,
+          "supersedes: a drafter matrix leaves a target pass to the incumbent (so it keeps the incumbent)");
+
+    // GLM-5.3 tensor names at a small scale (the pack coder runs in the test): head + a dense matrix + a shared expert.
+    const std::string head = "lm_head.weight", dense = "model.language_model.layers.3.self_attn.q_proj.weight",
+                      shared = "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight",
+                      routed = "model.language_model.layers.9.mlp.experts.17.down_proj.weight",
+                      embed = "model.language_model.embed_tokens.weight";
+    const std::vector<Incumbent> incumbents{{head, 200000U}, {dense, 30000U}, {shared, 20000U}, {routed, 900000U}, {embed, 100000U}};
+    const std::uint64_t all = 200000U + 30000U + 20000U + 900000U + 100000U;
+    const std::string path = dir + "/glm-residency.rotlut-pack";
+    (void)write_pack(path, checkpoint, {{head, "head", 4U, 32U, 512U}, {dense, "dense", 6U}, {shared, "shared-expert", 6U}});
+    profile::process_declines().clear();
+    const Opened o = open(glm::kFamily, request_for(path, checkpoint, hy::Tier::turbo));
+    check(o.overlay.on() && o.overlay.head() && o.overlay.head()->bound, "residency: the GLM head is bound");
+    {
+        std::map<std::string, std::uint64_t> allocated;
+        const std::uint64_t total = allocate_incumbents(o.overlay.sites(), incumbents, allocated);
+        check(allocated[head] == 0U, "residency: zero incumbent allocation for the covered head");
+        check(allocated[dense] == 30000U && allocated[shared] == 20000U,
+              "residency: dense / shared-expert entries without a GLM launch site keep their incumbent");
+        check(allocated[routed] == 900000U && allocated[embed] == 100000U, "residency: tensors the pack does not cover keep theirs");
+        check(total == all - 200000U, "residency: the load allocates everything but the replaced head");
+    }
+    {
+        std::map<std::string, std::uint64_t> allocated;
+        const hy::Overlay off;
+        check(allocate_incumbents(off.sites(), incumbents, allocated) == all, "residency: no overlay allocates every incumbent (default load)");
+        hy::Request heads_off = request_for(path, checkpoint, hy::Tier::turbo);
+        heads_off.roles = hy::mask(hy::Role::dense);
+        const Opened no_head = open(glm::kFamily, heads_off);
+        check(allocate_incumbents(no_head.overlay.sites(), incumbents, allocated) == all && allocated[head] == 200000U,
+              "residency: a head the request does not select keeps the incumbent");
+        const Opened declined_tier = open(glm::kFamily, request_for(path, checkpoint, hy::Tier::fast));  // 4-bit entry: TURBO only
+        check(!declined_tier.overlay.on() && allocate_incumbents(declined_tier.overlay.sites(), incumbents, allocated) == all,
+              "residency: a declined overlay allocates every incumbent");
+    }
+    {
+        const std::string draft_pack = dir + "/glm-residency-draft.rotlut-pack";
+        (void)write_pack(draft_pack, checkpoint, {{head, "drafter", 4U, 32U, 512U}});
+        const Opened d = open(glm::kFamily, request_for(draft_pack, checkpoint, hy::Tier::turbo));
+        std::map<std::string, std::uint64_t> allocated;
+        check(d.overlay.on() && d.overlay.head() && d.overlay.head()->bound &&
+                  allocate_incumbents(d.overlay.sites(), incumbents, allocated) == all && allocated[head] == 200000U,
+              "residency: a drafter-labelled head keeps the trellis head for the target passes");
+    }
+
+    // The receipt of the GLM TP2 head at lut4 on one rank: the trellis head slice is replaced by the window.
+    const std::uint64_t trellis_slice = 77440ULL * 4096U * 6U / 8U;  // a 6-bit EXL3 slice (prepared bytes differ by alignment only)
+    const std::uint64_t window = rl::resident_bytes(4U, 4096U, 77440U), whole_head = rl::resident_bytes(4U, 4096U, 154880U);
+    hy::Residency r;
+    r.add(hy::Role::head, trellis_slice, window, whole_head, true);
+    check(r.replaced_base_bytes == trellis_slice && r.overlay_bytes == window && r.kept_base_bytes == 0U && !r.double_resident(),
+          "receipt: replaced, overlay, nothing kept or doubled");
+    check(r.net_saved_bytes() == static_cast<std::int64_t>(trellis_slice) - static_cast<std::int64_t>(window) && r.net_saved_bytes() > 0,
+          "receipt: net_saved_bytes > 0 when a lut4 head replaces the EXL3 head");
+    check(r.trimmed_overlay_bytes == whole_head - window && r.saved_vs_additive_bytes() == trellis_slice + whole_head - window,
+          "receipt: the other rank's rows are not uploaded");
+    const std::string text = r.describe();
+    check(text.find("replaced_base_bytes=" + std::to_string(trellis_slice)) != std::string::npos &&
+              text.find("overlay_bytes=" + std::to_string(window)) != std::string::npos &&
+              text.find("net_saved_bytes=" + std::to_string(r.net_saved_bytes())) != std::string::npos &&
+              text.find("double_resident_bytes=0") != std::string::npos,
+          "receipt: describe names every count");
+    // Negative control: the previous additive load (incumbent kept, whole head on every rank) is caught.
+    hy::Residency additive;
+    additive.add(hy::Role::head, trellis_slice, whole_head, whole_head, false);
+    check(additive.double_resident() && additive.double_resident_bytes == trellis_slice && additive.replaced_base_bytes == 0U &&
+              additive.net_saved_bytes() == -static_cast<std::int64_t>(whole_head) && additive.trimmed_overlay_bytes == 0U,
+          "negative control: an overlay kept next to its superseded incumbent is reported as double-resident");
+    check(additive.describe().find("double_resident_bytes=" + std::to_string(trellis_slice)) != std::string::npos,
+          "negative control: the receipt names the double-resident bytes");
+    // A drafter head keeps its incumbent by design: that is not a double residency.
+    hy::Residency drafted;
+    drafted.add(hy::Role::drafter, trellis_slice, window, whole_head, false);
+    check(!drafted.double_resident() && drafted.kept_base_bytes == trellis_slice && drafted.replaced_base_bytes == 0U,
+          "receipt: a drafter head's kept incumbent is kept, not doubled");
+    profile::process_declines().clear();
+}
+
 }  // namespace
+
+// The routed replacement: rot-lut325 routed-expert entries, bound only by the explicit switch on a family with a routed
+// launch site, replacing the routed bank at plan time (no incumbent byte allocated, double_resident_bytes == 0).
+void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace pair = strix::core::rot_lut325;
+    const hy::Family routed_family{"routed", "native routed banks", hy::classify_module_names, hy::mask(hy::Role::head), 0, true};
+    const hy::Family plain_family{"plain", "native routed banks", hy::classify_module_names, hy::mask(hy::Role::head), 0};
+    const std::string head = "lm_head.weight", gate = "model.layers.9.mlp.experts.17.gate_proj.weight",
+                      down = "model.layers.9.mlp.experts.17.down_proj.weight", other = "model.layers.9.mlp.experts.18.gate_proj.weight";
+    const std::string path = dir + "/routed.rotlut-pack";
+    (void)write_pack(path, checkpoint,
+                     {{head, "head", 6U, 16U, 512U}, {gate, "routed-expert", rl::kPairBits, 16U, 256U}, {down, "expert", rl::kPairBits, 16U, 128U}});
+
+    // Off (the default): the pack is admitted, its routed entries are known and unbound, and every routed bank is kept.
+    hy::Request off = request_for(path, checkpoint, hy::Tier::turbo);
+    const Opened unselected = open(routed_family, off);
+    check(unselected.overlay.on() && unselected.overlay.routed_sites() == 2U && unselected.overlay.routed_bound() == 0U,
+          "routed: entries are admitted unbound without the switch");
+    check(unselected.overlay.summary().lut325_entries == 2U && unselected.overlay.summary().first_gate == "turbo" &&
+              unselected.overlay.summary().identity == std::string(rl::kPairMixedPrefix) + std::string(rl::kLut6Identity),
+          "routed: a pack with a 3.25-bit entry names both identities and has first gate turbo");
+    check(hy::keeps_incumbent(unselected.overlay.sites(), gate) && hy::keeps_incumbent(unselected.overlay.sites(), down),
+          "routed: unselected routed banks keep their incumbent storage");
+    check(unselected.overlay.head() != nullptr && unselected.overlay.head()->bound, "routed: the head of the same pack still binds");
+
+    // Selected: bound, superseding, and the incumbent is skipped at plan time.
+    hy::Request on = off;
+    on.routed = true;
+    const Opened selected = open(routed_family, on);
+    check(selected.overlay.on() && selected.overlay.routed_bound() == 2U, "routed: the switch binds the rot-lut325 routed entries");
+    const hy::AdmittedSite* site = selected.overlay.find(gate);
+    check(site && site->bound && site->role == hy::Role::routed_expert && site->bits == hy::kRoutedBits && site->rows == 16U &&
+              site->columns == 256U,
+          "routed: site record");
+    check(!hy::keeps_incumbent(selected.overlay.sites(), gate) && !hy::keeps_incumbent(selected.overlay.sites(), down) &&
+              hy::keeps_incumbent(selected.overlay.sites(), other),
+          "routed: a bound routed matrix skips its incumbent; an expert the pack does not code keeps it");
+    check(selected.overlay.describe().find("routed-expert:2 matrices(rot-lut325,2 bound)") != std::string::npos,
+          "routed: describe counts the routed sites instead of listing them");
+    if (site) {
+        rl::PackTiles tiles;
+        const auto status = selected.overlay.bind_tiles(*site, tiles);
+        check(static_cast<bool>(status) && tiles.shape == pair::Shape{16U, 256U, 1U} && tiles.tiles.size() == tiles.shape.bytes() &&
+                  (reinterpret_cast<std::uintptr_t>(tiles.tiles.data()) % pair::kAlignment) == 0U,
+              "routed: the tiles of an entry bind, aligned, with the entry's shape: " + status.detail);
+        rl::PackMatrix matrix;
+        check(!selected.overlay.bind(*site, matrix), "routed: the row-scale loader refuses a rot-lut325 entry");
+        const hy::AdmittedSite* bound_head = selected.overlay.head();
+        check(bound_head && !selected.overlay.bind_tiles(*bound_head, tiles), "routed: the tile loader refuses a G32 entry");
+        // A rank's window of the entry (half of the input groups) holds the source's codes: the bank a rank uploads.
+        check(static_cast<bool>(selected.overlay.bind_tiles(*site, tiles)), "routed: rebind");
+        const pair::Shape half{16U, 128U, 1U};
+        std::vector<std::uint8_t> window(half.bytes());
+        pair::window(tiles.view(), 0U, 0U, 16U, 2U, 2U, half, window);
+        const auto part = pair::View::open(window);
+        bool same = true;
+        for (unsigned r = 0; r < 16U; ++r)
+            for (unsigned g = 0; g < 2U; ++g) {
+                const auto a = tiles.view().group(0U, r, 2U + g), b = part.group(0U, r, g);
+                same = same && a.words == b.words && a.scale == b.scale;
+            }
+        check(same, "routed: a rank window keeps every code and scale of its groups");
+    }
+
+    // Residency receipt of a replaced bank, and its negative control (the additive defect must be counted).
+    const std::uint64_t base = 900000U, resident = pair::Shape{16U, 128U, 1U}.bytes(), whole = pair::Shape{16U, 256U, 1U}.bytes();
+    hy::Residency replaced;
+    replaced.add(hy::Role::routed_expert, base, resident, whole, !hy::keeps_incumbent(selected.overlay.sites(), gate));
+    check(replaced.double_resident_bytes == 0U && !replaced.double_resident() && replaced.replaced_base_bytes == base &&
+              replaced.overlay_bytes == resident && replaced.trimmed_overlay_bytes == whole - resident &&
+              replaced.net_saved_bytes() == static_cast<std::int64_t>(base) - static_cast<std::int64_t>(resident),
+          "routed residency: a bank skipped at plan time leaves double_resident_bytes == 0");
+    hy::Residency additive;
+    additive.add(hy::Role::routed_expert, base, resident, whole, !hy::keeps_incumbent(unselected.overlay.sites(), gate));
+    check(additive.double_resident_bytes == base && additive.double_resident(),
+          "routed residency (negative control): an incumbent bank kept next to its replacement is counted");
+
+    // Tier: 3.25 bit needs TURBO; EXACT needs the explicit opt-in; baseline refuses.
+    hy::Request fast = on;
+    fast.tier = hy::Tier::fast;
+    check(declined(open(routed_family, fast), "requires the TURBO profile"), "routed: FAST refuses a pack with a 3.25-bit entry");
+    hy::Request exact = on;
+    exact.tier = hy::Tier::exact;
+    check(!open(routed_family, exact).overlay.on(), "routed: EXACT refuses the routed replacement");
+
+    // Admission: a family without a routed site, another label, another width, a non-routed matrix coded rot-lut325.
+    check(declined(open(plain_family, on), "routed experts keep their") && !open(plain_family, on).overlay.on(),
+          "routed: a family without a routed launch site refuses the pack as a whole");
+    {
+        const std::string bad = dir + "/routed-as-dense.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{gate, "dense", rl::kPairBits, 8U, 256U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "routed experts keep their"),
+              "routed: a routed matrix under another label is refused");
+    }
+    {
+        const std::string bad = dir + "/routed-g32.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{gate, "routed-expert", 4U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "rot-lut325 entries only"),
+              "routed: a routed bank coded in a G32 width is refused");
+    }
+    {
+        const std::string bad = dir + "/head-325.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{head, "head", rl::kPairBits, 8U, 256U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "has no rot-lut325 launch"),
+              "routed: a non-routed matrix coded rot-lut325 is refused");
+    }
+    {
+        // The switch on a pack without routed entries: one record, and the pack's other sites still bind.
+        const std::string none = dir + "/no-routed.rotlut-pack";
+        (void)write_pack(none, checkpoint, {{head, "head", 6U, 16U, 512U}});
+        hy::Request r = request_for(none, checkpoint, hy::Tier::turbo);
+        r.routed = true;
+        const Opened o = open(routed_family, r);
+        check(o.overlay.on() && o.log.find("codes no routed-expert rot-lut325 entry") != std::string::npos,
+              "routed: the switch on a pack without routed entries is one decline record");
+    }
+}
+
+// GLM routed plan: which layers a pack replaces, and the rank bank geometry (host rule of the engine's plan-time skip).
+void test_glm_routed_plan() {
+    namespace glm = strix::glm::hybrid_rot_lut;
+    check(glm::kFamily.routed_site, "glm: the family has a routed launch site");
+    const auto name = glm::parse_routed("model.language_model.layers.9.mlp.experts.17.down_proj.weight");
+    check(name && name->layer == 9U && name->expert == 17U && name->matrix == 2U, "glm routed name: layer, expert, matrix");
+    const auto bare = glm::parse_routed("model.layers.44.mlp.experts.0.gate_proj");
+    check(bare && bare->layer == 44U && bare->expert == 0U && bare->matrix == 0U, "glm routed name without .weight");
+    check(!glm::parse_routed("model.layers.9.mlp.shared_experts.gate_proj.weight") && !glm::parse_routed("model.layers.9.mlp.experts.x.up_proj") &&
+              !glm::parse_routed("model.layers.9.mlp.experts.3.q_proj.weight") && !glm::parse_routed("lm_head.weight"),
+          "glm routed name: other tensors are not routed matrices");
+
+    // GLM-5.3 TP2: 1.371 GiB per layer and rank, 57.6 GiB for the 42 routed layers (3.25 bit per weight, no padding).
+    const auto g = glm::routed_geometry(4096U, 2048U, 288U, 2U);
+    check(g.valid() && g.wide == strix::core::rot_lut325::Shape{1024U, 4096U, 288U} &&
+              g.down == strix::core::rot_lut325::Shape{4096U, 1024U, 288U} && g.bank_bytes() == 1472200704ULL &&
+              42ULL * g.bank_bytes() == 61832429568ULL,
+          "glm routed geometry: rank banks and exact bytes");
+    check(!glm::routed_geometry(4096U, 2048U, 288U, 0U).valid() && !glm::routed_geometry(4096U, 2048U, 288U, 3U).valid() &&
+              glm::routed_geometry(4096U, 2048U, 288U, 1U).bank_bytes() == 2ULL * g.bank_bytes(),
+          "glm routed geometry: world 1 holds whole experts; an uneven split is no bank");
+
+    // Small scale: 2 experts, hidden 256, expert width 128. Layer 3 complete, 4 partial, 5 wrong shape, 45 (MTP) complete.
+    const unsigned experts = 2U, hidden = 256U, width = 128U;
+    std::vector<hy::AdmittedSite> sites;
+    const auto add = [&](unsigned layer, unsigned expert, unsigned matrix, bool bound = true, std::uint32_t rows = 0U) {
+        hy::AdmittedSite s;
+        s.tensor = "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + "." +
+                   std::string(glm::kRoutedMatrixNames[matrix]) + ".weight";
+        s.role = s.family_role = hy::Role::routed_expert;
+        s.bits = hy::kRoutedBits;
+        s.rows = rows != 0U ? rows : matrix != 2U ? width : hidden;
+        s.columns = matrix != 2U ? hidden : width;
+        s.bound = bound;
+        sites.push_back(std::move(s));
+    };
+    for (const unsigned layer : {3U, 45U})
+        for (unsigned e = 0; e < experts; ++e)
+            for (unsigned m = 0; m < 3U; ++m) add(layer, e, m);
+    for (unsigned m = 0; m < 3U; ++m) add(4U, 0U, m);
+    add(4U, 1U, 0U);
+    add(4U, 1U, 1U);  // layer 4 lacks expert 1's down
+    for (unsigned e = 0; e < experts; ++e)
+        for (unsigned m = 0; m < 3U; ++m) add(5U, e, m, true, m == 0U && e == 1U ? 64U : 0U);
+    hy::AdmittedSite head;
+    head.tensor = "lm_head.weight";
+    head.role = head.family_role = hy::Role::head;
+    head.bound = true;
+    sites.push_back(head);
+    const auto plan = glm::plan_routed(sites, 3U, 45U, 45U, experts, hidden, width);
+    check(plan.replaced == 1U && plan.replaces(3U) && !plan.replaces(4U) && !plan.replaces(5U) && !plan.replaces(45U) && !plan.replaces(6U) &&
+              !plan.replaces(1000U),
+          "glm routed plan: only a completely coded resident MoE layer is replaced");
+    check(plan.declines.size() == 3U, "glm routed plan: one decline line per layer the pack codes but cannot replace");
+    bool complete = plan.replaces(3U) && plan.layers[3].size() == std::size_t{experts} * 3U;
+    for (unsigned e = 0; complete && e < experts; ++e)
+        for (unsigned m = 0; m < 3U; ++m) {
+            const hy::AdmittedSite* s = plan.layers[3][e * 3U + m];
+            const auto parsed = s ? glm::parse_routed(s->tensor) : std::nullopt;
+            complete = parsed && parsed->layer == 3U && parsed->expert == e && parsed->matrix == m;
+        }
+    check(complete, "glm routed plan: a replaced layer lists its sites by (expert, matrix)");
+    // Every site the plan replaces is one the shared rule skips at plan time; the unreplaced layers keep theirs by plan.
+    bool skipped = true;
+    if (plan.replaces(3U))
+        for (const hy::AdmittedSite* s : plan.layers[3]) skipped = skipped && !hy::keeps_incumbent(sites, s->tensor);
+    check(skipped, "glm routed plan: a replaced matrix is not kept by keeps_incumbent");
+    // The switch off: the same sites unbound replace nothing.
+    for (auto& s : sites) s.bound = false;
+    const auto off = glm::plan_routed(sites, 3U, 45U, 45U, experts, hidden, width);
+    check(off.replaced == 0U && !off.replaces(3U), "glm routed plan: unbound routed sites replace no layer");
+    // A layer outside the resident range of the run is not replaced.
+    for (auto& s : sites) s.bound = true;
+    check(!glm::plan_routed(sites, 3U, 3U, 45U, experts, hidden, width).replaces(3U), "glm routed plan: a layer the run does not hold");
+}
 
 int main() {
     namespace fs = std::filesystem;
@@ -527,6 +885,11 @@ int main() {
                     dir.string(), checkpoint);
         test_shape(dir.string(), checkpoint);
         test_decline_log(pack6, checkpoint);
+        test_resident_bytes();
+        test_row_windows();
+        test_residency(dir.string(), checkpoint);
+        test_routed(dir.string(), checkpoint);
+        test_glm_routed_plan();
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

@@ -120,6 +120,35 @@ using Image = std::vector<Tile>;
 // Inputs [R,K], output [R,N]. Pass one expert index for an uncombined bank.
 void gemv(View matrix, std::span<const float> x, unsigned inputs, std::span<float> out, unsigned expert = 0);
 
+// Integer evaluation, its own arithmetic identity over the same image.
+// A rotated input group is coded as 64 signed bytes with one FP32 step:
+//   peak = max |x| of the group (any nonfinite value makes the step NaN),
+//   step = peak / 127, code = rint(clamp(x * (127 / peak), -127, 127)).
+// A group contributes fma(float(sum level * code), weight scale * step,
+// lane sum), where the integer sum is exact and the weight scale is the
+// stored binary16 value times 1/64. Lanes and their XOR tree are those
+// of gemv. Every output depends on its own input row and expert only.
+inline constexpr std::string_view kIntegerIdentity = "rot-lut325-h64-pair-a8g64-v1";
+inline constexpr float kCodeMax = 127.0F;
+// The 64 signed levels of one group in ascending local column order.
+void levels(const Group& group, std::span<std::int8_t, kGroup> out);
+// x [R,K] in the source basis. codes [R,K], steps [R,K/64].
+void stage_a8(std::span<const float> x, unsigned columns, std::span<std::int8_t> codes, std::span<float> steps);
+// Staged inputs [R,K] and [R,K/64], output [R,N]. R is not limited here.
+void gemv_a8(View matrix, std::span<const std::int8_t> codes, std::span<const float> steps, unsigned inputs,
+             std::span<float> out, unsigned expert = 0);
+
+// Rows [first_row, +rows) and groups [first_group, +groups) of one expert
+// as the tiles of one expert of a bank of shape `bank` (bank.rows == rows,
+// bank.columns == 64 * groups). Codes and scales are copied unchanged,
+// so the values of the window are those of the source. A tensor-parallel
+// rank keeps its output rows or its input columns this way, and a bank is
+// assembled from one window per expert. out holds bank.bytes() / experts.
+[[nodiscard]] bool window_fits(Shape source, unsigned expert, unsigned first_row, unsigned rows,
+                               unsigned first_group, unsigned groups) noexcept;
+void window(View matrix, unsigned expert, unsigned first_row, unsigned rows, unsigned first_group,
+            unsigned groups, Shape bank, std::span<std::uint8_t> out);
+
 }  // namespace strix::core::rot_lut325
 
 #undef STRIX_R325_HD

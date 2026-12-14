@@ -672,19 +672,148 @@ void Engine::Impl::bind_hc_bank() {
 // planned load (its parity check covers the trellis allocations only).
 // ---- STRIX_HYBRID_ROT_LUT_PACK: this rank's vocabulary slice of the overlay's head (shared contract and launch) --------
 // Every refusal is a strix-decline/v1 record of the shared contract; the trellis head then serves every pass.
+// Residency (weight::hybrid_rot_lut::Residency): only this rank's vocabulary rows [vocab0, +vocab_n) of the pack head
+// are uploaded (the trellis head is the same out-slice), and a head labelled `head` serves every pass, so the trellis
+// head is released once the overlay window is verified: the overlay replaces it instead of sitting next to it. A
+// drafter-labelled head serves the draft pass only and the trellis head stays for the target passes.
 void Engine::Impl::bind_hybrid_rot_lut() {
     namespace hy = ::strix::weight::hybrid_rot_lut;
     const hy::Request& request = hy::process_request();
     if (!request.on() || head.prepared == nullptr || lib.planning()) return;
     const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
-    hybrid = ::strix::hip_rot_lut::HybridDevice::open(glm::hybrid_rot_lut::kFamily, request, regime,
-                                                      hy::kIntegerRows, std::cerr);
+    // The routed plan may have opened the pack already: one open (and one whole-file digest) serves both.
+    hybrid = routed325.overlay.on()
+                 ? ::strix::hip_rot_lut::HybridDevice::load(routed325.overlay, hy::kIntegerRows, std::cerr, hy::RowWindow{vocab0, vocab_n})
+                 : ::strix::hip_rot_lut::HybridDevice::open(glm::hybrid_rot_lut::kFamily, request, regime,
+                                                            hy::kIntegerRows, std::cerr, hy::RowWindow{vocab0, vocab_n});
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab0, vocab_n, std::cerr);
-    if (!hybrid_head) return;
-    std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, +%.3f GiB resident next to the trellis "
-                "image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(), vocab0, vocab_n,
-                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0);
+    if (!hybrid_head) {
+        hybrid = {};  // declined (its record is written): no overlay bytes stay resident next to the trellis head
+        return;
+    }
+    const bool release = hy::supersedes(hybrid_head.role);
+    const std::uint64_t base_bytes = mem::prepared_bytes(Lib::raw_trellis_bytes(head.raw), std::uint64_t{head.raw.input} * 2U,
+                                                         std::uint64_t{head.raw.output} * 2U, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);
+    const std::uint64_t released = release ? lib.release_prepared(head) : 0U;
+    if (release && released != base_bytes) throw std::logic_error("glm hybrid head: released bytes differ from the trellis head's");
+    hy::Residency residency;
+    residency.add(hybrid_head.role, base_bytes, hybrid.device_bytes(), hybrid.device_bytes() + hybrid.trimmed_bytes(), release);
+    if (residency.double_resident()) throw std::logic_error("glm hybrid head: a superseded trellis head stayed resident");
+    std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, %.3f GiB resident, trellis head %s; "
+                "routed experts: see the routed receipt) hybrid_rot_lut residency %s\n", opt.rank, hybrid.tag().c_str(), vocab0, vocab_n,
+                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0,
+                release ? "released" : "kept for the target passes", residency.describe().c_str());
     std::fflush(stdout);
+}
+
+// The routed replacement, decided on the host before the memory plan (see engine_impl.hpp). A request this build
+// cannot serve is refused by name; a pack or tier the contract declines leaves every layer on EXL3 with its record.
+void Engine::Impl::open_routed_rot_lut325() {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    namespace gr = glm::hybrid_rot_lut;
+    const hy::Request& request = hy::process_request();
+    if (!request.on() || !request.routed) return;
+    // Fail closed where another reader of the routed experts needs their EXL3 image.
+    const char* why = nullptr;
+    if (!moe_fast) why = "needs --world 2 and the MoE kernels (STRIX_GLM_MOE=ref runs prepared EXL3 experts)";
+    else if (model_fast_i4) why = "cannot be combined with STRIX_GLM_MODEL_FORMAT=fast_i4";
+    else if (opt.prefill_iu4) why = "cannot be combined with STRIX_GLM_PF_IU4=1";
+    if (why != nullptr) throw std::invalid_argument(std::string(hy::kRoutedEnv) + "=rot-lut325 " + why);
+    routed325.geometry = gr::routed_geometry(kHidden, kExpertI, kExperts, opt.world);
+    if (!routed325.geometry.valid() || routed325.geometry.wide.rows != expert_i)
+        throw std::invalid_argument(std::string(hy::kRoutedEnv) + "=rot-lut325: this rank's slice of the expert width is not a rot-lut325 bank shape");
+    const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
+    routed325.overlay = hy::Overlay::open(gr::kFamily, request, regime, std::cerr);
+    if (!routed325.overlay.on()) return;
+    routed325.plan = gr::plan_routed(routed325.overlay.sites(), kFirstMoe > resident.layer_begin ? kFirstMoe : resident.layer_begin,
+                                  resident.layer_end, kMtpLayer, kExperts, kHidden, kExpertI);
+    for (const std::string& line : routed325.plan.declines)
+        static_cast<void>(::strix::profile::record_decline(
+            hy::decline_of("routed-expert@" + routed325.overlay.summary().tag, ::strix::profile::DeclineOrigin::load, regime, line), std::cerr));
+    if (routed325.plan.replaced == 0) return;
+    std::uint32_t tag = 0x52333235U;
+    for (unsigned l = 0; l < routed325.plan.layers.size(); ++l)
+        if (routed325.plan.replaces(l)) tag = (tag ^ l) * 16777619U;
+    for (const char ch : routed325.overlay.summary().tag) tag = (tag ^ static_cast<std::uint8_t>(ch)) * 16777619U;
+    routed325.tag = tag | 1U;
+    moe = rot_lut325_moe(moe);
+    std::printf("rank %u: rot-lut325 routed experts planned on %u MoE layers (%s, identity %s): %.3f GiB per layer in place of "
+                "the EXL3 routed slices, which are not loaded\n", opt.rank, routed325.plan.replaced, routed325.overlay.summary().tag.c_str(),
+                std::string(gr::kRoutedIdentity).c_str(), static_cast<double>(routed325.geometry.bank_bytes()) / 1073741824.0);
+}
+
+// One replaced layer: no EXL3 routed slice is staged, planned or allocated; one exact allocation holds the rank's
+// three banks, assembled from the pack's per-expert entries (gate / up: this rank's output rows; down: this rank's
+// input groups). The allocation is the same in the plan and in the load.
+void Engine::Impl::load_routed_rot_lut325(LayerW& w, const std::string& m) {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    namespace pair = ::strix::core::rot_lut325;
+    const auto& g = routed325.geometry;
+    const auto r = static_cast<unsigned>(opt.rank), I = static_cast<unsigned>(expert_i);
+    w.moew.experts.assign(kExperts, Mlp{});
+    auto* bank = static_cast<std::uint8_t*>(lib.dedicated(g.bank_bytes(), "rot-lut325 routed bank"));
+    if (lib.planning()) return;
+    const auto t0 = Clock::now();
+    const auto& sites = routed325.plan.layers.at(w.index);
+    std::vector<std::uint8_t> stage(std::max(g.wide.bytes(), g.down.bytes()));
+    std::uint64_t whole = 0, exl3_bytes = 0;
+    for (unsigned mat = 0; mat < glm::hybrid_rot_lut::kRoutedMatrices; ++mat) {
+        const bool wide = mat != 2U;
+        const pair::Shape shape = wide ? g.wide : g.down;
+        const std::size_t one = shape.bytes() / kExperts;
+        for (unsigned e = 0; e < kExperts; ++e) {
+            ::strix::weight::rot_lut::PackTiles tiles;
+            const hy::AdmittedSite& site = *sites[std::size_t{e} * glm::hybrid_rot_lut::kRoutedMatrices + mat];
+            if (const auto status = routed325.overlay.bind_tiles(site, tiles); !status)
+                throw std::runtime_error("glm rot-lut325 routed bank: " + status.detail);
+            const std::span<std::uint8_t> out{stage.data() + std::size_t{e} * one, one};
+            if (wide) pair::window(tiles.view(), 0U, r * I, I, 0U, kHidden / pair::kGroup, shape, out);
+            else pair::window(tiles.view(), 0U, 0U, kHidden, r * I / pair::kGroup, I / pair::kGroup, shape, out);
+            whole += tiles.tiles.size();
+        }
+        hip_ok(hipMemcpy(bank + std::size_t{mat} * g.wide.bytes(), stage.data(), shape.bytes(), hipMemcpyHostToDevice),
+               "rot-lut325 routed bank upload");
+    }
+    w.moew.r325 = {bank, bank + g.wide.bytes(), bank + 2U * g.wide.bytes(), I, g.bank_bytes()};
+    for (unsigned e = 0; e < kExperts; ++e) {
+        const std::string p = m + "experts." + std::to_string(e) + ".";
+        exl3_bytes += lib.raw_slice_bytes(p + "gate_proj", true, I) + lib.raw_slice_bytes(p + "up_proj", true, I) +
+                lib.raw_slice_bytes(p + "down_proj", false, I);
+    }
+    routed325.residency.add(hy::Role::routed_expert, exl3_bytes, g.bank_bytes(), whole, true);
+    ++routed325.loaded;
+    routed325.seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+}
+
+// After the load: the receipt, and its check. A replaced layer that still holds an EXL3 routed matrix is double
+// residency (the defect the receipt exists to catch) and stops the load.
+void Engine::Impl::report_routed_rot_lut325() {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    if (routed325.plan.replaced == 0) return;
+    for (const LayerW& w : layers) {
+        if (!w.moe || !routed325.plan.replaces(w.index)) continue;
+        if (!w.moew.r325.on()) throw std::logic_error("glm rot-lut325 routed bank: a planned layer has no bank");
+        const std::string m = L(w.index) + "mlp.";
+        for (unsigned e = 0; e < w.moew.experts.size(); ++e) {
+            const Mlp& x = w.moew.experts[e];
+            const Linear* matrices[3] = {&x.gate, &x.up, &x.down};
+            for (unsigned mat = 0; mat < 3U; ++mat)
+                if (matrices[mat]->prepared != nullptr || matrices[mat]->raw.trellis != nullptr)
+                    routed325.residency.add(hy::Role::routed_expert,
+                                         lib.raw_slice_bytes(m + "experts." + std::to_string(e) + "." +
+                                                                 std::string(glm::hybrid_rot_lut::kRoutedMatrixNames[mat]),
+                                                             mat != 2U, expert_i),
+                                         0U, 0U, false);
+        }
+    }
+    std::printf("rank %u: rot-lut325 routed experts on %u MoE layers (%s, identity %s, %.3f GiB resident, EXL3 routed slices "
+                "never loaded, bank assembly %.1f s; prefill rows of these layers take the MoE seam in blocks of 8) "
+                "hybrid_rot_lut routed residency %s\n", opt.rank, routed325.loaded, routed325.overlay.summary().tag.c_str(),
+                std::string(glm::hybrid_rot_lut::kRoutedIdentity).c_str(),
+                static_cast<double>(routed325.residency.overlay_bytes) / 1073741824.0, routed325.seconds, routed325.residency.describe().c_str());
+    std::fflush(stdout);
+    if (routed325.residency.double_resident())
+        throw std::logic_error("glm rot-lut325 routed bank: an EXL3 routed slice stayed resident next to its replacement");
 }
 
 void Engine::Impl::bind_sp4_decode() {
@@ -826,6 +955,7 @@ void Engine::Impl::load_moe(LayerW& w, const std::string& m) {
         return Mlp{lib.out_slice(p + "gate_proj", r * I, I), lib.out_slice(p + "up_proj", r * I, I), lib.in_slice(p + "down_proj", r * I, I)};
     };
     w.moew.experts.reserve(kExperts);
+    const bool r325 = routed325.plan.replaces(w.index);  // routed replacement: this layer's EXL3 routed slices are skipped
     const bool i4_layer = i4_layer_at(w.index);
     const bool i4_hit = i4_layer && !lib.planning() && i4pack.has(w.index);
     if (i4_layer)
@@ -840,9 +970,15 @@ void Engine::Impl::load_moe(LayerW& w, const std::string& m) {
         lib.i4_suspend(false);
         return x;
     };
-    for (unsigned e = 0; e < kExperts; ++e) w.moew.experts.push_back(routed(m + "experts." + std::to_string(e) + "."));
+    if (r325) load_routed_rot_lut325(w, m);
+    else
+        for (unsigned e = 0; e < kExperts; ++e) w.moew.experts.push_back(routed(m + "experts." + std::to_string(e) + "."));
     if (i4_layer) lib.i4_routed_end();
-    w.moew.shared = mlp(m + "shared_experts.");
+    // A replaced layer runs its shared expert through the LinearRunner (prepared), not the fused raw MoE kernels.
+    const std::string sh = m + "shared_experts.";
+    w.moew.shared = r325 ? Mlp{lib.out_slice(sh + "gate_proj", r * I, I), lib.out_slice(sh + "up_proj", r * I, I),
+                               lib.in_slice(sh + "down_proj", r * I, I)}
+                         : mlp(sh);
     if (i4_layer) install_i4(w, i4_hit);
     else if (opt.prefill_iu4 && w.index == kPrefillIu4Layer) install_i4(w, false, true);
     auto* ed = static_cast<Mlp*>(lib.arena(sizeof(Mlp) * kExperts));
@@ -1154,6 +1290,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     const auto& pf_policy = pf::capacity_policy();
     const auto initial_pf_layout = pf::capacity_candidates(pf_policy, kv_shard != nullptr).front();
     pf::capacity_layout() = initial_pf_layout;
+    open_routed_rot_lut325();  // host only: which layers the plan and the load replace
     const bool capacity_peer = opt.world == 2 && comm != nullptr && !opt.external_exchange && !load_test;
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && !load_test) {
         // All policies participate, so mismatched auto/explicit peers fail
@@ -1162,7 +1299,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
             static_cast<std::uint32_t>(pf_policy.scratch), static_cast<std::uint32_t>(pf_policy.query_window + 1),
             pf_seqpar ? 4U | (opt.pf_pipeline << 3U) | (pf_streams == 1 ? 1U << 5U : 0U) : 0U,
             model_fast_i4 ? 0x46493400U ^ i4_policy.tag(static_cast<unsigned>(i4_scale_rule))
-                          : opt.prefill_iu4 ? 0x4934472cU : 0x45584c33U /* operand class and layer */};
+                          : (opt.prefill_iu4 ? 0x4934472cU : 0x45584c33U) ^ routed325.tag /* operand class and layer */};
         std::array<std::uint32_t, 5> peer_policy{};
         comm->exchange_host({reinterpret_cast<const std::byte*>(policy.data()), sizeof(policy)},
                             {reinterpret_cast<std::byte*>(peer_policy.data()), sizeof(peer_policy)},
@@ -1395,6 +1532,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     if (load_limit) monitor->set_max_gtt_used(0);
     bind_sp4_decode();
     bind_hc_bank();
+    report_routed_rot_lut325();
     bind_hybrid_rot_lut();
     monitor->phase("ready");
     loaded = true;
@@ -1678,8 +1816,8 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
             pf_router(x, w.moew, log, h.count, q, stream);
             D::route(log, w.moew.bias, id, wt, h.count, stream);
             strix::moe_core::route_tap(w.index, h.count, kTopE, kExperts, id, wt, stream);  // FAST gate v2 tap (inactive: no copy)
-            if (pf->moe_by_row()) {
-                const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
+            if (moe_rows_by_seam(w)) {
+                const unsigned B = moe_seam_block(w);
                 for (unsigned r = 0; r < h.count; r += B) {
                     const CallCtx cr{&lib, c.rows.subspan(r, std::min(B, h.count - r)), slot_d + q + r,
                                      pos_d + q + r, flag, stream, false, nullptr};

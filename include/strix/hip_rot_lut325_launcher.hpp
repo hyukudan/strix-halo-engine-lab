@@ -7,4 +7,15 @@ namespace strix::hip_rot_lut325 {
 // Asynchronous wave32 launch. A bad device expert index yields NaN in
 // that slot without reading outside the bank.
 [[nodiscard]] hipError_t launch(const core::rot_lut325::Launch& args, hipStream_t stream);
+
+// Integer evaluation (core::rot_lut325::kIntegerIdentity), asynchronous.
+// stage_a8 codes input rows once for every expert and matrix reading them.
+// project_a8 writes the raw projections of one bank and swiglu_a8 the
+// activation core::rot_lut325::swiglu of a gate and an up bank, one output
+// row per pair. combine_pairs folds a row's pairs in slot order. A family
+// with another activation instantiates the shared walk with its own trait.
+[[nodiscard]] hipError_t stage_a8(const core::rot_lut325::StageA8Launch& args, hipStream_t stream);
+[[nodiscard]] hipError_t project_a8(const core::rot_lut325::WalkA8Launch& args, hipStream_t stream);
+[[nodiscard]] hipError_t swiglu_a8(const core::rot_lut325::WalkA8Launch& args, hipStream_t stream);
+[[nodiscard]] hipError_t combine_pairs(const core::rot_lut325::CombineLaunch& args, hipStream_t stream);
 }  // namespace strix::hip_rot_lut325

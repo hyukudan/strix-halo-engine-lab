@@ -2,16 +2,18 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
-//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6                      (one command, any family)
-//       [--family generic|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6                (one command, any family)
+//       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//       [--cuda|--cuda-device N]
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--no-factor-cache] [--threads N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--jobs N] [--cuda|--cuda-device N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
-// --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes the routed expert banks 4-bit
-// and the dense projections and the vocabulary head 6-bit, 6 or 4 code every matrix at that width. --family names the
+// --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
+// 325+6 codes routed expert banks rot-lut325 (3.25-bit), and both keep dense projections and the vocabulary head
+// 6-bit; 6 or 4 code every matrix at that width. --family names the
 // tensor naming map (the family's own, so the pack names what that family's binding admits; generic: the common GGUF
 // and safetensors layer names). Without --out the pack is written as <checkpoint stem>.rotlut-pack beside the
 // checkpoint, where an engine's sibling discovery finds it (strix/weight/rot_lut_family.hpp). --print-plan writes
@@ -25,7 +27,8 @@
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
-//   BITS 4 or 6; ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
+//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one plain line per expert
+//   matrix, TENSOR 325 routed-expert, no INPUT and no options; such lines code side by side under --jobs); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
 //   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head),
 //   within the coder's bounds.
@@ -46,15 +49,24 @@
 // Every build ends by re-opening the published file against the checkpoint SHA-256 and verifying the whole-file digest
 // and every payload digest (the "verified" stderr line); the pack line states the checkpoint and content identities.
 // --inspect prints the pack line of an existing pack; with --weights the pack must be bound to that checkpoint.
+// --threads N (default: the hardware threads) is the work of one matrix; --jobs N (default: --threads) codes up to N
+// plain matrices (no INPUT) of at most kPooledWeights weights at once, one thread each, so a checkpoint of many small
+// matrices (the experts of a routed bank) keeps every thread busy instead of starting a thread team per matrix; a larger
+// matrix waits for those and runs alone on --threads. Entries, JSON lines and report rows stay in plan order and the
+// pack bytes are the same for any --threads and --jobs (the coder's result never depends on its thread count).
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
+#include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "hy4/hy4_rot_lut.hpp"
 #include "inkling2/inkling2_mini_multipliers.hpp"
+#include "minimax/engine/mm_hybrid_rot_lut.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/qwen_rot_lut.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
+#include "strix/weight/rot_lut_pack_cuda.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -62,8 +74,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,14 +99,21 @@ struct PlanLine {
     std::string tensor, role, input, cone;  // cone: the pooled input of a routed expert, or empty
     unsigned bits = 0;
     std::optional<double> iso_var, tau;
+    std::uint64_t weights = 0;  // rows x columns of the source matrix
     bool done = false;
 };
+
+// Largest plain matrix coded alongside others (--jobs): 16 Mi weights hold 64 MiB of FP32 rows while coded.
+constexpr std::uint64_t kPooledWeights = std::uint64_t{1} << 24U;
 
 struct Args {
     std::string weights, plan, out, inspect, report;
     std::vector<std::string> moments, heldout;
     rl::build::Recipe recipe;
     bool factor_cache = true;
+    unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
+    bool cuda = false;
+    int cuda_device = 0;
     // One-command mode.
     std::optional<ap::Mix> mix;
     std::string family = "generic", print_plan, dflash, dflash_out;
@@ -109,11 +130,10 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|6|4 [--family generic|hy4|inkling2-mini|ernie|qwen] "
-    "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
-    "[--report TSV]\n"
+    "[--jobs N] [--cuda|--cuda-device N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
@@ -145,13 +165,19 @@ Args parse(int argc, char** argv) {
         else if (key == "--damp") a.recipe.damp = number(key, value(), 0.0, 1.0);
         else if (key == "--sweeps") a.recipe.options.cd_sweeps = static_cast<unsigned>(number(key, value(), 0.0, 64.0));
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
+        else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
+        else if (key == "--cuda") a.cuda = true;
+        else if (key == "--cuda-device") {
+            a.cuda = true;
+            a.cuda_device = static_cast<int>(number(key, value(), 0.0, 1024.0));
+        }
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes 4+6, 325+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -164,7 +190,7 @@ Args parse(int argc, char** argv) {
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
-        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty())
+        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda)
             usage("--inspect takes only --weights");
         return a;
     }
@@ -180,6 +206,8 @@ Args parse(int argc, char** argv) {
         if (a.weights.empty() || a.plan.empty() || a.out.empty()) usage("--weights and --plan (or --auto) and --out are required");
     }
     if (!a.moments.empty() && a.heldout.empty()) usage("--moments requires at least one --heldout gate manifest");
+    if (a.cuda && !rl::cuda_pack::compiled())
+        throw std::invalid_argument("--cuda requested but this build has no CUDA coder (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");
     return a;
 }
 
@@ -212,8 +240,11 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
-        if (f[1] != "4" && f[1] != "6") bad("BITS must be 4 or 6");
-        line.bits = f[1] == "4" ? 4U : 6U;
+        if (f[1] != "4" && f[1] != "6" && f[1] != "325") bad("BITS must be 4, 6 or 325 (rot-lut325, 3.25 bit per weight)");
+        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : rl::kPairBits;
+        // The 3.25-bit coder is a fixed-table function of the matrix: it reads no statistics and takes no options.
+        if (line.bits == rl::kPairBits && f.size() > 3U && !(f.size() == 4U && f[3] == "-"))
+            bad("a 325 line is plain: TENSOR 325 ROLE");
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
@@ -272,8 +303,28 @@ std::string json(std::string_view s) {
 // The tensor naming map of --family over an open checkpoint (the family's own classifier, never a copy of it).
 rl::family::Classifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
     using strix::profile::Name;
+    const auto stage_of_hybrid_role = [](strix::weight::hybrid_rot_lut::Role role) -> std::optional<rl::family::Stage> {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        if (role == hy::Role::head) return rl::family::Stage::head;
+        if (role == hy::Role::routed_expert) return rl::family::Stage::moe;
+        if (role == hy::Role::dense || role == hy::Role::shared_expert || role == hy::Role::drafter)
+            return rl::family::Stage::dense;
+        return std::nullopt;
+    };
     if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
     if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
+    if (family == "glm")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::glm::hybrid_rot_lut::classify(tensor).role);
+        };
+    if (family == "minimax")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::minimax::hybrid_rot_lut::kFamily.classify(tensor).role);
+        };
+    if (family == "deepseek41")
+        return [stage_of_hybrid_role](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            return stage_of_hybrid_role(strix::ds41::hybrid_rot_lut::kFamily.classify(tensor).role);
+        };
     if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
     if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
     if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
@@ -289,7 +340,7 @@ rl::family::Classifier classifier_of(const std::string& family, const wei::PackC
             if (site->site == rl::Site::head) return rl::family::Stage::head;
             return rl::routed(site->site) ? rl::family::Stage::moe : rl::family::Stage::dense;
         };
-    usage("unknown --family " + family + " (generic, hy4, inkling2-mini, ernie, qwen)");
+    usage("unknown --family " + family + " (generic, glm, minimax, deepseek41, hy4, inkling2-mini, ernie, qwen)");
 }
 
 std::vector<PlanLine> generate_plan(const Job& job, const wei::PackCheckpoint& checkpoint) {
@@ -336,6 +387,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     if (const auto status = pack.verify_identity(); !status) throw std::runtime_error(status.detail);
     if (const auto status = pack.verify_payloads(); !status) throw std::runtime_error(status.detail);
     for (const auto& e : pack.entries()) {
+        if (wei::is_rot_lut325_storage(e.storage)) {
+            rl::PackTiles tiles;
+            if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
+            continue;
+        }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
@@ -343,11 +399,12 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
-                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"weights\":%llu,"
+                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
                 json(path).c_str(), summary.identity.c_str(), summary.tag.c_str(), hex(pack.identity()).c_str(),
                 hex(pack.checkpoint()).c_str(), checkpoint ? "true" : "false", std::string(summary.first_gate).c_str(),
-                summary.lut4_entries, summary.lut6_entries, static_cast<unsigned long long>(summary.weights),
+                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries,
+                static_cast<unsigned long long>(summary.weights),
                 static_cast<unsigned long long>(summary.payload_bytes), summary.bits_per_weight());
     return 0;
 }
@@ -389,15 +446,22 @@ int build(const Args& a, const Job& job) {
     if (const auto status = wei::PackCheckpoint::open(job.weights, checkpoint); !status)
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
+    if (a.cuda)
+        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
-    for (const auto& line : plan) {
+    for (auto& line : plan) {
         wei::PackMatrixSource source;
         if (const auto status = wei::resolve_pack_matrix(checkpoint, line.tensor, source); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
+        line.weights = static_cast<std::uint64_t>(source.rows) * source.columns;
         std::uint64_t bytes = 0;
-        if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
+        if (line.bits == rl::kPairBits) {
+            if (strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(source.rows), static_cast<std::uint32_t>(source.columns), 1U}
+                    .bytes() == 0U)
+                throw std::runtime_error(line.tensor + ": a rot-lut325 matrix needs complete 64-column groups and tiles");
+        } else if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
     }
@@ -419,20 +483,45 @@ int build(const Args& a, const Job& job) {
         report << "tensor\trole\tbits\trows\tcolumns\tinput\tbits_per_weight\trel_weight_error\trel_output_error\n";
     }
 
-    const auto code = [&](PlanLine& line, const Statistics* statistics, FactorCache* cache) {
+    // A coded matrix waiting for its turn in plan order.
+    struct Coded {
+        rl::build::CodedMatrix coded;
+        wei::Digest256 source_digest{}, calibration{};
+        bool factor_reused = false;
+        double tau = 0.0, seconds = 0.0;
+    };
+    // Decodes and codes one matrix on `threads` threads. It shares nothing written but the factor cache, which only the
+    // statistics passes use (one matrix at a time), so plain matrices can be prepared on several threads at once.
+    const auto prepare = [&](const PlanLine& line, const Statistics* statistics, FactorCache* cache, unsigned threads) {
         wei::PackMatrixSource source;
         if (const auto status = wei::resolve_pack_matrix(checkpoint, line.tensor, source); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         std::vector<float> w;
-        wei::Digest256 source_digest{};
-        if (const auto status = source.decode(w, &source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
+        Coded out;
+        if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
+        if (line.bits == rl::kPairBits) {
+            const auto pair_started = Clock::now();
+            if (a.cuda) {
+                // Bitwise the CPU coder's payload (rot_lut_pack_cuda.hpp); the rows stream through the device.
+                rl::cuda_pack::PairCoderOptions options;
+                options.device = a.cuda_device;
+                rl::cuda_pack::PairCoderResult cuda_pair;
+                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair);
+                out.coded = rl::build::pair_coded_matrix(w, source.rows, source.columns, std::move(cuda_pair.payload));
+            } else {
+                out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+            }
+            out.seconds = seconds_since(pair_started);
+            return out;
+        }
         rl::build::Recipe recipe = a.recipe;
         recipe.bits = line.bits;
         recipe.iso_var = line.iso_var;
+        recipe.threads = threads;
         std::shared_ptr<const rl::calib::Factor> factor;
-        wei::Digest256 calibration{};
-        bool factor_reused = false;
-        double tau = 0.0;
+        wei::Digest256& calibration = out.calibration;
+        bool& factor_reused = out.factor_reused;
+        double& tau = out.tau;
         if (statistics) {
             const auto full = [&](const std::string& name) {
                 const auto* input = statistics->set.find(name);
@@ -478,12 +567,21 @@ int build(const Args& a, const Job& job) {
             }
         }
         const auto code_started = Clock::now();
-        auto coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
-        factor.reset();
+        out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        out.seconds = seconds_since(code_started);
+        return out;
+    };
+    // Reports and appends a prepared matrix; called on this thread, in plan order.
+    const auto commit = [&](PlanLine& line, Coded&& prepared) {
+        auto& coded = prepared.coded;
+        const bool factor_reused = prepared.factor_reused;
+        const double tau = prepared.tau;
+        rl::build::Recipe recipe = a.recipe;
+        recipe.iso_var = line.iso_var;
         ++coded_count;
-        std::fprintf(stderr, "[%zu/%zu] %s  %u-bit %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
+        std::fprintf(stderr, "[%zu/%zu] %s  %u-width %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
                      plan.size(), line.tensor.c_str(), line.bits, line.role.c_str(), coded.rows, coded.columns,
-                     coded.relative_weight_error, seconds_since(code_started), seconds_since(started));
+                     coded.relative_weight_error, prepared.seconds, seconds_since(started));
         std::printf("{\"tensor\":\"%s\",\"role\":\"%s\",\"identity\":\"%s\",\"outputs\":%zu,\"inputs\":%zu,"
                     "\"bits_per_weight\":%.4f,\"payload_bytes\":%zu,\"table\":[",
                     json(line.tensor).c_str(), line.role.c_str(), std::string(rl::identity_of(line.bits)).c_str(), coded.rows,
@@ -505,8 +603,11 @@ int build(const Args& a, const Job& job) {
             else report << '-';
             report << '\n';
         }
-        rl::build::add_matrix(writer, line.tensor, line.role, source_digest, calibration, std::move(coded));
+        rl::build::add_matrix(writer, line.tensor, line.role, prepared.source_digest, prepared.calibration, std::move(coded));
         line.done = true;
+    };
+    const auto code = [&](PlanLine& line, const Statistics* statistics, FactorCache* cache) {
+        commit(line, prepare(line, statistics, cache, a.recipe.threads));
     };
 
     if (!moment_files.empty()) {
@@ -526,11 +627,26 @@ int build(const Args& a, const Job& job) {
                 if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
         }
     }
+    // The plain matrices: up to `jobs` small ones in flight on one thread each, committed in plan order.
+    const unsigned jobs = a.jobs != 0U ? a.jobs : a.recipe.threads;
+    std::deque<std::pair<PlanLine*, std::future<Coded>>> pending;
+    const auto commit_oldest = [&] {
+        auto [line, result] = std::move(pending.front());
+        pending.pop_front();
+        commit(*line, result.get());
+    };
     for (auto& line : plan) {
         if (line.done) continue;
+        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !(a.cuda && line.bits == rl::kPairBits);
+        while (!pending.empty() && (!pooled || pending.size() >= jobs)) commit_oldest();
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
-        code(line, nullptr, nullptr);
+        if (!pooled) {
+            code(line, nullptr, nullptr);
+            continue;
+        }
+        pending.emplace_back(&line, std::async(std::launch::async, [&prepare, &line] { return prepare(line, nullptr, nullptr, 1U); }));
     }
+    while (!pending.empty()) commit_oldest();
     if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
     if (report.is_open()) {
         report.close();

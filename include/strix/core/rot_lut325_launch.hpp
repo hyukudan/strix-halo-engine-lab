@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/core/rot_lut325.hpp"
+#include "strix/numeric/declared.hpp"
 
 namespace strix::core::rot_lut325 {
 
@@ -76,6 +77,94 @@ struct Launch {
             if (overlaps(dest, image) || overlaps(dest, x) || overlaps(dest, routes.ids) ||
                 overlaps(dest, routes.coefficients)) return {};
         return overlaps(output, scratch.first(p.scratch_floats)) ? Plan{} : p;
+    }
+};
+
+// Default gated activation of the integer walk: silu(gate) * up through
+// the declared exponential, the same bits on the host and both devices.
+STRIX_NUMERIC_HD inline float swiglu(float gate, float up) {
+    return gate * numeric::declared_sigmoid(gate) * up;
+}
+
+// Integer evaluation (kIntegerIdentity). All spans refer to device memory
+// that stays live through stream completion.
+// Input stage: x [rows, columns] -> codes [rows, columns], steps [rows, columns / 64].
+struct StageA8Launch {
+    unsigned rows{}, columns{};
+    std::span<const float> x;
+    std::span<std::int8_t> codes;
+    std::span<float> steps;
+
+    [[nodiscard]] bool valid() const noexcept {
+        if (!rows || rows > 65535U || !columns || columns % kGroup) return false;
+        const auto n = std::uint64_t{rows} * columns;
+        return n <= SIZE_MAX && x.size() == n && codes.size() == n && steps.size() == n / kGroup &&
+               reinterpret_cast<std::uintptr_t>(x.data()) % alignof(float) == 0 &&
+               reinterpret_cast<std::uintptr_t>(steps.data()) % alignof(float) == 0;
+    }
+};
+
+// Pairs of one walk. Direct (count null): pair p reads expert experts[p]
+// and input row rows[p], or row p (pair_inputs), or row zero. Expert-major
+// (count set): the lists of moe_core/compact_route_plan.hpp, written on
+// the same stream before the walk. Group g holds pairs begins[g] ..
+// begins[g + 1) of expert experts[g], and rows[p] is the input row of
+// pair p unless pair_inputs. groups bounds *count and is the launch
+// extent. pairs is the number of output rows the lists can address.
+struct PairList {
+    const std::uint32_t* count{};
+    const std::uint32_t* experts{};
+    const std::uint32_t* begins{};
+    const std::uint32_t* rows{};
+    unsigned groups{}, pairs{};
+    bool pair_inputs{};
+};
+
+// One walk of one bank (matrices == 1: raw projections) or of a gate and
+// an up bank of the same shape (matrices == 2: the family's activation of
+// both). out is [pairs, shape.rows]. chunk is 1 or 4 and never changes
+// a bit: 1 when most experts hold one pair, 4 for grouped prompt rows.
+struct WalkA8Launch {
+    Shape shape;
+    std::span<const std::uint8_t> tiles[2];
+    unsigned input_rows{};
+    std::span<const std::int8_t> codes;
+    std::span<const float> steps;
+    std::span<float> out;
+    PairList pairs;
+    unsigned chunk = 1;
+
+    [[nodiscard]] bool valid(unsigned matrices) const noexcept {
+        if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4) || !matrices || matrices > 2) return false;
+        for (unsigned m = 0; m < matrices; ++m)
+            if (tiles[m].size() != shape.bytes() || reinterpret_cast<std::uintptr_t>(tiles[m].data()) % kAlignment)
+                return false;
+        const auto x = std::uint64_t{input_rows} * shape.columns;
+        const auto y = std::uint64_t{pairs.pairs} * shape.rows;
+        if (x > SIZE_MAX || y > SIZE_MAX || codes.size() != x || steps.size() != x / kGroup || out.size() != y) return false;
+        if (reinterpret_cast<std::uintptr_t>(codes.data()) % 16 || reinterpret_cast<std::uintptr_t>(steps.data()) % alignof(float) ||
+            reinterpret_cast<std::uintptr_t>(out.data()) % alignof(float)) return false;
+        if (!pairs.experts || !pairs.groups || pairs.groups > 65535U || !pairs.pairs) return false;
+        if (pairs.count ? !pairs.begins || (!pairs.rows && !pairs.pair_inputs) : pairs.groups != pairs.pairs) return false;
+        // Without a row list a pair reads its own row, or the single input row.
+        return pairs.rows || (pairs.pair_inputs ? input_rows >= pairs.pairs : input_rows == 1);
+    }
+};
+
+// Ordered fold of a row's top_k pairs: out[r] = sum over k in slot order of
+// coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA. inverse
+// maps (r, k) to its pair (the expert-major lists); null means r * top_k + k.
+struct CombineLaunch {
+    unsigned rows{}, top_k{}, width{};
+    std::span<const float> projected, coefficients;
+    const std::uint32_t* inverse{};
+    std::span<float> out;
+
+    [[nodiscard]] bool valid() const noexcept {
+        if (!rows || rows > 65535U || !top_k || !width) return false;
+        const auto pairs = std::uint64_t{rows} * top_k;
+        return pairs * width <= SIZE_MAX && projected.size() == pairs * width && coefficients.size() == pairs &&
+               out.size() == std::uint64_t{rows} * width;
     }
 };
 

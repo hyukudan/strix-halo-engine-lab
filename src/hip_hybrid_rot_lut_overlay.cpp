@@ -26,7 +26,8 @@ HybridDevice::HybridDevice(HybridDevice&& other) noexcept
     : matrices_(std::move(other.matrices_)), codes_(std::exchange(other.codes_, nullptr)),
       scales_(std::exchange(other.scales_, nullptr)), fp16_(std::exchange(other.fp16_, nullptr)),
       max_rows_(std::exchange(other.max_rows_, 0U)), width_(std::exchange(other.width_, 0U)),
-      bytes_(std::exchange(other.bytes_, 0U)), tag_(std::move(other.tag_)), regime_(std::move(other.regime_)),
+      bytes_(std::exchange(other.bytes_, 0U)), trimmed_(std::exchange(other.trimmed_, 0U)), tag_(std::move(other.tag_)),
+      regime_(std::move(other.regime_)),
       wide_(other.wide_) {
     other.matrices_.clear();
 }
@@ -42,6 +43,7 @@ HybridDevice& HybridDevice::operator=(HybridDevice&& other) noexcept {
         max_rows_ = std::exchange(other.max_rows_, 0U);
         width_ = std::exchange(other.width_, 0U);
         bytes_ = std::exchange(other.bytes_, 0U);
+        trimmed_ = std::exchange(other.trimmed_, 0U);
         tag_ = std::move(other.tag_);
         regime_ = std::move(other.regime_);
         wide_ = other.wide_;
@@ -57,11 +59,11 @@ void HybridDevice::release() noexcept {
     scales_ = nullptr;
     fp16_ = nullptr;
     matrices_.clear();
-    bytes_ = 0U;
+    bytes_ = trimmed_ = 0U;
     max_rows_ = width_ = 0U;
 }
 
-HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, std::ostream& log) {
+HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, std::ostream& log, hy::RowWindow head_rows) {
     HybridDevice out;
     if (!overlay.on() || max_rows == 0U) return out;
     const auto decline = [&](profile::DeclineOrigin origin, std::string reason) {
@@ -73,11 +75,23 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
         return decline(profile::DeclineOrigin::backend, "the device has no rot-lut tensor schedule: " + std::string(refusal));
     try {
         for (const auto& site : overlay.sites()) {
-            if (!site.bound) continue;
+            // A routed (rot-lut325) site is the family's bank, assembled and launched by its routed site, not a matrix here.
+            if (!site.bound || site.role == hy::Role::routed_expert) continue;
             weight::rot_lut::PackMatrix host;
             if (const auto status = overlay.bind(site, host); !status)
                 return decline(profile::DeclineOrigin::load, site.tensor + ": " + status.detail);
-            Matrix matrix{site.tensor, site.role, site.family_role == hy::Role::head, DeviceMatrix::upload(host)};
+            const bool head = site.family_role == hy::Role::head;
+            if (head && !head_rows.whole() && !hy::inside(head_rows, host.rows))
+                return decline(profile::DeclineOrigin::load,
+                               site.tensor + ": head window [" + std::to_string(head_rows.first) + ", +" +
+                                   std::to_string(head_rows.count) + ") is outside the pack's " + std::to_string(host.rows) + " rows");
+            // A head window uploads this rank's rows only; every other site (and a whole head) is uploaded as stored.
+            const bool window = head && !head_rows.whole();
+            Matrix matrix{site.tensor, site.role, head,
+                          window ? DeviceMatrix::upload_rows(host, head_rows.first, head_rows.count) : DeviceMatrix::upload(host),
+                          window ? head_rows.first : 0U, host.rows};
+            if (window)
+                out.trimmed_ += weight::rot_lut::resident_bytes(host.bits, host.columns, host.rows) - matrix.device.device_bytes();
             out.bytes_ += matrix.device.device_bytes();
             out.width_ = std::max(out.width_, site.columns);
             out.matrices_.push_back(std::move(matrix));
@@ -107,9 +121,9 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
 }
 
 HybridDevice HybridDevice::open(const hy::Family& family, const hy::Request& request, std::string_view regime,
-                                unsigned max_rows, std::ostream& log) {
+                                unsigned max_rows, std::ostream& log, hy::RowWindow head_rows) {
     if (!request.on()) return {};
-    return load(hy::Overlay::open(family, request, regime, log), max_rows, log);
+    return load(hy::Overlay::open(family, request, regime, log), max_rows, log, head_rows);
 }
 
 HybridDevice::HeadWindow HybridDevice::head_window(std::uint64_t vocab, std::uint64_t hidden, std::uint64_t first,
@@ -122,12 +136,16 @@ HybridDevice::HeadWindow HybridDevice::head_window(std::uint64_t vocab, std::uin
             hy::decline_of("head@" + tag_, profile::DeclineOrigin::load, regime_, m->tensor + ": " + std::move(reason)), log));
         return HeadWindow{};
     };
-    if (whole.rows != vocab || whole.columns != hidden)
-        return decline("pack shape " + std::to_string(whole.rows) + " x " + std::to_string(whole.columns) +
+    if (m->whole_rows != vocab || whole.columns != hidden)
+        return decline("pack shape " + std::to_string(m->whole_rows) + " x " + std::to_string(whole.columns) +
                        " is not the loaded model's " + std::to_string(vocab) + " x " + std::to_string(hidden));
     if (count == 0U || first > vocab || count > vocab - first)
         return decline("vocabulary slice [" + std::to_string(first) + ", +" + std::to_string(count) + ") is outside the head");
-    return {whole.window(static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(count)), m->role};
+    // `whole` holds entry rows [first_row, first_row + whole.rows): a slice must lie inside the resident window.
+    if (first < m->first_row || first - m->first_row > whole.rows || count > whole.rows - (first - m->first_row))
+        return decline("vocabulary slice [" + std::to_string(first) + ", +" + std::to_string(count) +
+                       ") is outside the resident head rows [" + std::to_string(m->first_row) + ", +" + std::to_string(whole.rows) + ")");
+    return {whole.window(static_cast<std::uint32_t>(first - m->first_row), static_cast<std::uint32_t>(count)), m->role};
 }
 
 const HybridDevice::Matrix* HybridDevice::matrix(std::string_view tensor) const noexcept {

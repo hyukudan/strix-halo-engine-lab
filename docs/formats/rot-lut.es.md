@@ -327,6 +327,13 @@ JSON por matriz y otra final para el pack. Las líneas de cada matriz incluyen `
 `payload_bytes`, la `table` ajustada y `relative_weight_error` (`Σ|q−w|² / Σ|w|²` en la base rotada). La línea del
 pack es la misma que la de [inspección](#3-inspeccionar-y-verificar).
 
+`--threads N` (por defecto, los hilos del hardware) es el trabajo de una matriz. `--jobs N` (por defecto, `--threads`)
+codifica a la vez hasta N matrices simples (sin `INPUT`) de como máximo 16 Mi pesos, un hilo cada una: un checkpoint
+con muchas matrices pequeñas, como las entradas `BANK#EXPERT` de los bancos enrutados, mantiene ocupados todos los
+hilos en lugar de arrancar un equipo de hilos por matriz. Una matriz mayor espera a esas y se codifica sola con
+`--threads`. Las entradas, las líneas JSON y las filas del informe conservan el orden del plan, y los bytes del pack
+son los mismos para cualquier valor de `--threads` y `--jobs`. `--jobs 1` codifica una matriz cada vez.
+
 ### 2b. Construir un pack calibrado
 
 1. Captura las entradas de las matrices del plan y escribe ficheros de momentos de disposición completa

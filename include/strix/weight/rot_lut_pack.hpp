@@ -23,7 +23,16 @@
 // a whole-file digest), bound to the checkpoint it was coded from, and requires every entry to be a rot-lut matrix
 // with the coder label of its storage. LowbitPack::open (the loader the engines use for their existing storages)
 // refuses such a pack, so nothing consumes it unless a binding asks for this loader.
+//
+// rot-lut325 entries. A third width, written 325 wherever a width is a number (plan lines, receipts): storage
+// strix.rot_lut325_h64@1, coder label rot-lut325-h64-pair-v1, no tensor header, and the payload is the tiles of one
+// [rows, columns] matrix (strix/core/rot_lut325.hpp, 832 B per 2048 weights, 3.25 bit per weight all-in; the file
+// offset is 4096-aligned, so the tiles are 64-byte aligned in a mapping). It is the form of routed expert banks: one
+// entry per expert matrix, and a consumer assembles its resident bank from one core::rot_lut325::window per expert
+// (a tensor-parallel rank keeps its output rows or its input groups). bind_matrix refuses such an entry (it has no row
+// scales); bind_tiles is its loader. A pack with a 3.25-bit entry has first gate "turbo".
 // Home: shared (backend-neutral loading).
+#include "strix/core/rot_lut325.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 
@@ -37,13 +46,34 @@
 
 namespace strix::weight::rot_lut {
 
+inline constexpr unsigned kPairBits = 325U;  // the width word of a rot-lut325 entry (3.25 bit per weight)
 [[nodiscard]] constexpr FormatId storage_of(unsigned bits) noexcept {
-    return bits == 4U ? kRotLut4G32WeightStorage : bits == 6U ? kRotLut6G32WeightStorage : FormatId{{}, 0};
+    return bits == 4U ? kRotLut4G32WeightStorage : bits == 6U ? kRotLut6G32WeightStorage
+         : bits == kPairBits ? kRotLut325WeightStorage : FormatId{{}, 0};
 }
 [[nodiscard]] constexpr std::string_view identity_of(unsigned bits) noexcept {
-    return bits == 4U ? kLut4Identity : bits == 6U ? kLut6Identity : std::string_view{};
+    return bits == 4U ? kLut4Identity : bits == 6U ? kLut6Identity
+         : bits == kPairBits ? core::rot_lut325::kIdentity : std::string_view{};
+}
+// The width word of a storage: 4, 6, kPairBits, or 0 for a storage this loader does not read.
+[[nodiscard]] inline unsigned width_of(FormatId storage) noexcept {
+    return is_rot_lut325_storage(storage) ? kPairBits : rot_lut_bits(storage);
 }
 inline constexpr std::string_view kMixedIdentity = "rot-lut4+6-g32-v1";
+// A pack that also holds 3.25-bit entries: this prefix, then the identity of its G32 entries.
+inline constexpr std::string_view kPairMixedPrefix = "rot-lut325+";
+
+// Device bytes of `rows` rows of a `bits`-bit entry of `columns` inputs as a device matrix holds them (the HIP
+// DeviceMatrix of strix/hip_rot_lut_launcher.hpp): the payload as stored (rows x FP32 row scales, then the rows'
+// tiles), then the FP16 table (kTiers << bits halves) at the next 64-byte boundary. Zero for a width the format does
+// not have. One rule for a whole entry and for a row window of it (a rank's vocabulary slice), so a receipt can state
+// the bytes a load keeps and the bytes a window leaves on the host.
+[[nodiscard]] constexpr std::uint64_t resident_bytes(unsigned bits, std::uint64_t columns, std::uint64_t rows) noexcept {
+    if (bits != 4U && bits != 6U) return 0U;
+    const std::uint64_t row_bytes = bits == 4U ? Lut4Storage::row_bytes(columns) : Lut6Storage::row_bytes(columns);
+    const std::uint64_t payload = rows * 4U + rows * row_bytes;
+    return (payload + 63U) / 64U * 64U + (std::uint64_t{kTiers} << bits) * 2U;
+}
 
 // The header and payload bytes of an entry.
 struct EncodedMatrix {
@@ -103,11 +133,24 @@ struct PackMatrix {
 [[nodiscard]] Status bind_matrix(const LowbitPack& pack, std::string_view tensor, const PackMatrixSource& source,
                                  PackMatrix& out);
 
+// One admitted rot-lut325 matrix of an open pack: the tiles of a [rows, columns] matrix (one expert), 64-byte aligned
+// in `mapping`. Every tile is checked against the shape (magic and dimension tags, finite positive scales).
+struct PackTiles {
+    std::string tensor, role;
+    core::rot_lut325::Shape shape{};
+    MappedBytes mapping;
+    std::span<const std::uint8_t> tiles;
+    Digest256 source{}, payload{};
+    [[nodiscard]] core::rot_lut325::View view() const { return core::rot_lut325::View::open(tiles); }
+};
+// Checks one rot-lut325 entry and maps it. No entry for the tensor, or an entry of another storage, is Error::malformed.
+[[nodiscard]] Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& out);
+
 struct PackSummary {
-    std::string identity;      // rot-lut6-g32-v1 | rot-lut4-g32-v1 | rot-lut4+6-g32-v1
+    std::string identity;      // rot-lut6-g32-v1 | rot-lut4-g32-v1 | rot-lut4+6-g32-v1 | rot-lut325-h64-pair-v1 | rot-lut325+...
     std::string tag;           // identity '@' first 16 hex digits of the pack content identity
     std::string_view first_gate;  // "fast" for a pack of 6-bit entries only, "turbo" otherwise: the gate to run first
-    std::size_t lut4_entries = 0, lut6_entries = 0;
+    std::size_t lut4_entries = 0, lut6_entries = 0, lut325_entries = 0;
     std::uint64_t weights = 0, payload_bytes = 0;
     [[nodiscard]] double bits_per_weight() const noexcept {
         return weights ? static_cast<double>(payload_bytes) * 8.0 / static_cast<double>(weights) : 0.0;

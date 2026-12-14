@@ -3,8 +3,9 @@
 Status: opt-in candidate arm. Host contract and its tests pass; every touched HIP unit compiles. No device run, no
 quality gate and no timing exist yet, so no profile column names it and nothing is on by default.
 
-The large routed MoE families keep their routed expert banks on the storage they load them in. The overlay replaces
-only the resident form of non-routed matrices with entries of a checked rot-lut pack
+The large routed MoE families keep their routed expert banks on the storage they load them in by default. The overlay
+replaces the resident form of non-routed matrices and, under its own switch, of the routed banks
+([routed replacement](#routed-replacement)) with entries of a checked rot-lut pack
 (`rot-lut4-g32-v1` / `rot-lut6-g32-v1`, [pack loader](../../include/strix/weight/rot_lut_pack.hpp)).
 
 | Pack role | Matrices | In the overlay |
@@ -13,7 +14,7 @@ only the resident form of non-routed matrices with entries of a checked rot-lut 
 | `dense` | attention projections, dense FFN layers | yes |
 | `shared-expert` | the always-on expert of a MoE layer | yes |
 | `drafter` | a matrix read by draft passes only | yes, the target verifies every draft |
-| `expert` / `routed-expert` | routed expert banks | never: the pack is refused as a whole |
+| `expert` / `routed-expert` | routed expert banks | only as rot-lut325 entries, when selected, in a family with a routed launch site ([routed replacement](#routed-replacement)); otherwise the pack is refused as a whole |
 
 Home: [contract](../../include/strix/weight/hybrid_rot_lut_overlay.hpp) (backend neutral) and
 [device half](../../include/strix/hip_hybrid_rot_lut_overlay.hpp) (HIP launches of the shared rot-lut launcher; no
@@ -29,6 +30,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325` | `rot-lut325`: bind the pack's routed-expert rot-lut325 entries in place of the family's routed banks (a family with a routed launch site only; first gate TURBO). Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
 | `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |
@@ -65,11 +67,31 @@ Decode and verify always use the integer evaluation, so a verify window reproduc
 | Family | Naming map | Launch site today |
 |---|---|---|
 | DeepSeek-V4.1 | [ds41_hybrid_rot_lut.hpp](../../include/strix/ds41_hybrid_rot_lut.hpp) | head, in the device forward (one rank and the pair) and in the serving batch forward (one lane and a cohort) |
-| GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes |
+| GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes; routed expert banks of completely coded layers |
 | MiniMax-M3.1 | [mm_hybrid_rot_lut.hpp](../../src/minimax/engine/mm_hybrid_rot_lut.hpp) | head, target tiles, draft logits and prefill logits |
 
 Each rank launches its vocabulary slice as a row window of the one resident head. The dense and shared-expert roles
 are admitted by the contract and stay on their incumbent storage until their sites bind the shared launch.
+
+### Residency: replace, never add
+
+A bound matrix whose label serves every pass of its site (`head`, `dense`, `shared-expert`) supersedes the
+incumbent matrix it covers (`supersedes`, `keeps_incumbent`). The family does not keep both. It either skips the
+incumbent at plan time, or releases it once the overlay matrix is resident and its window is verified. A matrix
+labelled `drafter` serves draft passes only, so its incumbent stays for the target passes. A tensor-parallel family
+passes its rank's rows of the head (`RowWindow`, `even_rows`) to `HybridDevice::open`. Only those rows are then
+uploaded, in the layout `rot_lut::resident_bytes` states, and `head_window` serves slices inside them. A launch on
+the window reads the same bytes as the same launch on that window of a whole upload, and
+`strix-hip-hybrid-rot-lut-window-tests` compares the two bit for bit. `Residency` is the load receipt:
+`replaced_base_bytes`, `overlay_bytes`, `net_saved_bytes` (against the run without the overlay),
+`saved_vs_additive_bytes`, and `double_resident_bytes`, a superseded incumbent left resident. The receipt counts
+that last case as a defect.
+
+GLM-5.3 binds both rules. Each rank uploads its vocabulary rows `[vocab0, +vocab_n)` of the pack head, which is the
+trellis head's own out-slice. A head labelled `head` then releases the prepared trellis head (`Lib::release_prepared`).
+The load line prints `hybrid_rot_lut residency ...`. DeepSeek-V4.1 and MiniMax-M3.1 still upload the whole head
+and keep their incumbent heads. Adopting the window and the release there is a per-family binding of the same
+calls.
 
 The DeepSeek-V4.1 rank command line and the HTTP server open the overlay through the same call
 (`HybridDevice::open`, `head_window`) and launch the head through the same one (`HybridDevice::launch`, decode
@@ -87,6 +109,55 @@ that exchange. The MiniMax-M3.1 sites are in the same position: its output proje
 columns and publishes into the exchange, and its shared expert runs as a bank of the expert kernels. None of
 these is a row window of one matrix, so binding them is a trait of those kernel families and their exchange
 plans. The head is the one site of these forwards that already is a single matrix to FP32 scores.
+
+## Routed replacement
+
+`STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325` binds the routed-expert
+entries of the pack in place of the family's routed banks. It is off
+by default. Off, an admitted pack's routed entries stay unbound and
+the routed banks are untouched.
+
+- **Entries.** One [rot-lut325](rot-lut325.md#pack-entries) entry per
+  expert matrix, labelled `routed-expert` (or `expert`), of the
+  checkpoint shape. A routed matrix in another width or under another
+  label refuses the pack. So does a rot-lut325 entry for a matrix
+  that is not routed.
+- **Tier.** A pack with a 3.25-bit entry has first gate TURBO. EXACT
+  needs the explicit opt-in arm. A baseline run refuses it.
+- **Plan-time skip.** `keeps_incumbent` is false for a bound routed
+  site. The family skips the incumbent bank in its memory plan and in
+  its load, so the incumbent bytes are never allocated. The residency
+  receipt counts a replaced layer whose incumbent matrix is resident
+  as `double_resident_bytes` and the load stops.
+- **Evaluation.** The family's routed launch on the shared integer
+  walk (`rot-lut325-h64-pair-a8g64-v1`), for every pass.
+
+GLM-5.3 is the first family with a routed launch site
+(`src/glm/load/glm_hybrid_rot_lut.hpp`,
+`src/glm/engine/glm_rot_lut325_moe.hip`).
+
+- A MoE layer is replaced when the pack codes all 288 x 3 routed
+  matrices of that layer. A layer coded in part, and the MTP layer,
+  keep their EXL3 routed slices, each with one decline record.
+- A rank holds its window of every expert: the rank's output rows of
+  gate and up, the rank's input groups of down. One allocation per
+  layer, 1,472,200,704 bytes per rank at world 2.
+- Decode and verify rows run one input stage per row, the gated walk
+  with the R15 activation, the activation stage, the down walk and the
+  R16 combine. The shared expert stays on its EXL3 arithmetic.
+- Prefill rows of a replaced layer take the same seam in blocks of
+  8 rows. The planned prefill MoE of the other layers is unchanged.
+- The seam does not publish the partial from a kernel, so the pair
+  exchange carries it for every layer of such a run.
+- Both ranks must replace the same layers from the same pack. The
+  rank policy handshake refuses a mismatch.
+- The fast_i4 model format, the 4-bit integer prefill and the
+  reference MoE seam are refused together with the switch.
+
+The run identity is `glm-routed-rot-lut325-a8g64-v1`. It has no gate
+receipt yet: device parity of the walk, the FAST / TURBO gate against
+the EXL3 path and complete-workload receipts are owed before any
+default.
 
 ## Qualification still owed
 

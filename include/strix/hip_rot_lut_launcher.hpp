@@ -84,6 +84,11 @@ public:
     // Uploads an admitted pack entry (synchronous copies). Throws std::runtime_error on a HIP failure and
     // std::invalid_argument on a matrix the format does not admit.
     [[nodiscard]] static DeviceMatrix upload(const weight::rot_lut::PackMatrix& matrix);
+    // Uploads rows [first, first + count) of an admitted pack entry only, in the same layout as a matrix of `count`
+    // rows (device_bytes() == weight::rot_lut::resident_bytes(bits, columns, count)): row r of the view holds the
+    // bytes of row first + r of the entry, so a launch on it reads exactly what the same launch on
+    // upload(matrix).view().window(first, count) reads. Throws std::invalid_argument for a window outside the entry.
+    [[nodiscard]] static DeviceMatrix upload_rows(const weight::rot_lut::PackMatrix& matrix, std::uint32_t first, std::uint32_t count);
     [[nodiscard]] const MatrixView& view() const noexcept { return view_; }
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
 

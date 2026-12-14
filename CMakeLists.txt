@@ -122,6 +122,7 @@ option(STRIX_FAMILY_QWEN35 "Build the qwen35 (Qwen3.8-27B dense) model family mo
 option(STRIX_FAMILY_QWEN35_HIP "Build the qwen35 dense (Qwen3.8-27B) HIP decode app" OFF)
 option(STRIX_FAMILY_MINIMAX "Build the minimax-m3 model family modules, apps and tests" ON)
 option(STRIX_ENABLE_CUDA_DS41 "Build the deepseek41 CUDA backend (sm_120 / sm_89 / sm_86) and its tests" OFF)
+option(STRIX_ENABLE_CUDA "Build optional CUDA accelerators for host tools" OFF)
 option(STRIX_ENABLE_CUDA_TRELLIS "Build experimental compressed-weight CUDA linear kernels and probes" OFF)
 option(STRIX_DS41_TAP_CAPTURE "Build the host-forward capture tool of the deepseek41 CUDA checks (host only)" OFF)
 # Minimal configure for the deepseek41 CUDA backend alone (used for the native Windows build): the host
@@ -141,6 +142,17 @@ if(STRIX_CUDA_DS41_ONLY)
             $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor> $<$<COMPILE_LANGUAGE:CXX>:/permissive->
             $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
         add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()
+# Optional CUDA accelerators of host tools (the rot-lut325 pack coder). enable_language and find_package are
+# idempotent, so a re-configure (CMAKE_CUDA_COMPILER already cached) still defines CUDA::cudart.
+if(STRIX_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+        set(CMAKE_CUDA_ARCHITECTURES "120a;89;86")
+    endif()
+    enable_language(CUDA)
+    if(NOT TARGET CUDA::cudart)
+        find_package(CUDAToolkit REQUIRED)
     endif()
 endif()
 if(STRIX_ENABLE_CUDA_TRELLIS AND (NOT STRIX_ENABLE_CUDA_DS41 OR NOT STRIX_FAMILY_DEEPSEEK41))
@@ -628,10 +640,40 @@ add_executable(strix-bf16-rot-lut-pack tools/bf16_rot_lut_pack.cpp)
 target_link_libraries(strix-bf16-rot-lut-pack PRIVATE strix-weight Threads::Threads)
 target_include_directories(strix-bf16-rot-lut-pack PRIVATE src include)
 strix_target_warnings(strix-bf16-rot-lut-pack)
+# Optional CUDA accelerator of the rot-lut325 plain coder (strix/weight/rot_lut_pack_cuda.hpp): bitwise the CPU
+# coder's payload. Without STRIX_ENABLE_CUDA the library is host only and reports compiled() == false.
+add_library(strix_rot_lut_pack_cuda STATIC src/weight/rot_lut_pack_cuda.cpp)
+target_link_libraries(strix_rot_lut_pack_cuda PRIVATE strix-weight)
+target_include_directories(strix_rot_lut_pack_cuda PUBLIC include PRIVATE src)
+target_compile_features(strix_rot_lut_pack_cuda PUBLIC cxx_std_20)
+# Host warnings only on the C++ sources (nvcc does not take the host compiler's flags directly).
+if(MSVC)
+    set(_strix_rlp_warn /W4)
+    if(STRIX_WARNINGS_AS_ERRORS)
+        list(APPEND _strix_rlp_warn /WX)
+    endif()
+else()
+    set(_strix_rlp_warn -Wall -Wextra -Wpedantic -Wconversion -Wshadow -ffp-contract=off)
+    if(STRIX_WARNINGS_AS_ERRORS)
+        list(APPEND _strix_rlp_warn -Werror)
+    endif()
+endif()
+target_compile_options(strix_rot_lut_pack_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_strix_rlp_warn}>")
+if(STRIX_ENABLE_CUDA)
+    target_sources(strix_rot_lut_pack_cuda PRIVATE src/cuda/core/rot_lut325_coder.cu)
+    target_compile_definitions(strix_rot_lut_pack_cuda PRIVATE STRIX_ROT_LUT_PACK_CUDA_ENABLED=1)
+    target_link_libraries(strix_rot_lut_pack_cuda PRIVATE CUDA::cudart)
+    # No contraction: the FP64 scale search must round exactly as the host coder does.
+    target_compile_options(strix_rot_lut_pack_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+    if(STRIX_WARNINGS_AS_ERRORS)
+        target_compile_options(strix_rot_lut_pack_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--Werror=all-warnings>)
+    endif()
+    set_target_properties(strix_rot_lut_pack_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+endif()
 # Matrices of a checkpoint (+ optional input moments) -> one checked pack of rot-lut4-g32-v1 / rot-lut6-g32-v1 entries.
 add_executable(strix-rot-lut-pack-build tools/rot_lut_pack_build.cpp)
 # --family binds each family's own tensor naming map (ERNIE's reads its checkpoint schema inventory).
-target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight Threads::Threads)
+target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight strix_rot_lut_pack_cuda Threads::Threads)
 target_include_directories(strix-rot-lut-pack-build PRIVATE src include)
 strix_target_warnings(strix-rot-lut-pack-build)
 # Coder timing on synthetic rows (factor + coding seconds, image hash): no model, no device.
@@ -671,6 +713,18 @@ else()
     target_compile_options(strix-bf16-rot-lut-pack PRIVATE -ffp-contract=off)
     target_compile_options(strix-rot-lut-pack-build PRIVATE -ffp-contract=off)
     target_compile_options(strix-rot-lut-calib-bench PRIVATE -ffp-contract=off)
+endif()
+if(BUILD_TESTING AND STRIX_ENABLE_CUDA)
+    # Host C++ only: links the coder library and cudart. --bench prints CPU vs device coder timings.
+    add_executable(strix-cuda-rot-lut-pack-coder-tests tests/cuda_core/rot_lut_pack_coder_tests.cpp)
+    target_link_libraries(strix-cuda-rot-lut-pack-coder-tests PRIVATE strix_rot_lut_pack_cuda strix-weight CUDA::cudart Threads::Threads)
+    target_include_directories(strix-cuda-rot-lut-pack-coder-tests PRIVATE include src)
+    strix_target_warnings(strix-cuda-rot-lut-pack-coder-tests)
+    if(NOT MSVC)
+        target_compile_options(strix-cuda-rot-lut-pack-coder-tests PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME strix-cuda-rot-lut-pack-coder-tests COMMAND strix-cuda-rot-lut-pack-coder-tests)
+    set_tests_properties(strix-cuda-rot-lut-pack-coder-tests PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(BUILD_TESTING)
     add_executable(weight_resident_slices_tests tests/weight_resident_slices_tests.cpp)
@@ -6057,6 +6111,17 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-rot-lut325-tests)
         add_test(NAME strix-hip-rot-lut325-tests COMMAND strix-hip-rot-lut325-tests)
         set_tests_properties(strix-hip-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+        # Integer routed-expert walk (rot-lut325-h64-pair-a8g64-v1): device bits against the host statement, and with
+        # --bench the no-model timing of one routed block at a serving shape.
+        add_executable(strix-hip-rot-lut325-moe-tests tests/hip_rot_lut325_moe_tests.hip)
+        set_target_properties(strix-hip-rot-lut325-moe-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut325-moe-tests PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+        target_link_libraries(strix-hip-rot-lut325-moe-tests PRIVATE strix_hip_rot_lut)
+        target_compile_options(strix-hip-rot-lut325-moe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
+        strix_target_warnings(strix-hip-rot-lut325-moe-tests)
+        add_test(NAME strix-hip-rot-lut325-moe-tests COMMAND strix-hip-rot-lut325-moe-tests)
+        set_tests_properties(strix-hip-rot-lut325-moe-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
     endif()
     # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
     add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)
@@ -6192,6 +6257,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         set_source_files_properties(tests/rot_lut_family_fixture.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
         target_link_libraries(strix-hip-rot-lut-family-tests PRIVATE strix_hip_rot_lut Threads::Threads)
         strix_target_warnings(strix-hip-rot-lut-family-tests)
+        # Hybrid overlay head window (GPU): a TP rank's vocabulary rows only, bit for bit the whole-head load's window.
+        add_executable(strix-hip-hybrid-rot-lut-window-tests tests/hip_hybrid_rot_lut_window_tests.hip tests/rot_lut_family_fixture.cpp)
+        set_target_properties(strix-hip-hybrid-rot-lut-window-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-hybrid-rot-lut-window-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
+        set_source_files_properties(tests/hip_hybrid_rot_lut_window_tests.hip PROPERTIES COMPILE_OPTIONS
+            "-O3;${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
+        target_link_libraries(strix-hip-hybrid-rot-lut-window-tests PRIVATE strix_hip_rot_lut Threads::Threads)
+        strix_target_warnings(strix-hip-hybrid-rot-lut-window-tests)
         # Lossless banded BF16 rows (bf16_band128) against plain BF16 through the same tight-row sweep: bits + GB/s (GPU).
         add_executable(strix-hip-bf16-band-rows-fixture tests/hip_bf16_band_rows_fixture.hip)
         set_target_properties(strix-hip-bf16-band-rows-fixture PROPERTIES
@@ -10706,6 +10780,7 @@ if(STRIX_FAMILY_GLM5)
                 src/glm/engine/engine.hip src/glm/engine/engine_decode.hip
                 src/glm/engine/engine_prefill.hip src/glm/engine/engine_verify.hip
                 src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
+                src/glm/engine/glm_rot_lut325_moe.hip
                 src/glm/engine/glm_kvshard.hip
                 src/glm/engine/glm_pack.cpp src/glm/engine/glm_mem.cpp
                 src/glm/xfer/glm_xfer.hip src/glm/xfer/glm_xfer_exchange.hip src/glm/xfer/glm_post_exchange.hip

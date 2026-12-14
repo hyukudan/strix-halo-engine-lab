@@ -37,4 +37,9 @@ struct Fixture {
 // layer.0.bank.weight#0 / #1 (16 x 256 each). Throws std::runtime_error when the pack cannot be written.
 [[nodiscard]] Fixture write_fixture_pack(const std::string& path);
 
+// Writes a checked pack of one `bits`-bit matrix `tensor` (rows x columns, pack label `role`) bound to a fixed
+// checkpoint digest, which it returns (the hybrid overlay window fixture: a vocabulary head under a family's name).
+[[nodiscard]] weight::Digest256 write_single_pack(const std::string& path, const std::string& tensor, const std::string& role,
+                                                  unsigned bits, std::size_t rows, std::size_t columns);
+
 }  // namespace strix::test::rot_lut_family

@@ -328,6 +328,13 @@ the pack. The per-matrix lines include `identity`, `bits_per_weight`, `payload_b
 `relative_weight_error` (`Σ|q−w|² / Σ|w|²` in the rotated basis). The pack line is the same as the
 [inspect](#3-inspect-and-verify) line.
 
+`--threads N` (default: the hardware threads) is the work of one matrix. `--jobs N` (default: `--threads`) codes up
+to N plain matrices (no `INPUT`) of at most 16 Mi weights at once, one thread each: a checkpoint of many small
+matrices, such as the `BANK#EXPERT` entries of routed banks, keeps every thread busy instead of starting a thread team
+per matrix. A larger matrix waits for those and runs alone on `--threads`. Entries, JSON lines and report rows keep the
+plan order, and the pack bytes are the same for every `--threads` and `--jobs` value. `--jobs 1` codes one matrix at a
+time.
+
 ### 2b. Build a calibrated pack
 
 1. Capture the inputs of the planned matrices and write full-layout moment files

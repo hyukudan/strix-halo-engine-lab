@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -460,6 +461,96 @@ void routed() {
         }
     }
 }
+// The integer evaluation: host staging, the level table and the window copy.
+void integer() {
+    check(rl::kIntegerIdentity != rl::kIdentity, "integer evaluation shares the FP32 identity");
+    for (unsigned l : {1U, 2U, 4U, 8U, 16U, 32U}) {
+        const rl::Shape s{(32 / l) * 2, 64 * l * 3, 3};
+        const auto source = samples(s.weights(), 40 + l, true);
+        const auto image = rl::pack(s, source);
+        const auto view = rl::View::open(rl::bytes(image));
+        Floats w(s.weights());
+        view.unpack(w);
+        const unsigned r = 5, groups = s.columns / rl::kGroup;
+        auto x = samples(r * s.columns, 77 + l, false);
+        std::fill_n(x.begin() + s.columns, rl::kGroup, 0.F);  // an all-zero group
+        std::vector<std::int8_t> codes(x.size());
+        Floats steps(r * groups), out(r * s.rows), exact(r * s.rows), one(s.rows);
+        rl::stage_a8(x, s.columns, codes, steps);
+        check(steps[groups] == 0.F, "zero group step");
+        for (unsigned k = 0; k < rl::kGroup; ++k) check(codes[s.columns + k] == 0, "zero group code");
+        for (unsigned g = 0; g < r * groups; ++g) {
+            int peak = 0;
+            for (unsigned k = 0; k < rl::kGroup; ++k) peak = std::max(peak, std::abs(int{codes[g * rl::kGroup + k]}));
+            check(g == groups ? peak == 0 : peak == 127, "group peak code");
+            check(steps[g] >= 0.F && std::isfinite(steps[g]), "group step");
+        }
+        for (unsigned e = 0; e < s.experts; ++e) {
+            rl::gemv_a8(view, codes, steps, r, out, e);
+            for (unsigned i = 0; i < r; ++i) {
+                const auto row = std::span(x).subspan(i * s.columns, s.columns);
+                rl::gemv(view, row, 1, std::span(exact).subspan(i * s.rows, s.rows), e);
+                rl::gemv_a8(view, std::span(codes).subspan(i * s.columns, s.columns),
+                            std::span(steps).subspan(i * groups, groups), 1, one, e);
+                for (unsigned n = 0; n < s.rows; ++n) {
+                    double mag = 0;
+                    for (unsigned k = 0; k < s.columns; ++k)
+                        mag += std::abs(double{w[(std::size_t{e} * s.rows + n) * s.columns + k]});
+                    double peak = 0;
+                    for (float v : row) peak = std::max(peak, std::abs(double{v}));
+                    check(out[i * s.rows + n] == one[n], "integer rows depend on the batch");
+                    // Half a step per input, against the largest rotated input (at most 8 peaks).
+                    check(std::abs(double{one[n]} - exact[i * s.rows + n]) <= 8 * peak / 254 * mag + 1e-10,
+                          "integer evaluation outside its rounding bound");
+                }
+            }
+        }
+        // Level bytes are the unpacked weights of a unit scale.
+        const auto group = view.group(0, 0, 0);
+        std::array<std::int8_t, rl::kGroup> level{};
+        rl::levels(group, level);
+        bool nonzero = false;
+        for (auto v : level) {
+            check(v != std::int8_t{-128}, "level range");
+            nonzero |= v != 0;
+        }
+        check(nonzero, "empty level table");
+
+        // One expert, a row band and a group band. Values are those of the source.
+        const unsigned p = 32 / l;
+        for (unsigned first_group : {0U, l})
+            for (unsigned first_row : {0U, p}) {
+                const unsigned lanes = std::gcd(l, 32U);
+                const rl::Shape bank{p, 64 * l, 1};
+                check(bank.lanes() == lanes, "window lane count");
+                check(rl::window_fits(s, 2, first_row, p, first_group, l), "valid window refused");
+                std::vector<std::uint8_t> bytes(bank.bytes());
+                rl::window(view, 2, first_row, p, first_group, l, bank, bytes);
+                const auto part = rl::View::open(bytes);
+                Floats pw(bank.weights());
+                part.unpack(pw);
+                for (unsigned n = 0; n < p; ++n)
+                    for (unsigned k = 0; k < bank.columns; ++k)
+                        check(std::bit_cast<std::uint32_t>(pw[n * bank.columns + k]) ==
+                              std::bit_cast<std::uint32_t>(w[(std::size_t{2} * s.rows + first_row + n) * s.columns +
+                                                             first_group * rl::kGroup + k]),
+                              "window value");
+            }
+        check(!rl::window_fits(s, 3, 0, p, 0, l), "window past the experts");
+        check(!rl::window_fits(s, 0, s.rows, p, 0, l), "window past the rows");
+        check(!rl::window_fits(s, 0, 0, p, 3 * l, l), "window past the groups");
+        std::vector<std::uint8_t> small(rl::kTileBytes);
+        refuses([&] { rl::window(view, 3, 0, p, 0, l, {p, 64 * l, 1}, small); }, "window of a missing expert");
+        refuses([&] { rl::gemv_a8(view, codes, steps, 0, out); }, "empty integer GEMV");
+        refuses([&] { rl::stage_a8(x, 63, codes, steps); }, "ragged stage");
+    }
+    // Nonfinite inputs poison their group only.
+    Floats x(2 * rl::kGroup, 1.F), steps(2);
+    x[3] = std::numeric_limits<float>::infinity();
+    std::vector<std::int8_t> codes(x.size());
+    rl::stage_a8(x, 2 * rl::kGroup, codes, steps);
+    check(std::isnan(steps[0]) && std::isfinite(steps[1]), "nonfinite group step");
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -481,6 +572,7 @@ int main(int argc, char** argv) try {
         registry();
         dense();
         routed();
+        integer();
         dual_resident();
         quality(nullptr);
     }

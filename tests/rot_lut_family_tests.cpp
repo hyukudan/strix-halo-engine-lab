@@ -642,9 +642,16 @@ void test_discovery(const std::filesystem::path& root) {
     check(plan6.lines.size() == 3U && std::ranges::all_of(plan6.lines, [](const ap::Line& l) { return l.bits == 6U; }) &&
               plan6.payload_bytes > plan46.payload_bytes,
         "auto plan 6: every matrix 6-bit");
+    ap::Options pair6;
+    pair6.mix = ap::Mix::lut325_6;
+    const auto plan3256 = ap::make(opened, [](std::string_view t) { return ap::generic_stage(t); }, pair6);
+    check(plan3256.lines.size() == 3U && plan3256.lines[0].bits == 6U && plan3256.lines[1].bits == 6U &&
+              plan3256.lines[2].bits == rl::kPairBits && plan3256.payload_bytes < plan46.payload_bytes,
+        "auto plan 325+6: routed matrices use rot-lut325");
     check(ap::text(plan46).find("lm_head.weight 6 head\n") != std::string::npos, "auto plan text is the --plan form");
-    check(ap::parse_mix("4+6") == ap::Mix::lut4_6 && ap::parse_mix("6") == ap::Mix::lut6 && ap::parse_mix("4") == ap::Mix::lut4 &&
-              !ap::parse_mix("5") && ap::mix_name(ap::Mix::lut4_6) == "4+6",
+    check(ap::parse_mix("4+6") == ap::Mix::lut4_6 && ap::parse_mix("325+6") == ap::Mix::lut325_6 &&
+              ap::parse_mix("6") == ap::Mix::lut6 && ap::parse_mix("4") == ap::Mix::lut4 && !ap::parse_mix("5") &&
+              ap::mix_name(ap::Mix::lut4_6) == "4+6" && ap::mix_name(ap::Mix::lut325_6) == "325+6",
         "mix words");
     check(ap::generic_stage("blk.3.ffn_up_exps.weight") == fam::Stage::moe && ap::generic_stage("output.weight") == fam::Stage::head &&
               ap::generic_stage("blk.3.attn_q.weight") == fam::Stage::dense && !ap::generic_stage("blk.3.attn_norm.weight") &&

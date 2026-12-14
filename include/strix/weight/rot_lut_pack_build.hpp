@@ -200,6 +200,46 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
     return {hash.finish()};
 }
 
+// The CodedMatrix of a finished rot-lut325 image of w (rot_lut325::pack bytes from any coder, e.g. the optional CUDA
+// coder of strix/weight/rot_lut_pack_cuda.hpp). relative_weight_error is measured on the decoded weights in the source
+// basis.
+inline CodedMatrix pair_coded_matrix(std::span<const float> w, std::size_t rows, std::size_t columns,
+                                     std::vector<std::uint8_t> payload) {
+    namespace pair = core::rot_lut325;
+    CodedMatrix out;
+    out.bits = kPairBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.entry.payload = std::move(payload);
+    std::vector<float> decoded(w.size());
+    pair::View::open(out.entry.payload).unpack(decoded);
+    double error = 0.0, energy = 0.0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        const double d = static_cast<double>(decoded[i]) - static_cast<double>(w[i]);
+        error += d * d;
+        energy += static_cast<double>(w[i]) * static_cast<double>(w[i]);
+    }
+    out.relative_weight_error = energy > 0.0 ? error / energy : 0.0;
+    return out;
+}
+
+// A rot-lut325 entry (rot_lut_pack.hpp, width word kPairBits) of a plain [rows, columns] matrix: the fixed-table H64
+// pair coder of strix/core/rot_lut325.hpp, one matrix per entry. The coder is a pure function of the matrix (no
+// statistics, no options, one thread), so many matrices code side by side and the bytes never depend on the job
+// count.
+inline CodedMatrix code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns) {
+    namespace pair = core::rot_lut325;
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument("rot-lut325 pack: bad matrix size");
+    const pair::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument("rot-lut325 pack: a matrix needs complete 64-column groups and tiles (K % 64 == 0, rows a "
+                                    "multiple of the rows one tile spans)");
+    const pair::Image image = pair::pack(shape, w);
+    const auto tiles = pair::bytes(image);
+    return pair_coded_matrix(w, rows, columns, std::vector<std::uint8_t>(tiles.begin(), tiles.end()));
+}
+
 // Appends a coded matrix to a streaming checked pack. `source`: the PackMatrixSource digest of the matrix the rows
 // came from; `calibration`: zero, or calibration_identity. The coder label is the numerical identity of the width.
 inline void add_matrix(LowbitPackWriter& writer, std::string tensor, std::string role, const Digest256& source,
