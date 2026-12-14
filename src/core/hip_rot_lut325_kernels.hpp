@@ -3,9 +3,12 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
+#include "core/hip_rot_lut_a8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
 #include "core/wave_uniform.hpp"
+
+#include <cstring>
 
 namespace strix::hip_rot_lut325 {
 namespace rl = strix::core::rot_lut325;
@@ -72,6 +75,11 @@ struct Wave32Of {
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
         return STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels), true, __builtin_bit_cast(int, codes), sum, false);
     }
+    template <class Epilogue, class Runtime>
+    static typename Runtime::Error launch_wmma_a8(const rl::BasicWalkA8Launch<typename Format::Shape>& a,
+                                                  typename Runtime::Stream stream) {
+        return wmma::launch_wmma_walk_a8<Wave32Of<Tables>, Runtime, Epilogue>(a, stream);
+    }
 };
 using Wave32 = Wave32Of<Tables325>;
 
@@ -93,6 +101,18 @@ struct Runtime {
         cached_dev = dev;
         cached_cu = static_cast<unsigned>(count);
         return cached_cu;
+    }
+    static bool has_wmma_iu8() {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
+        static thread_local int cached_dev = -1;
+        static thread_local bool cached_ok = false;
+        if (dev == cached_dev) return cached_ok;
+        hipDeviceProp_t prop{};
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5U) == 0;
+        cached_dev = dev;
+        cached_ok = ok;
+        return ok;
     }
 };
 

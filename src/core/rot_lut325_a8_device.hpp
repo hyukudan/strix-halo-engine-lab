@@ -110,6 +110,10 @@ __device__ __forceinline__ void half_levels(unsigned a, unsigned b, unsigned c, 
     }
 }
 
+struct K16Words {
+    unsigned w[4];
+};
+
 // rot-lut325 as the walks read it: 16 + 8 code bytes and the field of a lane, six bits per pair.
 struct Pair325 {
     using Shape = rot_lut325::Shape;
@@ -148,6 +152,27 @@ struct Pair325 {
     __device__ static __forceinline__ int dot_group(const Words& w, const uint4 (&q)[4]) {
         int dot = dot_half<Ops>(w.a.x, w.a.y, w.a.z, q[0], q[1], 0);
         return dot_half<Ops>(w.a.w, w.b.x, w.b.y, q[2], q[3], dot);
+    }
+    // Sixteen signed level bytes (4 packed words) for K-subtile K16 in 0..3 (ascending column order).
+    template <class Ops, unsigned K16>
+    __device__ static __forceinline__ K16Words fragment(const Words& w) {
+        static_assert(K16 < 4U);
+        unsigned c0 = 0U, c1 = 0U;
+        if constexpr (K16 == 0U) {
+            c0 = w.a.x;
+            c1 = w.a.y;
+        } else if constexpr (K16 == 1U) {
+            c0 = w.a.z;
+            c1 = fourth(w.a.x, w.a.y, w.a.z);
+        } else if constexpr (K16 == 2U) {
+            c0 = w.a.w;
+            c1 = w.b.x;
+        } else {
+            c0 = w.b.y;
+            c1 = fourth(w.a.w, w.b.x, w.b.y);
+        }
+        return {{Ops::template levels<false>(c0 & 0x0f0f0f0fU), Ops::template levels<true>((c0 >> 2U) & 0x0f0f0f0fU),
+                 Ops::template levels<false>(c1 & 0x0f0f0f0fU), Ops::template levels<true>((c1 >> 2U) & 0x0f0f0f0fU)}};
     }
 };
 
@@ -300,10 +325,21 @@ unsigned runtime_cu_count() {
 }
 
 // Chunk 1 for a step of a few rows, where almost every expert holds one
-// pair. Chunk 4 once experts hold several (grouped prompt rows).
+// pair. Chunk 4 for small grouped windows. Chunk 32 (kWmmaChunk) dispatches
+// the bit-exact tiled integer WMMA walk when supported by Ops/Runtime,
+// falling back to Chunk 4 (identical bits) otherwise.
 template <class Ops, class Runtime, class Epilogue>
 typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::Format::Shape>& a, typename Runtime::Stream stream) {
     if (!a.valid(Epilogue::kMatrices)) return Runtime::invalid;
+    if (a.chunk == kWmmaChunk) {
+        if constexpr (requires { Ops::template launch_wmma_a8<Epilogue, Runtime>(a, stream); }) {
+            if constexpr (requires { Runtime::has_wmma_iu8(); }) {
+                if (Runtime::has_wmma_iu8()) return Ops::template launch_wmma_a8<Epilogue, Runtime>(a, stream);
+            } else {
+                return Ops::template launch_wmma_a8<Epilogue, Runtime>(a, stream);
+            }
+        }
+    }
     const auto s = a.shape;
     const unsigned panels = s.rows / (kLanes / s.lanes());
     // Target up to kBurstTiles tiles per matrix per wave, trimmed when a smaller burst avoids a large tail bubble.

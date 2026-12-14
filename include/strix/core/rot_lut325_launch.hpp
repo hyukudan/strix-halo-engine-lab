@@ -139,10 +139,13 @@ struct PairList {
     bool pair_inputs{};
 };
 
+inline constexpr unsigned kWmmaChunk = 32U;
+
 // One walk of one bank (matrices == 1: raw projections) or of a gate and
 // an up bank of the same shape (matrices == 2: the family's activation of
-// both). out is [pairs, shape.rows]. chunk is 1 or 4 and never changes
-// a bit: 1 when most experts hold one pair, 4 for grouped prompt rows.
+// both). out is [pairs, shape.rows]. chunk is 1, 4 or 32 (kWmmaChunk) and
+// never changes a bit: 1 when most experts hold one pair, 4 for small
+// grouped windows, 32 for tiled integer WMMA prefill/verify.
 template <class S>
 struct BasicWalkA8Launch {
     S shape;
@@ -155,7 +158,8 @@ struct BasicWalkA8Launch {
     unsigned chunk = 1;
 
     [[nodiscard]] bool valid(unsigned matrices) const noexcept {
-        if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4) || !matrices || matrices > 2) return false;
+        if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4 && chunk != kWmmaChunk) || !matrices || matrices > 2)
+            return false;
         for (unsigned m = 0; m < matrices; ++m)
             if (tiles[m].size() != shape.bytes() || reinterpret_cast<std::uintptr_t>(tiles[m].data()) % kAlignment)
                 return false;

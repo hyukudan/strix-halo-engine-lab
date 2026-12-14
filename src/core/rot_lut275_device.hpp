@@ -82,6 +82,15 @@ struct Pair275 {
         }
         return dot;
     }
+    // Sixteen signed level bytes (4 packed words) for K-subtile K16 in 0..3 (ascending column order).
+    template <class Ops, unsigned K16>
+    __device__ static __forceinline__ walk::K16Words fragment(const Words& w) {
+        static_assert(K16 < 4U);
+        const unsigned word = K16 == 0U ? w.a.x : K16 == 1U ? w.a.y : K16 == 2U ? w.a.z : w.a.w;
+        const unsigned even = strip_nibbles(word, 0U), odd = strip_nibbles(word, 1U);
+        return {{Ops::template levels<false>(even), Ops::template levels<true>(strip_second(even, w.b, 2U * K16)),
+                 Ops::template levels<false>(odd), Ops::template levels<true>(strip_second(odd, w.b, 2U * K16 + 1U))}};
+    }
 };
 
 }  // namespace strix::core::rot_lut275::device

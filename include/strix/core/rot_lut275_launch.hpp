@@ -9,7 +9,7 @@
 namespace strix::core::rot_lut275 {
 
 using rot_lut325::CombineLaunch, rot_lut325::PairList, rot_lut325::Plan, rot_lut325::Routes, rot_lut325::StageA8Launch;
-using rot_lut325::swiglu;
+using rot_lut325::kBurstTiles, rot_lut325::kWalkWaves, rot_lut325::kWmmaChunk, rot_lut325::select_walk_burst, rot_lut325::swiglu;
 
 [[nodiscard]] constexpr Plan plan(Shape s, unsigned inputs, unsigned top_k = 0, bool slot_inputs = false,
                                   bool combine = false) noexcept {
