@@ -238,14 +238,13 @@ void View::unpack(std::span<float> out) const {
             }
 }
 
-void gemv(View matrix, std::span<const float> x, unsigned inputs, std::span<float> out, unsigned expert) {
+namespace {
+
+void gemv_rotated(View matrix, std::span<const float> rotated, unsigned inputs, std::span<float> out, unsigned expert) {
     const auto s = matrix.shape();
     if (expert >= s.experts || !inputs || inputs > kMaxInputs ||
-        x.size() != std::size_t{inputs} * s.columns || out.size() != std::size_t{inputs} * s.rows)
+        rotated.size() != std::size_t{inputs} * s.columns || out.size() != std::size_t{inputs} * s.rows)
         throw std::invalid_argument("rot-lut325: invalid GEMV shape");
-    std::vector<float> rotated(x.begin(), x.end());
-    for (std::size_t i = 0; i < rotated.size(); i += kGroup)
-        rotate(std::span<float, kGroup>{rotated.data() + i, kGroup});
     for (unsigned row = 0; row < s.rows; ++row) {
         float acc[kMaxInputs][kLanes]{};
         for (unsigned g = 0; g < s.groups(); ++g) {
@@ -263,6 +262,19 @@ void gemv(View matrix, std::span<const float> x, unsigned inputs, std::span<floa
             out[std::size_t{r} * s.rows + row] = acc[r][0];
         }
     }
+}
+
+}  // namespace
+
+void gemv(View matrix, std::span<const float> x, unsigned inputs, std::span<float> out, unsigned expert) {
+    const auto s = matrix.shape();
+    if (expert >= s.experts || !inputs || inputs > kMaxInputs ||
+        x.size() != std::size_t{inputs} * s.columns || out.size() != std::size_t{inputs} * s.rows)
+        throw std::invalid_argument("rot-lut325: invalid GEMV shape");
+    std::vector<float> rotated(x.begin(), x.end());
+    for (std::size_t i = 0; i < rotated.size(); i += kGroup)
+        rotate(std::span<float, kGroup>{rotated.data() + i, kGroup});
+    gemv_rotated(matrix, rotated, inputs, out, expert);
 }
 
 void levels(const Group& group, std::span<std::int8_t, kGroup> out) {
