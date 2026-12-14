@@ -446,7 +446,8 @@ void CudaEngine::Impl::copy_slot(std::uint32_t dst, std::uint32_t src) {
     ss.book.set_committed(dst, ss.book.committed(src));
 }
 
-void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit) {
+void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit,
+                                   std::uint32_t score_row0) {
     const std::uint32_t H = c.hidden;
     const cc::GroupedView hv{rows, 1, H, H, H};
     const cc::RowMap rm{ss.dev.pos, ss.dev.slot, ss.kv_stride};
@@ -471,15 +472,19 @@ void CudaEngine::Impl::trunk_slots(std::uint32_t rows, std::uint32_t groups, Log
         mlp(w, Bufs{x, xn, nullptr, nullptr, nullptr}, rows);
     }
     CK(cc::rmsnorm(x, hv, out_norm, xn, hv, c.rms_eps, s));
-    if (want != LogitRows::none) {
-        CK(cc::dense_rows(head, xn, logits, rows, nullptr, s, opt.dense_arithmetic));
-        CK(cc::argmax_rows(logits, c.vocab, rows, d_top, d_argws, s));
+    if (want != LogitRows::none && score_row0 < rows) {
+        const std::uint32_t score_rows = rows - score_row0;
+        const float* const score_xn = xn + static_cast<std::size_t>(score_row0) * H;
+        float* const score_logits = logits + static_cast<std::size_t>(score_row0) * c.vocab;
+        std::uint32_t* const score_top = d_top + score_row0;
+        CK(cc::dense_rows(head, score_xn, score_logits, score_rows, nullptr, s, opt.dense_arithmetic));
+        CK(cc::argmax_rows(score_logits, c.vocab, score_rows, score_top, d_argws, s));
     }
     if (auto_commit) CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), groups, tab, nullptr, false, s));
 }
 
 RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
-                      bool auto_commit, std::uint32_t eager_groups) {
+                      bool auto_commit, std::uint32_t eager_groups, std::uint32_t score_row0) {
     if (ss.n == 0) throw std::runtime_error("forward_slots: configure_slots first");
     if (n == 0 || n > ss.book.max_rows()) throw std::runtime_error("forward_slots: group capacity exceeded");
     if (eager_groups > n || (auto_commit && eager_groups != 0U))
@@ -502,6 +507,9 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
                                  r == 0 ? exec::kStepNoParent : rows - 1, ancestors, exec::step_valid, 0U, 0U};
         }
     }
+    if (score_row0 > rows) throw std::invalid_argument("forward_slots: score_row0 exceeds batch rows");
+    const LogitRows effective_want = (want != LogitRows::none && score_row0 < rows) ? want : LogitRows::none;
+    const std::uint32_t effective_score_row0 = effective_want == LogitRows::none ? 0U : score_row0;
     set_step_width(in.step, rows);
     top_valid = 0;  // slot windows reuse d_top under their own row order: no main-session feed across them
     upload_step(d_step, in, offsetof(StepUpload, groups) + sizeof(in.groups));
@@ -509,9 +517,13 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
                                             ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot, ss.book.max_rows()},
                   in.step.h.rows, s));
     constexpr auto row_bits = std::bit_width(RM);
-    const std::uint32_t key = rows | (n << row_bits) |
-        (static_cast<std::uint32_t>(want) << (2U * row_bits)) | (std::uint32_t{auto_commit} << (2U * row_bits + 2U));
-    const auto enqueue = [&] { trunk_slots(rows, n, want, auto_commit); };
+    static_assert(3U * row_bits + 3U <= 64U);
+    const std::uint64_t key = static_cast<std::uint64_t>(rows) |
+        (static_cast<std::uint64_t>(n) << row_bits) |
+        (static_cast<std::uint64_t>(effective_score_row0) << (2U * row_bits)) |
+        (static_cast<std::uint64_t>(effective_want) << (3U * row_bits)) |
+        (static_cast<std::uint64_t>(auto_commit) << (3U * row_bits + 2U));
+    const auto enqueue = [&] { trunk_slots(rows, n, effective_want, auto_commit, effective_score_row0); };
     const bool replay = graphs_on && ss.graphs.try_launch(key, s, [&] {
         // The slot graph's existing organization uses the same no-read-ahead binding.
         const cc::Nvfp4ReadaheadScope no_readahead(0);
@@ -527,8 +539,8 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
     ss.eager_groups = eager_groups;
     ss.book.finish_eager(auto_commit ? n : eager_groups);
     RowsOut o;
-    o.logits = want == LogitRows::none ? nullptr : logits;
-    o.top = want == LogitRows::none ? nullptr : d_top;
+    o.logits = effective_want == LogitRows::none ? nullptr : logits;
+    o.top = effective_want == LogitRows::none ? nullptr : d_top;
     o.hidden_post = xn;
     o.hidden_pre = x;
     return o;
@@ -621,8 +633,9 @@ void CudaEngine::read_logits(const RowsOut& o, std::uint32_t row, float* host) c
                        cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));
 }
-void CudaEngine::read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host) const {
-    CK(cudaMemcpyAsync(host, o.top, rows * 4, cudaMemcpyDeviceToHost, p_->s));
+void CudaEngine::read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host, std::uint32_t row0) const {
+    CK(cudaMemcpyAsync(host, o.top + row0, static_cast<std::size_t>(rows) * sizeof(std::uint32_t),
+                       cudaMemcpyDeviceToHost, p_->s));
     CK(cudaStreamSynchronize(p_->s));
 }
 void CudaEngine::read_hidden(const float* dev, std::uint32_t rows, float* host) const {
@@ -639,8 +652,8 @@ std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
 void CudaEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void CudaEngine::copy_slot(std::uint32_t dst, std::uint32_t src) { p_->copy_slot(dst, src); }
 RowsOut CudaEngine::forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
-                                bool auto_commit, std::uint32_t eager_groups) {
-    return p_->forward_slots(groups, n, tokens, want, auto_commit, eager_groups);
+                                bool auto_commit, std::uint32_t eager_groups, std::uint32_t score_row0) {
+    return p_->forward_slots(groups, n, tokens, want, auto_commit, eager_groups, score_row0);
 }
 void CudaEngine::commit_slots(const std::uint32_t* accept) { p_->commit_slots(accept); }
 void CudaEngine::sync() const { CK(cudaStreamSynchronize(p_->s)); }

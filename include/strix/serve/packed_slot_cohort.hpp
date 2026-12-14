@@ -252,8 +252,12 @@ private:
             if (prompt.first) engine_.reset_slot(prompt.lane);
         const auto eager = static_cast<std::uint32_t>(prompts.size());
         const auto picks = std::span(picks_).first(ids_.size());
-        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, true); })
-            engine_.forward_slots(groups_, ids_, eager, picks, emits_first_ || !groups.empty());
+        const bool want_head = emits_first_ || !groups.empty();
+        const auto score_row0 = static_cast<std::uint32_t>(emits_first_ ? 0U : prompt_rows);
+        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, want_head, score_row0); })
+            engine_.forward_slots(groups_, ids_, eager, picks, want_head, score_row0);
+        else if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, want_head); })
+            engine_.forward_slots(groups_, ids_, eager, picks, want_head);
         else
             engine_.forward_slots(groups_, ids_, eager, picks);
         pending_groups_ = groups.size();

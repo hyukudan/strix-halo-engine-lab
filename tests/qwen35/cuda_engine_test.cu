@@ -400,16 +400,51 @@ int main(int argc, char** argv) {
             const q::SlotRows mixed[]{{0, 3}, {1, 3}, {2, 2}};
             const std::uint32_t mixed_ids[]{T[0][0], T[0][1], T[0][2], T[1][5], T[1][6], T[1][7],
                                            T[2][13], T[2][14]};
-            const auto mixed_out = E->forward_slots(mixed, 3, mixed_ids, q::LogitRows::all, false, 1);
+            const auto mixed_out = E->forward_slots(mixed, 3, mixed_ids, q::LogitRows::all, false, 1, 3);
             CHECK(E->slot_committed(0) == 3 && E->slot_committed(1) == 5 && E->slot_committed(2) == 13,
                   "prompt rows commit eagerly; the decode windows remain staged");
+            E->read_hidden(mixed_out.hidden_post + 2U * c.hidden, 1, hd.data());
+            CHECK(std::memcmp(hd.data(), &ref[0].hidden[2U * c.hidden], c.hidden * sizeof(float)) == 0,
+                  "prompt hidden_post stays intact when score_row0 skips prompt lm_head");
             E->read_logits(mixed_out, 5, lg.data());
             CHECK(std::memcmp(lg.data(), &ref[1].logits[7U * c.vocab], c.vocab * sizeof(float)) == 0,
                   "mixed prompt/decode logits equal the solo reference");
+            std::uint32_t mixed_top[5]{};
+            E->read_top(mixed_out, 5, mixed_top, 3);
+            const auto argmax_ref = [&](std::uint32_t sl, std::size_t pos) {
+                const float* row = &ref[sl].logits[pos * c.vocab];
+                std::uint32_t best = 0;
+                for (std::uint32_t v = 1; v < c.vocab; ++v) if (row[v] > row[best]) best = v;
+                return best;
+            };
+            CHECK(mixed_top[0] == argmax_ref(1, 5) && mixed_top[1] == argmax_ref(1, 6) &&
+                  mixed_top[2] == argmax_ref(1, 7) && mixed_top[3] == argmax_ref(2, 13) &&
+                  mixed_top[4] == argmax_ref(2, 14),
+                  "read_top with score_row0 matches solo reference argmax");
             const std::uint32_t mixed_keep[]{1, 0};
             E->commit_slots(mixed_keep);
             CHECK(E->slot_committed(0) == 3 && E->slot_committed(1) == 6 && E->slot_committed(2) == 13,
                   "mixed commit preserves prompt, accepts a decode prefix and discards the other window");
+            // Same total rows (8) and group count (3) with a different score_row0 (2 vs 3): graph key must distinguish them.
+            const q::SlotRows mixed2[]{{0, 2}, {1, 3}, {2, 3}};
+            const std::uint32_t mixed2_ids[]{T[0][3], T[0][4], T[1][6], T[1][7], T[1][8],
+                                            T[2][13], T[2][14], T[2][15]};
+            const auto mixed2_out = E->forward_slots(mixed2, 3, mixed2_ids, q::LogitRows::all, false, 1, 2);
+            E->read_logits(mixed2_out, 2, lg.data());
+            CHECK(std::memcmp(lg.data(), &ref[1].logits[6U * c.vocab], c.vocab * sizeof(float)) == 0,
+                  "different score_row0 under same rows/groups computes row 2 logits");
+            std::uint32_t mixed2_top[6]{};
+            E->read_top(mixed2_out, 6, mixed2_top, 2);
+            CHECK(mixed2_top[0] == argmax_ref(1, 6) && mixed2_top[5] == argmax_ref(2, 15),
+                  "different score_row0 under same rows/groups matches solo argmax");
+            const std::uint32_t mixed2_keep[]{0, 2};
+            E->commit_slots(mixed2_keep);
+            CHECK(E->slot_committed(0) == 5 && E->slot_committed(1) == 6 && E->slot_committed(2) == 15,
+                  "second mixed commit updates lengths accurately");
+            bool bad_score_row0 = false;
+            try { (void)E->forward_slots(mixed2, 3, mixed2_ids, q::LogitRows::all, false, 1, 9); }
+            catch (const std::invalid_argument&) { bad_score_row0 = true; }
+            CHECK(bad_score_row0, "score_row0 past batch rows is rejected");
             bool all_same = true;
             std::uint32_t rows_checked = 0;
             for (std::uint32_t step = 0; step < 400; ++step) {

@@ -373,7 +373,7 @@ struct CudaEngine::Impl {
         std::uint32_t eager_groups = 0;
         strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
-        RowGraphs graphs{1U, true};
+        ::strix::serve::ForwardGraphs<std::uint64_t, 32> graphs{1U, true};
         __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
@@ -442,10 +442,11 @@ struct CudaEngine::Impl {
 
     void copy_slot(std::uint32_t dst, std::uint32_t src);
 
-    void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit);
+    void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit,
+                     std::uint32_t score_row0 = 0);
 
     RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
-                          bool auto_commit, std::uint32_t eager_groups);
+                          bool auto_commit, std::uint32_t eager_groups, std::uint32_t score_row0 = 0);
 
     void commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 

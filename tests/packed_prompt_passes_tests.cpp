@@ -471,6 +471,65 @@ int main() {
         const std::vector<std::uint32_t> overflow(33, 1U);
         CHECK(throws([&] { wide_cohort.prefill(0, overflow, false); }));
     }
+    // Score-suffix forwarding (C01): when emits_first is false, PackedSlotCohort forwards score_row0 == prompt_rows
+    // so the engine skips head/argmax/copy over discarded prompt prefix rows while keeping full decode picks.
+    {
+        struct SuffixEngine {
+            std::uint32_t vocab() const { return kVocab; }
+            void configure_slots(std::uint32_t n) { book.configure(n, 4096U, 16U); }
+            void reset_slot(std::uint32_t s) { book.reset(s); }
+            void release_slot(std::uint32_t) {}
+            void forward_slots(std::span<const ss::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                               std::uint32_t eager, std::span<std::uint32_t> top, bool want_head,
+                               std::uint32_t score_row0) {
+                const auto& plan = book.plan(groups, 16U);
+                last_want_head = want_head;
+                last_score_row0 = score_row0;
+                // Poison leading prompt rows so any accidental read fails the check.
+                std::ranges::fill(top, 0xDEADBEEFU);
+                if (want_head) {
+                    for (std::size_t g = 0; g < plan.size(); ++g)
+                        for (std::uint32_t r = 0; r < plan[g].rows; ++r) {
+                            const auto row = plan[g].row0 + r;
+                            if (row >= score_row0) top[row] = pick(tokens[row], plan[g].pos0 + r);
+                        }
+                }
+                book.finish_eager(eager);
+            }
+            void commit_slots(std::span<const std::uint32_t> keep) { book.commit(keep); }
+            ss::SlotBook book;
+            bool last_want_head = true;
+            std::uint32_t last_score_row0 = 999U;
+        } suffix_engine;
+        sv::PackedSlotCohort<SuffixEngine> suffix_cohort(suffix_engine, 3U, 16U, 4096U);
+        suffix_cohort.set_prompt_passes({.group_rows = 16U, .emits_first = false});
+        const std::array p0{10U, 11U, 12U};
+        suffix_cohort.prefill(0U, p0, true);
+        CHECK(!suffix_engine.last_want_head && suffix_engine.last_score_row0 == 3U);
+
+        const std::array p1{20U, 21U, 22U, 23U};
+        const std::array d0{13U, 14U};
+        std::array<std::uint32_t, 2> dtop{};
+        const sv::CohortPrompt pp[] = {{.lane = 1U, .tokens = p1, .first = true}};
+        const sv::CohortGroup gg[] = {{.lane = 0U, .rows = 2U}};
+        suffix_cohort.verify_with_prompts(pp, gg, d0, dtop);
+        CHECK(suffix_engine.last_want_head && suffix_engine.last_score_row0 == 4U);
+        CHECK(dtop[0] == pick(13U, 3U) && dtop[1] == pick(14U, 4U));
+        const std::array suffix_keep{2U};
+        suffix_cohort.commit(suffix_keep);
+
+        // When emits_first is true, prompt rows still need head scores from row 0.
+        suffix_cohort.set_prompt_passes({.group_rows = 16U, .emits_first = true});
+        const std::array p2{30U, 31U};
+        const std::array d1{15U};
+        std::array<std::uint32_t, 1> dtop1{};
+        const sv::CohortPrompt pp2[] = {{.lane = 2U, .tokens = p2, .first = true}};
+        const sv::CohortGroup gg2[] = {{.lane = 0U, .rows = 1U}};
+        suffix_cohort.verify_with_prompts(pp2, gg2, d1, dtop1);
+        CHECK(suffix_engine.last_want_head && suffix_engine.last_score_row0 == 0U);
+        CHECK(suffix_cohort.prefill_top(2U) == pick(31U, 1U) && dtop1[0] == pick(15U, 5U));
+        suffix_cohort.discard_verify();
+    }
     std::printf("packed prompt passes tests: PASS\n");
     return 0;
 }

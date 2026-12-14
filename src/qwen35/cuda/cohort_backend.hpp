@@ -30,16 +30,20 @@ public:
     void reset_slot(std::uint32_t slot) { engine_.reset_slot(slot); }
     void release_slot(std::uint32_t) {}  // reset by the next request's first prefill
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
-                       std::uint32_t eager, std::span<std::uint32_t> top, bool want_head) {
+                       std::uint32_t eager, std::span<std::uint32_t> top, bool want_head,
+                       std::uint32_t score_row0 = 0U) {
         std::array<SlotRows, exec::kCohortTableMaxRows> slots{};
         for (std::size_t i = 0; i < groups.size(); ++i) slots[i] = {groups[i].slot, groups[i].rows};
         const auto members = static_cast<std::uint32_t>(groups.size());
         const bool all_eager = eager == members;
-        rows_ = engine_.forward_slots(slots.data(), members, ids.data(), want_head ? LogitRows::all : LogitRows::none,
-                                      all_eager, all_eager ? 0U : eager);
-        if (!want_head) return;
+        const auto total_rows = static_cast<std::uint32_t>(top.size());
+        const auto score_rows = want_head && score_row0 < total_rows ? total_rows - score_row0 : 0U;
+        const auto want = score_rows != 0U ? LogitRows::all : LogitRows::none;
+        rows_ = engine_.forward_slots(slots.data(), members, ids.data(), want, all_eager,
+                                      all_eager ? 0U : eager, want == LogitRows::none ? 0U : score_row0);
+        if (want == LogitRows::none) return;
         try {
-            engine_.read_top(rows_, static_cast<std::uint32_t>(top.size()), top.data());
+            engine_.read_top(rows_, score_rows, top.data() + score_row0, score_row0);
         } catch (...) {
             if (!all_eager) {
                 const std::array<std::uint32_t, exec::kCohortTableMaxRows> discard{};

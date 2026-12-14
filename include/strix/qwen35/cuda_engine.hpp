@@ -358,7 +358,7 @@ public:
 
     // Host copies (synchronize the stream).
     void read_logits(const RowsOut& o, std::uint32_t row, float* host_vocab) const;
-    void read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host) const;
+    void read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host, std::uint32_t row0 = 0) const;
     void read_hidden(const float* dev, std::uint32_t rows, float* host) const;
     void sync() const;
 
@@ -375,9 +375,10 @@ public:
     void copy_slot(std::uint32_t dst, std::uint32_t src);  // dst becomes a copy of src (KV prefix, GDN state, length)
     // tokens: host [sum rows] in group order; group g row i runs at position slot_committed(slot)+i. want: none/all (last == all for
     // 1-row groups; for wider groups it also returns all rows). auto_commit: every row is accepted (state committed inside the graph);
-    // false keeps the window until commit_slots. Logits / top / hidden are indexed by batch row.
+    // false keeps the window until commit_slots. score_row0: first batch row needing logits/argmax (0..rows; prompt rows before it keep
+    // hidden_post / hidden_pre without running lm_head or argmax). Logits / top / hidden are indexed by batch row.
     RowsOut forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want = LogitRows::all,
-                          bool auto_commit = true, std::uint32_t eager_groups = 0);
+                          bool auto_commit = true, std::uint32_t eager_groups = 0, std::uint32_t score_row0 = 0);
     // On a staged pass, eager_groups commits that many leading groups in full during forward_slots.
     // commit_slots then takes one count for each of the remaining groups.
     // After forward_slots(..., auto_commit=false): accept[g] rows of group g (0..rows) are committed, the rest discarded.
