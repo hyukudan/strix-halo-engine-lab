@@ -15,6 +15,8 @@ environment variable, the shipped value, the value that restores the previous pa
 | deepseek41-pair | attn_tile_f16 | `STRIX_DS41_ATTN_TILE_F16` |  | 0 |  |
 | deepseek41-pair | serve_warm | `STRIX_DS41_SERVE_WARM` |  | 0 |  |
 | deepseek41-pair | dspark_calib | `STRIX_DS41_DSPARK_CALIB` |  | 0 |  |
+| deepseek41-pair | dspark_markov_device_gate | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` |  | 0 |  |
+| deepseek41-pair | dspark_shortlist | `STRIX_DS41_DSPARK_SHORTLIST` |  | 0 |  |
 | deepseek41-pair | window_drain | `STRIX_DS41_PREFILL_WINDOW_DRAIN` |  | 0 |  |
 | deepseek41-pair | moe_pass_window | `STRIX_DS41_PREFILL_MOE_PASS_WINDOW` |  | 0 |  |
 | deepseek41-pair | decode_xport | `STRIX_DS41_DECODE_XPORT` |  | 0 |  |
@@ -95,10 +97,12 @@ environment variable, the shipped value, the value that restores the previous pa
 | minimax-pair | dspark_attn | `STRIX_MM_DSPARK_ATTN` | 2 | 0 | Drafter measurement: bitwise, drafter attention B/A 0.964-0.975 / 0.918-0.924 / 0.815-0.819 at ctx 300/1000/4095 |
 | minimax-pair | draft_lin | `STRIX_MM_DRAFT_LIN` | opt | lib | Optimized draft linears (measurement evidence) |
 | minimax-pair | linear_v11 | `STRIX_MMX_LINEAR_V11` | 1 | 0 | Draft linear measurement: same bits as v10 (bitwise, ids == greedy 36/36), DSpark draft block -11.9 % |
+| minimax-pair | dspark_tp2 | `STRIX_MM_DSPARK_TP2` | all | 0 | Drafter measurement (pair, EXACT): output-split q/o/gate/up/down, drafts bit for bit the replicated drafter's, -840 MB device memory per node; with markov_device_gate decode +2 %. Declines to replicated on one rank, with an EXL3 drafter hook or with slot-owner drafts |
 | minimax-pair | markov_cand | `STRIX_MM_MARKOV` | cand | full | Markov measurement: cand C4096/H8192 + device exchange + top-C v2, verify exact, acceptance unchanged |
 | minimax-pair | markov_cand_c | `STRIX_MM_MARKOV_C` | 4096 | 1024 | Markov measurement: C 4096 (offline approx1-K3: C4096/H8192 0 acceptance changes on 1857 anchors) |
 | minimax-pair | markov_cand_h | `STRIX_MM_MARKOV_H` | 8192 | 2048 | Markov measurement: \|H\| 8192 (offline approx1-K3: C4096/H8192 0 acceptance changes on 1857 anchors) |
 | minimax-pair | markov_topc_v2 | `STRIX_MM_MARKOV_TOPC` | v2 | v1 | Markov measurement: top-C v2 = v1 canonical set / scores / picks (payload gates v1/v2 vs CPU) |
+| minimax-pair | markov_device_gate | `STRIX_MM_MARKOV_DEVICE_GATE` | 1 | 0 | Markov measurement (pair, EXACT): chain admission tested on the device, one host wait per drafted block instead of three, same picks bit for bit; with dspark_tp2 decode +2 %. Host form with the full chain or the host exchange |
 | minimax-pair | pf_msa_batch | `STRIX_MM_PF_MSA_BATCH` | 1 | 0 | Prefill measurement: exact, pfall TTFT 1K -17 %, 8K -20 % |
 | minimax-pair | pf_dense_mlp | `STRIX_MM_PF_DENSE_MLP` | 1 | 0 | Prefers dense MLP v4 for 4096-row pieces (== strix_gemm bitwise, the pf_dense_qkv contract) |
 | minimax-pair | pf_flash_keys | `STRIX_MM_PF_FLASH_KEYS` | 2 | 0 | Prefill: schedule only, same bits (FAST flash output fnv identical); key fragments in two halves around the value loads (attn_core kKsKeysHalves) |
@@ -115,6 +119,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | minimax-pair | pf_moe_pipe_pair | `STRIX_MMX_PREFILL_PIPE_PAIR` | auto | 0 | Prefill MoE measurement: exact (partials/xt/at/output bitwise), paired MT8 bands for calls >= 2048 rows: MoE call -0.6..-1.0 % 2048 / -0.9..-1.5 % 4096 rows, 1024 mixed |
 | minimax-pair | pf_moe_tail_stream | `STRIX_MMX_PREFILL_TAIL_STREAM` | 1 | 0 | Prefill MoE measurement: exact (partials/xt/at/output bitwise), tail classes beside MT8: MoE call -1.9 to -3.0 % real routes |
 | minimax-pair | pf_moe_pipe_tail | `STRIX_MMX_PREFILL_PIPE_TAIL` | 1 | 0 | Prefill MoE measurement: bitwise (pipe-tail fixture 12,480 cells, logits and state fnv of both ranks identical), tail rows (MT 1..7) on the pipelined kernel: PAIR TTFT 8K 12.68 -> 12.47 s, 32K 51.81 -> 50.91 s |
+| minimax-pair | pf_lds_input | `STRIX_MMX_PF_LDS_INPUT` | 1 | 0 | Prefill MoE measurement: exact (same fragments, K chains and stores), MT8 PIPE A rows staged once per CTA in LDS: pair prefill 2 x 32.5K -581 ms; a staged kernel that needs scratch declines to the global-load kernel |
 | minimax-pair | pf_gather_tok | `STRIX_MMX_PREFILL_GATHER_TOK` | 1 | 0 | Prefill MoE measurement: exact (tiled xt/at, partials, output bitwise), gather 6.35 -> 4.14 ms per 4096-row call |
 | minimax-pair | pf_gather_prefetch | `STRIX_MMX_PREFILL_GATHER_PREFETCH` | 1 | 0 | Prefill MoE measurement: exact (tiled xt/at, partials, output bitwise vs the serial per-pair loop, T 1..4096 + crafted), token gather loads the five pairs' metadata and suh up front: gather 3.84 -> 3.66 ms per 4096-row call (3 of 3 pairs, real routes L5) |
 | minimax-pair | pf_router_rows | `STRIX_MM_PF_ROUTER_ROWS` | 32 | 8 | Prefill router measurement: exact (routes/weights bitwise vs fused and 4/8-row forms), post+router 4096 rows 5.40 -> 4.82 ms; TTFT 1K -0.9 %, 8K -0.8 % |
