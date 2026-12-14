@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #if defined(STRIX_PREPARED_OPENSSL)
 #include <openssl/evp.h>
 #endif
@@ -60,16 +61,27 @@ struct PackSpace {
     }
 };
 
+SpaceQuery& space_query() {
+    static SpaceQuery query;  // empty: the filesystem's own answer
+    return query;
+}
+
 PackSpace pack_space(std::filesystem::path parent, const Inventory& inventory) {
     PackSpace space;
     for (const auto& entry : inventory) space.payload += padded(entry.second);
     parent = std::filesystem::absolute(parent.empty() ? std::filesystem::path(".") : parent);
     while (!std::filesystem::exists(parent)) parent = parent.parent_path();
     require(std::filesystem::is_directory(parent), "destination ancestor is not a directory: " + parent.string());
-    space.available = std::filesystem::space(parent).available;
+    space.available = space_query() ? space_query()(parent) : std::filesystem::space(parent).available;
     require(space.available != std::uintmax_t(-1), "could not read available disk space: " + parent.string());
     return space;
 }
+} // namespace
+
+ScopedSpaceQuery::ScopedSpaceQuery(SpaceQuery query) : previous_(std::exchange(space_query(), std::move(query))) {}
+ScopedSpaceQuery::~ScopedSpaceQuery() { space_query() = std::move(previous_); }
+
+namespace {
 struct Input {
 #if !defined(_WIN32)
     int fd = -1;

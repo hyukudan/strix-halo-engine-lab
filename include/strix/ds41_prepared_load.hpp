@@ -72,6 +72,21 @@ private:
     std::filesystem::path directory_;
     std::map<std::string, Entry> entries_;
 };
+// The free bytes prepare() admits a pack against: std::filesystem::space(dir).available of the destination's nearest
+// existing ancestor. A caller that must exercise the low-space refusal without depending on what a host filesystem
+// reports installs its own query for a scope; the previous query returns when the scope ends, also on an exception.
+// Process-wide: not for use beside a concurrent prepare().
+using SpaceQuery = std::function<std::uintmax_t(const std::filesystem::path& existing_directory)>;
+class ScopedSpaceQuery {
+public:
+    explicit ScopedSpaceQuery(SpaceQuery query);
+    ~ScopedSpaceQuery();
+    ScopedSpaceQuery(const ScopedSpaceQuery&) = delete;
+    ScopedSpaceQuery& operator=(const ScopedSpaceQuery&) = delete;
+
+private:
+    SpaceQuery previous_;
+};
 // Offline generation: only routed experts, final rank-local bytes; <= two source chunks +
 // two output chunks regardless of model size. No HIP/device/communicator required.
 void prepare(const std::filesystem::path& model, const std::filesystem::path& overlay,
