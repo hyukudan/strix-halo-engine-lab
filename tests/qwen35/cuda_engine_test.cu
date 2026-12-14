@@ -441,6 +441,29 @@ int main(int argc, char** argv) {
             E->commit_slots(mixed2_keep);
             CHECK(E->slot_committed(0) == 5 && E->slot_committed(1) == 6 && E->slot_committed(2) == 15,
                   "second mixed commit updates lengths accurately");
+            // Eager prompt commit followed by keep-all and keep-zero staged commits (C02 async eager commit).
+            const q::SlotRows mixed3[]{{0, 2}, {1, 2}};
+            const std::uint32_t mixed3_ids[]{T[0][5], T[0][6], T[1][6], T[1][7]};
+            const auto mixed3_out = E->forward_slots(mixed3, 2, mixed3_ids, q::LogitRows::all, false, 1, 2);
+            std::uint32_t mixed3_top[2]{};
+            E->read_top(mixed3_out, 2, mixed3_top, 2);
+            CHECK(mixed3_top[0] == argmax_ref(1, 6) && mixed3_top[1] == argmax_ref(1, 7),
+                  "async eager commit + read_top matches solo reference argmax");
+            const std::uint32_t mixed3_keep[]{2};
+            E->commit_slots(mixed3_keep);
+            CHECK(E->slot_committed(0) == 7 && E->slot_committed(1) == 8,
+                  "full staged commit after async eager commit updates lengths accurately");
+            const q::SlotRows mixed4[]{{0, 1}, {1, 2}};
+            const std::uint32_t mixed4_ids[]{T[0][7], T[1][8], T[1][9]};
+            const auto mixed4_out = E->forward_slots(mixed4, 2, mixed4_ids, q::LogitRows::all, false, 1, 1);
+            std::uint32_t mixed4_top[2]{};
+            E->read_top(mixed4_out, 2, mixed4_top, 1);
+            CHECK(mixed4_top[0] == argmax_ref(1, 8) && mixed4_top[1] == argmax_ref(1, 9),
+                  "keep-zero round after async eager commit matches solo reference argmax");
+            const std::uint32_t mixed4_keep[]{0};
+            E->commit_slots(mixed4_keep);
+            CHECK(E->slot_committed(0) == 8 && E->slot_committed(1) == 8,
+                  "keep-zero staged commit preserves eager prompt and discards staged decode");
             bool bad_score_row0 = false;
             try { (void)E->forward_slots(mixed2, 3, mixed2_ids, q::LogitRows::all, false, 1, 9); }
             catch (const std::invalid_argument&) { bad_score_row0 = true; }

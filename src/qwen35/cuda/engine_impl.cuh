@@ -370,6 +370,9 @@ struct CudaEngine::Impl {
         std::uint32_t* parity = nullptr;     // [slot]
         SlotDev dev{};
         std::uint32_t *accept = nullptr;
+        cc::UniqueHandle<void*, cudaFreeHost> h_accept_owner;
+        std::uint32_t* h_accept = nullptr;
+        cc::UniqueHandle<cudaEvent_t, cudaEventDestroy> accept_ev;
         std::uint32_t eager_groups = 0;
         strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
@@ -389,6 +392,9 @@ struct CudaEngine::Impl {
         graphs.clear();
         mtp_graphs.clear();
         ss.graphs.clear();
+        ss.accept_ev.reset();
+        ss.h_accept_owner.reset();
+        ss.h_accept = nullptr;
         feed_ev.reset();
         h_feed_owner.reset();
         for (auto& event : top_ev) event.reset();
@@ -447,6 +453,8 @@ struct CudaEngine::Impl {
 
     RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
                           bool auto_commit, std::uint32_t eager_groups, std::uint32_t score_row0 = 0);
+
+    void enqueue_commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
     void commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 

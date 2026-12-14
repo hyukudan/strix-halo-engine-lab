@@ -404,6 +404,9 @@ void CudaEngine::Impl::configure_slots(std::uint32_t n, bool mtp) {
     ss.parity = alloc<std::uint32_t>(n, true);
     const auto row_capacity = static_cast<std::uint32_t>(d_ids.size());
     ss.accept = alloc<std::uint32_t>(row_capacity, true);
+    CK(cudaMallocHost(ss.h_accept_owner.put(), core::checked_product({std::size_t{row_capacity}, sizeof(std::uint32_t)})));
+    ss.h_accept = static_cast<std::uint32_t*>(ss.h_accept_owner.get());
+    CK(cudaEventCreateWithFlags(ss.accept_ev.put(), cudaEventDisableTiming));
     ss.dev.ids = d_ids.data();
     ss.dev.pos = alloc<std::uint32_t>(row_capacity);
     ss.dev.slot = alloc<std::uint32_t>(row_capacity);
@@ -534,7 +537,9 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
     if (eager_groups != 0U) {
         std::array<std::uint32_t, RM> keep{};
         for (std::uint32_t i = 0; i < eager_groups; ++i) keep[i] = plan[i].rows;
-        commit_slot_state(std::span(keep).first(n), false);
+        // Stream-ordered async commit via pinned staging + event: avoids a redundant stream sync
+        // right before the caller's read_top / read_logits on the same stream.
+        enqueue_commit_slot_state(std::span(keep).first(n), false);
     }
     ss.eager_groups = eager_groups;
     ss.book.finish_eager(auto_commit ? n : eager_groups);
@@ -546,11 +551,20 @@ RowsOut CudaEngine::Impl::forward_slots(const SlotRows* g, std::uint32_t n, cons
     return o;
 }
 
-void CudaEngine::Impl::commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
+void CudaEngine::Impl::enqueue_commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
     const auto groups = static_cast<std::uint32_t>(keep.size());
-    CK(cudaMemcpyAsync(ss.accept, keep.data(), keep.size_bytes(), cudaMemcpyHostToDevice, s));
+    CK(cudaEventSynchronize(ss.accept_ev.get()));
+    std::memcpy(ss.h_accept, keep.data(), keep.size_bytes());
+    CK(cudaMemcpyAsync(ss.accept, ss.h_accept, keep.size_bytes(), cudaMemcpyHostToDevice, s));
+    const auto recorded = cudaEventRecord(ss.accept_ev.get(), s);
+    if (recorded != cudaSuccess) (void)cudaStreamSynchronize(s);
+    CK(recorded);
     CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), groups, slot_table(), ss.accept,
                             partial, s));
+}
+
+void CudaEngine::Impl::commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
+    enqueue_commit_slot_state(keep, partial);
     CK(cudaStreamSynchronize(s));
 }
 

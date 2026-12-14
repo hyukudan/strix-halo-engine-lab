@@ -42,6 +42,7 @@ public:
         rows_ = engine_.forward_slots(slots.data(), members, ids.data(), want, all_eager,
                                       all_eager ? 0U : eager, want == LogitRows::none ? 0U : score_row0);
         if (want == LogitRows::none) return;
+        // Single stream sync for both the eager prompt commit queued inside forward_slots and top readback.
         try {
             engine_.read_top(rows_, score_rows, top.data() + score_row0, score_row0);
         } catch (...) {
