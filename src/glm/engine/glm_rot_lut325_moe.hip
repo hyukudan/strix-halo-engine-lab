@@ -35,41 +35,49 @@ struct R15 {
     }
 };
 
-template <class T>
-T* device(std::size_t n) {
-    void* p = nullptr;
-    ok(hipMalloc(&p, n * sizeof(T)), "workspace");
-    return static_cast<T*>(p);
-}
+// The device allocations of one object, released together. A constructor that throws after some of them (a failed
+// allocation, a failed upload) releases those it made: the owner is a complete member by then.
+class Workspace {
+public:
+    Workspace() = default;
+    Workspace(const Workspace&) = delete;
+    Workspace& operator=(const Workspace&) = delete;
+    ~Workspace() {
+        for (void* p : blocks_) (void)hipFree(p);
+    }
+    template <class T>
+    T* device(std::size_t n) {
+        blocks_.reserve(blocks_.size() + 1U);  // before the allocation: recording it cannot throw
+        void* p = nullptr;
+        ok(hipMalloc(&p, n * sizeof(T)), "workspace");
+        blocks_.push_back(p);
+        return static_cast<T*>(p);
+    }
+
+private:
+    std::vector<void*> blocks_;
+};
 
 class RotLut325Moe final : public MoePath {
 public:
     explicit RotLut325Moe(std::shared_ptr<MoePath> incumbent) : inner_(std::move(incumbent)) {
         if (!inner_) throw std::invalid_argument("glm rot-lut325 moe: no incumbent seam");
         const std::size_t inter = kExpertI;  // an upper bound of every rank slice
-        x_codes_ = device<std::int8_t>(std::size_t{kRows} * kHidden);
-        x_steps_ = device<float>(std::size_t{kRows} * kHidden / pair::kGroup);
-        act_ = device<float>(std::size_t{kPairs} * inter);
-        a_codes_ = device<std::int8_t>(std::size_t{kPairs} * inter);
-        a_steps_ = device<float>(std::size_t{kPairs} * inter / pair::kGroup);
-        pair_out_ = device<float>(std::size_t{kPairs} * kHidden);
-        shared_gate_ = device<float>(std::size_t{kRows} * inter);
-        shared_up_ = device<float>(std::size_t{kRows} * inter);
-        shared_act_ = device<float>(std::size_t{kRows} * inter);
-        shared_out_ = device<float>(std::size_t{kRows} * kHidden);
-        pair_rows_ = device<std::uint32_t>(kPairs);
+        x_codes_ = owned_.device<std::int8_t>(std::size_t{kRows} * kHidden);
+        x_steps_ = owned_.device<float>(std::size_t{kRows} * kHidden / pair::kGroup);
+        act_ = owned_.device<float>(std::size_t{kPairs} * inter);
+        a_codes_ = owned_.device<std::int8_t>(std::size_t{kPairs} * inter);
+        a_steps_ = owned_.device<float>(std::size_t{kPairs} * inter / pair::kGroup);
+        pair_out_ = owned_.device<float>(std::size_t{kPairs} * kHidden);
+        shared_gate_ = owned_.device<float>(std::size_t{kRows} * inter);
+        shared_up_ = owned_.device<float>(std::size_t{kRows} * inter);
+        shared_act_ = owned_.device<float>(std::size_t{kRows} * inter);
+        shared_out_ = owned_.device<float>(std::size_t{kRows} * kHidden);
+        pair_rows_ = owned_.device<std::uint32_t>(kPairs);
         std::vector<std::uint32_t> rows(kPairs);
         for (unsigned p = 0; p < kPairs; ++p) rows[p] = p / kTopE;  // pair p of a call reads input row p / 8
         ok(hipMemcpy(pair_rows_, rows.data(), rows.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "pair rows");
     }
-    ~RotLut325Moe() override {
-        for (void* p : {static_cast<void*>(x_codes_), static_cast<void*>(x_steps_), static_cast<void*>(act_),
-                        static_cast<void*>(a_codes_), static_cast<void*>(a_steps_), static_cast<void*>(pair_out_),
-                        static_cast<void*>(shared_gate_), static_cast<void*>(shared_up_), static_cast<void*>(shared_act_),
-                        static_cast<void*>(shared_out_), static_cast<void*>(pair_rows_)})
-            (void)hipFree(p);
-    }
-
     void forward(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts,
                  float* y) override {
         if (!w.r325.on()) {
@@ -114,6 +122,7 @@ public:
 
 private:
     std::shared_ptr<MoePath> inner_;
+    Workspace owned_;  // owns every pointer below
     std::int8_t *x_codes_ = nullptr, *a_codes_ = nullptr;
     float *x_steps_ = nullptr, *a_steps_ = nullptr, *act_ = nullptr, *pair_out_ = nullptr;
     float *shared_gate_ = nullptr, *shared_up_ = nullptr, *shared_act_ = nullptr, *shared_out_ = nullptr;

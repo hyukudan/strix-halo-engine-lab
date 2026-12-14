@@ -11,4 +11,5 @@ namespace strix::hip_rot_lut275 {
 // Integer evaluation (core::rot_lut275::kIntegerIdentity).
 [[nodiscard]] hipError_t project_a8(const core::rot_lut275::WalkA8Launch& args, hipStream_t stream);
 [[nodiscard]] hipError_t swiglu_a8(const core::rot_lut275::WalkA8Launch& args, hipStream_t stream);
+[[nodiscard]] hipError_t swiglu_clamped_a8(const core::rot_lut275::WalkA8Launch& args, float limit, hipStream_t stream);
 }  // namespace strix::hip_rot_lut275

@@ -10,6 +10,7 @@
 // 2.75-bit format (its walks; the input stage and the combine are shared).
 #include <hip/hip_runtime.h>
 
+#include "strix/moe/declared_exp.hpp"
 #include "strix/hip_rot_lut275_launcher.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
 
@@ -37,6 +38,7 @@ namespace {
 namespace rl = strix::core::STRIX_PAIR_TEST_FORMAT;
 namespace gpu {
 using strix::STRIX_PAIR_TEST_HIP::launch, strix::STRIX_PAIR_TEST_HIP::project_a8, strix::STRIX_PAIR_TEST_HIP::swiglu_a8;
+using strix::STRIX_PAIR_TEST_HIP::swiglu_clamped_a8;
 using strix::hip_rot_lut325::combine_pairs, strix::hip_rot_lut325::stage_a8;
 }  // namespace gpu
 
@@ -184,7 +186,8 @@ void stage_cases() {
 
 // One walk against the host statement: every pair p of `ids` (row-major [inputs, top]) on expert ids[p].
 // direct: pair p is group p. Otherwise the expert-major lists. chunk: 1 or 4.
-void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison) {
+// clamped: the gated walk with the clamped activation, on inputs large enough that both clamps act.
+void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false) {
     const std::string what = "N=" + std::to_string(s.rows) + " K=" + std::to_string(s.columns) + " E=" + std::to_string(s.experts) +
                              " R=" + std::to_string(inputs) + " top=" + std::to_string(top) + (grouped ? " grouped" : " direct") +
                              " chunk=" + std::to_string(chunk) + (gated ? " gated" : "");
@@ -194,7 +197,7 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     const auto gate_image = rl::pack(s, weights);
     const auto up_image = rl::pack(s, random_values(s.weights(), s.columns + 77U));
     const auto gate = rl::View::open(rl::bytes(gate_image)), up = rl::View::open(rl::bytes(up_image));
-    const auto x = random_values(std::size_t{inputs} * s.columns, inputs + 11U, 0.0031F);
+    const auto x = random_values(std::size_t{inputs} * s.columns, inputs + 11U, clamped ? 3.1F : 0.0031F);
     const auto staged = host_stage(x, s.columns);
     const unsigned pairs = inputs * top;
     std::vector<std::uint32_t> ids(pairs);
@@ -218,7 +221,9 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         rl::gemv_a8(gate, codes, steps, 1, gated ? std::span(g) : y, ids[slot]);
         if (gated) {
             rl::gemv_a8(up, codes, steps, 1, u, ids[slot]);
-            for (unsigned n = 0; n < s.rows; ++n) y[n] = rl::swiglu(g[n], u[n]);
+            for (unsigned n = 0; n < s.rows; ++n)
+                y[n] = clamped ? strix::moe::declared_math::swiglu_clamped(g[n], u[n], strix::core::rot_lut325::kSwigluClampLimit)
+                               : rl::swiglu(g[n], u[n]);
         }
     }
 
@@ -247,7 +252,10 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         bad.tiles[0] = bad.tiles[0].first(bad.tiles[0].size() - rl::kTileBytes);
         check(gpu::project_a8(bad, nullptr) == hipErrorInvalidValue, "short image accepted");
     }
-    ok(gated ? gpu::swiglu_a8(a, nullptr) : gpu::project_a8(a, nullptr));
+    if (clamped)
+        check(gpu::swiglu_clamped_a8(a, 6.0F, nullptr) == hipErrorInvalidValue, "a clamp limit without kernels accepted");
+    ok(clamped ? gpu::swiglu_clamped_a8(a, strix::core::rot_lut325::kSwigluClampLimit, nullptr)
+               : gated ? gpu::swiglu_a8(a, nullptr) : gpu::project_a8(a, nullptr));
     ok(hipDeviceSynchronize());
     const auto y = dy.read();
     check(y.front() == kGuard && y.back() == kGuard, "walk wrote outside its pairs");
@@ -558,6 +566,8 @@ int main(int argc, char** argv) try {
         }
     for (const unsigned chunk : {1U, 4U}) {
         walk_case({37, 2048, 7}, 9, 4, false, chunk, true, false);  // 37 panels: a burst that ends inside the matrix
+        walk_case({37, 2048, 7}, 9, 4, true, chunk, true, false, true);   // the clamped activation, grouped
+        walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true, true);    // the same on a decode step with a poisoned pair
         walk_case({38, 1024, 7}, 9, 4, true, chunk, false, true);   // two rows per tile, a poisoned pair
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true);    // a decode step with one expert outside the bank
         walks += 3;

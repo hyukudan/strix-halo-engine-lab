@@ -99,6 +99,12 @@ STRIX_NUMERIC_HD inline float swiglu(float gate, float up) {
     return gate * numeric::declared_sigmoid(gate) * up;
 }
 
+// Gated activation of a family that clamps (moe::swiglu_clamp: the gate from
+// above, up on both sides): moe::declared_math::swiglu_clamped at this limit,
+// the one the device walks are instantiated for. A launch with another
+// limit is refused.
+inline constexpr float kSwigluClampLimit = 10.0F;
+
 // Integer evaluation (kIntegerIdentity). All spans refer to device memory
 // that stays live through stream completion.
 // Input stage: x [rows, columns] -> codes [rows, columns], steps [rows, columns / 64].

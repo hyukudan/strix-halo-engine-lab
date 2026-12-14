@@ -17,5 +17,8 @@ namespace strix::hip_rot_lut325 {
 [[nodiscard]] hipError_t stage_a8(const core::rot_lut325::StageA8Launch& args, hipStream_t stream);
 [[nodiscard]] hipError_t project_a8(const core::rot_lut325::WalkA8Launch& args, hipStream_t stream);
 [[nodiscard]] hipError_t swiglu_a8(const core::rot_lut325::WalkA8Launch& args, hipStream_t stream);
+// The same walk with the clamped activation moe::declared_math::swiglu_clamped(gate, up, limit). The kernels hold
+// core::rot_lut325::kSwigluClampLimit; any other limit returns hipErrorInvalidValue before a launch.
+[[nodiscard]] hipError_t swiglu_clamped_a8(const core::rot_lut325::WalkA8Launch& args, float limit, hipStream_t stream);
 [[nodiscard]] hipError_t combine_pairs(const core::rot_lut325::CombineLaunch& args, hipStream_t stream);
 }  // namespace strix::hip_rot_lut325

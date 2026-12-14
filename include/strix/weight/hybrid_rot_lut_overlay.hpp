@@ -9,7 +9,8 @@
 //   dense               attention projections, dense FFN layers          yes
 //   shared-expert       the always-on expert of a MoE layer              yes
 //   drafter             a matrix read by draft passes only               yes (the target verifies every draft)
-//   routed-expert       routed expert banks                              only as rot-lut325 entries, only when selected
+//   routed-expert       routed expert banks                              only as pair entries (rot-lut325, rot-lut275),
+//                                                                        only when that width is selected
 //                                                                        (kRoutedEnv) and the family has a routed site;
 //                                                                        any other routed entry refuses the pack as a whole
 //
@@ -20,7 +21,9 @@
 // its window of each). The evaluation is the family's routed launch on the shared integer walk
 // (core::rot_lut325::kIntegerIdentity), for every pass. Off (the default), routed entries of an admitted pack stay
 // unbound and the routed banks are untouched. A family without a routed site refuses a pack that codes a routed
-// bank, as before.
+// bank, as before. kRoutedEnv=rot-lut275 is the same statement for rot-lut275 entries (2.75 bit per weight,
+// core::rot_lut275::kIntegerIdentity) of a family whose routed launch reads that width (Family::routed275_site); the
+// switch selects one width, and entries of the other width stay unbound.
 //
 // One contract for every family and backend. A family supplies its tensor naming map (Family::classify) and the
 // matrices its build has a launch site for; everything else is here: the switches, the tier rule, the pack admission
@@ -36,8 +39,9 @@
 //                                      checks every bound matrix's shape against the loaded model.)
 //   STRIX_HYBRID_ROT_LUT_PACK_ID       64 hex digits: pinned content identity of the pack (optional).
 //   STRIX_HYBRID_ROT_LUT_ROLES         comma list of head, dense, shared-expert, drafter (default: all four).
-//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325: bind the pack's rot-lut325 routed-expert entries in
-//                                      place of the family's routed banks (TURBO first gate; refused under EXACT).
+//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325 | rot-lut275: bind the pack's routed-expert entries
+//                                      of that pair width in place of the family's routed banks (TURBO first gate;
+//                                      refused under EXACT).
 //   STRIX_HYBRID_ROT_LUT_WIDE          off (default) | f16: draft and prefill passes of 17 rows or more through the
 //                                      FP16 evaluation (its own numerical identity; decode and verify stay integer).
 //   STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN  0 (default) | 1: admit the overlay under the EXACT / quality profile as an
@@ -160,6 +164,7 @@ struct Request {
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
     bool routed = false;              // kRoutedEnv=rot-lut325: bind rot-lut325 routed-expert entries
+    bool routed275 = false;           // kRoutedEnv=rot-lut275: bind rot-lut275 routed-expert entries
     bool exact_opt_in = false;
     Tier tier = Tier::exact;
     [[nodiscard]] bool on() const noexcept { return !pack.empty(); }
@@ -187,6 +192,7 @@ struct Family {
     RoleMask head_serves = 0;         // pack labels the family's head site launches (head; drafter with a draft head pass)
     RoleMask bound = 0;               // roles of the other matrices this build has a launch site for
     bool routed_site = false;         // the build has a routed launch on rot-lut325 banks (the routed replacement)
+    bool routed275_site = false;      // the same on rot-lut275 banks
     // Whether a matrix the family classifies as `family_role`, labelled `label` in the pack, has a launch site.
     [[nodiscard]] constexpr bool launches(Role family_role, Role label) const noexcept {
         return family_role == Role::head ? (head_serves & mask(label)) != 0U : (bound & mask(family_role) & mask(label)) != 0U;
@@ -229,6 +235,7 @@ struct AdmittedSite {
 };
 // Width word of a rot-lut325 site (AdmittedSite::bits), as in the pack tools.
 inline constexpr unsigned kRoutedBits = rot_lut::kPairBits;
+inline constexpr unsigned kRouted275Bits = rot_lut::kPair275Bits;  // the same for a rot-lut275 site
 
 // An open, admitted overlay (or none). Every refusal is one strix-decline/v1 record written to `log` and to the
 // process log; the object is then off and the family keeps its incumbent matrices.
@@ -250,8 +257,9 @@ public:
     [[nodiscard]] const std::string& regime() const noexcept { return regime_; }
     // Maps a bound site (the checked container verifies its payload digest on this first access).
     [[nodiscard]] Status bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const;
-    // The same for a routed (rot-lut325) site: the tiles of one expert matrix.
+    // The same for a routed site: the tiles of one expert matrix, by the site's pair width (rot-lut325, rot-lut275).
     [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) const;
+    [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles275& out) const;
     // Admitted routed-expert sites, and how many of them are bound.
     [[nodiscard]] std::size_t routed_sites() const noexcept { return routed_sites_; }
     [[nodiscard]] std::size_t routed_bound() const noexcept { return routed_bound_; }
@@ -450,7 +458,8 @@ inline Request request_from(const Lookup& env) {
     if (detail::is_set(parameters[5].value)) {
         const std::string_view routed = parameters[5].value;
         if (routed == "rot-lut325") request.routed = true;
-        else if (routed != "off") detail::reject(kRoutedEnv, routed, "expected off or rot-lut325");
+        else if (routed == "rot-lut275") request.routed275 = true;
+        else if (routed != "off") detail::reject(kRoutedEnv, routed, "expected off, rot-lut325 or rot-lut275");
     }
     return request;
 }
@@ -523,7 +532,9 @@ inline std::string describe(const Family& family, const Resolution& resolution) 
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
            (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
            (r.routed && family.routed_site ? std::string("rot-lut325 (requested; in place of ") + std::string(family.routed_storage) + ")"
-                                           : std::string(family.routed_storage)) +
+            : r.routed275 && family.routed275_site
+                ? std::string("rot-lut275 (requested; in place of ") + std::string(family.routed_storage) + ")"
+                : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
 }
 

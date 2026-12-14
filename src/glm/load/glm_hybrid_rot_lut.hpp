@@ -15,6 +15,7 @@
 // their incumbent storage until their sites bind the shared launch.
 #include "strix/core/rot_lut325.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
+#include "strix/weight/hybrid_rot_lut_routed.hpp"
 
 #include <array>
 #include <charconv>
@@ -44,13 +45,11 @@ inline constexpr hy::Family kFamily{"glm", "EXL3 trellis routed banks", classify
 // Identity of a run with at least one replaced layer: the rot-lut325 image evaluated by the integer walk, the family's
 // R15 activation and R16 combine unchanged, the shared expert on its EXL3 arithmetic.
 inline constexpr std::string_view kRoutedIdentity = "glm-routed-rot-lut325-a8g64-v1";
-inline constexpr unsigned kRoutedMatrices = 3U;
+using hy::kRoutedMatrices;
 inline constexpr std::array<std::string_view, kRoutedMatrices> kRoutedMatrixNames{"gate_proj", "up_proj", "down_proj"};
 
 // "...layers.L.mlp.experts.E.{gate,up,down}_proj[.weight]" -> (L, E, matrix 0 gate / 1 up / 2 down).
-struct RoutedName {
-    unsigned layer = 0, expert = 0, matrix = 0;
-};
+using hy::RoutedName;
 [[nodiscard]] inline std::optional<RoutedName> parse_routed(std::string_view tensor) noexcept {
     constexpr std::string_view layers = ".layers.", experts = ".mlp.experts.";
     const auto number = [&](std::size_t at, unsigned& value) -> std::size_t {
@@ -90,63 +89,23 @@ struct RoutedGeometry {
     return {{slice, hidden, experts}, {hidden, slice, experts}};
 }
 
-// Which MoE layers the pack replaces. sites[layer][(expert * 3) + matrix] for a replaced layer; empty otherwise.
-struct RoutedPlan {
-    std::vector<std::vector<const hy::AdmittedSite*>> layers;  // indexed by layer
-    std::vector<std::string> declines;                          // one line per layer the pack codes but cannot replace
-    unsigned replaced = 0;
-    [[nodiscard]] bool replaces(unsigned layer) const noexcept { return layer < layers.size() && !layers[layer].empty(); }
-};
-// A layer in [first_moe, layer_end) other than `mtp_layer` is replaced when every one of its experts x 3 routed
-// matrices is a bound rot-lut325 site of the checkpoint shape (gate / up [expert_width, hidden], down
-// [hidden, expert_width]). Anything less keeps the layer's EXL3 routed banks, with one decline line.
+// Which MoE layers the pack replaces (the shared rule of strix/weight/hybrid_rot_lut_routed.hpp with this family's
+// names and shapes). A layer in [first_moe, layer_end) other than `mtp_layer` is replaced when every one of its
+// experts x 3 routed matrices is a bound rot-lut325 site of the checkpoint shape (gate / up [expert_width, hidden],
+// down [hidden, expert_width]). Anything less keeps the layer's EXL3 routed banks, with one decline line.
+using hy::RoutedPlan;
 [[nodiscard]] inline RoutedPlan plan_routed(std::span<const hy::AdmittedSite> sites, unsigned first_moe, unsigned layer_end,
                                             unsigned mtp_layer, unsigned experts, unsigned hidden, unsigned expert_width) {
-    RoutedPlan plan;
-    const std::size_t per_layer = std::size_t{experts} * kRoutedMatrices;
-    std::vector<std::vector<const hy::AdmittedSite*>> found;
-    std::vector<std::size_t> count;
-    std::vector<std::string> defect;
-    for (const auto& site : sites) {
-        if (site.role != hy::Role::routed_expert) continue;
-        const auto name = parse_routed(site.tensor);
-        if (!name) continue;
-        if (name->layer >= found.size()) {
-            found.resize(name->layer + 1U);
-            count.resize(name->layer + 1U, 0U);
-            defect.resize(name->layer + 1U);
-        }
-        auto& layer = found[name->layer];
-        if (layer.empty()) layer.assign(per_layer, nullptr);
-        std::string& why = defect[name->layer];
-        const bool wide = name->matrix != 2U;
-        if (name->expert >= experts) why = site.tensor + " names an expert outside the bank";
-        else if (!site.bound) why = "its routed entries are not bound (STRIX_HYBRID_ROT_LUT_ROUTED is off)";
-        else if (site.bits != hy::kRoutedBits) why = site.tensor + " is not a rot-lut325 entry";
-        else if (site.rows != (wide ? expert_width : hidden) || site.columns != (wide ? hidden : expert_width))
-            why = site.tensor + " is " + std::to_string(site.rows) + " x " + std::to_string(site.columns) + ", not the checkpoint shape";
-        else {
-            auto& slot = layer[std::size_t{name->expert} * kRoutedMatrices + name->matrix];
-            count[name->layer] += slot == nullptr ? 1U : 0U;
-            slot = &site;
-        }
-    }
-    plan.layers.resize(found.size());
-    for (unsigned l = 0; l < found.size(); ++l) {
-        if (found[l].empty()) continue;
-        std::string why = defect[l];
-        if (why.empty() && (l < first_moe || l >= layer_end)) why = "the layer is not a resident MoE layer of this run";
-        if (why.empty() && l == mtp_layer) why = "the MTP layer keeps its EXL3 routed bank";
-        if (why.empty() && count[l] != per_layer)
-            why = "the pack codes " + std::to_string(count[l]) + " of its " + std::to_string(per_layer) + " routed matrices";
-        if (!why.empty()) {
-            plan.declines.push_back("layer " + std::to_string(l) + ": " + why + "; its routed experts stay on EXL3");
-            continue;
-        }
-        plan.layers[l] = std::move(found[l]);
-        ++plan.replaced;
-    }
-    return plan;
+    hy::RoutedRule rule;
+    rule.experts = experts;
+    rule.hidden = hidden;
+    rule.expert_width = expert_width;
+    rule.incumbent = "EXL3";
+    return hy::plan_routed(sites, rule, parse_routed, [&](unsigned layer) -> std::string {
+        if (layer < first_moe || layer >= layer_end) return "the layer is not a resident MoE layer of this run";
+        if (layer == mtp_layer) return "the MTP layer keeps its EXL3 routed bank";
+        return {};
+    });
 }
 
 }  // namespace strix::glm::hybrid_rot_lut
