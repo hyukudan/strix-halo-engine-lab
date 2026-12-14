@@ -42,6 +42,16 @@ namespace strix::spec::pair_round {
     return ranks > 1U ? slot % ranks : 0U;
 }
 
+// The slots one rank drafts are every `ranks`-th slot, so they have a dense rank-local index: a drafter that keeps
+// state per drafted slot sizes it by owned_slot_count and addresses it by owned_slot_index (valid for an owned slot).
+[[nodiscard]] constexpr std::uint32_t owned_slot_count(std::uint32_t slots, std::uint32_t ranks, std::uint32_t rank) noexcept {
+    if (ranks <= 1U) return rank == 0U ? slots : 0U;
+    return rank < ranks && slots > rank ? (slots - rank + ranks - 1U) / ranks : 0U;
+}
+[[nodiscard]] constexpr std::uint32_t owned_slot_index(std::uint32_t slot, std::uint32_t ranks) noexcept {
+    return ranks > 1U ? slot / ranks : slot;
+}
+
 inline constexpr std::uint32_t kMaxRows = 8;
 struct SlotDraft {
     std::uint32_t slot;

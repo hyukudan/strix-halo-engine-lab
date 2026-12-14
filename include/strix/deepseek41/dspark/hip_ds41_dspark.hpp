@@ -78,6 +78,16 @@ public:
     // 37-39, reduced by enqueue_main_hidden); the caller's producer must be complete or ordered on
     // `stream` (nullptr: the drafter waits for the whole device).
     void append_hidden_device(const float* main_hidden, std::uint32_t rows, void* stream = nullptr);
+    // Group preparation of several contexts before one draft batch. begin_group orders the drafter's stream behind
+    // everything already enqueued on `producer` with a device event (no host wait; nullptr waits for the whole
+    // device). Until settle_group, append_hidden_group and add_vocabulary of any selected context are enqueued without
+    // a host wait: the host memory their uploads read is leased and released only after settle_group has waited for
+    // the stream once. reset, append_hidden_device, draft and draft_batch settle an open group first, so a lease
+    // never outlives the next use of the drafter.
+    void begin_group(void* producer);
+    void settle_group();
+    [[nodiscard]] bool group_open() const noexcept;
+    void append_hidden_group(const float* main_hidden, std::uint32_t rows);
     // One draft step from `token` at position next() (as dspark::draft).
     // Keep the full attention block, but score only as many leading tokens as
     // the verifier can buy. Full diagnostic results always score the whole block.
@@ -214,6 +224,11 @@ public:
     void stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first, std::uint32_t count,
                void* stream);
     void flush(std::uint32_t slot);
+    // The staged rows of every listed slot reach its context inside the drafter's preparation group (opened here when
+    // none is open): one device-side dependency on the target stream for all of them and no host wait. The caller
+    // ends the group with DeviceDrafter::settle_group once the group's work is enqueued. The staged rows are not
+    // rewritten before that: stage() settles an open group first.
+    void flush_group(std::span<const std::uint32_t> slots);
 
 private:
     DeviceDrafter& drafter_;

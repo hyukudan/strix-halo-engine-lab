@@ -204,6 +204,12 @@ public:
     std::uint32_t sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler);
     // Both ranks sample the named row of the latest step. The leader owns the sampler.
     std::uint32_t sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
+    // Both ranks sample the named rows of the latest step (distinct, at most the sampled rows of one step) in ONE
+    // gather exchange, ONE decision call (the device sampler's request groups: consecutive entries of one sampler; a
+    // host-path policy decides alone) and ONE publish. Each id and draw equals sample_decode_token for that entry.
+    // count: record each decision in its sampler as sample_decode_token does; false leaves the count to the caller
+    // (a window whose kept prefix is known only afterwards, like the sampled rows of step()).
+    void sample_decode_rows(std::span<const batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens, bool count);
     // Pipeline TAIL of several requests (strix/ds41-pipeline-v1, ds41_pipeline_wire.hpp): a step whose layers
     // [0, first_layer) ran elsewhere (a FRONT stage). boundaries[i] is the cut after layer first_layer - 1 of the step's
     // i-th segment (the runs of equal slots of `rows`, in order): its position, rows, tokens, the stream after that

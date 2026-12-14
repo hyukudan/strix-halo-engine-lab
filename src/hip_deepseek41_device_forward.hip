@@ -1420,6 +1420,7 @@ std::vector<float> DeviceForward::window_logits() {
     return all;
 }
 
+bool DeviceForward::expert_tp() const noexcept { return impl_->expert_tp; }
 std::uint64_t DeviceForward::weight_bytes() const noexcept {
     std::uint64_t n = 0;
     for (const auto& [name, d] : impl_->weights) n += d.n;

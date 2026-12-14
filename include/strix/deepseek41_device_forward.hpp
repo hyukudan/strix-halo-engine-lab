@@ -215,6 +215,8 @@ public:
     // it grows): a pipeline TAIL receives each STEP payload here, so the boundary uploads read pinned memory directly.
     [[nodiscard]] std::span<std::uint8_t> receive_buffer(std::size_t bytes);
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept;
+    // The routed experts run the two-rank partition (ds41-expert-tp2-i1152-v1) in this forward: its numerical identity.
+    [[nodiscard]] bool expert_tp() const noexcept;
     // Tensors packed to CB4 at load (cb4_overlay) and their device bytes.
     [[nodiscard]] std::size_t cb4_tensors() const noexcept;
     // The weight overlay's description line (empty without one).

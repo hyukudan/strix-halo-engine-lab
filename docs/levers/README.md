@@ -473,6 +473,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_BF16_ATTN_VARIANT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_CB4` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_CE_PACING` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_COHORT_SAMPLE_BATCH` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_COMPRESS_AHEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_COMPRESS_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_COMPRESS_RING` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -507,6 +508,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DSPARK_COOP` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DSPARK_FORCE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_DSPARK_GROUP_PREP` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_DSPARK_MARKOV` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_MEMLOG` | flag | off | unclassified | **UNDOCUMENTED** |

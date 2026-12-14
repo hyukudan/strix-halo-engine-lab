@@ -206,6 +206,27 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The cooperative two-rank draft (`STRIX_DS41_DSPARK_COOP`) belongs to the native
+route (`--serve-route native`) with a drafter on each rank. The cohort route
+drafts every slot on its owner rank, so it reports the switch as not effective:
+the startup line `cohort DSpark coop requested R effective 0 reason=...`,
+`cohort_speculation.cooperative` in `/v1/capabilities` and `dspark_cooperative`
+in `--print-effective-config` carry requested, effective and the reason, an
+explicit `STRIX_DS41_DSPARK_COOP=1` is recorded as a declined setting, and the
+pair hello and worker identity carry the effective value.
+For the same reason a cohort rank allocates drafter contexts and kept-row
+staging only for the slots it owns: with a drafter on each rank that is half
+the slots per rank (rank 0 holds the extra one of an odd count), and a rank
+that owns no slot loads no drafter. The startup line
+`cohort DSpark contexts N of S slots`, the drafter residency used by step
+admission and `dspark_contexts` in the describe memory rows state the count.
+The native route keeps one context per slot on every drafting rank, because a
+cooperative draft and the peer's commits address any slot there.
+Sampled rows of the cohort route are decided one collective call per row by
+default. `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks batches a round's
+sampled rows and each sampled window into one gather, one sampler call and one
+publish ([details](../../engine/scheduling/multi-request-cohort.md)); it stays
+opt-in until its device check is recorded.
 The shared text route accepts up to 64 logical slots. When there are more slots
 than physical rows, the scheduler rotates through the ready lanes in bounded
 passes. The batch CLI uses the same physical limit when splitting a wide cohort.

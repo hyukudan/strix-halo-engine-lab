@@ -6,6 +6,8 @@
 // refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
+#include "deepseek41/serve/ds41_cohort_dspark.hpp"
+#include "deepseek41/serve/ds41_cohort_samples.hpp"
 #include "replica_test_transport.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -37,6 +39,7 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -522,6 +525,186 @@ void test_wide_cohort() {
     check(sv::cohort_pool_positions(0U, slots, pass_rows, cfg.capacity) == 0U &&
               sv::cohort_pool_positions(std::nullopt, pass_rows, pass_rows, cfg.capacity) == 0U,
           "explicit zero and narrow cohort keep dedicated positions");
+}
+
+// BatchForward's KV allocator (reserve / release / reset / capacity / pool_free_positions): a pool of `pool` positions
+// plus 16 per slot, first fit in units of 8 with 8 of slack per reservation; without a pool every slot owns the context.
+struct FakeKvPool {
+    FakeKvPool(std::uint32_t slots, std::uint32_t context, std::uint32_t pool)
+        : max(context), pooled(pool != 0U), held(slots, 0U), begin(slots, 0U), units(slots, 0U) {
+        if (pooled) free[0] = std::uint64_t{pool} + 16U * slots;
+    }
+    bool reserve(std::uint32_t slot, std::uint32_t positions) {
+        if (positions > max) return false;
+        if (!pooled) {
+            held.at(slot) = max;
+            return true;
+        }
+        const std::uint64_t need = (std::uint64_t{positions} + 7U) / 8U * 8U + 8U;
+        release(slot);
+        const auto it = std::find_if(free.begin(), free.end(), [&](const auto& f) { return f.second >= need; });
+        if (it == free.end()) return false;
+        const auto at = it->first, left = it->second - need;
+        free.erase(it);
+        if (left != 0U) free[at + need] = left;
+        begin[slot] = at;
+        units[slot] = need;
+        held[slot] = positions;
+        live_now += 1U;
+        peak_live = std::max(peak_live, live_now);
+        full_context += positions == max ? 1U : 0U;
+        return true;
+    }
+    void release(std::uint32_t slot) {
+        if (!pooled || units.at(slot) == 0U) return;
+        auto it = free.emplace(begin[slot], units[slot]).first;
+        if (it != free.begin()) {
+            const auto prev = std::prev(it);
+            if (prev->first + prev->second == it->first) {
+                prev->second += it->second;
+                free.erase(it);
+                it = prev;
+            }
+        }
+        const auto next = std::next(it);
+        if (next != free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            free.erase(next);
+        }
+        units[slot] = 0U;
+        held[slot] = 0U;
+        live_now -= 1U;
+    }
+    void reset(std::uint32_t) { ++resets; }
+    [[nodiscard]] std::uint32_t capacity(std::uint32_t slot) const { return held.at(slot); }
+    [[nodiscard]] std::uint64_t pool_free_positions() const {
+        std::uint64_t best = 0;
+        for (const auto& [at, len] : free) best = std::max(best, len);
+        return best >= 16U ? (best - 8U) / 8U * 8U : 0U;
+    }
+
+    std::uint32_t max;
+    bool pooled;
+    std::vector<std::uint32_t> held;
+    std::vector<std::uint64_t> begin, units;
+    std::map<std::uint64_t, std::uint64_t> free;
+    std::uint64_t resets = 0, live_now = 0, peak_live = 0, full_context = 0;
+};
+
+// The serve binding of the cohort's KV room (CohortEngineOps: bind_slot / reserve / release over CohortSlotRoom).
+struct PoolOps : FakeOps {
+    PoolOps(std::uint32_t slots, std::uint32_t context, std::uint32_t pool_positions)
+        : FakeOps(slots), pool(slots, context, pool_positions), room(pool, pool_positions, sv::ReservationRule{context, 1U, 1U, 1U}) {}
+    void bind_slot(std::uint32_t slot, std::span<const std::uint32_t> traits) {
+        check(traits.size() == 1U, "one reservation word per request");
+        room.bind(slot, traits.front());
+    }
+    void reserve(std::uint32_t slot) {
+        room.reserve(slot);
+        FakeOps::reserve(slot);
+    }
+    void release(std::uint32_t slot) {
+        room.release(slot);
+        FakeOps::release(slot);
+    }
+    FakeKvPool pool;
+    sv::CohortSlotRoom<FakeKvPool> room;
+};
+
+// A position pool reserves per request whatever the slot count is against the step's row limit: an explicit pool
+// with slots <= row_limit used to take the whole context for every slot from a pool that holds fewer contexts.
+void test_pool_binding(std::uint32_t slots) {
+    constexpr std::uint32_t pass_rows = 8U, context = 4096U;
+    const std::string name = "pool binding (slots " + std::to_string(slots) + ", row limit 8)";
+    {
+        // Saturation and release on the allocator binding: a pool of 48 positions (+ 16 per slot) and requests of
+        // 40 positions (48 units each).
+        FakeKvPool pool(slots, context, 48U);
+        sv::CohortSlotRoom<FakeKvPool> room(pool, 48U, sv::ReservationRule{context, 1U, 1U, 1U});
+        const auto whole = pool.pool_free_positions();
+        const auto fit = static_cast<std::uint32_t>((48U + 16U * slots) / 48U);
+        check(room.pooled(), name + ": the room follows the allocator's pool");
+        check(room.request_positions(31U, 8U) == 40U, name + ": a request reserves prompt + max_tokens + 1");
+        bool refused = false;
+        try {
+            (void)room.request_positions(context, 8U);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused, name + ": a request no empty pool holds is refused at admission");
+        for (std::uint32_t slot = 0; slot < fit; ++slot) {
+            check(room.fits(40U), name + ": room before saturation");
+            room.bind(slot, 40U);
+            room.reserve(slot);  // the fresh request keeps its bound reservation
+            check(pool.capacity(slot) == 40U, name + ": the slot holds its request's positions, not the context");
+        }
+        check(pool.resets == fit && pool.full_context == 0U, name + ": no slot took the whole context from the pool");
+        check(!room.fits(40U), name + ": the pool is saturated");
+        bool no_room = false;
+        try {
+            room.bind(fit, 40U);
+        } catch (const std::runtime_error&) {
+            no_room = true;
+        }
+        check(no_room, name + ": a reservation past saturation is refused");
+        room.release(0U);
+        check(room.fits(40U), name + ": a release returns its positions");
+        room.bind(fit, 40U);
+        check(pool.capacity(fit) == 40U && pool.capacity(0U) == 0U, name + ": the freed range is reused");
+        for (std::uint32_t slot = 0; slot <= fit; ++slot) room.release(slot);
+        check(pool.pool_free_positions() == whole && pool.live_now == 0U, name + ": every range returns and merges");
+    }
+    {
+        // Dedicated slots: no per-request reservation, every slot owns the context.
+        FakeKvPool pool(slots, context, 0U);
+        sv::CohortSlotRoom<FakeKvPool> room(pool, 0U, sv::ReservationRule{context, 1U, 1U, 1U});
+        check(!room.pooled() && room.request_positions(31U, 8U) == 0U && room.fits(context),
+              name + ": dedicated slots reserve nothing per request");
+        bool invalid = false;
+        try {
+            room.bind(0U, 40U);
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        room.reserve(0U);
+        check(invalid && pool.capacity(0U) == context, name + ": a dedicated slot holds the context");
+    }
+    // The decoder over the binding: a pool of two contexts serves every slot at once (prompt + max_tokens + 1 each),
+    // and a pool that holds two requests makes the others wait for a release.
+    for (const std::uint32_t pool_positions : {2U * context, 32U}) {
+        PoolOps ops(slots, context, pool_positions);
+        ops.row_limit = pass_rows;
+        auto cfg = config(slots, 0U);
+        cfg.capacity = context;
+        cfg.row_limit = pass_rows;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto schedule = ds::ds41_cohort_scheduling(cfg);
+        schedule.request_fits = [&](const CohortRequest& r) { return r.traits.empty() || ops.room.fits(r.traits.front()); };
+        CohortDecoder dec(*backend, std::move(schedule));
+        const auto prompt = prompt_of(5U, 3U);
+        const auto expected = solo(prompt, 8U);
+        for (std::uint32_t i = 0; i < slots + 2U; ++i) {
+            auto r = request(i + 1U, prompt, 8U);
+            r.traits = {ops.room.request_positions(r.prompt.size(), r.max_tokens)};
+            check(r.traits.front() == 14U, name + ": the request's pooled reservation");
+            dec.submit(std::move(r));
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == slots + 2U, name + ": every pooled request finishes");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == expected,
+                  name + ": pooled lane equals solo" + (result.error.empty() ? "" : " (" + result.error + ")"));
+        check(ops.pool.full_context == 0U, name + ": no request took the whole context");
+        if (pool_positions == 32U) {
+            // 14 positions = 24 units; 32 + 16 x slots units in the pool
+            const auto fit = (32U + 16U * slots) / 24U;
+            check(ops.pool.peak_live == std::min<std::uint64_t>(fit, slots), name + ": the pool bounds the live requests");
+        } else {
+            check(ops.pool.peak_live == slots, name + ": every slot is served from the pool at once");
+        }
+        check(ops.pool.live_now == 0U, name + ": every reservation was released");
+    }
 }
 
 void test_group() {
@@ -1654,15 +1837,570 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
     }
 }
 
+// Batched device sampling (CohortDecoderConfig::sample_batch, ds41_cohort_samples.hpp) against the row-by-row calls.
+// The fake forward decides a batch as the device does: one exchange for every row, uncounted decisions, then the
+// counts the caller asked for.
+struct BatchScoreOps : ScoreOps {
+    explicit BatchScoreOps(std::uint32_t slots, strix::dist::Transport* peer = nullptr, unsigned rank = 0)
+        : ScoreOps(slots, peer, rank), batch(*this, logits, true) {}
+
+    ds::CohortSampleBatch<BatchScoreOps, sv::FinalLogitRows<ScoreOps>> batch;
+    std::uint64_t single_calls = 0, round_calls = 0, round_rows = 0, window_calls = 0, window_rows = 0, exchanges = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> decided;  // every decided row: step row, position
+
+    std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        ++single_calls;
+        exchanges += link ? 1U : 0U;
+        return ScoreOps::sample(row, sampler, position);
+    }
+    std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        ++single_calls;
+        exchanges += link ? 1U : 0U;
+        return ScoreOps::sample_window_row(row, sampler, position);
+    }
+    void sample_decode_rows(std::span<const strix::deepseek41::batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens,
+                            bool count) {
+        check(!rows.empty() && rows.size() == tokens.size(), "a batch names one id per row");
+        const std::size_t half = kVocab / 2U, rest = kVocab - half;
+        std::vector<float> scores(rows.size() * kVocab);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            check(rows[i].sampler != nullptr, "a batch entry carries its sampler");
+            for (std::size_t j = 0; j < i; ++j) check(rows[j].row != rows[i].row, "a batch names a row once");
+            std::ranges::copy(target_row(ids.at(rows[i].row)), scores.begin() + static_cast<std::ptrdiff_t>(i * kVocab));
+        }
+        if (link) {  // one exchange for every row of the batch
+            std::vector<float> mine(rows.size() * (owner ? rest : half)), theirs(rows.size() * (owner ? half : rest));
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto row = std::span(scores).subspan(i * kVocab, kVocab);
+                const auto own = owner ? row.subspan(half) : row.first(half);
+                std::ranges::copy(own, mine.begin() + static_cast<std::ptrdiff_t>(i * own.size()));
+                std::ranges::fill(owner ? row.first(half) : row.subspan(half), -100.0F);
+            }
+            link->exchange(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(theirs)));
+            ++exchanges;
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto row = std::span(scores).subspan(i * kVocab, kVocab);
+                const auto missing = owner ? row.first(half) : row.subspan(half);
+                std::ranges::copy(std::span(theirs).subspan(i * missing.size(), missing.size()), missing.begin());
+            }
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            tokens[i] = rows[i].sampler->decide_uncounted(std::span<const float>(scores).subspan(i * kVocab, kVocab), rows[i].position, nullptr).token;
+            draws.push_back(tokens[i]);
+            decided.emplace_back(rows[i].row, rows[i].position);
+        }
+        if (count)
+            for (std::size_t i = 0; i < rows.size(); ++i) rows[i].sampler->count(strix::TokenDecision{tokens[i]});
+    }
+    void sample_rows(std::span<sv::CohortSample> rows) {
+        ++round_calls;
+        round_rows += rows.size();
+        batch.rows(rows);
+    }
+    void sample_window_rows(std::uint32_t first, strix::TokenSampler& sampler, std::uint64_t position, std::span<std::uint32_t> picks) {
+        ++window_calls;
+        window_rows += picks.size();
+        batch.window(first, sampler, position, picks);
+    }
+};
+
+struct SampleBatchRun {
+    std::vector<CohortResult> results;  // by request id
+    std::uint64_t single_calls = 0, round_calls = 0, round_rows = 0, window_calls = 0, window_rows = 0, exchanges = 0, commits = 0;
+    bool ranks_agree = true;
+};
+enum class SampleBatchArm { rows, round_only, batch };
+
+// One workload on the shared stack (CohortDecoder over the DeepSeek decoder, alone or as a host pair).
+SampleBatchRun run_sample_batch(SampleBatchArm arm, bool paired, std::uint32_t max_draft, unsigned requests, unsigned scenario) {
+    SampleBatchRun out;
+    auto cfg = config(4U, max_draft);
+    cfg.sample_batch = arm != SampleBatchArm::rows;
+    const auto submit_all = [&](CohortDecoder& decoder, unsigned& tick) {
+        for (unsigned i = 0; i < requests; ++i) {
+            CohortRequest request{i + 1U, prompt_of(9U + i % 3U, 2U + i + scenario), 14U + i % 3U, {}};
+            if (i % 3U != 1U) {  // two of three requests sample; the third stays greedy beside them
+                request.sampling.temperature = scenario % 2U == 0U ? 0.35F : 0.9F;
+                request.sampling.top_k = 3U;
+                request.sampling.seed = 1000U + 17U * scenario + i;
+                request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            }
+            if (scenario == 2U && i % 2U == 0U) request.stop = {4U, 7U};                         // a stop id ends the request
+            if (scenario == 3U && i == 0U) request.cancelled = [&tick] { return tick >= 5U; };  // cancelled between rounds
+            decoder.submit(request);
+        }
+        for (tick = 0; tick < 200U && !decoder.idle(); ++tick) decoder.step();
+        check(decoder.idle(), "sample batch: the workload drains");
+        out.results = decoder.take_finished();
+        std::ranges::sort(out.results, {}, &CohortResult::id);
+    };
+    const auto read = [&](const BatchScoreOps& a) {
+        out.single_calls = a.single_calls;
+        out.round_calls = a.round_calls;
+        out.round_rows = a.round_rows;
+        out.window_calls = a.window_calls;
+        out.window_rows = a.window_rows;
+        out.exchanges = a.exchanges;
+        out.commits = a.commits;
+    };
+    unsigned tick = 0;
+    if (!paired) {
+        BatchScoreOps a(4U);
+        auto local = ds::make_ds41_cohort(a, cfg);
+        CohortDecoder decoder(*local, ds::ds41_cohort_scheduling(cfg));
+        submit_all(decoder, tick);
+        read(a);
+        return out;
+    }
+    auto [lead, follow] = host_pair();
+    BatchScoreOps a(4U, lead.get()), b(4U, follow.get(), 1U);
+    auto local = ds::make_ds41_cohort(a, cfg);
+    auto peer_cfg = cfg;
+    peer_cfg.rank = 1U;
+    auto remote = ds::make_ds41_cohort(b, peer_cfg);
+    auto options = ds::ds41_cohort_replica(cfg, 0, *lead, "ds41-host");
+    auto other = ds::ds41_cohort_replica(peer_cfg, 0, *follow, "ds41-host");
+    check(options.collective_window_samples == cfg.sample_batch, "sample batch: the replica offers the window call with the binding");
+    if (arm == SampleBatchArm::round_only) options.collective_window_samples = other.collective_window_samples = false;
+    sv::ReplicatedCohort pair(*local, *lead, options);
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, other); });
+    try {
+        CohortDecoder decoder(pair, ds::ds41_cohort_scheduling(cfg));
+        submit_all(decoder, tick);
+        pair.close();
+    } catch (...) {
+        lead->abort("sample batch fixture");
+        throw;
+    }
+    (void)replica.get();
+    read(a);
+    // rank 1 made the same collective calls on the same rows, with equal samplers
+    out.ranks_agree = a.draws == b.draws && a.decided == b.decided && a.single_calls == b.single_calls &&
+        a.round_calls == b.round_calls && a.round_rows == b.round_rows && a.window_calls == b.window_calls &&
+        a.window_rows == b.window_rows && a.exchanges == b.exchanges && a.steps == b.steps && a.commits == b.commits;
+    return out;
+}
+
+void test_sample_batch() {
+    const auto same = [](const SampleBatchRun& x, const SampleBatchRun& y, const std::string& what) {
+        check(x.results.size() == y.results.size(), what + ": every request finished");
+        for (std::size_t i = 0; i < std::min(x.results.size(), y.results.size()); ++i) {
+            const auto& p = x.results[i];
+            const auto& q = y.results[i];
+            check(p.id == q.id && p.ids == q.ids && p.error == q.error && p.finish == q.finish && p.cancelled == q.cancelled &&
+                      p.sampling == q.sampling && p.sampling_receipt == q.sampling_receipt,
+                  what + ": request " + std::to_string(p.id) + " has the same ids, finish and sampling receipt");
+        }
+    };
+    std::uint64_t windows = 0, rounds = 0, rollbacks = 0, stops = 0, cancels = 0;
+    for (const bool paired : {false, true}) {
+        for (const std::uint32_t max_draft : {0U, 3U}) {
+            for (const unsigned requests : {1U, 4U, 6U}) {  // 6 requests on 4 slots: slots are reused by new samplers
+                for (unsigned scenario = 0; scenario < 4U; ++scenario) {
+                    const auto what = std::string("sample batch ") + (paired ? "pair" : "solo") + " draft " + std::to_string(max_draft) +
+                        " requests " + std::to_string(requests) + " scenario " + std::to_string(scenario);
+                    const auto rows = run_sample_batch(SampleBatchArm::rows, paired, max_draft, requests, scenario);
+                    const auto batch = run_sample_batch(SampleBatchArm::batch, paired, max_draft, requests, scenario);
+                    same(rows, batch, what);
+                    check(rows.ranks_agree && batch.ranks_agree, what + ": rank 1 follows the same calls");
+                    check(rows.round_calls == 0U && rows.window_calls == 0U, what + ": off keeps one call per sampled row");
+                    check(batch.round_calls + batch.window_calls != 0U, what + ": the batched calls serve the sampled rows");
+                    // Counts are compared inside a run only: the shared planner sizes windows from measured times, so
+                    // two runs need not stage the same rows.
+                    if (paired) {
+                        check(rows.exchanges == rows.single_calls, what + ": row by row, one exchange per decided row");
+                        check(batch.exchanges == batch.single_calls + batch.round_calls + batch.window_calls,
+                              what + ": one exchange per round call and per window call");
+                        check(batch.round_rows >= batch.round_calls && batch.window_rows >= batch.window_calls,
+                              what + ": every batched call decides at least one row");
+                    }
+                    if (paired) {
+                        // the window call needs the replica's offer: without it the round call alone is used
+                        const auto round_only = run_sample_batch(SampleBatchArm::round_only, true, max_draft, requests, scenario);
+                        same(rows, round_only, what + " (round only)");
+                        check(round_only.ranks_agree && round_only.window_calls == 0U, what + ": no window call without the replica's offer");
+                    }
+                    windows += batch.window_calls;
+                    rounds += batch.round_calls;
+                    rollbacks += batch.commits;
+                    for (const auto& r : batch.results) {
+                        stops += r.finish == "stop" ? 1U : 0U;
+                        cancels += r.cancelled ? 1U : 0U;
+                    }
+                }
+            }
+        }
+    }
+    check(rounds != 0U && windows != 0U, "sample batch: round and window calls were exercised");
+    check(rollbacks != 0U, "sample batch: sampled windows were rejected below their full depth");
+    check(stops != 0U && cancels != 0U, "sample batch: stop ids and cancellation were exercised");
+}
+
+// The cohort route's drafter contexts are owner-local (ds41_cohort_dspark.hpp): a rank allocates one per slot it
+// owns and addresses it by the slot's rank-local index. The fakes are sized like the device objects and refuse any
+// index beyond what was allocated.
+struct FakeContextDevice {
+    struct Context {
+        std::uint64_t next = 0;
+        std::vector<std::uint32_t> added;
+        std::uint32_t resets = 0, drafts = 0;
+        std::uint32_t vocabulary_core = 0;
+    };
+    struct Draft {
+        std::uint32_t context, anchor, depth;
+    };
+    std::vector<Context> contexts;
+    std::uint32_t selected = 0;
+    // host waits made, host buffers a pending upload still reads, and the preparation group (DeviceDrafter's)
+    std::uint64_t waits = 0, leases = 0, groups = 0, settles = 0;
+    bool open = false;
+    bool fail_settle = false;
+    void begin_group() {
+        check(!open, "one preparation group at a time");
+        open = true;
+        ++groups;
+    }
+    void settle_group() {
+        if (!open) return;
+        open = false;
+        ++waits;
+        ++settles;
+        leases = 0U;
+        if (fail_settle) throw std::runtime_error("settle failed");
+    }
+    [[nodiscard]] bool group_open() const { return open; }
+    void set_sequences(std::uint32_t count) { contexts.assign(count, {}); }
+    void select(std::uint32_t at) {
+        (void)contexts.at(at);
+        selected = at;
+    }
+    void reset() {
+        auto& c = contexts.at(selected);
+        const auto resets = c.resets + 1U;
+        c = {};
+        c.resets = resets;
+    }
+    void set_vocabulary(const strix::ds41::dspark::Vocab& v) { contexts.at(selected).vocabulary_core = v.core; }
+    void skip_to(std::uint64_t position) { contexts.at(selected).next = position; }
+    [[nodiscard]] std::uint64_t next() const { return contexts.at(selected).next; }
+    std::size_t add_vocabulary(std::span<const std::uint32_t> ids) {
+        auto& added = contexts.at(selected).added;
+        added.insert(added.end(), ids.begin(), ids.end());
+        if (!ids.empty()) {  // an upload of new ids: leased inside a group, waited for outside
+            if (open) ++leases;
+            else ++waits;
+        }
+        return ids.size();
+    }
+    Draft draft(std::uint32_t anchor, bool, const void*, std::uint32_t depth) {
+        ++contexts.at(selected).drafts;
+        return {selected, anchor, depth};
+    }
+};
+struct FakeContextTaps {
+    static constexpr std::uint32_t capacity = 128U;
+    struct Staged {
+        std::uint32_t first, count;
+    };
+    FakeContextTaps(FakeContextDevice& d, std::uint32_t count) : device(d), pending(count) {}
+    FakeContextDevice& device;
+    std::vector<std::vector<Staged>> pending;
+    std::vector<Staged> staged;  // every stage call, in order
+    void reset(std::uint32_t at) { pending.at(at).clear(); }
+    void stage(std::uint32_t at, int, std::uint32_t first, std::uint32_t count, void*) {
+        if (count == 0U) return;
+        pending.at(at).push_back({first, count});
+        staged.push_back({first, count});
+    }
+    void flush(std::uint32_t at) {
+        check(!device.open, "a one-slot flush runs outside a preparation group");
+        if (pending.at(at).empty()) return;
+        for (const auto& s : pending.at(at)) device.contexts.at(at).next += s.count;
+        pending.at(at).clear();
+        device.waits += 2U;  // the producer, then the drafter's own stream
+    }
+    void flush_group(std::span<const std::uint32_t> slots) {
+        if (!device.group_open()) device.begin_group();
+        for (const auto at : slots) {
+            if (pending.at(at).empty()) continue;
+            for (const auto& s : pending.at(at)) device.contexts.at(at).next += s.count;
+            pending.at(at).clear();
+            ++device.leases;  // the appended rows' staging is read until the group settles
+        }
+    }
+};
+struct FakeSeedRows {
+    int streams = 0;
+    std::uint32_t rows = 0;
+    std::uint64_t first = 0;
+};
+
+void test_owner_local_drafter() {
+    namespace pr = strix::spec::pair_round;
+    using Contexts = ds::CohortDraftContexts<FakeContextDevice, FakeContextTaps>;
+    const auto throws_logic = [](auto&& f) {
+        try {
+            f();
+        } catch (const std::logic_error&) {
+            return true;
+        } catch (...) {
+        }
+        return false;
+    };
+    // the count and the dense index, for every slot count and one or two drafters
+    for (std::uint32_t slots = 0; slots <= 33U; ++slots) {
+        for (const std::uint32_t ranks : {1U, 2U}) {
+            std::uint32_t total = 0;
+            for (std::uint32_t rank = 0; rank < 2U; ++rank) {
+                const ds::OwnedDraftSlots owned(slots, ranks, rank);
+                std::vector<bool> used(owned.count(), false);
+                std::uint32_t seen = 0;
+                for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                    const bool mine = pr::slot_drafter_rank(slot, ranks) == rank;
+                    check(owned.owns(slot) == mine, "owner-local contexts: ownership is the shared cohort's drafter rank");
+                    if (!mine) {
+                        check(throws_logic([&] { (void)owned.context(slot); }), "owner-local contexts: a slot of the other rank has no context");
+                        continue;
+                    }
+                    const auto at = owned.context(slot);
+                    check(at < owned.count() && !used.at(at), "owner-local contexts: each owned slot has its own allocated context");
+                    if (at < used.size()) used[at] = true;
+                    ++seen;
+                }
+                check(seen == owned.count(), "owner-local contexts: the allocation is exactly the owned slots");
+                check(!owned.owns(slots) && !owned.owns(slots + 1U), "owner-local contexts: no context beyond the slot count");
+                total += owned.count();
+            }
+            check(total == slots, "owner-local contexts: the ranks together hold one context per slot");
+        }
+    }
+    check(ds::OwnedDraftSlots(16U, 2U, 0U).count() == 8U && ds::OwnedDraftSlots(16U, 2U, 1U).count() == 8U &&
+              ds::OwnedDraftSlots(16U, 1U, 0U).count() == 16U && ds::OwnedDraftSlots(16U, 1U, 1U).count() == 0U,
+          "owner-local contexts: two drafters halve each rank's contexts, one drafter keeps them on rank 0");
+
+    for (const std::uint32_t ranks : {1U, 2U}) {
+        for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+            const std::uint32_t slots = 5U;
+            const ds::OwnedDraftSlots owned(slots, ranks, rank);
+            FakeContextDevice device;
+            device.set_sequences(owned.count());
+            FakeContextTaps taps(device, owned.count());
+            Contexts contexts(device, taps, owned, "full");
+            // every owned slot serves a request, in an order that interleaves the contexts
+            std::vector<Rows> hist(slots);
+            for (std::uint32_t slot = slots; slot-- != 0U;) {
+                if (!contexts.owns(slot)) {
+                    check(throws_logic([&] { contexts.seed(slot, hist[slot], FakeSeedRows{}, nullptr); }) &&
+                              throws_logic([&] { contexts.keep(slot, 0, 0U, 1U, nullptr); }) &&
+                              throws_logic([&] { (void)contexts.prepare_draft(slot, hist[slot], 1U); }),
+                          "owner-local contexts: a slot of the other rank is refused, never allocated");
+                    continue;
+                }
+                hist[slot].assign(10U + slot, 100U + slot);
+                contexts.seed(slot, hist[slot], FakeSeedRows{0, 4U, hist[slot].size() - 4U}, nullptr);
+                const auto& c = device.contexts.at(contexts.context(slot));
+                check(c.next == hist[slot].size() && c.resets == 1U && c.added.empty(), "owner-local contexts: a seed reaches the prompt frontier");
+            }
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                if (!contexts.owns(slot)) continue;
+                const auto at = contexts.context(slot);
+                // two kept rows, then a draft: the context holds the history and the anchor
+                hist[slot].push_back(200U + slot);
+                hist[slot].push_back(300U + slot);
+                contexts.keep(slot, 0, 0U, 2U, nullptr);
+                const auto got = contexts.draft(slot, hist[slot], 7U, 5U);
+                auto want = hist[slot];
+                want.push_back(7U);
+                check(got.context == at && got.anchor == 7U && got.depth == 5U && device.contexts[at].added == want &&
+                          device.contexts[at].next == hist[slot].size(),
+                      "owner-local contexts: a draft runs on the slot's own context with its history");
+                // the next draft adds only the new row and its anchor
+                hist[slot].push_back(400U + slot);
+                contexts.keep(slot, 0, 2U, 1U, nullptr);
+                check(contexts.prepare_draft(slot, hist[slot], 8U) == at, "owner-local contexts: the batch request addresses the local context");
+                want.push_back(400U + slot);
+                want.push_back(8U);
+                check(device.contexts[at].added == want, "owner-local contexts: only uncommitted ids are added");
+                // a draft whose kept rows are missing is refused
+                hist[slot].push_back(500U);
+                check(throws_logic([&] { (void)contexts.prepare_draft(slot, hist[slot], 9U); }),
+                      "owner-local contexts: a draft behind the slot frontier is refused");
+                hist[slot].pop_back();
+            }
+            // slot reuse: a new request restarts that slot's context and leaves the others as they were
+            for (std::uint32_t slot = 0; slot < slots; ++slot) {
+                if (!contexts.owns(slot)) continue;
+                const auto at = contexts.context(slot);
+                const auto before = device.contexts;
+                contexts.keep(slot, 0, 0U, 3U, nullptr);  // rows of the finished request still staged
+                const Rows prompt(300U, 9U);  // more prefill rows than the staging holds: its last 128
+                taps.staged.clear();
+                contexts.seed(slot, prompt, FakeSeedRows{0, 300U, 0U}, nullptr);
+                check(taps.staged.size() == 1U && taps.staged[0].first == 300U - FakeContextTaps::capacity &&
+                          taps.staged[0].count == FakeContextTaps::capacity,
+                      "owner-local contexts: a seed keeps the last staged rows of the prefill");
+                check(device.contexts[at].resets == before[at].resets + 1U && device.contexts[at].next == prompt.size() &&
+                          device.contexts[at].added.empty() && device.contexts[at].drafts == 0U,
+                      "owner-local contexts: a reused slot restarts its context at the new prompt");
+                (void)contexts.prepare_draft(slot, prompt, 3U);
+                check(device.contexts[at].added.size() == prompt.size() + 1U, "owner-local contexts: a reused slot adds its whole new history");
+                for (std::uint32_t other = 0; other < owned.count(); ++other) {
+                    if (other == at) continue;
+                    check(device.contexts[other].next == before[other].next && device.contexts[other].added == before[other].added &&
+                              device.contexts[other].resets == before[other].resets,
+                          "owner-local contexts: reusing a slot leaves the other contexts untouched");
+                }
+                check(throws_logic([&] { contexts.seed(slot, prompt, FakeSeedRows{0, 4U, 0U}, nullptr); }),
+                      "owner-local contexts: prefill rows short of the frontier are refused");
+            }
+        }
+    }
+    // a rank that owns no slot (the second drafter of a one-slot pair) builds no contexts
+    {
+        const ds::OwnedDraftSlots none(1U, 2U, 1U);
+        FakeContextDevice device;
+        FakeContextTaps taps(device, 0U);
+        bool refused = false;
+        try {
+            Contexts contexts(device, taps, none, "full");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(none.count() == 0U && refused, "owner-local contexts: a rank that owns no slot has no drafter state");
+    }
+}
+
+// Grouped draft preparation (CohortDraftContexts::prepare_drafts) against prepare_draft per slot: the same context
+// state with one host wait for the batch, and the group closed on every path out.
+void test_grouped_draft_preparation() {
+    using Contexts = ds::CohortDraftContexts<FakeContextDevice, FakeContextTaps>;
+    struct Rig {
+        explicit Rig(std::uint32_t ranks, std::uint32_t rank) : owned(6U, ranks, rank), taps(device, owned.count()) {
+            device.set_sequences(owned.count());
+        }
+        ds::OwnedDraftSlots owned;
+        FakeContextDevice device;
+        FakeContextTaps taps;
+    };
+    for (const std::uint32_t ranks : {1U, 2U}) {
+        for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+            Rig serial(ranks, rank), grouped(ranks, rank);
+            Contexts one(serial.device, serial.taps, serial.owned, "full"), many(grouped.device, grouped.taps, grouped.owned, "full");
+            std::vector<Rows> hist(6U);
+            Rows slots;
+            for (std::uint32_t slot = 0; slot < 6U; ++slot) {
+                if (!one.owns(slot)) continue;
+                slots.push_back(slot);
+                hist[slot].assign(8U + slot, 50U + slot);
+                const FakeSeedRows seed{0, 3U, hist[slot].size() - 3U};
+                one.seed(slot, hist[slot], seed, nullptr);
+                many.seed(slot, hist[slot], seed, nullptr);
+            }
+            for (unsigned round = 0; round < 4U; ++round) {
+                // some lanes kept rows since their last draft, one did not (its context is already at the frontier)
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    const auto slot = slots[i];
+                    const auto kept = static_cast<std::uint32_t>((round + i) % 3U);
+                    for (std::uint32_t k = 0; k < kept; ++k) hist[slot].push_back(100U * (round + 1U) + slot + k);
+                    one.keep(slot, 0, 0U, kept, nullptr);
+                    many.keep(slot, 0, 0U, kept, nullptr);
+                }
+                const auto serial_waits = serial.device.waits, grouped_waits = grouped.device.waits;
+                std::vector<ds::DraftLaneView> lanes;
+                Rows want;
+                for (const auto slot : slots) {
+                    lanes.push_back({slot, hist[slot], 900U + round});
+                    want.push_back(one.prepare_draft(slot, hist[slot], 900U + round));
+                }
+                Rows got(lanes.size());
+                many.prepare_drafts(lanes, got);
+                check(got == want, "grouped preparation: the batch addresses the same contexts");
+                bool equal = true;
+                for (std::size_t c = 0; c < serial.device.contexts.size(); ++c)
+                    equal = equal && serial.device.contexts[c].next == grouped.device.contexts[c].next &&
+                        serial.device.contexts[c].added == grouped.device.contexts[c].added;
+                check(equal, "grouped preparation: every context holds the same rows and the same ids in the same order");
+                check(!grouped.device.group_open() && grouped.device.leases == 0U, "grouped preparation: the group is settled and no lease remains");
+                check(grouped.device.waits - grouped_waits == 1U, "grouped preparation: one host wait for the batch");
+                check(serial.device.waits - serial_waits >= 2U * slots.size(), "per-slot preparation waits for every slot");
+            }
+            check(grouped.device.groups == 4U && grouped.device.settles == 4U, "grouped preparation: one group per batch");
+
+            // a lane behind its frontier: the error leaves, the group is closed, the lanes before it are prepared
+            if (slots.size() >= 2U) {
+                hist[slots[0]].push_back(7U);
+                many.keep(slots[0], 0, 0U, 1U, nullptr);
+                hist[slots[1]].push_back(7U);  // no kept row staged for this one
+                const std::vector<ds::DraftLaneView> lanes{{slots[0], hist[slots[0]], 1U}, {slots[1], hist[slots[1]], 1U}};
+                Rows got(2U);
+                bool refused = false;
+                try {
+                    many.prepare_drafts(lanes, got);
+                } catch (const std::logic_error&) {
+                    refused = true;
+                }
+                check(refused && !grouped.device.group_open() && grouped.device.leases == 0U,
+                      "grouped preparation: a refused lane leaves no open group and no lease");
+                check(grouped.device.contexts[many.context(slots[0])].next == hist[slots[0]].size(),
+                      "grouped preparation: the lanes before the refused one are prepared");
+                // the slot recovers once its row arrives; a failing settle on the error path does not mask anything
+                many.keep(slots[1], 0, 0U, 1U, nullptr);
+                many.prepare_drafts(lanes, got);
+                check(!grouped.device.group_open(), "grouped preparation: the next batch runs");
+                // a slot twice in a batch, or a slot of the other rank, is refused before any device work
+                const auto groups = grouped.device.groups;
+                const std::vector<ds::DraftLaneView> twice{{slots[0], hist[slots[0]], 1U}, {slots[0], hist[slots[0]], 1U}};
+                bool twice_refused = false;
+                try {
+                    many.prepare_drafts(twice, got);
+                } catch (const std::logic_error&) {
+                    twice_refused = true;
+                }
+                check(twice_refused && grouped.device.groups == groups, "grouped preparation: a slot drafts once per batch");
+            }
+            if (ranks == 2U) {
+                const std::uint32_t foreign = rank == 0U ? 1U : 0U;
+                const auto groups = grouped.device.groups;
+                const std::vector<ds::DraftLaneView> lanes{{foreign, hist[foreign], 1U}};
+                Rows got(1U);
+                bool refused = false;
+                try {
+                    many.prepare_drafts(lanes, got);
+                } catch (const std::logic_error&) {
+                    refused = true;
+                }
+                check(refused && grouped.device.groups == groups, "grouped preparation: a slot of the other rank opens no group");
+            }
+            // the settle itself failing is reported
+            grouped.device.fail_settle = true;
+            hist[slots[0]].push_back(3U);
+            many.keep(slots[0], 0, 0U, 1U, nullptr);
+            const std::vector<ds::DraftLaneView> last{{slots[0], hist[slots[0]], 2U}};
+            Rows got(1U);
+            bool reported = false;
+            try {
+                many.prepare_drafts(last, got);
+            } catch (const std::runtime_error&) {
+                reported = true;
+            }
+            check(reported && !grouped.device.group_open(), "grouped preparation: a failed settle is reported and the group is closed");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_grouped_draft_preparation();
+    test_owner_local_drafter();
+    test_sample_batch();
     test_stream_overlap_scope();
     test_decode_overlap(1U, 0U);
     test_decode_overlap(8U, 0U);
     test_decode_overlap(8U, 7U);
     test_concurrent(0);
     test_wide_cohort();
+    for (const auto slots : {4U, 8U, 12U}) test_pool_binding(slots);  // slots <, ==, > the step's row limit
     test_group();
     test_opt_in_prefill_burst();
     test_stepped_joiner(true);

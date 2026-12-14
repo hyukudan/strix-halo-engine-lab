@@ -18,6 +18,7 @@
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
+#include "strix/ds41_pipeline_identity.hpp"
 #include "strix/ds41_pipeline_multi.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
 #include "strix/handoff_transaction.hpp"
@@ -131,15 +132,15 @@ private:
         ack.max_positions = h.max_positions;
         ack.model_identity = identity;
         ack.engine = o_.engine;
-        ack.numeric_identity = fwd_.expert_tp() ? "ds41-expert-tp2-i1152-v1" : "ds41-exact-v1";
+        ack.numeric_identity = pipe::stage_numeric_identity(fwd_.expert_tp());
         if (!pipe::same_token(h.token, token)) ack.status = 1, ack.message = "wrong session token";
         else if (h.cut != o_.cut) ack.status = 2, ack.message = "the FRONT cuts at " + std::to_string(h.cut) + ", this TAIL starts at " + std::to_string(o_.cut);
         else if (h.layers != c.num_hidden_layers || h.hidden != c.hidden_size || h.hc != c.hc_mult || h.vocab != c.vocab_size)
             ack.status = 3, ack.message = "model geometry or layer count differs";
         else if (h.model_identity != identity) ack.status = 4, ack.message = "the model files differ (layout identity)";
         else if (mh.slots < o_.slots) ack.status = 5, ack.message = "the FRONT holds " + std::to_string(mh.slots) + " slots, " + std::to_string(o_.slots) + " needed";
-        else if (h.numeric_identity.rfind(ack.numeric_identity, 0) != 0)
-            ack.status = 6, ack.message = "numeric identity " + h.numeric_identity + ", the TAIL runs " + ack.numeric_identity;
+        else if (auto why = pipe::refuse_stage_declaration(h.numeric_identity, ack.numeric_identity); !why.empty())
+            ack.status = pipe::kStatusNumericIdentity, ack.message = std::move(why);
         conn_->send(pipe::MsgType::hello_ack, first.header.request, pipe::encode(ack));
         std::printf("hetero: FRONT %s backend %s (%s), %u slots x %u rows, max positions %u: %s\n", conn_->peer().c_str(), h.backend.c_str(),
                     h.numeric_identity.c_str(), mh.slots, mh.max_rows, h.max_positions, ack.status == 0U ? "accepted" : ack.message.c_str());

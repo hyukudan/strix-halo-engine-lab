@@ -54,6 +54,59 @@ inline std::uint64_t reservation_positions(const ReservationRule& r, std::uint64
     return up < r.max_positions ? up : r.max_positions;
 }
 
+// A cohort's slot room over an engine allocator that is either dedicated (every slot owns the context) or one position
+// pool the slots share. Whether a request reserves its own positions follows the allocator's mode, never the reason
+// the pool exists: a pool requested for a cohort no wider than one pass still holds fewer positions than
+// slots x context, so a slot that took the whole context from it would starve the next one.
+// Allocator: reserve(slot, positions) -> bool, release(slot), reset(slot), capacity(slot) -> positions the slot holds,
+// pool_free_positions() -> the largest reservation that fits now. Rank-local; every call is made on both ranks.
+template <class Allocator>
+class CohortSlotRoom {
+public:
+    // pool_positions: the allocator's pool (0 = dedicated slots). Constructed while the pool is empty: the largest
+    // reservation it can ever hold bounds every request.
+    CohortSlotRoom(Allocator& allocator, std::uint32_t pool_positions, const ReservationRule& rule)
+        : allocator_(allocator), rule_(rule), pooled_(pool_positions != 0U),
+          largest_(pool_positions != 0U ? allocator.pool_free_positions() : 0U) {
+        if (rule_.max_positions == 0U || rule_.max_positions > std::numeric_limits<std::uint32_t>::max())
+            throw std::invalid_argument("cohort slot room: invalid context");
+    }
+
+    [[nodiscard]] bool pooled() const noexcept { return pooled_; }
+    // Admission (the deciding rank): the positions the request reserves from the pool; a request no empty pool could
+    // hold is refused. Dedicated slots reserve nothing per request (0).
+    [[nodiscard]] std::uint32_t request_positions(std::uint64_t prompt, std::uint64_t max_tokens) const {
+        if (!pooled_) return 0U;
+        const auto need = reservation_positions(rule_, prompt, max_tokens);
+        if (need > largest_) throw std::invalid_argument("prompt + max_tokens exceed the KV pool");
+        return static_cast<std::uint32_t>(need);
+    }
+    // Whether a reservation of `positions` fits the pool now (a dedicated slot always holds its context).
+    [[nodiscard]] bool fits(std::uint32_t positions) const {
+        return !pooled_ || positions <= allocator_.pool_free_positions();
+    }
+    // The admitted request's reservation, before its first prompt row.
+    void bind(std::uint32_t slot, std::uint32_t positions) {
+        if (!pooled_ || positions == 0U) throw std::invalid_argument("cohort route: invalid KV reservation");
+        if (!allocator_.reserve(slot, positions)) no_room(slot);
+    }
+    // A fresh request starts in the slot: its bound reservation (cleared), else the whole context.
+    void reserve(std::uint32_t slot) {
+        if (pooled_ && allocator_.capacity(slot) != 0U) allocator_.reset(slot);
+        else if (!allocator_.reserve(slot, static_cast<std::uint32_t>(rule_.max_positions))) no_room(slot);
+    }
+    void release(std::uint32_t slot) { allocator_.release(slot); }
+
+private:
+    [[noreturn]] static void no_room(std::uint32_t slot) {
+        throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
+    }
+    Allocator& allocator_;
+    ReservationRule rule_;
+    bool pooled_;
+    std::uint64_t largest_;
+};
+
 // One slot as the admission sees it.
 struct SlotSession {
     bool busy = false;          // runs a request

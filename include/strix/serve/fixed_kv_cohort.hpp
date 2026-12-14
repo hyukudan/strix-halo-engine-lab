@@ -1833,6 +1833,27 @@ public:
         if constexpr (kWindowLogits) return sampler.decide(read_row_logits(lane, row), position, nullptr).token;
         return CohortBackend::sample_row(lane, row, sampler, position);
     }
+    // A sampled window's rows in one decoder call (CohortBackend::sample_window): the rows sample_row(lane, 0..n-1)
+    // would decide, uncounted. Offered by a decoder with samples_slot_windows() / sample_slot_window(slot, sampler,
+    // first, picks) for a device policy on a staged window whose rows it serves itself; false otherwise (the caller
+    // then decides row by row).
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t first,
+                       std::span<std::uint32_t> picks) override {
+        if constexpr (kWindowSamples && requires(const Decoder& view) {
+                          { view.samples_slot_windows() } -> std::convertible_to<bool>;
+                          { decoder_->sample_slot_window(std::uint32_t{}, sampler, first, picks) } -> std::convertible_to<bool>;
+                      }) {
+            if (picks.empty() || !decoder_->samples_slot_windows() || !samples_policy_on_device(sampler.policy())) return false;
+            const auto window = std::ranges::find(windows_, lane, &Window::lane);
+            if (window == windows_.end() || picks.size() > window->rows || !window->reads_scores) return false;
+            if constexpr (kSamples) {
+                if (co_forward_scores_) return false;  // those rows are score rows of the co-forward: sample_row serves them
+            }
+            require_prefill_idle();
+            return decoder_->sample_slot_window(window->slot, sampler, first, picks);
+        }
+        return CohortBackend::sample_window(lane, sampler, first, picks);
+    }
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         if constexpr (kSamples) {
             require_prefill_idle();

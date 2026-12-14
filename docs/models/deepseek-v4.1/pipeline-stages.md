@@ -82,7 +82,7 @@ session ends). TCP with `TCP_NODELAY`; every blocking wait is bounded.
 
 | request | answer | payload |
 |---|---|---|
-| `HELLO` | `HELLO_ACK` (status 0, or 1 token / 2 cut / 3 geometry / 4 model identity / 5 max_positions) | token, K, layers, hidden, hc, vocab, max_positions, model identity (GGUF layout identity), backend, numeric identity |
+| `HELLO` | `HELLO_ACK` (status 0, or 1 token / 2 cut / 3 geometry / 4 model identity / 5 max_positions / 6 numeric identity) | token, K, layers, hidden, hc, vocab, max_positions, model identity (GGUF layout identity), backend, numeric identity |
 | `STEP` | `RESULT` | flags (1: full logits, R = 1), position, rows, tokens, stream, sections (kind, layer, first, count, bytes) / position, tokens, logits FNV per row, logits |
 | `COMMIT` | `ACK` | rows kept of the last step (verify windows) |
 | `RESET` | `ACK` | new sequence |
@@ -90,6 +90,15 @@ session ends). TCP with `TCP_NODELAY`; every blocking wait is bounded.
 | `IMPORT_STATE` | `ACK` | manifest + state with at least the TAIL's layers and the caches of the KV sources it mirrors |
 | `PING` | `PONG` | JSON status |
 | `CLOSE` | `ACK` | end of session |
+
+Numeric identity (`ds41_pipeline_identity.hpp`). Each stage names the arithmetic of the forward it constructed:
+`ds41-expert-tp2-i1152-v1` when that forward runs the two-rank expert partition (the default of a two-rank TAIL),
+`ds41-exact-v1` otherwise. The `HELLO` carries the identity the FRONT requires of the TAIL, with `+front=<identity>`
+when the FRONT's own layers run another one; the TAIL refuses (status 6) a `HELLO` that requires another identity
+than its forward's, and the FRONT refuses a TAIL that answers with another than it required. A one-device FRONT
+requires its own identity unless `--tail-numeric ds41-expert-tp2-i1152-v1` names a two-rank TAIL; the FRONT then
+reports `ds41-pipeline(front=ds41-exact-v1;tail=ds41-expert-tp2-i1152-v1)`, which is bitwise neither whole-engine
+identity. `STRIX_DS41_EXPERT_TP=0` on the TAIL keeps the whole pipeline at `ds41-exact-v1`.
 
 ## State
 
