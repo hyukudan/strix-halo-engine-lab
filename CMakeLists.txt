@@ -1292,6 +1292,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-ds41-kv16-mirror-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-ds41-kv16-mirror-tests)
     add_test(NAME strix-ds41-kv16-mirror-tests COMMAND strix-ds41-kv16-mirror-tests)
+    # DS41 prefill indexer in segment launches (opt-in): groups of windows with different lane scratches, dispatch kept.
+    add_executable(strix-ds41-index-segments-tests tests/ds41_index_segments_tests.cpp)
+    target_include_directories(strix-ds41-index-segments-tests PRIVATE include)
+    target_compile_features(strix-ds41-index-segments-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-ds41-index-segments-tests)
+    add_test(NAME strix-ds41-index-segments-tests COMMAND strix-ds41-index-segments-tests)
     # DS41 decode A8 operands: written only for a reader that takes them (trellis sites read F32).
     add_executable(strix-ds41-a8-readers-tests tests/ds41_a8_readers_tests.cpp)
     target_include_directories(strix-ds41-a8-readers-tests PRIVATE include)

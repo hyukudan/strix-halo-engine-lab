@@ -184,6 +184,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_FP16_WSPLIT", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_HC_COLLAPSE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_HC_FUSE", PrefillLeverClass::runtime},
+    {"STRIX_DS41_PREFILL_INDEX_SEGMENTS", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_JOINT", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_JOINT_LAYER", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
