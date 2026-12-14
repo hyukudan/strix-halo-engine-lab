@@ -11,6 +11,12 @@
 //
 // Payload (per rank, same size on every rank): ids [rows][C] u32 | counts [rows] u32 | scores [rows][C] f32 |
 // hval [rows][hmax] f32 (the values of the H members this rank owns, zero padded to hmax).
+//
+// Score epilogue (trait of the chain step, default NoEpilogue): a candidate's value is
+// epi.score(logit + epi.bias(markov_dot)). NoEpilogue is the identity on both (the MiniMax and DeepSeek instantiations,
+// unchanged code); an engine whose full readout rounds the Markov bias or transforms the summed score (ERNIE: BF16 bias
+// store, MultiMax hinges; markov_cand_hinges.hpp) binds its epilogue so the candidate value is the full readout's score
+// of that id up to the order of the 256-term dot.
 #include "strix/spec/dspark/markov_cand_gate.hpp"
 
 #include <cstddef>
@@ -79,6 +85,11 @@ __device__ __forceinline__ float lane_dot(const std::uint16_t* w1row, const std:
     }
     return wave_sum(acc);
 }
+
+struct NoEpilogue {
+    __device__ __forceinline__ float bias(float v) const { return v; }
+    __device__ __forceinline__ float score(float v) const { return v; }
+};
 
 struct Payload {
     std::uint32_t* ids;
@@ -436,11 +447,11 @@ __global__ __launch_bounds__(256) void v2_emit_kernel(L lg, std::uint32_t C, uns
 // One chain step of row k over [own top-C | peer top-C | own H | peer H]; one wave per candidate, 8 per block. Both
 // payloads' counts of every chained row must be C: callers check them on the host (a nonfinite logit -> the full chain),
 // or launch gated_cand_kernel, which checks them on the device (strix/spec/dspark/markov_cand_gate.hpp).
-template <class Dec>
+template <class Dec, class Epi = NoEpilogue>
 __device__ __forceinline__ void cand_body(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k,
                                           unsigned rows, const unsigned char* own, const unsigned char* peer, unsigned C,
                                           const std::uint32_t* hown, unsigned nh_own, const std::uint32_t* hpeer, unsigned nh_peer,
-                                          unsigned hmax, Cand* cand) {
+                                          unsigned hmax, Cand* cand, Epi epi = {}) {
     __shared__ float best_v[8];
     __shared__ std::uint32_t best_i[8];
     const Payload a = view(const_cast<unsigned char*>(own), C, rows), b = view(const_cast<unsigned char*>(peer), C, rows);
@@ -463,7 +474,7 @@ __device__ __forceinline__ void cand_body(const std::uint16_t* w1, const std::ui
             bv = b.hval[std::size_t{k} * hmax + q - 2 * C - nh_own];
         }
         const float acc = lane_dot<Dec>(w1 + static_cast<std::size_t>(*prev) * kRank, w2 + static_cast<std::size_t>(v) * kRank, lane);
-        c = {bv + acc, v};
+        c = {epi.score(bv + epi.bias(acc)), v};
     }
     if (lane == 0) {
         best_v[wave] = c.value;
@@ -506,7 +517,7 @@ __device__ __forceinline__ void pick_body(const Cand* cand, std::uint32_t n, Can
         *prev_out = ri[0];
     }
 }
-__global__ void pick_kernel(const Cand* cand, std::uint32_t n, Cand* out, std::uint32_t* prev_out) { pick_body(cand, n, out, prev_out); }
+[[maybe_unused]] __global__ void pick_kernel(const Cand* cand, std::uint32_t n, Cand* out, std::uint32_t* prev_out) { pick_body(cand, n, out, prev_out); }
 
 // ---- device-admitted chain (markov_cand_gate.hpp, Form::device) ----
 // The same chain step and pick, run only when rows 0..chained-1 of both payloads hold C candidates (block-uniform test
@@ -523,6 +534,15 @@ __global__ void gated_cand_kernel(const std::uint16_t* w1, const std::uint16_t* 
                                   unsigned nh_own, const std::uint32_t* hpeer, unsigned nh_peer, unsigned hmax, Cand* cand) {
     if (!chain_admitted(own, peer, C, rows, chained)) return;
     cand_body<Dec>(w1, w2, prev, k, rows, own, peer, C, hown, nh_own, hpeer, nh_peer, hmax, cand);
+}
+// The gated chain step with a score epilogue (Epi: bias / score, see the header comment).
+template <class Dec, class Epi>
+__global__ void gated_epi_cand_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k,
+                                      unsigned rows, unsigned chained, const unsigned char* own, const unsigned char* peer, unsigned C,
+                                      const std::uint32_t* hown, unsigned nh_own, const std::uint32_t* hpeer, unsigned nh_peer,
+                                      unsigned hmax, Cand* cand, Epi epi) {
+    if (!chain_admitted(own, peer, C, rows, chained)) return;
+    cand_body<Dec, Epi>(w1, w2, prev, k, rows, own, peer, C, hown, nh_own, hpeer, nh_peer, hmax, cand, epi);
 }
 [[maybe_unused]] __global__ void gated_pick_kernel(const unsigned char* own, const unsigned char* peer, unsigned C, unsigned rows,
                                                    unsigned chained, const Cand* cand, std::uint32_t n, std::uint32_t* prev_out) {

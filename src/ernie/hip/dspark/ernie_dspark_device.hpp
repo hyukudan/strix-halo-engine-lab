@@ -27,17 +27,33 @@
 //                                      so a lane's proposals equal its one-lane proposals; the decoded tile (launches of
 //                                      more than 16 rows) would change that, so a caller with decoded_tile keeps one
 //                                      lane per pass.
+//   chain_lanes(...)                   STRIX_ERNIE_DSPARK_MARKOV_CAND=1 (default 0, read at construction): the whole Markov
+//                                      readout of the pass on the device with the shared candidate chain
+//                                      (spec/dspark/device/markov_cand_kernels.hpp, device admission markov_cand_gate.hpp,
+//                                      host plan strix/spec/dspark/markov_cand_plan.hpp): per chained row each vocabulary
+//                                      half's top-C base logits plus H (largest markov_w2 rows), scored
+//                                      hinges(z + B(w2 . w1[:, prev])) by the HingesEpilogue (markov_cand_hinges.hpp), the
+//                                      pick feeding the next row on the device; ONE device fence for all lanes of the pass
+//                                      instead of one per row, and no markov_w1 row upload. A lane whose chain is refused
+//                                      (a nonfinite logit) keeps the row-by-row full readout. Draft identity "cand":
+//                                      proposals can differ from the full readout (a winner outside the candidates, or the
+//                                      dot order at a near tie); the target verifies every row, served ids are unchanged.
 //
 // Every operator is a shared family call (dense row sweep, hc_core, ops/norm, row_transforms, the ERNIE attention / FFN
 // classes bound to the drafter's tensors); no kernel body lives here. The embedding rows of the target live on rank 0: the
 // caller provides them (Embedder), the draft path asks for the anchor's row and reuses the constant noise row.
 #include "core/resident_greedy.hpp"
+#include "../../../spec/dspark/device/markov_cand_hinges.hpp"
+#include "../../../spec/dspark/device/markov_cand_kernels.hpp"
 #include "../../../spec/dspark/device/tap_mean_device.hpp"
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/ffn_device.hpp"
 #include "strix/ernie/draft.hpp"
 #include "strix/ernie/dspark_lanes.hpp"
+#include "strix/levers.hpp"
+#include "strix/spec/dspark/markov_cand_gate.hpp"
+#include "strix/spec/dspark/markov_cand_plan.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -114,10 +130,12 @@ public:
         f_norm_ = dev<float>(std::size_t{kContextChunk} * kHidden);
         stage_.resize(std::size_t{pass_rows_} * kFlat);
         segments_.reserve(pass_lanes_);
+        cand_init(w1);
     }
     DsparkDevice(const DsparkDevice&) = delete;
     DsparkDevice& operator=(const DsparkDevice&) = delete;
     ~DsparkDevice() {
+        if (cand_.host != nullptr) (void)hipHostFree(cand_.host);
         for (void* p : owned_) (void)hipFree(p);
     }
 
@@ -129,6 +147,16 @@ public:
         return bytes;
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
+    // The Markov readout form resolved at load (STRIX_ERNIE_DSPARK_MARKOV_CAND): "cand" or why the full readout stays.
+    struct MarkovCandStats {
+        bool on = false;
+        const char* reason = "off";
+        std::uint32_t C = 0, H = 0;
+        std::uint64_t chains = 0, refused = 0;  // lane chains run on the device; of those, refused (full readout redone)
+    };
+    [[nodiscard]] MarkovCandStats markov_cand_stats() const {
+        return {cand_.on, cand_.reason, cand_.counts.C, cand_.counts.H, cand_.chains, cand_.refused};
+    }
     [[nodiscard]] unsigned pass_lanes() const { return pass_lanes_; }
     void select_slot(unsigned slot) {
         for (auto& layer : attention_) layer->select_slot(slot);
@@ -267,8 +295,176 @@ public:
         }
     }
 
+    // The one-lane candidate chain of block 0 (chain_lanes over one lane). false: the caller reads the rows one by one.
+    bool markov_chain(std::uint32_t anchor, std::span<const unsigned> rows, std::vector<std::uint32_t>& out) {
+        if (!cand_.on) return false;
+        const unsigned block = 0U, depth = static_cast<unsigned>(rows.size());
+        std::uint8_t admitted = 0U;
+        out.assign(rows.size(), 0U);
+        if (!chain_lanes(std::span(&block, 1U), rows, std::span(&depth, 1U), std::span(&anchor, 1U), std::span(out),
+                         std::span(&admitted, 1U)))
+            return false;
+        return admitted != 0U;
+    }
+
+    // The candidate Markov chain of blocks `blocks` of the last run_lanes pass: lane i reads proposal rows
+    // rows[0 .. depth[i]) (consecutive, the policy's proposal rows) with prev starting at anchors[i]; its picks land in
+    // out[sum of the earlier depths ..] when admitted[i] = 1. One device fence for the call. false: the form is off or
+    // the rows do not fit the chain (nothing ran; the caller reads every lane row by row). admitted[i] = 0: lane i's
+    // chain was refused on the device (a nonfinite logit; no token written), the caller reads that lane row by row
+    // (select_lanes) over the same resident logits.
+    bool chain_lanes(std::span<const unsigned> blocks, std::span<const unsigned> rows, std::span<const unsigned> depth,
+                     std::span<const std::uint32_t> anchors, std::span<std::uint32_t> out, std::span<std::uint8_t> admitted) {
+        namespace mc = ::strix::dspark::markov_cand;
+        namespace plan = ::strix::spec::dspark::markov_cand_plan;
+        const auto lanes = static_cast<unsigned>(blocks.size());
+        if (!cand_.on || lanes == 0U || lanes > pass_lanes_ || depth.size() != lanes || anchors.size() != lanes ||
+            admitted.size() != lanes)
+            return false;
+        const long long first = plan::chain_first_row(rows, kBlock);
+        if (first < 0) return false;
+        std::size_t total = 0;
+        for (unsigned i = 0; i < lanes; ++i) {
+            if (blocks[i] >= passed_lanes_ || anchors[i] >= vocab_ || depth[i] == 0U || depth[i] > rows.size())
+                throw std::invalid_argument("ERNIE dspark: chain arguments");
+            total += depth[i];
+        }
+        if (out.size() != total) throw std::invalid_argument("ERNIE dspark: chain outputs");
+        const auto row0 = static_cast<unsigned>(first);
+        const std::uint32_t C = cand_.counts.C, half = plan::half_of(vocab_);
+        const auto nh0 = static_cast<std::uint32_t>(cand_.h.id[0].size()), nh1 = static_cast<std::uint32_t>(cand_.h.id[1].size());
+        const std::uint32_t nb = (2U * C + nh0 + nh1 + 7U) / 8U;
+        const auto* w2 = reinterpret_cast<const std::uint16_t*>(w2_->view.data);
+        const std::size_t words = plan::LaneWords::words(kBlock);
+        const auto counts_at = static_cast<std::size_t>(::strix::spec::dspark::markov_gate::payload_counts_offset(C, kBlock));
+        for (unsigned i = 0; i < lanes; ++i) {
+            std::uint32_t* host = cand_.host + std::size_t{i} * words;
+            std::uint32_t* tokens = cand_.tokens + std::size_t{i} * (kBlock + 1U);
+            const float* base = logits_ + (std::size_t{blocks[i]} * kBlock + row0) * vocab_;
+            const mc::TwoSegments lo{base, vocab_, 0U, half, 0U, nullptr, 0U, 0U, nullptr, 0U, half};
+            const mc::TwoSegments hi{base, vocab_, half, vocab_ - half, half, nullptr, 0U, 0U, nullptr, 0U, vocab_ - half};
+            cand_select(lo, depth[i], 0U, cand_.pay[0]);
+            cand_select(hi, depth[i], 1U, cand_.pay[1]);
+            check(hipMemcpyAsync(host, cand_.pay[0] + counts_at, kBlock * 4U, hipMemcpyDeviceToHost, s_), "dspark cand counts");
+            check(hipMemcpyAsync(host + kBlock, cand_.pay[1] + counts_at, kBlock * 4U, hipMemcpyDeviceToHost, s_),
+                  "dspark cand counts");
+            cand_.anchors[i] = anchors[i];
+            check(hipMemcpyAsync(tokens, cand_.anchors + i, 4U, hipMemcpyHostToDevice, s_), "dspark cand anchor");
+            for (unsigned k = 0; k < depth[i]; ++k) {
+                mc::gated_epi_cand_kernel<mc::Bf16, mc::HingesEpilogue><<<dim3(nb), dim3(256), 0, s_>>>(
+                    cand_.w1, w2, tokens + k, k, kBlock, depth[i], cand_.pay[0], cand_.pay[1], C, cand_.hid[0], nh0,
+                    cand_.hid[1], nh1, cand_.h.hmax, cand_.cand, cand_.epi);
+                mc::gated_pick_kernel<<<dim3(1), dim3(256), 0, s_>>>(cand_.pay[0], cand_.pay[1], C, kBlock, depth[i],
+                                                                     cand_.cand, nb, tokens + k + 1U);
+            }
+            check(hipGetLastError(), "dspark cand chain");
+            check(hipMemcpyAsync(host + 2U * kBlock, tokens, (kBlock + 1U) * 4U, hipMemcpyDeviceToHost, s_),
+                  "dspark cand tokens");
+        }
+        check(hipStreamSynchronize(s_), "dspark cand sync");
+        std::size_t at = 0;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const plan::LaneWords lane{cand_.host + std::size_t{i} * words, kBlock};
+            ++cand_.chains;
+            admitted[i] = lane.admitted(depth[i], C) ? 1U : 0U;
+            if (admitted[i] != 0U) std::copy_n(lane.tokens() + 1, depth[i], out.begin() + static_cast<std::ptrdiff_t>(at));
+            else ++cand_.refused;
+            at += depth[i];
+        }
+        return true;
+    }
+
 private:
     using Mix = hcc::MixRow<kHeadSpec>;
+    // The candidate chain's load-time state (STRIX_ERNIE_DSPARK_MARKOV_CAND=1 and resolved on): the markov_w1 columns as
+    // BF16 rows [vocab][256] on the device (the chain reads w1[prev] there), H by markov_w2 row norms, the two halves'
+    // payloads, the selection workspace and the pinned reply words of every lane.
+    struct CandState {
+        bool on = false;
+        const char* reason = "off";
+        ::strix::spec::dspark::markov_cand_plan::Counts counts{};
+        ::strix::spec::dspark::markov_cand_plan::HSplit h;
+        ::strix::dspark::markov_cand::HingesEpilogue epi{};
+        std::uint16_t* w1 = nullptr;
+        std::uint32_t* hid[2] = {nullptr, nullptr};
+        std::uint32_t* hpos[2] = {nullptr, nullptr};
+        unsigned char* pay[2] = {nullptr, nullptr};
+        unsigned char* ws = nullptr;
+        ::strix::dspark::markov_cand::Cand* cand = nullptr;
+        std::uint32_t* tokens = nullptr;   // device [pass_lanes][kBlock + 1]
+        std::uint32_t* host = nullptr;     // pinned: per lane LaneWords (counts of both halves, tokens), then the anchors
+        std::uint32_t* anchors = nullptr;  // inside host
+        std::uint64_t chains = 0, refused = 0;
+    } cand_;
+
+    void cand_init(std::span<const float> w1) {
+        namespace mc = ::strix::dspark::markov_cand;
+        namespace plan = ::strix::spec::dspark::markov_cand_plan;
+        const bool requested = ::strix::spec::dspark::markov_gate::parse_switch(
+            ::strix::levers::raw("STRIX_ERNIE_DSPARK_MARKOV_CAND"), "STRIX_ERNIE_DSPARK_MARKOV_CAND");
+        if (!requested) return;
+        const std::uint32_t half_n = vocab_ - plan::half_of(vocab_);
+        cand_.counts.C = plan::parse_count(::strix::levers::raw("STRIX_ERNIE_DSPARK_MARKOV_C"), "STRIX_ERNIE_DSPARK_MARKOV_C",
+                                           cand_.counts.C, half_n);
+        cand_.counts.H = plan::parse_count(::strix::levers::raw("STRIX_ERNIE_DSPARK_MARKOV_H"), "STRIX_ERNIE_DSPARK_MARKOV_H",
+                                           cand_.counts.H, vocab_);
+        const bool w2_rows = w2_->format == wd::Format::bf16 && w2_->view.inputs == mc::kRank &&
+                             w2_->view.row_bytes == std::size_t{mc::kRank} * 2U &&
+                             reinterpret_cast<std::uintptr_t>(w2_->view.data) % 16U == 0U && kBlock <= mc::kMaxRows;
+        const auto r = plan::resolve(true, w2_rows, plan::bf16_exact(w1), vocab_, cand_.counts.C);
+        cand_.reason = r.reason;
+        if (!r.on) {
+            std::fprintf(stderr, "ernie dspark markov cand: off (%s)\n", r.reason);
+            return;
+        }
+        std::vector<std::uint16_t> bits(w1t_.size());
+        for (std::size_t i = 0; i < bits.size(); ++i) bits[i] = plan::bf16_bits(w1t_[i]);
+        cand_.w1 = dev<std::uint16_t>(bits.size());
+        check(hipMemcpyAsync(cand_.w1, bits.data(), bits.size() * 2U, hipMemcpyHostToDevice, s_), "dspark cand w1");
+        // H: markov_w2 rows by sum of squares (ranking only; one load-time fence)
+        float* norms = dev<float>(vocab_);
+        const auto* w2 = reinterpret_cast<const std::uint16_t*>(w2_->view.data);
+        mc::norm_kernel<mc::Bf16><<<dim3((vocab_ + 7U) / 8U), dim3(256), 0, s_>>>(w2, vocab_, norms);
+        check(hipGetLastError(), "dspark cand norms");
+        std::vector<float> host_norms(vocab_);
+        check(hipMemcpyAsync(host_norms.data(), norms, std::size_t{vocab_} * 4U, hipMemcpyDeviceToHost, s_), "dspark cand norms");
+        check(hipStreamSynchronize(s_), "dspark cand norms");
+        cand_.h = plan::split_h(plan::norm_order(host_norms), cand_.counts.H, vocab_);
+        for (unsigned h = 0; h < 2U; ++h) {
+            cand_.hid[h] = dev<std::uint32_t>(std::max<std::size_t>(cand_.h.id[h].size(), 1U));
+            cand_.hpos[h] = dev<std::uint32_t>(std::max<std::size_t>(cand_.h.pos[h].size(), 1U));
+            check(hipMemcpyAsync(cand_.hid[h], cand_.h.id[h].data(), cand_.h.id[h].size() * 4U, hipMemcpyHostToDevice, s_),
+                  "dspark cand H");
+            check(hipMemcpyAsync(cand_.hpos[h], cand_.h.pos[h].data(), cand_.h.pos[h].size() * 4U, hipMemcpyHostToDevice, s_),
+                  "dspark cand H");
+            cand_.pay[h] = dev<unsigned char>(mc::payload_bytes(cand_.counts.C, kBlock, cand_.h.hmax));
+        }
+        const std::uint32_t n_max = plan::half_of(vocab_), nb_max = (n_max + mc::kCh - 1U) / mc::kCh;
+        cand_.ws = dev<unsigned char>(mc::ws_bytes(nb_max, n_max, kBlock));
+        check(hipMemsetAsync(cand_.ws, 0, mc::ws_words(nb_max, kBlock) * 4U, s_), "dspark cand ws");
+        cand_.cand = dev<mc::Cand>((2U * cand_.counts.C + cand_.counts.H + 7U) / 8U);
+        cand_.tokens = dev<std::uint32_t>(std::size_t{pass_lanes_} * (kBlock + 1U));
+        const std::size_t words = plan::LaneWords::words(kBlock) * pass_lanes_ + pass_lanes_;
+        check(hipHostMalloc(reinterpret_cast<void**>(&cand_.host), words * 4U, hipHostMallocDefault), "dspark cand pinned");
+        cand_.anchors = cand_.host + plan::LaneWords::words(kBlock) * pass_lanes_;
+        cand_.epi = mc::hinges_epilogue(hinges_, true);
+        check(hipStreamSynchronize(s_), "dspark cand load");
+        cand_.on = true;
+        std::fprintf(stderr, "ernie dspark markov cand: on (C %u, H %u)\n", cand_.counts.C, cand_.counts.H);
+    }
+    // Top-C + owned-H payload of one half over `rows` chained rows (the shared v2 selection).
+    void cand_select(const ::strix::dspark::markov_cand::TwoSegments& lg, unsigned rows, unsigned h, unsigned char* pay) {
+        namespace mc = ::strix::dspark::markov_cand;
+        const std::uint32_t nb = (lg.n + mc::kCh - 1U) / mc::kCh;
+        mc::v2_hist_kernel<mc::TwoSegments><<<dim3(nb, rows), dim3(mc::kV2Threads), 0, s_>>>(lg, kBlock, cand_.ws, nb);
+        mc::v2_compact_kernel<mc::TwoSegments><<<dim3(nb, rows), dim3(mc::kV2Threads), 0, s_>>>(lg, cand_.counts.C, kBlock,
+                                                                                              cand_.ws, nb);
+        mc::v2_refine_kernel<<<dim3(rows), dim3(1024), 0, s_>>>(lg.n, cand_.counts.C, kBlock, cand_.ws, nb, pay);
+        mc::v2_emit_kernel<mc::TwoSegments><<<dim3(nb, rows), dim3(mc::kV2Threads), 0, s_>>>(
+            lg, cand_.counts.C, kBlock, cand_.hpos[h], static_cast<std::uint32_t>(cand_.h.pos[h].size()), cand_.h.hmax,
+            cand_.ws, nb, pay);
+    }
+
     template <class T> T* dev(std::size_t count) {
         void* p = nullptr;
         check(hipMalloc(&p, count * sizeof(T)), "dspark scratch");

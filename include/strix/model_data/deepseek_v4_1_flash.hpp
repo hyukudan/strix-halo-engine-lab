@@ -57,6 +57,15 @@ inline constexpr std::string_view file_suffix = "-DSpark-MXFP4.gguf";
 inline constexpr std::string_view kind = "block";
 inline constexpr std::int64_t lookup_tokens = 65536;
 namespace policy {
+namespace block_shortlist {
+inline constexpr std::int64_t control_begin = 128000;
+inline constexpr std::int64_t control_end = 129280;
+inline constexpr bool default_on = false;
+inline constexpr std::int64_t dynamic_rows = 8192;
+inline constexpr std::int64_t miss_trigger = 4;
+inline constexpr std::int64_t miss_window = 32;
+inline constexpr std::int64_t static_rows = 32768;
+} // namespace block_shortlist
 inline constexpr std::int64_t default_rows = 8;
 inline constexpr std::int64_t forward_rows = 16;
 inline constexpr std::int64_t physical_rows = 64;

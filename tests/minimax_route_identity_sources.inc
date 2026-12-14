@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x00302743c8dd1b07ULL},
+{"CMakeLists.txt", 0x65b7dc324e00e61aULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x8758cba494400769ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -126,6 +126,7 @@
 {"include/strix/spec/draft/drafter_discovery.hpp", 0xf68692918248568eULL},
 {"include/strix/spec/draft/speculation_default.hpp", 0x54810babf4ae3092ULL},
 {"include/strix/spec/dspark/markov_cand_gate.hpp", 0xf6bd728ffd01df80ULL},
+{"include/strix/spec/dspark/markov_cand_plan.hpp", 0x66e948c7349b364eULL},
 {"include/strix/spec/lane/draft_width.hpp", 0xba3e41fef31164d5ULL},
 {"include/strix/spec/lane/lane_speculation.hpp", 0xe795686f1c80c227ULL},
 {"include/strix/spec/lane/propose_round.hpp", 0xf4db5d16ac994c9dULL},
@@ -170,7 +171,7 @@
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
 {"src/dist_communicator.cpp", 0x5a670c93e10b2cfdULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0xa65cd3768a7cbab7ULL},
-{"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0xe7a200b27f081c5dULL},
+{"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0xfe8cea9a5494d6d6ULL},
 {"src/hip/weight/trellis_sources.hpp", 0x5b03c79c2e318fb3ULL},
 {"src/hip_minimax_moe.hip", 0xcfab9f17d572adf1ULL},
 {"src/hip_minimax_msa.hip", 0xcc565bb456187e4aULL},
@@ -421,7 +422,8 @@
 {"src/session/parallel_job.cpp", 0x54ba14db5361338cULL},
 {"src/session/prefix_cache.cpp", 0x771f986a301ff239ULL},
 {"src/spec/block/block_drafter.cpp", 0xf44d5106f0488cf7ULL},
-{"src/spec/dspark/device/markov_cand_kernels.hpp", 0x42695242cb6c48ccULL},
+{"src/spec/dspark/device/markov_cand_hinges.hpp", 0xf712871dc4254667ULL},
+{"src/spec/dspark/device/markov_cand_kernels.hpp", 0x8c3faad3af275dadULL},
 {"src/spec/dspark/device/tap_mean_device.hpp", 0x0858e4fda4d679e5ULL},
 {"src/spec/dspark/markov_wave_dot.hpp", 0x55962e59a77a5378ULL},
 {"src/spec/lane/lane_speculation.cpp", 0x2eecd8f3caa19d93ULL},

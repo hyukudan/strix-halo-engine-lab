@@ -14,11 +14,15 @@
 //   void append_context(unsigned first_position, unsigned rows);   // project its tap slots [first, first+rows) into the rings
 //   void run_block(std::span<const std::uint32_t> ids, unsigned anchor_position);   // one pass over the block
 //   std::uint32_t select(unsigned row, std::uint32_t prev);   // Markov bias of prev + base logits of `row`, device argmax
+// and optionally the whole readout on the device (a candidate chain, e.g. ERNIE STRIX_ERNIE_DSPARK_MARKOV_CAND):
+//   bool markov_chain(std::uint32_t anchor, std::span<const unsigned> rows, std::vector<std::uint32_t>& out);
+// (false: not run or refused; the rows are then read one by one with select, the incumbent readout).
 // Exactness never depends on any of it: the target verifies every proposed row and emits only its own greedy picks.
 
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -90,6 +94,11 @@ public:
         device_.run_block(req.ids, static_cast<unsigned>(req.anchor_pos));
         rows_.clear();
         for (std::uint32_t j = 0; j < req.k; ++j) rows_.push_back(proposal_row(policy_, j));
+        if constexpr (requires(Device& d, std::span<const unsigned> r, std::vector<std::uint32_t>& o) {
+                          { d.markov_chain(std::uint32_t{}, r, o) } -> std::convertible_to<bool>;
+                      }) {
+            if (!rows_.empty() && device_.markov_chain(req.ids[0], rows_, proposals)) return;
+        }
         markov_readout(req.ids[0], rows_, [&](unsigned row, std::uint32_t prev) { return device_.select(row, prev); },
                        proposals);
     }

@@ -136,6 +136,20 @@ public:
         const char* reason = "off";
     };
     [[nodiscard]] MarkovGateStats markov_gate_stats() const noexcept;
+    // Shortlist head (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp, read at construction):
+    // STRIX_DS41_DSPARK_SHORTLIST=1 turns a full-vocabulary set_vocabulary of a one-context, one-rank drafter into the
+    // shared shortlist domain (strix/spec/dspark/shortlist_domain.hpp): static ids, the control range and gathered rows
+    // of the prompt's and the committed stream's other ids (add_vocabulary feeds it: before the first draft as prompt
+    // context, after it as committed ids), with the full head for the next draft after a miss. Default 0: the incumbent
+    // domain, nothing else changes. on / reason: the last install's admission; the counters are the shared head's.
+    struct ShortlistStats {
+        bool on = false;
+        const char* reason = "off";
+        std::uint32_t domain = 0;  // ids of a shortlist draft's head
+        std::uint64_t shortlist_drafts = 0, full_drafts = 0, fallback_anchor = 0, fallback_window = 0;
+        std::uint64_t committed = 0, shortlist_tokens = 0, shortlist_hits = 0, misses = 0, evictions = 0;
+    };
+    [[nodiscard]] ShortlistStats shortlist_stats() const noexcept;
     // Forgets every appended row (new sequence).
     void reset();
     [[nodiscard]] ContextSnapshot export_context() const;

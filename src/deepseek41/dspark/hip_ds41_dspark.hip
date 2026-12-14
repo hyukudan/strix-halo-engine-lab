@@ -6,6 +6,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_shortlist.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
 
@@ -615,6 +616,69 @@ struct DeviceDrafter::Impl {
         }
     } gate_counts;
     DeviceDrafter::MarkovGateStats gstats;
+    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 0, read at construction): the shortlist domain of a
+    // full-vocabulary install (sl engaged) and the full head of the draft it decides so (FullHead).
+    shortlist::Settings sl_settings = shortlist::settings(::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST"),
+                                                          ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_ROWS"),
+                                                          ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_SLOTS"));
+    std::optional<::strix::spec::dspark::shortlist_domain::Domain> sl;
+    const char* sl_reason = "off";
+    std::vector<::strix::spec::dspark::shortlist_domain::Edit> sl_edits;
+    // A draft whose shortlist decision is the full head: the whole vocabulary is the domain while it runs (the packed
+    // extras stay resident and return with the scope; the candidate chain re-derives H for each domain).
+    struct FullHead {
+        Impl& m;
+        std::uint32_t saved_core;
+        std::vector<std::uint32_t> saved_extras;
+        explicit FullHead(Impl& impl) : m(impl), saved_core(impl.core) {
+            saved_extras.swap(m.extra_host);
+            m.core = vocab;
+        }
+        ~FullHead() {
+            m.core = saved_core;
+            m.extra_host.swap(saved_extras);
+        }
+        FullHead(const FullHead&) = delete;
+        FullHead& operator=(const FullHead&) = delete;
+    };
+    // The shortlist leaves (several contexts, a split head): the full vocabulary, as set_vocabulary of the full one.
+    void drop_shortlist(const char* reason) {
+        sl.reset();
+        sl_reason = reason;
+        core = vocab;
+        extra_host.clear();
+        std::fill(member.begin(), member.end(), 0U);
+    }
+    // Domain edits of the shortlist: appends (index == the extra count, in order) through push_extra, rewrites of
+    // existing extras in place (one id and one gathered head row each).
+    void apply_edits(std::span<const ::strix::spec::dspark::shortlist_domain::Edit> edits) {
+        std::vector<std::uint32_t> appends;
+        std::vector<::strix::spec::dspark::shortlist_domain::Edit> rewrites;
+        const auto have = static_cast<std::uint32_t>(extra_host.size());
+        for (const auto& e : edits) {
+            if (e.index < have) rewrites.push_back(e);
+            else if (e.index == have + appends.size()) appends.push_back(e.id);
+            else throw std::logic_error("ds41 dspark shortlist: edits out of order");
+        }
+        if (!rewrites.empty()) {
+            extra_ids_host_stage.clear();
+            for (const auto& e : rewrites) {
+                member[extra_host[e.index]] = 0U;
+                extra_host[e.index] = e.id;
+                member[e.id] = 1U;
+                extra_ids_host_stage.push_back(e.id);
+            }
+            for (std::size_t i = 0; i < rewrites.size(); ++i) {
+                check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, extra_ids_host_stage.data() + i, 4U, hipMemcpyHostToDevice, stream),
+                      "shortlist extra id");
+                STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                                     static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
+            }
+            check(hipGetLastError(), "shortlist gather launch");
+            check(hipStreamSynchronize(stream), "shortlist extra rows");
+        }
+        push_extra(appends);
+    }
     // The form of one chain call now (the world can change between calls: a cooperative draft splits the head).
     [[nodiscard]] bool device_gate() {
         const auto r = gate::resolve(gate_requested, mcfg.cand, world);
@@ -1377,8 +1441,20 @@ struct DeviceDrafter::Impl {
 DeviceDrafter::DeviceDrafter(const Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
 DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
-void DeviceDrafter::set_vocabulary(const Vocab& vocabulary) {
+void DeviceDrafter::set_vocabulary(const Vocab& requested) {
     auto& m = *impl_;
+    // STRIX_DS41_DSPARK_SHORTLIST: a full-vocabulary install of a one-context, one-rank drafter takes the shortlist domain.
+    m.sl.reset();
+    const auto admission = shortlist::admit(m.sl_settings.requested, requested.core == vocab && requested.extra.empty(),
+                                            sequences(), m.world);
+    m.sl_reason = admission.reason;
+    Vocab shortlisted;
+    if (admission.on) {
+        m.sl.emplace(m.sl_settings.config);
+        shortlisted.core = m.sl->core();
+        shortlisted.extra.assign(m.sl->extras().begin(), m.sl->extras().end());
+    }
+    const Vocab& vocabulary = admission.on ? shortlisted : requested;
     if (vocabulary.core > vocab || vocabulary.size() == 0U) throw std::invalid_argument("ds41 dspark draft vocabulary");
     std::vector<std::uint8_t> seen(vocab, 0U);
     for (const auto id : vocabulary.extra) {
@@ -1392,6 +1468,12 @@ void DeviceDrafter::set_vocabulary(const Vocab& vocabulary) {
 }
 std::size_t DeviceDrafter::add_vocabulary(std::span<const std::uint32_t> ids) {
     auto& m = *impl_;
+    if (m.sl) {  // the shortlist domain follows the prompt / committed stream (bounded slots, rewrites in place)
+        m.sl_edits.clear();
+        const auto n = m.sl->feed(ids, m.sl_edits);
+        m.apply_edits(m.sl_edits);
+        return n;
+    }
     std::vector<std::uint32_t> fresh;
     for (const auto id : ids)
         if (id < vocab && id >= m.core && !m.member[id]) {
@@ -1407,6 +1489,26 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
+    if (impl_->sl && world != 1U) impl_->drop_shortlist("split-head");  // a split head keeps the full domain on both ranks
+}
+DeviceDrafter::ShortlistStats DeviceDrafter::shortlist_stats() const noexcept {
+    const auto& m = *impl_;
+    ShortlistStats out;
+    out.on = m.sl.has_value();
+    out.reason = m.sl_reason;
+    if (!m.sl) return out;
+    const auto& s = m.sl->stats();
+    out.domain = m.sl->size();
+    out.shortlist_drafts = s.shortlist_steps;
+    out.full_drafts = s.full_steps;
+    out.fallback_anchor = s.fallback_anchor;
+    out.fallback_window = s.fallback_window;
+    out.committed = s.committed;
+    out.shortlist_tokens = s.shortlist_tokens;
+    out.shortlist_hits = s.shortlist_hits;
+    out.misses = s.rare_miss_pressure;
+    out.evictions = m.sl->evictions();
+    return out;
 }
 Vocab DeviceDrafter::vocabulary() const { return Vocab{impl_->core, impl_->extra_host}; }
 DeviceDrafter::MarkovConfig DeviceDrafter::markov_config() {
@@ -1466,6 +1568,7 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
     if (count == 0U) throw std::invalid_argument("ds41 dspark: at least one sequence context");
     check(hipStreamSynchronize(m.stream), "sequences");
     if (m.active != 0U) select(0U);
+    if (m.sl && count != 1U) m.drop_shortlist("sequences");  // several contexts keep their own (full) domains
     m.parked.resize(1U);  // context 0 is the active one; contexts beyond `count` are dropped
     while (m.parked.size() < count) m.parked.push_back(m.fresh_context());
     check(hipStreamSynchronize(m.stream), "sequences");
@@ -1601,6 +1704,11 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
         m.gate_counts.reserve(1U);
         counts = m.gate_counts.slot(0U);
     }
+    if (m.sl && token < vocab &&
+        m.sl->decide(token).head == ::strix::spec::dflash::shortlist::HeadKind::full) {  // shortlist: the full head now
+        const Impl::FullHead full(m);
+        return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr, counts, nullptr);
+    }
     return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr, counts, nullptr);
 }
 DeviceDrafter::MarkovGateStats DeviceDrafter::markov_gate_stats() const noexcept { return impl_->gstats; }
@@ -1611,6 +1719,10 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     if (m.world != 1U || requests.size() > sequences())
         throw std::invalid_argument("ds41 dspark independent draft batch geometry");
     const auto selected_before = selected();
+    if (m.sl) {  // the shortlist domain has one context: its one request is the single draft (with its head decision)
+        if (requests.size() != 1U || requests[0].sequence != 0U) throw std::invalid_argument("ds41 dspark independent draft batch member");
+        return {draft(requests[0].token, false, nullptr, requests[0].depth)};
+    }
     const auto count = requests.size();
     constexpr auto token_words = block_size + 1U;
     constexpr auto rope_words = std::size_t{block_size} * rope_dim;

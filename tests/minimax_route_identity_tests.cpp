@@ -115,6 +115,8 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/spec/verify/linear_verify_step.hpp",
     "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
     "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/markov_cand_hinges.hpp",    // included by ernie_dspark_device.hpp
+    "include/strix/spec/dspark/markov_cand_plan.hpp",   // included by ernie_dspark_device.hpp
     "src/spec/dspark/device/tap_mean_device.hpp",
     "include/strix/spec/lookup/consensus_copy.hpp",
     "src/spec/lookup/consensus_copy.cpp",
