@@ -136,6 +136,8 @@ template <unsigned TR> constexpr unsigned kUnionLdsWords = kMergeFits<TR> && TR 
 constexpr unsigned kUnionStatsBins = 16U * kMergeCap + 1U;
 struct UnionStatsResult {
     unsigned long long rows = 0, tiles = 0, per_row_blocks = 0, blocks = 0, chunks = 0, padded = 0;
+    // Chunks the two half-height tiles of the same rows would run (their own unions; strix::QsaAttendTileWork).
+    unsigned long long half_chunks = 0;
     unsigned p50 = 0, p90 = 0, maximum = 0;
 };
 struct UnionStats { UnionStatsResult result; unsigned histogram[kUnionStatsBins]; };
@@ -145,14 +147,20 @@ __device__ void union_stats_add(const std::uint32_t* header, UnionStats* stats) 
     const auto* pairs = reinterpret_cast<const uint2*>(header + 4U + TR);
     unsigned n = header[0];
     while (n && !pairs[n - 1U].y) --n;
-    unsigned memberships = 0U;
-    for (unsigned i = 0; i < n; ++i) memberships += static_cast<unsigned>(__popc(pairs[i].y));
+    using Work = ::strix::QsaAttendTileWork;
+    unsigned memberships = 0U, lower = 0U, upper = 0U;
+    for (unsigned i = 0; i < n; ++i) {
+        memberships += static_cast<unsigned>(__popc(pairs[i].y));
+        lower += (pairs[i].y & Work::half_mask(TR, false)) != 0U ? 1U : 0U;
+        upper += (pairs[i].y & Work::half_mask(TR, true)) != 0U ? 1U : 0U;
+    }
     atomicAdd(&stats->result.rows, static_cast<unsigned long long>(TR));
     atomicAdd(&stats->result.tiles, 1ULL);
     atomicAdd(&stats->result.per_row_blocks, static_cast<unsigned long long>(memberships));
     atomicAdd(&stats->result.blocks, static_cast<unsigned long long>(n));
     atomicAdd(&stats->result.chunks, static_cast<unsigned long long>(header[0] / 4U));
     atomicAdd(&stats->result.padded, static_cast<unsigned long long>(header[0] - n));
+    atomicAdd(&stats->result.half_chunks, static_cast<unsigned long long>(Work::half_chunks(lower, upper)));
     atomicMax(&stats->result.maximum, n);
     atomicAdd(&stats->histogram[min(n, kUnionStatsBins - 1U)], 1U);
 }

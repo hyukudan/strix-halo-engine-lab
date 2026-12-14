@@ -6616,10 +6616,14 @@ void qsa_union_stats_end(unsigned layer, hipStream_t stream) {
     qsa_fast::UnionStatsResult result{};
     check_hip(hipMemcpyAsync(&result, d.result, sizeof(result), hipMemcpyDeviceToHost, stream), "QSA union stats copy");
     check_hip(hipStreamSynchronize(stream), "QSA union stats completion");
-    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu\n",
+    // tile_inflation: compute steps of the tile height that ran against two tiles of half its height over the same rows
+    // (strix::QsaAttendTileWork: 2 chunks / half_chunks, >= 1). Under STRIX_PREFILL_QSA_ATTEND_TR8=1 it is the TR=8 / TR=4
+    // attend compute ratio; the chunk fetch ratio is half of it.
+    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu half_chunks %llu tile_inflation %.4f\n",
         layer, result.rows, result.tiles, result.rows ? static_cast<double>(result.per_row_blocks) / static_cast<double>(result.rows) : 0.0,
         result.tiles ? static_cast<double>(result.blocks) / static_cast<double>(result.tiles) : 0.0,
-        result.p50, result.p90, result.maximum, result.chunks, result.padded);
+        result.p50, result.p90, result.maximum, result.chunks, result.padded, result.half_chunks,
+        result.half_chunks ? 2.0 * static_cast<double>(result.chunks) / static_cast<double>(result.half_chunks) : 0.0);
 }
 unsigned qsa_union_cap_for_launch() {
     const auto cap = qsa_union_cap_active();

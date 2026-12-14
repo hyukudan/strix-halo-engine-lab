@@ -4121,6 +4121,15 @@ if(BUILD_TESTING)
     add_test(NAME strix-qsa-grouped-split-k-host-tests COMMAND strix-qsa-grouped-split-k-host-tests)
     set_tests_properties(strix-qsa-grouped-split-k-host-tests PROPERTIES LABELS cpu)
 
+    # Work model of the batched QSA attend per tile height (strix::QsaAttendTileWork): the eight-row tile never runs fewer
+    # compute steps than the two four-row tiles of its rows and saves at most half of their chunk fetches.
+    add_executable(strix-qsa-attend-tile-work-tests tests/qsa_attend_tile_work_tests.cpp)
+    target_include_directories(strix-qsa-attend-tile-work-tests PRIVATE include)
+    target_compile_features(strix-qsa-attend-tile-work-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qsa-attend-tile-work-tests)
+    add_test(NAME strix-qsa-attend-tile-work-tests COMMAND strix-qsa-attend-tile-work-tests)
+    set_tests_properties(strix-qsa-attend-tile-work-tests PROPERTIES LABELS cpu)
+
     add_executable(strix-qsa-index-score-host-tests tests/qsa_index_score_host_tests.cpp)
     target_include_directories(strix-qsa-index-score-host-tests PRIVATE include)
     target_compile_features(strix-qsa-index-score-host-tests PRIVATE cxx_std_20)

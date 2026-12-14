@@ -89,6 +89,47 @@ struct QsaAttendEightRowTile {
     }
 };
 
+// Work of the batched eight-head attend (attend_body) for one tile of `rows` prompt rows over one KV head. Every wave pair
+// of the workgroup runs every chunk (four union blocks, the last one padded) of the tile's union, and a row that did not
+// select a block of the chunk still runs it with masked (-inf) scores. A wave pair holds 16 columns = 16 / rows query heads
+// x rows, so a KV head's eight query heads x `rows` rows take rows / 2 wave pairs (TR=4: G=2, TR=8: G=4).
+//   compute (wave-pair chunk steps: QK + softmax + PV WMMA) = rows / 2 x chunks(|union of the rows|)
+//   KV traffic (chunk fetches, 16 K + 16 V slots)          = chunks(|union of the rows|)
+// The eight-row union U8 is the union of its two four-row halves Ua, Ub, so max(|Ua|, |Ub|) <= |U8| <= |Ua| + |Ub|. Against
+// the two four-row tiles of the same rows, TR=8 therefore runs at least as many compute steps (equal only when both
+// halves select the same blocks) and saves at most half of the chunk fetches:
+//   compute ratio = 4 chunks(U8) / (2 (chunks(Ua) + chunks(Ub))) >= 1,   fetch ratio = chunks(U8) / (chunks(Ua) + chunks(Ub)) >= 1/2.
+// So TR=8 wins only while the attend is fetch-bound and the inflation stays below two; on a compute-bound attend (the
+// block-tiled image makes the fetches cheaper still) it loses by the inflation. STRIX_QPF2K_QSA_UNION_STATS=1 reports the
+// inflation of the tile height that ran (half_chunks, tile_inflation). Host and device code.
+struct QsaAttendTileWork {
+    static constexpr unsigned chunks(unsigned union_blocks) { return (union_blocks + 3U) / 4U; }
+    static constexpr unsigned wave_pairs(unsigned rows) { return rows / 2U; }   // eight-head form: 8 heads x rows / 16
+    static constexpr unsigned long long compute_steps(unsigned rows, unsigned union_blocks) {
+        return static_cast<unsigned long long>(wave_pairs(rows)) * chunks(union_blocks);
+    }
+    // Membership bits of a union pair (bit r: row r of the tile selected the block) restricted to the lower / upper half
+    // of a `rows`-row tile: whether the half-height tile of those rows has the block in its own union.
+    static constexpr unsigned half_mask(unsigned rows, bool upper) {
+        const unsigned low = (1U << (rows / 2U)) - 1U;
+        return upper ? low << (rows / 2U) : low;
+    }
+    // The chunks the two half-height tiles of the same rows run (their own unions, each padded to four blocks).
+    static constexpr unsigned half_chunks(unsigned lower_blocks, unsigned upper_blocks) {
+        return chunks(lower_blocks) + chunks(upper_blocks);
+    }
+    // Compute steps of the tile against the two half-height tiles (>= 1: the union inflation of the taller tile).
+    static constexpr double compute_ratio(unsigned rows, unsigned union_blocks, unsigned lower_blocks, unsigned upper_blocks) {
+        const unsigned long long halves = static_cast<unsigned long long>(wave_pairs(rows / 2U)) * half_chunks(lower_blocks, upper_blocks);
+        return halves ? static_cast<double>(compute_steps(rows, union_blocks)) / static_cast<double>(halves) : 1.0;
+    }
+    // Chunk fetches of the tile against the two half-height tiles (in [1/2, 1]).
+    static constexpr double fetch_ratio(unsigned union_blocks, unsigned lower_blocks, unsigned upper_blocks) {
+        const unsigned halves = half_chunks(lower_blocks, upper_blocks);
+        return halves ? static_cast<double>(chunks(union_blocks)) / static_cast<double>(halves) : 1.0;
+    }
+};
+
 // Union and attend phases of one attend batch (the queued 64-row groups of one prefill call). Every group's union is
 // launched once: early, over the groups queued since the last union launch (a capped union ranks indexer scores that
 // live only while its score-ring slice is leased), or with the attend. The attend is launched once, over every queued
