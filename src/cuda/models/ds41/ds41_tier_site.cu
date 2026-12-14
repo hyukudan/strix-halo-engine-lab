@@ -523,6 +523,59 @@ std::vector<std::uint32_t> TierSite::residency() const {
     return out;
 }
 
+void TierSite::with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume) {
+    auto& m = *impl_;
+    if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    const auto E = m.s.experts;
+    std::vector<ExpertWeights> weights(std::size_t{m.L} * E);
+#if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
+    // Only Device keys appear in residency(). Never request a promotion. The engine is
+    // single-owner between token boundaries. No eviction, export or prediction here.
+    std::vector<std::vector<std::int32_t>> ids(m.L);
+    for (auto k : residency()) ids.at(k / E).push_back(static_cast<std::int32_t>(k % E));
+    std::vector<int> held;
+    held.reserve(m.L);
+    try {
+        for (std::uint32_t l = 0; l < m.L; ++l) {
+            if (ids[l].empty()) continue;
+            const auto g = static_cast<int>(l);
+            const auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
+            if (status == TS_E_CAPACITY) continue;  // pinned spare target: serve this layer entirely from file
+            ts_check(status, "hold prompt hits");
+            held.push_back(g);
+        }
+        // Under the holds these entries are immutable. Refuse an aborted or absent
+        // view before issuing any D2D read, even when the prompt uses only a subset.
+        std::uint32_t aborted = 0;
+        std::vector<std::int32_t> slots(weights.size());
+        STRIX_CUDA_CHECK(cudaMemcpy(&aborted, m.v.abort, sizeof(aborted), cudaMemcpyDeviceToHost));
+        STRIX_CUDA_CHECK(cudaMemcpy(slots.data(), m.v.slot_of, slots.size() * sizeof(slots[0]), cudaMemcpyDeviceToHost));
+        if (aborted) throw std::runtime_error("aborted prompt expert view");
+        for (const int g : held) {
+            const auto l = static_cast<std::uint32_t>(g);
+            for (const auto id : ids[l]) {
+                const auto k = l * E + static_cast<std::uint32_t>(id);
+                const auto slot = static_cast<std::uint32_t>(slots[k]);
+                if (slot >= m.v.slots || slot == m.v.guard_slot) throw std::runtime_error("missing held prompt expert");
+                const auto part = [&](int i) {
+                    const auto& p = m.v.parts[i];
+                    return static_cast<const std::uint8_t*>(p.base) + slot * p.stride;
+                };
+                weights[k] = {part(0), part(1), part(2)};
+            }
+        }
+        consume(weights);
+    } catch (...) {
+        (void)cudaDeviceSynchronize();  // exceptional drain before releasing borrowed addresses
+        for (int g : held) (void)ts_dg_keep(m.c, g, nullptr, 0);
+        throw;
+    }
+    for (int g : held) ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release prompt hits");
+#else
+    consume(weights);
+#endif
+}
+
 bool TierSite::can_set_sched() noexcept {
 #ifdef SS_DG_SET_SCHED
     return true;

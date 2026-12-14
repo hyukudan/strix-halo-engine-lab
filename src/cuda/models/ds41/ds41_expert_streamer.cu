@@ -36,6 +36,122 @@ struct ExpertStreamer::Event {
     Event& operator=(const Event&) = delete;
 };
 
+struct ExpertSweep::Impl {
+    struct Slot {
+        ExpertStreamer::Event ready, consumed;
+        PinnedBytes page;
+        DeviceBuffer<std::uint8_t> weights;
+        bool used = false;
+        explicit Slot(std::size_t bytes, std::uint32_t group)
+            : page(bytes + (3U * group + 1U) * FileReader::alignment), weights(bytes) {}
+    };
+    Stream copy;
+    const std::uint32_t group;
+    Slot slots[2];
+    std::uint32_t next = 0;
+    DeviceBuffer<std::uint32_t> perm, mapped;
+    PinnedBytes routes, permutation;
+    ExpertStreamer::Event routed;
+
+    Impl(const MoeShape& s, std::uint32_t rows, std::uint32_t g)
+        : group(g), slots{Slot(g * s.expert_bytes(), g), Slot(g * s.expert_bytes(), g)},
+          perm(s.experts), mapped(rows * s.top_k), routes(mapped.size() * 4U), permutation(perm.size() * 4U) {}
+    ~Impl() { (void)cudaStreamSynchronize(copy.get()); }
+};
+
+ExpertSweep::ExpertSweep(const MoeShape& shape, std::uint32_t rows, std::uint32_t group) {
+    if (!group || !rows || !shape.experts) throw std::invalid_argument("empty expert sweep");
+    impl_ = std::make_unique<Impl>(shape, rows, group);
+}
+ExpertSweep::~ExpertSweep() = default;
+std::size_t ExpertSweep::pinned_bytes() const noexcept {
+    return 2U * impl_->slots[0].page.size() + impl_->routes.size() + impl_->permutation.size();
+}
+std::size_t ExpertSweep::device_bytes() const noexcept {
+    return 2U * impl_->slots[0].weights.size() + (impl_->mapped.size() + impl_->perm.size()) * 4U;
+}
+
+void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
+                          std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream) {
+    auto& m = *impl_;
+    const auto& s = layer.shape;
+    const auto n = layer.rows * s.top_k;
+    if (!n || n > m.mapped.size() || resident.size() != s.experts || s.experts != m.perm.size() ||
+        m.group * s.expert_bytes() != m.slots[0].weights.size())
+        throw std::invalid_argument("expert sweep geometry");
+    // Only the route list crosses to the host. This fence also retires the
+    // preceding layer's permutation upload and final group on the same stream.
+    auto* ids = reinterpret_cast<std::uint32_t*>(m.routes.get());
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, layer.ids, n * 4U, cudaMemcpyDeviceToHost, stream));
+    STRIX_CUDA_CHECK(cudaEventRecord(m.routed.e, stream));
+    STRIX_CUDA_CHECK(cudaEventSynchronize(m.routed.e));
+    std::sort(ids, ids + n);
+    const auto count = static_cast<std::uint32_t>(std::unique(ids, ids + n) - ids);
+    if (ids[count - 1U] >= s.experts) throw std::runtime_error("invalid prompt expert");
+    auto* perm = reinterpret_cast<std::uint32_t*>(m.permutation.get());
+    std::fill_n(perm, s.experts, 0U);
+    for (std::uint32_t j = 0; j < count; ++j) perm[ids[j]] = j;
+    m.perm.upload_async(perm, s.experts, stream);
+
+    MoeRangesView ranges;
+    ranges.layer = layer;
+    ranges.perm = m.perm.get();
+    ranges.mapped_ids = m.mapped.get();
+    ranges.shared_join = shared_join;
+    ranges.range_count = (count + m.group - 1U) / m.group;
+    ranges.acquire = [&](std::uint32_t index) {
+        auto& slot = m.slots[m.next++ % 2U];
+        const auto copy = m.copy.get();
+        if (slot.used) {
+            STRIX_CUDA_CHECK(cudaEventSynchronize(slot.ready.e));  // host page available
+            STRIX_CUDA_CHECK(cudaStreamWaitEvent(copy, slot.consumed.e, 0));  // device weights available
+        }
+        const auto first = index * m.group, end = std::min(first + m.group, count);
+        const auto gate = s.gate_expert_bytes();
+        auto* base = slot.weights.get();
+        for (int part = 0; part < 3; ++part) {
+            const auto bytes = part == 2 ? s.down_expert_bytes() : gate;
+            for (auto i = first; i < end;) {
+                const auto id = ids[i];
+                const auto& hit = resident[id];
+                const auto at = part * gate * m.group + (i - first) * bytes;
+                if (hit.gate) {
+                    const auto* src = part == 0 ? hit.gate : part == 1 ? hit.up : hit.down;
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, src, bytes, cudaMemcpyDeviceToDevice, copy));
+                    ++i;
+                } else {
+                    // Coalesce consecutive cold tensor slices without reading holes.
+                    auto j = i + 1U;
+                    while (j < end && ids[j] == ids[j - 1U] + 1U && !resident[ids[j]].gate) ++j;
+                    const auto size = (j - i) * bytes;
+                    const auto off = offsets[part] + id * bytes;
+                    // Match file alignment or a direct read bounces every page. Leave
+                    // one page of padding per possible slice until its DMA completes.
+                    constexpr auto alignment = FileReader::alignment;
+                    auto* dst = slot.page.get() + at + (part * m.group + i - first) * alignment;
+                    dst += (off - reinterpret_cast<std::uintptr_t>(dst)) % alignment;
+                    file.read_range(off, size, dst);
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, dst, size, cudaMemcpyHostToDevice, copy));
+                    i = j;
+                }
+            }
+        }
+        STRIX_CUDA_CHECK(cudaEventRecord(slot.ready.e, copy));
+        slot.used = true;
+        MoeRange range{first, end, first, {base, base + gate * m.group, base + 2U * gate * m.group}, slot.ready.e};
+        range.consumed = slot.consumed.e;
+        return range;
+    };
+    try {
+        enqueue_moe_layer_ranges(ranges, stream);
+    } catch (...) {
+        // A partial group may have submitted DMA without publishing ready.
+        (void)cudaStreamSynchronize(m.copy.get());
+        (void)cudaStreamSynchronize(stream);
+        throw;
+    }
+}
+
 PinnedBytes::PinnedBytes(std::size_t n) : n_(n) {
     if (n) STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&p_), n, cudaHostAllocDefault));
 }

@@ -67,10 +67,10 @@ constexpr Lever kTable[] = {
     {.name = "engram_cache", .options = {{{"--engram-cache-mb", "*"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = replica,
      .source = "daf741e7: decode Engram rows from RAM after the first read (512 MB)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
-    // exact and PRO-qualified (about -5 % prompt time), wanted in every profile, but not on this branch yet: pending
-    {.name = "prompt_layer_major", .value = {"on", "on", "on"}, .builtin = "off", .ready = none, .runnable = none,
-     .kind = Kind::exact, .apps = replica, .baseline = false,
-     .source = "pending: owner review (layer-major exact prompt path, PRO-qualified exact, -5 %); not in this build", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
+    // Environment only until full-target parity. --allow-pending alone must not enable it.
+    {.name = "prompt_layer_major", .env = "STRIX_DS41_REPLICA_WIDE_PREFILL", .value = {"on", "on", "on"}, .builtin = "off",
+     .ready = none, .runnable = none, .kind = Kind::exact, .apps = replica,
+     .source = "pending: grouped prompt sweep requires full-target parity", .identity = {{{"off", "v1"}, {"on", "sweep128-v1"}}}},
     // prefill service, exact (the same file bytes from pinned memory): file-tier layers stay pinned between requests
     {.name = "host_promote", .env = "STRIX_DS41_HOST_PROMOTE", .options = {{{"--host-promote", "on"}, {"--no-host-promote", "off"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = service,
@@ -243,6 +243,7 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
                                               true, lever.baseline};
         const Lookup own_env = [&](const char*) -> const char* {
             if ((env_baseline && lever.baseline) || !own || !*own) return nullptr;
+            if (lever.name == "prompt_layer_major") return strix::envcfg::parse_flag(own, false) ? "on" : "off";
             return std::string_view(own) == "0" ? "off" : "on";
         };
         return Selected{strix::profile::resolve_default(row, env_baseline, own_env,
@@ -274,6 +275,9 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
                 entry.status = Status::baseline_env;
             } else if (selected.source == strix::profile::DefaultSource::env) {
                 entry.status = Status::explicit_env;
+                // The exact schedule is a candidate until its first qualified column.
+                entry.explicit_outside_startup_scope = lever.name == "prompt_layer_major" &&
+                    entry.value != lever.builtin && !lever.ready[selected_column];
             } else if (wanted.empty()) {
                 return;  // the profile leaves it alone
             } else {

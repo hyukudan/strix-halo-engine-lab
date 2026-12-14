@@ -21,6 +21,22 @@ per stage. See tierstream's
 [library reproduction guide](https://github.com/hyukudan/tierstream/blob/main/docs/reproduce.md)
 for the library side.
 
+## Experimental prompt sweep
+
+Set `STRIX_DS41_REPLICA_WIDE_PREFILL=1` before startup for 128-row prompt
+tiles in plain chat, speculative chat and session ingestion. The default,
+`0` and `--baseline` keep the existing windows. The census and prompts
+that fit one verify window also use those windows. `--print-config` reports
+`wide_prefill_rows`. Decode and verification retain their configured limits.
+
+The eager sweep borrows existing resident slots and stages the routed union
+in two groups of up to eight experts. Cold slices come from the weight file,
+including experts backed by the pinned decode tier. A capacity refusal on
+a hold leaves that layer on the file path. The combine uses original slot
+indices and the original expert split. Prompt and decode share one attention
+state and Engram history. DSpark receives committed hidden rows in order.
+Full-target logits, exported state, continuation and workload gates remain open.
+
 ## Build on Windows
 
 Use an x64 MSVC developer PowerShell with CMake (3.24 or newer), Ninja, and
@@ -273,7 +289,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 
 | Profile | What runs |
 |---|---|
-| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The layer-major exact prompt path is wanted here too but is pending (not in this build). |
+| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The experimental layer-major prompt path requires explicit opt-in. |
 | `fast` | `default` plus every further exact lever and every bit-changing lever that has passed its quality qualification. None has yet, so `fast` runs the `default` levers and lists the fast-only rows as pending. |
 | `quality` | = `default`. DeepSeek on the RTX has no higher-precision expert pack, so there is nothing to trade for quality. |
 
@@ -295,7 +311,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 | Residency auto seed / save | exact | ON | ON | ON | ready | `--residency-seed none`, `--residency-save none` |
 | Warmup graphs (serve) | exact | ON | ON | ON | ready | `--warmup-graphs none` |
 | Engram RAM cache | exact | ON | ON | ON | ready | `--engram-cache-mb 0` |
-| Layer-major exact prompt path | exact | pending | pending | pending | PRO-qualified exact (about -5 %); pending owner review, not in this build | - |
+| Layer-major exact prompt path | exact | pending | pending | pending | Full-target parity pending. Explicit use is marked unqualified. | `STRIX_DS41_REPLICA_WIDE_PREFILL=1` |
 | Prefill service closed batches (batch-long) | exact | - | pending | - | pending: decision on the first member's TTFT | prefill service `--batch-max` |
 | DS FP16 dense prefill | bit-changing | - | pending | - | pending: quality qualification | prefill service |
 

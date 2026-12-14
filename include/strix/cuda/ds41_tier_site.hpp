@@ -142,6 +142,9 @@ public:
     [[nodiscard]] std::string tier3_json() const;
     static bool can_disk_tier() noexcept;  // the linked tierstream has SS_DG_DISK_TIER
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
+    // Between tokens. A synchronous callback may read the held slots, and must finish all
+    // consumers before it returns. Missing entries are supplied by the prompt streamer.
+    void with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume);
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
 
 private:

@@ -114,6 +114,18 @@ void test_real(const Files& f) {
     for (std::uint32_t s = 0; s < stages; ++s) ring_bad += mismatches(device.ring(s), host_ring(state, s));
     report("ring seeding, 130 positions over 128 slots, 3 stages", ring_bad);
 
+    // The target hands off the same three hidden layers in both prompt schedules.
+    for (const std::uint32_t width : {6U, 128U}) {
+        device.reset(0);
+        strix::ds41::cuda::DeviceBuffer<float> source(hidden_rows.size());
+        source.upload(hidden_rows);
+        for (std::uint32_t at = 0; at < seed_rows; at += width)
+            device.append_hidden_device(source.get() + std::size_t{at} * main_width, std::min(width, seed_rows - at), nullptr);
+        std::size_t bad = 0;
+        for (std::uint32_t s = 0; s < stages; ++s) bad += mismatches(device.ring(s), host_ring(state, s));
+        report("hidden append ring width " + std::to_string(width), bad);
+    }
+
     const auto host1 = draft(w, state, 1000U, true);
     CudaDraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);

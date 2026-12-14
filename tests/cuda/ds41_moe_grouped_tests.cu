@@ -7,6 +7,7 @@
 // at the smaller row counts. With STRIX_DS41_EXPERTS_GGUF: the real layers (STRIX_DS41_LAYERS, default "2,20"),
 // all 384 experts resident (~4 GB), routed by STRIX_DS41_ROUTES (p8-routes format) where given.
 
+#include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
@@ -287,6 +288,60 @@ void run_case(const dc::MoeShape& shape, const Experts& w, const std::vector<std
     ok &= same_bits(gemv.raw, layer_raw[1], label + " layer grouped raw");
     ok &= same_bits(gemv.y, layer_y[1], label + " layer grouped y");
 
+    if (host && rows == 128U) {
+        // The actual file + resident sweep, including repeated reuse of both slots.
+        // Compare original assignment positions as well as the final split fold.
+        dc::MoeLayerView l;
+        l.shape = shape; l.weights = {w.gate, w.up, w.down}; l.split = split;
+        l.workspace = ws.get(); l.capacity = rows;
+        dc::Stream compute;
+        for (unsigned r = 0; r < rows; r += 6U) {
+            l.rows = std::min(6U, rows - r);
+            l.x = {xc.get() + r * H, xd.get() + r * H / 32U, xs.get() + r * H / 32U, l.rows, H, H};
+            l.ids = did.get() + r * K;
+            l.route_weights = dw.get() + r * K;
+            l.shared = dsh.get() + r * H;
+            l.raw = raw.get() + r * K * H;
+            l.y = y.get() + r * H;
+            dc::enqueue_moe_layer(l, compute.get());
+        }
+        compute.sync();
+        const auto ref_raw = raw.download(), ref_y = y.download();
+        const auto path = std::filesystem::temp_directory_path() /
+            ("ds41-sweep-" + std::to_string(std::random_device{}()) + ".bin");
+        struct Cleanup {
+            std::filesystem::path file;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        std::ofstream out(path, std::ios::binary);
+        out.put('x');  // intentionally unaligned tensor offsets
+        for (const auto* data : {host->gate, host->up, host->down})
+            out.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        out.close();
+        if (!out) throw std::runtime_error("sweep fixture write failed");
+        ds::FileReader reader(path, true, 2);
+        dc::detail::ExpertSweep sweep(shape, rows, 8);
+        const std::uint64_t offsets[] = {1, 1 + host->gate->size(), 1 + 2 * host->gate->size()};
+        l.rows = rows; l.x = xa8; l.ids = did.get(); l.route_weights = dw.get(); l.shared = dsh.get();
+        l.raw = raw.get(); l.y = y.get();
+        std::vector<dc::ExpertWeights> hits(shape.experts);
+        for (unsigned mode : {0U, 1U, 2U}) {
+            for (unsigned e = 0; e < shape.experts; ++e) {
+                if (mode == 0 || (mode == 1 && e % 2)) continue;
+                hits[e] = {w.gate + e * shape.gate_expert_bytes(), w.up + e * shape.gate_expert_bytes(),
+                           w.down + e * shape.down_expert_bytes()};
+            }
+            const auto prior = reader.stats().bytes;
+            raw.zero(); y.zero();
+            sweep.enqueue(l, reader, offsets, hits, nullptr, compute.get());
+            compute.sync();
+            ok &= same_bits(ref_raw, raw.download(), "six-row vs sweep raw");
+            ok &= same_bits(ref_y, y.download(), "six-row vs sweep combine");
+            expect((reader.stats().bytes > prior) == (mode != 2), "file traffic only for cold experts");
+        }
+        std::printf("six-row vs 128-row sweep, cold/mixed/resident: %s\n", ok ? "PASS" : "FAIL");
+    }
+
     // the layer by ranges (enqueue_moe_layer_ranges): a random half of the experts "resident" in one buffer, the rest
     // in groups of 37 in a "slot" buffer, both in virtual order (resident ascending id, then the rest ascending id)
     {
@@ -393,7 +448,7 @@ int main() {
             dg.upload(gate); du.upload(up); dd.upload(down);
             const Experts w{dg.get(), du.get(), dd.get()};
             const HostExperts h{&gate, &up, &down};
-            for (const std::uint32_t rows : {64U, 65U, 200U})
+            for (const std::uint32_t rows : {64U, 65U, 128U, 200U})
                 run_case(s, w, uniform_ids(rows, s.top_k, s.experts, rng), rows, rng, "synthetic uniform", &h);
             run_case(s, w, designed_ids(256, s.top_k, s.experts, rng), 256, rng, "synthetic designed counts", &h);
             for (const std::uint32_t rows : {1024U, 4096U}) {

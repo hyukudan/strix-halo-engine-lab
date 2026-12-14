@@ -638,6 +638,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_RAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_RANK_BUDGET_MIB` | text | site | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_REPLICA_MAPPED_HIDDEN` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_REPLICA_WIDE_PREFILL` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_RESIDENCY` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_RN_SHAPE` | text | site | unclassified | **UNDOCUMENTED** |

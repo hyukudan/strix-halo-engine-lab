@@ -804,7 +804,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "profile %s: %s pending, not used (%s)\n", rprof::name(prof.name), std::string(e.lever->name).c_str(),
                              std::string(e.lever->source).c_str());
         if (prof.qualification() != "qualified")
-            std::fprintf(stderr, "profile %s: %s (--allow-pending: benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
+            std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
     const bool auto_spec = !baseline_arena &&
@@ -983,6 +983,11 @@ int main(int argc, char** argv) {
                       ((phases_arg == "auto" || !drafter_off) && ph.rfind("schats", 0) == 0);
         max_rows = windows ? 6U : 1U;
     }
+    // The prompt tile is separate from TierSite's verify limit. The layer sweep
+    // uses the same attention/Engram state and a bounded pair of expert groups.
+    const bool wide_prefill = prof.on("prompt_layer_major");
+    if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
+    o.prompt_rows = wide_prefill ? 128U : 0U;
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
         const auto onoff = [](bool b) { return std::string(b ? "on" : "off"); };
@@ -1014,7 +1019,7 @@ int main(int argc, char** argv) {
                 return warmup_graphs_auto ? (serve_dir.empty() ? "on (serve only)" : "on") : warmup_graphs.empty() ? "off" : "custom";
             if (lever == "engram_cache")
                 return o.engram_cache_mb == 512U ? "on" : o.engram_cache_mb == 0U ? "off" : std::to_string(o.engram_cache_mb);
-            if (lever == "prompt_layer_major") return "off";
+            if (lever == "prompt_layer_major") return onoff(wide_prefill);
             return "";
         });
     };
@@ -1061,6 +1066,7 @@ int main(int argc, char** argv) {
         field("controller_explore", controller_explore); field("controller_learn", controller_learn);
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
+        field("wide_prefill_rows", o.prompt_rows);
         field("max_rows", max_rows); str("window", window_arg); field("pressure_spares", pressure_spares);
         field("pressure_free", pressure_free); field("pressure_recent", pressure_recent);
         field("prefetch_layer", pf_layer); field("prefetch_token", pf_token);
@@ -1449,7 +1455,7 @@ int main(int argc, char** argv) {
         auto shape = reader->shape();
         if (shape.top_k == 0) shape.top_k = 6;
         DeviceBuffer<float> hidden_dev, hidden_raw;
-        if (load_drafter || o.stream_hashes) hidden_dev.resize(std::size_t{8} * 3U * shape.hidden);
+        if (load_drafter || o.stream_hashes) hidden_dev.resize(std::size_t{o.step_capacity()} * 3U * shape.hidden);
         // the drafter on another GPU: the step's capture writes the rows straight into portable mapped pinned memory
         // (stores from the kernel, no copy engine: a D2H copy would queue behind the stream cache's writebacks) and the
         // drafter's GPU reads them from there
@@ -1460,7 +1466,7 @@ int main(int argc, char** argv) {
         // STRIX_DS41_REPLICA_MAPPED_HIDDEN=1: the mapped capture also on one GPU (qualifies it in csmoke on a single GPU)
         const bool force_mapped = strix::envcfg::flag("STRIX_DS41_REPLICA_MAPPED_HIDDEN", false);
         if ((load_drafter && ddev != target_device) || (force_mapped && (load_drafter || o.stream_hashes)))
-            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{8} * 3U * shape.hidden * sizeof(float),
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{o.step_capacity()} * 3U * shape.hidden * sizeof(float),
                                            cudaHostAllocPortable | cudaHostAllocMapped));
         float* const hidden_cap = hidden_map.p ? hidden_map.p : hidden_dev.get();  // the speculative phases' capture
         if (o.stream_hashes) hidden_raw.resize(std::size_t{8} * 3U * 4U * shape.hidden);
@@ -2151,31 +2157,45 @@ int main(int argc, char** argv) {
             if (census && census_used) census_records[census_used - 1].counted = false;
             if (qual) emit("{\"event\":\"prompt_window\",\"phase\":\"" + name + "\",\"pos\":" + std::to_string(pos) + qual_rows(rows, s) + "}");
         };
-        // Session create/suffix/control follow the ordinary chat prompt producer.
-        // This replica is decode_only: max_rows is the widest admitted window
-        // (six with a drafter). The standalone prefill driver has different
-        // buffers/kernels and cannot promise byte-identical imported state.
+        // All prompt producers share the same commit, sampling and drafter handoff.
         const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
-                                       bool draft, const std::string& phase, auto&& progress) {
+                                       bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
             progress(0U, count, windows);
-            for (std::uint32_t at = 0; at < count;) {
-                const auto n = std::min(max_rows, count - at);
-                const std::vector<std::uint32_t> rows(tokens.begin()+at, tokens.begin()+at+n);
-                WindowTimes wt;
-                const auto pos = p.position();
-                const auto result = run_window(rows, wt);
-                qual_prompt(phase, pos, rows, result);
-                next = result.tokens.back();
-                p.commit_window(n, next);
-                if (census && census_used) census_records[census_used - 1].committed = n;
-                if (draft) append_committed(n);
-                at += n;
-                progress(at, count, ++windows);
-            }
+            const auto ingest = [&](std::span<const ExpertWeights> resident) {
+                const bool wide = !resident.empty();
+                CudaStepIo prompt = io;
+                prompt.moe_site = {};
+                prompt.moe_site_graphs = false;
+                prompt.prompt_experts = resident;
+                for (std::uint32_t at = 0; at < count;) {
+                    const auto n = std::min(wide ? o.prompt_rows : max_rows, count - at);
+                    const std::vector<std::uint32_t> rows(tokens.begin() + at, tokens.begin() + at + n);
+                    const auto pos = p.position();
+                    const bool sample = sampler && at + n == count;
+                    if (sampler) prompt.logits = io.logits = chat_logits || sample;
+                    WindowTimes wt;
+                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
+                    if (wide) {
+                        engram_gate(result);
+                        ordinary_rows(rows, result);
+                    }
+                    qual_prompt(phase, pos, rows, result);
+                    next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
+                    p.commit_window(n, next);
+                    if (census && census_used) census_records[census_used - 1].committed = n;
+                    if (draft) append_committed(n);
+                    at += n;
+                    progress(at, count, ++windows);
+                }
+            };
+            // The diagnostic census requires a TierSite transaction per window.
+            if (o.prompt_rows && !census && count > max_rows) tier->with_prompt_experts(ingest);
+            else ingest({});
             if (count) prefetch_row0(next);
             return next;
         };
+        const auto no_progress = [](std::uint32_t, std::uint32_t, std::uint32_t) {};
         const auto qual_chat_end = [&](const std::string& key, const std::string& name, const std::vector<std::uint32_t>& v) {
             if (!qual) return;
             const auto cs = p.export_state();  // the sequence's end state (qualification only: a download)
@@ -3090,21 +3110,7 @@ int main(int argc, char** argv) {
                             drafter->set_vocabulary(strix::ds41::dspark::Vocab{});
                         }
                     }
-                    std::uint32_t next = 0;
-                    for (std::uint32_t at = 0; at < P;) {
-                        const std::uint32_t R = std::min(max_rows, P - at);
-                        const std::vector<std::uint32_t> rows(sq.second.begin() + at, sq.second.begin() + at + R);
-                        WindowTimes wt;
-                        const std::uint32_t qpos = p.position();
-                        const auto s = run_window(rows, wt);
-                        qual_prompt(name, qpos, rows, s);
-                        next = s.tokens.back();
-                        p.commit_window(R, next);
-                        if (census && census_used) census_records[census_used - 1].committed = R;
-                        if (drafter) append_committed(R);
-                        at += R;
-                    }
-                    prefetch_row0(next);
+                    const auto next = ingest_prompt(sq.second, P, drafter != nullptr, name, no_progress);
                     if (controller_scope == "chat") {  // every chat from a fresh controller (an R6 -> R2 sweep each)
                         fresh_controller(!controller_prior_alt || occurrence % 4U == 1U || occurrence % 4U == 2U);  // --controller-prior-alt: A B B A
                         costs = seeded ? *seed_costs : strix::ds41::dspark::WindowController::Costs{};
@@ -3161,24 +3167,8 @@ int main(int argc, char** argv) {
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
                     std::uint32_t next = 0;
-                    if (max_rows > 1U) {
-                        // the prompt in windows of max_rows rows, as the speculative chats feed it (the same cache state
-                        // at the first decode step)
-                        for (std::uint32_t at = 0; at < P;) {
-                            const std::uint32_t R = std::min(max_rows, P - at);
-                            const std::vector<std::uint32_t> rows(sq.second.begin() + at, sq.second.begin() + at + R);
-                            WindowTimes wt;
-                            const std::uint32_t qpos = p.position();
-                            const bool sample_row = sampler && at + R == P;
-                            if (sampler) io.logits = chat_logits || sample_row;
-                            const auto s = run_window(rows, wt);
-                            qual_prompt(name, qpos, rows, s);
-                            next = sample_row ? rs::sample_final_row(*sampler, s.logits, R, std::uint64_t{qpos} + R) : s.tokens.back();
-                            p.commit_window(R, next);
-                            if (census && census_used) census_records[census_used - 1].committed = R;
-                            at += R;
-                        }
-                        prefetch_row0(next);  // as the speculative chats (the first decode step uses it)
+                    if (max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
+                        next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {
                             const bool sample_row = sampler && at + 1U == P;

@@ -19,26 +19,43 @@ env = os.environ.copy()
 env["CUDA_VISIBLE_DEVICES"] = "-1"
 for key in ('STRIX_DS41_RTX_BASELINE', 'DG_LOAD_SERIAL', 'STRIX_SESSION_CACHE', 'STRIX_SESSION_DISK', 'STRIX_DS41_FILE_TIER',
             'STRIX_DS41_CE_PACING', 'STRIX_DS41_VRAM_TOTAL_GIB', 'STRIX_DS41_RAM_TOTAL_GIB', 'STRIX_DS41_WB_STREAM',
-            'STRIX_DS41_PROFILE', 'STRIX_DS41_PROFILE_ALLOW_PENDING', 'STRIX_DS41_DRAFTER', 'STRIX_WEIGHT_DIRS'):
+            'STRIX_DS41_REPLICA_WIDE_PREFILL', 'STRIX_DS41_PROFILE', 'STRIX_DS41_PROFILE_ALLOW_PENDING', 'STRIX_DS41_DRAFTER', 'STRIX_WEIGHT_DIRS'):
     env.pop(key, None)
 
 
 def call(args=(), extra=None, base=None, ok=True, profile=False, raw=False):
     """The resolved configuration; its 'profile' receipt is checked on its own (profile=True keeps it)."""
     e = dict(env, **(extra or {}))
-    p = subprocess.run([exe, *(base or ['MODEL', '--import-state', 'S', '--ref', 'R', '--draft', 'D']),
+    # These comparisons expect a non-speculative phase even with an explicit
+    # draft asset. An unspecified chat now selects speculative windows.
+    if base is None:
+        base = ['MODEL', '--import-state', 'S', '--ref', 'R', '--draft', 'D', '--phases', 'exact0']
+    p = subprocess.run([exe, *base,
                         '--print-config', *args], env=e, capture_output=True, text=True)
     if not ok:
         assert p.returncode != 0, p.stdout
         return p
     assert p.returncode == 0, (p.returncode, p.stderr)
     # The public baseline has no session inspection fields or session switches.
-    if baseline_exe and not any(a.startswith('--session-') or a == '--serve-session-mib' for a in args):
+    if baseline_exe and 'STRIX_DS41_REPLICA_WIDE_PREFILL' not in e and not any(a.startswith('--session-') or a == '--serve-session-mib' for a in args):
         global baseline_comparisons
-        reference = subprocess.run([baseline_exe, *(base or ['MODEL', '--import-state', 'S', '--ref', 'R', '--draft', 'D']),
+        reference = subprocess.run([baseline_exe, *base,
                                     '--print-config', *args], env=e, capture_output=True, text=True)
+        # The baseline binary predates the opt-in prompt capacity.
         ordinary_output = re.sub(r',"session_cache":.*}\n?$', '}\n', p.stdout)
-        assert (p.returncode, ordinary_output, p.stderr) == (reference.returncode, reference.stdout, reference.stderr), args
+        ordinary_output = re.sub(r',"wide_prefill_rows":\d+', '', ordinary_output)
+        # Only the prompt lever's source and baseline classification changed.
+        def without_prompt(text):
+            receipt = json.loads(text)
+            prof = receipt["profile"]
+            prof["levers"].pop("prompt_layer_major", None)
+            prof["pending"] = [k for k in prof["pending"] if k != "prompt_layer_major"]
+            return json.dumps(receipt)
+        def other_diagnostics(text):
+            return [line for line in text.splitlines() if "prompt_layer_major pending," not in line]
+        assert p.returncode == reference.returncode, args
+        assert without_prompt(ordinary_output) == without_prompt(reference.stdout), args
+        assert other_diagnostics(p.stderr) == other_diagnostics(reference.stderr), args
         baseline_comparisons += 1
     lines = p.stdout.splitlines()
     assert len(lines) == 1, p.stdout
@@ -64,6 +81,15 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     seed.write_text(f'ds41-residency-v1 sha256={sha} layers=40 experts=384 n=3\n0 5 15359\n')
     env.update(STRIX_DS41_DRAFT_VOCAB=str(vocab), STRIX_DS41_RESIDENCY=str(seed))
     default = call()
+    auto_chat = call(base=["MODEL", "--draft", "D"])
+    assert auto_chat["max_rows"] == 6 and auto_chat["drafter_select"]["loaded"]
+    wide_key = "STRIX_DS41_REPLICA_WIDE_PREFILL"
+    assert default["wide_prefill_rows"] == call(extra={wide_key: "0"})["wide_prefill_rows"] == 0
+    wide = call(extra={wide_key: "1"}, profile=True)
+    assert wide["wide_prefill_rows"] == 128
+    assert wide["profile"]["levers"]["prompt_layer_major"]["effective"] == "on"
+    assert wide["profile"]["unqualified"] == ["prompt_layer_major"]
+    assert call(["--baseline"], extra={wide_key: "1"})["wide_prefill_rows"] == 0
     # Make portable equivalent inputs. Private receipt inputs can replace them at test time.
     stats = root / 'keep.jsonl'
     counts = []
@@ -292,12 +318,12 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert same(call(extra={'STRIX_DS41_PROFILE': name}, raw=True).stdout) == base_raw, name
     r = call(profile=True)['profile']
     assert r['profile'] == 'default' and r['qualification'] == 'qualified' and r['unqualified'] == []
-    assert r['pending'] == ['prompt_layer_major']  # PRO-qualified, wanted in every profile, not in this build
+    assert r['pending'] == ['prompt_layer_major']  # requires explicit opt-in
     assert set(r['levers']) == today_levers | {'prompt_layer_major'}, set(r['levers']) ^ today_levers
     for k, v in r['levers'].items():
         if k == 'prompt_layer_major':
             assert v['status'] == 'pending' and v['value'] == 'off' and v['wanted'] == 'on' and v['effective'] == 'off', v
-            assert 'owner review (layer-major' in v['source'], v
+            assert 'grouped prompt sweep' in v['source'], v
             continue
         assert v['value'] == 'on' and v['status'] == 'profile' and v['kind'] == 'exact' and v['source'], (k, v)
         assert v['effective'] in ('on', 'on (serve only)'), (k, v)
@@ -323,11 +349,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert lv(extra={'STRIX_DS41_WB_STREAM': '0'})['wb_stream']['status'] == 'explicit-env'
     assert lv(['--wb-stream'], extra={'STRIX_DS41_WB_STREAM': '0'})['wb_stream']['effective'] == 'on'
     b = lv(['--profile', 'fast', '--baseline'])
-    assert b['prompt_layer_major']['status'] == 'pending'
+    assert b['prompt_layer_major']['status'] == 'baseline-cli'
     assert all(b[k]['status'] == 'baseline-cli' and b[k]['effective'] in ('off', 'lru') for k in today_levers), b
     assert lv(['--baseline', '--wb-stream'])['wb_stream']['status'] == 'explicit-cli'
     be = lv(extra={'STRIX_DS41_RTX_BASELINE': '1'})
-    assert all(be[k]['status'] == 'baseline-env' for k in today_levers) and be['prompt_layer_major']['status'] == 'pending'
+    assert all(be[k]['status'] == 'baseline-env' for k in today_levers) and be['prompt_layer_major']['status'] == 'baseline-env'
     assert call(['--profile', 'fast', '--baseline']) == old  # --baseline still restores the reference forms
     assert lv(['--evict', 'lru'])['evict_auto'] == dict(lv()['evict_auto'], value='lru', status='explicit-cli', effective='lru')
     assert lv(['--controller-prior', 'none'])['controller']['effective'] == 'custom'
