@@ -57,6 +57,18 @@ constexpr unsigned recompute_projection_row_tiles(unsigned tile_rows) noexcept {
     if (tile_rows == 128U && recompute_projection_admits_wide<Geometry>()) return 8U;
     return 4U;
 }
+// Rows requested by STRIX_QPF2K_HC_PROJ_TILE. Unset: 128 (kRecomputeProjectionTileDefault) while the exact
+// long-context defaults are on, 64 under the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner. A set value is
+// honoured as written (16, 32, 64, 128; =64 is the rollback to the incumbent CTA; anything else, 0 included, selects
+// the five-column-block form). A geometry that does not admit the 128-row CTA (rank 320) runs 64
+// (recompute_projection_row_tiles), so the default only changes Qwen4's rank 256. EXACT: the 128-row CTA keeps each
+// accumulator's operands and K chain (Qwen4 32K, 5/5 mod32 checkpoints, same logits and state hash).
+inline constexpr unsigned kRecomputeProjectionTileDefault = 128U;
+inline constexpr unsigned kRecomputeProjectionTileIncumbent = 64U;
+constexpr unsigned recompute_projection_tile_rows(bool set, int value, bool defaults_on) noexcept {
+    if (!set) return defaults_on ? kRecomputeProjectionTileDefault : kRecomputeProjectionTileIncumbent;
+    return value == 16 || value == 32 || value == 64 || value == 128 ? static_cast<unsigned>(value) : 0U;
+}
 // Blocks of the launch: from the row tiles that run, not the rows requested (128 falls back to 64 on rank 320).
 constexpr unsigned recompute_projection_blocks(unsigned count, unsigned row_tiles) noexcept {
     return (count + 16U * row_tiles - 1U) / (16U * row_tiles);

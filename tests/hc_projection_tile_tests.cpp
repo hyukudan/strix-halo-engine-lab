@@ -59,6 +59,20 @@ static_assert(hc::recompute_projection_row_tiles<Qwen4>(16U) == 1U && hc::recomp
               hc::recompute_projection_row_tiles<Qwen4>(64U) == 4U && hc::recompute_projection_row_tiles<Qwen4>(128U) == 8U);
 static_assert(hc::recompute_projection_row_tiles<Flash>(16U) == 1U && hc::recompute_projection_row_tiles<Flash>(32U) == 2U &&
               hc::recompute_projection_row_tiles<Flash>(64U) == 4U && hc::recompute_projection_row_tiles<Flash>(128U) == 4U);
+// STRIX_QPF2K_HC_PROJ_TILE resolution: unset = 128 with the exact defaults on, 64 under the baseline /
+// STRIX_QPF2K_DEFAULTS=0 / GSQ; a set value is honoured (=64 is the rollback), anything else is the column-block form.
+static_assert(hc::recompute_projection_tile_rows(false, 0, true) == 128U &&
+              hc::recompute_projection_tile_rows(false, 0, false) == 64U);
+static_assert(hc::recompute_projection_tile_rows(true, 64, true) == 64U &&
+              hc::recompute_projection_tile_rows(true, 128, false) == 128U &&
+              hc::recompute_projection_tile_rows(true, 32, true) == 32U &&
+              hc::recompute_projection_tile_rows(true, 16, true) == 16U &&
+              hc::recompute_projection_tile_rows(true, 0, true) == 0U &&
+              hc::recompute_projection_tile_rows(true, 96, true) == 0U);
+// The default runs 128 rows on Qwen4 (rank 256) and the 64-row CTA on rank 320.
+static_assert(hc::recompute_projection_row_tiles<Qwen4>(hc::recompute_projection_tile_rows(false, 0, true)) == 8U &&
+              hc::recompute_projection_row_tiles<Flash>(hc::recompute_projection_tile_rows(false, 0, true)) == 4U &&
+              hc::recompute_projection_row_tiles<Qwen4>(hc::recompute_projection_tile_rows(false, 0, false)) == 4U);
 static_assert(hc::recompute_projection_blocks(1U, 8U) == 1U && hc::recompute_projection_blocks(128U, 8U) == 1U &&
               hc::recompute_projection_blocks(129U, 8U) == 2U && hc::recompute_projection_blocks(32768U, 8U) == 256U &&
               hc::recompute_projection_blocks(32768U, 4U) == 512U && hc::recompute_projection_blocks(1090U, 4U) == 18U);

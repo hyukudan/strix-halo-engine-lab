@@ -6371,8 +6371,9 @@ unchanged: every written byte is equal, and the logits are identical at 8K and 3
 
 Three parts make the route faster than the image:
 
-- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 64 rows per block; 128 (opt-in, rank 256 only), 32
-  and 16 selectable, 0 selects the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
+- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 128 rows per block on rank 256 (Qwen4; EXACT,
+  32K -17 ms 1x / -65 ms 2x, same logits and state hash) and 64 on rank 320, under the baseline,
+  `STRIX_QPF2K_DEFAULTS=0` and GSQ; `=64` is the rollback; 32 and 16 selectable, 0 selects the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
   once instead of once per column block.
 - **No unread FP32 low tail** (`STRIX_QPF2K_HC_LOW32`, default 0). The out16 output reads the FP16 low image only, so
   the projection no longer writes the 1,280-byte FP32 low values of each row (1.02 GB per 8192-row block over 97 HC
