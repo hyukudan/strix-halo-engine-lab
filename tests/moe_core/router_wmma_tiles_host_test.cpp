@@ -46,19 +46,24 @@ void expect(bool ok, const char* what) {
 // Every (row, expert) cell written by the workgroups of one grid (the kernel's store mask: g < total_rows).
 bool covers_once(bool raster, bool broken, std::uint32_t total, std::uint32_t experts, std::uint32_t n) {
     const auto g = rw::grid(raster, total, experts, n);
-    std::vector<std::uint8_t> seen(static_cast<std::size_t>(total) * experts, 0U);
-    for (std::uint32_t y = 0; y < g.y; ++y)
-        for (std::uint32_t x = 0; x < g.x; ++x) {
+    std::vector<std::uint8_t> seen;
+    seen.assign(static_cast<std::size_t>(total) * experts, 0U);
+    bool ok = true;
+    for (std::uint32_t y = 0; y < g.y && ok; ++y)
+        for (std::uint32_t x = 0; x < g.x && ok; ++x) {
             // broken: the kernel swaps its coordinates but the launcher keeps the default grid.
             const auto b = rw::block(broken ? !raster : raster, x, y);
-            if (b.expert_block * n >= experts) return false;
+            if (b.expert_block * n >= experts) {
+                ok = false;
+                break;
+            }
             for (std::uint32_t r = 0; r < rw::kRowBlock; ++r) {
                 const std::uint32_t row = b.row_block * rw::kRowBlock + r;
                 if (row >= total) continue;
                 for (std::uint32_t e = 0; e < n; ++e) ++seen[static_cast<std::size_t>(row) * experts + b.expert_block * n + e];
             }
         }
-    return std::all_of(seen.begin(), seen.end(), [](std::uint8_t c) { return c == 1U; });
+    return ok && std::all_of(seen.begin(), seen.end(), [](std::uint8_t c) { return c == 1U; });
 }
 
 // Largest number of other row blocks dispatched between two workgroups of the same row block (dispatch order: x fastest).
