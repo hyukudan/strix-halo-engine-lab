@@ -232,6 +232,13 @@ public:
     [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % slots_); }
     // Physical TX / RX slots: depth, plus one spare with zero-copy slots (ChannelOptions::zero_copy).
     [[nodiscard]] unsigned slot_count() const noexcept { return slots_; }
+    static constexpr unsigned kArgmaxMaxSplits = 64U;
+    static constexpr unsigned kArgmaxSplitMaxRows = 8U;
+    [[nodiscard]] void* argmax_partials() const noexcept { return argmax_scratch_dev_; }
+    [[nodiscard]] unsigned* argmax_row_counters() const noexcept {
+        return argmax_scratch_dev_ ? reinterpret_cast<unsigned*>(argmax_scratch_dev_ + kArgmaxMaxSplits * 16U) : nullptr;
+    }
+    [[nodiscard]] unsigned argmax_target_blocks() const noexcept { return argmax_target_blocks_; }
     template <class Work>
     void record_replay(Replay& replay, std::size_t messages, Work&& work) {
         begin_replay(replay, messages);
@@ -323,6 +330,8 @@ private:
     std::uint64_t* flags_dev_ = nullptr;
     unsigned* counter_dev_ = nullptr;
     std::uint64_t* gate_dev_ = nullptr;
+    std::byte* argmax_scratch_dev_ = nullptr;  // multi-block argmax partials [kArgmaxMaxSplits x 16B] + per-row counters
+    unsigned argmax_target_blocks_ = 1U;       // device compute units (clamped to kArgmaxMaxSplits) for split argmax
     std::uint64_t next_ = 0;       // sequences 1.. ; next_ = last sequence handed out by send()
     std::uint64_t released_ = 0;   // note_released(): highest RX sequence retired on the channel stream (caller side)
     int direct_id_ = -1;           // Transport::register_direct of the TX/RX slots; -1 = ordinary exchanges

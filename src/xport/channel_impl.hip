@@ -10,6 +10,7 @@
 #include "zero_copy_grant.hpp"
 #include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip/arch.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/pair/replicated_state.hpp"
 
@@ -73,6 +74,15 @@ __global__ void load_replay_base(std::uint64_t* device_base, std::uint64_t* devi
 }
 
 constexpr unsigned kArgThreads = 1024;
+constexpr unsigned kArgSplitThreads = 256;
+constexpr unsigned kArgSplitMinElems = 2048;
+struct ArgmaxPartial {
+    float value;
+    std::uint32_t id;
+    std::uint32_t bad;
+    std::uint32_t pad;
+};
+static_assert(sizeof(ArgmaxPartial) == 16U);
 __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::uint32_t bi) { return v > bv || (v == bv && i < bi); }
 
 [[maybe_unused]] __global__ __launch_bounds__(kArgThreads) void argmax_candidate_kernel(const float* logits, unsigned vn, unsigned ld, std::uint32_t id0,
@@ -110,7 +120,86 @@ __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::
     publish(target, gridDim.x);
 }
 
-[[maybe_unused]] __global__ void argmax_pick_kernel(const std::uint32_t* c0, const std::uint32_t* c1, unsigned rows, std::uint32_t* out) {
+// Multi-block fan-out per row for small row counts (notably rows == 1 TP2 decode) and large vocabularies:
+// grid (splits, rows), block kArgSplitThreads. Each block reduces its strided slice with the exact same
+// associative/commutative `better` total order and finite flag, writes one ArgmaxPartial, and the single
+// finalizing block per row reduces the `splits` partials, writes the row's (value, id) to `tx`, and participates
+// in `publish(target, rows)`.
+[[maybe_unused]] __global__ __launch_bounds__(kArgSplitThreads) void argmax_split_candidate_kernel(
+    const float* logits, unsigned vn, unsigned ld, std::uint32_t id0, std::uint32_t* tx,
+    ArgmaxPartial* partials, unsigned* row_counters, ProducerTarget target) {
+    struct Best {
+        float value;
+        std::uint32_t id;
+    };
+    __shared__ Best sb[kArgSplitThreads];
+    __shared__ unsigned bad;
+    __shared__ unsigned is_last;
+    const unsigned t = threadIdx.x;
+    const unsigned split = blockIdx.x;
+    const unsigned splits = gridDim.x;
+    const unsigned row = blockIdx.y;
+    const unsigned rows = gridDim.y;
+    if (t == 0U) bad = 0U;
+    __syncthreads();
+    const float* l = logits + static_cast<std::size_t>(row) * ld;
+    float bv = -__builtin_inff();
+    std::uint32_t bi = 0xFFFFFFFFU;
+    bool finite = true;
+    const unsigned stride = splits * kArgSplitThreads;
+    for (unsigned j = split * kArgSplitThreads + t; j < vn; j += stride) {
+        const float v = l[j];
+        finite &= __builtin_isfinite(v);
+        if (better(v, j, bv, bi)) {
+            bv = v;
+            bi = j;
+        }
+    }
+    if (!finite) atomicOr(&bad, 1U);
+    const Best best = strix::argmax::block_reduce<kArgSplitThreads>(
+        sb, t, Best{bv, bi}, [](const Best& a, const Best& b) { return better(b.value, b.id, a.value, a.id) ? b : a; });
+    if (t == 0U) {
+        partials[static_cast<std::size_t>(row) * splits + split] = ArgmaxPartial{best.value, best.id, bad, 0U};
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (t == 0U) {
+        const unsigned done = __hip_atomic_fetch_add(&row_counters[row], 1U, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1U;
+        if (done == splits) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            __hip_atomic_store(&row_counters[row], 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            is_last = 1U;
+        } else {
+            is_last = 0U;
+        }
+    }
+    __syncthreads();
+    if (is_last == 0U) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (t == 0U) bad = 0U;
+    __syncthreads();
+    float fbv = -__builtin_inff();
+    std::uint32_t fbi = 0xFFFFFFFFU;
+    unsigned fbad = 0U;
+    if (t < splits) {
+        const ArgmaxPartial p = partials[static_cast<std::size_t>(row) * splits + t];
+        fbv = p.value;
+        fbi = p.id;
+        fbad = p.bad;
+    }
+    if (fbad != 0U) atomicOr(&bad, 1U);
+    const Best final_best = strix::argmax::block_reduce<kArgSplitThreads>(
+        sb, t, Best{fbv, fbi}, [](const Best& a, const Best& b) { return better(b.value, b.id, a.value, a.id) ? b : a; });
+    if (t == 0U) {
+        tx[2U * row] = __float_as_uint(final_best.value);
+        tx[2U * row + 1U] = bad != 0U || final_best.id == 0xFFFFFFFFU ? 0xFFFFFFFFU : id0 + final_best.id;
+    }
+    publish(target, rows);
+}
+
+[[maybe_unused]] __global__ void argmax_pick_kernel(RxView view, const std::uint32_t* c0, const std::uint32_t* c1,
+                                                    unsigned rows, std::uint32_t* out) {
+    wait_view(view);
     const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const std::uint32_t i0 = c0[2 * r + 1], i1 = c1[2 * r + 1];
@@ -315,13 +404,27 @@ void Channel<Traits>::init() {
     {  // device wait backstop: twice the host timeout in shader cycles at the peak clock (the host path, which releases the
        // flag with ~0 on a failure or its own timeout, always acts first)
         int dev = 0, khz = 0;
-        if (hipGetDevice(&dev) == hipSuccess && hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, dev) == hipSuccess && khz > 0)
-            wait_budget_ = wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
+        if (hipGetDevice(&dev) == hipSuccess) {
+            if (hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, dev) == hipSuccess && khz > 0)
+                wait_budget_ = wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.multiProcessorCount > 0) {
+                const auto mp = static_cast<unsigned>(prop.multiProcessorCount);
+                const auto units = strix::hip::arch::processor_units_from(prop.gcnArchName, mp);
+                const unsigned cus = units.compute_units != 0U ? units.compute_units : mp;
+                argmax_target_blocks_ = std::clamp(cus, 1U, kArgmaxMaxSplits);
+            }
+        }
     }
     hip_check(hipMalloc(reinterpret_cast<void**>(&counter_dev_), 64), "counter");
     hip_check(hipMemset(counter_dev_, 0, 64), "counter");
     hip_check(hipMalloc(reinterpret_cast<void**>(&gate_dev_), 64), "gate");
     hip_check(hipMemset(gate_dev_, 0, 64), "gate");
+    constexpr std::size_t kArgmaxScratchBytes =
+        static_cast<std::size_t>(kArgmaxMaxSplits) * sizeof(ArgmaxPartial) +
+        static_cast<std::size_t>(kArgmaxSplitMaxRows) * sizeof(unsigned);
+    hip_check(hipMalloc(reinterpret_cast<void**>(&argmax_scratch_dev_), kArgmaxScratchBytes), "argmax scratch");
+    hip_check(hipMemset(argmax_scratch_dev_, 0, kArgmaxScratchBytes), "argmax scratch");
     hip_check(hipStreamSynchronize(nullptr), "initialize channel counter and gate");
     if (options_.fold_capacity != 0) {
         fx_stride_ = (options_.fold_capacity + 4095) & ~std::size_t{4095};
@@ -366,11 +469,13 @@ void Channel<Traits>::release_buffers() noexcept {
     if (options_.tx_memory != Memory::host_coherent) (void)hipFree(tx_alloc_);
     else if (direct_slots_) (void)strix::host_pin::release(tx_alloc_);
     else (void)hipHostFree(tx_alloc_);
+    (void)hipFree(argmax_scratch_dev_);
     (void)hipFree(counter_dev_);
     fx_host_ = nullptr;
     gate_dev_ = nullptr;
     flags_host_ = nullptr;
     rx_alloc_ = tx_alloc_ = nullptr;
+    argmax_scratch_dev_ = nullptr;
     counter_dev_ = nullptr;
 }
 
@@ -705,15 +810,30 @@ template<class Traits>
 void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, unsigned vn, unsigned ld, std::uint32_t id0, std::uint64_t step,
                      std::uint32_t* out_ids) {
     if (rows == 0 || vn == 0 || ld < vn) throw std::invalid_argument("glmxfer argmax: bad shape");
+    static_assert(Channel<Traits>::kArgmaxMaxSplits <= kArgSplitThreads, "split finalize fits in one block");
     auto* tx = static_cast<std::uint32_t*>(x.tx());
     const hipStream_t s = x.options().stream;
-    hipLaunchKernelGGL(argmax_candidate_kernel, dim3(rows), dim3(kArgThreads), 0, s, logits, vn, ld, id0, tx, x.producer_target());
+    const unsigned target_blocks = x.argmax_target_blocks();
+    unsigned splits = 1U;
+    if (rows <= Channel<Traits>::kArgmaxSplitMaxRows && x.argmax_partials() != nullptr && target_blocks > rows && vn > kArgSplitMinElems) {
+        const unsigned by_cu = target_blocks / rows;
+        const unsigned by_work = (vn + kArgSplitMinElems - 1U) / kArgSplitMinElems;
+        splits = std::min(by_cu, by_work);
+    }
+    if (splits > 1U) {
+        hipLaunchKernelGGL(argmax_split_candidate_kernel, dim3(splits, rows), dim3(kArgSplitThreads), 0, s,
+                           logits, vn, ld, id0, tx, static_cast<ArgmaxPartial*>(x.argmax_partials()),
+                           x.argmax_row_counters(), x.producer_target());
+    } else {
+        hipLaunchKernelGGL(argmax_candidate_kernel, dim3(rows), dim3(kArgThreads), 0, s, logits, vn, ld, id0, tx, x.producer_target());
+    }
     hip_check(hipGetLastError(), "argmax candidate kernel");
     x.send(std::size_t{rows} * 8, typename Traits::Tag{Traits::Kind::argmax, Traits::kHeadLayer, step}, Publish::producer);
-    const auto* peer = static_cast<const std::uint32_t*>(x.recv());
+    const RxView rx_view = x.recv_view();
+    const auto* peer = static_cast<const std::uint32_t*>(rx_view.payload);
     const auto* local = static_cast<const std::uint32_t*>(x.last_local());
     const bool r0 = x.options().rank == 0;
-    hipLaunchKernelGGL(argmax_pick_kernel, dim3((rows + 63) / 64), dim3(64), 0, s, r0 ? local : peer, r0 ? peer : local, rows, out_ids);
+    hipLaunchKernelGGL(argmax_pick_kernel, dim3((rows + 63) / 64), dim3(64), 0, s, rx_view, r0 ? local : peer, r0 ? peer : local, rows, out_ids);
     hip_check(hipGetLastError(), "argmax pick kernel");
 }
 
