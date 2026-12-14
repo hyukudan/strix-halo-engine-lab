@@ -402,6 +402,12 @@ int main() {
         test_synthetic(model, 12, {1, 2, 4, 8}, false, rng, "synthetic model-shape gemv");
         test_synthetic(model, 12, {3, 70}, true, rng, "synthetic model-shape grouped");
 
+        // C01: recreating the CUDA context must re-upload IQ2 constant grids (not skip via process-global flags).
+        cuda_check(cudaDeviceReset(), "context reset");
+        (void)dc::select_device(0);
+        test_synthetic(small, 24, {2}, false, rng, "post-reset small gemv");
+        test_synthetic(small, 24, {8}, true, rng, "post-reset small grouped");
+
         if (const char* path = ::strix::levers::raw("STRIX_DS41_EXPERTS_GGUF")) {
             const char* layer = ::strix::levers::raw("STRIX_DS41_LAYER");
             test_real(path, layer ? static_cast<std::uint32_t>(std::atoi(layer)) : 20U, ::strix::levers::raw("STRIX_DS41_ROUTES"), rng);

@@ -1,6 +1,7 @@
 // deepseek41 routed experts on CUDA: A8, device routes, decode GEMVs (gate/up IQ2_XXS + SwiGLU + A8, down Q2_K),
 // the combine and the layer driver. Declared arithmetic: cuda_ds41_moe.hpp and docs/models/deepseek-v4.1/cuda-numeric-identity.md.
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/reduce.cuh"
 #include "ds41_moe_device.cuh"
 #include "moe_core/compact_route_plan.hpp"
@@ -21,12 +22,18 @@ constexpr int kWarps = kThreads / 32;
 constexpr std::uint32_t kMaxRowWordsPerLane = 8;  // weight row <= 8 words per lane (IQ2 hidden <= 7936)
 
 __constant__ std::uint64_t c_iq2_grid[256];
-bool g_grid_ready = false;
 
 void upload_grid() {
-    if (g_grid_ready) return;
-    STRIX_CUDA_CHECK(cudaMemcpyToSymbol(c_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-    g_grid_ready = true;
+    static constexpr int kGridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kGridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(c_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
 }
 
 // ------------------------------------------------------------------------------------------------------ routes

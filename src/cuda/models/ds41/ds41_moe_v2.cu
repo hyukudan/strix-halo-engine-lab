@@ -4,6 +4,7 @@
 // outputs, 32 down outputs per block) so every SM keeps tens of KB in flight. The A8 of the SwiGLU output moves from
 // the gate/up epilogue to the down kernel's prologue (the same a8_group on the same values: the same codes).
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/ptx.cuh"
 #include "ds41_moe_device.cuh"
 
@@ -30,7 +31,19 @@ constexpr std::uint32_t kDownOutputs = kWarps * kDownPerWarp;  // down outputs p
 __constant__ std::uint64_t c_grid_v2[256];
 __constant__ int c_v2_mode;  // diagnostics only (0 = the exact kernel)
 __constant__ unsigned long long* c_v3_stamps;  // diagnostics only: [block][8 items][4] clock64, nullptr = off
-bool g_grid_v2 = false;
+
+void upload_v2_grid() {
+    static constexpr int kV2GridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kV2GridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(c_grid_v2, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
+}
 
 using ::strix::cuda::core::ptx_mem::cp_async16;
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
@@ -756,10 +769,7 @@ std::size_t routed_v2_y_floats(std::uint32_t slots, const MoeShape& shape) noexc
 void enqueue_routed_gate_up_v2(const RoutedGateUpView& v, float* y, cudaStream_t stream) {
     check_v2(v.shape);
     if (!v.max_union) return;
-    if (!g_grid_v2) {
-        STRIX_CUDA_CHECK(cudaMemcpyToSymbol(c_grid_v2, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-        g_grid_v2 = true;
-    }
+    upload_v2_grid();
     const std::uint32_t x_stride = v.x.stride ? v.x.stride : v.shape.hidden;
     if (x_stride != v.shape.hidden || !y) throw std::invalid_argument("ds41 cuda moe v2 gate/up: A8 stride must equal hidden, y required");
     const GateUpV2Params p{v.weights.gate, v.weights.up, v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,

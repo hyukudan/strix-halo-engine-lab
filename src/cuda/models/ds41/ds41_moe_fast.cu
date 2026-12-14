@@ -1,6 +1,7 @@
 // deepseek41 routed experts on CUDA, prefill FAST arm (cuda_ds41_moe_fast.hpp): FP16 tensor-core grouped GEMMs on
 // expert weight tiles decoded in shared memory, FP32 accumulation, FP16 activations. Not the reference's bits.
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/reduce.cuh"
 #include "ds41_moe_device.cuh"
 #include "strix/cuda/ds41_moe_fast.hpp"
@@ -44,13 +45,9 @@ constexpr std::uint32_t kSmemDownI8 = kSmem + 2U * kMinBytes;
 enum Kind : int { kGateI8 = 0, kGateF16 = 1, kDownF16 = 2, kDownI8 = 3 };
 
 __device__ std::uint64_t g_fast_grid[256];
-std::uint64_t g_fast_grid_ready = 0;  // devices holding the grid
 __device__ std::uint64_t g_sign_masks[128U];
-std::uint64_t g_sign_masks_ready = 0;
 void upload_sign_masks() {
-    int device = 0;
-    STRIX_CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 64 && ((g_sign_masks_ready >> device) & 1U)) return;
+    static constexpr int kSignMasksKey = 0;
     static const auto table = [] {
         std::array<std::uint64_t, 128U> out{};
         for (std::uint32_t signs = 0; signs < 128U; ++signs) {
@@ -62,15 +59,27 @@ void upload_sign_masks() {
         }
         return out;
     }();
-    STRIX_CUDA_CHECK(cudaMemcpyToSymbol(g_sign_masks, table.data(), table.size() * sizeof(std::uint64_t)));
-    if (device < 64) g_sign_masks_ready |= std::uint64_t{1} << device;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kSignMasksKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(g_sign_masks, table.data(), table.size() * sizeof(std::uint64_t));
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
 }
 void upload_fast_grid() {
-    int device = 0;
-    STRIX_CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 64 && ((g_fast_grid_ready >> device) & 1U)) return;
-    STRIX_CUDA_CHECK(cudaMemcpyToSymbol(g_fast_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-    if (device < 64) g_fast_grid_ready |= std::uint64_t{1} << device;
+    static constexpr int kFastGridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kFastGridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(g_fast_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
 }
 
 struct FastBatches {

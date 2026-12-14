@@ -1,5 +1,6 @@
 // deepseek41 routed experts on CUDA: prefill grouped GEMM and the layer driver.
 
+#include "../../core/launch_smem.hpp"
 #include "ds41_moe_device.cuh"
 
 #include "strix/ds41_formats.hpp"
@@ -71,11 +72,17 @@ constexpr std::uint32_t kRows = 64;   // weight rows per block
 constexpr std::uint32_t kMaxNt = 32U / kWarps;  // n-tiles per warp at 4 m-tiles
 
 __constant__ std::uint64_t g_iq2_grid[256];
-bool g_grouped_grid_ready = false;
 void upload_grouped_grid() {
-    if (g_grouped_grid_ready) return;
-    STRIX_CUDA_CHECK(cudaMemcpyToSymbol(g_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-    g_grouped_grid_ready = true;
+    static constexpr int kGridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kGridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(g_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
 }
 
 struct Batches {
