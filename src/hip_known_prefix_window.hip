@@ -2793,11 +2793,13 @@ struct HipKnownPrefixWindow::Impl {
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;
         }
-        if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
-            (!exact && total <= 8U && chunks <= 1U)) return {};
+        if (!moe_core::decode_cohort_union_rows(total, row_limit)) return {};
         if (!exact && !lead.a8_down_q51 && !lead.a8_down_q80 &&
             !moe_experts_known_window_q51_cohort(lead, total)) return {};
-        return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
+        auto order = serve::plan_cohort_row_order(std::span(windows).first(members.size()));
+        // One chunk of at most eight rows keeps its primary's window form unless it holds padding rows.
+        if (cohort_small_union_refused(exact, total, chunks, order.active, cohort_small_union_trim_enabled())) return {};
+        return order;
     }
     // Only these segment launches are identical for wide and shared cohorts. The
     // head config belongs to the lead owner for wide, and the primary for shared.

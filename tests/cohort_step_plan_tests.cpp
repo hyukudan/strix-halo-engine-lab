@@ -801,7 +801,98 @@ static void check_member_selection_forms() {
     require(strix::known_window_cohort_greedy_members(mixed, has) == std::vector<std::size_t>{1U});
 }
 
+// One chunk of at most eight rows hands its routed experts to the round union only when it holds padding rows.
+static void check_small_union_trim() {
+    using strix::cohort_small_union_refused;
+    // C2 / C4 target-only rounds: 2 / 4 plain lanes on padded R2 owners in one R4 / R8 chunk.
+    static_assert(!cohort_small_union_refused(false, 4U, 1U, 2U, true));
+    static_assert(!cohort_small_union_refused(false, 8U, 1U, 4U, true));
+    // A 3-row window on an R4 owner beside a plain lane (6 rows repaired to 8, 4 active).
+    static_assert(!cohort_small_union_refused(false, 8U, 1U, 4U, true));
+    // No padding: the primary keeps its window form, as before.
+    static_assert(cohort_small_union_refused(false, 4U, 1U, 4U, true));
+    static_assert(cohort_small_union_refused(false, 8U, 1U, 8U, true));
+    // Off switch: the incumbent rule for every active count.
+    for (const std::uint32_t total : {4U, 6U, 8U})
+        for (std::size_t active = 1; active <= total; ++active)
+            require(cohort_small_union_refused(false, total, 1U, active, false));
+    // Unchanged by the trim: the exact rows profile, two or more chunks, rounds above eight rows.
+    for (const bool trim : {false, true}) {
+        for (std::size_t active = 1; active <= 8U; ++active) {
+            require(!cohort_small_union_refused(true, 8U, 1U, active, trim));
+            require(!cohort_small_union_refused(false, 8U, 2U, active, trim));
+            require(!cohort_small_union_refused(false, 6U, 2U, std::min<std::size_t>(active, 6U), trim));
+        }
+        require(!cohort_small_union_refused(false, 9U, 1U, 9U, trim));
+        require(!cohort_small_union_refused(false, 16U, 1U, 8U, trim));
+    }
+}
+// A budget-tail group of six owner rows grows one lane's owner so the group shares one 8-row primary.
+static void check_tail_repair() {
+    const auto all = [](std::size_t, std::uint32_t) { return true; };
+    const auto none = [](std::size_t, std::uint32_t) { return false; };
+    const auto bins = [](const std::vector<std::uint32_t>& rows) { return strix::cohort_step_plan(rows, 8U).size(); };
+    {
+        // A drafting lane on R4 beside a plain lane on a padded R2: two lone chunks before, one chunk after.
+        std::vector<std::uint32_t> rows{4U, 2U};
+        require(bins(rows) == 2U);
+        require(strix::cohort_tail_repair(std::span(rows), all) == 8U);
+        require(rows == std::vector<std::uint32_t>{4U, 4U} && bins(rows) == 1U);
+    }
+    {
+        // Three plain lanes: a chunk of two and a lone lane before, one chunk after; the last lane grows.
+        std::vector<std::uint32_t> rows{2U, 2U, 2U};
+        require(bins(rows) == 2U);
+        require(strix::cohort_tail_repair(std::span(rows), all) == 8U);
+        require(rows == std::vector<std::uint32_t>{2U, 2U, 4U} && bins(rows) == 1U);
+    }
+    {
+        // The smallest lane is asked first; a lane that cannot grow leaves the next one. [4, 2]: lane 1 to 4 only.
+        std::vector<std::pair<std::size_t, std::uint32_t>> asked;
+        std::vector<std::uint32_t> rows{2U, 2U, 2U};
+        const auto total = strix::cohort_tail_repair(std::span(rows), [&](std::size_t k, std::uint32_t grown) {
+            asked.push_back({k, grown});
+            return k == 0U;
+        });
+        require(total == 8U && rows == std::vector<std::uint32_t>{4U, 2U, 2U});
+        require(asked == std::vector<std::pair<std::size_t, std::uint32_t>>{{2U, 4U}, {1U, 4U}, {0U, 4U}});
+    }
+    {
+        // No owner fits: the group is unchanged (the planner's lone chunks).
+        std::vector<std::uint32_t> rows{4U, 2U};
+        require(strix::cohort_tail_repair(std::span(rows), none) == 6U);
+        require(rows == std::vector<std::uint32_t>{4U, 2U});
+    }
+    // Groups that already share a primary, a lone lane and groups above eight rows are never touched or asked.
+    for (const auto& fixed : std::initializer_list<std::vector<std::uint32_t>>{
+             {2U, 2U}, {4U, 4U}, {4U, 2U, 2U}, {2U, 2U, 2U, 2U}, {2U}, {4U}, {8U}, {8U, 2U}, {4U, 4U, 2U}, {8U, 4U, 2U}}) {
+        auto rows = fixed;
+        std::uint32_t sum = 0;
+        for (const auto r : fixed) sum += r;
+        const auto total = strix::cohort_tail_repair(std::span(rows), [](std::size_t, std::uint32_t) -> bool {
+            throw std::logic_error("a settled group asked for an owner");
+        });
+        require(total == sum && rows == fixed);
+    }
+    // Every repaired group sums to 4 or 8 with owner rows only, and exactly one lane changed.
+    for (const auto& open : std::initializer_list<std::vector<std::uint32_t>>{{4U, 2U}, {2U, 2U, 2U}}) {
+        auto rows = open;
+        const auto total = strix::cohort_tail_repair(std::span(rows), all);
+        std::uint32_t sum = 0;
+        std::size_t changed = 0;
+        for (std::size_t k = 0; k < rows.size(); ++k) {
+            sum += rows[k];
+            changed += rows[k] != open[k];
+            require(rows[k] == 2U || rows[k] == 4U || rows[k] == 8U);
+            require(rows[k] >= open[k]);
+        }
+        require(total == sum && sum == 8U && changed == 1U);
+    }
+}
+
 int main(int argc, char* argv[]) {
+    check_small_union_trim();
+    check_tail_repair();
     check_member_selection_forms();
     check_budget_tail();
     check_budget_tail_policy_lanes();

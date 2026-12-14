@@ -914,6 +914,14 @@ private:
                 total += rows[j];
             }
             const auto first_chunk = chunks_.size();
+            // A budget-tail group of six owner rows shares one 8-row primary (cohort_tail_repair) instead of running
+            // every dense family once per lane; a sampled or constrained lane keeps the owner it was planned with.
+            if (tiled_wide && cohort_tail_repair_enabled())
+                total = strix::cohort_tail_repair(std::span(g_rows), [&](std::size_t k, std::uint32_t grown) {
+                    const auto& member = groups_[shared[g[k]]];
+                    const auto& state = state_[member.lane];
+                    return !state.sampler && !state.selection && fits_prefix(member.lane, grown, member.rows);
+                });
             if (!wide && cohort_default_small_group(total, cohort_small_default())) {
                 small_plan(shared, g, g_rows, packed, add);
             } else if (g.size() == 1U) {
