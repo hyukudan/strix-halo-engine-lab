@@ -6,6 +6,7 @@
 //       tcp-connect:HOST:PORT | emulate  --layers N --prompt-ids a,b,c --generate G
 //       [--mode greedy | spec | bench] [--draft split | rank0] [--vocab SPEC] [--bench-rows 1,2,4,6,8] [--bench-reps N]
 //       [--engram-direct] [--connect-timeout S] [--max-positions P] [--reference a,b,c --oracle-rows 2,4,8] [--gate]
+//       [--window-rows N]
 // greedy: target-only, one row per step (the reference tokens). spec: the drafter proposes 5 tokens from the last
 // committed token, the window policy (STRIX_DS41_DSPARK_WINDOW, default fixed:5) picks k, the target verifies
 // [t, d_1..d_k] as one window of k + 1 rows, keeps the accepted prefix and appends the committed rows' inputs of the
@@ -17,9 +18,12 @@
 // Draft placement: split = both ranks draft, the drafter's head split by vocabulary (8-byte candidate exchange per
 // Markov step, the rest replicated); rank0 = rank 0 drafts alone and sends the window (k and the drafts) to rank 1.
 // STRIX_DS41_DSPARK_CHAIN2=1|2 (spec, ds41_dspark_driver.hpp ChainPolicy): chained 2-block windows. Block 2 is drafted
-// from d_5 at p + 5 (both ranks with split, same decision from the replicated confidences); k <= min(10,
-// DeviceForward::max_window_rows - 1) = 7 on this route (an 11-row window needs a 16-row verify route). The trace
-// records all ten drafts, so the acceptance of depths 6..10 is measurable offline (tools/bench/ds41_dspark_chain2_calib.py).
+// from d_5 at p + 5 (both ranks with split, same decision from the replicated confidences); k <= min(10, the
+// forward's window rows - 1) = 10: with chaining on the forward is built for a 16-row window (all ten drafts verified
+// in one target pass, K + 1 = 11 rows). The trace records all ten drafts (tools/bench/ds41_dspark_chain2_calib.py).
+// --window-rows N (8..16; default automatic, ds41_dspark_driver.hpp verify_window_rows): the forward's widest verify
+// window. Automatic keeps the incumbent 8-row forward (scratch, rings and kernels byte for byte) unless chaining or a
+// --bench-rows / --oracle-rows size above 8 needs more, then 16 (bench R1..R11 measures the real V1..V11).
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -64,6 +68,7 @@ struct Args {
     std::string prompt_file, dump;                 // dump: prompts (one comma list per line) and output prefix
     std::uint32_t fill_rows = 8;                   // dump: prompt rows per window (1 = single steps with top-32)
     std::uint32_t rank = 0, layers = 40, generate = 32, max_positions = 4096, bench_reps = 12;
+    std::uint32_t window_rows = 0;                 // --window-rows: 0 = automatic (verify_window_rows)
     unsigned connect_timeout = 60;
     bool engram_direct = false, gate = false, tp_attention = false, stream_experts = false;
 };
@@ -231,11 +236,23 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     const auto reference = a.reference.empty() ? std::vector<std::uint32_t>{} : parse_list(a.reference);
     const auto oracle_rows = parse_list(a.oracle_rows);
     if (oracle && (reference.size() < 2U || oracle_rows.empty())) throw std::invalid_argument("--mode oracle needs --reference");
+    // the forward's widest window: the incumbent 8 rows unless chaining or an explicit size above 8 needs 16
+    std::uint32_t widest = 0;
+    if (oracle)
+        for (const auto R : oracle_rows) widest = std::max(widest, R);
+    if (a.mode == "bench")
+        for (const auto R : parse_list(a.bench_rows)) widest = std::max(widest, R);
+    const std::uint32_t window_rows = ds::verify_window_rows(spec && ds::chain_policy_from_env().on(), widest, a.window_rows);
+    const std::uint32_t max_rows = window_rows == 0U ? strix::deepseek41::DeviceForward::max_window_rows : window_rows;
     for (const auto R : oracle_rows)
-        if (R < 1U || R > strix::deepseek41::DeviceForward::max_window_rows) throw std::invalid_argument("--oracle-rows 1..8");
+        if (R < 1U || R > max_rows) throw std::invalid_argument("--oracle-rows 1.." + std::to_string(max_rows));
+    if (a.mode == "bench")
+        for (const auto R : parse_list(a.bench_rows))
+            if (R < 1U || R > max_rows) throw std::invalid_argument("--bench-rows 1.." + std::to_string(max_rows));
     const bool split = a.placement == "split";
     const bool drafting = spec && (split || rank == 0U);
     strix::deepseek41::DeviceForwardOptions o;
+    o.window_rows = window_rows;
     o.layers = a.layers;
     o.max_positions = a.max_positions;
     o.rank = rank;
@@ -268,9 +285,11 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
             });
     }
     if (print)
-        std::printf("rank %u of 2 (%s): layers [0, %u), device weights %.2f GiB loaded in %.1f s; mode %s, draft %s, vocabulary %s\n", rank,
-                    comm.transport_name().c_str(), a.layers, static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(),
-                    a.mode.c_str(), spec ? a.placement.c_str() : "-", spec ? choice.label.c_str() : "-");
+        std::printf("rank %u of 2 (%s): layers [0, %u), device weights %.2f GiB loaded in %.1f s; mode %s, draft %s, vocabulary %s; "
+                    "verify window %u rows (ring %u, window-sized buffers %.2f MiB)\n",
+                    rank, comm.transport_name().c_str(), a.layers, static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(),
+                    a.mode.c_str(), spec ? a.placement.c_str() : "-", spec ? choice.label.c_str() : "-", fwd.window_rows(), fwd.ring_capacity(),
+                    static_cast<double>(fwd.step_scratch_bytes()) / 1048576.0);
     if (a.mode == "dump") {
         run_dump(a, fwd, rank == 0U && print);
         return;
@@ -298,7 +317,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         const auto policy = ds::window_policy_from_env();
         // chained windows: off by default (the incumbent windows, no second block, no capture)
         auto chain = ds::chain_policy_from_env();
-        chain.max_drafts = strix::spec::chain::window_cap(ds::chain_blocks, ds::block_size, strix::deepseek41::DeviceForward::max_window_rows, 0U);
+        chain.max_drafts = strix::spec::chain::window_cap(ds::chain_blocks, ds::block_size, fwd.window_rows(), 0U);
         const bool chaining = spec && !oracle && chain.on();
         if (chaining && drafter) drafter->set_chain_capture(chain.context == ds::ChainContext::tail);
 
@@ -837,6 +856,7 @@ int main(int argc, char** argv) try {
         else if (s == "--dump") a.dump = next();
         else if (s == "--fill-rows") a.fill_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--oracle-rows") a.oracle_rows = next();
+        else if (s == "--window-rows") a.window_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--engram-direct") a.engram_direct = true;
         else if (s == "--gate") a.gate = true;
         else if (s == "--tp-attention") a.tp_attention = true;

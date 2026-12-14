@@ -869,6 +869,26 @@ void test_chain_verify_and_choice() {
            "the cap and the drafted count bound the window");
 }
 
+// The target window a DSpark rank builds its forward for: the incumbent 8 rows (0) unless chaining or an explicit
+// size needs more, then 16; the chain cap follows the forward (7 on 8 rows, all 10 drafts on 16).
+void test_verify_window_rows() {
+    static_assert(verify_window_rows(false, 0U, 0U) == 0U && verify_window_rows(false, 8U, 0U) == 0U);
+    static_assert(verify_window_rows(true, 0U, 0U) == verify_wide_rows && verify_window_rows(false, 9U, 0U) == verify_wide_rows);
+    static_assert(verify_window_rows(false, 11U, 0U) == 16U && verify_window_rows(true, 16U, 0U) == 16U);
+    static_assert(verify_window_rows(true, 0U, 11U) == 11U && verify_window_rows(false, 2U, 8U) == 0U && verify_window_rows(false, 0U, 16U) == 16U);
+    static_assert(spec::chain::window_cap(chain_blocks, block_size, verify_default_rows, 0U) == 7U);
+    static_assert(spec::chain::window_cap(chain_blocks, block_size, verify_wide_rows, 0U) == chain_drafts);
+    static_assert(spec::chain::window_cap(chain_blocks, block_size, 11U, 0U) == chain_drafts);
+    const auto refused = [](bool chaining, std::uint32_t widest, std::uint32_t requested) {
+        try { (void)verify_window_rows(chaining, widest, requested); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    expect(refused(true, 0U, 8U), "--window-rows 8 cannot verify a chained window (11 rows)");
+    expect(refused(false, 12U, 11U) && refused(false, 17U, 0U), "--window-rows below the widest explicit size, or above 16");
+    expect(refused(false, 0U, 7U) && refused(false, 0U, 17U), "--window-rows outside 8..16");
+}
+
 // Toy chained drafter: block 1 = the toy target's continuation from the committed rows, with the window's first error
 // at chained depth err + 1 (err = chain_drafts: no error); block 2 continues it (from d_5). The committed rows are its
 // "ring" (position, token); drafting reads them and must never change them.
@@ -1195,6 +1215,7 @@ int main() {
     test_chain_verify_and_choice();
     test_chain_driver();
     test_chain_window_rollback();
+    test_verify_window_rows();
     const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
     const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
     const char* dir = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");

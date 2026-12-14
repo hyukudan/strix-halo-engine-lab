@@ -21,6 +21,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/spec/chain_window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -272,6 +273,23 @@ struct ChainPolicy {
 [[nodiscard]] spec::chain::VerifyCurve default_chain_curve();
 [[nodiscard]] std::array<float, chain_drafts + 1U> chain_costs(const spec::chain::VerifyCurve& curve);
 [[nodiscard]] ChainPolicy chain_policy_from_env();
+
+// Rows of the target's verify window a DSpark rank builds its forward for (DeviceForwardOptions::window_rows; 0 = the
+// forward's default 8-row window, the incumbent layout byte for byte). A chained window needs chain_drafts + 1 = 11
+// rows, an explicit bench / oracle size `widest` its own; anything above default_rows takes wide_rows (16, the widest
+// window the forward admits). requested (--window-rows, 0 = automatic) names it instead and must cover the need.
+inline constexpr std::uint32_t verify_default_rows = 8, verify_wide_rows = 16;
+[[nodiscard]] constexpr std::uint32_t verify_window_rows(bool chaining, std::uint32_t widest, std::uint32_t requested) {
+    const std::uint32_t need = std::max(chaining ? chain_drafts + 1U : 1U, widest);
+    if (need > verify_wide_rows) throw std::invalid_argument("DSpark verify window: at most 16 rows");
+    if (requested != 0U) {
+        if (requested < verify_default_rows || requested > verify_wide_rows)
+            throw std::invalid_argument("--window-rows 8..16 (0 = automatic)");
+        if (requested < need) throw std::invalid_argument("--window-rows below the rows this run verifies (a chained window needs 11)");
+        return requested == verify_default_rows ? 0U : requested;
+    }
+    return need > verify_default_rows ? verify_wide_rows : 0U;
+}
 
 struct SpeculativeStats {
     std::uint32_t windows = 0, verified = 0, accepted = 0, target_steps = 0;
