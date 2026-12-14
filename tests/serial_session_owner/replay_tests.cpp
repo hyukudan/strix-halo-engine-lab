@@ -234,7 +234,10 @@ static void leases_and_expiry() {
    CHECK(job.observed);std::this_thread::sleep_for(std::chrono::milliseconds(50));CHECK(!job.observation_complete());serve::GenerationStats s;s.generated_tokens=2;s.first_token_ms=7;return s;
   }
  } expiring;
- serve::GenerationQueue eq;serve::observe_disarm();serve::observe_arm(0.01);auto t=eq.submit(j);execute(eq,expiring,[&](const auto&){eq.shutdown();});CHECK(!t->observed()&&eq.observed().requests==0&&t->stats().first_token_ms==7&&eq.snapshot().busy_seconds>=0.05);serve::observe_disarm();
+ serve::GenerationQueue eq;serve::observe_disarm();
+ // Keep first-use environment capture outside the short expiry window.
+ (void)eq.request_levers();
+ serve::observe_arm(0.01);auto t=eq.submit(j);execute(eq,expiring,[&](const auto&){eq.shutdown();});CHECK(!t->observed()&&eq.observed().requests==0&&t->stats().first_token_ms==7&&eq.snapshot().busy_seconds>=0.05);serve::observe_disarm();
  // Empty and unknown idle callback exceptions retain caller-owned admission.
  for(bool unknown:{false,true}) {serve::GenerationQueue idle;idle.set_idle_control([&]{if(unknown)throw 1;throw std::runtime_error("");});idle.wake_control();bool threw=false;try{execute(idle,e);}catch(...){threw=true;}CHECK(threw&&!idle.stopping());idle.shutdown();}
 }

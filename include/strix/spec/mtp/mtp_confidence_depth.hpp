@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 
 #include <algorithm>
 #include <cmath>

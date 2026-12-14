@@ -11,6 +11,80 @@ on:
     branches: [main]
   pull_request:
     paths:
+      - 'src/*.cpp'
+      - 'src/*.hpp'
+      - 'src/cpu/**'
+      - 'src/deploy/**'
+      - 'src/device/**'
+      - 'src/engram/**'
+      - 'src/hip/weight/**'
+      - 'src/pflash/**'
+      - 'src/power/**'
+      - 'src/profile/**'
+      - 'src/residency/**'
+      - 'src/weight/**'
+      - 'src/minimax/engine/deployment.*'
+      - 'data/profile/all_on.json'
+      - 'models/*.toml'
+      - 'support/matrix.toml'
+      - 'packaging/Strix*.cmake'
+      - 'packaging/linux/strix.service.in'
+      - 'tools/bench/cooperative_decode/CMakeLists.txt'
+      - 'tests/*/CMakeLists.txt'
+      - 'tests/cmake/*.cmake'
+      - 'tests/*/extract*.py'
+      - 'tests/*/extract_reference.cmake'
+      - 'tests/qwen35_host_guards/prepare.py'
+      - 'tests/router_wmma_host/host.cpp.in'
+      - 'tests/hip_glm_pf_router_wmma_tests.hip'
+      - 'tests/hip_mm_router_wmma_tests.hip'
+      - 'tests/hip_mmx_moe_bench.hip'
+      - 'tests/minimax_lead_tests.cpp'
+      - 'apps/deepseek41_prefill_main.cpp'
+      - 'apps/deepseek41_serve_main.cpp'
+      - 'apps/hip_http_serve.hpp'
+      - 'apps/hip_session_store.hpp'
+      - 'apps/hip_qwen35_spec_main.hip'
+      - 'apps/minimax_rank_main.cpp'
+      - 'src/hip_deepseek41_prefill.hip'
+      - 'src/hip_ds41_layer.hip'
+      - 'src/hip_ds41_prefill.hip'
+      - 'src/minimax/engine/engine.hip'
+      - 'src/minimax/engine/engine_impl.hpp'
+      - 'src/glm/serve/glm_serve_control.hpp'
+      - 'tools/bench/prompt_terminal_diagnostics.cpp'
+      - '.github/actions/host-ccache/**'
+      - 'tools/ci/ccache_report.sh'
+      - 'src/cli/**'
+      - 'src/ernie/inventory.*'
+      - 'src/ernie/serve/**'
+      - 'src/gemma4/engine/deployment.*'
+      - 'src/graph/**'
+      - 'src/hip_moe_route_bf16.inc'
+      - 'src/hy4/hip/hy4_hip_*.hpp'
+      - 'src/hy4/hy4_speculation.hpp'
+      - 'src/hy4/ref/hy4_host_ref.hpp'
+      - 'src/minimax/dspark/minimax_*.hpp'
+      - 'src/minimax/engine/route_identity.hpp'
+      - 'src/qwen/vision/*.hpp'
+      - 'src/xport/exchange_format.hpp'
+      - 'src/xport/pair_exchange_adapter.hpp'
+      - 'src/xport/row_fold.hpp'
+      - 'src/xport/split_frame.hpp'
+      - 'third_party/stb/stb_image.h'
+      - 'src/hy4/serve/**'
+      - 'src/intel/weight/**'
+      - 'src/minimax/engine/mm_*'
+      - 'src/minimax/model_*'
+      - 'src/minimax/serve/**'
+      - 'src/model_graph/**'
+      - 'src/state/**'
+      - 'src/support/**'
+      - 'apps/cuda_qwen35_*'
+      - 'apps/strix_inspection_bindings.cpp'
+      - 'apps/strix_serve_main.cpp'
+      - 'tests/exec/cuda_decode_transition_tests.cpp'
+      - 'tests/moe_core/microscaled_r1_cuda_*'
       - 'src/core/**'
       - 'src/exec/**'
       - 'src/attn_core/**'
@@ -104,6 +178,14 @@ jobs:
           apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake g++ git ninja-build python3
       - uses: actions/checkout@v4
+      - name: Prepare optional host compiler cache
+        id: host-cache
+        if: matrix.mode == 'INKLING' && vars.STRIX_CI_DISABLE_EXTRA_CCACHE != '1'
+        continue-on-error: true
+        uses: ./.github/actions/host-ccache
+        with:
+          lane: cuda-inkling
+
       - name: Compile CUDA targets for ${{ matrix.arch }}
         env:
           CUDA_MODE: ${{ matrix.mode }}
@@ -128,5 +210,23 @@ jobs:
           if [ "$CUDA_MODE" = CORE ] && [ -z "$CUDA_NATIVE_FP4" ]; then
             ctest --test-dir build/backend-cuda --no-tests=error --output-on-failure \
               -R '^cuda_core_portable_nvfp4_refusal$'
+          elif [ "$CUDA_MODE" = INKLING ]; then
+            ctest --test-dir build/backend-cuda --no-tests=error --output-on-failure \
+              -R '^cuda_decode_transition_host$'
           fi
 
+      - name: Report host compiler cache
+        id: cache-stats
+        if: success() && steps.host-cache.outputs.key != ''
+        continue-on-error: true
+        run: bash tools/ci/ccache_report.sh
+
+      - name: Save host compiler cache on main
+        if: >-
+          success() && !cancelled() && github.ref == 'refs/heads/main' &&
+          github.event_name != 'pull_request' && steps.cache-stats.outputs.updated == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.host-cache.outputs.key }}

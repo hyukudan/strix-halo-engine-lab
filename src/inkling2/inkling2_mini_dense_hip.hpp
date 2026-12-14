@@ -8,7 +8,7 @@
 #include "core/bf16_lm_head.hpp"
 #include "core/fma_bf16_rows.hpp"
 #include "core/hip_bf16_embedding_rows.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 
 #include <stdexcept>
 #endif

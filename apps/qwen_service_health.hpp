@@ -2,8 +2,8 @@
 
 #include "hip_decode_options.hpp"
 #include "strix/asset_manifest.hpp"
-#include "strix/build_info.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/preflight.hpp"
 #include "strix/serve/health.hpp"
 #include "strix/levers.hpp"
 
@@ -111,7 +111,7 @@ inline std::shared_ptr<const serve::ServeHealthRecord> http_health_record(const 
     std::uint64_t slots,
     const std::optional<StartupPreflight>& startup, const serve::Json& assets) {
     auto c = std::make_shared<serve::ServeHealthRecord>();
-    const auto info = strix::build_info_json();
+    const auto info = strix::configured_build_info();
     c->build_info = serve::parse_json(info);
     const auto hash = sha256_bytes(std::as_bytes(std::span(info.data(), info.size())));
     constexpr char digits[] = "0123456789abcdef";
