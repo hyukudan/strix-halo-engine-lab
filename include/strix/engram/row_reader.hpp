@@ -62,16 +62,19 @@ public:
     [[nodiscard]] std::uint32_t row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] bool direct_io() const noexcept { return direct_; }
     [[nodiscard]] bool ring_io() const;  // effective backend, serialized with reads
+    [[nodiscard]] std::size_t worker_threads() const;  // spawned fallback worker threads (0 while io_uring is active)
     [[nodiscard]] bool payload_cache() const noexcept;  // a payload cache with room (rows read once are served again)
     [[nodiscard]] ReaderStats stats() const;
 
 private:
     struct PayloadCache;
+    void ensure_workers();
     void worker();
     void read_one(const RowRequest& request, std::uint8_t* out, std::uint8_t* page);
     std::uint64_t offset_of(const RowRequest& r) const { return tables_[r.table].file_offset + r.row * row_bytes_; }
     int fd_ = -1;
     bool direct_ = false;
+    unsigned thread_count_ = 0;
     std::uint32_t row_bytes_ = 0;
     std::uint64_t file_bytes_ = 0;
     std::vector<Table> tables_;
@@ -79,7 +82,7 @@ private:
     std::unique_ptr<core::DirectRowFetcher> fetcher_;
     std::unique_ptr<PayloadCache> cache_;
     mutable std::mutex read_mutex_;  // serializes callers and statistics, including async reader clients
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::span<const RowRequest> batch_;
     std::span<const std::size_t> destinations_;

@@ -21,6 +21,7 @@
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/engram/step_worker.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
@@ -346,6 +347,7 @@ struct BatchForward::Impl {
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
     std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).

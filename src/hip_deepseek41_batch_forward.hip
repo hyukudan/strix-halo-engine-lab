@@ -564,29 +564,23 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         }
     }
     // STRIX_DS41_ENGRAM_ASYNC (DeviceForward::step_window): layer li's rows in [row][column] order, read straight into
-    // its pinned staging; Op::engram of the layer waits for them and uploads them. The previous step ended synchronised.
-    // engram_io is declared last: on unwinding it joins the reads before the requests and promises they use go away.
+    // its pinned staging on a reusable persistent worker thread (engram::StepWorker); Op::engram of the layer waits for
+    // them and uploads them. The previous step ended synchronised.
+    // engram_io is declared last: on unwinding it waits for the worker before the requests it reads go away.
     const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
-    std::vector<std::promise<void>> engram_ready(run_ahead_step ? 0U : layer_requests.size());
-    std::vector<std::future<void>> engram_wait;
     double engram_read_seconds = 0.0;
-    std::future<void> engram_io;
+    engram::StepWorker::Active engram_io;
     const bool engram_peer_rows = engram_async && m.engram_from_lead;
     const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;  // this rank takes rank 0's rows
     if (engram_async) {
-        for (std::uint32_t li = 0; li < engram_in_range; ++li) {
-            if (!run_ahead_step) {
-                engram_wait.push_back(engram_ready[li].get_future());
-                if (li < engram_first) engram_ready[li].set_value();
-            }
-            if (li < engram_first) continue;  // a TAIL step never runs the layers before its range
+        for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
         if (!rows_from_lead && run_ahead_step) m.run_ahead_engram->publish(0U);
-        if (!rows_from_lead) engram_io = std::async(std::launch::async, [&] {
+        if (!rows_from_lead) engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
             const auto t0 = std::chrono::steady_clock::now();
             std::uint32_t li = engram_first;
             try {
@@ -594,7 +588,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     std::uint8_t* out = m.erows_pinned.p + std::size_t{li} * R * cols * 264U;
                     m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
                     if (run_ahead_step) m.run_ahead_engram->publish(std::uint64_t{li} + 1U);
-                    else engram_ready[li].set_value();
+                    else worker.signal_stage(li + 1U);
                 }
             } catch (...) {
                 if (run_ahead_step) {
@@ -611,10 +605,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     m.run_ahead_engram->publish(engram_in_range);
                     std::rethrow_exception(error);
                 }
-                for (; li < engram_in_range; ++li) engram_ready[li].set_exception(std::current_exception());
+                throw;
             }
             engram_read_seconds = seconds_since(t0);
-        });
+        }, engram_first);
     }
     if (engram_in_range > engram_first && !engram_async) {
         const std::uint32_t engram_count = engram_in_range - engram_first;
@@ -1047,7 +1041,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     wire.exchange(st, m.half_other.p, m.erows.p + at, row_bytes_all, rows_tag);
                 } else {
                     if (run_ahead_step) m.run_ahead_engram->wait_on_stream(st, li + 1U);
-                    else engram_wait.at(li).get();
+                    else engram_io.wait_stage(static_cast<std::uint32_t>(li + 1U));
                     check(hipMemcpyAsync(m.erows.p + at, m.erows_pinned.p + at, row_bytes_all, hipMemcpyHostToDevice, st), "engram rows");
                     if (engram_peer_rows) wire.exchange(st, m.erows.p + at, m.half_other.p, row_bytes_all, rows_tag);
                 }
@@ -2194,7 +2188,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         namespace pipe = ds41::pipe;
         flush_post();  // the last layer's expansion is still pending with the fused hc sites
         if (engram_async) {
-            if (engram_io.valid()) engram_io.get();
+            engram_io.finish();
             stats_.engram_seconds = engram_read_seconds;
         }
         const auto fcut = pipe::plan_boundary(m.model.layers, front_cut);
@@ -2250,7 +2244,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         return tokens_;
     }
     const auto retire_engram = [&] {
-        if (engram_io.valid()) engram_io.get();
+        engram_io.finish();
         stats_.engram_seconds = engram_read_seconds;
     };
     if (!run_ahead_step) {

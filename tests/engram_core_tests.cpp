@@ -12,6 +12,7 @@
 #include "strix/engram/read_ahead.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
+#include "strix/engram/step_worker.hpp"
 #include "strix/profile/decline.hpp"
 #if defined(STRIX_ENGRAM_HY4)
 #include "strix/hy4/engram_spec.hpp"
@@ -556,6 +557,110 @@ void test_ds41_payload_cache_budget_diagnostic() {
 #endif
 }
 
+void test_uring_idle_workers_and_step_worker() {
+    const auto bytes = row_file_bytes();
+    const auto path = write_file("strix_engram_step_worker.bin", bytes);
+    const std::vector<strix::engram::Table> tables{{4096U + 5U, 400U}, {4096U + 5U + 400U * 264U, 500U}};
+    const std::vector<strix::engram::RowRequest> req0{{0U, 1U}, {0U, 17U}, {0U, 399U}};
+    const std::vector<strix::engram::RowRequest> req1{{1U, 0U}, {1U, 42U}, {1U, 499U}};
+
+    // 1. Worker threads are not spawned when io_uring is active; non-ring mode spawns the requested pool.
+    {
+        strix::engram::ReaderOptions opt;
+        opt.row_bytes = 264U;
+        opt.threads = 8U;
+        opt.direct_io = true;
+        opt.ring_io = true;
+        opt.ring_depth = 64U;
+        strix::engram::RowReader ring_reader(path, tables, opt);
+        if (ring_reader.ring_io()) {
+            expect(ring_reader.worker_threads() == 0U, "io_uring active: zero idle worker threads at construction");
+            std::vector<std::uint8_t> out(req0.size() * 264U);
+            ring_reader.read(req0, out);
+            expect(ring_reader.worker_threads() == 0U, "io_uring active: zero worker threads after read");
+        }
+        opt.ring_io = false;
+        strix::engram::RowReader pool_reader(path, tables, opt);
+        expect(!pool_reader.ring_io() && pool_reader.worker_threads() == 8U,
+               "non-ring mode spawns the configured worker pool");
+    }
+
+    // 2. StepWorker: lazy start, single persistent thread across steps, staged reads, error propagation, unwinding.
+    {
+        strix::engram::ReaderOptions opt;
+        opt.row_bytes = 264U;
+        opt.threads = 2U;
+        opt.direct_io = false;
+        opt.ring_io = false;
+        strix::engram::RowReader reader(path, tables, opt);
+        strix::engram::StepWorker worker;
+        expect(!worker.started(), "StepWorker does not spawn a thread before first start()");
+
+        std::thread::id first_tid{};
+        std::vector<std::uint8_t> out0(req0.size() * 264U), out1(req1.size() * 264U);
+        std::vector<std::uint8_t> ref0(req0.size() * 264U), ref1(req1.size() * 264U);
+        reader.read(req0, ref0);
+        reader.read(req1, ref1);
+
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                first_tid = std::this_thread::get_id();
+                reader.read(req0, out0);
+                w.signal_stage(1U);
+                reader.read(req1, out1);
+                w.signal_stage(2U);
+            });
+            active.wait_stage(1U);
+            expect(out0 == ref0, "StepWorker stage 1 bytes match RowReader::read");
+            active.wait_stage(2U);
+            expect(out1 == ref1, "StepWorker stage 2 bytes match RowReader::read");
+            active.finish();
+            expect(!active.active(), "StepWorker::Active becomes inactive after finish()");
+        }
+        expect(worker.started(), "StepWorker thread persists after step");
+
+        // Second step reuses the exact same thread id (zero per-step thread creation).
+        std::thread::id second_tid{};
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                second_tid = std::this_thread::get_id();
+                w.signal_stage(1U);
+            });
+            active.finish();
+        }
+        expect(first_tid == second_tid && first_tid != std::this_thread::get_id(),
+               "StepWorker reuses one persistent worker thread across steps");
+
+        // Error propagation on wait_stage and RAII unwinding safety.
+        {
+            auto active = worker.start([&](strix::engram::StepWorker&) {
+                throw std::runtime_error("simulated engram failure");
+            });
+            expect(throws([&] { active.wait_stage(1U); }), "StepWorker rethrows task exception on wait_stage");
+            // active destructor runs here without throwing (unwinding safety) and resets busy state.
+        }
+        // Error propagation on finish() when wait_stage is not called.
+        {
+            auto active = worker.start([&](strix::engram::StepWorker&) {
+                throw std::runtime_error("simulated finish failure");
+            });
+            expect(throws([&] { active.finish(); }), "StepWorker rethrows task exception on finish()");
+        }
+        // Worker remains healthy after exceptions.
+        bool ran = false;
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                ran = true;
+                w.signal_stage(1U);
+            });
+            active.finish();
+        }
+        expect(ran, "StepWorker remains usable after failed steps");
+    }
+
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +672,7 @@ int main() {
     test_decode();
     test_reader_96();
     test_read_ahead();
+    test_uring_idle_workers_and_step_worker();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }
