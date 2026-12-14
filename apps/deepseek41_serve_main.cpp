@@ -541,9 +541,9 @@ void bind_worker_status(serve::DeploymentCallbacks& d, const Args& a, std::strin
 
 // STRIX_HYBRID_ROT_LUT_PACK as the pair hello compares it, before either rank loads: empty without a request (the
 // route hash of a launch without a pack is unchanged), else the requested pack's content identity (SHA-256 of the
-// file; "unreadable" when this rank cannot read it), the role selection and the wide route. Ranks that request
-// different packs, or only one of them a pack, fail the hello. Whether the pack then binds is compared at load
-// (BatchForward: hybrid_head_identity()).
+// file; "unreadable" when this rank cannot read it), the role selection, the wide route and any routed width. Ranks
+// that request different packs, or only one of them a pack, fail the hello. Whether the pack then binds is compared
+// at load (BatchForward: hybrid_head_identity()).
 std::string hybrid_request_identity() {
     namespace hy = strix::weight::hybrid_rot_lut;
     const auto& request = hy::process_request();
@@ -554,7 +554,9 @@ std::string hybrid_request_identity() {
     } catch (const std::exception&) {
         content = "unreadable";
     }
-    return "|hybrid " + content + " roles " + hy::roles_text(request.roles) + (request.wide == hy::WideRoute::f16 ? " wide f16" : "");
+    return "|hybrid " + content + " roles " + hy::roles_text(request.roles) +
+           (request.wide == hy::WideRoute::f16 ? " wide f16" : "") +
+           ((request.routed || request.routed275) ? " routed " + std::string(hy::routed_word(request)) : std::string{});
 }
 
 // Use the same namespace in the pair hello, execution identity and both persistent tiers.
