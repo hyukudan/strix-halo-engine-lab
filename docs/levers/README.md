@@ -691,7 +691,10 @@ Removal candidates, not proven dead.
 | `STRIX_F16_IU4_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/toggles.es.md` |
+| `STRIX_F16_Q8A8_COLFAST` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_ROWS4` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
@@ -1274,7 +1277,7 @@ Removal candidates, not proven dead.
 | `STRIX_INTPREFILL_DENSE_F16_TUNE` | number | site | unclassified | `docs/prefill-schedule-candidates.md` |
 | `STRIX_INTPREFILL_DENSE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_INTPREFILL_MOE_TUNE` | text | site | unclassified | `docs/optimizations.md` |
-| `STRIX_INTPREFILL_RESOURCES` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_INTPREFILL_RESOURCES` | flag | off | unclassified | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_IU4_ONE_SWEEP` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_IU4_R8_SINGLE_DECODE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ROW_REDUCTION` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1839,7 +1842,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_VERBOSE` | text | site | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QPF2K_HC_WEIGHT_CACHE` | flag | on | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES` | bytes | site | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
-| `STRIX_QPF2K_MOE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_MOE` | text | site | unclassified | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_QPF2K_MOE_DA16` | mixed | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DA16_ISSUE` | integer | site | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_MOE_DEFAULTED` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
@@ -1860,6 +1863,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_SMALL` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_TIERS` | text | site | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_TILE64` | flag | off | profile | `docs/engine/prefill/routed-moe-organizations.md` |
+| `STRIX_QPF2K_MOE_UNPIN` | flag | off | exact | `docs/engine/prefill/routed-moe-organizations.md` |
 | `STRIX_QPF2K_MOE_XOR64` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_PLE_TILE` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_QSA` | text | site | exact | `docs/engine/optimization-table.md` |

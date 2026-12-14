@@ -1,9 +1,13 @@
-// kRows2 form of the shared Q8_0 x A8 dense core (core/f16_dense_q8a8.hpp, core's kWaveRowTiles = 2): every output
-// must have the bits of the one-row-tile form. Same binary, explicit forms (enqueue's `form` argument), synthetic Q8_0
-// weights and A8 rows on the Hy4 prompt-window shapes: full and partial row blocks (dead waves, a wave whose second row
-// tile is past the last row), 16-tile CTA columns with remainder launches, 8- and 16-wave CTAs, both stager forms, the
-// Linear epilogue (bias), accumulation, the operand-image store and the batched form. Negative control: one changed
-// weight byte must be detected. Prints per-shape ms of both forms (scheduling information, not a speed claim).
+// Schedule forms of the shared Q8_0 x A8 dense core (core/f16_dense_q8a8.hpp): kRows2 (core's kWaveRowTiles = 2),
+// kStageA (core's kStageA: the A fragments staged once per CTA stage in LDS), kStageA | kRows2, kRows4 (kWaveRowTiles = 4
+// on the A stage) and their column-fast twins (kColFast). Every output of every form must have the bits of the one-row-
+// tile form. Same binary, explicit forms (enqueue's `form` argument), synthetic Q8_0 weights and A8 rows on the Hy4
+// prompt-window shapes: full and partial row blocks (dead waves, a wave whose later row tiles are past the last row),
+// 16-tile CTA columns with remainder launches, 8- and 16-wave CTAs (kStageA forms run 8-wave CTAs), both stager forms
+// (the kStageA forms bind the packed stagers only and fall back otherwise), the Linear epilogue (bias), accumulation,
+// the operand-image store and the batched form. Negative controls: one changed weight byte and one changed A8 code
+// byte must be detected by every form. Prints per-shape ms of every form on the six Hy4 2048-row shapes (scheduling
+// information for the device receipt, not a speed claim).
 // Device test: GPU required (no ctest registration).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -47,24 +51,39 @@ struct Shape {
     unsigned in, outputs, rows, batch, waves;
 };
 
+// The candidate schedules (each combined with the stager bit of the incumbent it is compared with).
+struct Schedule {
+    unsigned bits;
+    const char* name;
+};
+constexpr Schedule kSchedules[] = {
+    {q8::kRows2, "rows2"},
+    {q8::kStageA, "stageA"},
+    {q8::kStageA | q8::kRows2, "stageA_rows2"},
+    {q8::kRows4, "rows4"},
+    {q8::kStageA | q8::kColFast, "stageA_colfast"},
+    {q8::kStageA | q8::kRows2 | q8::kColFast, "stageA_rows2_colfast"},
+    {q8::kRows4 | q8::kColFast, "rows4_colfast"},
+};
+
 std::uint32_t mix(std::uint64_t i) {
     i = (i ^ (i >> 33U)) * 0xff51afd7ed558ccdULL;
     i = (i ^ (i >> 33U)) * 0xc4ceb9fe1a85ec53ULL;
     return static_cast<std::uint32_t>(i ^ (i >> 33U));
 }
 
-// Runs `launch(form)` for the incumbent form and its kRows2 twin from the same initial output and compares the bytes.
+// Runs `launch(form)` for the incumbent form and `launch(candidate)` from the same initial output and compares the bytes.
 template <class T, class Launch>
-bool same(Buffer<T>& out, const std::vector<T>& init, unsigned form, const Launch& launch) {
+bool same(Buffer<T>& out, const std::vector<T>& init, unsigned form, unsigned candidate, const Launch& launch) {
     out.upload(init);
     launch(form);
     check(hipGetLastError());
     const auto expected = out.download();
     out.upload(init);
-    launch(form | q8::kRows2);
+    launch(candidate);
     check(hipGetLastError());
-    const auto candidate = out.download();
-    return std::memcmp(expected.data(), candidate.data(), sizeof(T) * out.count) == 0;
+    const auto result = out.download();
+    return std::memcmp(expected.data(), result.data(), sizeof(T) * out.count) == 0;
 }
 
 bool run(const Shape& sh, bool timing) {
@@ -110,33 +129,39 @@ bool run(const Shape& sh, bool timing) {
     v.batch_weight_bytes = std::uint64_t{sh.outputs} * bytes_per_row;
 
     bool passed = true;
-    const auto expect = [&](bool ok, const char* what, unsigned form) {
-        if (!ok) std::printf("FAIL in=%u outputs=%u rows=%u batch=%u waves=%u form=%u %s\n", sh.in, sh.outputs, sh.rows, sh.batch,
-                             sh.waves, form, what);
+    const auto expect = [&](bool ok, const char* what, unsigned form, const char* schedule) {
+        if (!ok) std::printf("FAIL in=%u outputs=%u rows=%u batch=%u waves=%u form=%u %s %s\n", sh.in, sh.outputs, sh.rows,
+                             sh.batch, sh.waves, form, schedule, what);
         passed &= ok;
     };
     for (unsigned form : {0U, q8::kWPacked}) {
-        const auto plain = [&](unsigned f) { q8::enqueue(v, nullptr, sh.waves, f); };
         if (!q8::supported(v)) {
-            expect(false, "shape not admitted", form);
+            expect(false, "shape not admitted", form, "-");
             continue;
         }
-        expect(same(out, init, form, plain), "raw store", form);
-        v.accumulate = 1U;
-        expect(same(out, init, form, plain), "accumulate", form);
-        v.accumulate = 0U;
-        v.round_bf16 = 1U;
-        v.bias = sh.batch > 1U ? nullptr : db.pointer;  // a bias is one product's (supported())
-        expect(q8::supported(v) && same(out, init, form, plain), "linear epilogue", form);
-        v.round_bf16 = 0U;
-        v.bias = nullptr;
-        if (q8::supported_image(v, image.pointer)) {
-            expect(same(image, image_init, form, [&](unsigned f) {
-                       q8::enqueue_image<Image>(v, image.pointer, nullptr, nullptr, sh.waves, f);
-                   }), "operand image", form);
+        const auto plain = [&](unsigned f) { q8::enqueue(v, nullptr, sh.waves, f); };
+        for (const Schedule& sc : kSchedules) {
+            const unsigned candidate = form | sc.bits;
+            expect(same(out, init, form, candidate, plain), "raw store", form, sc.name);
+            v.accumulate = 1U;
+            expect(same(out, init, form, candidate, plain), "accumulate", form, sc.name);
+            v.accumulate = 0U;
+            v.round_bf16 = 1U;
+            v.bias = sh.batch > 1U ? nullptr : db.pointer;  // a bias is one product's (supported())
+            expect(q8::supported(v) && same(out, init, form, candidate, plain), "linear epilogue", form, sc.name);
+            v.round_bf16 = 0U;
+            v.bias = nullptr;
+            if (q8::supported_image(v, image.pointer)) {
+                expect(same(image, image_init, form, candidate, [&](unsigned f) {
+                           q8::enqueue_image<Image>(v, image.pointer, nullptr, nullptr, sh.waves, f);
+                       }), "operand image", form, sc.name);
+            }
         }
     }
     if (timing) {
+        // The production store of these windows (Linear epilogue, bias), one form at a time; median of 9 after a warm call.
+        v.round_bf16 = 1U;
+        v.bias = db.pointer;
         const auto elapsed = [&](unsigned form) {
             q8::enqueue(v, nullptr, sh.waves, form);
             check(hipDeviceSynchronize());
@@ -150,18 +175,25 @@ bool run(const Shape& sh, bool timing) {
             std::sort(ms.begin(), ms.end());
             return ms[ms.size() / 2U];
         };
-        double base = elapsed(q8::kWPacked), rows2 = elapsed(q8::kWPacked | q8::kRows2);  // A B
-        rows2 += elapsed(q8::kWPacked | q8::kRows2);                                      // B A
-        base += elapsed(q8::kWPacked);
-        std::printf("time in=%u outputs=%u rows=%u batch=%u waves=%u one_row_ms=%.4f rows2_ms=%.4f (median of 9, ABBA mean)\n",
-                    sh.in, sh.outputs, sh.rows, sh.batch, sh.waves, base / 2.0, rows2 / 2.0);
+        constexpr unsigned kForms = 1U + sizeof(kSchedules) / sizeof(kSchedules[0]);
+        const auto form_of = [](unsigned i) { return q8::kWPacked | (i == 0U ? 0U : kSchedules[i - 1U].bits); };
+        double ms[kForms] = {};
+        for (unsigned i = 0; i < kForms; ++i) ms[i] += elapsed(form_of(i));            // forward pass
+        for (unsigned i = kForms; i-- > 0U;) ms[i] += elapsed(form_of(i));             // reverse pass (ABBA over forms)
+        std::printf("time in=%u outputs=%u rows=%u waves=%u one_row_ms=%.4f", sh.in, sh.outputs, sh.rows, sh.waves, ms[0] / 2.0);
+        for (unsigned i = 1; i < kForms; ++i)
+            std::printf(" %s_ms=%.4f(%+.1f%%)", kSchedules[i - 1U].name, ms[i] / 2.0, 100.0 * (ms[i] / ms[0] - 1.0));
+        std::printf(" (median of 9, forward+reverse mean)\n");
+        v.round_bf16 = 0U;
+        v.bias = nullptr;
     }
     std::printf("%s in=%u outputs=%u rows=%u batch=%u waves=%u\n", passed ? "PASS" : "FAIL", sh.in, sh.outputs, sh.rows, sh.batch,
                 sh.waves);
     return passed;
 }
 
-// One changed weight byte in a 16-tile CTA column must change the kRows2 result (the comparison can fail).
+// One changed weight byte and one changed A8 code byte in a 16-tile CTA column must change the result of every candidate
+// form (the comparisons can fail).
 bool negative_control() {
     const Shape sh{256U, 256U, 64U, 1U, 8U};
     const unsigned bytes_per_row = sh.in / 32U * 34U;
@@ -177,8 +209,6 @@ bool negative_control() {
     Buffer<std::uint8_t> dw(weights.size());
     Buffer<std::int8_t> da(codes.size());
     Buffer<float> dd(deltas.size()), out(std::size_t{sh.rows} * sh.outputs);
-    dw.upload(weights);
-    da.upload(codes);
     dd.upload(deltas);
     q8::View v{};
     v.weight = dw.pointer;
@@ -191,30 +221,49 @@ bool negative_control() {
     v.rows = sh.rows;
     v.x_stride = sh.in;
     v.out_stride = sh.outputs;
-    q8::enqueue(v, nullptr, 8U, q8::kWPacked);
-    check(hipGetLastError());
-    const auto expected = out.download();
-    auto& byte = weights[2U + 5U * std::size_t{bytes_per_row} + 7U];  // output column 5, k = 7
-    byte = static_cast<std::uint8_t>(byte ^ 0x40U);
-    dw.upload(weights);
-    q8::enqueue(v, nullptr, 8U, q8::kWPacked | q8::kRows2);
-    check(hipGetLastError());
-    const auto changed = out.download();
-    const bool detected = std::memcmp(expected.data(), changed.data(), expected.size() * sizeof(float)) != 0;
-    std::printf("%s negative control (one weight byte changed: kRows2 output differs)\n", detected ? "PASS" : "FAIL");
-    return detected;
+    bool ok = true;
+    for (const Schedule& sc : kSchedules) {
+        for (unsigned which = 0; which < 2U; ++which) {
+            dw.upload(weights);
+            da.upload(codes);
+            q8::enqueue(v, nullptr, 8U, q8::kWPacked);
+            check(hipGetLastError());
+            const auto expected = out.download();
+            if (which == 0U) {
+                auto changed = weights;
+                auto& byte = changed[2U + 5U * std::size_t{bytes_per_row} + 7U];  // output column 5, k = 7
+                byte = static_cast<std::uint8_t>(byte ^ 0x40U);
+                dw.upload(changed);
+            } else {
+                auto changed = codes;
+                auto& code = changed[37U * std::size_t{sh.in} + 70U];  // row 37, k = 70
+                code = static_cast<std::int8_t>(code == 0 ? 1 : -code);
+                da.upload(changed);
+            }
+            q8::enqueue(v, nullptr, 8U, q8::kWPacked | sc.bits);
+            check(hipGetLastError());
+            const auto result = out.download();
+            const bool detected = std::memcmp(expected.data(), result.data(), expected.size() * sizeof(float)) != 0;
+            std::printf("%s negative control (%s: one %s byte changed: output differs)\n", detected ? "PASS" : "FAIL", sc.name,
+                        which == 0U ? "weight" : "A8 code");
+            ok &= detected;
+        }
+    }
+    return ok;
 }
 }  // namespace
 
 int main() {
     bool ok = negative_control();
-    // Hy4 prompt-window products (hidden 3072, q_lora 1024, latent 1536, H * v_head 8192) at 2048 rows, plus partial row
-    // blocks (1000: the last CTA's waves past row 999; 17 and 40: a wave whose second row tile has no live row), column
-    // remainders (576 = 2 x 256 + 64, 1056 = 4 x 256 + 32) and the batched form.
+    // Hy4 prompt-window products at 2048 rows (hidden 3072, q_lora 1024, latent 1536, H * v_head 8192, and the square and
+    // double-width hidden products), plus partial row blocks (1000: the last CTA's waves past row 999; 17 and 40: waves
+    // whose later row tiles have no live row), column remainders (576 = 2 x 256 + 64, 1056 = 4 x 256 + 32) and the
+    // batched form.
     const Shape shapes[] = {
         {3072U, 1024U, 2048U, 1U, 8U},  {3072U, 1536U, 2048U, 1U, 8U}, {1024U, 8192U, 2048U, 1U, 8U},
-        {8192U, 3072U, 2048U, 1U, 16U}, {3072U, 576U, 1000U, 1U, 8U},  {1536U, 3072U, 1000U, 1U, 16U},
-        {1024U, 1056U, 17U, 1U, 8U},    {256U, 512U, 40U, 1U, 16U},    {512U, 256U, 300U, 4U, 8U},
+        {8192U, 3072U, 2048U, 1U, 16U}, {3072U, 3072U, 2048U, 1U, 8U}, {3072U, 6144U, 2048U, 1U, 8U},
+        {3072U, 576U, 1000U, 1U, 8U},   {1536U, 3072U, 1000U, 1U, 16U}, {1024U, 1056U, 17U, 1U, 8U},
+        {256U, 512U, 40U, 1U, 16U},     {512U, 256U, 300U, 4U, 8U},     {512U, 768U, 100U, 3U, 16U},
     };
     for (const auto& sh : shapes) ok &= run(sh, sh.rows == 2048U);
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");

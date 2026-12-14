@@ -184,8 +184,21 @@ template <class C> requires requires { C::kColumnFast; } inline constexpr bool k
 // (row tile, column tile) is still ONE chain from +0 over the k units in ascending order with the same A and B operands,
 // so every output has the bits of the one-row-tile form. The CTA keeps 16 * kCtaWaves rows and 16 * TC columns (same
 // grid, same staging); RowWaves = kCtaWaves / Groups row waves of 32 rows. Not with the panel form, hi/lo or a pair store.
+// kWaveRowTiles = 4 (with kStageA only: four waves share each row tile, so A must come from the A stage) with kWaveTiles =
+// TC / 4: wave w owns 64 rows x 4 column tiles; one B fragment feeds four WMMAs and one A fragment four (LDS fragment
+// reads per WMMA: 1/2 against 1 + 1/16 of the one-row-tile form). Same chains, same bits.
 template <class C> inline constexpr unsigned kWaveRowTiles = 1U;
 template <class C> requires requires { C::kWaveRowTiles; } inline constexpr unsigned kWaveRowTiles<C> = C::kWaveRowTiles;
+// kStageA = true (a ColsFragmentSplit policy; not with the panel form or hi/lo): the CTA's A operand is staged once per
+// (CTA, stage of four k units) in LDS next to the weights, as the FP16 fragments the policy's fragment_half returns, and
+// every wave reads its A fragments from there. Thread i of the CTA stages rows i % CtaRows, k units 2 (i / CtaRows) and
+// + 1 (CtaRows = 16 * kCtaWaves; 2 * CtaRows threads, so each (row, unit) fragment is loaded and decoded exactly once per
+// CTA): with kWaveRowTiles = 2 no A row is loaded or decoded by two waves, and the A loads become row-contiguous 32-byte
+// pieces. The operand of every WMMA is the same register value fragment_half(fragment_load(row, unit)) the in-register
+// path computes (rows past nr read row 0 in both), and every chain keeps its order: same bits. The kernel declares
+// StorageA (Storage + the A stage) as its LDS.
+template <class C> inline constexpr bool kStageA = false;
+template <class C> requires requires { C::kStageA; } inline constexpr bool kStageA<C> = C::kStageA;
 
 // A store mode with the pair epilogue (see the Store policy notes at the top).
 template <class S> concept PairStoreMode = requires(S& s, const typename S::Tile& t) { s.put_pair(t, 0U, 0.0F, 0.0F); };
@@ -195,6 +208,12 @@ template <unsigned TC, unsigned StageK = 64U> struct alignas(16) Storage {
     std::uint32_t w[16U * TC][StageK / 2U + 4U];
 };
 static_assert(sizeof(Storage<16>) == 36864 && sizeof(Storage<4>) == 9216 && sizeof(Storage<1>) == 2304);
+// LDS of a kStageA launch: the weight stage plus the A stage, row r's 64 FP16 k values at a[r], the weight stage's pitch
+// (36 dwords: a wave's 16 rows rotate through all 64 banks, conflict-free b128 reads). 128 rows: 55,296 bytes.
+template <unsigned TC, unsigned CtaRows> struct alignas(16) StorageA : Storage<TC> {
+    std::uint32_t a[CtaRows][36];
+};
+static_assert(sizeof(StorageA<16, 128>) == 55296);
 
 struct RawStore {
     struct Tile {
@@ -245,13 +264,14 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     constexpr unsigned Groups = TC / WaveTiles, RowWaves = kCtaWaves<Cols> / Groups;
     static_assert(TC % WaveTiles == 0U && kCtaWaves<Cols> % Groups == 0U);
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 16 || (TC == 8 && Groups > 1U));
-    static_assert(RowTiles == 1U || RowTiles == 2U);  // the 2-row-tile limits are asserted in its own store branch below
+    // the 2- and 4-row-tile limits are asserted in their own store branch below; 4 row tiles read A from the A stage only
+    static_assert(RowTiles == 1U || RowTiles == 2U || (RowTiles == 4U && kStageA<Cols>));
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;
     const unsigned rblock = kColumnFast<Cols> ? blockIdx.y : blockIdx.x, cblock = kColumnFast<Cols> ? blockIdx.x : blockIdx.y;
     // Two row tiles: the wave-uniform row and column origins live in scalar registers (VGPR budget of the 2 x 8 form).
-    const unsigned row0 = RowTiles == 2U ? detail::uni(rblock * (16U * RowTiles * RowWaves) + (wave / Groups) * (16U * RowTiles))
+    const unsigned row0 = RowTiles >= 2U ? detail::uni(rblock * (16U * RowTiles * RowWaves) + (wave / Groups) * (16U * RowTiles))
                                          : rblock * (16U * RowTiles * RowWaves) + (wave / Groups) * (16U * RowTiles);
-    const unsigned tile_first = RowTiles == 2U ? detail::uni((wave % Groups) * WaveTiles) : (wave % Groups) * WaveTiles;
+    const unsigned tile_first = RowTiles >= 2U ? detail::uni((wave % Groups) * WaveTiles) : (wave % Groups) * WaveTiles;
     const unsigned units = detail::uni(in) / 16U;
     const auto* xb = reinterpret_cast<const unsigned char*>(detail::uniform(x));
     // Rows past nr read row 0 (their sums are never stored).
@@ -298,19 +318,43 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     constexpr unsigned kPanelUnits = 8U, kStageUnits = StageK / 16U;
     constexpr bool Panel = Groups > 1U && RowTiles == 1U;
     // Two row tiles: each B fragment covers two WMMAs, so one fragment ahead keeps the same LDS lead (fewer VGPRs).
-    constexpr unsigned kAhead = WaveTiles == 1U || RowTiles == 2U ? 1U : 2U;
+    constexpr unsigned kAhead = WaveTiles == 1U || RowTiles >= 2U ? 1U : 2U;
+    // kStageA: the A stage in LDS (see kStageA). Thread tid stages row sa_row of the CTA, k units sa_unit and + 1.
+    constexpr bool StageA = kStageA<Cols>;
+    constexpr unsigned CtaRows = 16U * kCtaWaves<Cols>;
+    [[maybe_unused]] std::uint32_t (*lda)[36] = nullptr;
+    [[maybe_unused]] unsigned sa_row = 0U, sa_unit = 0U, sa_xr = 0U, la_row = 0U;
+    if constexpr (StageA) {
+        static_assert(ColsFragmentSplit<Cols> && !Panel && !ColsHiLo<Cols> && StageK == 64U);
+        lda = static_cast<StorageA<TC, CtaRows>&>(lds).a;
+        sa_row = tid % CtaRows;
+        sa_unit = 2U * (tid / CtaRows);
+        sa_xr = rblock * CtaRows + sa_row < nr ? rblock * CtaRows + sa_row : 0U;  // the in-register path's row rule
+        la_row = (wave / Groups) * (16U * RowTiles) + c;                          // the lane's row inside the A stage
+    }
     decltype(frag_load(0U)) ar{};
-    if constexpr (!Panel) ar = frag_load(0U);
+    if constexpr (!Panel && !StageA) ar = frag_load(0U);
     [[maybe_unused]] decltype(frag_load(0U)) ar1{};
-    if constexpr (RowTiles == 2U) ar1 = frag_load1(0U);
+    if constexpr (RowTiles == 2U && !StageA) ar1 = frag_load1(0U);
     static_assert(kPanelUnits % kStageUnits == 0U && (Panel || StageK == 64U));
+    // A fragment of k unit kk of the current stage from the A stage (row la_row + offset of the CTA's rows).
+    [[maybe_unused]] const auto staged_a = [&](unsigned kk, unsigned offset) __attribute__((always_inline)) {
+        return __builtin_bit_cast(Half16, detail::staged_fragment(&lda[la_row + offset][kk * 8U]));
+    };
     const auto multiply_unit = [&](unsigned u0, unsigned kk, bool more) __attribute__((always_inline)) {
-        const Half16 a = Panel ? frag_half(frag_load(u0 + kk)) : frag_half(ar);
+        Half16 a;
+        if constexpr (StageA) a = staged_a(kk, 0U);
+        else a = Panel ? frag_half(frag_load(u0 + kk)) : frag_half(ar);
         [[maybe_unused]] Half16 a1;
-        if constexpr (RowTiles == 2U) a1 = frag_half(ar1);
+        if constexpr (RowTiles >= 2U) {
+            if constexpr (StageA) a1 = staged_a(kk, 16U);
+            else a1 = frag_half(ar1);
+        }
+        [[maybe_unused]] Half16 a23[2];  // row tiles 2 and 3 of a 4-row-tile wave (A stage only)
+        if constexpr (RowTiles == 4U) a23[0] = staged_a(kk, 32U), a23[1] = staged_a(kk, 48U);
         [[maybe_unused]] Half16 al;
         if constexpr (ColsHiLo<Cols>) al = cols.fragment_lo(xr, u0 + kk);
-        if constexpr (!Panel) {
+        if constexpr (!Panel && !StageA) {
             if (kk + 1U < kStageUnits || more) {
                 ar = frag_load(u0 + kk + 1U);
                 if constexpr (RowTiles == 2U) ar1 = frag_load1(u0 + kk + 1U);
@@ -335,8 +379,12 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 if (t + kAhead < WaveTiles) b[(t + kAhead) % (kAhead + 1U)] = detail::staged_fragment(&lds.w[16U * (tile_first + t + kAhead) + c][kk * 8U]);
                 acc[t] = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[t]);
                 // the same B fragment, second row tile (its own chain: same operands as a one-row-tile wave's)
-                if constexpr (RowTiles == 2U)
+                if constexpr (RowTiles >= 2U)
                     acc[WaveTiles + t] = STRIX_HIP_WMMA_F16(a1, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[WaveTiles + t]);
+                if constexpr (RowTiles == 4U) {  // row tiles 2 and 3: their own chains on the same B fragment
+                    acc[2U * WaveTiles + t] = STRIX_HIP_WMMA_F16(a23[0], __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[2U * WaveTiles + t]);
+                    acc[3U * WaveTiles + t] = STRIX_HIP_WMMA_F16(a23[1], __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), acc[3U * WaveTiles + t]);
+                }
                 if constexpr (ColsHiLo<Cols>) hl.lo[t] = STRIX_HIP_WMMA_F16(al, __builtin_bit_cast(Half16, b[t % (kAhead + 1U)]), hl.lo[t]);
 #if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
                 if constexpr (requires { cols.capture_partial(acc[t]); }) cols.capture_partial(acc[t]);
@@ -360,6 +408,17 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
             if constexpr (ColsStageSplit<Cols>) cols.stage_decode(cols.stage_load(stile, tid & 15U, 0U), nb);
             else fetch(0U);
         }
+    }
+    // kStageA: the thread's two A fragments of the current stage (decoded; the next stage's raw loads are per stage).
+    [[maybe_unused]] Half16 sa_h0{}, sa_h1{};
+    // The multi-row-tile and A-stage forms decode the next stage's weights (and A fragments) on every thread and stage,
+    // also where they are never stored (non-stager threads, the last stage: decoded from the zero raw words): a decode
+    // under `stager && more` keeps the previous nb[8] (32 VGPRs) and A halves (16) live across the stage's WMMAs as the
+    // value of the untaken branch (measured: 2 x 8 form at the 256-VGPR cap). The stored values are the same.
+    constexpr bool DecodeAlways = RowTiles >= 2U || StageA;
+    if constexpr (StageA) {
+        sa_h0 = cols.fragment_half(cols.fragment_load(sa_xr, sa_unit));
+        sa_h1 = cols.fragment_half(cols.fragment_load(sa_xr, sa_unit + 1U));
     }
     // Each stager decodes one 32-weight block. With 64 columns both
     // slices fit in LDS. The 128-column form streams the same two slices
@@ -385,17 +444,35 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
 #pragma unroll
                     for (unsigned i = 0; i < 8U; ++i) *reinterpret_cast<U4*>(&lds.w[tid][4U * i]) = nb[i];
                 }
+                if constexpr (StageA) {
+                    struct Pieces { U4 p[2]; };
+                    const Pieces h0 = __builtin_bit_cast(Pieces, sa_h0), h1 = __builtin_bit_cast(Pieces, sa_h1);
+                    auto* dst = reinterpret_cast<U4*>(&lda[sa_row][8U * sa_unit]);
+                    dst[0] = h0.p[0], dst[1] = h0.p[1], dst[2] = h1.p[0], dst[3] = h1.p[1];
+                }
                 __syncthreads();
                 [[maybe_unused]] typename StageRaw<Cols>::type sraw{};
                 if (stager && more) {
                     if constexpr (ColsStageSplit<Cols>) sraw = cols.stage_load(stile, tid & 15U, u0 + kStageUnits);
                     else fetch(u0 + kStageUnits);
                 }
+                [[maybe_unused]] decltype(frag_load(0U)) sa_r0{}, sa_r1{};
+                if constexpr (StageA) {
+                    if (more) {
+                        sa_r0 = cols.fragment_load(sa_xr, u0 + kStageUnits + sa_unit);
+                        sa_r1 = cols.fragment_load(sa_xr, u0 + kStageUnits + sa_unit + 1U);
+                    }
+                }
                 asm volatile("" ::: "memory");  // retain the legacy issue-ahead schedule
                 detail::sched_fence();
                 multiply_stage(u0, more);
                 if constexpr (ColsStageSplit<Cols>) {
-                    if (stager && more) cols.stage_decode(sraw, nb);
+                    if constexpr (DecodeAlways) cols.stage_decode(sraw, nb);
+                    else if (stager && more) cols.stage_decode(sraw, nb);
+                }
+                if constexpr (StageA) {
+                    sa_h0 = cols.fragment_half(sa_r0);
+                    sa_h1 = cols.fragment_half(sa_r1);
                 }
             }
         }
@@ -442,11 +519,11 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                     if (r < nr) s.put_pair(st, r, acc[t][j], acc[t + TC / 2U][j]);
                 }
             }
-        } else if constexpr (RowTiles == 2U) {
-            // Asserted here, inside the branch only this form instantiates: evaluating these constant expressions on
+        } else if constexpr (RowTiles >= 2U) {
+            // Asserted here, inside the branch only these forms instantiate: evaluating these constant expressions on
             // the common path moved the machine code of untouched one-row-tile instantiations (hi/lo panels, ISA diff).
             // CTA rows stay 16 * kCtaWaves (Groups == RowTiles); the B ring is checked at the form's lead of one.
-            static_assert(Groups == 2U && WaveTiles >= 2U && !ColsHiLo<Cols> && detail::b_ring_ok(WaveTiles, 1U));
+            static_assert(Groups == RowTiles && WaveTiles >= 2U && !ColsHiLo<Cols> && detail::b_ring_ok(WaveTiles, 1U));
 #pragma unroll
             for (unsigned t = 0; t < WaveTiles; ++t) {
                 const unsigned tile = cblock * TC + tile_first + t;

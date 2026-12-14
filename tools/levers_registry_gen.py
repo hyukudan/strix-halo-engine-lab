@@ -61,6 +61,14 @@ SITE_TIERS = {
     # docs/engine/shared-cores.md: two row tiles per wave on the Q8_0 x A8 dense core's 16-tile CTA columns; every chain
     # keeps its operands and ascending k order (per-kernel ISA identity of the one-row-tile kernels). Default off.
     "STRIX_F16_Q8A8_ROWS2": "exact",
+    # docs/engine/shared-cores.md: the A operand staged once per CTA stage in LDS (core kStageA), its 4 x 4 wave form and
+    # the column-fast grid of the staged forms; every chain keeps its operands and order. Default off.
+    "STRIX_F16_Q8A8_STAGE_A": "exact",
+    "STRIX_F16_Q8A8_ROWS4": "exact",
+    "STRIX_F16_Q8A8_COLFAST": "exact",
+    # docs/engine/prefill/routed-moe-organizations.md: the pinned core2 down values run the same body without the
+    # occupancy pin (one include, same bits; register allocation and residency only). Default off.
+    "STRIX_QPF2K_MOE_UNPIN": "exact",
     # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
     # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
     "STRIX_GDN_Q8_GATES_GROUPED": "exact",
