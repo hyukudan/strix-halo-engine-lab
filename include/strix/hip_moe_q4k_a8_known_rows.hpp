@@ -126,6 +126,10 @@ struct PrefillRows {
     // FP32 store followed by a separate bf16 epilogue pass over rawdots (the rounding is idempotent); saves that pass.
     bool rawdots_bf16 = false;
     bool code_activation_bf16 = false;  // The K-quant BF16 code down reads [slot][intermediate] BF16 from output.
+    // With route_bf16, on the K-quant prompt envelope's Q5_1 down triplet only: the mi DA16 down stores the packed BF16
+    // slot image without the certificate sidecar (strix/moe_q51_prompt_plan.hpp route_bf16_refusal); the envelope's
+    // ordered merge reads it. Every other caller leaves it false and keeps the certificate requirement.
+    bool route_bf16_plain = false;
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
 void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,
@@ -306,6 +310,11 @@ struct KQuantPromptRows {
     const RotLutPromptBanks* rot_lut = nullptr;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
+// The compact BF16 slot image (compact_rawdots) on the Q5_1 down triplet: nullptr when the mi DA16 down of this call
+// writes it (strix/moe_q51_prompt_plan.hpp route_bf16_refusal on the call's schedule, plus a one-time resource check of
+// the BF16 down against the FP32 one), else the reason. A caller that gets a reason clears compact_rawdots (FP32 slots).
+// Always nullptr for other triplets (their own writers decide).
+[[nodiscard]] const char* kquant_prompt_q51_route_bf16_refusal(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
 [[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
 // Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.

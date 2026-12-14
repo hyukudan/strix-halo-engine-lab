@@ -5550,6 +5550,15 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
         if (config.prompt_kquant_bf16_code)
             p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+        // Compact BF16 slots on the Q5_1 down triplet (STRIX_PREFILL_MOE_KQUANT_BF16): the mi DA16 down writes them where
+        // its schedule admits (strix/moe_q51_prompt_plan.hpp); otherwise the step keeps the envelope with FP32 slots and
+        // one decline row names why (never the exact chain: the reservation sized the FP32 image for that case).
+        if (const char* why = moe_q4k_a8::known_rows::kquant_prompt_q51_route_bf16_refusal(p)) {
+            profile::record_decline({"STRIX_PREFILL_MOE_KQUANT_BF16", "1", "FP32 slots", profile::DeclineOrigin::backend, "",
+                                     std::string("phase=prefill Q5_1 down triplet: ") + why},
+                                    std::cerr);
+            p.compact_rawdots = false;
+        }
     }
     if (!kquant_prompt_selected(config, p)) {
         if (pack)

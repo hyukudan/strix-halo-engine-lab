@@ -70,9 +70,15 @@ inline bool prefill_da16_kquant() {
 // 128 h columns per tile) stores FP16 h with a per-(row, slot, tile) power-of-two exponent instead of FP32 h, and the
 // image writer rescales it (moe_core/swiglu_h_tiles.hpp): half the h bytes written and read. Image words can differ from
 // the EXACT image only below the FP16 normal range (one subnormal step).
-inline bool prefill_h_fp16(unsigned outputs) {
+// The same switch drives the qpf2k/moe-mi DA16 gate/up (prefill_f16_launch, strix/moe_q51_prompt_plan.hpp h16_refusal),
+// which the K-quant prompt envelope runs for its Q5_1 down triplet; that dispatch reads the request below.
+inline bool prefill_h_fp16_requested() {
     static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_H_FP16", false, strix::EnvFlagMatch::exact);
-    const bool on=env&&!::strix::qpf2k::baseline&&strix::moe_core::swiglu_h::h16_fits(outputs,F16Tile<80U>::Columns/2U);
+    return env;
+}
+inline bool prefill_h_fp16(unsigned outputs) {
+    const bool on=prefill_h_fp16_requested()&&!::strix::qpf2k::baseline&&
+        strix::moe_core::swiglu_h::h16_fits(outputs,F16Tile<80U>::Columns/2U);
     if(on) {
         static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: FP16 h active (FAST)\n");return true;}();
         (void)witness;
@@ -135,6 +141,10 @@ STRIX_MOE_PREFILL_SHARED_STATE(
     inline PrefillScaleReuseState& prefill_scale_reuse_state(){static thread_local PrefillScaleReuseState s;return s;}
 )
 
+inline bool prefill_scale_reuse_requested() {
+    static const bool requested=::strix::qpf2k::flag("STRIX_QPF2K_MOE_REUSE_SCALES",false,strix::EnvFlagMatch::exact);
+    return requested;
+}
 template<unsigned Tune>
 void launch_da16_q4k_hdr(const detail::PrefillTail& pass,dim3 grid,const uint4* a16,unsigned* arrive,uint4* image,
                           bool other_schedule) {
@@ -146,7 +156,7 @@ void launch_da16_q4k_hdr(const detail::PrefillTail& pass,dim3 grid,const uint4* 
             pass.request.shape.rows,a16,arrive,image);
     };
     if constexpr(Tune==Plan::tune) {
-        static const bool requested=::strix::qpf2k::flag("STRIX_QPF2K_MOE_REUSE_SCALES",false,strix::EnvFlagMatch::exact);
+        const bool requested=prefill_scale_reuse_requested();
         const bool q4k_pair=pass.request.gate_type==12U&&pass.request.up_type==12U;
         if(requested&&!prefill_scale_reuse_state().suppressed&&
            Plan::eligible(pass.tune,q4k_pair,pass.rows.route_bf16||pass.rows.route_i8,other_schedule)) {
@@ -264,6 +274,26 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_da16
 #include "hip_moe_da16_down_body.inc"
 #undef STRIX_DA16_UNIFORM_A
 #undef STRIX_DA16_CERTIFICATE
+#undef STRIX_DA16_BATCH_TILE
+#undef STRIX_DA16_GUARD
+#undef STRIX_DA16_LDS
+}
+
+// Plain BF16 slot image (STRIX_PREFILL_MOE_KQUANT_BF16 on the K-quant prompt envelope's Q5_1 down triplet,
+// strix/moe_q51_prompt_plan.hpp): down_prefill_f16x_da16 with the packed BF16 store of the K-quant / GSQ downs
+// (moe_route_bf16_store_pair) and no certificate sidecar; the envelope's ordered merge reads the image (zeroing form).
+// Same K chain, staging and WMMA issue as the FP32 entry; only the epilogue store differs.
+template<bool Q51,unsigned Tune,bool UniformA>
+__global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_da16_bf16(const unsigned char* weights,PrefillRows view,
+    unsigned hidden,unsigned width,const uint4* image) {
+#define STRIX_DA16_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
+#define STRIX_DA16_GUARD if(csr.summary[0]||batch>=csr.summary[2])return;
+#define STRIX_DA16_LDS(S,R) __shared__ __align__(16) S sb[1]; __shared__ R rows;
+#define STRIX_DA16_ROUTE_BF16_PAIR
+#define STRIX_DA16_UNIFORM_A UniformA
+#include "hip_moe_da16_down_body.inc"
+#undef STRIX_DA16_UNIFORM_A
+#undef STRIX_DA16_ROUTE_BF16_PAIR
 #undef STRIX_DA16_BATCH_TILE
 #undef STRIX_DA16_GUARD
 #undef STRIX_DA16_LDS

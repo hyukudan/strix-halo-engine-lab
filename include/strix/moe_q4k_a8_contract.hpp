@@ -56,8 +56,8 @@ struct PrefillFault {
 // The prompt envelope (known_rows::enqueue_kquant_prompt) also takes Q4_K gate/up with a Q5_1 down: enqueue_prefill form 3
 // runs that triplet on the f16x Q5_1 down body (the C1 FP16 WMMA prefill form, PrefillKernelForm::f16_wmma), whose own
 // geometry gate is the multi-row envelope (H <= max_hidden, H % 256, I <= max_rows, I % 128, K <= max_top_k). That body
-// has no BF16 code operand, BF16 slot image (without the certificate), W4A4 gate/up-only image or SwiGLU clamp; the
-// caller declines those for this triplet.
+// has no BF16 code operand, W4A4 gate/up-only image or SwiGLU clamp; the caller declines those for this triplet. Its
+// BF16 slot image is the DA16 down's plain writer where the call's schedule admits it (strix/moe_q51_prompt_plan.hpp).
 [[nodiscard]] constexpr bool prompt_q51_down_weights(unsigned gate, unsigned up, unsigned down) noexcept {
     return gate == 12U && up == 12U && down == 7U;
 }

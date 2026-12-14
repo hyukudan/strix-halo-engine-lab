@@ -1447,6 +1447,40 @@ int main() try {
                     (words.find(" moe_union=a8-envelope-gate-v2-pending ") != std::string::npos) == !on,
                     "A8 envelope receipt names the gate, or the pending union when off: " + what);
                 if (!gate_receipt || pending) continue;
+                {
+                    // Compact BF16 slots (STRIX_PREFILL_MOE_KQUANT_BF16) on this Q4_K + Q5_1 down file: the envelope keeps
+                    // the request (the mi DA16 down writes the plain BF16 slot image, strix/moe_q51_prompt_plan.hpp), with
+                    // its own identity and receipt word, alike on the CLI and the server. The resolver used to clear it on
+                    // every Q5_1 down file (receipt "declined-no-wmma" while the envelope ran), so it never engaged.
+                    auto bf16_cli = cli;
+                    auto bf16_server = server;
+                    bf16_cli.prompt_moe_wmma_bf16_request = bf16_server.prompt_moe_wmma_bf16_request = true;
+                    const auto slots = resolve_effective_config({bf16_cli, env, false}, contract, info, a8_file,
+                        "qwen4-content", caps, memory);
+                    const auto slots_served = resolve_effective_config({bf16_server, env, false}, contract, info, a8_file,
+                        "qwen4-content", caps, memory);
+                    const auto slot_words = slots.organization.prompt_capability_receipt + " ";
+                    const auto slot_id = numerical_profile_pair_identity(numerical_profile_pair(slots.options));
+                    expect(command.options.prompt_moe_wmma && !command.options.prompt_moe_wmma_bf16 &&
+                        slots.options.prompt_moe_wmma && slots.options.prompt_moe_wmma_bf16 &&
+                        (prompt_moe_components(slots.options) & kFastPrefillMoeKQuantBF16) != 0U &&
+                        (prompt_moe_components(command.options) & kFastPrefillMoeKQuantBF16) == 0U &&
+                        slot_id != numerical_profile_pair_identity(numerical_profile_pair(command.options)) &&
+                        slot_words.find(" moe_wmma_rawdots=bf16-q51-da16-unqualified ") != std::string::npos &&
+                        slot_words.find("declined-no-wmma") == std::string::npos,
+                        "Q5_1 down file keeps the compact BF16 slot request with its own identity: " + what + " '" +
+                            slot_words + "'");
+                    expect(slots_served.options.prompt_moe_wmma_bf16 == slots_served.options.prompt_moe_wmma &&
+                        (!slots_served.options.prompt_moe_wmma ||
+                         numerical_profile_pair_identity(numerical_profile_pair(slots_served.options)) == slot_id),
+                        "the server resolves the same compact BF16 slots on the Q5_1 down file: " + what);
+                    bf16_cli.prefill_exact_fp16 = true;
+                    const auto master = resolve_effective_config({bf16_cli, env, false}, contract, info, a8_file,
+                        "qwen4-content", caps, memory);
+                    expect(!master.options.prompt_moe_wmma_bf16 &&
+                        (prompt_moe_components(master.options) & kFastPrefillMoeKQuantBF16) == 0U,
+                        "the exact FP16 master switch still clears compact BF16 slots on the Q5_1 down file: " + what);
+                }
                 // Off switch (STRIX_QWEN_PROMPT_MOE_WMMA=0): the A8 column restores its per-row prompt route.
                 cli.prompt_moe_wmma_request = false;
                 const auto off = resolve_effective_config({cli, env, false}, contract, info, a8_file, "qwen4-content",
