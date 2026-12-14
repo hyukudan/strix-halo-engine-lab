@@ -1987,7 +1987,7 @@ int main(int argc, char** argv) {
             const auto t2 = ordinary_rows.accept(transaction, fed, s, engram_gate);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
-                next_token = rs::sample_final_row(*sampler, s.logits, s.rows, std::uint64_t{pos} + s.rows);
+                next_token = rs::sample_final_row(*sampler, s.logits, s.logits_rows, std::uint64_t{pos} + s.rows);
                 p.commit_window(s.rows, next_token);
             }
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
@@ -2219,12 +2219,15 @@ int main(int argc, char** argv) {
                     const std::vector<std::uint32_t> rows(tokens.begin() + at, tokens.begin() + at + n);
                     const auto pos = p.position();
                     const bool sample = sampler && at + n == count;
-                    if (sampler) prompt.logits = io.logits = chat_logits || sample;
+                    if (sampler) {
+                        prompt.logits = io.logits = chat_logits;
+                        prompt.logits_last_row = io.logits_last_row = !chat_logits && sample;
+                    }
                     WindowTimes wt;
                     const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     qual_prompt(phase, pos, rows, result);
-                    next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
+                    next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
                     if (census && census_used) census_records[census_used - 1].committed = n;
                     if (draft) append_committed(n, at + n < count);
@@ -3190,7 +3193,8 @@ int main(int argc, char** argv) {
                 io.draft_hidden = nullptr;
             } else {
                 // chats<K>[b<B>]: K predicted experts per layer, at most B prefetch copies per layer (default --prefetch-layer)
-                io.logits = chat_logits;  // the sampled path enables readback on decision rows below
+                io.logits = chat_logits;  // the sampled path enables final-row readback on decision rows below
+                io.logits_last_row = false;
                 auto* sampler = request_sampler ? &*request_sampler : nullptr;
                 const bool dphase = ph[0] == 'd';  // dchats: an alias of chats (the timeline always has dma_ms)
                 const auto kb = ph.substr(dphase ? 6 : 5);
@@ -3212,12 +3216,18 @@ int main(int argc, char** argv) {
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {
                             const bool sample_row = sampler && at + 1U == P;
-                            if (sampler) io.logits = chat_logits || sample_row;
+                            if (sampler) {
+                                io.logits = chat_logits;
+                                io.logits_last_row = !chat_logits && sample_row;
+                            }
                             next = do_step({sq.second[at]}, name + "-prompt", at, false, false, sample_row ? sampler : nullptr);
                         }
                         if (sampler) prefetch_row0(next);
                     }
-                    if (sampler) io.logits = true;
+                    if (sampler) {
+                        io.logits = chat_logits;
+                        io.logits_last_row = !chat_logits;
+                    }
                     auto& outv = chat_plain[kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c];
                     outv.assign(1, next);  // the prompt's next token, then one output per step
                     for (std::uint32_t i = 0; i < chat_steps; ++i) {
@@ -3248,6 +3258,7 @@ int main(int argc, char** argv) {
                         prev_counted = false;  // the next phase / chat starts a new cycle chain
                     }
                     qual_chat_end("plain:" + kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c, name, outv);
+                    io.logits_last_row = false;
                 }
             }
         }

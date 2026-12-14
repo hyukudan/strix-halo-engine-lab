@@ -377,6 +377,7 @@ struct CudaStepIo {
     bool stream_view = false;
     std::uint32_t stop_layer = 0;  // run layers [first, stop) (0 = end_layer); the head only when stop is the model's end
     bool logits = true;            // download the logits of every row (with the head); else only the greedy tokens
+    bool logits_last_row = false;  // download only the final row's logits (with the head, no per-row FNV); ignored if logits is true
     // The boundary sections of a pipeline cut after layer sections_cut - 1 (0: none), copied by the step itself (inside
     // its graph, into pinned memory, no extra synchronisation): the compressed entries the step completed on every KV
     // source < cut that a layer >= cut reads, the step rows' top-k of every index source < cut used >= cut, and the
@@ -419,7 +420,8 @@ struct CudaStepResult {
     const float* stream_view = nullptr;          // io.stream_view: rows x 4 x hidden in mapped host memory (until the next step)
     const float* mix_view = nullptr;             // io.stream_view: rows x 24
     std::vector<std::uint32_t> tokens;           // greedy token of every row (head)
-    std::vector<float> logits;                   // [row][vocab] (head, io.logits)
+    std::vector<float> logits;                   // [logits_rows][vocab] (head, io.logits or io.logits_last_row)
+    std::uint32_t logits_rows = 0;               // R when io.logits, 1 when io.logits_last_row, else 0
     std::vector<std::uint64_t> logits_fnv;       // per row (head, io.logits)
     std::vector<std::uint64_t> stream_hashes;    // last row after each layer (options.stream_hashes; eager steps)
     double seconds = 0.0;                        // wall time of step() (enqueue + Engram reads + device + downloads)

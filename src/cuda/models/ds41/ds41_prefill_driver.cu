@@ -4019,8 +4019,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     const bool want_out = io.stream_out != nullptr || io.mix_out != nullptr || io.stream_view;
     if (want_out && D.io_out.size() < io_bytes) D.io_out.resize(io_bytes, true);
-    const bool want_logits = head && io.logits;
-    if (want_logits && D.logits.size() < std::size_t{o.step_capacity()} * V * 4U) D.logits.resize(std::size_t{o.step_capacity()} * V * 4U);
+    const bool want_all_logits = head && io.logits;
+    const bool want_last_logits = head && !io.logits && io.logits_last_row;
+    const bool want_logits = want_all_logits || want_last_logits;
+    const std::size_t logits_buf_bytes = want_all_logits ? std::size_t{o.step_capacity()} * V * 4U : std::size_t{V} * 4U;
+    if (want_logits && D.logits.size() < logits_buf_bytes) D.logits.resize(logits_buf_bytes);
 
     // graphs
     const std::uint32_t bucket = (P + R - 1U) / o.decode_bucket;
@@ -4746,7 +4749,9 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // Outside capture, so the same graph serves either download policy. Keep
     // device_ms bounded by done and wait once for the last requested output.
     if (want_logits) {
-        STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), b.logits.get(), std::size_t{R} * V * 4U, cudaMemcpyDeviceToHost, st));
+        const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{R - 1U} * V;
+        const std::size_t copy_bytes = want_all_logits ? std::size_t{R} * V * 4U : std::size_t{V} * 4U;
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), src, copy_bytes, cudaMemcpyDeviceToHost, st));
         STRIX_CUDA_CHECK(cudaEventRecord(D.logits_ready->e, st));
     }
     result.enqueue_seconds = seconds_since(t_step);
@@ -4790,10 +4795,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             if (hcand[r * 3U + 2U] == 0U) throw std::runtime_error("ds41 cuda decode: non-finite logits");
             result.tokens[r] = hcand[r * 3U + 1U];
         }
-        if (want_logits) {
+        if (want_all_logits) {
             const auto* L = reinterpret_cast<const float*>(D.logits.get());
             result.logits.assign(L, L + std::size_t{R} * V);
+            result.logits_rows = R;
             for (std::uint32_t r = 0; r < R; ++r) result.logits_fnv.push_back(fnv_bytes(L + std::size_t{r} * V, std::size_t{V} * 4U));
+        } else if (want_last_logits) {
+            const auto* L = reinterpret_cast<const float*>(D.logits.get());
+            result.logits.assign(L, L + std::size_t{V});
+            result.logits_rows = 1U;
         }
     }
     if (want_out) {

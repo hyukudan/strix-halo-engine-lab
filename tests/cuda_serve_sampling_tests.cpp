@@ -102,11 +102,13 @@ void test_replica_sampling() {
     std::array<float, logits.size() * 2U> window{100.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     std::copy(logits.begin(), logits.end(), window.begin() + logits.size());
     strix::TokenSampler reference(policy, strix::TokenSamplerOptions{});
+    strix::TokenSampler single_row(policy, strix::TokenSamplerOptions{});
     bool differ = false;
     for (std::uint64_t pos = prompt_tokens; pos < prompt_tokens + 64U; ++pos) {
         const auto token = replica::sample_final_row(*sampler, window, 2, pos);
         expect(token == reference.decide(logits, pos, nullptr).token, "replica selects on the final row, at the absolute position");
         expect(token == replica::sample_final_row(*repeated, window, 2, pos), "replica replays the same seed");
+        expect(token == replica::sample_final_row(single_row, logits, 1, pos), "C04 final-row-only slice matches full-window sample");
         differ = replica::sample_final_row(*different, window, 2, pos) != token || differ;
     }
     expect(differ, "replica different seeds differ");
