@@ -43,6 +43,7 @@ inline std::string pair_format_name(unsigned bits) {
 // it. Both pair formats share the tile geometry, so one check serves both.
 struct PairMatrixSize {
     std::uint32_t rows = 0, columns = 0;
+    std::size_t bytes = 0;  // the image: the format's Shape{rows, columns, 1}.bytes()
 };
 inline PairMatrixSize pair_matrix_shape(std::span<const float> w, std::size_t rows, std::size_t columns, unsigned bits,
                                         std::string_view coder) {
@@ -50,9 +51,9 @@ inline PairMatrixSize pair_matrix_shape(std::span<const float> w, std::size_t ro
     if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
         throw std::invalid_argument(name + ": bad matrix size");
     const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
-    if ((bits == 275U ? core::rot_lut275::Shape{r, k, 1U}.bytes() : core::rot_lut325::Shape{r, k, 1U}.bytes()) == 0U)
-        throw std::invalid_argument(name + ": a matrix needs complete 64-column groups and tiles");
-    return {r, k};
+    const std::size_t bytes = bits == 275U ? core::rot_lut275::Shape{r, k, 1U}.bytes() : core::rot_lut325::Shape{r, k, 1U}.bytes();
+    if (bytes == 0U) throw std::invalid_argument(name + ": a matrix needs complete 64-column groups and tiles");
+    return {r, k, bytes};
 }
 
 }  // namespace strix::weight::rot_lut::device_pack

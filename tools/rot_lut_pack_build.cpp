@@ -4,7 +4,8 @@
 //
 //   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6          (one command, any family)
 //       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
-//       [--cuda|--cuda-device N|--hip|--hip-device N]
+//       [--cuda|--cuda-device N|--hip|--hip-device N]   (pair matrices on a device: the same bytes; CUDA also
+//                                                      codes calibrated pair matrices)
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
@@ -59,8 +60,9 @@
 // pack bytes are the same for any --threads and --jobs (the coder's result never depends on its thread count).
 // --cuda / --cuda-device N or --hip / --hip-device N (one of them) code the plain rot-lut325 / rot-lut275 matrices on that device
 // (strix/weight/rot_lut_pack_cuda.hpp, rot_lut_pack_hip.hpp; HIP includes Strix Halo gfx1151): the same payload bytes
-// as the CPU coder, the source streamed in bounded slabs, one device matrix at a time. The HIP coder also returns the
-// error sums of the image, so the report needs no host decode. A build without that backend refuses the flag.
+// as the CPU coder, the source streamed in bounded slabs, one device matrix at a time. Both also return the error sums
+// of the image, so the report needs no host decode. --cuda also codes the calibrated pair lines (INPUT with --moments)
+// on the device, with the CPU coder's bytes and numbers. A build without that backend refuses the flag.
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
@@ -472,9 +474,14 @@ int build(const Args& a, const Job& job) {
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
     if (a.cuda)
-        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
+        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 / rot-lut275 matrices (plain and calibrated) use CUDA; "
+                             "others stay on CPU\n",
+                     a.cuda_device);
     if (a.hip)
         std::fprintf(stderr, "hip coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use HIP; others stay on CPU\n", a.hip_device);
+    // The calibrated pair coder's device session, opened at the first calibrated pair matrix; it keeps the last factor
+    // resident, so the matrices that share an input factor upload it once.
+    std::unique_ptr<rl::cuda_pack::PairCalibDevice> calib_device;
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
@@ -535,18 +542,15 @@ int build(const Args& a, const Job& job) {
                 options.device = a.cuda_device;
                 rl::cuda_pack::PairCoderResult cuda_pair;
                 rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair, line.bits);
-                out.coded = line.bits == rl::kPair275Bits
-                    ? rl::build::pair_coded_matrix_of<rl::build::PairFormat275>(w, source.rows, source.columns, std::move(cuda_pair.payload))
-                    : rl::build::pair_coded_matrix_of<rl::build::PairFormat325>(w, source.rows, source.columns, std::move(cuda_pair.payload));
+                // The device's own error sums of the decoded image: no second decode on the host.
+                out.coded = rl::build::pair_coded_matrix_of_result(line.bits, w, source.rows, source.columns, std::move(cuda_pair));
             } else if (a.hip) {
                 // Bitwise the CPU coder's payload and error sums (rot_lut_pack_hip.hpp): no host decode.
                 rl::hip_pack::PairCoderOptions options;
                 options.device = a.hip_device;
                 rl::hip_pack::PairCoderResult hip_pair;
                 rl::hip_pack::code_pair_matrix(w, source.rows, source.columns, options, hip_pair, line.bits);
-                out.coded = rl::build::pair_coded_matrix_of_sums(line.bits, source.rows, source.columns,
-                                                                 std::move(hip_pair.payload), hip_pair.weight_error,
-                                                                 hip_pair.weight_energy);
+                out.coded = rl::build::pair_coded_matrix_of_result(line.bits, w, source.rows, source.columns, std::move(hip_pair));
             } else {
                 out.coded = line.bits == rl::kPair275Bits
                     ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns)
@@ -608,10 +612,21 @@ int build(const Args& a, const Job& job) {
             }
         }
         const auto code_started = Clock::now();
-        if (line.bits == rl::kPair275Bits)
+        if (pair && a.cuda) {
+            // Bitwise the CPU calibrated coder's entry and numbers (rot_lut_pack_cuda.hpp).
+            if (!calib_device) {
+                rl::cuda_pack::PairCalibOptions options;
+                options.device = a.cuda_device;
+                calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
+            }
+            out.coded = line.bits == rl::kPair275Bits
+                ? rl::build::code_pair_matrix<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns, factor, recipe)
+                : rl::build::code_pair_matrix<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns, factor, recipe);
+        } else if (line.bits == rl::kPair275Bits) {
             out.coded = rl::build::code_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns, *factor, recipe);
-        else if (pair) out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
-        else out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        } else if (pair) {
+            out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
+        } else out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
         out.seconds = seconds_since(code_started);
         return out;
     };

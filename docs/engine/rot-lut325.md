@@ -216,22 +216,38 @@ A checked rot-lut pack (`strix/weight/rot_lut_pack.hpp`) holds one
 entry per matrix: storage `strix.rot_lut325_h64`, coder label
 `rot-lut325-h64-pair-v1`, no tensor header, the tiles as payload.
 `strix-rot-lut-pack-build` codes a plan line `TENSOR 325 ROLE` with
-the fixed-table coder. The coder reads no statistics, so such lines
+the fixed-table coder. That coder reads no statistics, so such lines
 code side by side under `--jobs` and the pack bytes do not depend on
-the job count. A pack with a 3.25-bit entry has first gate TURBO.
+the job count. A line `TENSOR 325 ROLE INPUT [cone=POOLED[:TAU]]`
+with `--moments` uses the calibrated coder
+(`strix/weight/host_rot_lut_pair_calib.hpp`). It applies block
+feedback through the input's inverse factor, an exact descent of each
+group with a scale refit, and `--sweeps` descent sweeps. Its output
+error is never above the fixed-table coder's.
 
-`--hip` / `--hip-device N` (a `STRIX_ENABLE_HIP_RUNTIME` build, any
-HIP target including gfx1151) or `--cuda` / `--cuda-device N` (a
-`STRIX_ENABLE_CUDA` build) code these plain lines on a GPU; give at
-most one. Both write the CPU coder's payload byte for byte, stream
-the source in bounded slabs (256 MiB by default) and throw the CPU
-coder's exception for the same first failing group. The HIP coder
+`--cuda` / `--cuda-device N` (a `STRIX_ENABLE_CUDA` build) runs both
+coders, for both pair widths (325 and 275), on a CUDA device
+(`strix/weight/rot_lut_pack_cuda.hpp`, bodies in
+`src/cuda/core/rot_lut_pair_coder.cuh`). `--hip` / `--hip-device N` (a
+`STRIX_ENABLE_HIP_RUNTIME` build, any HIP target including gfx1151)
+runs the plain coder of both widths on a HIP device; calibrated lines
+stay on the CPU. Give at most one device flag. The payload bytes and
+every reported error equal the CPU coder's bit for bit, and a failure
+is the CPU coder's exception for the same first failing group in
+`[row, group]` order. Both plain coders stream the source in bounded
+slabs (256 MiB by default) and return the image's error sums from the
+device, so the host does not decode the image again. The HIP coder
 runs the host search itself (`strix/core/rot_lut_pair_fit.hpp`), one
-lane per pair with the host's FP64 summation order, and returns the
-image's error sums, so the reported weight error needs no host
-decode. A build without the backend refuses the flag by name.
-`strix-hip-rot-lut-pack-coder-tests` checks payload and error bits
-against the CPU coder (`--bench` adds CPU and device timings).
+lane per pair with the host's FP64 summation order. The CUDA
+calibrated coder keeps the host's sum orders: each `k x k` product is
+a tiled GEMM whose outputs accumulate in ascending order without fused
+multiply-add. It keeps the factor of an input resident for the
+matrices that share it. A build without the backend refuses the flag
+by name. `strix-cuda-rot-lut-pack-coder-tests` and
+`strix-hip-rot-lut-pack-coder-tests` check payload and error bits
+against the CPU coders; `--bench` (and `--bench-calib` on CUDA) time
+them.
+A pack with a 3.25-bit entry has first gate TURBO.
 The [hybrid overlay](hybrid-rot-lut-overlay.md#routed-replacement)
 binds such entries as routed expert banks.
 

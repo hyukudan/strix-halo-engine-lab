@@ -640,15 +640,16 @@ add_executable(strix-bf16-rot-lut-pack tools/bf16_rot_lut_pack.cpp)
 target_link_libraries(strix-bf16-rot-lut-pack PRIVATE strix-weight Threads::Threads)
 target_include_directories(strix-bf16-rot-lut-pack PRIVATE src include)
 strix_target_warnings(strix-bf16-rot-lut-pack)
-# Optional CUDA accelerator of the rot-lut325 / rot-lut275 plain coders (strix/weight/rot_lut_pack_cuda.hpp): bitwise
-# the CPU coder's payload. Without STRIX_ENABLE_CUDA the library is host only and reports compiled() == false.
+# Optional CUDA accelerators of the rot-lut325 / rot-lut275 plain and calibrated coders (strix/weight/rot_lut_pack_cuda.hpp):
+# bitwise the CPU coders' payloads and numbers. Without STRIX_ENABLE_CUDA the library is host only and reports compiled() == false.
 add_library(strix_rot_lut_pack_cuda STATIC src/weight/rot_lut_pack_cuda.cpp)
 target_link_libraries(strix_rot_lut_pack_cuda PRIVATE strix-weight)
 target_include_directories(strix_rot_lut_pack_cuda PUBLIC include PRIVATE src)
 target_compile_features(strix_rot_lut_pack_cuda PUBLIC cxx_std_20)
 # Host warnings only on the C++ sources (nvcc does not take the host compiler's flags directly).
+# The wrapper computes the calibrated coder's block metrics: no contraction, as every packer (/fp:strict).
 if(MSVC)
-    set(_strix_rlp_warn /W4)
+    set(_strix_rlp_warn /W4 /fp:strict)
     if(STRIX_WARNINGS_AS_ERRORS)
         list(APPEND _strix_rlp_warn /WX)
     endif()
@@ -663,8 +664,10 @@ if(STRIX_ENABLE_CUDA)
     target_sources(strix_rot_lut_pack_cuda PRIVATE src/cuda/core/rot_lut_pair_coder.cu)
     target_compile_definitions(strix_rot_lut_pack_cuda PRIVATE STRIX_ROT_LUT_PACK_CUDA_ENABLED=1)
     target_link_libraries(strix_rot_lut_pack_cuda PRIVATE CUDA::cudart)
-    # No contraction: the FP64 scale search must round exactly as the host coder does.
-    target_compile_options(strix_rot_lut_pack_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+    # No contraction: the FP64 scale search must round exactly as the host coder does. The format's codebook is
+    # constexpr std::array (strix/core/rot_lut325.hpp), read on the device as the shared CUDA core reads it.
+    target_compile_options(strix_rot_lut_pack_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
     if(STRIX_WARNINGS_AS_ERRORS)
         target_compile_options(strix_rot_lut_pack_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--Werror=all-warnings>)
     endif()

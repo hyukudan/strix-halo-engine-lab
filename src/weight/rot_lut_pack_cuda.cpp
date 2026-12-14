@@ -1,5 +1,8 @@
 #include "strix/weight/rot_lut_pack_cuda.hpp"
 
+#include "strix/weight/host_rot_lut_pair_calib.hpp"
+#include "weight/rot_lut_pack_cuda_device.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -8,10 +11,9 @@
 namespace strix::weight::rot_lut::cuda_pack {
 
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
-// src/cuda/core/rot_lut_pair_coder.cu. Returns 0 on success, 1 for a non-finite rotation, 2 for a scale outside
-// the finite binary16 range, -1 for a device failure (detail holds the CUDA error).
-int code_pair_matrix_cuda(unsigned bits, std::span<const float> w, std::uint32_t rows, std::uint32_t columns,
-                          const PairCoderOptions& options, PairCoderResult& out, std::string& detail);
+namespace {
+std::string format_name(PairDeviceFormat format) { return format == PairDeviceFormat::rot_lut275 ? "rot-lut275" : "rot-lut325"; }
+}  // namespace
 #endif
 
 bool compiled() noexcept {
@@ -29,18 +31,123 @@ void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t co
     for (const float v : w)
         if (!std::isfinite(v)) throw std::invalid_argument(name + ": nonfinite input or rotation");
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
+    out = PairCoderResult{};
+    out.payload.assign(shape.bytes, 0U);
+    std::vector<double> row_error(rows), row_energy(rows);
+    device::PlainRequest request{w.data(), shape.rows, shape.columns, options.device, options.max_chunk_bytes};
+    device::PlainResult result{out.payload.data(), row_error.data(), row_energy.data(), 0, 0};
     std::string detail;
-    switch (code_pair_matrix_cuda(bits, w, shape.rows, shape.columns, options, out, detail)) {
-    case 0: return;
-    case 1: throw std::invalid_argument(name + ": nonfinite input or rotation");
-    case 2: throw std::overflow_error(name + ": scale outside finite range");
-    default: throw std::runtime_error(name + " CUDA coder: " + detail);
+    const auto format = bits == 275U ? device::PairFormat::rot_lut275 : device::PairFormat::rot_lut325;
+    const int status = device::code_plain(format, request, result, detail);
+    out.chunks = result.chunks;
+    out.peak_device_bytes = result.peak_device_bytes;
+    switch (status) {
+    case device::kOk: break;
+    case device::kNonFinite: out.payload.clear(); throw std::invalid_argument(name + ": nonfinite input or rotation");
+    case device::kOverflow: out.payload.clear(); throw std::overflow_error(name + ": scale outside finite range");
+    default: out.payload.clear(); throw std::runtime_error(name + " CUDA coder: " + detail);
     }
+    for (std::size_t r = 0; r < rows; ++r) {  // rows in order: build::pair_coded_matrix_of's sums
+        out.weight_error += row_error[r];
+        out.weight_energy += row_energy[r];
+    }
+    out.has_error_sums = true;
 #else
     (void)shape;
     (void)options;
     (void)out;
     throw std::runtime_error(name + " CUDA coder: not built (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");
+#endif
+}
+
+struct PairCalibDevice::Impl {
+    PairCalibOptions options;
+#ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
+    device::CalibSession* session = nullptr;
+    std::shared_ptr<const calib::Factor> factor;  // the factor on the device, kept alive so its address stays its own
+    ~Impl() { device::calib_close(session); }
+#endif
+};
+
+PairCalibDevice::PairCalibDevice(const PairCalibOptions& options) : impl_(std::make_unique<Impl>()) {
+    impl_->options = options;
+#ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
+    std::string detail;
+    if (device::calib_open(options.device, impl_->session, detail) != device::kOk)
+        throw std::runtime_error("rot-lut pair CUDA calibrated coder: " + detail);
+#else
+    throw std::runtime_error("rot-lut pair CUDA calibrated coder: not built (reconfigure with -DSTRIX_ENABLE_CUDA=ON)");
+#endif
+}
+
+PairCalibDevice::~PairCalibDevice() = default;
+
+void PairCalibDevice::code_rows(PairDeviceFormat format, std::span<const float> w, std::size_t rows,
+                                const std::shared_ptr<const calib::Factor>& factor, bool feedback, bool refit, unsigned sweeps,
+                                PairCalibRows& out, unsigned threads) {
+    if (!factor) throw std::invalid_argument("rot-lut pair CUDA calibrated coder: no factor");
+    const std::size_t k = factor->k;
+    if (rows == 0U || rows > UINT32_MAX || k == 0U || k % core::rot_lut_pair::kGroup != 0U || w.size() != rows * k ||
+        factor->h.size() != k * k || factor->u.size() != k * k)
+        throw std::invalid_argument("rot-lut pair calib: rows > 0 and a factor of a width that is a multiple of 64");
+    if (format != PairDeviceFormat::rot_lut325 && format != PairDeviceFormat::rot_lut275)
+        throw std::invalid_argument("rot-lut pair CUDA calibrated coder: unknown pair format");
+#ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
+    std::string detail;
+    out.factor_uploaded = false;
+    if (impl_->factor.get() != factor.get()) {
+        impl_->factor.reset();
+        const pair_calib::BlockMetrics metrics = pair_calib::block_metrics(*factor, threads);
+        if (device::calib_bind_factor(impl_->session, k, factor->h.data(), factor->u.data(), metrics.v.data(), metrics.m.data(), detail) !=
+            device::kOk)
+            throw std::runtime_error("rot-lut pair CUDA calibrated coder: " + detail);
+        impl_->factor = factor;
+        out.factor_uploaded = true;
+    }
+    const std::size_t groups = rows * (k / core::rot_lut_pair::kGroup);
+    out.codes.assign(groups * core::rot_lut_pair::kPairs, 0U);
+    out.scales.assign(groups, 0U);
+    std::vector<double> row_values(5U * rows);
+    device::CalibRequest request;
+    request.w = w.data();
+    request.rows = static_cast<std::uint32_t>(rows);
+    request.feedback = feedback;
+    request.refit = refit;
+    request.sweeps = sweeps;
+    request.max_slab_bytes = impl_->options.max_slab_bytes;
+    device::CalibResult result;
+    result.codes = out.codes.data();
+    result.scales = out.scales.data();
+    result.weight_error = row_values.data();
+    result.weight_energy = row_values.data() + rows;
+    result.output_error = row_values.data() + 2U * rows;
+    result.output_energy = row_values.data() + 3U * rows;
+    result.plain_output_error = row_values.data() + 4U * rows;
+    const int status = device::calib_code(impl_->session, static_cast<device::PairFormat>(format), request, result, detail);
+    out.slabs = result.slabs;
+    out.peak_device_bytes = result.peak_device_bytes;
+    switch (status) {
+    case device::kOk: break;
+    case device::kNonFinite: throw std::invalid_argument("rot-lut pair calib: non-finite weight");
+    case device::kOverflow: throw std::overflow_error(format_name(format) + ": scale outside finite range");
+    default: throw std::runtime_error("rot-lut pair CUDA calibrated coder: " + detail);
+    }
+    // pair_calib::code_rows: the row results added in row order.
+    out.weight_error = out.weight_energy = out.output_error = out.output_energy = out.plain_output_error = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) {
+        out.weight_error += result.weight_error[r];
+        out.weight_energy += result.weight_energy[r];
+        out.output_error += result.output_error[r];
+        out.output_energy += result.output_energy[r];
+        out.plain_output_error += result.plain_output_error[r];
+    }
+#else
+    (void)feedback;
+    (void)refit;
+    (void)sweeps;
+    (void)out;
+    (void)threads;
+    throw std::runtime_error("rot-lut pair CUDA calibrated coder: not built");
 #endif
 }
 
