@@ -128,6 +128,14 @@ previous form for a same-build comparison.
 |---|---|---|---|
 | `STRIX_DS41_PREFILL_KV16_REUSE` | on (`=0`: every layer converts again; read per run) | with `ds41-attn-bf16flash-v1`, a sequence's BF16 mirror of the compressed KV entries is converted once per KV source layer (2, 8, 14, 20) and entry count, and reused by the layers that read that source, instead of once on each of the 38 layers with compressed keys. A run always starts from an invalid mirror, and the source's own step (its compressor, the peer's final entries) or an imported state invalidates it. The per-layer mirror of the window ring is not affected. | the mirror is a pure function of the source's entries; `strix-ds41-kv16-mirror-tests` replays the layer walk (fresh, odd lengths, extends, group members, import, an abandoned run, the cone) and compares every mirror word read with the per-layer form |
 
+Decode steps (DeviceForward and BatchForward) write an A8 operand (int8 codes, deltas and sums per 32 values) only
+for a site that reads it. A site the process runs from the trellis pack reads the FP32 rows, so with such a site the
+attention-site RMSNorm (when `attn_q_a` and `attn_kv` are both on the pack), the attention combine (`attn_output_a` on
+the pack), the `attn_output_a` product epilogue (`attn_output_b` on the pack) and the final norm (trellis head) leave
+the A8 out; a Q8 `attn_output_b` quantizes its input itself only on a layer whose `attn_output_a` is on the pack. The
+FP32 outputs and every A8 a site reads are unchanged; there is no switch. `strix-ds41-a8-readers-tests` walks every
+route combination against the previous rule (the table is `include/strix/ds41_a8_readers.hpp`).
+
 ## Current two-node defaults (2026-10-26)
 
 The qualified two-node revision `481aeb0f` keeps these additional defaults. Each was gated on the nodes;
