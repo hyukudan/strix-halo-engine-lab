@@ -22,6 +22,21 @@ struct DraftSlice {
     return rank ? DraftSlice{middle, size - middle} : DraftSlice{0U, middle};
 }
 
+// A resident image holds both halves at their final offsets. A raw word
+// carries one FP32 intermediate or two already rounded BF16 outputs.
+struct DraftPlane {
+    void* output;
+    unsigned half_words;
+
+    template<class T> static DraftPlane split(T* data, unsigned elements) {
+        static_assert(sizeof(T) == 2U || sizeof(T) == 4U);
+        constexpr unsigned per_pair = 8U / sizeof(T);
+        if (!data || !elements || elements % per_pair || reinterpret_cast<std::uintptr_t>(data) % 4U)
+            throw std::invalid_argument("invalid parallel draft plane");
+        return {data, elements / per_pair};
+    }
+};
+
 // Column splits leave each dot product intact. The gate and up columns
 // stay on the same rank until the rounded activation product is ready.
 // The next projection then sees the original full input on both ranks.

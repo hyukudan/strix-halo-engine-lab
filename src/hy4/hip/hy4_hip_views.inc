@@ -53,13 +53,14 @@ static_assert(SwaSpec::kHeads * SwaSpec::kGroups == preset::swa().g.heads);
 struct SwaMhaPolicy {
     struct Args {
         const float* q;               // [rows][heads][256] FP32: q_nope | roped q tail
-        const std::uint16_t* k;       // [pos - k0][heads][192] bf16 (expanded k_nope)
-        const std::uint16_t* v;       // [pos - k0][heads][256] bf16 (expanded v)
+        const std::uint16_t* k;       // [pos - keys.begin][heads][192] bf16 (expanded k_nope)
+        const std::uint16_t* v;       // [pos - keys.begin][heads][256] bf16 (expanded v)
         const std::uint16_t* latent;  // the layer's latent ring [ring][576] bf16: rope key = row (pos & mask) + 512
         const float* sinks;           // [heads]
         float* out;                   // [rows][heads][256]
         unsigned* failure;
-        unsigned rows, p0, k0, window, mask;
+        unsigned rows, p0, window, mask;
+        strix::attn::cache_rows::Window keys;
     };
     static constexpr unsigned kHeads = SwaSpec::kHeads * SwaSpec::kGroups, kNope = 192U, kRope = SwaSpec::kRope, kLat = SwaSpec::kLat;
     static constexpr unsigned kDim = kNope + kRope;
@@ -67,15 +68,17 @@ struct SwaMhaPolicy {
     static constexpr float kScaleLog2 = SwaSpec::kScale * 1.4426950408889634F;
     static constexpr strix::attn_core::tile::Operand kOp = strix::attn_core::tile::Operand::bf16;
     static constexpr bool kValueRows = true;
-    __device__ static bool valid(const Args& a) { return a.q && a.k && a.v && a.latent && a.sinks && a.out && a.window && a.p0 >= a.k0; }
+    __device__ static bool valid(const Args& a) { return a.q && a.k && a.v && a.latent && a.sinks && a.out && a.window && a.p0 >= a.keys.live; }
     __host__ __device__ static unsigned rows(const Args& a) { return a.rows; }
     __device__ static unsigned position(const Args& a) { return a.p0; }
     __device__ static unsigned window(const Args& a) { return a.window; }
     __device__ static const float* query(const Args& a, unsigned row, unsigned h) { return a.q + (std::size_t{row} * kHeads + h) * kDim; }
     __device__ static float* out(const Args& a, unsigned row, unsigned h) { return a.out + (std::size_t{row} * kHeads + h) * kDim; }
-    __device__ static const std::uint16_t* key(const Args& a, unsigned p, unsigned h) { return a.k + (std::size_t{p - a.k0} * kHeads + h) * kNope; }
-    __device__ static const std::uint16_t* rope_key(const Args& a, unsigned p) { return a.latent + std::size_t{p & a.mask} * (kLat + kRope) + kLat; }
-    __device__ static const std::uint16_t* value(const Args& a, unsigned p, unsigned h) { return a.v + (std::size_t{p - a.k0} * kHeads + h) * kDim; }
+    __device__ static const std::uint16_t* key(const Args& a, unsigned p, unsigned h) { return a.k + (std::size_t{p - a.keys.begin} * kHeads + h) * kNope; }
+    __device__ static const std::uint16_t* rope_key(const Args& a, unsigned p) {
+        return a.latent + std::size_t{a.keys.readable(p) & a.mask} * (kLat + kRope) + kLat;
+    }
+    __device__ static const std::uint16_t* value(const Args& a, unsigned p, unsigned h) { return a.v + (std::size_t{p - a.keys.begin} * kHeads + h) * kDim; }
     __device__ static float sink(const Args& a, unsigned, unsigned h) { return a.sinks[h]; }
     __device__ static unsigned* failure(const Args& a) { return a.failure; }
 };

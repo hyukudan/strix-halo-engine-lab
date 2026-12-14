@@ -257,7 +257,6 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
     i4_shadow = env_flag("STRIX_MMX_FAST_I4_SHADOW", false);
-    w4a4 = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
     // FAST identity (lossy): 1 = one-term BF16 operands, 2 = two-term (hi + lo) queries and probabilities, 0 = the
     // exact in-block kernel (default: opt-in, also with the FAST_I4 format, whose INT4 layers amplify the change
     // past the gate). The layer set defaults to the deepest layers (kMsaFlashLayers): the quality gate fails
@@ -267,6 +266,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     {
         const auto policy = defaults::prefill_policy(strix::envcfg::text);
         model_fast_i4 = policy.fast_i4;
+        w4a4.enabled = policy.rotated_w4a4;
         iu4_layers = policy.iu4_layers;
         // Keep the selection for runtime rework controls; dispatch applies the same guards.
         pf_msa_flash = policy.msa_flash_requested;
@@ -528,14 +528,17 @@ void Engine::Impl::route_levers() const {
         return value;
     };
     std::string effective = "exl3";
-    if (iu4) {
+    if (w4a4.enabled) {
+        asked = "w4a4";
+        effective = defaults::kRotatedW4a4Identity;
+    } else if (iu4) {
         effective = std::string("iu4:") + (i4_scope == fast_i4::Scope::all ? "all" : "gate_up") + ":min_rows=" + std::to_string(i4_min_rows) +
                     ":a8=" + std::to_string(i4_a8) + ":exl3_layers=";
         for (unsigned L = kFirstMoe; L < kLayers; ++L) effective += iu4_layers.test(L) ? '0' : '1';
         if (i4_a8) effective += ":a8_layers=" + mask(i4_a8_layers, kFirstMoe);
     }
     rr::lever("minimax.moe_prefill_format", asked != nullptr && *asked != 0 ? asked : "default", effective,
-              iu4 ? rr::Reason::selected : rr::Reason::disabled);
+              iu4 || w4a4.enabled ? rr::Reason::selected : rr::Reason::disabled);
     const unsigned flash = defaults::msa_flash_decline_reason(pf_msa_rework != 0, attn_prefill_fused,
                                                              pf_msa_flash_layers.count()) == nullptr ? pf_msa_flash : 0U;
     rr::lever("minimax.msa_flash", pf_msa_flash_asked,

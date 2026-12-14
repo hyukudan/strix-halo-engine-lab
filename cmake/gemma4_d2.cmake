@@ -14,7 +14,7 @@ if(MSVC)
     target_compile_definitions(strix_gemma4_engine PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 target_link_libraries(strix_gemma4_engine PUBLIC strix_gemma4_serve strix_session_runtime)
-if(TARGET strix_intel_core)
+if(STRIX_BACKEND_INTEL AND TARGET strix_intel_core)
     # Link only: the engine includes SDK-free headers and must not inherit -fsycl (its exact-rounding host flags are
     # not supported in device compilation).
     target_link_libraries(strix_gemma4_engine PRIVATE $<LINK_ONLY:strix_intel_core>)
@@ -58,7 +58,7 @@ if(BUILD_TESTING)
     add_test(NAME gemma4-integration-host COMMAND strix-gemma4-integration-tests)
     add_test(NAME gemma4-integration-off COMMAND strix-gemma4-integration-tests --off)
     set_tests_properties(gemma4-integration-host gemma4-integration-off PROPERTIES TIMEOUT 60)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         set(deployment_tokenizer "${CMAKE_CURRENT_BINARY_DIR}/gemma4-deployment-tokenizer.json")
         add_test(NAME gemma4-deployment-fixture COMMAND ${Python3_EXECUTABLE}

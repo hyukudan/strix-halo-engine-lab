@@ -1,7 +1,7 @@
 #include "strix/dist/cooperative_head_hip.hpp"
 
 #include "strix/hip_check.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_candidates.hpp"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>

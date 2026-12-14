@@ -25,13 +25,36 @@ struct ServeSnapshot {
     std::vector<std::byte> image;
 };
 
+// The rows of `prompt` a lane may keep from the rows it retained (`retained`: the tokens of those rows): the common
+// prefix, at most prompt.size() - 1 (the last prompt row is always read by a prefill call, which decides the first id),
+// cut to the HCA compressor group (kPoolRows): a resumed prefill then starts on a group boundary, so every attention piece
+// and pooled row of the suffix is the one the cold prompt computes. One rule for one node (LocalSlots) and the layer pair
+// (the lead's ResidentSlots; the follower checks the same rows against its own frontier).
+[[nodiscard]] inline std::uint64_t retained_prefix_rows(std::span<const std::uint32_t> retained,
+                                                        std::span<const std::uint32_t> prompt) noexcept {
+    if (prompt.empty()) return 0U;
+    const auto common = std::mismatch(retained.begin(), retained.end(), prompt.begin(), prompt.end());
+    const auto rows = std::min(static_cast<std::size_t>(common.first - retained.begin()), prompt.size() - 1U);
+    return rows - rows % kPoolRows;
+}
+
+// A pair lane that may run the model drafter keeps its draft context: the drafter reads the taps of the last
+// `sliding_window` prompt rows, which only the forward of the suffix writes (FollowerDraft::resume). Cap the kept rows so
+// that window lies in the suffix (at most one more compressor group of prefill); 0 keeps nothing.
+inline constexpr auto kDraftWindowRows = model::narrow<std::uint32_t>(draft_data::attention::sliding_window);
+[[nodiscard]] constexpr std::uint64_t draft_preserving_rows(std::uint64_t rows, std::uint64_t prompt_rows) noexcept {
+    if (prompt_rows <= kDraftWindowRows) return 0U;
+    const auto cap = prompt_rows - kDraftWindowRows;
+    return std::min(rows, cap - cap % kPoolRows);
+}
+
 // Committed-frontier book of the local rank: the SlotBook plans grouped rows, commit rolls rejected rows back.
 template<class Device>
 class ServeState {
 public:
     ServeState(Device& device, std::uint32_t slots, std::uint32_t context, FollowerDraft draft = {},
-               std::vector<FollowerDraft> slot_drafts = {})
-        : device_(device), drafts_(std::move(slot_drafts)), live_(slots, false) {
+               std::vector<FollowerDraft> slot_drafts = {}, FollowerDraftLanes draft_lanes = {})
+        : device_(device), drafts_(std::move(slot_drafts)), draft_lanes_(std::move(draft_lanes)), live_(slots, false) {
         book_.configure(slots, context, serve_verify_rows(slots));
         drafts_.resize(slots);
         if (draft.start) drafts_.front() = std::move(draft);
@@ -99,10 +122,29 @@ public:
             throw std::logic_error("ernie serve: invalid draft proposal");
         drafts_[lane].propose(embeddings, anchor, position, out);
     }
+    // The proposals of several lanes (draft_lanes): each lane is checked as propose() checks it, then one call of the
+    // lanes hook drafts them all (without the hook, each lane's own hook in order).
+    [[nodiscard]] bool lanes_draft() const { return static_cast<bool>(draft_lanes_); }
+    void propose_lanes(std::span<DraftLane> lanes) {
+        for (auto& lane : lanes) {
+            const auto position = book_.committed(lane.lane);
+            if (!live_.at(lane.lane) || !book_.pending().empty() || lane.ids.empty() ||
+                lane.ids.size() > dspark_declaration.max_k ||
+                position + dspark_declaration.block > draft_data::drafter::policy::context_positions)
+                throw std::logic_error("ernie serve: invalid draft proposal");
+            lane.position = position;
+        }
+        if (draft_lanes_) {
+            draft_lanes_(std::span<const DraftLane>(lanes));
+            return;
+        }
+        for (const auto& lane : lanes) drafts_[lane.lane].propose(lane.embedding, lane.anchor, lane.position, lane.ids);
+    }
 
 private:
     Device& device_;
     std::vector<FollowerDraft> drafts_;
+    FollowerDraftLanes draft_lanes_;
     std::vector<bool> live_;
     session::SlotBook book_;
     std::vector<session::SlotRows> extents_;
@@ -114,10 +156,12 @@ class LocalSlots {
 public:
     static constexpr bool stage_whole_round = true;
 
+    // draft_lanes: the drafter's multi-lane form (DsparkBinding::lane_hook); empty keeps one proposal call per lane.
     LocalSlots(Device& device, Settings settings, std::uint32_t slots, FollowerDraft draft = {},
-               bool resident_reuse = true, std::vector<FollowerDraft> slot_drafts = {}, bool opt_in_group_burst = false)
+               bool resident_reuse = true, std::vector<FollowerDraft> slot_drafts = {}, bool opt_in_group_burst = false,
+               FollowerDraftLanes draft_lanes = {})
         : device_(device), settings_(std::move(settings)),
-          state_(device, slots, settings_.context, std::move(draft), std::move(slot_drafts)),
+          state_(device, slots, settings_.context, std::move(draft), std::move(slot_drafts), std::move(draft_lanes)),
           lanes_(slots), resident_reuse_(resident_reuse), opt_in_group_burst_(opt_in_group_burst) {}
 
     void allocate_slots(std::uint32_t slots) const {
@@ -238,14 +282,34 @@ public:
         out.resize(depth);
         state_.propose(lane, embeddings_, anchor, out);
     }
+    // draft_lanes: true when propose_lanes drafts its lanes in shared passes (PairDraft::propose_round then asks it).
+    [[nodiscard]] bool lanes_draft() const { return state_.lanes_draft(); }
+    // The proposals of several lanes of one round: per lane the anchor row (and the noise row on its first proposal), as
+    // propose() reads them, then one multi-lane draft.
+    void propose_lanes(std::span<const LaneProposal> lanes) {
+        const auto width = static_cast<std::size_t>(draft_data::dims::hidden);
+        std::size_t floats = 0;
+        for (const auto& lane : lanes) floats += width * (lanes_.at(lane.lane).noise ? 2U : 1U);
+        lane_embeddings_.resize(floats);
+        drafting_.clear();
+        floats = 0;
+        for (const auto& lane : lanes) {
+            auto& noise = lanes_.at(lane.lane).noise;
+            const auto row = std::span(lane_embeddings_).subspan(floats, width * (noise ? 2U : 1U));
+            device_.read_embedding(lane.anchor, row.first(width));
+            if (noise) device_.read_embedding(dspark_declaration.noise_token, row.last(width));
+            noise = false;
+            lane.out->resize(lane.depth);
+            drafting_.push_back({lane.lane, row, lane.anchor, 0U, std::span(*lane.out)});
+            floats += row.size();
+        }
+        state_.propose_lanes(drafting_);
+    }
 
     std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                        std::span<const std::uint32_t>) const noexcept {
         if (!resident_reuse_ || lane >= lanes_.size() || prompt.empty() || settings_.approximate_prefill()) return 0;
-        const auto& cached = lanes_[lane].retained;
-        const auto candidate = std::mismatch(cached.begin(), cached.end(), prompt.begin(), prompt.end());
-        const auto rows = std::min(static_cast<std::size_t>(candidate.first - cached.begin()), prompt.size() - 1U);
-        return rows - rows % kPoolRows;
+        return retained_prefix_rows(lanes_[lane].retained, prompt);
     }
     std::uint64_t restore_slot(std::uint32_t lane, std::span<const std::uint32_t> prompt) {
         const auto rows = static_cast<std::uint32_t>(resident_prefix_rows(lane, prompt, {}));
@@ -346,7 +410,8 @@ private:
     std::vector<ServeGroup> groups_;
     std::vector<session::SlotRows> extents_;
     std::vector<std::uint32_t> prompt_ids_, keep_;
-    std::vector<float> embeddings_;
+    std::vector<float> embeddings_, lane_embeddings_;
+    std::vector<DraftLane> drafting_;
     ServeReply reply_;
     bool resident_reuse_;
     bool opt_in_group_burst_;

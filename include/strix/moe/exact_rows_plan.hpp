@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/moe/slot_capacity.hpp"
+
 #include <cstdint>
 
 namespace strix::moe_core {
@@ -13,7 +15,7 @@ inline constexpr std::uint32_t exact_plan_threads = 512U;
 inline constexpr std::uint32_t exact_plan_max_experts = 512U;
 inline constexpr std::uint32_t exact_plan_max_pairs = 1280U;  // 128 cohort rows x top-10
 [[nodiscard]] constexpr bool exact_plan_admitted(std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts) noexcept {
-    return rows != 0U && top_k != 0U && experts != 0U && experts <= exact_plan_max_experts &&
+    return rows != 0U && top_k != 0U && top_k <= moe::kMaxExpandedTopK && top_k <= experts && experts <= exact_plan_max_experts &&
         static_cast<std::uint64_t>(rows) * top_k <= exact_plan_max_pairs;
 }
 // Launch admission of the fused block (src/hip_moe_experts_launcher.hip exact_rows_plan). Narrow windows (at most 8 listed

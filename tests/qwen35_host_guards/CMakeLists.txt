@@ -1,13 +1,30 @@
 cmake_minimum_required(VERSION 3.20)
 project(qwen35_host_guards LANGUAGES CXX)
 enable_testing()
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 if(NOT TARGET strix-weight)
     find_package(Threads REQUIRED)
     include("${ROOT}/cmake/StrixWeight.cmake")
 endif()
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/prepare.py" "${CMAKE_CURRENT_BINARY_DIR}/generated" COMMAND_ERROR_IS_FATAL ANY)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${ROOT}/apps/cuda_qwen35_decode_main.cu"
+    "${ROOT}/apps/hip_qwen35_spec_main.hip"
+    "${ROOT}/src/cuda/core/attn_flash.cu"
+    "${ROOT}/src/cuda/core/dense/dense.cu"
+    "${ROOT}/src/cuda/core/dense/dense_big.cu"
+    "${ROOT}/src/cuda/core/dense/dense_mma.cu"
+    "${ROOT}/src/cuda/core/dense/nvfp4.cu"
+    "${ROOT}/src/cuda/core/lowprec/bound_fp8.cuh"
+    "${ROOT}/src/qwen35/cuda/engine_decode.cu"
+    "${ROOT}/src/qwen35/cuda/engine_impl.cuh"
+    "${ROOT}/src/qwen35/cuda/engine_prefill.cu"
+    "${ROOT}/src/qwen35/cuda/engine_verify.cu"
+    "${ROOT}/src/qwen35/hip/engine.hip"
+    "${ROOT}/tests/cuda_core/cuda_core_test.cu")
+strix_extract_fixture("${CMAKE_CURRENT_BINARY_DIR}/generated" "${CMAKE_CURRENT_LIST_DIR}/prepare.py")
 add_executable(qwen35-guard-host host_tests.cpp)
 target_include_directories(qwen35-guard-host PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${ROOT}/include" "${ROOT}/src"
                            "${CMAKE_CURRENT_BINARY_DIR}/generated")

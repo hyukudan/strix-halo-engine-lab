@@ -195,6 +195,13 @@ public:
     // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.
     [[nodiscard]] float* raw_slots() noexcept { return raw_; }
     void enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream);
+    // Per-projection fallback (moe-a4-policy-v1 ":down"): a gate / up pass that is not this class's own (the shared W4A4
+    // body, routed_iu4a4::enqueue_owned_gate_up) wrote the activated rows h of `in` (rows <= chunk_rows) to raw_slots()
+    // as [row * top_k + slot][inter] FP32 (held experts only). This takes their A8 rows (enqueue_quantize_a8, the a8g32
+    // rule of the incumbent SwiGLU epilogue) and runs this class's down over the owned experts, leaving the down slot
+    // rows in raw_slots() (row * top_k + slot, hidden floats) for enqueue_combine_slots / half_from_slots. Batch path
+    // only (FAST MoE: no sparse window split), as the W4A4 route requires the FAST MoE profile.
+    void down_from_slots(const PrefillMoeInputs& in, void* stream);
     // ... or the half sum of its rows (requires the owned range to be exactly that half).
     void enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream);
     // Two-rank form of enqueue_combine_slots: the slot rows of this rank's experts (that half) were written to raw_slots() by

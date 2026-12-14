@@ -217,7 +217,9 @@ inline hipError_t launch_matrix(const Matrix* mats, unsigned experts, unsigned i
 template <bool Build>
 inline hipError_t run_layer(const Bank& w, unsigned experts, unsigned hidden, unsigned inter, bool down, std::uint8_t* scratch,
                             float* steps, rot::WeightRule rule, hipStream_t s) {
-    if (!supported(hidden, inter) || !w.gate || !w.up || (down && !w.down) || (!Build && (!scratch || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U)))
+    // The 16-level rule (rot::WeightRule::mse_s16) is not bound here: this source searches amax / mse_clip only.
+    if (!supported(hidden, inter) || !w.gate || !w.up || (down && !w.down) || (!Build && (!scratch || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U)) ||
+        rule == rot::WeightRule::mse_s16)
         return hipErrorInvalidValue;
     const csr::StreamLayout l = csr::stream_layout(experts, hidden, inter, down);
     std::uint8_t* gu = Build ? nullptr : scratch + l.gate_up_codes;

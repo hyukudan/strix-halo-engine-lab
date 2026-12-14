@@ -2,6 +2,7 @@
 
 #include "strix/execution_memory.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/moe/slot_capacity.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
 #include <cstdint>
@@ -44,14 +45,16 @@ inline constexpr std::uint32_t row_table_columns = 32U;
 }
 // Known-prompt prefill: one CSR over all T rows of a step (T a multiple of 8).
 inline constexpr std::uint32_t prefill_max_rows = known_prefill_max_rows;
-// Prefill CSR: the layout is linear in rows x top_k (the device plan is generic in top_k); 16 = the f16x K-quant envelope
-// (e.g. top-16). Decode windows keep 10 (admit_csr's 8 x 10 assignment table).
-inline constexpr std::uint32_t prefill_max_top_k = 16;
-[[nodiscard]] inline ScratchLayout scratch_layout(std::uint32_t rows,
-    std::uint32_t experts, std::uint32_t top_k, bool prefill = false) {
+// The storage layout is linear in assignments. The A8 decode producer has
+// a smaller capacity than exact unions and the K-quant prompt envelope.
+inline constexpr std::uint32_t prefill_max_top_k = moe::kMaxExpandedTopK;
+inline constexpr std::uint32_t a8_decode_max_top_k = moe::kMaxA8WindowTopK;
+namespace detail {
+[[nodiscard]] inline ScratchLayout checked_layout(std::uint32_t rows,
+    std::uint32_t experts, std::uint32_t top_k, bool prefill) {
     // Windows: 2, 4 or 8 rows; cohort unions of several sessions' windows: up to decode_max_rows rows.
     if ((prefill ? rows < 16U || rows % 8U || rows > prefill_max_rows : rows < 2U || rows > decode_max_rows) ||
-        !experts || experts > 512U || !top_k || top_k > (prefill ? prefill_max_top_k : 10U) || top_k > experts)
+        !experts || experts > 512U || !top_k || top_k > moe::kMaxExpandedTopK || top_k > experts)
         throw std::invalid_argument("Q5_1 known rows CSR geometry is invalid");
     const auto align = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
     ScratchLayout out;
@@ -68,16 +71,23 @@ inline constexpr std::uint32_t prefill_max_top_k = 16;
     }
     return out;
 }
+}  // namespace detail
+[[nodiscard]] inline ScratchLayout scratch_layout(std::uint32_t rows,
+    std::uint32_t experts, std::uint32_t top_k, bool prefill = false) {
+    if (!prefill && top_k > a8_decode_max_top_k)
+        throw std::invalid_argument("Q5_1 A8 decode CSR admits at most 10 routed slots");
+    return detail::checked_layout(rows, experts, top_k, prefill);
+}
 [[nodiscard]] inline std::uint64_t required_scratch_bytes(std::uint32_t rows,
     std::uint32_t experts, std::uint32_t top_k) {
-    return scratch_layout(rows, experts, top_k).bytes;
+    return detail::checked_layout(rows, experts, top_k, false).bytes;
 }
 // q4mtp-moe exact routed rows (no A8) inside the same window workspace: Summary at 0, status word, per-expert counts
 // (reused as the fill cursor), offsets (experts + 1) and the (row, slot) pair lists. Always within scratch_layout's
 // bytes (it holds the counts, offsets and more than one pair-sized array), checked by the launcher and the host test.
 struct ExactUnionLayout { std::uint64_t status = 0, counts = 0, offsets = 0, pairs = 0, bytes = 0; };
 [[nodiscard]] inline ExactUnionLayout exact_union_layout(std::uint32_t rows, std::uint32_t experts, std::uint32_t top_k) {
-    (void)scratch_layout(rows, experts, top_k);  // the same admitted geometry
+    (void)required_scratch_bytes(rows, experts, top_k);
     ExactUnionLayout out;
     out.status = sizeof(Summary);
     out.counts = 256U;

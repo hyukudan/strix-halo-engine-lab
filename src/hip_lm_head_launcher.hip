@@ -19,9 +19,10 @@
 #endif
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/core/q8_head_rows.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/known_window_rows_binding.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/q8_weight_projection_organization.hpp"
 

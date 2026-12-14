@@ -34,6 +34,7 @@ struct Option {
     Kind kind = Kind::value;
     char join = 0;
     std::string_view conflicts = {};   // a CLI flag that sets the same settings another way; both -> error
+    std::string_view disabled_by = {}; // an explicit CLI "off" on this parent drops the file default
 };
 
 struct Expanded {

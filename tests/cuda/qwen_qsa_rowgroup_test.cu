@@ -34,9 +34,10 @@ namespace {
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
 }
-// Qwen policy and entry points frozen from qwen_qsa.cu at 302722588.
+// One-warp-per-row policy and entry points from qwen_qsa.cu at 302722588.
+// Match the compiled GQA geometry so --binding-exact also checks GQA8 pairs.
 struct FrozenRowgroup {
-    static constexpr unsigned D = qsa::kHeadDim, Heads = 12, Rows = 4, Cap = qsa::kMaxSelected;
+    static constexpr unsigned D = qsa::kHeadDim, Heads = qsa::kHeads / qsa::kKvHeads, Rows = 4, Cap = qsa::kMaxSelected;
     static constexpr float kScaleLog2 = 0.0625F * 1.44269504088896341F;
     const float* q_gate;
     std::uint64_t first_position;
@@ -165,7 +166,18 @@ int binding_exact() {
     ck(cudaMemcpy(new_workspace.data(), new_ws, workspace_bytes, cudaMemcpyDeviceToHost), "read new workspace");
     ck(cudaMemcpy(old_output.data(), old_out, out_count * sizeof(float), cudaMemcpyDeviceToHost), "read old output");
     ck(cudaMemcpy(new_output.data(), new_out, out_count * sizeof(float), cudaMemcpyDeviceToHost), "read new output");
-    const bool exact = old_workspace == new_workspace &&
+    bool valid_counts = true;
+    if constexpr (rg::RowPair<Layout>::supported) {
+        const auto plan = rg::carve<Layout>(new_workspace.data(), tiles);
+        strix::attn::rowgroup::PairOverlap overlap;
+        for (unsigned t = 0; t < tiles; ++t) {
+            if (plan.count[t] > kUnionCap) { valid_counts = false; break; }
+            overlap.observe(plan.mask + t * kUnionCap, plan.count[t]);
+        }
+        std::printf("QSA pair chunks both=%llu one=%llu fewer_mma=%d\n",
+            static_cast<unsigned long long>(overlap.both), static_cast<unsigned long long>(overlap.one), overlap.fewer_mma());
+    }
+    const bool exact = valid_counts && old_workspace == new_workspace &&
         std::memcmp(old_output.data(), new_output.data(), out_count * sizeof(float)) == 0 &&
         std::all_of(new_output.begin(), new_output.end(), [](float x) { return std::isfinite(x); });
     ck(cudaGraphExecDestroy(exec), "destroy exec");

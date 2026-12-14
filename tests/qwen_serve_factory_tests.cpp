@@ -215,7 +215,7 @@ void check_factory(const std::string& root) {
 // The front as the user runs it (`strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf ...`): the
 // expanded native argv resolves the registry drafter beside the model and keeps MTP on with --http-batch 8.
 // A header-only GGUF v3 (no tensors) declaring the drafter-target identity keys discovery reads.
-void write_target_gguf(const std::filesystem::path& path, std::uint32_t layers) {
+void write_target_gguf(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t hidden = 2560U) {
     std::ofstream f(path, std::ios::binary);
     const auto u32 = [&](std::uint32_t v) { f.write(reinterpret_cast<const char*>(&v), sizeof v); };
     const auto u64 = [&](std::uint64_t v) { f.write(reinterpret_cast<const char*>(&v), sizeof v); };
@@ -232,7 +232,7 @@ void write_target_gguf(const std::filesystem::path& path, std::uint32_t layers) 
     u32(layers);
     str("qwen4exp.embedding_length");
     u32(4);
-    u32(2560);
+    u32(hidden);
     const auto end = static_cast<std::uint64_t>(f.tellp());
     for (auto pad = (32U - end % 32U) % 32U; pad != 0; --pad) f.put(char{0});
 }
@@ -276,6 +276,30 @@ void check_discovered_drafter(const std::string& root) {
     expanded.clear();
     (void)invoke(start, factories, shell);
     CHECK(expanded.empty() || legacy_options(expanded).mtp.sidecar != sidecar.string());
+    // Exercise the documented Qwen4 startup through the shell, native family
+    // validation and drafter discovery. The sparse file stands in for the pin
+    // during deferred inspection only.
+    write_target_gguf(model, 40U, 2048U);
+    const auto& draft = strix::mtp_qwen4_draft_profile;
+    const auto pinned = dir / "MTP" / draft.logical_name;
+    { std::ofstream file(pinned, std::ios::binary); file << "x"; }
+    std::filesystem::resize_file(pinned, draft.sidecar_bytes);
+    const std::vector<std::string> startup{"strix-serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
+        "--backend", "hip", "--profile", "exact", "--asset", model.string(), "--moe-topk", "12",
+        "--moe-norm-scale", "eq4", "--port", "0", "--", "--prompt-ids", ids.string(), "--generate", "64",
+        "--http-batch", "4"};
+    expanded.clear();
+    const auto result = invoke(startup, factories, shell);
+    if (result.code != 0) throw std::runtime_error(result.error);
+    CHECK(!expanded.empty());
+    auto served = legacy_options(expanded);
+    cli::bind_moe_expansion(served, strix::ModelContract::qwen4_35b_a3b());
+    const auto config = qwen::inspect_http_options(served);
+    const auto* width = config.find("moe_expansion");
+    CHECK(served.http_serve && served.http_batch == 4U && served.mtp.enabled && served.mtp_native_bundle &&
+          served.mtp.sidecar == pinned.string() && served.mtp.window_expert_union && served.mtp.window_prefix &&
+          width && width->find("executed_k")->dump() == "12" && width->find("norm_scale")->as_string() == "eq4" &&
+          width->find("draft")->as_bool() && width->find("draft_top_k")->dump() == "8");
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }

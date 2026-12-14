@@ -8,7 +8,8 @@
 //  5. the filtered division (a4_codes_f: one reciprocal per step) gives a4_code_f's code for every value, bit for bit:
 //     exact half-integer quotients k + 1/2 and +-1..+-4 ulp around them (v and step), zero, subnormal, huge, infinite and
 //     NaN values and steps, the edges of the reciprocal range, random groups of 8 and a strided sweep of every FP32
-//     bit pattern; the crafted cases must include quotients where the unfiltered rint(v * (1 / step)) differs.
+//     bit pattern; the crafted cases must include quotients where the unfiltered rint(v * (1 / step)) differs. The same
+//     cases check the 16-level form a4_codes_f<-8> against a4_code_f(v, step, -8).
 #include "core/a4_tiles.hpp"
 
 #include <cfloat>
@@ -54,6 +55,11 @@ void filter_case(FilterStats& st, float v, float step) {
     im::a4_codes_f(v8, step, eight);
     bool same = one[0] == want;
     for (unsigned j = 0; j < 8U; ++j) same = same && eight[j] == im::a4_code_f(v8[j], step);
+    // The 16-level weight form (low clamp -8) against its unfiltered rule, on the same cases.
+    im::a4_codes_f<-8>(v1, step, one);
+    im::a4_codes_f<-8>(v8, step, eight);
+    same = same && one[0] == im::a4_code_f(v, step, -8);
+    for (unsigned j = 0; j < 8U; ++j) same = same && eight[j] == im::a4_code_f(v8[j], step, -8);
     ++st.cases;
     if (!same) {
         if (st.mismatches < 8U)

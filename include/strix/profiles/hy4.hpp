@@ -166,7 +166,7 @@ struct Regime {
     // whose prompt owner is the one-node window path (prompt_q8_f16), the same way on the CLI and the server.
     bool tensor_split = false;
     // Sequences that share this forward (the server's --slots; 1: the lone sequence of the CLI and the one-slot server).
-    // pf_mha's halo rows are one sequence's (Forward::configure_slots refuses it), so above one slot its FAST cell is
+    // Expanded prompt attention is qualified for a single slot. Above one slot its FAST cell is
     // declined here and the exact prompt attention runs; an explicit STRIX_HY4_PF_MHA=1 is refused by name.
     std::uint32_t slots = 1;
 };
@@ -410,7 +410,7 @@ struct Resolved {
     const auto tier = out->resolution.profile;
     if (regime.slots > 1U && out->resolution.find("pf_mha")->value == "1")
         throw std::invalid_argument("STRIX_HY4_PF_MHA=1 requires one slot: " + std::to_string(regime.slots) +
-                                    " slots share one forward and its halo rows are one sequence's (unset it or use "
+                                    " slots share one forward without multi-slot qualification (unset it or use "
                                     "STRIX_HY4_PF_MHA=0: the exact prompt attention runs)");
     const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
     if (prompt_f16 != "0" && prompt_f16 != "1")
@@ -449,8 +449,8 @@ struct Resolved {
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
         if (regime.slots > 1U && entry.lever->name == std::string_view("pf_mha")) {
-            entry.reason = "declined: " + std::to_string(regime.slots) + " slots share one forward and the expanded-MHA "
-                           "halo rows are one sequence's; the exact prompt attention runs";
+            entry.reason = "declined: " + std::to_string(regime.slots) + " slots share one forward and expanded MHA "
+                           "requires one slot. The exact prompt attention runs";
             continue;
         }
         std::string where;

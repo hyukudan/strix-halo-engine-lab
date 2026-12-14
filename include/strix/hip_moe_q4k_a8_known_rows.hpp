@@ -14,12 +14,12 @@ namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
 // (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16). The kernels take these
 // per-row tables by value.
-inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * 10U;
+inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * max_top_k;
 // Wide cohort unions (33..128 rows): the same kernels and batches (the expert weights still stream once
 // for every row of the union), the per-row tables as pointer columns in the union workspace
 // (q51_known_rows::ScratchLayout::tables, `rows` entries per column).
 inline constexpr unsigned max_cohort_union_rows = q51_known_rows::decode_max_rows,
-    max_cohort_assignments = max_cohort_union_rows * 10U;
+    max_cohort_assignments = max_cohort_union_rows * max_top_k;
 // Workspace table columns: the window prologue and gate/up/down rows [0, 16), the routed rows launcher [16, 32).
 enum RowTableColumn : unsigned {
     column_input = 0U, column_routes, column_route_weights, column_codes, column_deltas, column_sums, column_status,
@@ -49,7 +49,7 @@ inline constexpr std::string_view organization_identity =
 void preflight(const Request&, std::span<const Bindings>,
     const q51_known_rows::Workspace&, hipStream_t);
 // One bounded device CSR admission, then packed gate/up loads shared across
-// each <=R assignment tile. Both output chains retain the incumbent FP order.
+// each assignment tile (at most eight rows). Both output chains retain the incumbent FP order.
 // No quantization, clear, allocation, synchronization, SiLU or publication.
 // Every owner/descriptor and the explicit eager stream remain retained and
 // exclusively leased until quiescence, including after any enqueue exception.
@@ -196,6 +196,9 @@ void set_prefill_da16(int on);
 void set_prefill_da16_issue(int on);
 // MoE header reuse test hook: overrides STRIX_QPF2K_MOE_HDR (1 = gate/up header reuse kernel; -1 = environment).
 void set_prefill_hdr(int on);
+// Test hook for a same-header comparison. Suppression cannot enable the option.
+void suppress_prefill_scale_reuse(bool suppress);
+bool prefill_scale_reuse_ran(); // Last prefill on this host thread used the Q4_K DA16 scale cache.
 // Test hooks: STRIX_QPF2K_MOE_TIERS / STRIX_QPF2K_MOE_DOWN_LDS_EPI, default OFF;
 // -1 restores the environment. Enable tiers before reserve_prefill_pools so setup
 // reserves the lists; execution never allocates. Tune 82 splits; 80/88 are already narrow.
@@ -266,7 +269,9 @@ void reserve_prefill_pools(unsigned rows, unsigned image_width);
 // multiple of 8.
 // Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
 unsigned kquant_prompt_pass_rows();
-enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
+// Bf16ActivationDa16: packed BF16 SwiGLU rows converted once into the DA16 FP16 image, FP16 product down (a call without
+// the DA16 schedule runs F16Product).
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation, Bf16ActivationDa16 };
 // The three routed banks of a layer in a bound rot-lut pack (strix/hip_rot_lut_binding.hpp BoundMatrix; device
 // pointers): tiles of experts x outputs rows, one FP32 scale per row, eight level-table words per expert.
 struct RotLutPromptBank {

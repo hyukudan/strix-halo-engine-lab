@@ -24,7 +24,7 @@ existing queue and replay rules govern requests waiting for capacity.
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |
 | GLM-5.3 Flash HIP pair | Shared text cohort when G2 MTP admits lane speculation. `STRIX_GLM_SERVE_LANE_SPEC=0` selects the legacy policy, and `--cohort` or `STRIX_GLM_SERVE_COHORT=1` explicitly requests the text cohort. | Greedy verification and drafting use the shared pair contract. The recorded paired 1/2/4/8-client run matches lead token IDs at every width. |
 | DeepSeek V4.1 Flash HIP pair | Native route by default. Use `--serve-route cohort` on both ranks for the shared route. | READY adds shared burst-prefix checkpoints to the cohort binding. A host fixture verifies token IDs and block-aligned reuse. Set `STRIX_SERVE_BURST_PREFIX_ROWS=0` to disable burst reuse. End-to-end two-rank checks are pending. |
-| Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass with linear KV. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
+| Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass: the session prefill window with linear KV, the grouped prompt pass of one member with paged KV (64 rows where the engine admits EXACT wide windows; `STRIX_QWEN35_PAGED_PREFILL_WIDE=0` or `--prefill-rows 16` in the cohort CLI keeps the packed width). The paged wide window is covered by a host schedule test; its device identity and timing receipt against the 16-row window is pending. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
 | Qwen3.8-27B CUDA | Packed cohort with per-lane MTP when the assets and policy admit it. | READY moves slot bookkeeping and batched MTP proposals into the shared implementation. |
 | Qwen3.8-Flash-Next HIP | The existing batch runner remains the default. | READY exposes greedy HTTP cohort serving with `--serve-route cohort`. Use `--serve-route private` to select the default explicitly. The latest 1/2/4/8-client trial matched the incumbent and solo token IDs. At 2–8 clients the default had higher aggregate throughput. |
 | ERNIE 5.5 Flash Preview HIP pair | One resident lane. | Multi-lane serving is pending. |
@@ -307,6 +307,30 @@ admits multiple lanes. A cap of one uses single-lane speculation and cohort
 rounds at higher concurrency. Host coverage checks solo token identity. Native throughput
 for the new selector remains pending. The target still verifies and commits each
 lane independently.
+
+### Policy and sampled lanes in a shared round
+
+A lane with a selection policy (a JSON constraint, a penalty, a logit bias, logprobs or a thinking
+budget) decides every row on the host, so it takes no resident draft. In a wide round it holds one
+row as an anchor, as a sampled lane does, and the other lanes keep their drafted wide target. A
+policy that reads logits needs the wide score storage. A policy the backend runs inside its own
+forwards, a shaped fixed round and a round made only of such lanes keep the narrow plan. This is a
+schedule choice: the lane's rows are decided by the same policy on the same target rows.
+`STRIX_SERVE_WIDE_SELECTION_ANCHOR=0` restores the round that any selection lane makes narrow.
+EXACT builds no wide round, so the switch has no effect there.
+
+Sampled speculative windows on the resident decoder are admitted by
+`sampled_windows_admission` (`include/strix/serve/device_sampled_windows.hpp`). The startup line
+`strix-sampled-windows/v1` prints the mode and its reason.
+
+| Mode | When | Effect |
+|---|---|---|
+| `off` | EXACT; a backend whose one-row sampled turns use the host CDF (CUDA) with no switch set; `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=0`; `STRIX_SERVE_DEVICE_SAMPLING=0` | A sampled lane of a shared round holds one row and takes no draft. |
+| `coupled` | FAST or TURBO, no switch set, on a backend whose one-row sampled turns already use the device CDF (HIP) | Lanes with coupled acceptance draft, in the resident round where the backend admits it. Each row is decided as without a draft by the row kernels of the one-row turn, with the same uniforms, so a request keeps its sampled tokens. Rejection lanes keep one row. |
+| `all` | FAST or TURBO with `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=1` or `STRIX_SERVE_DEVICE_SAMPLING=1` | Rejection windows too. The realised stream of a seed differs from the one-row stream. On a host-CDF backend this also moves the CDF to the device ([boundaries](../../optimizations.md#device-sampling-boundaries)) and needs the FAST gate before it can be a default. |
+
+The `coupled` default is admitted from the shared arithmetic and host tests of the scheduler. Its
+device identity run (sampled ids with the window on and off) and its timing are still to be recorded.
 
 ## Qwen CLI cohort benchmark
 

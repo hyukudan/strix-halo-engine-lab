@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/hip_check.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"

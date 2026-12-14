@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 #include "strix/lowprec/capability.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <span>

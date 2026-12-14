@@ -62,9 +62,12 @@ component that runs it on HIP, and says what is specific to this model.
 
 ## Arithmetic class
 
-The device path is class **BASE**: a quantised-activation class (dense Linears and absorbed heads take Q8_0 weights
-times activations quantised to 8 bits; the routed experts run on the A8 kernels; device reduction orders). It is not
-bit-equal to the host reference. It is checked against the oracle by token ids (teacher-forced and greedy). The layer split changes no bit: the pair reproduces the one-node ids and last-position logits digest. The
+The device reference is **BASE**. In scalar decode and verification, the stock Q8_0 projections and absorbed
+heads read FP32 activations. Routed decode experts use A8. Batched prompt projections use their own arithmetic,
+including Q8_0 weights with A8 inputs. The optional FAST Q8_0 output head reads FP32 inputs on the last prompt
+row, scalar steps, verification rows and drafter calls that share the output projection. The CPU oracle check
+compares teacher-forced and greedy token IDs. Device reductions can differ from the host reference at the bit level.
+The layer split reproduces the one-node IDs and last-position logits digest. The
 prompt window width changes no bit either (1024- and 2048-row windows give the same digest), but a batched prompt is
 not bit-equal to the position-by-position prompt: in one measured case the greedy ids part after 68 generated tokens.
 
@@ -124,13 +127,16 @@ IU4 attention pack remains pending. Two whole-model workers can use the
 Two nodes (rank 0 holds the embedding and layers [0, K); rank 1 holds layers [K, 42) and the head; K defaults to 21):
 
 ```
-node A: strix-hy4-rank PART1.gguf PART2.gguf --rank 0 --peer NODE_B --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024
-node B: strix-hy4-rank PART1.gguf PART2.gguf --rank 1 --peer NODE_A --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024
+node A: strix-hy4-rank PART1.gguf PART2.gguf --rank 0 --pair-placement layers --peer NODE_B --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024
+node B: strix-hy4-rank PART1.gguf PART2.gguf --rank 1 --pair-placement layers --peer NODE_A --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024
 ```
 
 `--transport usb4auto|usb4gpu|tcp` picks the link (default `usb4auto`). `--cut K` moves the split. The pair needs a
 window width: `--prompt-rows R`, or a calibration `--window-costs ROWS:MS,...` (half-window milliseconds per width,
 measured on the deployment) from which it picks the width with the shortest pipeline wall.
+Keep `--pair-placement layers` for a fixed cut. Without a pin, the automatic planner can select tensor
+parallelism. With `--deploy FILE`, both execution and `--deploy-check` check the selected pair topology
+and context against the deployment inventory. A pair needs device facts for both ranks.
 
 Exact tensor-parallel decode (both nodes hold the whole pack and split every decode step):
 
@@ -149,7 +155,8 @@ replaces the measured trip).
 For a windowed TP prompt, `--prefill-route auto` selects the shared layer-stage ring
 when its cost rule admits it. `--prefill-route one` prefills independently on each rank.
 Both routes enter the same TP decode with each rank's cache and the drafter input in
-place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
+place. Expanded sliding attention reads the retained BF16 rows on the current owner and packs the
+latent once for both K and V. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
@@ -167,9 +174,11 @@ Pass the first shard of the declared GGUF split as `--asset PART1.gguf` and keep
 the other shard beside it.
 
 `strix-serve --model hy4_flash --asset PART1.gguf -- --ctx 4096 --slots 8` admits up to eight resident
-requests on one device. With more than one slot the FAST expanded-MHA prompt attention (`pf_mha`) is
-declined in the resolver, because its halo rows belong to one sequence: the exact prompt attention runs and
-the effective configuration states the reason; an explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
+requests on one device. A packed pass admits up to eight verification rows per slot. Q8 projections
+process a wider aggregate in windows while the slots keep one commit boundary. FAST expanded-MHA
+prompt attention (`pf_mha`) remains limited to one slot. With multiple slots the resolver selects exact
+prompt attention and reports the reason. An explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
+The single-slot serial route accepts seeded sampling. Logit transforms require a cohort route.
 
 On one node, DFly2 discovery and `--dfly FILE|beside|off` also apply with multiple slots.
 While one request is active the selector can use that slot's DFly2 arm. Each slot shares its own
@@ -191,14 +200,13 @@ The served layer pair reads the exact head in every tier; `--head-q8 1` is refus
 them by name.
 
 On a tensor pair, pass `--tp2 --rank 0|1 --transport usb4auto` on both ranks with the same tier word.
-It serves one slot with the exact speculative default of `strix-hy4-rank --tp-rank`: rank 0 drafts with the
-one-node next-token block (the `STRIX_HY4_TP_DRAFT=0` form of the CLI), DFly2 when its shard is found beside
-rank 0's pack, and lookup; both ranks run every verify pass and commit the same rows, so the emitted ids are the ids
-of plain greedy decode. The two ranks agree the decode route in the pair hello. Sampled requests decode one row per
-pass: the request's sampler binds rank 0's lane only (rank 0 decides each sampled id, which reaches rank 1 as a
-verify row) and ends with its prompt or its release, so a greedy request after a sampled one starts from the first
-maximum. The verify seeds are priced once at startup on both ranks (one plain tensor-parallel step and the
-agreed link measurement, as `--tp-rank` seeds them); no prompt runs a pricing step. Within two verify windows of the
+It serves one slot. Only rank 0 loads the next-token block for HTTP drafting (the `STRIX_HY4_TP_DRAFT=0`
+form of the CLI). Rank 0 can also use DFly2 when its shard is found beside the pack, and lookup.
+The two ranks agree on the decode route in the pair hello. Both run every verification pass and
+commit the same rows. Rank 0 retains the final prompt scores for requests that need them, including
+first-token logit transforms. The sampler and transforms are local to the request. The next greedy
+request starts from the first maximum. Both ranks price verification once at startup using two
+plain tensor-parallel probes and the agreed link measurement. Within two verify windows of the
 context end the lane verifies one row per pass (same ids). A rank 0 prefill failure aborts the pair link instead of
 leaving rank 1 in its gathers. `--no-mtp` or `STRIX_MTP=0` turn speculation off on every route; `STRIX_HY4_TP_SERVE_SPEC=0` (both ranks)
 restores the plain tensor lane alone. `--profile fast|turbo`, `--prompt-rows R` and `--head-q8 0|1` resolve the
@@ -308,9 +316,12 @@ table were controls for that build. The main results page has the later measurem
 | `strix-hy4-tokenizer-tests [PACK]` | no (optional first part, header only) | split rule; with the pack: vocabulary, special ids, whole-vocabulary texts |
 | `strix-hy4-chat-tests` | no | model card example, efforts, preserved reasoning, tools and response order, dialect, parser |
 | `strix-hy4-host-ref-tests [PACK]` | no (synthetic weights) | end-to-end synthetic run, determinism, window boundary, indexer fallback, router, Engram rows |
-| `strix-hy4-hip-plan-tests [PACK]` | no | stage table, cache plan, prompt windows, pair cut and window picker |
+| `strix-hy4-hip-plan-tests [PACK]` | no | stage table, cache plan, alternating window owners, prompt allocation, pair cut and window picker |
+| `strix-hy4-slot-engine-tests` | no | packed row widths, slot ordering, commit, discard and retry |
 | `strix-hy4-placement-tests` | no (byte table fixture) | layer placement over the pack's component bytes |
-| `hy4-serve` | no | serve options, effective configuration, admission |
+| `hy4-serve` | no | admission, effective configuration, seeded sampling, transformed first tokens and streaming |
+| `hy4-audit-host` | no | host resolver and execution contracts |
+| `hy4-long-gate` | no | synthetic capture validation and null movement (requires Python) |
 
 All of them run in the public host CI. `STRIX_HY4_GGUF` (CMake cache) passes the first pack file to the tests that
 accept it; only its header is read.

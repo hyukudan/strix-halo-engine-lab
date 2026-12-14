@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -122,17 +123,47 @@ void listing() {
     require(v[0].uuid == "00000000-0000-0003-0000-0000e20b8086", "uuid");
     require(v[1].arch == "xe2-lnl" && v[1].integrated, "integrated arch");
     require(v[1].memory_bytes == 16ULL << 30, "memory GiB");
-    bool refused = false;
-    try {
-        (void)device::parse_xpu_smi("Device ID,Device Name\nx,card\n");
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    require(refused, "bad index refused");
     require(device::parse_xpu_smi("").empty(), "empty listing");
     require(device::intel_arch_from_device_id(0xb080U) == "xe3-ptl", "ptl");
     require(device::intel_arch_from_device_id(0x56a0U).empty(), "Alchemist is not a target");
     require(device::level_zero_selector(1) == "level_zero:1", "selector");
+}
+
+void discovery() {
+    require(std::string_view(device::xpu_smi_discovery_command) == "xpu-smi discovery --dump 1,2,4,11,16,24",
+            "discovery must request physical memory and PCI device ID");
+    const std::string header = "Device ID, Device Name, SOC UUID, PCI BDF Address, Memory Physical Size, PCI Device ID\r\n";
+    const std::string first = "8,\"Arc, \"\"A\"\"\",abbc0000000000000000000000000000,03:00.0,12.5 GiB,0XE20B\n";
+    const auto visible = device::parse_xpu_smi(header + first);
+    require(visible.size() == 1 && visible[0].ordinal == 8 && visible[0].name == "Arc, \"A\"" &&
+            visible[0].uuid == "abbc0000-0000-0000-0000-000000000000" && visible[0].pci == "0000:03:00.0" &&
+            visible[0].memory_bytes == (25ULL << 29) && visible[0].arch == "xe2-bmg", "physical inventory");
+    const auto unknown = device::parse_xpu_smi(header + "0,Card,,04:00.0,128,56a0\n");
+    require(unknown.size() == 1 && unknown[0].arch.empty(), "unknown PCI family remains unknown");
+    require(device::intel_arch_from_device_id(0x1e20bU).empty(), "wide PCI IDs cannot alias Xe2");
+    const auto deny = [](const std::string& csv, std::string_view reason) {
+        try { (void)device::parse_xpu_smi(csv); }
+        catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find(reason) != std::string_view::npos, "inventory diagnostic");
+            return;
+        }
+        require(false, "bad inventory accepted");
+    };
+    deny("Device ID,Device Name,SOC UUID,GFX Firmware Version,PCI BDF Address,Memory Bus Width\n",
+         "incomplete inventory");
+    deny("Device ID,Device Name,PCI Device ID,Memory Physical Size\n", "incomplete inventory");
+    deny("Device ID,Device Name,UUID,PCI Device ID,Device ID,Memory Physical Size\n", "duplicate");
+    deny(header + "2,card,,03:00.0,100\n", "incomplete");
+    deny(header + "2,card,,,100,e20b\n", "missing UUID");
+    deny(header + "2,\"card,,03:00.0,100,e20b\n", "quote");
+    deny(header + "2,\"card\"junk,,03:00.0,100,e20b\n", "quoted data");
+    deny(header + "2,card,,03:00.0,,e20b\n", "missing memory");
+    deny(header + "2x,card,,03:00.0,100,e20b\n", "index");
+    for (const auto* id : {"", "0x", "0x1e20b", "E20Btail", "-1", "e20b.0", "1000000000000000000"})
+        deny(header + "0,card,,03:00.0,100," + id + "\n", "PCI device ID");
+    for (const auto* row : {"8,B,,04:00.0,1,e20b", "1,B,,0000:03:00.0,1,e20b",
+                            "1,B,ABBC0000-0000-0000-0000-000000000000,04:00.0,1,e20b"})
+        deny(header + first + row + "\n", "duplicate");
 }
 
 void dense_boundaries_and_bits() {
@@ -183,15 +214,19 @@ void dense_boundaries_and_bits() {
 
 void memory_boundaries() {
     const auto parse = [](const char* size) {
-        return device::parse_xpu_smi(std::string("Device ID,Device Name,Memory Physical Size\n0,card,") + size + "\n");
+        return device::parse_xpu_smi(std::string("Device ID,Device Name,PCI BDF,PCI Device ID,Memory Physical Size\n"
+                                                 "0,card,03:00.0,e20b,") + size + "\n");
     };
     for (const char* size : {"nan MiB", "inf MiB", "-inf GiB", "-1 MiB", "1e300 GiB", "1e309 MiB",
-                             "17179869184 GiB", "18014398509481984 KiB"}) {
+                             "17179869184 GiB", "18014398509481984 KiB", "1 MiBextra", "8 mbits", "1 Gib/s"}) {
         bool refused = false;
         try { (void)parse(size); } catch (const std::invalid_argument&) { refused = true; }
         require(refused, "nonfinite/overflow memory rejected");
     }
     require(parse("0 MiB")[0].memory_bytes == 0, "zero memory");
+    require(parse("2")[0].memory_bytes == 2097152 && parse("2 mIb")[0].memory_bytes == 2097152, "default MiB");
+    require(parse("2MB")[0].memory_bytes == 2000000 && parse("1.5 GB")[0].memory_bytes == 1500000000, "SI memory");
+    require(parse("1 kB")[0].memory_bytes == 1000 && parse("1 KiB")[0].memory_bytes == 1024, "kB and KiB");
     require(parse("0.00048828125 KiB")[0].memory_bytes == 1, "half byte rounds up");
     require(parse("18014398509481982 KiB")[0].memory_bytes == 0xfffffffffffff800ULL, "below 2^64 accepted");
 }
@@ -220,7 +255,7 @@ void linear_plan() {
     caps.device_usm = true;
     caps.subgroup = kSubgroup;
     const auto missing = intel::plan_linear(Status::unsupported, caps, draft, 1, kMatN, kMatK);
-    require(missing.path == LinearPath::refused && missing.reason == "no Level Zero GPU at ordinal 0", "no device");
+    require(missing.path == LinearPath::refused && missing.reason == "no eligible Intel Level Zero GPU", "no device");
     require(intel::plan_linear(Status::ok, caps, draft, 1, kMatN, kMatK).path == LinearPath::reference,
             "architecture and subgroup alone cannot admit joint matrix");
     caps.xmx = true;
@@ -254,7 +289,7 @@ void linear_plan() {
 void reference_admission() {
     using intel::Status;
     intel::Capabilities caps;
-    require(intel::reference_refusal(Status::unsupported, caps) == "no Level Zero GPU at ordinal 0", "no device reason");
+    require(intel::reference_refusal(Status::unsupported, caps) == "no eligible Intel Level Zero GPU", "no device reason");
     require(intel::reference_refusal(Status::device_error, caps) == "failed to open the Level Zero GPU queue", "open failure reason");
     require(!intel::reference_refusal(Status::ok, caps).empty(), "unknown architecture refused");
     caps.arch = "xe2-bmg";
@@ -300,6 +335,13 @@ void reference_admission() {
     catch (const std::overflow_error&) { rejected = true; }
     require(rejected, "context extent overflow refused");
 }
+
+void reference_options(bool enabled) {
+    const auto options = intel::reference_options();
+    require(options.batch_submissions == enabled && options.reuse_scratch == enabled &&
+            options.print_stats == enabled && options.gather_image_limit == (enabled ? 65536U : 0U),
+            "Intel reference schedule overrides");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -312,7 +354,10 @@ int main(int argc, char** argv) {
         const std::string name = argc == 2 ? argv[1] : "";
         if (name == "dense") dense_boundaries_and_bits();
         else if (name == "memory") memory_boundaries();
+        else if (name == "discovery") discovery();
         else if (name == "reference") reference_admission();
+        else if (name == "schedule-on") reference_options(true);
+        else if (name == "schedule-off") reference_options(false);
         else if (name == "linear-plan") linear_plan();
         else {
             require(name.empty(), "unknown test name");

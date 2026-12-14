@@ -1,6 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include <cstdlib>
 #include <hip/hip_fp16.h>
@@ -65,15 +66,17 @@ template<bool Q4>
 __device__ __forceinline__ float dot8(const unsigned char* row,unsigned feature,const float* x,float sum) {
     if constexpr(Q4) return q4_dot8(row,feature,x,sum); else return q8_dot8(row,feature,x,sum);
 }
-template<class S,bool Q4>
+template<class S,bool Q4,int Rank=-1>
 __device__ __forceinline__ void mtp_fast_gate_up_body(const HipMtpFastMoeViews& v) {
     // Stage gate (rows: v is views[blockIdx.z], so each token block exits on its own cut word). A cut launch
     // exits before the route check: it neither reads nor sets the status word.
     if(mtp_stage_halted(v.halt)) return;
     constexpr unsigned hidden=S::hidden,inter=S::inter,experts=S::experts,slots=S::slots,routed=S::routed;
     constexpr unsigned gate_row_bytes=S::template gate_row_bytes<Q4>;
-    const unsigned slot=blockIdx.y,wave=threadIdx.x/32U,lane=threadIdx.x%32U,row=blockIdx.x*waves+wave;
-    if(!slot && !blockIdx.x && threadIdx.x<routed &&
+    unsigned slot=blockIdx.y;
+    if constexpr(Rank>=0) slot=spec::mtp_draft_slot(routed,static_cast<unsigned>(Rank),slot);
+    const unsigned wave=threadIdx.x/32U,lane=threadIdx.x%32U,row=blockIdx.x*waves+wave;
+    if(!blockIdx.y && !blockIdx.x && threadIdx.x<routed &&
        (v.routes[threadIdx.x]>=experts || !isfinite(v.route_weights[threadIdx.x]))) atomicOr(v.status,1U);
     if(*v.status) return;
     float x[8*hidden/256U];
@@ -110,8 +113,8 @@ __device__ __forceinline__ void mtp_fast_gate_up_body(const HipMtpFastMoeViews& 
     gs=wave_sum(gs);us=wave_sum(us);
     if(!lane) v.workspace[slot*inter+row]=(gs/(1.0F+expf(-gs)))*us;
 }
-template<class S,bool Q4>
-__global__ __launch_bounds__(256) void mtp_fast_gate_up(HipMtpFastMoeViews v) {mtp_fast_gate_up_body<S,Q4>(v);}
+template<class S,bool Q4,int Rank=-1>
+__global__ __launch_bounds__(256) void mtp_fast_gate_up(HipMtpFastMoeViews v) {mtp_fast_gate_up_body<S,Q4,Rank>(v);}
 // Draft batch: token z runs the one-token kernel's blocks on its own views (same body, same bits).
 template<class S,bool Q4>
 __global__ __launch_bounds__(256) void mtp_fast_gate_up_rows(HipMtpFastMoeRows v) {mtp_fast_gate_up_body<S,Q4>(v.views[blockIdx.z]);}
@@ -324,16 +327,19 @@ const void* hip_mtp_draft_q4_one_token(const void* q8) noexcept {
     return hip_mtp_draft_q4(q8);
 }
 void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* q8,std::uint32_t width,
-    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order,const std::uint32_t* halt) {
+    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order,const std::uint32_t* halt,std::uint32_t first_row) {
     if(!input || !q8 || !output || !stream || !rows || !width || width%32U ||
        reinterpret_cast<std::uintptr_t>(input)%(input_bf16?16U:4U) || reinterpret_cast<std::uintptr_t>(q8)%2U)
         throw std::invalid_argument("MTP draft Q8 GEMV views are invalid");
     const auto s=static_cast<hipStream_t>(stream);const dim3 grid((rows+waves-1U)/waves);
+    // Resolve the registered copy on the full bank before taking a row offset.
+    const auto first_block=std::size_t{first_row}*(width/32U);
     const auto start=[&](auto kernel,const unsigned char* w) {
         if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output,halt);
         else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output,halt);
     };
     if(const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4_one_token(q8))) {
+        q4+=first_block*block_bytes<true>;
         if(input_bf16 && output_bf16) start(mtp_draft_q8_gemv<true,true,true>,q4);
         else if(input_bf16) start(mtp_draft_q8_gemv<true,false,true>,q4);
         else if(output_bf16) start(mtp_draft_q8_gemv<false,true,true>,q4);
@@ -341,7 +347,7 @@ void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* 
         hip_check(hipGetLastError(),"MTP draft Q4 GEMV launch");
         return;
     }
-    const auto* w=static_cast<const unsigned char*>(q8);
+    const auto* w=static_cast<const unsigned char*>(q8)+first_block*block_bytes<false>;
     if(input_bf16 && output_bf16) start(mtp_draft_q8_gemv<true,true>,w);
     else if(input_bf16) start(mtp_draft_q8_gemv<true,false>,w);
     else if(output_bf16) start(mtp_draft_q8_gemv<false,true>,w);
@@ -397,27 +403,40 @@ constexpr bool same_geometry(const HipMtpFfnGeometry& a,const HipMtpFfnGeometry&
 constexpr bool is_flash_next(const HipMtpFfnGeometry& g) noexcept {return same_geometry(g,FlashNextMoe::geometry);}
 static_assert(hip_mtp_fast_moe_geometry_supported(FlashNextMoe::geometry) && hip_mtp_fast_moe_geometry_supported(Qwen4Moe::geometry));
 static_assert(hip_mtp_fast_moe_workspace_floats_for(Qwen4Moe::geometry)==Qwen4Moe::slots*Qwen4Moe::inter+1U);
-template<class S> void launch_fast_moe(const HipMtpFastMoeViews& v,void* stream) {
-    constexpr unsigned hidden=S::hidden,inter=S::inter,slots=S::slots;
+template<class S,bool Q4>
+void launch_moe_projections(HipMtpFastMoeViews v,hipStream_t stream,spec::MtpSelectorExchange* pair) {
+    static_assert(S::routed%2U==0U && S::hidden%64U==0U);
+    const auto slice=pair ? spec::draft_slice(S::hidden,pair->rank()) : spec::DraftSlice{0U,S::hidden};
+    const dim3 grid((S::inter+waves)/waves,pair ? S::routed/2U+1U : S::slots);
+    if(!pair) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,Q4>),grid,dim3(256),0,stream,v);
+    else if(pair->rank()) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,Q4,1>),grid,dim3(256),0,stream,v);
+    else hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,Q4,0>),grid,dim3(256),0,stream,v);
+    hip_check(hipGetLastError(),"MTP fast gate/up launch");
+    auto* output=v.output;
+    if(pair) {
+        pair->gather({spec::DraftPlane::split(v.workspace,S::routed*S::inter)},stream);
+        // Keep the full expert stride and the original slot accumulation order.
+        const auto offset=std::size_t{slice.first}*S::template down_row_bytes<Q4>;
+        v.down=static_cast<const unsigned char*>(v.down)+offset;
+        v.shared_down=static_cast<const unsigned char*>(v.shared_down)+offset;
+        v.output+=slice.first;
+    }
+    const unsigned n=Q4 ? fast_down_waves() : waves;
+    if(n==32U) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,Q4,32U>),dim3(slice.count/32U),dim3(1024),0,stream,v);
+    else if(n==16U) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,Q4,16U>),dim3(slice.count/16U),dim3(512),0,stream,v);
+    else hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,Q4>),dim3(slice.count/waves),dim3(256),0,stream,v);
+    hip_check(hipGetLastError(),"MTP fast down launch");
+    if(pair) pair->gather({spec::DraftPlane::split(output,S::hidden)},stream);
+}
+template<class S> void launch_fast_moe(const HipMtpFastMoeViews& v,void* stream,spec::MtpSelectorExchange* pair) {
     const auto s=static_cast<hipStream_t>(stream);
     auto q4=v;
     q4.gate=hip_mtp_draft_q4_one_token(v.gate);q4.up=hip_mtp_draft_q4_one_token(v.up);q4.down=hip_mtp_draft_q4_one_token(v.down);
     q4.shared_gate=hip_mtp_draft_q4_one_token(v.shared_gate);q4.shared_up=hip_mtp_draft_q4_one_token(v.shared_up);
     q4.shared_down=hip_mtp_draft_q4_one_token(v.shared_down);
-    if(q4.gate && q4.up && q4.down && q4.shared_gate && q4.shared_up && q4.shared_down) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,true>),dim3((inter+waves)/waves,slots),dim3(256),0,s,q4);
-        hip_check(hipGetLastError(),"MTP fast Q4 gate/up launch");
-        const unsigned down_waves=fast_down_waves();
-        if(down_waves==32U) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,true,32U>),dim3(hidden/32U),dim3(1024),0,s,q4);
-        else if(down_waves==16U) hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,true,16U>),dim3(hidden/16U),dim3(512),0,s,q4);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,true>),dim3(hidden/waves),dim3(256),0,s,q4);
-        hip_check(hipGetLastError(),"MTP fast Q4 down launch");
-        return;
-    }
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_gate_up<S,false>),dim3((inter+waves)/waves,slots),dim3(256),0,s,v);
-    hip_check(hipGetLastError(),"MTP fast gate/up launch");
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_fast_down<S,false>),dim3(hidden/waves),dim3(256),0,s,v);
-    hip_check(hipGetLastError(),"MTP fast down launch");
+    if(q4.gate && q4.up && q4.down && q4.shared_gate && q4.shared_up && q4.shared_down)
+        launch_moe_projections<S,true>(q4,s,pair);
+    else launch_moe_projections<S,false>(v,s,pair);
 }
 } // namespace
 void launch_hip_mtp_fast_moe_rows(std::span<const HipMtpFastMoeViews> views,void* stream) {
@@ -452,12 +471,12 @@ void launch_hip_mtp_fast_moe_rows(std::span<const HipMtpFastMoeViews> views,void
     };
     if(is_flash_next(geometry)) launch.template operator()<FlashNextMoe>(); else launch.template operator()<Qwen4Moe>();
 }
-void launch_hip_mtp_fast_moe(const HipMtpFastMoeViews& v,void* stream) {
+void launch_hip_mtp_fast_moe(const HipMtpFastMoeViews& v,void* stream,spec::MtpSelectorExchange* pair) {
     if(!v.input || !v.routes || !v.route_weights || !v.gate || !v.up || !v.down || !v.shared_gate || !v.shared_up ||
        !v.shared_down || !v.shared_scalar || !v.workspace || !v.output || !v.status || !stream ||
        reinterpret_cast<std::uintptr_t>(v.input)%16U)
         throw std::invalid_argument("MTP fast MoE views are incomplete or misaligned");
     if(!hip_mtp_fast_moe_geometry_supported(v.geometry)) throw std::invalid_argument("MTP fast MoE geometry is not compiled");
-    if(is_flash_next(v.geometry)) launch_fast_moe<FlashNextMoe>(v,stream); else launch_fast_moe<Qwen4Moe>(v,stream);
+    if(is_flash_next(v.geometry)) launch_fast_moe<FlashNextMoe>(v,stream,pair); else launch_fast_moe<Qwen4Moe>(v,stream,pair);
 }
 } // namespace strix

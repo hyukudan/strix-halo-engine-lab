@@ -12,13 +12,14 @@
 
 namespace strix::serve {
 
-// The end-thinking token a thinking budget forces: "</think>" as one control (or user-defined) token that is not a
+// The end-thinking marker a thinking budget forces as one control (or user-defined) token that is not a
 // stop token. One predicate for the API's policy check and for every engine that advertises thinking budgets
 // (`Tokenizer`: BpeTokenizer or the API's tokenizer view: find / vocab_size / token_bytes / type).
 template <class Tokenizer>
-[[nodiscard]] bool thinking_closure_usable(const Tokenizer& tokenizer, std::span<const std::uint32_t> stops) {
-    const auto id = tokenizer.find("</think>");
-    return id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == "</think>" &&
+[[nodiscard]] bool thinking_closure_usable(const Tokenizer& tokenizer, std::span<const std::uint32_t> stops,
+                                            std::string_view marker = "</think>") {
+    const auto id = tokenizer.find(marker);
+    return id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == marker &&
         (tokenizer.type(id) == BpeTokenizer::TokenType::control || tokenizer.type(id) == BpeTokenizer::TokenType::user_defined) &&
         std::find(stops.begin(), stops.end(), id) == stops.end();
 }

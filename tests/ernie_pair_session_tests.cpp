@@ -5,6 +5,7 @@
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/pair/lane_overlap.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <thread>
 #include <tuple>
@@ -96,16 +98,16 @@ struct LeadDevice {
     void rewind(unsigned position) { rewinds.push_back(position); }
     void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
     std::shared_ptr<strix::pair::PipeStaging> make_staging(std::size_t) { return nullptr; }
-    Layers stage_ops(unsigned) {
+    Layers stage_ops(unsigned, unsigned base = 0U) {
         Layers ops;
         ops.row_bytes = kFakeRowBytes;
-        ops.forward = [this](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
+        ops.forward = [this, base](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
             check(!head, "rank 0 never runs the head");
-            window_starts.push_back(w.start);
+            window_starts.push_back(base + w.start);
             window_rows.assign(std::size_t{w.rows} * 2U, 0.0F);
             for (unsigned r = 0; r < w.rows; ++r) {
                 window_rows[std::size_t{r} * 2U] = static_cast<float>(ids[r]);
-                window_rows[std::size_t{r} * 2U + 1U] = static_cast<float>(w.start + r);
+                window_rows[std::size_t{r} * 2U + 1U] = static_cast<float>(base + w.start + r);
             }
         };
         ops.seam = [this](strix::pair::PipeFrame& f, bool save, std::size_t bytes) {
@@ -186,16 +188,18 @@ struct FollowDevice {
         logits[best] = 10.0F;
         logits[(best + 1U) % kVocab] = 9.0F;  // the runner-up the sampled test picks
     }
-    Layers stage_ops(unsigned) {
+    Layers stage_ops(unsigned, unsigned base = 0U) {
         Layers ops;
         ops.row_bytes = kFakeRowBytes;
-        ops.forward = [this](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
-            positions.push_back(w.start);
+        ops.forward = [this, base](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
+            positions.push_back(base + w.start);
             prompt_seen.insert(prompt_seen.end(), ids.begin(), ids.end());
             check(in_rows.size() == std::size_t{w.rows} * 2U, "the window's rows were loaded before the forward");
+            check(!period || state.size() == base + w.start, "a prompt window starts at the lane's frontier");
             for (unsigned r = 0; r < w.rows; ++r)
                 check(in_rows[std::size_t{r} * 2U] == static_cast<float>(ids[r]) &&
-                      in_rows[std::size_t{r} * 2U + 1U] == static_cast<float>(w.start + r), "seam row = token and position");
+                      in_rows[std::size_t{r} * 2U + 1U] == static_cast<float>(base + w.start + r),
+                      "seam row = token and position");
             if (head) {
                 ++heads;
                 const auto last = std::size_t{w.rows - 1U} * 2U;
@@ -281,13 +285,18 @@ struct Pair {
     std::uint64_t served = 0;
     std::exception_ptr peer_error;
     explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U, bool grouped = false,
-                  std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false)
-        : lead(a, b, verified), follower(b, a, verified), follow_device(period), thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts)] {
+                  std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false,
+                  pr::FollowerDraftLanes draft_lanes = {}, bool resume = false)
+        : lead(a, b, verified), follower(b, a, verified), follow_device(period),
+          thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts),
+                  lanes = std::move(draft_lanes), resume] {
               try {
                   if (slots) {
-                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty());
+                      const bool together = static_cast<bool>(lanes);
+                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty(), 0U, together,
+                                       resume);
                       served = pr::follow_cohort(follow_device, follower, slots, draft, pr::kContextLimit,
-                                                 grouped, !each.empty(), each);
+                                                 grouped, !each.empty(), each, lanes, resume);
                   } else {
                       served = pr::follow(follow_device, follower, draft);
                   }
@@ -620,6 +629,201 @@ void round_offer_budget() {
     }
 }
 
+template <class Refusal, class Lead, class Follow>
+bool pair_refuses(Lead lead, Follow follow);
+
+// draft_lanes on the lead's binding: with a slot that drafts its lanes together, PairDraft::propose_round offers every lane
+// the ids of the lane-by-lane round (same rotation, same depths), calls the slot once per round with two or more drafting
+// lanes, and counts one launch of the draft_lanes route per such round (no capture, no replay); a lone drafting lane keeps
+// its own chain call and counts nothing.
+void round_offer_lanes() {
+    struct Slots {
+        bool together = false;
+        std::uint32_t lone = 0U, rounds = 0U;
+        std::vector<std::uint32_t> widths;
+        bool model_ready(std::uint32_t) const { return true; }
+        void propose(std::uint32_t lane, std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& ids) {
+            ++lone;
+            ids.resize(depth);
+            for (std::uint32_t d = 0; d < depth; ++d) ids[d] = lane * 1000U + anchor * 10U + d;
+        }
+        [[nodiscard]] bool lanes_draft() const { return together; }
+        void propose_lanes(std::span<const pr::LaneProposal> lanes) {
+            ++rounds;
+            widths.push_back(static_cast<std::uint32_t>(lanes.size()));
+            for (const auto& lane : lanes) {
+                lane.out->resize(lane.depth);
+                for (std::uint32_t d = 0; d < lane.depth; ++d) (*lane.out)[d] = lane.lane * 1000U + lane.anchor * 10U + d;
+            }
+        }
+    };
+    namespace ex = strix::exec;
+    for (const auto concurrency : {1U, 2U, 4U, 8U}) {
+        const auto budget = pr::serve_verify_rows(concurrency) - concurrency;
+        Slots solo, joint;
+        joint.together = true;
+        pr::PairDraft<Slots> one(solo, strix::ernie::dspark_declaration.id, concurrency, budget);
+        pr::PairDraft<Slots> many(joint, strix::ernie::dspark_declaration.id, concurrency, budget);
+        check(!one.lanes_draft() && many.lanes_draft(), "lanes_draft follows the slot");
+        ex::RouteCounters counters;
+        std::uint64_t multi = 0;
+        for (std::uint32_t round = 0; round < 6U; ++round) {
+            std::vector<strix::serve::CohortProposal> lanes;
+            for (std::uint32_t lane = 0; lane < concurrency; ++lane)
+                lanes.push_back({.lane = lane, .room = 1U + (lane + round) % 7U, .position = 40U + lane,
+                                 .pending = 3U + lane + round});
+            if (concurrency > 2U) lanes[1].room = 0U;  // a lane without room drafts in neither form
+            {
+                const ex::RouteCounterScope count(&counters);
+                one.propose_round(lanes);
+                const auto before = joint.rounds;
+                many.propose_round(lanes);
+                multi += joint.rounds - before;
+            }
+            for (std::uint32_t lane = 0; lane < concurrency; ++lane) {
+                std::vector<std::uint32_t> a, b;
+                std::vector<double> pa, pb;
+                one.propose(lane, 7U, a, pa);
+                many.propose(lane, 7U, b, pb);
+                check(a == b, "draft_lanes offers the lane-by-lane ids at C" + std::to_string(concurrency));
+            }
+        }
+        const auto& lane_route = counters.graphs[static_cast<std::size_t>(ex::GraphRoute::draft_lanes)];
+        check(many.lane_rounds() == multi && one.lane_rounds() == 0U, "lane rounds count the multi-lane passes");
+        check(lane_route.launches == multi && lane_route.captures == 0U && lane_route.replays == 0U,
+              "draft_lanes route: one launch per multi-lane pass, no capture or replay");
+        check(std::ranges::all_of(joint.widths, [](std::uint32_t w) { return w >= 2U; }), "a multi-lane pass has two lanes");
+        if (concurrency == 1U) check(multi == 0U && joint.lone == 6U, "C1 keeps the one-lane chain call");
+        else check(multi == 6U, "every round at C" + std::to_string(concurrency) + " drafts its lanes together");
+    }
+}
+
+// The propose_round wire (draft_lanes negotiated on both ranks): one message carries the proposals of a round's lanes
+// and the follower's lane hook sees exactly the lane, embedding rows (the noise row on the lane's first proposal only),
+// anchor and position each WindowOp::propose would have handed that lane's hook, with the same ids back.
+void propose_round_wire() {
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    constexpr std::uint32_t period = 113U;
+    const auto hidden = static_cast<std::size_t>(strix::ernie::draft_data::dims::hidden);
+    struct Seen {
+        std::uint32_t lane, anchor, position;
+        std::size_t floats;
+        float row, noise;
+        bool operator==(const Seen&) const = default;
+    };
+    const auto fake = [hidden](std::vector<Seen>& seen, std::uint32_t lane, std::span<const float> embedding,
+                               std::uint32_t anchor, std::uint32_t position, std::span<std::uint32_t> ids) {
+        const float noise = embedding.size() > hidden ? embedding[hidden] : -1.0F;
+        seen.push_back({lane, anchor, position, embedding.size(), embedding[0], noise});
+        for (std::size_t d = 0; d < ids.size(); ++d)
+            ids[d] = static_cast<std::uint32_t>((anchor * 13U + position * 7U + lane + d + (noise >= 0.0F ? 500U : 0U)) %
+                                                period);
+    };
+    for (const auto width : {2U, 4U, 8U}) {
+        const auto run = [&](bool together, std::vector<Seen>& seen, std::uint32_t& hook_calls) {
+            std::vector<pr::FollowerDraft> drafts(width);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                drafts[lane].start = [](std::uint32_t prompt) { return prompt != 0U; };
+                drafts[lane].keep = [](std::uint32_t, std::uint32_t) {};
+                drafts[lane].propose = [&, lane](std::span<const float> e, std::uint32_t anchor, std::uint32_t position,
+                                                 std::span<std::uint32_t> ids) { fake(seen, lane, e, anchor, position, ids); };
+            }
+            pr::FollowerDraftLanes hook;
+            if (together)
+                hook = [&](std::span<const pr::DraftLane> lanes) {
+                    ++hook_calls;
+                    for (const auto& lane : lanes) fake(seen, lane.lane, lane.embedding, lane.anchor, lane.position, lane.ids);
+                };
+            Pair pair({}, period, width, true, std::move(drafts), false, hook);
+            pr::agree_cohort(pair.lead, 0U, width, pr::kContextLimit, true, true, 0U, together);
+            std::vector<pr::LeadRequest> requests(width);
+            std::vector<std::optional<Slot>> slots(width);
+            std::vector<std::uint32_t> first(width);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                requests[lane].chat = lane;
+                requests[lane].max_tokens = 40U;
+                slots[lane].emplace(pair.lead_device, pair.lead, requests[lane], true, lane);
+                const std::vector<std::uint32_t> prompt(2U + lane % 3U, 11U + lane);
+                first[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
+            }
+            std::vector<std::vector<std::uint32_t>> out;
+            for (std::uint32_t round = 0; round < 3U; ++round) {
+                std::vector<pr::ProposeLane> wire;
+                std::vector<float> embeddings;
+                std::vector<std::uint32_t> depths;
+                for (std::uint32_t lane = round % 2U; lane < width; ++lane) {  // round 1 leaves lane 0 out
+                    depths.push_back(1U + (lane + round) % 7U);
+                    if (together) wire.push_back(slots[lane]->stage_proposal(first[lane] + round, depths.back(), embeddings));
+                    else slots[lane]->propose(first[lane] + round, depths.back(), out.emplace_back());
+                }
+                if (together) {
+                    std::vector<std::uint32_t> ids(std::accumulate(depths.begin(), depths.end(), std::size_t{0}));
+                    pr::lead_propose_round(pair.lead, wire, embeddings, ids);
+                    std::size_t at = 0;
+                    for (const auto depth : depths) {
+                        out.emplace_back(ids.begin() + static_cast<std::ptrdiff_t>(at),
+                                         ids.begin() + static_cast<std::ptrdiff_t>(at + depth));
+                        at += depth;
+                    }
+                }
+            }
+            for (std::uint32_t lane = 0; lane < width; ++lane) slots[lane]->release_slot(lane);
+            pair.finish(true);
+            return out;
+        };
+        std::vector<Seen> seen_one, seen_many;
+        std::uint32_t calls_one = 0, calls_many = 0;
+        const auto one = run(false, seen_one, calls_one);
+        const auto many = run(true, seen_many, calls_many);
+        check(one == many, "propose_round returns the WindowOp::propose ids at width " + std::to_string(width));
+        check(seen_one == seen_many, "the lane hook sees each lane's WindowOp::propose inputs");
+        check(calls_one == 0U && calls_many == 3U, "one hook call per propose_round");
+        check(static_cast<std::size_t>(std::ranges::count_if(seen_many, [&](const Seen& s) { return s.floats == 2U * hidden; })) ==
+                  width,
+              "the noise row travels once per lane");
+    }
+    // The hello carries draft_lanes: a pair with it on one rank only refuses before any request.
+    check(pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, 4U, pr::kContextLimit, true, true, 0U, true); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, 4U, pr::kContextLimit, true, true, 0U, false); }),
+          "both ranks refuse draft_lanes on one rank only");
+    check(!pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, 4U, pr::kContextLimit, true, true, 0U, true); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, 4U, pr::kContextLimit, true, true, 0U, true); }),
+          "draft_lanes on both ranks agrees");
+    // A propose_round that does not match the lane's state (no noise row on its first proposal) is refused by rank 1.
+    {
+        std::vector<pr::FollowerDraft> drafts(2U);
+        std::vector<Seen> seen;
+        for (std::uint32_t lane = 0; lane < 2U; ++lane) {
+            drafts[lane].start = [](std::uint32_t prompt) { return prompt != 0U; };
+            drafts[lane].keep = [](std::uint32_t, std::uint32_t) {};
+            drafts[lane].propose = [&, lane](std::span<const float> e, std::uint32_t anchor, std::uint32_t position,
+                                             std::span<std::uint32_t> ids) { fake(seen, lane, e, anchor, position, ids); };
+        }
+        std::uint32_t calls = 0;
+        Pair pair({}, period, 2U, true, std::move(drafts), false, [&](std::span<const pr::DraftLane>) { ++calls; });
+        pr::agree_cohort(pair.lead, 0U, 2U, pr::kContextLimit, true, true, 0U, true);
+        pr::LeadRequest request;
+        request.max_tokens = 8U;
+        Slot slot(pair.lead_device, pair.lead, request, true, 0U);
+        const std::vector<std::uint32_t> prompt{11U, 12U};
+        const auto anchor = slot.prefill_slot_first(0U, prompt, true);
+        const std::array<pr::ProposeLane, 1> wire{{{0U, 2U, anchor, 0U}}};
+        const std::vector<float> row(hidden, 1.0F);
+        std::vector<std::uint32_t> ids(2U);
+        bool refused = false;
+        try {
+            pr::lead_propose_round(pair.lead, wire, row, ids);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        pair.thread.join();
+        check(refused && pair.peer_error && calls == 0U, "rank 1 refuses a propose_round without the lane's noise row");
+        pair.peer_error = nullptr;
+    }
+}
+
 void grouped_verify_identity() {
     using Slot = pr::PairSlot<LeadDevice, MemLink>;
     constexpr std::uint32_t period = 113U;
@@ -702,6 +906,191 @@ void grouped_verify_identity() {
         }
         check(pair.lead_device.grouped_calls == width && pair.follow_device.grouped_calls == width,
               "each grouped verify used one target pass per rank");
+    }
+}
+
+// ---- prefix reuse of the layer pair (CohortOp::resume) ---------------------------------------------------------------
+std::string peer_message(const std::exception_ptr& error) {
+    if (!error) return {};
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+// The certified prefix rule shared by one node and the pair: common prefix, the last prompt row left to the prefill,
+// cut to the compressor group.
+void retained_prefix_rule() {
+    const auto k = pr::kPoolRows;
+    std::vector<std::uint32_t> retained(3U * k + 5U);
+    for (std::size_t i = 0; i < retained.size(); ++i) retained[i] = static_cast<std::uint32_t>(i * 7U + 1U);
+    auto prompt = retained;
+    prompt.push_back(9U);
+    check(pr::retained_prefix_rows(retained, prompt) == 3U * k, "a longer prompt keeps the aligned retained rows");
+    check(pr::retained_prefix_rows(retained, std::span(prompt).first(3U * k)) == 2U * k,
+          "the last prompt row is always prefilled (an exact group boundary drops one group)");
+    check(pr::retained_prefix_rows(retained, std::span(prompt).first(3U * k + 1U)) == 3U * k,
+          "a prompt one row past a group keeps the whole group");
+    prompt[k + 3U] ^= 1U;
+    check(pr::retained_prefix_rows(retained, prompt) == k, "a divergent row cuts to the group below it");
+    prompt[2U] ^= 1U;
+    check(pr::retained_prefix_rows(retained, prompt) == 0U, "a divergence in the first group keeps nothing");
+    check(pr::retained_prefix_rows({}, prompt) == 0U && pr::retained_prefix_rows(retained, {}) == 0U,
+          "an empty record or prompt keeps nothing");
+    // A drafting lane leaves the drafter's window (the last kDraftWindowRows prompt rows) to the suffix.
+    const auto w = pr::kDraftWindowRows;
+    check(pr::draft_preserving_rows(3U * k, 3U * k + w + 1U) == 3U * k, "a suffix longer than the draft window keeps all");
+    check(pr::draft_preserving_rows(3U * k, 3U * k + 5U) == (3U * k + 5U - w) / k * k,
+          "a short suffix gives back the groups the draft window needs");
+    check(pr::draft_preserving_rows(3U * k, w) == 0U, "a prompt within the draft window keeps nothing");
+    for (std::uint64_t rows = 1U; rows < 6U * k; rows += 7U) {
+        const auto kept = pr::draft_preserving_rows(4U * k, rows);
+        check(kept % k == 0U && kept <= 4U * k && (kept == 0U || rows - kept >= w), "draft-preserving rows stay aligned");
+    }
+}
+
+// Lane 1 serves a prompt and a reply, then the next turn (the prompt, the reply and new rows) resumes on both ranks at the
+// aligned retained prefix: only the suffix crosses the link and runs the pipeline, the follower rewinds instead of
+// resetting, its lane history equals the cold history of the new prompt, and the ids are the cold ids.
+void pair_prefix_resume() {
+    constexpr std::uint32_t lanes = 2U, period = 31U, lane = 1U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    Pair p({}, period, lanes, false, {}, false, {}, true);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, true);
+    std::vector<std::uint32_t> first_prompt(2U * pr::kPoolRows + 44U);
+    for (std::size_t i = 0; i < first_prompt.size(); ++i) first_prompt[i] = static_cast<std::uint32_t>((i * 5U + 2U) % period);
+    pr::LeadRequest request;
+    request.max_tokens = 64U;
+    std::vector<std::uint32_t> committed = first_prompt;
+    {
+        Slot slot(p.lead_device, p.lead, request, false, lane);
+        std::uint32_t id = slot.prefill_slot_first(lane, first_prompt, true);
+        check(id == (first_prompt.back() + 1U) % period, "cold prompt: the follower's first id");
+        for (int step = 0; step < 6; ++step) {
+            std::array<std::uint32_t, 1> in{id}, top{};
+            slot.decode_slots({}, in, top);
+            committed.push_back(id);
+            id = top[0];
+        }
+        check(slot.committed_rows() == committed.size(), "the lead's lane frontier counts the prompt and decode rows");
+        slot.release_slot(lane);
+    }
+    const auto resets = p.follow_device.resets, lead_resets = p.lead_device.resets;
+    // The next turn: the whole conversation so far, then new rows.
+    auto next = committed;
+    for (std::uint32_t i = 0; i < 40U; ++i) next.push_back((i * 3U + 1U) % period);
+    const auto base = static_cast<std::uint32_t>(pr::retained_prefix_rows(committed, next));
+    check(base == 2U * pr::kPoolRows, "the next turn keeps the aligned rows of the prompt and reply");
+    const auto starts = p.lead_device.window_starts.size();
+    std::uint32_t id = 0U;
+    {
+        Slot slot(p.lead_device, p.lead, request, false, lane);
+        id = slot.resume_slot_first(std::span(next).subspan(base), base);
+        check(id == (next.back() + 1U) % period, "resumed prompt: the cold first id");
+        check(slot.committed_rows() == next.size(), "the resumed lane's frontier is the whole prompt");
+        std::array<std::uint32_t, 1> in{id}, top{};
+        slot.decode_slots({}, in, top);
+        check(top[0] == (id + 1U) % period, "a decode after the resume continues the cold ids");
+        slot.release_slot(lane);
+    }
+    p.finish(true);
+    check(p.follow_device.resets == resets && p.lead_device.resets == lead_resets, "a resume resets neither rank");
+    check(!p.lead_device.rewinds.empty() && p.lead_device.rewinds.back() == base &&
+          std::ranges::find(p.follow_device.rewinds, base) != p.follow_device.rewinds.end(),
+          "both ranks rewind the lane to the retained rows");
+    check(p.lead_device.window_starts.size() == starts + 1U && p.lead_device.window_starts.back() == base,
+          "only the suffix runs the prompt pipeline, from the retained position");
+    check(p.follow_device.state.size() >= next.size() &&
+          std::equal(next.begin(), next.end(), p.follow_device.state.begin()),
+          "the follower's lane history is the new prompt (retained rows + suffix)");
+}
+
+// The follower refuses a resume it cannot certify (more rows than the lane kept, or a launch that did not negotiate it).
+void pair_prefix_resume_refused(bool negotiated) {
+    constexpr std::uint32_t lanes = 2U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    Pair p({}, 31U, lanes, false, {}, false, {}, negotiated);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, negotiated);
+    pr::LeadRequest request;
+    request.max_tokens = 4U;
+    const std::vector<std::uint32_t> prompt(pr::kPoolRows + 9U, 3U);
+    bool lead_failed = false;
+    try {
+        Slot slot(p.lead_device, p.lead, request, false, 0U);
+        (void)slot.resume_slot_first(std::span(prompt).subspan(pr::kPoolRows), pr::kPoolRows);
+    } catch (const std::exception&) {
+        lead_failed = true;
+    }
+    if (p.thread.joinable()) p.thread.join();
+    const auto message = peer_message(p.peer_error);
+    p.peer_error = {};
+    check(lead_failed, "the lead's resume fails when the follower refuses it");
+    check(negotiated ? message.find("retained") != std::string::npos : message.find("not negotiated") != std::string::npos,
+          "the follower names the refused resume: " + message);
+}
+
+// A launch where only one rank keeps prefixes is refused at the hello.
+void pair_prefix_resume_hello() {
+    auto a = std::make_shared<Channel>(), b = std::make_shared<Channel>();
+    MemLink lead(a, b), follower(b, a);
+    std::exception_ptr peer;
+    std::thread t([&] {
+        try {
+            pr::agree_cohort(follower, 1U, 2U, pr::kContextLimit, false, false, 0U, false, false);
+        } catch (...) {
+            peer = std::current_exception();
+        }
+    });
+    bool refused = false;
+    try {
+        pr::agree_cohort(lead, 0U, 2U, pr::kContextLimit, false, false, 0U, false, true);
+    } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("--prefix-cache") != std::string::npos;
+    }
+    t.join();
+    check(refused && peer, "a prefix-cache mismatch between the ranks is refused by both");
+}
+
+// The model drafter of a resumed lane: the resume hook (not start) decides, and only the suffix rows are kept.
+void pair_prefix_resume_drafter(bool hook) {
+    constexpr std::uint32_t lanes = 2U, period = 31U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> starts, resumes, keeps;
+    pr::FollowerDraft draft;
+    draft.start = [&](std::uint32_t rows) { starts.emplace_back(rows, 0U); return rows != 0U; };
+    draft.keep = [&](std::uint32_t at, std::uint32_t rows) { keeps.emplace_back(at, rows); };
+    if (hook) draft.resume = [&](std::uint32_t rows, std::uint32_t base) { resumes.emplace_back(rows, base); return true; };
+    Pair p(std::move(draft), period, lanes, false, {}, false, {}, true);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, true);
+    pr::LeadRequest request;
+    request.max_tokens = 4U;
+    std::vector<std::uint32_t> prompt(pr::kPoolRows + 20U);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::uint32_t>(i % period);
+    {
+        Slot slot(p.lead_device, p.lead, request, true, 0U);
+        (void)slot.prefill_slot_first(0U, prompt, true);
+        check(slot.model_ready(), "the cold request starts the model drafter");
+        slot.set_live(false);
+        slot.release_slot(0U);
+    }
+    prompt.push_back(5U);
+    bool ready = false;
+    {
+        Slot slot(p.lead_device, p.lead, request, true, 0U);
+        (void)slot.resume_slot_first(std::span(prompt).subspan(pr::kPoolRows), pr::kPoolRows);
+        ready = slot.model_ready();
+        slot.set_live(false);
+        slot.release_slot(0U);
+    }
+    p.finish(true);
+    const auto rows = static_cast<std::uint32_t>(prompt.size());
+    if (hook) {
+        check(ready && resumes == std::vector<std::pair<std::uint32_t, std::uint32_t>>{{rows, pr::kPoolRows}} &&
+                  !keeps.empty() && keeps.back() == std::pair<std::uint32_t, std::uint32_t>{pr::kPoolRows, rows - pr::kPoolRows},
+              "a resumed lane starts its drafter through the resume hook and keeps the suffix rows");
+    } else {
+        check(!ready && resumes.empty(), "a drafter without a resume hook stays off for a resumed lane");
     }
 }
 
@@ -1268,8 +1657,12 @@ void served_concurrency() {
     namespace sv = strix::serve;
     using Slots = pr::LocalSlots<CohortDevice>;
     constexpr std::uint32_t context = 128U;
+    struct LaneRun {
+        bool hook = false;
+        std::uint64_t hook_calls = 0, lane_rounds = 0, launches = 0, captures = 0;
+    };
     const auto run = [&](const pr::Settings& settings, std::uint32_t concurrency, std::uint32_t first,
-                         std::uint32_t count, bool sampled = true) {
+                         std::uint32_t count, bool sampled = true, LaneRun* lanes = nullptr) {
         CohortDevice device(concurrency);
         const bool model = settings.draft == strix::ernie::dspark_declaration.id;
         const auto row_limit = pr::serve_verify_rows(concurrency);
@@ -1289,13 +1682,26 @@ void served_concurrency() {
                 }
             };
         }
-        auto adapter = std::make_unique<Slots>(device, settings, concurrency, pr::FollowerDraft{}, false, std::move(drafts));
+        pr::FollowerDraftLanes lane_hook;
+        if (lanes && lanes->hook) {
+            // the shared pass of a draft_lanes follower: every lane's ids from its own committed slot
+            lane_hook = [&, hooks = drafts](std::span<const pr::DraftLane> drafting) {
+                ++lanes->hook_calls;
+                check(drafting.size() >= 2U, "a lane pass carries two or more lanes");
+                for (const auto& lane : drafting) hooks.at(lane.lane).propose(lane.embedding, lane.anchor, lane.position, lane.ids);
+            };
+        }
+        auto adapter = std::make_unique<Slots>(device, settings, concurrency, pr::FollowerDraft{}, false, std::move(drafts),
+                                               false, std::move(lane_hook));
         auto& slots = *adapter;
+        pr::PairDraft<Slots>* binding = nullptr;
         sv::FixedKvCohort<Slots> backend(std::move(adapter), context, row_limit, concurrency);
         auto config = pr::cohort_config(context, settings.draft, settings.draft_depth, concurrency, model);
         if (model) {
-            backend.bind_lanes(std::make_unique<pr::PairDraft<Slots>>(slots, settings.draft, concurrency,
-                                                                     row_limit - concurrency));
+            auto lanes_binding = std::make_unique<pr::PairDraft<Slots>>(slots, settings.draft, concurrency,
+                                                                       row_limit - concurrency);
+            binding = lanes_binding.get();
+            backend.bind_lanes(std::move(lanes_binding));
             config.prior = {.fixed_ms = 100.0, .row_ms = 0.0};  // fake device pricing
             config.learn_cost = false;
             config.round_arms.enabled = false;
@@ -1315,7 +1721,17 @@ void served_concurrency() {
             }
             decoder.submit(std::move(request));
         }
-        decoder.run();
+        strix::exec::RouteCounters counters;
+        {
+            const strix::exec::RouteCounterScope count_routes(&counters);
+            decoder.run();
+        }
+        if (lanes) {
+            const auto& route = counters.graphs[static_cast<std::size_t>(strix::exec::GraphRoute::draft_lanes)];
+            lanes->lane_rounds = binding ? binding->lane_rounds() : 0U;
+            lanes->launches = route.launches;
+            lanes->captures = route.captures + route.replays;
+        }
         auto results = decoder.take_finished();
         std::ranges::sort(results, {}, &sv::CohortResult::id);
         check(results.size() == count, "scheduler completes the requested concurrency");
@@ -1356,6 +1772,28 @@ void served_concurrency() {
         if (result.drafted != 0U) ++draft_lanes;
     }
     check(draft_lanes > 1U, "local grouped DSpark rotates proposals beyond the first slot");
+    // draft_lanes (STRIX_ERNIE_LANE_SPEC=1 with the lane hook): the same ids as solo and as the lane-by-lane drafter,
+    // every multi-lane round through the hook, counted on the draft_lanes route; C1 never takes it.
+    for (const auto concurrency : {1U, 2U, 4U, 8U}) {
+        LaneRun off, on;
+        on.hook = true;
+        const auto by_lane = run(model, concurrency, 1U, concurrency, false, &off);
+        const auto together = run(model, concurrency, 1U, concurrency, false, &on);
+        const auto at = "C" + std::to_string(concurrency);
+        check(by_lane.size() == together.size(), "draft_lanes completes every request at " + at);
+        for (std::size_t i = 0; i < std::min(by_lane.size(), together.size()); ++i) {
+            const auto solo = run(plain, 1U, static_cast<std::uint32_t>(together[i].id), 1U, false);
+            check(together[i].error.empty() && together[i].ids == solo.at(0U).ids &&
+                      together[i].ids == by_lane[i].ids && together[i].drafted == by_lane[i].drafted,
+                  "draft_lanes equals solo and the lane-by-lane drafter at " + at);
+        }
+        check(off.hook_calls == 0U && off.lane_rounds == 0U && off.launches == 0U,
+              "without the lane hook no round drafts its lanes together at " + at);
+        check(on.captures == 0U && on.launches == on.lane_rounds && on.hook_calls == on.lane_rounds,
+              "draft_lanes counts one launch per lane pass at " + at);
+        if (concurrency == 1U) check(on.lane_rounds == 0U, "C1 never takes the lane pass");
+        else check(on.lane_rounds > 0U, "draft_lanes is exercised at " + at);
+    }
 }
 
 void native_rank_layout() {
@@ -1799,6 +2237,8 @@ int main() {
         interleaved_cohort(false, true);
         rotated_cohorts();
         round_offer_budget();
+        round_offer_lanes();
+        propose_round_wire();
         grouped_verify_identity();
         stop_context_cancel();
         windowed_prompt();
@@ -1818,6 +2258,13 @@ int main() {
         served_local_groups();
         prefill_group_geometry();
         served_concurrency();
+        retained_prefix_rule();
+        pair_prefix_resume();
+        pair_prefix_resume_refused(true);
+        pair_prefix_resume_refused(false);
+        pair_prefix_resume_hello();
+        pair_prefix_resume_drafter(true);
+        pair_prefix_resume_drafter(false);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

@@ -12,7 +12,7 @@ using hipStream_t = StubStream*;
 using hipEvent_t = StubEvent*;
 enum hipMemcpyKind { hipMemcpyHostToHost, hipMemcpyHostToDevice, hipMemcpyDeviceToHost, hipMemcpyDeviceToDevice, hipMemcpyDefault };
 enum hipDeviceAttribute_t { hipDeviceAttributeHostNativeAtomicSupported = 1, hipDeviceAttributeIntegrated = 2,
-                            hipDeviceAttributeClockRate = 3 };
+                            hipDeviceAttributeClockRate = 3, hipDeviceAttributeMultiprocessorCount = 4 };
 using hipDeviceptr_t = void*;
 inline constexpr unsigned hipMemRangeHandleTypeDmaBufFd = 1U;
 hipError_t hipMemGetHandleForAddressRange(int*, hipDeviceptr_t, std::size_t, unsigned, unsigned);
@@ -61,7 +61,9 @@ inline hipError_t hipHostGetDevicePointer(void** p, void* host, unsigned) { *p =
 inline hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
 inline hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t attribute, int) {
-    *value = attribute == hipDeviceAttributeHostNativeAtomicSupported ? 1 : attribute == hipDeviceAttributeClockRate ? 1000000 : 0;
+    *value = attribute == hipDeviceAttributeHostNativeAtomicSupported ? 1
+           : attribute == hipDeviceAttributeClockRate ? 1000000
+           : attribute == hipDeviceAttributeMultiprocessorCount ? 40 : 0;
     return hipSuccess;
 }
 inline hipError_t hipMemset(void* p, int v, std::size_t n) { std::memset(p, v, n); return hipSuccess; }

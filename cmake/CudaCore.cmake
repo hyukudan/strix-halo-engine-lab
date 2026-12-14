@@ -16,6 +16,7 @@ if(STRIX_CUDA_CORE_ONLY AND BUILD_TESTING)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/CudaTokenSampling.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/CoreRowsPlan.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/CoreTieredHead.cmake")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,6 +60,7 @@ endif()
 add_library(strix_cuda_core_kernels STATIC
     $<TARGET_OBJECTS:strix_cuda_core_fp4>
     ${_cc_root}/src/cuda/core/dense/dense.cu
+    ${_cc_root}/src/cuda/core/head_tiered.cu
     ${_cc_root}/src/cuda/core/dense/chunk16_linear.cu
     ${_cc_root}/src/cuda/core/dense/dense_mma.cu
     ${_cc_root}/src/cuda/core/dense/controller_block_wide_cuda.cu
@@ -86,7 +88,7 @@ option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights befo
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
 endif()
-target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_cuda_rot_lut325)
+target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_tiered_head_plan strix_cuda_rot_lut325)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).
 target_compile_options(strix_cuda_core_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
@@ -213,6 +215,20 @@ if(MSVC)
     target_compile_options(strix-cuda-step-tr-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 
+if(BUILD_TESTING)
+    add_executable(cuda_core_tiered_head_test ${_cc_root}/tests/cuda_core/tiered_head_cuda.cu)
+    target_link_libraries(cuda_core_tiered_head_test PRIVATE strix_cuda_core_kernels)
+    target_include_directories(cuda_core_tiered_head_test PRIVATE ${_cc_root}/src)
+    target_compile_options(cuda_core_tiered_head_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+    if(MSVC)
+        target_compile_options(cuda_core_tiered_head_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+    endif()
+    add_test(NAME cuda_core_tiered_head_test COMMAND cuda_core_tiered_head_test)
+    set_tests_properties(cuda_core_tiered_head_test PROPERTIES LABELS "cuda;core;exactness" TIMEOUT 600
+        ENVIRONMENT "STRIX_TIERED_HEAD=1;STRIX_SCREENED_HEAD=1")
+endif()
+
 # EXACT screened greedy LM head (src/cuda/core/head_screened.cuh): device test (monotone G, mapped-row identity vs the incumbent
 # R=1 kernel, screened Pick == full head) and, with --bench, full vs screened timing (refused unless the tests PASS).
 add_executable(cuda_core_screened_head_test ${_cc_root}/tests/cuda_core/screened_head_cuda.cu)
@@ -316,6 +332,10 @@ if(TARGET strix_inkling2_mini_checkpoint)
     target_include_directories(strix-inkling2-mini-cuda PRIVATE ${_cc_root}/src)
     target_link_libraries(strix-inkling2-mini-cuda PRIVATE strix_cuda_core_kernels strix_inkling2_mini_checkpoint strix_core strix_serve
         strix_spec_dflash strix_draft_runner strix_inkling2_mini_forward_cuda)
+    if(MSVC)
+        # The generated host code for this entry point exceeds the standard COFF section limit.
+        target_compile_options(strix-inkling2-mini-cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+    endif()
     foreach(t strix-inkling2-mini-cuda strix_inkling2_mini_forward_cuda)
         target_compile_options(${t} PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)

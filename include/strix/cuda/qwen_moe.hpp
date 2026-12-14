@@ -13,7 +13,7 @@
 //   commit    = known_moe_prefill_commit_kernel     (:2684)
 // Every (row, slot, output) value depends only on that (row, slot): the CUDA kernels tile the CSR in runs of up to 64
 // assignments of one expert (HIP: 16) and compute each value with the HIP operation order (see qwen_moe.cu).
-// Fixed model geometry: hidden 2560, expert FFN 640, 512 experts, top-k 10. Host API only: device pointers and sizes.
+// Compiled model geometry. Host API only: device pointers and sizes.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include "strix/cuda/amd_math.cuh"
+#include "strix/moe/ordered_commit.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/cuda/qwen_exp_shape.hpp"
 
@@ -100,14 +101,18 @@ void enqueue_csr(const Rows&, std::uint32_t rows, cudaStream_t, std::uint32_t ro
 void enqueue_project(const Rows&, std::uint32_t rows, const Weights&, const amdmath::Tables&, cudaStream_t, bool moe_mma = false);
 void enqueue_down(const Rows&, std::uint32_t rows, const Weights&, cudaStream_t, bool moe_mma = false);
 void enqueue_merge(const Rows&, std::uint32_t rows, cudaStream_t);
-void enqueue_commit(const Rows&, std::uint32_t rows, std::uint32_t* record, cudaStream_t);
+// An optional injection needs disjoint, contiguous BF16 HC buffers for the full block and FP32 route slots.
+void enqueue_commit(const Rows&, std::uint32_t rows, std::uint32_t* record, cudaStream_t,
+                    const moe_slot_merge::CommitInjection* injection = nullptr);
 // enqueue() = prologue + routed (csr, project, down; the native FAST branch included) + combine (merge, commit):
 // tiered residency (strix/cuda/tiered_experts.hpp) runs its publish/gather kernels between these parts.
 // enqueue_routed() and enqueue() return whether candidate MMA arithmetic was dispatched (native experts fall back).
 bool enqueue_routed(const Rows&, std::uint32_t rows, const Weights&, const amdmath::Tables&, cudaStream_t, bool moe_mma = false);
 void enqueue_combine(const Rows&, std::uint32_t rows, std::uint32_t* record, cudaStream_t);
+[[nodiscard]] bool commit_injection_requested();
+// A caller supplying injection owns distinct full-block images and the BF16 HC swap.
 bool enqueue(const Rows&, std::uint32_t rows, std::uint32_t clear_words, const Weights&, const amdmath::Tables&,
-             std::uint32_t* record, cudaStream_t, bool moe_mma = false);
+             std::uint32_t* record, cudaStream_t, bool moe_mma = false, const moe_slot_merge::CommitInjection* injection = nullptr);
 // True when the expert types are not the A8 profile's (gate Q4_K/Q5_K with down Q5_1/Q8_0): enqueue() then runs the native
 // FAST path (any cuda_qwen_quant.cuh type; needs Rows::intermediates for the FP32 h values).
 [[nodiscard]] bool native_types(const Weights&);

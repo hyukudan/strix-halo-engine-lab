@@ -108,10 +108,12 @@ struct GpuReplayView {
     std::uint64_t budget = 0;
 };
 void enqueue_direct_epoch(std::uint64_t* gate, const std::uint64_t* mapped_ring, hipStream_t stream);
+// `fused_limit` (0 = two launches): the largest co-resident grid, in workgroups, for which a pair without
+// `independent` work and with disjoint source and destination records one fused launch (gpu_direct_pair_plan.hpp).
 void enqueue_direct_pair(const GpuDirectParts& tx, const GpuDirectParts& rx, const void* source, void* destination,
                          GpuDirectIdentity relative, GpuDirectScratch* scratch, std::uint64_t* produced,
                          const std::uint64_t* flag, GpuDirectError* error, GpuReplayView view, hipStream_t stream,
-                         const std::function<void()>& independent);
+                         const std::function<void()>& independent, unsigned fused_limit = 0);
 
 // Diagnostics of the read path (not used by exchanges): mode 0 copy, 1 read + checksum only, 2 copy + checksum.
 void enqueue_read_test(const void* src, void* dst, std::size_t bytes, int mode, unsigned blocks, void* sink, hipStream_t stream);

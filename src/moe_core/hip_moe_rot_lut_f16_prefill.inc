@@ -210,10 +210,9 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16r(RotL
         const float unscale=ldexpf(1.0F,-rows.exponent[a]);
         const std::uint64_t index=static_cast<std::uint64_t>(rows.slot[a])*hidden+column;
         const float d0=(acc[mi][0][e]*unscale)*scale0,d1=(acc[mi][1][e]*unscale)*scale1;
-        if constexpr(RouteBf16) {
+        if constexpr(RouteBf16) {  // one packed word per lane at the 32-column group; a depends only on the half-wave
             auto* words=reinterpret_cast<std::uint16_t*>(at(view.rawdots,rows.row[a]));
-            (void)strix::moe_route_bf16_store(words,index,d0);
-            (void)strix::moe_route_bf16_store(words,index+16U,d1);
+            strix::moe_route_bf16_store_pair(words,index-i,i,d0,d1);
         } else {
             float* out=at(view.rawdots,rows.row[a])+index;
             out[0]=d0;out[16]=d1;

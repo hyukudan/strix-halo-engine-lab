@@ -86,8 +86,7 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
             const auto w = std::to_string(n);
             const auto named = [&](const char* role) { return "w" + w + "_" + role; };
             charge(named("arena"),add(plan.arena.physical.total_bytes,8U));
-            if (o.mtp.window_expert_union) charge(named("union"),q51_known_rows::required_scratch_bytes(n,
-                static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token)));
+            if (o.mtp.window_expert_union) charge(named("union"),plan.routed_union_workspace_bytes());
             // Four capture pools: hidden rows, selectors, two lineage lease tails,
             // binding snapshots and bounded per-row/lease metadata (rounded up).
             auto payload=add(add(mul(n,width),255U),mul(n,selector));

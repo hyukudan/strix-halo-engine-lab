@@ -30,7 +30,7 @@ endif()
 
 if(BUILD_TESTING)
     # Resume state of the reference tool (tools/vision/ds41_ref.py): needs numpy, as the tool does.
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy"
             RESULT_VARIABLE strix_ds41_ref_numpy OUTPUT_QUIET ERROR_QUIET)

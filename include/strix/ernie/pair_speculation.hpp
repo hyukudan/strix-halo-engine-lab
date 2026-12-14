@@ -1,10 +1,12 @@
 #pragma once
 
 #include "strix/ernie/pair_session.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/pair/lane_overlap.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 
 #include <chrono>
+#include <concepts>
 #include <functional>
 #include <map>
 #include <string>
@@ -30,16 +32,38 @@ public:
 
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("ernie pair: prompt must use the layer pipeline as one call");
-        device_.reset();
-        position_ = static_cast<std::uint32_t>(prompt.size());
+        return open_prompt(prompt, 0U);
+    }
+    // Prefix reuse of a cohort lane (CohortOp::resume, negotiated in agree_cohort): both ranks still hold the first
+    // `retained` rows of this lane from its previous request (the same tokens, ResidentSlots certifies them); the lead
+    // rewinds its lane there, the follower checks the rows against its own record and rewinds, and only `suffix` (the
+    // prompt rows from `retained` on) runs through the prompt pipeline, at position `retained`.
+    std::uint32_t resume_slot_first(std::span<const std::uint32_t> suffix, std::uint32_t retained) {
+        if (!cohort_lane_ || retained == 0U || retained % kPoolRows != 0U || suffix.empty())
+            throw std::logic_error("ernie pair: invalid prefix resume");
+        return open_prompt(suffix, retained);
+    }
+    // KV rows this lane holds on both ranks (the prompt, then every committed decode row).
+    [[nodiscard]] std::uint32_t committed_rows() const noexcept { return opened_ ? position_ : 0U; }
+
+private:
+    std::uint32_t open_prompt(std::span<const std::uint32_t> prompt, std::uint32_t base) {
+        if (base != 0U) device_.rewind(base);
+        else device_.reset();
+        position_ = base + static_cast<std::uint32_t>(prompt.size());
         const auto limit = std::min(request_.max_tokens, request_.context - position_);
         end_ = position_ + limit;
         const auto flags = kSpeculate | (model_requested_ ? kModel : 0U) | (scores_ ? kSample : 0U);
         started_ = true;
-        if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        if (base != 0U) {
+            send_value(link_, CohortCommand{CohortOp::resume, *cohort_lane_});
+            send_value(link_, ResumeHeader{base});
+        } else if (cohort_lane_) {
+            send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        }
         send_value(link_, RequestHeader{kRequestProtocol, position_, limit, request_.chat, flags, request_.window});
         link_.send(std::as_bytes(prompt));
-        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat);
+        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat, base);
         std::uint32_t id = 0;
         receive_value(link_, id);
         if (model_requested_) {
@@ -56,6 +80,7 @@ public:
         return id;
     }
 
+public:
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
                            bool read_scores = false) {
         if (ids.size() != top.size()) throw std::logic_error("ernie pair: verify ids and top differ");
@@ -169,6 +194,18 @@ public:
         link_.send(std::as_bytes(std::span(embedding)));
         out.resize(depth);
         link_.receive(std::as_writable_bytes(std::span(out)));
+    }
+    // This lane's part of a propose_round (lead_propose_round): the rows propose() sends, appended to `embeddings`.
+    [[nodiscard]] ProposeLane stage_proposal(std::uint32_t anchor, std::uint32_t depth, std::vector<float>& embeddings) {
+        if (!cohort_lane_) throw std::logic_error("ernie pair: a draft round needs cohort lanes");
+        constexpr auto width = static_cast<std::size_t>(draft_data::dims::hidden);
+        const bool noise = send_noise_;
+        const auto at = embeddings.size();
+        embeddings.resize(at + width * (noise ? 2U : 1U));
+        device_.read_embedding(anchor, std::span(embeddings).subspan(at, width));
+        if (noise) device_.read_embedding(dspark_declaration.noise_token, std::span(embeddings).subspan(at + width, width));
+        send_noise_ = false;
+        return {*cohort_lane_, depth, anchor, noise ? 1U : 0U};
     }
 
 private:
@@ -466,14 +503,42 @@ void lead_group_commit(Device& device, Link& link, session::SlotBook& windows,
     windows.commit(keep);
 }
 
+// draft_lanes on the layer pair: the lanes of one round in ONE propose_round message (the lanes, then their embedding
+// rows in lane order, then the reply of every lane's ids in lane order). Each lane's part is PairSlot::stage_proposal; a
+// wire error leaves the link out of step, so the caller aborts the pair.
+template <class Link>
+void lead_propose_round(Link& link, std::span<const ProposeLane> lanes, std::span<const float> embeddings,
+                        std::span<std::uint32_t> ids) {
+    send_value(link, CohortCommand{CohortOp::propose_round, static_cast<std::uint32_t>(lanes.size())});
+    link.send(std::as_bytes(lanes));
+    link.send(std::as_bytes(embeddings));
+    link.receive(std::as_writable_bytes(ids));
+}
+
+// The lead's drafter binding of the cohort. propose_round fills the round's row budget lane by lane in the rotation
+// order; with a slot that drafts lanes together (lanes_draft: draft_lanes), the lanes that would draft are collected with
+// the same depths and proposed in one Slot::propose_lanes call (a lone lane keeps its own chain call), and each such
+// multi-lane pass counts one launch of the draft_lanes route (strix-route-counters/v1).
 template <class Slot>
 class PairDraft final : public serve::FixedKvLaneBinding {
 public:
     PairDraft(Slot& slot, std::string_view mode, std::uint32_t model_lanes = 1U, std::uint32_t offer_rows = 0U)
-        : slot_(slot), mode_(mode), offer_rows_(offer_rows), offers_(offer_rows ? model_lanes : 0U) {
+        : slot_(slot), mode_(mode), offer_rows_(offer_rows), offers_(offer_rows ? model_lanes : 0U),
+          lanes_counter_(draft_lanes_counter()) {
         chains_.reserve(model_lanes);
         for (std::uint32_t lane = 0; lane < model_lanes; ++lane) chains_.emplace_back(slot_, lane);
     }
+    // True when the slot drafts the lanes of a round together (Slot::propose_lanes and Slot::lanes_draft()).
+    [[nodiscard]] bool lanes_draft() const {
+        if constexpr (requires(Slot& s, std::span<const LaneProposal> l) {
+                          s.propose_lanes(l);
+                          { s.lanes_draft() } -> std::convertible_to<bool>;
+                      })
+            return slot_.lanes_draft();
+        else
+            return false;
+    }
+    [[nodiscard]] std::uint64_t lane_rounds() const { return lane_rounds_; }
 
     bool ready(std::uint32_t lane) const override {
         return lane < chains_.size() && (mode_ == draft_data::drafter::policy::lookup_arm || chains_[lane].ready());
@@ -515,17 +580,34 @@ public:
         // the starting lane so the physical extra rows rotate across requests.
         std::uint32_t remaining = offer_rows_;
         auto next = offer_cursor_ % lanes.size();
+        const bool together = lanes_draft();
+        batch_.clear();
         for (std::size_t visited = 0; remaining != 0U && visited < lanes.size(); ++visited) {
             const auto& lane = lanes[next];
             next = (next + 1U) % lanes.size();
             if (lane.output != serve::CohortOutput::greedy || lane.room == 0U) continue;
             if (auto* chain = chain_drafter(lane.lane, lane.pending, lane.position)) {
                 auto& offer = offers_.at(lane.lane);
-                chain->draft({}, std::min(lane.room, remaining), offer);
-                remaining -= static_cast<std::uint32_t>(offer.size());
+                const auto depth = std::min(lane.room, remaining);
+                if (!together) {
+                    chain->draft({}, depth, offer);
+                    remaining -= static_cast<std::uint32_t>(offer.size());
+                } else if (fits(lane.position)) {  // the chain's own guard: past the ring positions it drafts nothing
+                    batch_.push_back({lane.lane, lane.pending, depth, &offer});
+                    remaining -= depth;  // the chain fills its whole depth
+                }
             }
         }
         offer_cursor_ = next;
+        if (batch_.size() == 1U) {  // a lone drafting lane keeps its own chain call (the one-lane pass)
+            chains_[batch_.front().lane].draft({}, batch_.front().depth, *batch_.front().out);
+        } else if (batch_.size() > 1U) {
+            if constexpr (requires { slot_.propose_lanes(std::span<const LaneProposal>(batch_)); })
+                slot_.propose_lanes(std::span<const LaneProposal>(batch_));
+            ++lane_rounds_;
+            auto counter = lanes_counter_;  // one launch of the draft_lanes route per multi-lane pass (no capture)
+            counter.launched();
+        }
     }
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
                  std::vector<double>& probabilities) override {
@@ -547,6 +629,17 @@ private:
     static bool fits(std::uint64_t position) {
         return position <= model::narrow<std::uint64_t>(draft_data::drafter::policy::context_positions) -
                            dspark_declaration.block;
+    }
+    // The route counter of the multi-lane passes: installed on the draft_lanes route outside any counting scope (no
+    // capture is recorded); each pass launches a copy, so the serving receipt (strix-route-counters/v1) counts one
+    // launch per multi-lane pass and no replay.
+    static exec::GraphRouteCounter draft_lanes_counter() {
+        const exec::RouteCounterScope detached(nullptr);
+        const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
+        const exec::GraphRecording recording;
+        exec::GraphRouteCounter counter;
+        counter.installed(recording);
+        return counter;
     }
 
     class Chain final : public spec::ChainDrafter {
@@ -590,6 +683,9 @@ private:
     std::uint32_t offer_rows_;
     std::size_t offer_cursor_ = 0U;
     std::vector<std::vector<std::uint32_t>> offers_;
+    std::vector<LaneProposal> batch_;
+    exec::GraphRouteCounter lanes_counter_;
+    std::uint64_t lane_rounds_ = 0U;
 };
 
 // The one scheduling resolver of the pair cohort: the command line (generate) and the server (src/ernie/serve) read it.

@@ -1,0 +1,17 @@
+# Shared host packing, native-order reference and sampler contract.
+if(TARGET strix_tiered_head_plan)
+    return()
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/StrixTokenSampling.cmake")
+get_filename_component(_th_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+add_library(strix_tiered_head_plan STATIC ${_th_root}/src/core/tiered_head_plan.cpp)
+target_include_directories(strix_tiered_head_plan PUBLIC ${_th_root}/include PRIVATE ${_th_root}/src)
+target_compile_features(strix_tiered_head_plan PUBLIC cxx_std_20)
+target_link_libraries(strix_tiered_head_plan PUBLIC strix_token_sampling)
+target_compile_options(strix_tiered_head_plan PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/fp:strict> $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-fast-math;-ffp-contract=off>)
+if(COMMAND strix_apply_target_warnings)
+    strix_apply_target_warnings(strix_tiered_head_plan)
+elseif(COMMAND strix_target_warnings)
+    strix_target_warnings(strix_tiered_head_plan)
+endif()

@@ -312,32 +312,41 @@ void shell_tests(const std::filesystem::path& root) {
     check(contains(local.out, "\"prefix_cache_reason\":\"off (--prefix-cache off)\"") &&
           contains(local.out, "\"prefix_cache_requested\":{\"value\":false,\"origin\":\"cli\"}"),
           "an operator's --prefix-cache off is reported as such: " + local.out);
-    // The layer pair keeps nothing between requests: --prefix-cache on (the default) is reported off with its reason,
-    // an explicit "on" gets a warning line, and reuse that runs or was switched off by the operator gets no line.
+    // The layer pair keeps each lane's rows on both ranks (CohortOp::resume): --prefix-cache on (the default) is active
+    // there with no startup line; the tensor layout and approximate prefill keep nothing and name why.
     const auto pair_cache = invoke({"serve", "--registry-root", r, "--model", model, "--", "--print-effective-config"}, host);
-    check(pair_cache.code == 0 && contains(pair_cache.out, "\"world\":2") && contains(pair_cache.out, "\"prefix_cache\":false") &&
-          contains(pair_cache.out, "\"prefix_cache_reason\":\"off (world 2)") &&
+    check(pair_cache.code == 0 && contains(pair_cache.out, "\"world\":2") && contains(pair_cache.out, "\"prefix_cache\":true") &&
+          contains(pair_cache.out, "\"prefix_cache_reason\":\"on (layer pair") &&
           contains(pair_cache.out, "\"prefix_cache_requested\":{\"value\":true,\"origin\":\"builtin\"}"),
-          "the pair reports prefix_cache off with its reason: " + pair_cache.out + pair_cache.error);
+          "the pair reports prefix_cache on: " + pair_cache.out + pair_cache.error);
     {
         const auto pair_default = e::parse_options(std::vector<std::string>{});
         const auto pair_on = e::parse_options(std::vector<std::string>{"--world", "2", "--prefix-cache", "on"});
         const auto pair_off = e::parse_options(std::vector<std::string>{"--world", "2", "--prefix-cache", "off"});
+        const auto pair_tp = e::parse_options(std::vector<std::string>{"--world", "2", "--tp"});
         const auto one = e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "exact"});
         const auto status = e::prefix_cache_status(pair_on);
-        check(!status.active && status.ignored && contains(status.reason, "off (world 2)"), "the pair cannot honour --prefix-cache on");
-        check(contains(e::prefix_cache_notice(pair_default), "ernie: prefix_cache off (world 2)") &&
-              !contains(e::prefix_cache_notice(pair_default), "warning"), "the pair's default gets the startup line");
-        check(contains(e::prefix_cache_notice(pair_on), "warning: --prefix-cache on has no effect") &&
-              contains(e::prefix_cache_notice(pair_on), "off (world 2)"), "an explicit --prefix-cache on gets the warning");
+        check(status.active && !status.ignored && contains(status.reason, "on (layer pair"), "the layer pair honours --prefix-cache on");
+        check(e::prefix_cache_status(pair_default).active && e::prefix_cache_notice(pair_default).empty() &&
+              e::prefix_cache_notice(pair_on).empty(), "an active pair prefix cache gets no startup line");
+        check(contains(e::effective_config(pair_default).dump(), "\"lever\":\"prefix_cache\"") &&
+              !contains(e::effective_config(pair_default).dump(), "per-request reset"),
+              "the pair's serve-only levers name the prefix cache instead of a per-request reset");
+        const auto tp = e::prefix_cache_status(pair_tp);
+        check(!tp.active && tp.ignored && contains(tp.reason, "off (tensor layout)") &&
+              contains(e::prefix_cache_notice(pair_tp), "ernie: prefix_cache off (tensor layout)"),
+              "the tensor-parallel pair keeps nothing and names why");
         check(e::prefix_cache_notice(pair_off).empty() && !e::prefix_cache_status(pair_off).ignored &&
-              contains(e::effective_config(pair_off).dump(), "\"prefix_cache_reason\":\"off (--prefix-cache off)\""),
-              "--prefix-cache off on the pair is the operator's choice: no line");
+              contains(e::effective_config(pair_off).dump(), "\"prefix_cache_reason\":\"off (--prefix-cache off)\"") &&
+              contains(e::effective_config(pair_off).dump(), "per-request reset"),
+              "--prefix-cache off on the pair is the operator's choice: no line, per-request reset");
         check(e::prefix_cache_status(one).active && e::prefix_cache_notice(one).empty() &&
               contains(e::effective_config(one).dump(), "\"prefix_cache\":true") &&
               contains(e::effective_config(one).dump(), "\"prefix_cache_reason\":\"on\""), "one node keeps reuse on, no line");
         const auto caps = e::prefix_cache_capability(pair_on).dump();
-        check(contains(caps, "{\"active\":false,\"reason\":\"off (world 2)"), "capabilities name the inactive prefix cache: " + caps);
+        check(contains(caps, "{\"active\":true,\"reason\":\"on (layer pair"), "capabilities name the active pair cache: " + caps);
+        check(contains(e::prefix_cache_capability(pair_tp).dump(), "{\"active\":false,\"reason\":\"off (tensor layout)"),
+              "capabilities name the inactive tensor-pair cache");
         check(contains(e::prefix_cache_capability(one).dump(), "{\"active\":true,\"reason\":\"on\"}"), "capabilities name the active one");
     }
     const auto native_kv = invoke({"serve", "--registry-root", r, "--model", model, "--",
@@ -583,6 +592,54 @@ void mixed_round_binding() {
         check(rows.size() == (world == 1U ? 2U : 1U) && rows.back().lever == "STRIX_ERNIE_ROUND_PROPOSER",
               "unsupported requests publish their decline");
     }
+    env::restore(arms);
+    declines.clear();
+}
+
+// draft_lanes (STRIX_ERNIE_DSPARK_LANES): on by default inside the opt-in lane speculation route with two or more slots
+// and the DSpark arm, on both worlds; off with the switch, without lane speculation, with one slot, with lookup or no
+// drafting; declined by name where the decoded tile changes the rows of a lane pass.
+void draft_lanes_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("on:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=1;"
+                                 "off:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=1+STRIX_ERNIE_DSPARK_LANES=0;"
+                                 "family:STRIX_SERVE_MIXED_ROUNDS=+STRIX_ERNIE_LANE_SPEC=0+STRIX_ERNIE_DSPARK_LANES=1");
+    const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+    const auto lane_declines = [&] {
+        const auto rows = declines.snapshot();
+        return std::ranges::count_if(rows, [](const auto& row) { return row.lever == "STRIX_ERNIE_DSPARK_LANES"; });
+    };
+    env::apply(arms, arms.arms[0]);
+    declines.clear();
+    for (const auto* world : {"1", "2"}) {
+        for (const auto* slots : {"2", "4", "8"}) {
+            for (const auto* draft : {"auto", "dspark"}) {
+                const auto o = parse({"--world", world, "--slots", slots, "--draft", draft});
+                const auto config = e::effective_config(o).dump();
+                check(o.lane_speculation && o.draft_lanes && contains(config, "\"draft_lanes\":true"),
+                      std::string("LANE_SPEC=1 drafts the lanes together at world ") + world + " C" + slots + ": " + config);
+            }
+        }
+    }
+    check(!parse({"--slots", "1", "--draft", "auto"}).draft_lanes, "one slot has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "lookup"}).draft_lanes, "lookup drafting has no lane pass");
+    check(!parse({"--slots", "4", "--draft", "off"}).draft_lanes, "--draft off has no lane pass");
+    check(lane_declines() == 0, "the admitted launches publish no draft_lanes decline");
+    const auto tiled = parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending"});
+    check(tiled.pair.decoded_tile && tiled.lane_speculation && !tiled.draft_lanes && lane_declines() == 1,
+          "the decoded tile declines draft_lanes by name");
+    declines.clear();
+    check(parse({"--world", "2", "--slots", "4", "--draft", "auto", "--allow-pending", "--decoded-tile", "0"}).draft_lanes,
+          "without the decoded tile the benchmark opt-in keeps draft_lanes");
+    env::apply(arms, arms.arms[1]);
+    const auto off = parse({"--slots", "4", "--draft", "auto"});
+    check(off.lane_speculation && !off.draft_lanes && contains(e::effective_config(off).dump(), "\"draft_lanes\":false"),
+          "STRIX_ERNIE_DSPARK_LANES=0 keeps one drafter pass per lane");
+    env::apply(arms, arms.arms[2]);
+    const auto family = parse({"--slots", "4", "--draft", "auto"});
+    check(!family.lane_speculation && !family.draft_lanes, "without LANE_SPEC no round drafts its lanes together");
+    check(lane_declines() == 0, "off switches publish no draft_lanes decline");
     env::restore(arms);
     declines.clear();
 }
@@ -916,6 +973,7 @@ int main(int argc, char** argv) {
         parity_tests();
         prefill_identity_binding();
         mixed_round_binding();
+        draft_lanes_binding();
         multi_slot_tests();
         concurrency_level_tests();
         draft_exactness_tests();

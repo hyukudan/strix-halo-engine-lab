@@ -131,8 +131,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         registered.caller_live=add(add(state.host_total_bytes,state.host_alignment-1U),
             add(8U,add(ple_cache,add(plan.host_metadata_payload_bytes,map_bytes))));
         union_bytes=options.known_prefix_expert_union && plan.tile8.routed_expert_union_steps
-            ? q51_known_rows::required_scratch_bytes(8U,static_cast<std::uint32_t>(model.num_experts),
-                static_cast<std::uint32_t>(model.num_experts_per_token)) : 0U;
+            ? plan.tile8.routed_union_workspace_bytes() : 0U;
         registered.growth=add(add(plan.arena.physical.total_bytes,add(8U,union_bytes)),
             add(add(plan.host_metadata_payload_bytes,map_bytes),add(plan.qsa_score_ring_workspace_bytes,options.known_prefill_host_headroom)));
     }

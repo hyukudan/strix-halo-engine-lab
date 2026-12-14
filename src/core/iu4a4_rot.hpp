@@ -15,12 +15,19 @@
 //     the first one with the least block error sum_k (y_k - step_i * code_i(y_k))^2 (FP32, ascending k, no
 //     contraction; a NaN error keeps candidate 0). Load time only: the codes keep [-7, 7], the dot and every kernel
 //     are unchanged; only the weight image bits differ. Each binder names its rule (v1 stays the default).
+//     `mse_s16` (contract v3) uses all 16 levels of the signed nibble: codes in [-8, 7] (a4_code_f(v, step, -8)) and a
+//     signed block step. Per clip ratio i it tries, in this order, v2's step a4_step_f(amax * ratio_i), then
+//     +a4s16_step_f(amax * ratio_i) and -a4s16_step_f(amax * ratio_i) (amax / 8: the step whose sign puts level -8 on
+//     the negative tail, resp. on the positive one); the first least error wins (same sum, same NaN rule). Every
+//     candidate is coded in [-8, 7], so the block error is never above v2's on the same values. Weights only: activation
+//     codes stay in [-7, 7]; |weight code| <= 8 keeps |code product| <= 56 (bounds below).
 //   Dot (bit-defined; the kernel performs exactly these operations):
-//     C = cumulative integer dot over k (never reset; |C| <= K * 49 < 2^23 for K <= kMaxInputs);
+//     C = cumulative integer dot over k (never reset; |C| <= K * 56 < 2^23 for K <= kMaxInputs: an activation code is
+//     in [-7, 7], a weight code in [-8, 7]);
 //     per block b: t = lead_b * C_before_b + sum_{g in b} e_g * C_after_g, where e_g = u_g - u_{g+1} (u past the
 //     block's last group = 0) and lead_b = -u_{first group of b}. By Abel summation t = sum_{g in b} u_g * P_g exactly
 //     (P_g = the group's integer dot), so the per-A-group scale costs one integer multiply-add per output element and
-//     no conversion. |t| <= 4 * 32 * 49 * kUMax < 2^24, so float(t) is exact;
+//     no conversion. |t| <= 4 * 32 * 56 * kUMax < 2^24, so float(t) is exact;
 //     acc = fmaf(float(t), wstep[n][b], acc) in ascending b; y = acc * base_m.
 // Why this form (wave4 sd_i4 STATE (4)): with FP group scales every A group pays convert + scale product + FMA per
 // output element (measured 65 TOPS of 109 at a g32); here an A group pays 1 VALU op per element and a W block 2.
@@ -41,10 +48,12 @@
 namespace strix::core::iu4a4_rot {
 inline constexpr const char* kIdentity = "dense-iu4a4-rot-v1";
 // Weight image rule (see the contract above): `amax` = v1 (the default of every binder), `mse_clip` = v2.
-enum class WeightRule : std::uint8_t { amax = 1, mse_clip = 2 };
+enum class WeightRule : std::uint8_t { amax = 1, mse_clip = 2, mse_s16 = 3 };
 inline constexpr const char* identity(WeightRule rule) {
-    return rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2" : kIdentity;
+    return rule == WeightRule::mse_s16 ? "dense-iu4a4-rot-v3" : rule == WeightRule::mse_clip ? "dense-iu4a4-rot-v2" : kIdentity;
 }
+// Lowest weight code of a rule's image: -8 for the 16-level rule (v3), -7 otherwise.
+inline constexpr int weight_code_min(WeightRule rule) { return rule == WeightRule::mse_s16 ? -8 : -7; }
 inline constexpr unsigned kBlock = 128;   // Hadamard block = weight group
 inline constexpr unsigned kGroupA = 32;   // activation group
 inline constexpr unsigned kGroupsPerBlock = kBlock / kGroupA;
@@ -54,8 +63,8 @@ inline constexpr unsigned kMaxInputs = 131072;  // keeps |C| < 2^23 (a signed 24
     return inputs != 0U && inputs % kBlock == 0U && inputs <= kMaxInputs &&
            outputs != 0U && outputs % 16U == 0U;
 }
-static_assert(std::int64_t{kMaxInputs} * 49 < (std::int64_t{1} << 23), "cumulative C must fit a signed 24-bit operand");
-static_assert(std::int64_t{kBlock} * 49 * kUMax < (std::int64_t{1} << 24), "a block's t must convert to FP32 exactly");
+static_assert(std::int64_t{kMaxInputs} * 56 < (std::int64_t{1} << 23), "cumulative C must fit a signed 24-bit operand");
+static_assert(std::int64_t{kBlock} * 56 * kUMax < (std::int64_t{1} << 24), "a block's t must convert to FP32 exactly");
 
 // Activation side, one row of `in` inputs (in % kBlock == 0, in <= kMaxInputs). `y` holds the row and is rotated in
 // place; codes[in], u[in / kGroupA]. Returns base_m.
@@ -132,6 +141,30 @@ STRIX_ROT_HD inline unsigned paired_column(unsigned n, unsigned pair_rows) {
 // requantise_codes writes the codes and returns the step (a device kernel stores it in its own layout).
 // requantise_values is the rule for any FP32 source: value(i) = input b * kBlock + i of the source column that becomes
 // rotated column n of `dst` (a source may map n to another stored row, e.g. an interleaved gate/up image).
+// The code of one rotated weight value at its block step under `rule`: [-7, 7], or [-8, 7] for mse_s16.
+STRIX_ROT_HD inline int weight_code(float value, float step, WeightRule rule) {
+    return rule == WeightRule::mse_s16 ? integer_math::a4_code_f(value, step, -8) : integer_math::a4_code_f(value, step);
+}
+// The unsigned 16-level step of a block maximum: amax / 8 (1 for a zero or an underflowing block, as a4_step_f).
+STRIX_ROT_HD inline float a4s16_step_f(float amax) {
+    const float s = amax / 8.0f;
+    return s > 0.0f ? s : 1.0f;
+}
+// Candidate k of a rule's clip search (mse_clip: k = c; mse_s16: k = 3 c + j, j = 0 v2's step, 1 +amax / 8, 2 -amax / 8).
+inline constexpr unsigned weight_candidates(WeightRule rule) {
+    return rule == WeightRule::mse_s16 ? 3U * integer_math::kA4ClipSteps : integer_math::kA4ClipSteps;
+}
+STRIX_ROT_HD inline float weight_candidate(float amax, unsigned k, WeightRule rule) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (rule != WeightRule::mse_s16) return integer_math::a4_step_f(amax * integer_math::a4_clip_ratio(k));
+    const float clipped = amax * integer_math::a4_clip_ratio(k / 3U);
+    const unsigned j = k % 3U;
+    if (j == 0U) return integer_math::a4_step_f(clipped);
+    const float s = a4s16_step_f(clipped);
+    return j == 1U ? s : -s;
+}
 // The step of one rotated block under `rule` (contract above): amax / 7, or the least-error clip candidate.
 STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
 #if defined(__clang__)
@@ -140,13 +173,13 @@ STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule)
     float amax = 0.0f;
     for (unsigned i = 0; i < kBlock; ++i) amax = a4_tiles::fabs_(v[i]) > amax ? a4_tiles::fabs_(v[i]) : amax;
     float step = integer_math::a4_step_f(amax);
-    if (rule != WeightRule::mse_clip) return step;
+    if (rule == WeightRule::amax) return step;
     float best = 0.0f;
-    for (unsigned c = 0; c < integer_math::kA4ClipSteps; ++c) {
-        const float s = integer_math::a4_step_f(amax * integer_math::a4_clip_ratio(c));
+    for (unsigned c = 0; c < weight_candidates(rule); ++c) {
+        const float s = weight_candidate(amax, c, rule);
         float err = 0.0f;
         for (unsigned i = 0; i < kBlock; ++i) {
-            const float d = v[i] - s * static_cast<float>(integer_math::a4_code_f(v[i], s));
+            const float d = v[i] - s * static_cast<float>(weight_code(v[i], s, rule));
             err += d * d;
         }
         if (c == 0U || err < best) {  // strict: the first (widest) candidate wins a tie; a NaN error never wins
@@ -166,7 +199,7 @@ STRIX_ROT_HD inline float requantise_values(const Value& value, unsigned b, unsi
     for (unsigned i = 0; i < kBlock; ++i) v[i] = value(i);
     a4_tiles::fwht128(v);
     const float step = weight_step(v, rule);
-    for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, integer_math::a4_code_f(v[i], step));
+    for (unsigned i = 0; i < kBlock; ++i) put_code(dst, b * kBlock + i, n, outputs, weight_code(v[i], step, rule));
     return step;
 }
 STRIX_ROT_HD inline float requantise_codes(const std::uint8_t* src, const std::uint16_t* src_scales, unsigned in, unsigned outputs,

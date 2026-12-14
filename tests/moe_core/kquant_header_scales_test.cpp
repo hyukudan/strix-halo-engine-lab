@@ -1,11 +1,29 @@
 #include "moe_core/kquant_header_scales.hpp"
 #include "strix/hc_parallel_projection_oracle.hpp"
+#include "strix/prefill_moe_policy.hpp"
 
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 
 int main() {
+    using Plan = strix::moe_core::KQuantScaleReuse;
+    static_assert(Plan::eligible(82, true, false, false));
+    static_assert(!Plan::eligible(80, true, false, false) && !Plan::eligible(88, true, false, false));
+    static_assert(!Plan::eligible(82, false, false, false) && !Plan::eligible(82, true, true, false) &&
+                  !Plan::eligible(82, true, false, true));
+    static_assert(Plan::resources(0, 2, 2) && Plan::resources(0, 1, 2));
+    static_assert(!Plan::resources(1, 2, 2) && !Plan::resources(0, 2, 1) && !Plan::resources(0, 0, 1));
+    const auto request = [](const char* value) {
+        return strix::PrefillMoePolicy::resolve([&](std::string_view key) -> const char* {
+            return key == "STRIX_QPF2K_MOE_REUSE_SCALES" ? value : nullptr;
+        }).reuse_scales;
+    };
+    if (request(nullptr) || request("0") || request("1x") || !request("1")) {
+        std::fprintf(stderr, "Q4_K scale reuse switch must be explicit\n");
+        return 1;
+    }
     using strix::hc_parallel_projection_oracle::half_to_float;
     strix::moe_core::KQuantHeaderScales scales;
     unsigned conversions = 0;

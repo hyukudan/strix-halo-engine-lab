@@ -90,6 +90,8 @@ strix::kernels::KernelRegistry make_registry(
         registry.add(
             make_variant(
                 "test." + key + suffix +
+                    (step.op == strix::SerialOp::moe_route || step.op == strix::SerialOp::moe_experts
+                        ? strix::moe::expansion_kernel_tag(request.moe_expansion) : "") +
                     (step.op == strix::SerialOp::moe_route && request.staged_moe_router_logits ? ".staged_logits" : "") +
                     (step.op == strix::SerialOp::moe_route && request.wave_moe_router_topk ? ".wave.parallel" :
                      step.op == strix::SerialOp::moe_route && request.ranked_moe_router_topk ? ".ranked.parallel" :
@@ -182,6 +184,42 @@ int main() {
             binding_request,
             buffer_request,
             256);
+
+    {
+        const auto qwen4 = strix::ModelContract::qwen4_35b_a3b();
+        auto request = binding_request;
+        auto buffers = buffer_request;
+        const auto native_registry = make_registry(qwen4, request);
+        const auto native = strix::compile_serial_execution(qwen4, native_registry, request, buffers);
+        request.moe_expansion = strix::moe::resolve_expansion(8, 8, 256, strix::moe::NormScale::eq4);
+        const auto bypass = strix::compile_serial_execution(qwen4, native_registry, request, buffers);
+        expect(native.kernel_plan_identity == bypass.kernel_plan_identity &&
+               native.execution_identity == bypass.execution_identity, "explicit native width preserves both identities");
+        request.moe_expansion = strix::moe::resolve_expansion(8, 16, 256, strix::moe::NormScale::none);
+        buffers.moe_expansion = request.moe_expansion;
+        const auto plain_registry = make_registry(qwen4, request);
+        const auto plain = strix::compile_serial_execution(qwen4, plain_registry, request, buffers);
+        const auto rejects = [&](const auto& candidate, const auto& layout) {
+            try { (void)strix::compile_serial_execution(qwen4, candidate, request, layout); }
+            catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(rejects(native_registry, buffers), "expanded slots reject a native kernel");
+        expect(rejects(plain_registry, buffer_request), "expanded slots reject a native buffer");
+        request.moe_expansion.scale = strix::moe::NormScale::eq4;
+        buffers.moe_expansion = request.moe_expansion;
+        expect(rejects(plain_registry, buffers), "Eq. 4 rejects plain kernel IDs for the same width");
+        const auto scaled_registry = make_registry(qwen4, request);
+        const auto scaled = strix::compile_serial_execution(qwen4, scaled_registry, request, buffers);
+        expect(native.execution_identity != plain.execution_identity &&
+               native.kernel_plan_identity != plain.kernel_plan_identity &&
+               plain.execution_identity != scaled.execution_identity &&
+               plain.kernel_plan_identity != scaled.kernel_plan_identity, "width and scaling bind both identities");
+        expect(scaled.moe_expansion == request.moe_expansion && !scaled.whole_plan_graph_safe,
+               "expanded target is eager even for graph-safe test kernels");
+        request.require_graph_safe = true;
+        expect(rejects(scaled_registry, buffers), "expanded slots reject a graph request");
+    }
 
     auto rotary_model = model;
     std::uint64_t previous = compiled.execution_identity;
