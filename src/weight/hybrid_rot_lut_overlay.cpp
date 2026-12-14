@@ -49,10 +49,34 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
     for (const auto& e : out.pack_->entries()) {
         const Site site = family.classify(e.tensor);
         const Role label = parse_role(e.coding.role);
-        if (site.role == Role::routed_expert || label == Role::routed_expert)
-            return decline(profile::DeclineOrigin::load, e.tensor + ": routed experts keep their " +
-                                                             std::string(family.routed_storage) +
-                                                             " resident storage; the overlay admits no entry for one");
+        const bool pair = is_rot_lut325_storage(e.storage);
+        if (site.role == Role::routed_expert || label == Role::routed_expert) {
+            // The routed replacement: a routed matrix of a family with a routed site, labelled routed, coded rot-lut325.
+            if (!family.routed_site || site.role != label || !pair)
+                return decline(profile::DeclineOrigin::load,
+                               e.tensor + ": routed experts keep their " + std::string(family.routed_storage) +
+                                   " resident storage; the overlay admits " +
+                                   (family.routed_site ? "a routed bank as routed-expert rot-lut325 entries only"
+                                                       : "no entry for one"));
+            if ((site.rows != 0U && site.rows != e.rows) || (site.columns != 0U && site.columns != e.columns))
+                return decline(profile::DeclineOrigin::load,
+                               e.tensor + ": pack shape " + std::to_string(e.rows) + " x " + std::to_string(e.columns) +
+                                   " is not the checkpoint's " + std::to_string(site.rows) + " x " + std::to_string(site.columns));
+            AdmittedSite admitted;
+            admitted.tensor = e.tensor;
+            admitted.role = admitted.family_role = Role::routed_expert;
+            admitted.bits = kRoutedBits;
+            admitted.rows = static_cast<std::uint32_t>(e.rows);
+            admitted.columns = static_cast<std::uint32_t>(e.columns);
+            admitted.bound = request.routed;
+            ++out.routed_sites_;
+            out.routed_bound_ += admitted.bound ? 1U : 0U;
+            out.sites_.push_back(std::move(admitted));
+            continue;
+        }
+        if (pair)
+            return decline(profile::DeclineOrigin::load, e.tensor + ": a rot-lut325 entry is a routed-expert matrix; role '" +
+                                                             e.coding.role + "' has no rot-lut325 launch");
         if (site.role == Role::unknown)
             return decline(profile::DeclineOrigin::load, e.tensor + ": not a matrix of " + std::string(family.name));
         // A head matrix may be coded for the drafter only; every other label must be the family's role.
@@ -97,6 +121,12 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
                                " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
                 log));
     }
+    if (request.routed && out.routed_sites_ == 0U)
+        static_cast<void>(profile::record_decline(
+            decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
+                       std::string(kRoutedEnv) + "=rot-lut325: the pack codes no routed-expert rot-lut325 entry; the routed banks stay on " +
+                           out.routed_storage_),
+            log));
     return out;
 }
 
@@ -117,16 +147,27 @@ Status Overlay::bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const {
     return rot_lut::bind_matrix(*pack_, site.tensor, out);
 }
 
+Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) const {
+    if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
+    return rot_lut::bind_tiles(*pack_, site.tensor, out);
+}
+
 std::string Overlay::describe() const {
     if (!on()) return "hybrid_rot_lut off";
     std::string out = "hybrid_rot_lut family=" + family_ + " tag=" + summary_.tag + " tier=" +
                       std::string(tier_word(request_.tier)) + " routed=" + routed_storage_ + " content=" +
                       hex16(pack_->identity()) + " sites=";
-    for (std::size_t i = 0; i < sites_.size(); ++i) {
-        const auto& s = sites_[i];
-        out += (i == 0U ? "" : ",") + std::string(role_name(s.role)) + ":" + s.tensor + "(" + std::to_string(s.bits) + "b," +
+    // Routed sites are one matrix per expert (tens of thousands): one count for them, the other sites by name.
+    bool first = true;
+    for (const auto& s : sites_) {
+        if (s.role == Role::routed_expert) continue;
+        out += (first ? "" : ",") + std::string(role_name(s.role)) + ":" + s.tensor + "(" + std::to_string(s.bits) + "b," +
                (s.bound ? "bound" : "incumbent") + ")";
+        first = false;
     }
+    if (routed_sites_ != 0U)
+        out += (first ? "" : ",") + std::string("routed-expert:") + std::to_string(routed_sites_) + " matrices(rot-lut325," +
+               std::to_string(routed_bound_) + " bound)";
     return out;
 }
 

@@ -6017,6 +6017,17 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-rot-lut325-tests)
         add_test(NAME strix-hip-rot-lut325-tests COMMAND strix-hip-rot-lut325-tests)
         set_tests_properties(strix-hip-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+        # Integer routed-expert walk (rot-lut325-h64-pair-a8g64-v1): device bits against the host statement, and with
+        # --bench the no-model timing of one routed block at a serving shape.
+        add_executable(strix-hip-rot-lut325-moe-tests tests/hip_rot_lut325_moe_tests.hip)
+        set_target_properties(strix-hip-rot-lut325-moe-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut325-moe-tests PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+        target_link_libraries(strix-hip-rot-lut325-moe-tests PRIVATE strix_hip_rot_lut)
+        target_compile_options(strix-hip-rot-lut325-moe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
+        strix_target_warnings(strix-hip-rot-lut325-moe-tests)
+        add_test(NAME strix-hip-rot-lut325-moe-tests COMMAND strix-hip-rot-lut325-moe-tests)
+        set_tests_properties(strix-hip-rot-lut325-moe-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
     endif()
     # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
     add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)

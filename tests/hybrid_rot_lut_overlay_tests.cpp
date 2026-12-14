@@ -116,6 +116,10 @@ wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpo
     for (const auto& e : entries) {
         const SourceMatrix m = make_source(e.rows, e.columns, seed++);
         std::vector<float> w = m.values;
+        if (e.bits == rl::kPairBits) {  // a routed expert matrix as rot-lut325 tiles
+            rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {}, rl::build::code_pair_matrix(w, m.rows, m.columns));
+            continue;
+        }
         rl::build::Recipe recipe;
         recipe.bits = e.bits;
         recipe.threads = 1;
@@ -184,6 +188,18 @@ void test_request() {
               bad(hy::kRolesEnv, "lm"),
           "routed experts and unknown roles are not selectable");
     check(bad(hy::kWideEnv, "on") && bad(hy::kExactOptInEnv, "yes") && bad(hy::kTierEnv, "quality"), "unknown values refused");
+    {
+        // The routed replacement is its own explicit switch: off by default, one admitted word.
+        Env env = full;
+        check(!hy::request_from(lookup(env)).routed, "routed replacement is off by default");
+        env[hy::kRoutedEnv] = "rot-lut325";
+        check(hy::request_from(lookup(env)).routed, "routed replacement selected");
+        env[hy::kRoutedEnv] = "off";
+        check(!hy::request_from(lookup(env)).routed, "routed replacement off by word");
+        check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
+        const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
+        check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
+    }
     check(hy::roles_text(hy::kOverlayRoles) == "head,dense,shared-expert,drafter" && hy::roles_text(0) == "none", "roles text");
     check(hy::parse_role("expert") == hy::Role::routed_expert && hy::parse_role("shared-expert") == hy::Role::shared_expert &&
               hy::parse_role("x") == hy::Role::unknown && hy::mask(hy::Role::routed_expert) == 0U,
@@ -556,8 +572,8 @@ void test_row_windows() {
 void test_residency(const std::string& dir, const wei::Digest256& checkpoint) {
     namespace glm = strix::glm::hybrid_rot_lut;
     check(hy::supersedes(hy::Role::head) && hy::supersedes(hy::Role::dense) && hy::supersedes(hy::Role::shared_expert) &&
-              !hy::supersedes(hy::Role::drafter) && !hy::supersedes(hy::Role::routed_expert) && !hy::supersedes(hy::Role::unknown),
-          "supersedes: head, dense and shared-expert serve every pass; drafter, routed and unknown do not");
+              !hy::supersedes(hy::Role::drafter) && hy::supersedes(hy::Role::routed_expert) && !hy::supersedes(hy::Role::unknown),
+          "supersedes: head, dense, shared-expert and a bound routed bank serve every pass; drafter and unknown do not");
     // supersedes() agrees with route(): a superseding label never answers incumbent for a non-empty pass.
     for (const hy::Role role : {hy::Role::head, hy::Role::dense, hy::Role::shared_expert, hy::Role::drafter})
         for (const hy::Pass pass : {hy::Pass::decode, hy::Pass::verify, hy::Pass::draft, hy::Pass::prefill})
@@ -648,6 +664,123 @@ void test_residency(const std::string& dir, const wei::Digest256& checkpoint) {
 
 }  // namespace
 
+// The routed replacement: rot-lut325 routed-expert entries, bound only by the explicit switch on a family with a routed
+// launch site, replacing the routed bank at plan time (no incumbent byte allocated, double_resident_bytes == 0).
+void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace pair = strix::core::rot_lut325;
+    const hy::Family routed_family{"routed", "native routed banks", hy::classify_module_names, hy::mask(hy::Role::head), 0, true};
+    const hy::Family plain_family{"plain", "native routed banks", hy::classify_module_names, hy::mask(hy::Role::head), 0};
+    const std::string head = "lm_head.weight", gate = "model.layers.9.mlp.experts.17.gate_proj.weight",
+                      down = "model.layers.9.mlp.experts.17.down_proj.weight", other = "model.layers.9.mlp.experts.18.gate_proj.weight";
+    const std::string path = dir + "/routed.rotlut-pack";
+    (void)write_pack(path, checkpoint,
+                     {{head, "head", 6U, 16U, 512U}, {gate, "routed-expert", rl::kPairBits, 16U, 256U}, {down, "expert", rl::kPairBits, 16U, 128U}});
+
+    // Off (the default): the pack is admitted, its routed entries are known and unbound, and every routed bank is kept.
+    hy::Request off = request_for(path, checkpoint, hy::Tier::turbo);
+    const Opened unselected = open(routed_family, off);
+    check(unselected.overlay.on() && unselected.overlay.routed_sites() == 2U && unselected.overlay.routed_bound() == 0U,
+          "routed: entries are admitted unbound without the switch");
+    check(unselected.overlay.summary().lut325_entries == 2U && unselected.overlay.summary().first_gate == "turbo" &&
+              unselected.overlay.summary().identity == std::string(rl::kPairMixedPrefix) + std::string(rl::kLut6Identity),
+          "routed: a pack with a 3.25-bit entry names both identities and has first gate turbo");
+    check(hy::keeps_incumbent(unselected.overlay.sites(), gate) && hy::keeps_incumbent(unselected.overlay.sites(), down),
+          "routed: unselected routed banks keep their incumbent storage");
+    check(unselected.overlay.head() != nullptr && unselected.overlay.head()->bound, "routed: the head of the same pack still binds");
+
+    // Selected: bound, superseding, and the incumbent is skipped at plan time.
+    hy::Request on = off;
+    on.routed = true;
+    const Opened selected = open(routed_family, on);
+    check(selected.overlay.on() && selected.overlay.routed_bound() == 2U, "routed: the switch binds the rot-lut325 routed entries");
+    const hy::AdmittedSite* site = selected.overlay.find(gate);
+    check(site && site->bound && site->role == hy::Role::routed_expert && site->bits == hy::kRoutedBits && site->rows == 16U &&
+              site->columns == 256U,
+          "routed: site record");
+    check(!hy::keeps_incumbent(selected.overlay.sites(), gate) && !hy::keeps_incumbent(selected.overlay.sites(), down) &&
+              hy::keeps_incumbent(selected.overlay.sites(), other),
+          "routed: a bound routed matrix skips its incumbent; an expert the pack does not code keeps it");
+    check(selected.overlay.describe().find("routed-expert:2 matrices(rot-lut325,2 bound)") != std::string::npos,
+          "routed: describe counts the routed sites instead of listing them");
+    if (site) {
+        rl::PackTiles tiles;
+        const auto status = selected.overlay.bind_tiles(*site, tiles);
+        check(static_cast<bool>(status) && tiles.shape == pair::Shape{16U, 256U, 1U} && tiles.tiles.size() == tiles.shape.bytes() &&
+                  (reinterpret_cast<std::uintptr_t>(tiles.tiles.data()) % pair::kAlignment) == 0U,
+              "routed: the tiles of an entry bind, aligned, with the entry's shape: " + status.detail);
+        rl::PackMatrix matrix;
+        check(!selected.overlay.bind(*site, matrix), "routed: the row-scale loader refuses a rot-lut325 entry");
+        const hy::AdmittedSite* bound_head = selected.overlay.head();
+        check(bound_head && !selected.overlay.bind_tiles(*bound_head, tiles), "routed: the tile loader refuses a G32 entry");
+        // A rank's window of the entry (half of the input groups) holds the source's codes: the bank a rank uploads.
+        check(static_cast<bool>(selected.overlay.bind_tiles(*site, tiles)), "routed: rebind");
+        const pair::Shape half{16U, 128U, 1U};
+        std::vector<std::uint8_t> window(half.bytes());
+        pair::window(tiles.view(), 0U, 0U, 16U, 2U, 2U, half, window);
+        const auto part = pair::View::open(window);
+        bool same = true;
+        for (unsigned r = 0; r < 16U; ++r)
+            for (unsigned g = 0; g < 2U; ++g) {
+                const auto a = tiles.view().group(0U, r, 2U + g), b = part.group(0U, r, g);
+                same = same && a.words == b.words && a.scale == b.scale;
+            }
+        check(same, "routed: a rank window keeps every code and scale of its groups");
+    }
+
+    // Residency receipt of a replaced bank, and its negative control (the additive defect must be counted).
+    const std::uint64_t base = 900000U, resident = pair::Shape{16U, 128U, 1U}.bytes(), whole = pair::Shape{16U, 256U, 1U}.bytes();
+    hy::Residency replaced;
+    replaced.add(hy::Role::routed_expert, base, resident, whole, !hy::keeps_incumbent(selected.overlay.sites(), gate));
+    check(replaced.double_resident_bytes == 0U && !replaced.double_resident() && replaced.replaced_base_bytes == base &&
+              replaced.overlay_bytes == resident && replaced.trimmed_overlay_bytes == whole - resident &&
+              replaced.net_saved_bytes() == static_cast<std::int64_t>(base) - static_cast<std::int64_t>(resident),
+          "routed residency: a bank skipped at plan time leaves double_resident_bytes == 0");
+    hy::Residency additive;
+    additive.add(hy::Role::routed_expert, base, resident, whole, !hy::keeps_incumbent(unselected.overlay.sites(), gate));
+    check(additive.double_resident_bytes == base && additive.double_resident(),
+          "routed residency (negative control): an incumbent bank kept next to its replacement is counted");
+
+    // Tier: 3.25 bit needs TURBO; EXACT needs the explicit opt-in; baseline refuses.
+    hy::Request fast = on;
+    fast.tier = hy::Tier::fast;
+    check(declined(open(routed_family, fast), "requires the TURBO profile"), "routed: FAST refuses a pack with a 3.25-bit entry");
+    hy::Request exact = on;
+    exact.tier = hy::Tier::exact;
+    check(!open(routed_family, exact).overlay.on(), "routed: EXACT refuses the routed replacement");
+
+    // Admission: a family without a routed site, another label, another width, a non-routed matrix coded rot-lut325.
+    check(declined(open(plain_family, on), "routed experts keep their") && !open(plain_family, on).overlay.on(),
+          "routed: a family without a routed launch site refuses the pack as a whole");
+    {
+        const std::string bad = dir + "/routed-as-dense.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{gate, "dense", rl::kPairBits, 8U, 256U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "routed experts keep their"),
+              "routed: a routed matrix under another label is refused");
+    }
+    {
+        const std::string bad = dir + "/routed-g32.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{gate, "routed-expert", 4U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "rot-lut325 entries only"),
+              "routed: a routed bank coded in a G32 width is refused");
+    }
+    {
+        const std::string bad = dir + "/head-325.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{head, "head", rl::kPairBits, 8U, 256U}});
+        check(declined(open(routed_family, request_for(bad, checkpoint, hy::Tier::turbo)), "has no rot-lut325 launch"),
+              "routed: a non-routed matrix coded rot-lut325 is refused");
+    }
+    {
+        // The switch on a pack without routed entries: one record, and the pack's other sites still bind.
+        const std::string none = dir + "/no-routed.rotlut-pack";
+        (void)write_pack(none, checkpoint, {{head, "head", 6U, 16U, 512U}});
+        hy::Request r = request_for(none, checkpoint, hy::Tier::turbo);
+        r.routed = true;
+        const Opened o = open(routed_family, r);
+        check(o.overlay.on() && o.log.find("codes no routed-expert rot-lut325 entry") != std::string::npos,
+              "routed: the switch on a pack without routed entries is one decline record");
+    }
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -679,6 +812,7 @@ int main() {
         test_resident_bytes();
         test_row_windows();
         test_residency(dir.string(), checkpoint);
+        test_routed(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

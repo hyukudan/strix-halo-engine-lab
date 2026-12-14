@@ -231,6 +231,7 @@ SITE_TIERS = {
     "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
     "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",
     "STRIX_HYBRID_ROT_LUT_ROLES": "fast",
+    "STRIX_HYBRID_ROT_LUT_ROUTED": "turbo",
     "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
     # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
     "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",

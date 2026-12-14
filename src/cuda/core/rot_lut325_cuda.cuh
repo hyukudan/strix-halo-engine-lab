@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
 
 namespace strix::cuda::core::rot_lut325 {
@@ -20,6 +21,18 @@ constexpr Words table(const std::array<std::int8_t, 16>& levels) {
 }
 inline constexpr auto kXTable = table(rl::kX);
 inline constexpr auto kYTable = table(rl::kY);
+// The signed levels of the integer walk, sixteen bytes in two words.
+struct Bytes16 { unsigned long long lo, hi; };
+constexpr Bytes16 signed_table(const std::array<std::int8_t, 16>& levels) {
+    Bytes16 t{};
+    for (unsigned i = 0; i < 8; ++i) {
+        t.lo |= static_cast<unsigned long long>(static_cast<std::uint8_t>(levels[i])) << (8 * i);
+        t.hi |= static_cast<unsigned long long>(static_cast<std::uint8_t>(levels[8 + i])) << (8 * i);
+    }
+    return t;
+}
+inline constexpr auto kXLevels = signed_table(rl::kX);
+inline constexpr auto kYLevels = signed_table(rl::kY);
 
 // Each half-warp owns one copy of both codebooks in registers. A lane
 // holds one level per coordinate. Shuffles address the two 16-lane
@@ -47,6 +60,32 @@ struct Warp32 {
                            __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 16U) & 15U), 16) * scale,
                            __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 24U) & 15U), 16) * scale);
     }
+    // Four nibbles, one per byte, to their four signed level bytes.
+    template <bool Y>
+    __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
+        constexpr auto t = Y ? kYLevels : kXLevels;
+        unsigned out = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < 32; j += 8) {
+            const unsigned n = (nibbles >> j) & 15U;
+            out |= static_cast<unsigned>(((n & 8U ? t.hi : t.lo) >> (8U * (n & 7U))) & 255U) << j;
+        }
+        return out;
+    }
+    __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
+        #pragma unroll
+        for (unsigned j = 0; j < 32; j += 8)
+            sum += static_cast<int>(static_cast<signed char>(levels >> j)) * static_cast<int>(static_cast<signed char>(codes >> j));
+        return sum;
+    }
+};
+
+struct Runtime {
+    using Grid = dim3;
+    using Error = cudaError_t;
+    using Stream = cudaStream_t;
+    static constexpr Error invalid = cudaErrorInvalidValue, success = cudaSuccess;
+    static Error last_error() { return cudaGetLastError(); }
 };
 
 }  // namespace strix::cuda::core::rot_lut325

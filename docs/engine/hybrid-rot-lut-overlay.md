@@ -3,8 +3,9 @@
 Status: opt-in candidate arm. Host contract and its tests pass; every touched HIP unit compiles. No device run, no
 quality gate and no timing exist yet, so no profile column names it and nothing is on by default.
 
-The large routed MoE families keep their routed expert banks on the storage they load them in. The overlay replaces
-only the resident form of non-routed matrices with entries of a checked rot-lut pack
+The large routed MoE families keep their routed expert banks on the storage they load them in by default. The overlay
+replaces the resident form of non-routed matrices and, under its own switch, of the routed banks
+([routed replacement](#routed-replacement)) with entries of a checked rot-lut pack
 (`rot-lut4-g32-v1` / `rot-lut6-g32-v1`, [pack loader](../../include/strix/weight/rot_lut_pack.hpp)).
 
 | Pack role | Matrices | In the overlay |
@@ -13,7 +14,7 @@ only the resident form of non-routed matrices with entries of a checked rot-lut 
 | `dense` | attention projections, dense FFN layers | yes |
 | `shared-expert` | the always-on expert of a MoE layer | yes |
 | `drafter` | a matrix read by draft passes only | yes, the target verifies every draft |
-| `expert` / `routed-expert` | routed expert banks | never: the pack is refused as a whole |
+| `expert` / `routed-expert` | routed expert banks | only as rot-lut325 entries, when selected, in a family with a routed launch site ([routed replacement](#routed-replacement)); otherwise the pack is refused as a whole |
 
 Home: [contract](../../include/strix/weight/hybrid_rot_lut_overlay.hpp) (backend neutral) and
 [device half](../../include/strix/hip_hybrid_rot_lut_overlay.hpp) (HIP launches of the shared rot-lut launcher; no
@@ -29,6 +30,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325` | `rot-lut325`: bind the pack's routed-expert rot-lut325 entries in place of the family's routed banks (a family with a routed launch site only; first gate TURBO). Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
 | `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |
@@ -107,6 +109,30 @@ that exchange. The MiniMax-M3.1 sites are in the same position: its output proje
 columns and publishes into the exchange, and its shared expert runs as a bank of the expert kernels. None of
 these is a row window of one matrix, so binding them is a trait of those kernel families and their exchange
 plans. The head is the one site of these forwards that already is a single matrix to FP32 scores.
+
+## Routed replacement
+
+`STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325` binds the routed-expert
+entries of the pack in place of the family's routed banks. It is off
+by default. Off, an admitted pack's routed entries stay unbound and
+the routed banks are untouched.
+
+- **Entries.** One [rot-lut325](rot-lut325.md#pack-entries) entry per
+  expert matrix, labelled `routed-expert` (or `expert`), of the
+  checkpoint shape. A routed matrix in another width or under another
+  label refuses the pack. So does a rot-lut325 entry for a matrix
+  that is not routed.
+- **Tier.** A pack with a 3.25-bit entry has first gate TURBO. EXACT
+  needs the explicit opt-in arm. A baseline run refuses it.
+- **Plan-time skip.** `keeps_incumbent` is false for a bound routed
+  site. The family skips the incumbent bank in its memory plan and in
+  its load, so the incumbent bytes are never allocated. The residency
+  receipt counts a replaced layer whose incumbent matrix is resident
+  as `double_resident_bytes` and the load stops.
+- **Evaluation.** The family's routed launch on the shared integer
+  walk (`rot-lut325-h64-pair-a8g64-v1`), for every pass.
+
+No family binds a routed launch site yet, so a pack with routed entries is still refused as a whole.
 
 ## Qualification still owed
 

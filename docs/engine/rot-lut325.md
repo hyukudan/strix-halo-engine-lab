@@ -161,6 +161,67 @@ external evidence for the loader to verify. Binding does not certify
 quality or promote any model default. Prefix and state identities must
 distinguish the actual prefill arithmetic.
 
+## Integer evaluation
+
+`rot-lut325-h64-pair-a8g64-v1` evaluates the same image with an 8-bit
+input. It is its own arithmetic identity, not the FP32 walk.
+
+- **Input stage** (`stage_a8`). A row is rotated once per 64-column
+  group (the signed H64 of the image) and coded as 64 signed bytes
+  with one FP32 step: `peak = max |x|`, `step = peak / 127`,
+  `code = rint(clamp(x * (127 / peak), -127, 127))`. A nonfinite value
+  makes the step of its group NaN. One stage serves every expert and
+  every matrix that reads the row.
+- **Walk** (`walk_a8`). A tile is decoded once into signed level
+  bytes (the two 16-entry tables through a byte permute, no memory
+  table) and applied to each pair with 4-byte integer dots. A group
+  contributes `fma(float(sum level * code), weight scale * step, lane
+  sum)`: the integer sum is exact, so the only rounding is the input
+  code and the FP32 lane sums. Lanes and their XOR tree are those of
+  the FP32 walk. A value depends on its own input row and expert only.
+- **Pairs.** A walk takes direct pairs (one per routed slot, a decode
+  step or a verify window) or the expert-major lists of
+  `moe_core/compact_route_plan.hpp` (grouped prompt rows, `chunk` 4).
+  `project_a8` writes raw projections of one bank. A gated walk
+  evaluates the gate and the up bank of a pair in the same wave and
+  applies the family's activation. `combine_pairs` folds a row's pairs
+  in slot order by FMA.
+- **Windows.** `window` copies rows and groups of one expert into a
+  bank of another shape without changing a code or a scale. A
+  tensor-parallel rank keeps its output rows of gate and up and its
+  input groups of down this way.
+
+gfx1151 resources of the kernels (compiler report, wave32). None uses
+LDS or scratch and none spills.
+
+| Kernel | VGPRs | Occupancy | Per group of 64 weights |
+|---|---:|---:|---|
+| `stage_a8` | 14 | 16 | one wave per group |
+| `walk_a8` plain, chunk 1 | 57 | 16 | 32 byte permutes, 16 integer dots, 1 FMA |
+| `walk_a8` plain, chunk 4 | 97 | 12 | 32 byte permutes, 64 integer dots, 4 FMA |
+| `walk_a8` gated, chunk 1 | 92 | 16 | 64 byte permutes, 32 integer dots, 2 FMA |
+| `walk_a8` gated, chunk 4 | 103 | 12 | 64 byte permutes, 128 integer dots, 8 FMA |
+| `combine_pairs` | 7 | 16 | one FMA per pair and output |
+
+The FP32 walk spends 32 byte permutes and about 127 FMA on the same
+group for one input row. `strix-hip-rot-lut325-moe-tests` compares
+every device result bit for bit with the host statement
+(`stage_a8`, `gemv_a8`), and with `--bench` times one routed block at
+a serving shape with synthetic codes. A number from that bench is a
+kernel receipt, not a model speed.
+
+## Pack entries
+
+A checked rot-lut pack (`strix/weight/rot_lut_pack.hpp`) holds one
+entry per matrix: storage `strix.rot_lut325_h64`, coder label
+`rot-lut325-h64-pair-v1`, no tensor header, the tiles as payload.
+`strix-rot-lut-pack-build` codes a plan line `TENSOR 325 ROLE` with
+the fixed-table coder. The coder reads no statistics, so such lines
+code side by side under `--jobs` and the pack bytes do not depend on
+the job count. A pack with a 3.25-bit entry has first gate TURBO.
+The [hybrid overlay](hybrid-rot-lut-overlay.md#routed-replacement)
+binds such entries as routed expert banks.
+
 ## Testing
 
 Run `ctest --test-dir build -R rot-lut325 --output-on-failure` for

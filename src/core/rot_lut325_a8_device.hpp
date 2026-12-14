@@ -1,0 +1,250 @@
+#pragma once
+
+// Integer walk of RotLUT-3.25 (rot-lut325-h64-pair-a8g64-v1) for either
+// backend. One input stage per row serves every expert and every matrix
+// that reads the row. A weight tile is decoded once into signed level
+// bytes and applied to each pair with 4-byte integer dots. The host
+// statement is strix::core::rot_lut325::stage_a8 and gemv_a8.
+#include "core/rot_lut325_device.hpp"
+
+namespace strix::core::rot_lut325::device {
+
+inline constexpr unsigned kBurstTiles = 8;
+
+struct StageA8 {
+    const float* input;  // [rows, 64 * groups]
+    std::int8_t* codes;  // [rows, 64 * groups]
+    float* steps;        // [rows, groups]
+    unsigned groups;
+};
+
+__device__ __forceinline__ float finite_magnitude(float x) {
+    const float m = fabsf(x);
+    return m <= 3.4028234663852886e38F ? m : __int_as_float(0x7f800000);
+}
+
+template <class Ops, unsigned D>
+__device__ __forceinline__ float peak_step(float peak) {
+    return fmaxf(peak, Ops::template peer<D>(peak));
+}
+
+__device__ __forceinline__ std::int8_t a8_code(float x, float peak, float inv) {
+    const float code = inv != 0.0F ? x * inv : (x / peak) * kCodeMax;
+    return static_cast<std::int8_t>(__float2int_rn(fminf(kCodeMax, fmaxf(-kCodeMax, code))));
+}
+
+// Grid (groups / 4 rounded up, rows). One wave rotates and codes one group.
+template <class Ops>
+__global__ void stage_a8(StageA8 s) {
+    const unsigned g = blockIdx.x * kWaves + threadIdx.x / kLanes;
+    if (g >= s.groups) return;
+    const unsigned lane = threadIdx.x % kLanes;
+    const std::size_t group = std::size_t{blockIdx.y} * s.groups + g, first = group * kGroup;
+    const float lo = s.input[first + lane], hi = s.input[first + lane + 32];
+    const float a = half_transform<Ops>(negative(lane) ? -lo : lo, lane);
+    const float b = half_transform<Ops>(negative(lane + 32) ? -hi : hi, lane);
+    const float u = (a + b) * 0.125F, v = (a - b) * 0.125F;
+    float peak = fmaxf(finite_magnitude(u), finite_magnitude(v));
+    peak = peak_step<Ops, 1>(peak);
+    peak = peak_step<Ops, 2>(peak);
+    peak = peak_step<Ops, 4>(peak);
+    peak = peak_step<Ops, 8>(peak);
+    peak = peak_step<Ops, 16>(peak);
+    const bool finite = peak <= 3.4028234663852886e38F;
+    const bool coded = finite && peak != 0.0F;
+    const float inv = coded && peak >= 0x1p-119F ? kCodeMax / peak : 0.0F;
+    s.codes[first + lane] = coded ? a8_code(u, peak, inv) : std::int8_t{0};
+    s.codes[first + lane + 32] = coded ? a8_code(v, peak, inv) : std::int8_t{0};
+    if (!lane) s.steps[group] = finite ? peak / kCodeMax : __int_as_float(0x7fc00000);
+}
+
+// Expert-major pair lists in the layout of moe_core/compact_route_plan.hpp,
+// or direct pairs. Pair p writes output row p of the walk.
+struct Pairs {
+    const std::uint32_t* count;    // null: direct. Group y is then pair y of expert experts[y].
+    const std::uint32_t* experts;  // one per group
+    const std::uint32_t* begins;   // count + 1 (unused when direct)
+    const std::uint32_t* rows;     // input row of a pair. Null: the pair itself, or row zero
+    bool pair_inputs;              // with null rows: pair p reads input row p
+};
+
+struct WalkA8 {
+    const std::uint8_t* tiles[2];
+    const std::int8_t* codes;
+    const float* steps;
+    float* out;  // [pairs, rows]
+    Pairs pairs;
+    unsigned rows, experts, lane_shift, ksteps, panels, groups, burst;
+};
+
+struct Plain {
+    static constexpr unsigned kMatrices = 1;
+    __device__ static __forceinline__ float value(float a, float) { return a; }
+};
+// Gate and up of one pair in the same wave, then the family's activation.
+template <class Act>
+struct Gated {
+    static constexpr unsigned kMatrices = 2;
+    __device__ static __forceinline__ float value(float gate, float up) { return Act::apply(gate, up); }
+};
+
+struct TileWords {
+    uint4 a;
+    uint2 b;
+    unsigned f;
+};
+__device__ __forceinline__ TileWords load_words(const std::uint8_t* t, unsigned lane) {
+    return {reinterpret_cast<const uint4*>(t)[lane], reinterpret_cast<const uint2*>(t + 16 * kLanes)[lane],
+            reinterpret_cast<const std::uint16_t*>(t + kScaleOffset)[lane]};
+}
+
+// w[2p] and w[2p+1] hold positions 8p .. 8p+3 and 8p+4 .. 8p+7 of a half.
+template <class Ops>
+__device__ __forceinline__ void half_levels(unsigned a, unsigned b, unsigned c, unsigned* w) {
+    const unsigned code[4]{a, b, c, fourth(a, b, c)};
+    #pragma unroll
+    for (unsigned p = 0; p < 4; ++p) {
+        w[2 * p] = Ops::template levels<false>(code[p] & 0x0f0f0f0fU);
+        w[2 * p + 1] = Ops::template levels<true>((code[p] >> 2U) & 0x0f0f0f0fU);
+    }
+}
+
+template <class Ops>
+__device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
+    int dot = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint4 a = q[i];
+        dot = Ops::dot4(w[4 * i], a.x, dot);
+        dot = Ops::dot4(w[4 * i + 1], a.y, dot);
+        dot = Ops::dot4(w[4 * i + 2], a.z, dot);
+        dot = Ops::dot4(w[4 * i + 3], a.w, dot);
+    }
+    return dot;
+}
+
+// Grid (panels / (4 * burst) rounded up, groups). A wave owns `burst`
+// consecutive panels of 32 / L output rows of one expert and walks them
+// once per Chunk pairs, so the route lists and the input rows of a chunk
+// are resolved once for several tiles. A value depends on its pair and
+// output row only, so any Chunk, burst and grouping give the same bits.
+// An expert outside the bank poisons its pairs without a weight read.
+template <class Ops, class Epilogue, unsigned Chunk>
+__global__ void walk_a8(WalkA8 w) {
+    constexpr unsigned M = Epilogue::kMatrices;
+    const unsigned panel0 = Ops::uniform_panel((blockIdx.x * kWaves + threadIdx.x / kLanes) * w.burst);
+    if (panel0 >= w.panels) return;
+    const unsigned panel1 = panel0 + w.burst < w.panels ? panel0 + w.burst : w.panels;
+    const unsigned lanes = 1U << w.lane_shift;
+    const unsigned lane = threadIdx.x % kLanes, within = lane & (lanes - 1);
+    const unsigned group = blockIdx.y;
+    unsigned first = group, count = 1;
+    if (w.pairs.count) {
+        if (group >= *w.pairs.count) return;
+        first = w.pairs.begins[group];
+        count = w.pairs.begins[group + 1] - first;
+    }
+    const unsigned expert = w.pairs.experts[group];
+    const unsigned row0 = (panel0 << (5U - w.lane_shift)) + (lane >> w.lane_shift);
+    const unsigned panel_rows = kLanes >> w.lane_shift;
+    if (expert >= w.experts) {
+        if (!within)
+            for (unsigned p = first; p < first + count; ++p)
+                for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows)
+                    w.out[std::size_t{p} * w.rows + row] = __int_as_float(0x7fc00000);
+        return;
+    }
+    const std::size_t stride = std::size_t{w.ksteps} * kTileBytes;
+    const std::size_t tile0 = (std::size_t{expert} * w.panels + panel0) * stride;
+    #pragma unroll 1
+    for (unsigned base = 0; base < count; base += Chunk) {
+        unsigned input[Chunk];
+        #pragma unroll
+        for (unsigned c = 0; c < Chunk; ++c) {
+            // A short chunk repeats its first pair and stores nothing for the repeat.
+            const unsigned p = first + base + (base + c < count ? c : 0U);
+            input[c] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
+        }
+        std::size_t tile = tile0;
+        #pragma unroll 1
+        for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows) {
+            float sum[M][Chunk]{};
+            #pragma unroll 1
+            for (unsigned step = 0; step < w.ksteps; ++step, tile += kTileBytes) {
+                unsigned level[M][16];
+                float scale[M];
+                #pragma unroll
+                for (unsigned m = 0; m < M; ++m) {
+                    const auto t = load_words(w.tiles[m] + tile, lane);
+                    half_levels<Ops>(t.a.x, t.a.y, t.a.z, level[m]);
+                    half_levels<Ops>(t.a.w, t.b.x, t.b.y, level[m] + 8);
+                    scale[m] = Ops::widen(half_bits(t.f)) * kUnit;
+                }
+                const unsigned g = step * lanes + within;
+                #pragma unroll
+                for (unsigned c = 0; c < Chunk; ++c) {
+                    const std::size_t at = std::size_t{input[c]} * w.groups + g;
+                    const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                    const float x = w.steps[at];
+                    #pragma unroll
+                    for (unsigned m = 0; m < M; ++m)
+                        sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level[m], q)), scale[m] * x, sum[m][c]);
+                }
+            }
+            #pragma unroll
+            for (unsigned m = 0; m < M; ++m) {
+                reduce<Ops, 1>(sum[m], lanes);
+                reduce<Ops, 2>(sum[m], lanes);
+                reduce<Ops, 4>(sum[m], lanes);
+                reduce<Ops, 8>(sum[m], lanes);
+                reduce<Ops, 16>(sum[m], lanes);
+            }
+            if (!within) {
+                #pragma unroll
+                for (unsigned c = 0; c < Chunk; ++c)
+                    if (base + c < count)
+                        w.out[std::size_t{first + base + c} * w.rows + row] = Epilogue::value(sum[0][c], sum[M - 1][c]);
+            }
+        }
+    }
+}
+
+template <class Ops, class Runtime>
+typename Runtime::Error launch_stage_a8(const StageA8Launch& a, typename Runtime::Stream stream) {
+    if (!a.valid()) return Runtime::invalid;
+    const unsigned groups = a.columns / kGroup;
+    stage_a8<Ops><<<typename Runtime::Grid((groups + kWaves - 1) / kWaves, a.rows), kThreads, 0, stream>>>(
+        StageA8{a.x.data(), a.codes.data(), a.steps.data(), groups});
+    return Runtime::last_error();
+}
+
+// Chunk 1 for a step of a few rows, where almost every expert holds one
+// pair. Chunk 4 once experts hold several (grouped prompt rows).
+template <class Ops, class Runtime, class Epilogue>
+typename Runtime::Error launch_walk_a8(const WalkA8Launch& a, typename Runtime::Stream stream) {
+    if (!a.valid(Epilogue::kMatrices)) return Runtime::invalid;
+    const auto s = a.shape;
+    const unsigned panels = s.rows / (kLanes / s.lanes());
+    // About eight tiles per matrix per wave: the setup of a wave is then a small part of its walk.
+    const unsigned ksteps = s.groups() / s.lanes(), burst = ksteps >= kBurstTiles ? 1U : kBurstTiles / ksteps;
+    const WalkA8 w{{a.tiles[0].data(), a.tiles[Epilogue::kMatrices - 1].data()}, a.codes.data(), a.steps.data(),
+                   a.out.data(),
+                   {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.pair_inputs},
+                   s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
+                   panels, s.groups(), burst};
+    const typename Runtime::Grid grid(1 + (panels - 1) / (kWaves * burst), a.pairs.groups);
+    if (a.chunk == 1) walk_a8<Ops, Epilogue, 1><<<grid, kThreads, 0, stream>>>(w);
+    else walk_a8<Ops, Epilogue, 4><<<grid, kThreads, 0, stream>>>(w);
+    return Runtime::last_error();
+}
+
+template <class Ops, class Runtime>
+typename Runtime::Error launch_combine_pairs(const CombineLaunch& a, typename Runtime::Stream stream) {
+    if (!a.valid()) return Runtime::invalid;
+    moe_core::rot_lut325::combine_pairs<Ops><<<typename Runtime::Grid(1 + (a.width - 1) / kThreads, a.rows), kThreads, 0,
+                                               stream>>>(a.projected.data(), a.coefficients.data(), a.inverse,
+                                                         a.out.data(), a.top_k, a.width);
+    return Runtime::last_error();
+}
+
+}  // namespace strix::core::rot_lut325::device

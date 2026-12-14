@@ -75,7 +75,8 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
         return decline(profile::DeclineOrigin::backend, "the device has no rot-lut tensor schedule: " + std::string(refusal));
     try {
         for (const auto& site : overlay.sites()) {
-            if (!site.bound) continue;
+            // A routed (rot-lut325) site is the family's bank, assembled and launched by its routed site, not a matrix here.
+            if (!site.bound || site.role == hy::Role::routed_expert) continue;
             weight::rot_lut::PackMatrix host;
             if (const auto status = overlay.bind(site, host); !status)
                 return decline(profile::DeclineOrigin::load, site.tensor + ": " + status.detail);

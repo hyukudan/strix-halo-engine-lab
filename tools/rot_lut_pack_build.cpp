@@ -25,7 +25,8 @@
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
-//   BITS 4 or 6; ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
+//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one plain line per expert
+//   matrix, TENSOR 325 routed-expert, no INPUT and no options; such lines code side by side under --jobs); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
 //   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head),
 //   within the coder's bounds.
@@ -225,8 +226,11 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
-        if (f[1] != "4" && f[1] != "6") bad("BITS must be 4 or 6");
-        line.bits = f[1] == "4" ? 4U : 6U;
+        if (f[1] != "4" && f[1] != "6" && f[1] != "325") bad("BITS must be 4, 6 or 325 (rot-lut325, 3.25 bit per weight)");
+        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : rl::kPairBits;
+        // The 3.25-bit coder is a fixed-table function of the matrix: it reads no statistics and takes no options.
+        if (line.bits == rl::kPairBits && f.size() > 3U && !(f.size() == 4U && f[3] == "-"))
+            bad("a 325 line is plain: TENSOR 325 ROLE");
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
@@ -349,6 +353,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     if (const auto status = pack.verify_identity(); !status) throw std::runtime_error(status.detail);
     if (const auto status = pack.verify_payloads(); !status) throw std::runtime_error(status.detail);
     for (const auto& e : pack.entries()) {
+        if (wei::is_rot_lut325_storage(e.storage)) {
+            rl::PackTiles tiles;
+            if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
+            continue;
+        }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
@@ -356,11 +365,12 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
-                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"weights\":%llu,"
+                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
                 json(path).c_str(), summary.identity.c_str(), summary.tag.c_str(), hex(pack.identity()).c_str(),
                 hex(pack.checkpoint()).c_str(), checkpoint ? "true" : "false", std::string(summary.first_gate).c_str(),
-                summary.lut4_entries, summary.lut6_entries, static_cast<unsigned long long>(summary.weights),
+                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries,
+                static_cast<unsigned long long>(summary.weights),
                 static_cast<unsigned long long>(summary.payload_bytes), summary.bits_per_weight());
     return 0;
 }
@@ -411,7 +421,11 @@ int build(const Args& a, const Job& job) {
             throw std::runtime_error(line.tensor + ": " + status.detail);
         line.weights = static_cast<std::uint64_t>(source.rows) * source.columns;
         std::uint64_t bytes = 0;
-        if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
+        if (line.bits == rl::kPairBits) {
+            if (strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(source.rows), static_cast<std::uint32_t>(source.columns), 1U}
+                    .bytes() == 0U)
+                throw std::runtime_error(line.tensor + ": a rot-lut325 matrix needs complete 64-column groups and tiles");
+        } else if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
     }
@@ -449,6 +463,12 @@ int build(const Args& a, const Job& job) {
         std::vector<float> w;
         Coded out;
         if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
+        if (line.bits == rl::kPairBits) {
+            const auto pair_started = Clock::now();
+            out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+            out.seconds = seconds_since(pair_started);
+            return out;
+        }
         rl::build::Recipe recipe = a.recipe;
         recipe.bits = line.bits;
         recipe.iso_var = line.iso_var;
@@ -514,7 +534,7 @@ int build(const Args& a, const Job& job) {
         rl::build::Recipe recipe = a.recipe;
         recipe.iso_var = line.iso_var;
         ++coded_count;
-        std::fprintf(stderr, "[%zu/%zu] %s  %u-bit %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
+        std::fprintf(stderr, "[%zu/%zu] %s  %u-width %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
                      plan.size(), line.tensor.c_str(), line.bits, line.role.c_str(), coded.rows, coded.columns,
                      coded.relative_weight_error, prepared.seconds, seconds_since(started));
         std::printf("{\"tensor\":\"%s\",\"role\":\"%s\",\"identity\":\"%s\",\"outputs\":%zu,\"inputs\":%zu,"

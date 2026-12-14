@@ -2,6 +2,7 @@
 
 #include "core/sha256.hpp"
 #include "strix/lowprec/q6p32.hpp"
+#include "strix/core/rot_lut325.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/host_q8.hpp"
 #include "strix/weight/pack_source.hpp"
@@ -47,13 +48,13 @@ std::uint64_t align_up(std::uint64_t v) { return (v + kAlign - 1U) / kAlign * kA
 
 bool supported(FormatId id) {
     return id == kQ4G64WeightStorage || id == kQ6G64WeightStorage || id == kQ6P32WeightStorage ||
-        id == kSP4TWeightStorage || is_strixpack_storage(id) || is_rot_lut_storage(id);
+        id == kSP4TWeightStorage || is_strixpack_storage(id) || is_rot_lut_storage(id) || is_rot_lut325_storage(id);
 }
 
 std::optional<FormatId> parse_format(std::string_view name, std::uint32_t version) {
     for (const auto id : {kQ4G64WeightStorage, kQ6G64WeightStorage, kQ6P32WeightStorage, kSP4TWeightStorage,
                           kSP4WeightStorage, kSP3WeightStorage, kSP2WeightStorage, kRotLut4G32WeightStorage,
-                          kRotLut6G32WeightStorage})
+                          kRotLut6G32WeightStorage, kRotLut325WeightStorage})
         if (name == id.name && version == id.revision) return id;
     return std::nullopt;
 }
@@ -161,6 +162,13 @@ std::vector<std::string_view> split(std::string_view line) {
 
 Status expected_bytes(FormatId storage, std::uint64_t rows, std::uint64_t columns, std::uint64_t& bytes) {
     if (is_rot_lut_storage(storage)) return rot_lut_payload_bytes(storage, rows, columns, bytes);
+    if (is_rot_lut325_storage(storage)) {
+        // One matrix of complete tiles: K a multiple of 64, and rows a multiple of the rows one tile spans.
+        if (rows > UINT32_MAX || columns > UINT32_MAX)
+            return fail(Error::unsupported_shape, "rot-lut325 matrix dimensions exceed the resident range");
+        bytes = core::rot_lut325::Shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U}.bytes();
+        return bytes != 0U ? kOk : fail(Error::unsupported_shape, "a rot-lut325 matrix needs complete 64-column groups and tiles");
+    }
     if (storage == kQ6P32WeightStorage) {
         if (rows > UINT32_MAX || columns > UINT32_MAX)
             return fail(Error::unsupported_shape, "Q6P32 matrix dimensions exceed the resident range");
@@ -207,8 +215,9 @@ std::string pack_header(std::size_t count, const Digest256& checkpoint, PackVers
 
 void describe_scales(LowbitPackEntry& entry) {
     const bool sp = lowbit_storage_has_header(entry.storage), rot = is_rot_lut_storage(entry.storage);
+    const bool pair = is_rot_lut325_storage(entry.storage);
     entry.group_size = sp || rot || entry.storage == kQ6P32WeightStorage ? 32U : 64U;
-    entry.scale_form = rot ? "fp32-row+tier4" : sp ? "e5m3+tensor-base" : "fp16";
+    entry.scale_form = rot ? "fp32-row+tier4" : sp ? "e5m3+tensor-base" : pair ? "fp16-h64-group" : "fp16";
 }
 
 bool label(std::string_view s) {
@@ -258,6 +267,7 @@ std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Heade
     if (!lowbit_storage_has_header(storage)) {
         if (!header) return "";
         if (is_rot_lut_storage(storage)) return "a rot-lut entry carries its own tensor header, not a Strix pack header";
+        if (is_rot_lut325_storage(storage)) return "a rot-lut325 entry carries no header";
         return storage == kQ6P32WeightStorage ? "a Q6P32 entry carries no header" : "a q4_g64 / q6_g64 entry carries no header";
     }
     if (!header) return "a Strix pack entry needs its tensor header";
@@ -556,7 +566,7 @@ Status LowbitPack::open_impl(const std::string& path, const Digest256* checkpoin
         e.tensor = std::string(f[1]);
         if (!host && is_strixpack_storage({f[2], version}))
             return fail(Error::unsupported_arithmetic, "Strix pack storage requires the Strix pack loader for " + e.tensor);
-        if (!host && is_rot_lut_storage({f[2], version}))
+        if (!host && (is_rot_lut_storage({f[2], version}) || is_rot_lut325_storage({f[2], version})))
             return fail(Error::unsupported_arithmetic, "rot-lut storage requires the rot-lut pack loader for " + e.tensor);
         const auto storage = parse_format(f[2], version);
         if (!storage) return fail(Error::unknown_format, "unsupported low-bit pack format for " + e.tensor);

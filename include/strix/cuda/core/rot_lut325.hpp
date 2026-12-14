@@ -6,4 +6,9 @@
 namespace strix::cuda::core::rot_lut325 {
 // Asynchronous warp32 launch, same device argument contract as HIP.
 [[nodiscard]] cudaError_t launch(const strix::core::rot_lut325::Launch& args, cudaStream_t stream);
+// Integer evaluation (strix::core::rot_lut325::kIntegerIdentity): the same launches and bits as the HIP binding.
+[[nodiscard]] cudaError_t stage_a8(const strix::core::rot_lut325::StageA8Launch& args, cudaStream_t stream);
+[[nodiscard]] cudaError_t project_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
+[[nodiscard]] cudaError_t swiglu_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
+[[nodiscard]] cudaError_t combine_pairs(const strix::core::rot_lut325::CombineLaunch& args, cudaStream_t stream);
 }  // namespace strix::cuda::core::rot_lut325

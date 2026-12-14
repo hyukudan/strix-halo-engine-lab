@@ -1216,6 +1216,7 @@ Removal candidates, not proven dead.
 | `STRIX_HYBRID_ROT_LUT_PACK` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | text | site | turbo | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_TIER` | text | site | exact | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_IDX_WMMA` | text | site | unclassified | `docs/optimizations.md` |

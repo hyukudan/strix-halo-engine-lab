@@ -1,7 +1,9 @@
 #pragma once
 
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
+#include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
 #include "core/wave_uniform.hpp"
 
@@ -19,6 +21,15 @@ constexpr g32::Codebook16 table(const std::array<std::int8_t, 16>& levels) {
 }
 inline constexpr auto kXTable = table(rl::kX);
 inline constexpr auto kYTable = table(rl::kY);
+// The integer walk reads the signed levels themselves: a negative level
+// is an entry like any other, so the bytes feed the signed 4-byte dot.
+constexpr g32::Codebook16 signed_table(const std::array<std::int8_t, 16>& levels) {
+    std::array<std::uint8_t, 16> values{};
+    for (unsigned i = 0; i < 16; ++i) values[i] = static_cast<std::uint8_t>(levels[i]);
+    return g32::codebook16(values);
+}
+inline constexpr auto kXLevels = signed_table(rl::kX);
+inline constexpr auto kYLevels = signed_table(rl::kY);
 
 struct Wave32 {
     __device__ explicit Wave32(unsigned) {}
@@ -44,6 +55,23 @@ struct Wave32 {
                            fmaf(static_cast<float>((v >> 16U) & 255U), scale, base),
                            fmaf(static_cast<float>(v >> 24U), scale, base));
     }
+    // Four nibbles, one per byte, to their four signed level bytes.
+    template <bool Y>
+    __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
+        constexpr auto lut = Y ? kYLevels : kXLevels;
+        return g32::codebook16_select(lut, nibbles);
+    }
+    __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
+        return STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels), true, __builtin_bit_cast(int, codes), sum, false);
+    }
+};
+
+struct Runtime {
+    using Grid = dim3;
+    using Error = hipError_t;
+    using Stream = hipStream_t;
+    static constexpr Error invalid = hipErrorInvalidValue, success = hipSuccess;
+    static Error last_error() { return hipGetLastError(); }
 };
 
 }  // namespace strix::hip_rot_lut325
