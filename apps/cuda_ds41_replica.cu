@@ -105,6 +105,7 @@
 #include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
 #include "cuda_ds41_replica_budget.hpp"
 
@@ -1907,16 +1908,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Engram re-read check: " + std::to_string(s.engram_check_mismatches) + " mismatches of " + std::to_string(s.engram_checked));
         };
         // Optional qualification observer; empty in production requests.
-        std::ofstream ordinary_logits,ordinary_tokens,ordinary_greedy;
-        const auto ordinary_rows=[&](const std::vector<std::uint32_t>& rows,const CudaStepResult& result) {
-            if(!ordinary_logits.is_open())return;
-            if(result.logits.size()!=rows.size()*129280 || result.tokens.size()!=rows.size())
-                throw std::runtime_error("qualification dump needs full raw logits");
-            ordinary_logits.write(reinterpret_cast<const char*>(result.logits.data()),static_cast<std::streamsize>(result.logits.size()*sizeof(float)));
-            ordinary_tokens.write(reinterpret_cast<const char*>(rows.data()),static_cast<std::streamsize>(rows.size()*sizeof(std::uint32_t)));
-            ordinary_greedy.write(reinterpret_cast<const char*>(result.tokens.data()),static_cast<std::streamsize>(result.tokens.size()*sizeof(std::uint32_t)));
-            if(!ordinary_logits||!ordinary_tokens||!ordinary_greedy)throw std::runtime_error("qualification dump write failed");
-        };
+        rs::QualificationRows ordinary_rows;
         const auto do_step = [&](const std::vector<std::uint32_t>& fed, const std::string& phase, std::uint32_t k, bool count,
                                  bool compare, strix::TokenSampler* sampler = nullptr) {
             const std::uint32_t pos = p.position();
@@ -1929,17 +1921,14 @@ int main(int argc, char** argv) {
             have_last = true;
             TokenGuard transaction{*tier, p};
             const auto s = p.step(fed, io);
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto t2 = ordinary_rows.accept(transaction, fed, s, engram_gate);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
                 next_token = rs::sample_final_row(*sampler, s.logits, s.rows, std::uint64_t{pos} + s.rows);
                 p.commit_window(s.rows, next_token);
             }
-            ordinary_rows(fed,s);
-            engram_gate(s);
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
-            const auto t1 = std::chrono::steady_clock::now();
-            transaction.end(static_cast<std::uint32_t>(fed.size()));  // completed rows; service + boundary
-            const auto t2 = std::chrono::steady_clock::now();
             // the token's stats and timeline, outside the timed boundary
             const std::vector<TierLayer> layers = tier->collect();
             const TierTokenStats st = tier->stats();
@@ -2085,10 +2074,8 @@ int main(int argc, char** argv) {
             hinted_rows = 0;
             TokenGuard transaction{*tier, p};
             auto s = p.step(rows, io);
-            ordinary_rows(rows,s);
             const auto t1 = std::chrono::steady_clock::now();
-            transaction.end(static_cast<std::uint32_t>(rows.size()));  // completed verify rows; service + boundary
-            const auto t2 = std::chrono::steady_clock::now();
+            const auto t2 = ordinary_rows.accept(transaction, rows, s, engram_gate);
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
             for (const auto& l : layers)
                 if (l.fetched == 1U && l.dma_ms > 0 && (wt.copy_ms < 0 || l.dma_ms < wt.copy_ms)) wt.copy_ms = l.dma_ms;
@@ -2106,7 +2093,6 @@ int main(int argc, char** argv) {
             ph_bank += wt.st.ring;
             ph_res += wt.st.resurrected;
             ph_mid += wt.st.collected_mid;
-            engram_gate(s);
             return s;
         };
         // The committed rows' drafter input (captured by the step in hidden_dev) appended to the drafter.
@@ -2657,10 +2643,7 @@ int main(int argc, char** argv) {
         }
         if(!qual_dump.empty()) {
             if(!qual||!chat_logits)throw std::runtime_error("--qual-dump requires --qual --chat-logits");
-            ordinary_logits.open(qual_dump+".logits.f32",std::ios::binary|std::ios::trunc);
-            ordinary_tokens.open(qual_dump+".tokens.u32",std::ios::binary|std::ios::trunc);
-            ordinary_greedy.open(qual_dump+".greedy.u32",std::ios::binary|std::ios::trunc);
-            if(!ordinary_logits||!ordinary_tokens||!ordinary_greedy)throw std::runtime_error("cannot open qualification dump");
+            ordinary_rows.open(qual_dump);
         }
         for (const auto& ph : phases) {
             census_phase = ph;
@@ -3278,9 +3261,7 @@ int main(int argc, char** argv) {
                 draft_bytes=d.encode();
             }
             qs::write_file(qual_dump+".drafter.bin",draft_bytes);
-            ordinary_logits.flush();ordinary_tokens.flush();ordinary_greedy.flush();
-            qs::require(bool(ordinary_logits)&&bool(ordinary_tokens)&&bool(ordinary_greedy),"qualification dump flush failed");
-            ordinary_logits.close();ordinary_tokens.close();ordinary_greedy.close();
+            ordinary_rows.close();
         }
         if (const std::string t3 = tier->tier3_json(); !t3.empty()) emit("{\"event\":\"tier3\"," + t3 + "}");  // file tier / clean copies on
         };  // run_request

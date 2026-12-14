@@ -1,5 +1,6 @@
 // CPU tests of the replica worker's spool protocol and request checks (apps/cuda_ds41_replica_serve.hpp).
 #include "../apps/cuda_ds41_replica_serve.hpp"
+#include "../apps/cuda_ds41_replica_rows.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,33 @@ int main() {
     const fs::path root = fs::temp_directory_path() / ("ds41-serve-test-" + std::to_string(std::rand()));
     fs::remove_all(root);
     fs::create_directories(root);
+    {
+        struct Transaction {
+            bool refused = true;
+            void end(std::uint32_t) const { if (refused) throw std::runtime_error("absent"); }
+        } transaction;
+        struct Result { std::vector<float> logits; std::vector<std::uint32_t> tokens; };
+        Result result{std::vector<float>(2 * 129280), {3, 5}};
+        const auto base = (root / "rows").string();
+        rs::QualificationRows dump;
+        dump.open(base);
+        for (int fault = 0; fault < 4; ++fault) {
+            transaction.refused = fault == 0;
+            if (fault == 2) result.tokens.pop_back();
+            if (fault == 3) result.tokens.push_back(5);
+            try {
+                dump.accept(transaction, {1, 2}, result, [&](const Result&) {
+                    if (fault == 1) throw std::runtime_error("Engram");
+                });
+                CHECK(fault == 3);
+            } catch (const std::runtime_error&) { CHECK(fault != 3); }
+            const auto count = fault == 3 ? 2U : 0U;
+            CHECK(fs::file_size(base + ".logits.f32") == count * 129280 * sizeof(float));
+            CHECK(fs::file_size(base + ".tokens.u32") == count * sizeof(std::uint32_t));
+            CHECK(fs::file_size(base + ".greedy.u32") == count * sizeof(std::uint32_t));
+        }
+        dump.close();
+    }
     put(root / "a.req", "--phases\r\nexact0\r\n\r\n# comment\r\n--json\r\nC:\\dir with space\\o.jsonl\r\n");
     const auto args = rs::read_args_file(root / "a.req");
     CHECK(args.size() == 4U);
