@@ -15,6 +15,7 @@
 // per-regime choice (core/resident_row_plan.hpp LowBitArithmetic::f16_folded_scale).
 
 #include "core/sp4_expand.hpp"
+#include "core/register_schedule.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
 #include <array>
@@ -180,6 +181,8 @@ struct LowBitF16Staging : GroupKey<Storage, Policy> {
     // completes loads in issue order, the wait in front of it would also cover the A rows issued before it, ahead of
     // the stage's WMMAs (ISA of the 128-row tile before this split: s_waitcnt vmcnt after the scale load, 0 WMMAs
     // hiding 5 of the 6 loads of a stage). publish() takes the group's half: same bits.
+    // kStageWaitBehindWmma = false (register_schedule.hpp): load() takes the group's half itself and sbit is 0, the
+    // incumbent schedule.
     struct Raw {
         std::uint32_t lo0, lo1, hi, scale, half, sbit;
     };
@@ -200,6 +203,7 @@ struct LowBitF16Staging : GroupKey<Storage, Policy> {
         // The two scales of a superblock are one aligned word: pick the group's half.
         raw.scale = *(WordsG*)(block + Storage::scale_offset);
         raw.sbit = 16U * (j / Storage::group);
+        if constexpr (!kStageWaitBehindWmma) raw.scale >>= raw.sbit, raw.sbit = 0U;
         raw.half = half;
         return raw;
     }

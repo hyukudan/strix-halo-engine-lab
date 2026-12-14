@@ -70,6 +70,7 @@
 #include "moe_core/grouped_f16_skew.hpp"
 #include "moe_core/grouped_rot_lut_f16.hpp"
 #include "core/lowprec_hip/iu4r_rotate.hpp"
+#include "core/register_schedule.hpp"
 #include "core/hip_tile_resources.hpp"
 #include "core/wmma_tiled_panel_hip.hpp"
 #include "moe_core/hip_grouped_iu4_g64.hpp"  // integer W4A4 expert body, chain forms (expert_gemm_select Body::grouped_iu4a4)
@@ -1645,7 +1646,9 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 // (bits 4-5), whole-plane (bit 1) and 256-row (bit 6) values need more and spill there (gfx1151, clang 23: core 49
 // 230 VGPRs to 272 bytes of scratch per lane, 33 / 97 80, 145 31, 3 / 7 8). STRIX_QPF2K_MOE_UNPIN=1 (default off)
 // launches this instantiation for every pinned core2 value: one CTA per WGP and no scratch instead of two CTAs and the
-// spills. Same bits (one body; only register allocation and residency differ).
+// spills. Same bits (one body; only register allocation and residency differ). Built under kCapRegisterForms only
+// (core/register_schedule.hpp: clang 22 spills the unpinned body more than the pinned one); elsewhere the lever keeps the
+// pinned kernel and prints the decline once.
 template<bool Q51,unsigned Tune,unsigned Core>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_unpinned(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width,FuseArgT<Core> fuse) {
 #define STRIX_F16X_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
@@ -1657,7 +1660,12 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_unpi
 #undef STRIX_F16X_DOWN_GUARD
 }
 inline bool prefill_core2_unpin() {
-    static const bool on=strix::envcfg::flag("STRIX_QPF2K_MOE_UNPIN", false, strix::EnvFlagMatch::exact);
+    static const bool on=[]{
+        const bool asked=strix::envcfg::flag("STRIX_QPF2K_MOE_UNPIN", false, strix::EnvFlagMatch::exact);
+        if(asked&&!strix::core::kCapRegisterForms)
+            std::fprintf(stderr,"qpf2k-moe core2 down unpinned declined: not built by this compiler (pinned kernel, same bits)\n");
+        return asked&&strix::core::kCapRegisterForms;
+    }();
     return on;
 }
 #include "moe_core/hip_moe_f16x_kquant_down.inc"
@@ -3552,7 +3560,8 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                         }
                         // STRIX_QPF2K_MOE_UNPIN: the pinned values run the same body without the occupancy pin (same bits).
                         const auto down_core2=[&]<bool Q51>() {
-                            if constexpr(prefill_core2_min_waves(Tune,Core)>1U) if(prefill_core2_unpin()) {
+                            // Unpinned instantiations only under kCapRegisterForms (prefill_core2_unpin() declines elsewhere).
+                            if constexpr(prefill_core2_min_waves(Tune,Core)>1U) if(prefill_core2_unpin()) if constexpr(strix::core::kCapRegisterForms) {
                                 static const bool unpinned=[]{std::fprintf(stderr,"qpf2k-moe core2 down unpinned tune=%u core=%u\n",Tune,Core);return true;}();
                                 (void)unpinned;
                                 prefill_resources<down_prefill_f16x_unpinned<Q51,Tune,Core>,Threads>(Q51?"down_q51_core2_unpinned":"down_q80_core2_unpinned",Tune+1000U*Core);

@@ -3,7 +3,9 @@
 // shared dense FP16 WMMA core (core/f16_dense_tall.hpp launch_matrix with the Guarded store) and the exact-chain
 // fallback of flagged rows.
 // Launch form: narrow4 (4-tile column blocks, column-fastest grid): the column blocks of one row block share x in L2,
-// and a 512-expert router at 2048 rows gives 128 CTAs (the 16-tile plan form gives 32). STRIX_F16_MATRIX_FORM overrides.
+// and a 512-expert router at 2048 rows gives 128 CTAs (the 16-tile plan form gives 32). It is the only form this router
+// builds (launch_matrix<true>: no 16-tile kernel, whose WMMA chains sit in scratch at the 256-VGPR cap), so
+// STRIX_F16_MATRIX_FORM does not apply here (same bits in every form).
 #include "core/f16_dense_tall.hpp"
 #include "moe_core/router_f16_wmma.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -59,9 +61,7 @@ __global__ __launch_bounds__(kThreads) void exact_rows_kernel(const float* __res
     });
 }
 
-inline core::f16_dense_tall::MatrixForm form() {
-    return core::f16_dense_tall::matrix_form(core::f16_dense_tall::MatrixForm::narrow4);
-}
+inline core::f16_dense_tall::MatrixForm form() { return core::f16_dense_tall::MatrixForm::narrow4; }
 
 // y[r][e] (stride experts) of x[r][in] (stride in). w16: convert_weights(w) without overflow; flags: rows uint32 of
 // zeroed device memory (left zero). A shape outside supported() or a launch error throws.
@@ -71,7 +71,7 @@ inline void logits(const float* x, const std::uint16_t* w16, const float* w, flo
     if (!supported(rows, in, experts) || w16 == nullptr || w == nullptr || flags == nullptr)
         throw std::invalid_argument("router f16 wmma: unsupported shape or missing operand");
     const tall::Guarded<tall::RawStore> store{tall::RawStore{}, flags};
-    tall::launch_matrix(form(), x, rows, reinterpret_cast<const _Float16*>(w16), in, experts, y, experts, store, s);
+    tall::launch_matrix<true>(form(), x, rows, reinterpret_cast<const _Float16*>(w16), in, experts, y, experts, store, s);
     STRIX_HIP_LAUNCH(Rdna3Layout, exact_rows_kernel<0><<<(rows + kFallbackSpan - 1U) / kFallbackSpan, kThreads, 0, s>>>(
                                       x, w, y, rows, in, experts, flags));
     const hipError_t e = hipGetLastError();

@@ -33,6 +33,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "../hip/weight/arch/gfx1151_sources.hpp"
 #include "f16_hilo_math.hpp"
+#include "register_schedule.hpp"
 
 #include <concepts>
 #include <cstddef>
@@ -462,12 +463,15 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     // decode step folds into the load arm and the wait stands where the decode is, after the WMMAs. The words are
     // read only under the condition that loaded them in the same stage: same loads, same decodes, same chains.
     // The half-stage (32-k) forms carry their own raw type; one declaration serves both.
+    // kStageWaitBehindWmma = false (register_schedule.hpp): each stage starts from the zero words again, which is
+    // the per-stage declaration (the incumbent schedule; nothing is carried into the next stage).
     [[maybe_unused]] typename std::conditional_t<HalfStage, StageHalfRaw<Cols>, StageRaw<Cols>>::type sraw{};
     for (unsigned base = 0; base < units; base += kPanelUnits) {
 #pragma unroll
         for (unsigned s = 0; s < kPanelUnits / kStageUnits; ++s) {
             const unsigned u0 = base + kStageUnits * s;
             const bool more = u0 + kStageUnits < units;
+            if constexpr (!kStageWaitBehindWmma) sraw = {};
             __syncthreads();
             if constexpr (Panel) {
                 static_assert(ColsStage<Cols> && !ColsHiLo<Cols>);
@@ -782,26 +786,30 @@ inline const char* matrix_form_name(MatrixForm f) {
 }
 
 // y-side contract as core (in % 128 == 0, rows * in * 4 < 2^32, n % 16 == 0); the caller checks.
-template <class Store>
+// Narrow4Only = true: an adapter that binds only narrow4 builds no 16-tile kernel (the 16-tile CTA column keeps its WMMA
+// chains at the 256-VGPR cap, in scratch on gfx1151); every requested form then runs narrow4 (same bits).
+template <bool Narrow4Only = false, class Store>
 inline void launch_matrix(MatrixForm form, const float* x, unsigned rows, const _Float16* w, unsigned in, unsigned n, float* y,
                           unsigned stride, const Store& store, hipStream_t s) {
     const unsigned tiles = n / 16U, gr = (rows + kRows - 1U) / kRows;
-    if (form == MatrixForm::narrow4) {
+    if (Narrow4Only || form == MatrixForm::narrow4) {
         STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<4, true, Store><<<dim3((tiles + 3U) / 4U, gr), 256, 0, s>>>(x, rows, MatrixCols<true>{w, y, in, stride, tiles, 0U}, store));
         return;
     }
-    if (form == MatrixForm::wide16) {
-        STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<16, true, Store><<<dim3((tiles + 15U) / 16U, gr), 256, 0, s>>>(x, rows, MatrixCols<true>{w, y, in, stride, tiles, 0U}, store));
-        return;
-    }
-    const Plan pl = plan(tiles, rows, true);
-    if (pl.full) STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<16, false, Store><<<dim3(gr, pl.full), 256, 0, s>>>(x, rows, MatrixCols<false>{w, y, in, stride, tiles, 0U}, store));
-    const MatrixCols<false> rest{w, y, in, stride, tiles, pl.full * 16U};
-    switch (pl.tc) {
-    case 4: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<4, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
-    case 2: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<2, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
-    case 1: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<1, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
-    default: break;
+    if constexpr (!Narrow4Only) {
+        if (form == MatrixForm::wide16) {
+            STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<16, true, Store><<<dim3((tiles + 15U) / 16U, gr), 256, 0, s>>>(x, rows, MatrixCols<true>{w, y, in, stride, tiles, 0U}, store));
+            return;
+        }
+        const Plan pl = plan(tiles, rows, true);
+        if (pl.full) STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<16, false, Store><<<dim3(gr, pl.full), 256, 0, s>>>(x, rows, MatrixCols<false>{w, y, in, stride, tiles, 0U}, store));
+        const MatrixCols<false> rest{w, y, in, stride, tiles, pl.full * 16U};
+        switch (pl.tc) {
+        case 4: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<4, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
+        case 2: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<2, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
+        case 1: STRIX_HIP_LAUNCH(Rdna3Layout, matrix_kernel<1, false, Store><<<dim3(gr, pl.gy), 256, 0, s>>>(x, rows, rest, store)); break;
+        default: break;
+        }
     }
 }
 

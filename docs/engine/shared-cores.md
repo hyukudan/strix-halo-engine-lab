@@ -106,7 +106,14 @@ work group; the 64-k stage is that layout at 55,296. `STRIX_F16_Q8A8_COLFAST_AUT
 column-fast whenever the launch has more than one column block and more than one row block, the measured rule (the
 gfx1151 run of `strix-hip-q8a8-rows2-tests` had column-fast ahead on all 13 timed shapes, which refuted the first
 rule's byte comparison). All are EXACT schedule switches, default off. On that run the 32-k forms passed bitwise and
-did not beat `kRows4 | kColFast` consistently (the late form on no shape), so no default changes. The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
+did not beat `kRows4 | kColFast` consistently (the late form on no shape), so no default changes. The split stage of
+the one-row-tile forms, the BF16 rows policy and the low-bit tile staging keep the next stage's loaded words across the
+stage's WMMAs only when built with clang 23 or later
+([`src/core/register_schedule.hpp`](../../src/core/register_schedule.hpp)); clang 22 keeps the previous schedule,
+with the same loads, decodes and chains (same bits). The same header builds the in-register `kRows2` form (no A stage)
+only under clang 23 or later: clang 22 spills it, so `STRIX_F16_Q8A8_ROWS2` without the A stage runs the one-row-tile
+form there (same bits). The shared FP16 WMMA router (`src/moe_core/hip_router_f16_wmma.hpp`) builds only its
+`narrow4` matrix form, so `STRIX_F16_MATRIX_FORM` does not apply to it. The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
 of one row block share x in L2 (same bits). MiniMax's FAST index projection `minimax-index-proj-wmma-v1`
 ([`src/minimax/attn/index_proj.hpp`](../../src/minimax/attn/index_proj.hpp)) binds the core with `stage()` reading its
 packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles. That x16 tile form is shared

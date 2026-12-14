@@ -12,6 +12,7 @@
 // filling View; nothing here names a model.
 // Limits (callers check with supported()): in % 128 == 0, x_stride % 32 == 0, in <= x_stride.
 #include "f16_dense_tall.hpp"
+#include "register_schedule.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "wmma_tiled_panel_hip.hpp"
 #include "../attn_core/wmma_types.hpp"  // the operand-image epilogue rounds with the attention cores' to_operand
@@ -354,6 +355,9 @@ inline unsigned form_for(unsigned form = kFormRule) {
     if ((f & kRows4) != 0U) f = (f & ~kRows2) | kStageA;
     if ((f & kWPacked) == 0U) f &= ~(kStageA | kColFast | kRows4);  // kStageA binds the packed stagers only
     if ((f & kStageA) == 0U) f &= ~(kColFast | kColAuto | kStage32);
+    // The in-register kRows2 form (no A stage) is built under kCapRegisterForms only (register_schedule.hpp); elsewhere
+    // the request runs the one-row-tile form (same bits).
+    if (!kCapRegisterForms && (f & kStageA) == 0U) f &= ~kRows2;
     if ((f & (kRows2 | kRows4)) == 0U) f &= ~kStage32;
     if ((f & kStage32) == 0U) f &= ~kLate;
     else if ((f & kRows2) != 0U) f |= kLate;
@@ -403,8 +407,13 @@ template <unsigned Waves, unsigned Form, class L> inline void with_schedule(unsi
         default: break;
         }
     }
-    if ((sched & kRows2) != 0U) l.template operator()<Form | kRows2>();
-    else l.template operator()<Form>();
+    if constexpr (kCapRegisterForms) {
+        if ((sched & kRows2) != 0U) {
+            l.template operator()<Form | kRows2>();
+            return;
+        }
+    }
+    l.template operator()<Form>();
 }
 // Grid of a 16-tile launch: column-fast forms put the column blocks on x (the core's kColumnFast).
 template <unsigned F> inline dim3 full_grid(unsigned gx, unsigned full, unsigned gz) {

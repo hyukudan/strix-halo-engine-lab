@@ -25,7 +25,10 @@ deeper prefetch, whole-plane and 256-row values spill under it. The unpinned twi
 trades residency for no scratch. Values that fit the pin (Q5_1 at 3, 7, 17, 641)
 only lose residency. It prints `qpf2k-moe core2 down unpinned` once, and
 `STRIX_INTPREFILL_RESOURCES=1` reports `down_q80_core2_unpinned` /
-`down_q51_core2_unpinned`.
+`down_q51_core2_unpinned`. The unpinned twin is built only by clang 23 or later
+([`src/core/register_schedule.hpp`](../../../src/core/register_schedule.hpp)): clang 22
+spills it more than the pinned kernel, so there the request prints
+`qpf2k-moe core2 down unpinned declined` once and runs the pinned kernel (same bits).
 
 The listed-batch selector and private remainder instantiation tag occupy
 separate template parameters. Incumbent entry points use neither; list kernels

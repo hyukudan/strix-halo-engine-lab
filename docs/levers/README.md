@@ -508,9 +508,9 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DSPARK_FORCE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DSPARK_MARKOV` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_MEMLOG` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_DSPARK_SHORTLIST` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_SHORTLIST` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_SHORTLIST_ROWS` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_SHORTLIST_SLOTS` | text | site | exact | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_TRACE` | text | site | diagnostic | `docs/models/deepseek-v4.1/dspark-drafter.md` |
@@ -707,7 +707,7 @@ Removal candidates, not proven dead.
 | `STRIX_F16_DENSE_TAIL` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_F16_IU4_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/toggles.es.md` |
+| `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
@@ -1355,7 +1355,7 @@ Removal candidates, not proven dead.
 | `STRIX_MMX_MOE_W` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MMX_MOE_WIDE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MMX_PF_IU4` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
-| `STRIX_MMX_PF_LDS_INPUT` | choice | site | exact | `docs/optimizations.json` |
+| `STRIX_MMX_PF_LDS_INPUT` | choice | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_MMX_PF_ORDER` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MMX_PF_PLAN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MMX_PREFILL_CORE8` | text | site | unclassified | `docs/minimax-prefill-core8.md` |
@@ -1400,7 +1400,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_DSPARK_DUMP_Y` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_DSPARK_PRIOR` | text | site | unclassified | `docs/engine/serving/dspark-auto-qualification.md` |
 | `STRIX_MM_DSPARK_PROFILE` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_MM_DSPARK_TP2` | text | site | exact | `docs/engine/serving/serving.md` |
+| `STRIX_MM_DSPARK_TP2` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_MM_DSPARK_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_FP32_CORE` | text | site | unclassified | `docs/minimax-rtx-fp32-core.md` |
 | `STRIX_MM_INDEX_CONC` | flag | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1414,7 +1414,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_MARKOV` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_C` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_CHECK` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_MM_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/serving/serving.md` |
+| `STRIX_MM_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_H` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_TOPC` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_XCHG` | text | site | unclassified | `docs/optimizations.md` |
