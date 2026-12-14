@@ -93,6 +93,47 @@ STRIX_CR_HD inline std::uint16_t encode(float x) {
 STRIX_CR_HD inline bool finite(std::uint16_t b) { return (b & 0x7f80U) != 0x7f80U; }
 STRIX_CR_HD inline bool finite(float x) { return (__builtin_bit_cast(std::uint32_t, x) & 0x7f800000U) != 0x7f800000U; }
 STRIX_CR_HD inline float decode(std::uint16_t b) { return __builtin_bit_cast(float, static_cast<std::uint32_t>(b) << 16U); }
+
+// Keys for a tile-aligned sliding attention pass, after the current rows have been stored.
+// Only [live, end) has to survive in the ring. The leading tile padding may already have
+// wrapped or may never have been transferred to this owner.
+struct Window {
+    unsigned begin, live, end;
+
+    [[nodiscard]] constexpr unsigned rows() const { return end - begin; }
+    // A masked tile load (including the last partial tile) must still read a finite row.
+    STRIX_CR_HD constexpr unsigned readable(unsigned p) const { return p >= live && p < end ? p : live; }
+};
+
+// The caller admits a nonempty interval [first_live, end) within the cache's retained rows.
+template <unsigned Tile>
+constexpr Window aligned_window(unsigned first_live, unsigned end) {
+    static_assert(Tile != 0U);
+    return {first_live - first_live % Tile, first_live, end};
+}
+
+// Flat FP32 view of the first Columns values of each BF16 row (e.g. the latent without
+// its rotary tail). A producer such as the A8 quantizer can read it directly, without
+// materializing any per-layer history. Full cache or power-of-two sliding ring.
+template <unsigned Columns>
+struct WindowPrefix {
+    static_assert(Columns != 0U);
+    const std::uint16_t* cache;
+    Rows layout;
+    Window window;
+
+    [[nodiscard]] constexpr bool valid() const {
+        return cache && layout.width >= Columns && window.begin <= window.live && window.live < window.end &&
+               (layout.ring == 0U || (is_pow2(layout.ring) && window.end - window.live <= layout.ring));
+    }
+    STRIX_CR_HD float operator()(std::size_t i) const {
+        const unsigned p = window.begin + static_cast<unsigned>(i / Columns);
+        if (p < window.live) return 0.0F;
+        const unsigned row = p & (layout.ring - 1U);  // ring 0 gives the full position
+        return decode(cache[std::size_t{row} * layout.width + i % Columns]);
+    }
+};
+
 // The writer's flag rule for one value (store_rows_ref and every device writer): the input and its encoding are finite.
 STRIX_CR_HD inline bool encodes_finite(float x) { return finite(x) && finite(encode(x)); }
 // A span of a wide row as a row of a narrow view of the same buffer: columns [first, first + width) of row k of rows

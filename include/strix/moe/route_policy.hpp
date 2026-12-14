@@ -20,6 +20,8 @@
 // No model's numbers live here. Each family binds its RoutePolicy in its own package from its model TOML
 // ([moe.route], words = the enumerator names below, read by route_score_named / route_key_named / route_order_named)
 // and checks it with validate.
+#include "strix/moe/expansion.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -48,7 +50,7 @@ enum class RouteStatus : std::uint32_t { ok, invalid_route };
 
 inline constexpr unsigned kGfx1151RouteLanes = 256U;
 inline constexpr unsigned kGfx1151RouteExperts = 2U * kGfx1151RouteLanes;
-inline constexpr unsigned kGfx1151RouteMaxTopK = 16U;
+inline constexpr unsigned kGfx1151RouteMaxTopK = kMaxExpandedTopK;
 
 // Experts per lane of the gfx1151 route tree: the 256 lanes own `Experts / 256` experts each (lane, lane + 256). 2 = the
 // 512-expert instance (kGfx1151RouteExperts, every existing engine); 1 = a 256-expert model (Qwen4-35B-A3B). The existing
@@ -309,15 +311,9 @@ inline void validate_route_row(const RoutePolicy& p, std::size_t scores, std::si
 
 // Shared single-row selection. Callers validate spans and supply experts bytes of scratch.
 // Inputs are already transformed scores. Bias changes selection only.
-// A split projection can supply a separate mixture score plane and expert gains.
-// A positive normalization floor uses max(sum, floor) in place of sum + epsilon.
-inline void route_select_row(const RoutePolicy& p, const float* scores, const float* bias,
-                             std::uint32_t* ids, float* weights, std::uint8_t* taken,
-                             const float* mixture = nullptr, const float* expert_gain = nullptr,
-                             float renorm_floor = 0.0F) {
-    if (!mixture) mixture = scores;
+inline void route_pick_row(const RoutePolicy& p, const float* scores, const float* bias,
+                           std::uint32_t* ids, std::uint8_t* taken) {
     const bool gfx1151 = p.math == RouteMath::gfx1151_v1;
-    constexpr float empty = -std::numeric_limits<float>::infinity();
     for (std::uint32_t e = 0; e < p.experts; ++e) taken[e] = 0U;
     for (std::uint32_t k = 0; k < p.top_k; ++k) {
         std::uint32_t pick = p.experts;
@@ -334,6 +330,17 @@ inline void route_select_row(const RoutePolicy& p, const float* scores, const fl
         if (pick != p.experts) taken[pick] = 1U;
         ids[k] = pick;
     }
+}
+
+// A split projection can supply a separate mixture score plane and expert gains.
+// A positive normalization floor uses max(sum, floor) in place of sum + epsilon.
+inline void route_select_row(const RoutePolicy& p, const float* scores, const float* bias,
+                             std::uint32_t* ids, float* weights, std::uint8_t* taken,
+                             const float* mixture = nullptr, const float* expert_gain = nullptr,
+                             float renorm_floor = 0.0F) {
+    if (!mixture) mixture = scores;
+    constexpr float empty = -std::numeric_limits<float>::infinity();
+    route_pick_row(p, scores, bias, ids, taken);
     if (p.order == RouteOrder::ascending_id) {
         for (std::uint32_t k = 1; k < p.top_k; ++k) {
             const auto expert = ids[k];
@@ -355,6 +362,45 @@ inline void route_select_row(const RoutePolicy& p, const float* scores, const fl
         weights[k] = (renorm ? s / denominator : s) * p.scale;
         if (expert_gain && expert != p.experts) weights[k] *= expert_gain[expert];
     }
+}
+
+// Expansion v1 is defined for a single, unbiased, L1-renormalized softmax
+// plane. Families with other score transforms retain their native selectors.
+inline RoutePolicy expanded_route_policy(RoutePolicy trained, Expansion plan) {
+    if (const char* why = validate_instance(trained)) throw std::invalid_argument(why);
+    const auto width = execution_top_k(plan, trained.top_k, trained.experts);
+    if (plan.active() && (trained.score != RouteScore::softmax || trained.selection_bias ||
+        !trained.renormalize || !trained.renorm_single || trained.renorm_eps != 0.0F || trained.scale != 1.0F))
+        throw std::invalid_argument("MoE expansion requires unbiased L1 softmax with unit scale and no epsilon");
+    trained.top_k = static_cast<std::uint32_t>(width);
+    return trained;
+}
+
+inline RouteMass route_select_expanded_row(const RoutePolicy& p, Expansion plan, const float* scores,
+                                           std::uint32_t* ids, float* weights, std::uint8_t* taken) {
+    if (!plan.active() || p.top_k != plan.executed_k || p.top_k > kMaxExpandedTopK ||
+        p.top_k > p.experts || p.selection_bias)
+        throw std::invalid_argument("MoE expansion selection geometry differs from the admitted policy");
+    std::uint32_t picked[kMaxExpandedTopK];
+    float ranked[kMaxExpandedTopK];
+    route_pick_row(p, scores, nullptr, picked, taken);
+    for (std::uint32_t i = 0; i < p.top_k; ++i) {
+        if (picked[i] >= p.experts) throw std::invalid_argument("MoE expansion has an empty selection");
+        ranked[i] = scores[picked[i]];
+    }
+    RouteMass mass;
+    if (!finalize_expanded_route(plan, p.experts, picked, ranked, weights, mass))
+        throw std::invalid_argument("MoE expansion has invalid expert IDs or softmax mass");
+    for (std::uint32_t i = 0; i < p.top_k; ++i) {
+        ids[i] = picked[i];
+        if (p.order == RouteOrder::ascending_id) {
+            for (auto j = i; j && ids[j] < ids[j - 1U]; --j) {
+                std::swap(ids[j], ids[j - 1U]);
+                std::swap(weights[j], weights[j - 1U]);
+            }
+        }
+    }
+    return mass;
 }
 
 inline void route_select_ref(const RoutePolicy& p, std::span<const float> scores, std::span<const float> bias,
@@ -455,19 +501,24 @@ void route_gfx1151_scores_ref(std::span<const float, kGfx1151RouteExperts> logit
 // Reuse one score buffer over token-major rows. Weights retain the order and
 // normalization of the route policy, independent of any later grouping.
 template <class Math>
-void route_rows_ref(const RoutePolicy& policy, std::span<const float> logits, std::span<const float> bias,
-                    std::span<std::uint32_t> ids, std::span<float> weights) {
-    if (const char* why = validate_instance(policy)) throw std::invalid_argument(why);
+void route_rows_ref(const RoutePolicy& trained, std::span<const float> logits, std::span<const float> bias,
+                    std::span<std::uint32_t> ids, std::span<float> weights, Expansion plan = {},
+                    std::span<RouteMass> masses = {}) {
+    const auto policy = expanded_route_policy(trained, plan);
     const auto rows = logits.size() / policy.experts;
     if (logits.size() % policy.experts != 0 || (policy.selection_bias && bias.size() != policy.experts) ||
-        ids.size() % policy.top_k != 0 || ids.size() / policy.top_k != rows || weights.size() != ids.size()) {
+        ids.size() % policy.top_k != 0 || ids.size() / policy.top_k != rows || weights.size() != ids.size() ||
+        (plan.active() && !bias.empty()) || (!masses.empty() && masses.size() != rows)) {
         throw std::invalid_argument("route policy: invalid token-major geometry");
     }
     if (rows == 0) return;
     std::vector<float> scores(policy.experts);
+    std::vector<std::uint8_t> taken(plan.active() ? policy.experts : 0U);
     for (std::size_t row = 0; row < rows; ++row) {
         const auto first = row * policy.top_k;
         const auto input = logits.subspan(row * policy.experts, policy.experts);
+        if (plan.active() && !std::all_of(input.begin(), input.end(), [](float z) { return std::isfinite(z); }))
+            throw std::invalid_argument("MoE expansion requires finite router logits");
         const auto exp = [](float z) { return Math::exp(z); };
         // The tree instance of the policy's expert count (validate_instance admitted it).
         if (policy.math == RouteMath::gfx1151_v1 && policy.experts == kGfx1151RouteExperts)
@@ -477,7 +528,13 @@ void route_rows_ref(const RoutePolicy& policy, std::span<const float> logits, st
             route_gfx1151_shape_scores_ref<kGfx1151RouteExpertsOnePerLane>(
                 input.first<kGfx1151RouteExpertsOnePerLane>(), std::span{scores}.first<kGfx1151RouteExpertsOnePerLane>(), exp);
         else route_scores_ref<Math>(policy.score, input, scores);
-        route_select_ref(policy, scores, bias, ids.subspan(first, policy.top_k), weights.subspan(first, policy.top_k));
+        RouteMass mass;
+        if (plan.active())
+            mass = route_select_expanded_row(policy, plan, scores.data(), ids.data() + first,
+                                             weights.data() + first, taken.data());
+        else
+            route_select_ref(policy, scores, bias, ids.subspan(first, policy.top_k), weights.subspan(first, policy.top_k));
+        if (!masses.empty()) masses[row] = mass;
     }
 }
 

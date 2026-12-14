@@ -2,7 +2,8 @@
 #include "strix/profile/decline.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
-#include "strix/core/mtp_launchers.hpp"
+#include "strix/core/mtp_draft_launchers.hpp"
+#include "strix/core/q8_head_rows.hpp"
 #include "strix/dist/cooperative_head_hip.hpp"
 #include "strix/dist/lockstep_generation.hpp"
 #include "strix/dist/lockstep_target_hip.hpp"
@@ -47,7 +48,6 @@
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
 #include "strix/pair/stage_map_policy.hpp"
-#include "strix/build_info.hpp"
 #include "../src/model_graph/qwen_adapter.hpp"
 #include "qwen_yarn_registered_admission.hpp"
 #include "ple_resident_fallback.hpp"
@@ -124,7 +124,7 @@
 #include "strix/decode_integer_head.hpp"
 #include "strix/hip_integer_projection_runtime.hpp"
 #include "strix/hip_setup_quiescence.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/generation_output_dispatch.hpp"
 #include "strix/prepared_serial_session.hpp"
 #include "strix/moe_fork_join_arena.hpp"
@@ -1344,12 +1344,15 @@ static int run_decode_entry(
             "  --rtx-state-import-file NAME.json (fresh CLI prefix import; NAME.bin beside it, --prompt-ids is full prompt)\n"
             "  --http-serve [--http-bind ADDR] [--http-port N] [--http-model-id NAME] [--http-api-key-file FILE]\n"
             "      [--http-sampling greedy|reject|sample] [--http-default-max-tokens N] [--http-max-queue N] [--http-max-connections N]\n"
-            "      (OpenAI/Anthropic-compatible HTTP server on the tiled MTP route; the prompt is the calibration prompt)\n"
+            "      (tiled MTP uses a calibration prompt, target-only MoE uses one eager serial request)\n"
+            "  --moe-topk off|N [--moe-norm-scale none|eq4] (native width and none by default)\n"
+            "      Experimental Qwen4-35B-A3B HIP target expansion, N=10,12,16. MTP drafts keep native width.\n"
             "  --release-manifest FILE (HTTP only, no multi-input modes; verify assets rooted beside FILE)\n"
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
             "  --lockstep-rank 0|1|local [--lockstep-transport usb4gpu|usb4auto] [--lockstep-repeat N]\n"
-            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
+            "  --lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce (reduced wires: FAST/TURBO) [--lockstep-head] [--lockstep-eager] [--lockstep-tp] [--lockstep-output-sum] [--lockstep-pulse-us N]\n"
+            "  [--parallel-draft] [--lockstep-draft-tp off|ffn|all] [--lockstep-mtp-head]\n"
             "  [--pair-graph] [--lockstep-row-cuts] [--attention-tp heads|sum [--attention-output]] (paired-drafter spellings)\n"
             "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
@@ -1364,7 +1367,7 @@ static int run_decode_entry(
         return 0;
     }
     // Separate from the prefill/handoff ranks. No pair placement or drafter defaults change.
-    const auto lockstep = strix::dist::lockstep::Options::take(argc, argv);
+    auto lockstep = strix::dist::lockstep::Options::take(argc, argv);
     std::optional<unsigned> coop_rank;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) != "--coop-head-rank") continue;
@@ -1470,6 +1473,7 @@ static int run_decode_entry(
         strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
         auto described_model = strix::qwen_description::resolve_described_model(weights);
+        strix::decode_cli::bind_moe_expansion(options, described_model);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
         const auto graph = strix::qwen_description::model_graph_from_contract(described_model);
@@ -1591,6 +1595,9 @@ static int run_decode_entry(
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
     auto model = strix::qwen_description::resolve_described_model(info);
+    strix::decode_cli::bind_moe_expansion(options, model);
+    if (options.product_profile.moe_expansion.active() && (coop_rank || target_input_export || strix::qwen_pp::pipe_enabled()))
+        throw std::invalid_argument("--moe-topk excludes cooperative execution, target export and paired prefill");
     // The served model name is the resolved contract's unless --http-model-id states one.
     if (!options.http_model_id_explicit) options.http_model_id = std::string(model.name);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);
@@ -1903,7 +1910,8 @@ static int run_decode_entry(
         });
     };
     if (target_input_export) options.route_owned = options.route_owned_beyond_mtp = options.route_owned_beyond_serve = true;
-    auto requested_environment = strix::decode_cli::requested_prefill_environment();
+    auto requested_environment = strix::decode_cli::requested_prefill_environment(
+        options.product_profile.moe_expansion.plan);
 #if defined(__linux__)
     if (yarn) for (auto entry = ::environ; entry && *entry; ++entry) {
         const std::string_view text(*entry);
@@ -1933,9 +1941,9 @@ static int run_decode_entry(
     if (lockstep.rank) {
         strix::decode_cli::validate_lockstep_decode(decode_options, lockstep.graph,
             lockstep.balance_tiles || lockstep.down_columns);
-        if (lockstep.mtp_head && (!options.mtp.enabled || !options.mtp.draft_chain ||
-            strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation))
-            throw std::invalid_argument("--lockstep-mtp-head needs the native MTP chain");
+        lockstep.admit_tier(decode_options.product_profile.profile == strix::profile::Name::standard);
+        lockstep.bind_draft(strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation,
+            options.mtp.enabled && options.mtp.draft_chain, options.mtp.draft_exact);
         if (effective.graph_decode && strix::serial_graph::host_prefix_enabled())
             throw std::invalid_argument("tiled lockstep decode requires a whole device-input graph without a host prefix");
     }
@@ -2144,6 +2152,7 @@ static int run_decode_entry(
             json.set("lockstep_rank", lockstep.paired() ? std::to_string(*lockstep.rank) : "\"local\"");
             json.set("lockstep_wire", "\"" + std::string(strix::dist::lockstep::wire_name(lockstep.wire)) + "\"");
             json.set("lockstep_wire_identity", "\"" + std::string(lockstep.identity()) + "\"");
+            json.set("lockstep_head", "\"" + std::string(lockstep.head_identity()) + "\"");
             json.set("lockstep_graph", lockstep.graph ? "true" : "false");
             json.set("lockstep_prompt", options.known_prefix_prefill_rows ? "\"tiled\"" :
                 resident_graph ? "\"serial-graph\"" : "\"serial\"");
@@ -2151,6 +2160,8 @@ static int run_decode_entry(
                 options.q4k_a8g32_gate_up ? "\"mtp-q4k-a8-float-down\"" : "\"mtp-float\"");
             if (resident_graph)
                 json.set("lockstep_graph_peak_bytes", std::to_string(strix::decode_cli::lockstep_graph_peak(decode_options.execution)));
+            json.set("lockstep_parallel_draft", lockstep.mtp_head || (lockstep.paired() &&
+                strix::qwen_dflash::arm(options) == strix::qwen_dflash::Arm::speculation) ? "true" : "false");
             json.set("lockstep_draft_tp", std::to_string(unsigned(lockstep.trunk)));
             json.set("lockstep_pulse_us", std::to_string(lockstep.pulse_us));
             json.set("lockstep_columns", lockstep.columns ? "true" : "false");
@@ -2605,6 +2616,7 @@ static int run_decode_entry(
 
     strix::ExecutionBindingRequest
         binding_request;
+    binding_request.moe_expansion = options.product_profile.moe_expansion.plan;
     binding_request.logical_rows = 1;
     binding_request.request_concurrency = 1;
     binding_request.minimum_qualification =
@@ -2616,6 +2628,7 @@ static int run_decode_entry(
     binding_request.require_graph_safe = graph_mode;
     binding_request.device_graph_inputs = graph_mode;
     strix::HipLauncherCatalogConfig catalog_config;
+    catalog_config.moe_expansion = binding_request.moe_expansion;
     // The full-size scratch also covers the compact image. Reserve it only
     // when an admitted HTTP prompt can use both representations.
     catalog_config.request_scoped_moe_route_bf16 = options.http_serve &&
@@ -2756,14 +2769,15 @@ static int run_decode_entry(
 
     strix::ExecutionBufferRequest
         buffer_request;
+    buffer_request.moe_expansion = binding_request.moe_expansion;
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     if (!catalog_config.residual_precision.canonical(catalog_config.activation)) {
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
-    buffer_request.moe_route_validation = !options.baseline &&
-        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true);
+    buffer_request.moe_route_validation = (binding_request.moe_expansion.active() && options.parallel_moe_router) ||
+        (!options.baseline && strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true));
     buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
@@ -4647,10 +4661,7 @@ static int run_decode_entry(
             throw std::invalid_argument("known-prompt vocabulary exceeds uint32");
         std::uint64_t union_bytes = 0;
         if (options.known_prefix_expert_union && known_prefix_plan->routed_expert_union_steps) {
-            if (model.num_experts > UINT32_MAX || model.num_experts_per_token > UINT32_MAX)
-                throw std::invalid_argument("known-prefix expert union geometry exceeds uint32");
-            union_bytes = strix::q51_known_rows::required_scratch_bytes(known_prefill_plan ? 8U : known_prefix_plan->logical_rows,
-                static_cast<std::uint32_t>(model.num_experts), static_cast<std::uint32_t>(model.num_experts_per_token));
+            union_bytes = known_prefix_plan->routed_union_workspace_bytes();
             if (!union_bytes || union_bytes > 65536U)
                 throw std::invalid_argument("known-prefix expert union exceeds separate 64KiB setup budget");
         }
@@ -5228,8 +5239,7 @@ static int run_decode_entry(
                            options.mtp.window_prefix,options.mtp.window_prefix || options.known_window_router_rows,
                            options.mtp.window_prefix || options.known_window_router_rows,
                            options.rotary.mode()==strix::RotaryMode::yarn});
-                      const auto ub=options.mtp.window_expert_union?strix::q51_known_rows::required_scratch_bytes(wr,
-                          static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token)):0U;
+                      const auto ub=options.mtp.window_expert_union?wp.routed_union_workspace_bytes():0U;
                       window_bytes=strix::mtp_native::sum(window_bytes,strix::mtp_native::sum(wp.arena.physical.total_bytes,8U+ub));
                   }
                   std::uint64_t captures=0;
@@ -5270,7 +5280,7 @@ static int run_decode_entry(
                   ? std::vector<std::uint32_t>{options.mtp.window_rows} : options.mtp.window_rows_set;
               std::vector<std::shared_ptr<strix::HipKnownPrefixWindow>> owners;
               strix::spec::MtpVerifyWidthProof width_identities;
-              const auto build = strix::build_info();
+              const auto build = strix::configured_build_info();
               const bool identified_build = build.find("\"git_sha\":\"") != std::string_view::npos &&
                   build.find("\"dirty\":true") == std::string_view::npos;
               const auto model_identity = strix::model_content_identity_hex(
@@ -5295,10 +5305,7 @@ static int run_decode_entry(
                         " ple " + std::to_string(plan.ple_rows_steps));
                 std::uint64_t union_bytes = 0;
                 if (options.mtp.window_expert_union) {
-                    if (model.num_experts > UINT32_MAX || model.num_experts_per_token > UINT32_MAX)
-                        throw std::invalid_argument("MTP window expert union geometry exceeds uint32");
-                    union_bytes = strix::q51_known_rows::required_scratch_bytes(window_rows,
-                        static_cast<std::uint32_t>(model.num_experts), static_cast<std::uint32_t>(model.num_experts_per_token));
+                    union_bytes = plan.routed_union_workspace_bytes();
                     if (!union_bytes) throw std::logic_error("MTP expert union has no required scratch");
                 }
                 const auto reservation = strix::decode_cli::reserve_mtp_window_memory(plan.arena.physical.total_bytes,
@@ -6203,6 +6210,8 @@ static int run_decode_entry(
     };
     auto moe_token_schedule = strix::MoeTokenSchedule::fork_join;
     std::uint64_t input_access_epoch = 1;
+    const bool serial_target_http = strix::decode_cli::serial_moe_http(options);
+    std::uint64_t serial_prompt_rows = options.tokens.size();
     const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
         strix::decode_cli::check_yarn_memory();
         const auto dflash_position = session.next_position;
@@ -6212,7 +6221,7 @@ static int run_decode_entry(
         correlation.execution_identity = compiled.execution_identity;
         correlation.row = 0; correlation.rows = 1; correlation.step_id = UINT32_MAX;
         strix::ExecutionCorrelationScope token_correlation(correlation);
-        const bool prompt_row = session.next_position < options.tokens.size() || !options.generate_tokens;
+        const bool prompt_row = session.next_position < serial_prompt_rows || (!options.generate_tokens && !serial_target_http);
         strix::ExecutionPhaseScope token_phase(prompt_row ? strix::ExecutionPhase::prefill : strix::ExecutionPhase::token);
         std::optional<strix::q6p::iu4::SuspendScope> prompt_reference;
         // The serial scorer consumes held-out tokens through these decode steps.
@@ -6421,6 +6430,25 @@ static int run_decode_entry(
     };
 
     setup_phase.reset();
+    if (serial_target_http) {
+        const auto fresh_session = session;
+        HipSerialGreedyStepBackend backend(compiled, session, resources, dispatcher, memory.scratch(), lm_io,
+            model.vocab_size, {}, {}, {}, execute_native_token, false, options.deferred_moe_status,
+            nullptr, output_dispatcher.get());
+        const strix::decode_cli::MtpServeRunner run = [&](const strix::decode_cli::MtpServeRequest& request) {
+            return strix::decode_cli::run_serial_target_http_request(backend, request, options.context_tokens,
+                model.vocab_size, [&] {
+                    original_work_device->require_original();
+                    check_hip(hipDeviceSynchronize(), "serial target request boundary");
+                    strix::initialize_hip_fresh_runtime_memory(memory.scratch(), memory.state());
+                    session = fresh_session;
+                    serial_prompt_rows = request.prompt.size();
+                });
+        };
+        strix::decode_cli::make_http_serve(options, "serial MoE target, context " + std::to_string(options.context_tokens),
+            {}, startup_preflight, release_assets, {}, {}, scoped)(run, false);
+        return 0;
+    }
     if (coop_rank) {
 #include "hip_qwen_cooperative_run.inc"
     }
@@ -7535,7 +7563,8 @@ static int run_decode_entry(
                             auto* device = reinterpret_cast<void*>(views[index].second.address + offset);
                             pair_staging->copy_device(save, device, data);
                         }
-                    }, [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
+                    }, strix::qwen_pp::handoff_checksum(pair_crc_elided,
+                        [](std::span<const std::byte> data) { return strix::dist::crc32c(data); }),
                     [&] { pair_abort("pair handoff state transfer failed"); }, pair_geometry.layers);
                 check_hip(hipDeviceSynchronize(), "pair handoff installed state fence");
                 // Rank 1 digests only the state it computed: one dump per owned run (v > 1 owns several; v = 1 one run

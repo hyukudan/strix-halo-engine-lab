@@ -18,6 +18,9 @@ struct RequestFieldError : std::invalid_argument {
     std::string param;
 };
 
+// Check raw request options before translating any generation protocol.
+void refuse_moe_overrides(const Json& body);
+
 // Generation-affecting fields a server does not execute: a non-neutral value is refused, never ignored. Neutral values
 // (0 penalties, empty bias, logprobs false, text format, auto/none choice) pass. allow_constraints admits json_object /
 // json_schema response formats; allow_selection = false also refuses penalties, logit_bias and logprobs.

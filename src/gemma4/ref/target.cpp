@@ -403,7 +403,9 @@ ForwardResult HostTarget::forward_rows(std::span<const RowPlan> plans) {
     impl_->linear(w.ple_model, residual, n, ple);
     for (auto& a : ple) a = a * model_ple_scale;
     const auto ple_norm = vector_weight(w.ple_model_norm);
-    std::vector<float> ple_embedding;
+    // The operator contract completes before return. Each row can reuse the
+    // previous row's contiguous KV storage, including across producer aliases.
+    std::vector<float> ple_embedding, keys, values;
     if (impl_->ops) {
         ple_embedding.resize(std::size_t(c.layers) * c.ple_dim);
         impl_->normalize_in_place(ple, ple_norm, c.ple_dim);
@@ -460,7 +462,8 @@ ForwardResult HostTarget::forward_rows(std::span<const RowPlan> plans) {
             const auto* tx = static_cast<HostStream::Impl::Txn*>(rows[r]->transaction);
             if (impl_->ops) {
                 const auto positions = static_cast<std::size_t>(p - first + 1);
-                std::vector<float> keys(positions * kw), values(keys.size());
+                keys.resize(positions * kw);
+                values.resize(keys.size());
                 for (std::size_t j = 0; j < positions; ++j) {
                     std::copy_n(tx->read(lc.producer, first + j, false), kw, keys.data() + j * kw);
                     std::copy_n(tx->read(lc.producer, first + j, true), kw, values.data() + j * kw);

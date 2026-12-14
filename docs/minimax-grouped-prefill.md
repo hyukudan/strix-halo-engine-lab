@@ -96,6 +96,22 @@ cancellation and bank reuse, then the complete workload. Isolate early destinati
 with the late fence off before testing both changes. Keep private fixtures and
 receipts outside Git. See [communicator](engine/transport/communicator.md#minimax-grouped-async-start).
 
+## Draft rotated W4A4
+
+Set `STRIX_MOE_EXPERT_GEMM=w4a4` on both ranks under `--profile fast` or
+`--profile turbo` to test `minimax-rot-w4a4-g32-v1`. The shared rotated
+expert core streams codes from EXL3 for the routed and shared experts of
+layers 4-58 on prefill calls above eight rows. These layers run per chunk
+even in a multi-chunk or multi-slot group. Layers 3 and 59 keep the incumbent
+expert path, as do shorter calls and decode. The first call builds step tables.
+
+The switch defaults to `table`. FAST omits the EXL3-only bundle on this arm
+unless its members are individually requested. TURBO retains the bundle.
+Use `STRIX_MM_FAST_PREFILL=0` on both sides to isolate the expert change.
+Check `minimax.moe_prefill_format` and the per-layer IU4 launch counts on
+both ranks. The arm is incompatible with `fast_i4`, fake quantization,
+FP32 prefill and the baseline. Gate v2 and workload timing remain pending.
+
 ## Draft FAST_I4
 
 `STRIX_MMX_MODEL_FORMAT=fast_i4` is an opt-in lossy prefill identity. INT4 is produced per layer

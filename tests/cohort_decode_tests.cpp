@@ -760,6 +760,7 @@ public:
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] bool samples_on_device() const override { return device_rows; }
     [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
+    [[nodiscard]] bool samples_rejection_windows() const override { return rejection_windows; }
     [[nodiscard]] bool device_drafts() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
@@ -864,7 +865,7 @@ public:
         }
     }
 
-    bool device_rows = false, group_prompts = false;
+    bool device_rows = false, group_prompts = false, rejection_windows = false;
     std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
     std::size_t overflow_windows = 0;
     std::size_t resident_passes = 0, resident_rows = 0, unavailable = 0;
@@ -1016,6 +1017,58 @@ void test_sampled_resident_round() {
               "fixture stages sampled and greedy resident IDs and exercises an unavailable lane");
     else
         check(backend.resident_passes == 0U, "resident sample off switch uses foreground proposals");
+}
+
+// Coupled window admission (SampledWindowMode::coupled: the resident decoder default where one-row sampled turns
+// already use the device CDF). Coupled sampled lanes draft in the resident round. A rejection lane keeps its one-row
+// turns, so its seeded stream is the stream it has without any window. With rejection windows admitted too (the
+// explicit opt-in), the same lane drafts.
+void test_coupled_window_admission() {
+    const auto job = [](std::uint32_t lane) {
+        CohortRequest request{lane, {1U, lane + 1U}, 32U, {}};
+        request.sampling.temperature = lane == 1U ? 0.0F : 0.6F;
+        request.sampling.seed = 311U + lane;
+        request.sampler_options.acceptance = lane == 3U ? strix::SampledAcceptance::rejection
+                                                        : strix::SampledAcceptance::coupled;
+        return request;
+    };
+    const auto run = [&](bool rejection_windows) {
+        SampledWindowFixture backend(true, true, 4U);
+        backend.device_rows = true;
+        backend.rejection_windows = rejection_windows;
+        CohortConfig cfg;
+        cfg.context_draft = true;
+        cfg.device_greedy_prefix = true;
+        cfg.burst_admission = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.max_num_batched_tokens = 24U;
+        CohortDecoder decoder(backend, cfg);
+        for (std::uint32_t lane = 0U; lane < backend.lanes(); ++lane) decoder.submit(job(lane));
+        decoder.run();
+        std::map<std::uint64_t, CohortResult> results;
+        for (auto& result : decoder.take_finished()) results[result.id] = std::move(result);
+        return std::pair{std::move(results), backend.resident_rows};
+    };
+    const auto [coupled, coupled_rows] = run(false);
+    const auto [all, all_rows] = run(true);
+    check(coupled.size() == 4U && all.size() == 4U, "coupled window admission completes every request");
+    for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
+        const auto& result = coupled.at(lane);
+        check(result.error.empty(), "coupled window request succeeds: " + result.error);
+        check(result.ids == solo(job(lane), 23U),
+              "coupled window admission keeps the one-row stream of lane " + std::to_string(lane));
+    }
+    check(coupled.at(3U).drafted == 0U, "a rejection lane holds one row under coupled window admission");
+    check(all.at(3U).drafted != 0U, "the explicit window opt-in also drafts the rejection lane");
+    if (resident_round_inputs_enabled() && dynamic_draft_depth_enabled() &&
+        strix::device_draft_sampling_enabled(job(0U).sampling) &&
+        strix::envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))
+        check(coupled_rows != 0U && all_rows != 0U && coupled.at(0U).drafted != 0U,
+              "coupled sampled lanes draft in the resident round beside a rejection lane");
 }
 
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
@@ -4630,6 +4683,7 @@ int main(int argc, char** argv) {
     test_batched_sampled_windows();
     test_wide_nonresident_sampled_windows();
     test_sampled_resident_round();
+    test_coupled_window_admission();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_draft_premium_gate(false, false);

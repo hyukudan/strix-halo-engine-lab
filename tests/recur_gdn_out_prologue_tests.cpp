@@ -14,6 +14,7 @@
 //    the norm applied to the whole call, bit for bit, wherever the span and CORE16 boundaries fall.
 // Build: -ffp-contract=off -fno-fast-math (the device hides its adds from contraction; the products have no add to fuse).
 #include "attn_core/recurrent_state.hpp"
+#include "ops/recur/gated_delta_chunk_plan.hpp"
 #include "ops/recur/gated_delta_out_prologue.hpp"
 
 #include <algorithm>
@@ -204,6 +205,53 @@ void check_span_plan() {
         !span_plan(8ULL << 20U, 64U, 4096U, 0U).admitted(), "an empty call or geometry has no plan");
 }
 
+// Replay the scan's lane stores against a contiguous row copy. Include nonzero
+// span origins, a wide pitch, every partial panel, signed zero and NaN payloads.
+template <unsigned C> void check_raw_span() {
+    using Tile = strix::ops::recur::gdn_chunk::Geometry<C>;
+    constexpr unsigned width = 2U * kD, pitch = width + 12U, start = 7U;
+    constexpr std::uint64_t wide = (1ULL << 33U) + pitch;
+    static_assert(Tile::span_offset((start + 2U) * C, start, wide) == 2U * C * wide);
+    // Compare the wave-relative Q/K load, LDS row and transposed K indices
+    // with the flat 4-half pack walk, including the last padded row.
+    if constexpr (C == 64U) {
+        constexpr unsigned stride = C + 8U;
+        for (unsigned pack = 0; pack < C * kD / 4U; ++pack) {
+            const unsigned tid = pack % 256U;
+            const unsigned r = tid / 32U + 8U * (pack / 256U), i = (tid % 32U) * 4U;
+            check(r * kD + i == 4U * pack && r == pack / 32U, "wave-relative Q/K pack and row");
+            for (unsigned q = 0; q < 4U; ++q)
+                check((i + q) * stride + r == ((pack * 4U + q) % kD) * stride + pack / 32U,
+                      "wave-relative K transpose");
+        }
+    }
+    std::vector<std::uint32_t> source(2U * C * width);
+    std::mt19937 rng(C);
+    for (auto& bits : source) bits = static_cast<std::uint32_t>(rng());
+    source[0] = 0x80000000U;
+    source[1] = 0x7fc01234U;
+    for (unsigned tail = 1U; tail <= C; ++tail) {
+        std::vector<std::uint32_t> expected(2U * C * pitch, 0xdeadbeefU), actual = expected;
+        for (unsigned row = 0; row < C + tail; ++row)
+            std::copy_n(source.data() + row * width, width, expected.data() + row * pitch);
+        for (unsigned chunk = start; chunk < start + 2U; ++chunk) {
+            const auto base = Tile::span_offset(chunk * C, start, pitch);
+            for (unsigned tid = 0; tid < 256U; ++tid)
+                for (unsigned panel = 0; panel < Tile::panels; ++panel)
+                    for (unsigned e = 0; e < 8U; ++e) {
+                        const unsigned row = Tile::output_row(panel, e, (tid % 32U) / 16U);
+                        const unsigned ref = (chunk - start) * C + panel * 16U + 2U * e + ((tid >> 4U) & 1U);
+                        if (row >= (chunk == start ? C : tail)) continue;
+                        for (unsigned h = 0; h < 2U; ++h) {
+                            const unsigned col = h * kD + 16U * (tid / 32U) + tid % 16U;
+                            actual.at(base + row * pitch + col) = source.at(ref * width + col);
+                        }
+                    }
+        }
+        check(actual == expected, "FP32 span stores preserve every output bit, row padding and tail guard");
+    }
+}
+
 // Host model of the route's addressing: every span is stored into the one scratch (overwriting the previous span) and
 // normed from it; rows below the CORE16 boundary become FP16 operand rows, the others FP32 rows.
 void check_span_route() {
@@ -269,6 +317,8 @@ int main() {
     check_norm();
     check_layout();
     check_span_plan();
+    check_raw_span<32U>();
+    check_raw_span<64U>();
     check_span_route();
     if (failures) return 1;
     std::printf("recur_gdn_out_prologue_tests: ok\n");

@@ -716,7 +716,8 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             f32_jobs_used = 0;
             lap(prof.route_host);
             f32_moe(y, n, out);
-        } else if (w4a4 && moe_opt && !f32 && prefill_i4 == nullptr && fakeq_a4 == mmoe::PrefillFakeq::off && n > 8 && w4a4_layer(L)) {
+        } else if (w4a4.runs(L, n) && moe_opt && !gemv && !f32 && prefill_i4 == nullptr &&
+                   fakeq_a4 == mmoe::PrefillFakeq::environment) {
             // STRIX_MOE_EXPERT_GEMM=w4a4: routed + shared experts on the rotated W4A4 body, the model's combine order (ascending id,
             // fma, + shared). The incumbent prefill call cannot run the shared expert alone (its planner always plans the four
             // routed pairs of a row), so the shared expert is a one-expert bank of the same body, as in the FAST_I4 chain.
@@ -736,6 +737,7 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
                                static_cast<unsigned>(n), strix::moe_core::routed_iu4a4::F32Rows{hn, kHidden}, W4a4Swiglu{}, nullptr, 0U, out,
                                nullptr),
                    "w4a4 routed pass");
+            strix::route::launched(strix::route::Product::moe, strix::route::Family::iu4, n);
         } else if (moe_opt && !pf_table_stats && (prefill_i4 == nullptr || (i4_scope == fast_i4::Scope::all && i4_chain)) && mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n))) {
             // prefill, device plan (default): routes stay on the device, the shared moe_core planner builds the
             // tables on the stream; no host sync per MoE layer. Same bits as the host plan below

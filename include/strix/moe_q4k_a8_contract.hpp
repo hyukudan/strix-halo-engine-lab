@@ -2,6 +2,7 @@
 
 #include "strix/known_prefill_limits.hpp"
 #include "strix/moe/activation_policy.hpp"
+#include "strix/moe/slot_capacity.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,13 +13,13 @@
 #include "strix/levers.hpp"
 
 namespace strix::moe_q4k_a8 {
-inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = 10;
-// max_rows / max_top_k bound the multi-row forms (window, prefill): LDS [Rows][max_rows] and admit_csr's 8 x 10
-// assignment table. The C1 forms (project, down_activation_quantize, down_rawdots*) take their grid from the shape and
+inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = moe::kMaxA8WindowTopK;
+// max_rows / max_top_k bound the packed multi-row forms (LDS staging and assignment tables).
+// The C1 forms (project, down_activation_quantize, down_rawdots*) take their grid from the shape and
 // size LDS by max_hidden (gate/up) or c1_max_rows (K-quant down), so their envelope is the geometry presets below.
 struct Geometry { std::uint32_t hidden, intermediate, experts, top_k; };
 inline constexpr Geometry qwen_geometry{2560, 640, 512, 10};  // Qwen MoE canonical H/I/E/K
-inline constexpr std::uint32_t c1_max_rows = 1536, c1_max_top_k = 16;
+inline constexpr std::uint32_t c1_max_rows = 1536, c1_max_top_k = moe::kMaxExpandedTopK;
 static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= max_top_k);
 // A geometry fits the C1 envelope when this holds (a model package static-asserts its own geometry with it).
 [[nodiscard]] constexpr bool fits_c1(const Geometry& g) {
@@ -30,6 +31,24 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
 [[nodiscard]] constexpr bool kquant_f16_weights_supported(unsigned gate, unsigned up, unsigned down) noexcept {
     return (gate == 12U || gate == 13U) && up == gate && (down == 12U || down == 13U || down == 14U);
 }
+// For callers consuming raw slots with an overwriting combine. Only the plain
+// K-quant FP16 envelope can omit its accumulator clear under this contract.
+[[nodiscard]] constexpr unsigned raw_slot_clear_words(unsigned hidden, unsigned gate, unsigned up, unsigned down,
+                                                      int form, bool w4a4) noexcept {
+    return form == 3 && !w4a4 && kquant_f16_weights_supported(gate, up, down) ? 0U : hidden;
+}
+
+struct PrefillFault {
+    std::size_t row;
+    std::uint32_t mask;
+};
+// A dense status view has one full word per row, in prompt order.
+[[nodiscard]] constexpr PrefillFault first_prefill_fault(std::span<const std::uint32_t> status) noexcept {
+    for (std::size_t r = 0; r < status.size(); ++r)
+        if (status[r] != 0U) return {r, status[r]};
+    return {status.size(), 0U};
+}
+
 [[nodiscard]] constexpr bool kquant_f16_geometry_supported(const Geometry& g) noexcept {
     return fits_c1(g) && g.hidden > 0U && g.hidden % 256U == 0U && g.intermediate > 0U && g.intermediate % 256U == 0U &&
            g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;

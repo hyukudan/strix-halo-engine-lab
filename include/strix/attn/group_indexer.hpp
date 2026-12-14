@@ -93,6 +93,11 @@ STRIX_GI_HD constexpr bool dense(const Shape& s, std::uint32_t t) { return visib
 STRIX_GI_HD constexpr std::uint32_t group_rope_slot(const Shape& s, std::uint32_t g) { return g * s.ratio; }
 // Groups closed by a context of n token slots (pooled-key cache length).
 STRIX_GI_HD constexpr std::uint32_t closed_groups(const Shape& s, std::uint32_t n) { return n / s.ratio; }
+// Physical capacity for a cache that also reserves the final incomplete group.
+// Only closed_groups entries are eligible for publication.
+STRIX_GI_HD constexpr std::uint32_t group_cache_slots(const Shape& s, std::uint32_t n) {
+    return closed_groups(s, n) + (n % s.ratio != 0U ? 1U : 0U);
+}
 // Token keys a decoder must keep besides the pooled cache: the open group plus the rows a verify step may roll back
 // (a group closed by a rejected draft token is dropped and pooled again from these keys).
 STRIX_GI_HD constexpr unsigned token_ring_slots(const Shape& s, unsigned max_verify_rows) { return s.ratio - 1U + max_verify_rows; }

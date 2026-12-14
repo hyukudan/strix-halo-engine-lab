@@ -127,7 +127,7 @@ function(strix_add_cli)
         strix_target_warnings(strix-loop-exit-tests)
         add_test(NAME strix-loop-exit-tests COMMAND strix-loop-exit-tests)
         set_tests_properties(strix-loop-exit-tests PROPERTIES LABELS "cpu;profile")
-        find_package(Python3 COMPONENTS Interpreter QUIET)
+        strix_find_python_interpreter(QUIET)
         if(Python3_Interpreter_FOUND)
             add_test(NAME strix-all-on-export-check
                 COMMAND "${Python3_EXECUTABLE}" -I -B "${root}/tools/ci/export_all_on.py" --check)

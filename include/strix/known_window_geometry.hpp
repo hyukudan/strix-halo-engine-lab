@@ -10,6 +10,7 @@
 // cover the geometry: storing it in a compiled window adds no identity input.
 
 #include "strix/model_contract.hpp"
+#include "strix/moe/expansion.hpp"
 
 #include <array>
 #include <cstdint>
@@ -24,8 +25,11 @@ struct KnownWindowGeometry {
     std::uint64_t heads = 24U, kv_heads = 2U, head_dim = 256U;
     std::uint64_t index_heads = 4U, index_kv_heads = 1U, index_dim = 128U, index_budget = 2048U;
     std::uint64_t shared_intermediate = 640U, moe_intermediate = 640U, experts = 512U, top_k = 10U;
+    moe::Expansion expansion{};
 
-    [[nodiscard]] static KnownWindowGeometry of(const ModelContract& m) noexcept {
+    // A window clones the serial target. Its slot count can differ from the
+    // trained width, which stays in the model contract used by the drafter.
+    [[nodiscard]] static KnownWindowGeometry of(const ModelContract& m, moe::Expansion plan = {}) {
         KnownWindowGeometry g;
         g.hidden = m.hidden_size; g.hc = m.hc_count; g.hc_rank = m.hc_lowrank;
         g.gdn_key_heads = m.gdn_key_heads; g.gdn_key_dim = m.gdn_key_head_dim;
@@ -34,7 +38,9 @@ struct KnownWindowGeometry {
         g.index_heads = m.indexer_n_heads; g.index_kv_heads = m.indexer_kv_heads; g.index_dim = m.indexer_head_dim;
         g.index_budget = m.indexer_budget;
         g.shared_intermediate = m.shared_expert_intermediate_size; g.moe_intermediate = m.moe_intermediate_size;
-        g.experts = m.num_experts; g.top_k = m.num_experts_per_token;
+        g.experts = m.num_experts;
+        g.top_k = moe::execution_top_k(plan, m.num_experts_per_token, m.num_experts);
+        g.expansion = plan;
         return g;
     }
     [[nodiscard]] bool operator==(const KnownWindowGeometry&) const = default;
@@ -103,7 +109,7 @@ struct KnownWindowGeometry {
     }
     [[nodiscard]] std::string moe_experts_base() const {
         return "hip.moe_experts.bf16.h" + std::to_string(hidden) + ".m" + std::to_string(moe_intermediate) + ".e" +
-            std::to_string(experts) + ".k" + std::to_string(top_k) + ".r1.c1";
+            std::to_string(experts) + ".k" + std::to_string(top_k) + moe::expansion_kernel_tag(expansion) + ".r1.c1";
     }
     [[nodiscard]] std::string head_base(std::uint64_t vocab) const {
         return "hip.lm_head.bf16.h" + std::to_string(hidden) + ".v" + std::to_string(vocab) + ".r1.c1";

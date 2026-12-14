@@ -14,7 +14,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 endif()
 
 strix_servespec_host_test(NAME session-embed-splice
-    SOURCES tests/session_embed_splice_tests.cpp src/session/embed_rows.cpp)
+    SOURCES tests/session_embed_splice_tests.cpp
+    LIBS strix_test_embed_rows)
 if(TARGET session-embed-splice)
     set_tests_properties(session-embed-splice PROPERTIES LABELS "cpu;session")
 endif()

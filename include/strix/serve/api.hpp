@@ -258,7 +258,8 @@ struct ApiConfig {
     std::function<std::optional<Json>(const HttpRequest&)> route_data = {};
     // Media input: see ApiVisionConfig. Default: no adapter, nothing changes.
     ApiVisionConfig vision = {};
-
+    // Must match the family parser, including any suffix supplied by the template.
+    std::string reasoning_end_marker = "</think>";
 };
 
 // Bind the serial CLI sampling contract to a generation service. A temperature

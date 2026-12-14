@@ -155,7 +155,9 @@ its golden replay), a scope nested deeper and a calibration tap keep the lookup 
 A step of a bound layer the binding does not take keeps the stored experts and writes one `strix-decline/v1` record
 naming why (`step_decision`): a closed lookup (above), a step under 16 rows or not a multiple of 8 rows, route prune,
 mixed gate / up widths, a missing bank or level table, a geometry outside the contract, an envelope that did not
-admit the step. Only a layer outside the pack is silent. The receipt counts the steps that ran from the pack as
+admit the step. A closed-lookup record also names the calling thread's suspension depth, the depth a prompt walk
+declared (`-1`: none) and the tap (`moe_rot_lut_prompt::scope_suffix`), so a receipt shows which scope held the rows.
+Only a layer outside the pack is silent. The receipt counts the steps that ran from the pack as
 `"prompt"` beside the other launch counters; with the switch on, a bound pack and `"prompt":0`, the decline records
 name the reason.
 

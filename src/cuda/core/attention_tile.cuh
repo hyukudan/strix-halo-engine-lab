@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ptx.cuh"
+#include "strix/attn_rowgroup_union.hpp"
 
 #include <cstdint>
 
@@ -76,27 +77,31 @@ __device__ __forceinline__ void qk_tile16(float (&s)[2][4], const std::uint16_t*
 
 // Online softmax step on a 16-key tile: key k takes part when bit k of keys is set; the others are excluded exactly
 // (p = 0). x = s * scale (scale carries log2 e). Updates m, l, rescales o, returns P as the bf16 A fragment of the PV
-// product. Every MMA row of the warp shares the key set (one query row's heads); a row group passes its row's mask bits.
-template <int NT>
+// product. In the paired form the low/high 16 bits select keys for the low/high eight MMA rows.
+// A half with no keys skips the whole update, including on the first chunk where its max is still -inf.
+template <int NT, bool Paired = false>
 __device__ __forceinline__ void online_softmax16_mask(const float (&s)[2][4], unsigned keys, float scale, float (&m)[2], float (&l)[2],
                                                       float (&o)[NT][4], unsigned (&pa)[4], unsigned lane) {
     const float ninf = __uint_as_float(0xff800000U);
     const unsigned t = lane & 3U;
     float x[2][4];
+    const ::strix::attn::rowgroup::ChunkKeys<Paired> members{keys};
+    const bool live0 = members.active(0U), live1 = members.active(1U);
     float mx0 = ninf, mx1 = ninf;
 #pragma unroll
     for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const unsigned key = 8U * j + 2U * t + (e & 1U);
-            x[j][e] = ((keys >> key) & 1U) != 0U ? s[j][e] * scale : ninf;
+            x[j][e] = members.includes(e < 2 ? 0U : 1U, key) ? s[j][e] * scale : ninf;
             if (e < 2) mx0 = fmaxf(mx0, x[j][e]); else mx1 = fmaxf(mx1, x[j][e]);
         }
     mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffU, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffU, mx0, 2));
     mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffU, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffU, mx1, 2));
     const float n0 = fmaxf(m[0], mx0), n1 = fmaxf(m[1], mx1);
     const float al0 = ex2(m[0] - n0), al1 = ex2(m[1] - n1);
-    m[0] = n0; m[1] = n1;
+    if (live0) m[0] = n0;
+    if (live1) m[1] = n1;
     float p[2][4], ps0 = 0.0F, ps1 = 0.0F;
 #pragma unroll
     for (int j = 0; j < 2; ++j)
@@ -105,10 +110,12 @@ __device__ __forceinline__ void online_softmax16_mask(const float (&s)[2][4], un
             p[j][e] = ex2(x[j][e] - (e < 2 ? n0 : n1));
             if (e < 2) ps0 += p[j][e]; else ps1 += p[j][e];
         }
-    l[0] = l[0] * al0 + ps0; l[1] = l[1] * al1 + ps1;
+    if (live0) l[0] = l[0] * al0 + ps0;
+    if (live1) l[1] = l[1] * al1 + ps1;
 #pragma unroll
     for (int i = 0; i < NT; ++i) {
-        o[i][0] *= al0; o[i][1] *= al0; o[i][2] *= al1; o[i][3] *= al1;
+        if (live0) { o[i][0] *= al0; o[i][1] *= al0; }
+        if (live1) { o[i][2] *= al1; o[i][3] *= al1; }
     }
     pa[0] = pack_bf16(p[0][0], p[0][1]); pa[1] = pack_bf16(p[0][2], p[0][3]);
     pa[2] = pack_bf16(p[1][0], p[1][1]); pa[3] = pack_bf16(p[1][2], p[1][3]);
@@ -121,16 +128,31 @@ __device__ __forceinline__ void online_softmax16(const float (&s)[2][4], unsigne
 }
 
 // o[nt] += P (16 rows x 16 keys) V (16 keys x 8 cols of tile nt), nt = 0 .. D / 8 - 1.
-template <int D, int VS>
-__device__ __forceinline__ void pv_tile16(float (&o)[D / 8][4], const unsigned (&pa)[4], const std::uint16_t* v, unsigned lane) {
+template <int D, int VS, bool Paired = false>
+__device__ __forceinline__ void pv_tile16(float (&o)[D / 8][4], const unsigned (&pa)[4], const std::uint16_t* v,
+                                          unsigned lane, unsigned keys = 0xffffffffU) {
     const unsigned m = lane >> 3U, r = lane & 7U;
     const std::uint16_t* vp = v + ((m & 1U) * 8U + r) * VS + (m >> 1U) * 8U;
 #pragma unroll
     for (int i = 0; i < D / 16; ++i) {
         unsigned b[4];
         ldsm_x4_trans(b, vp + i * 16);
-        mma_bf16(o[2 * i], pa[0], pa[1], pa[2], pa[3], b[0], b[1]);
-        mma_bf16(o[2 * i + 1], pa[0], pa[1], pa[2], pa[3], b[2], b[3]);
+        if constexpr (!Paired) {
+            mma_bf16(o[2 * i], pa[0], pa[1], pa[2], pa[3], b[0], b[1]);
+            mma_bf16(o[2 * i + 1], pa[0], pa[1], pa[2], pa[3], b[2], b[3]);
+        } else {
+            const ::strix::attn::rowgroup::ChunkKeys<Paired> members{keys};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                auto& dst = o[2 * i + j];
+                // MMA is warp-wide. Discard its inactive half, even for signed zero
+                // and nonfinite V, instead of relying on a zero P to preserve O.
+                float next[4] = {dst[0], dst[1], dst[2], dst[3]};
+                mma_bf16(next, pa[0], pa[1], pa[2], pa[3], b[2 * j], b[2 * j + 1]);
+                if (members.active(0U)) { dst[0] = next[0]; dst[1] = next[1]; }
+                if (members.active(1U)) { dst[2] = next[2]; dst[3] = next[3]; }
+            }
+        }
     }
 }
 

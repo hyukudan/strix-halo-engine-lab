@@ -31,6 +31,12 @@ STRIX_LOCKSTEP_HD constexpr std::size_t aligned_bytes(std::size_t bytes) noexcep
 STRIX_LOCKSTEP_HD constexpr std::size_t rounded_slot_bytes(unsigned rows, unsigned width, unsigned top_k) noexcept {
     return aligned_bytes(4U + std::size_t{exact_slot_cap(rows, top_k)} * width * sizeof(std::uint16_t));
 }
+// The split greedy head owns fixed vocabulary halves: rank 0 the lower
+// floor(V/2) ids, rank 1 the rest. Both ranks merge by score, then id.
+STRIX_LOCKSTEP_HD constexpr coop::Slice head_slice(unsigned vocabulary, unsigned rank) noexcept {
+    const unsigned left = vocabulary / 2U;
+    return rank ? coop::Slice{left, vocabulary - left} : coop::Slice{0U, left};
+}
 STRIX_LOCKSTEP_HD constexpr std::size_t head_bytes(unsigned rows) noexcept {
     return aligned_bytes(rows * sizeof(coop::Candidate));
 }
@@ -85,6 +91,14 @@ STRIX_LOCKSTEP_HD constexpr std::uint64_t ticket(std::uint64_t step, std::uint32
 }
 STRIX_LOCKSTEP_HD constexpr coop::Candidate winner(coop::Candidate a, coop::Candidate b) noexcept {
     return b.value > a.value || (b.value == a.value && b.id < a.id) ? b : a;
+}
+// Merged greedy-row status: zero is a valid selection; any nonzero bit fails the row. The bits name the cause so a
+// failure can tell a rank's non-finite logits from a ticket (step or hidden-digest) drift between the ranks.
+inline constexpr unsigned kMergeRank0NonFinite = 1U, kMergeRank1NonFinite = 2U, kMergeTicketDrift = 4U;
+STRIX_LOCKSTEP_HD constexpr unsigned merge_status(coop::Candidate a, coop::Candidate b,
+                                                  std::uint32_t non_finite) noexcept {
+    return (a.id == non_finite ? kMergeRank0NonFinite : 0U) | (b.id == non_finite ? kMergeRank1NonFinite : 0U) |
+           (a.ticket != b.ticket ? kMergeTicketDrift : 0U);
 }
 #undef STRIX_LOCKSTEP_HD
 } // namespace strix::dist::lockstep

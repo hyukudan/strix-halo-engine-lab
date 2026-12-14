@@ -23,6 +23,8 @@ constexpr std::string_view usage =
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
+    "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
+    "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
@@ -220,6 +222,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && arg == "--native-profile" && !r.native_profile) r.native_profile = true;
         else if (launch && arg == "--all-on" && !r.all_on) r.all_on = true;
         else if (launch && arg == "--all-on-band" && r.all_on_band.empty()) r.all_on_band = value();
+        else if (launch && r.moe_expansion.take(arg, value)) continue;
         else if (launch && arg == "--loop" && r.loop.empty()) {
             r.loop = value();
             (void)profile::loop::parse_value_text(r.loop);
@@ -279,6 +282,7 @@ Request parse(const std::vector<std::string>& args) {
             r.context = number(value(), "--context", 1, UINT32_MAX);
         else invalid("unexpected argument '" + arg + "'; see strix --help");
     }
+    if (launch) r.moe_expansion.extract(r.args);
     if (r.verb == Verb::plan && (!r.context || !r.json)) invalid("plan requires --context N and --json");
     return r;
 }
@@ -329,6 +333,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         }
         supported = true;
         if (!installed) continue;
+        const auto width = profile::moe_expansion::launch(req.moe_expansion, description, route.backend);
         auto rest = req.args;
         auto asset = req.asset.empty() ? req.model : req.asset;
         if (req.asset.empty() && alias(entry, asset)) {
@@ -411,6 +416,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         }
         if (!req.topology.empty()) cmd.args.insert(cmd.args.end(), {"--topology", req.topology});
         if (!hy4_shell) cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
+        width.forward(cmd.args);
         if (native_pair) {
             cmd.args.emplace_back("--pair-expected");
             if (query.placement) cmd.args.insert(cmd.args.end(), {"--pair-placement", req.placement});
@@ -449,7 +455,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 } else if (migrated) query.tier = profile::model_default_tier(*description);
                 cmd.placement = profile::multi_device::resolve(*description, query);
             } else {
-                cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query);
+                cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query, width);
                 const bool dense_cuda = entry.family == "qwen35" && route.backend == "cuda";
                 cmd.preset->append_options(cmd.args, dense_cuda ? "--preset-kv" : "--kv");
                 cmd.placement = cmd.preset->placement;
@@ -475,7 +481,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
         if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
-            !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
+            !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
             (!req.placement.empty() && req.placement != "replica") || req.prefix_intermediate_limit || !req.vision.empty())
             invalid("--pair routes to running workers. Specify engine options when launching the workers");
@@ -511,11 +517,17 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         auto local = profile::load_model_launch(".", entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);
         req.args = std::move(local.args);
+        req.moe_expansion.inherit(req.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
     }
     if (!req.pair_mode.empty() && req.asset.empty() && req.args.empty() && alias(entry, req.model))
         invalid("--pair-mode requires an engine asset");
+    const auto width = profile::moe_expansion::launch(req.moe_expansion, description,
+        req.backend.empty() ? "hip" : req.backend);
     auto query = placement_query(req);
+    if (width.active() && (query.devices != 1U || !req.pair_mode.empty() ||
+        !req.rank.empty() || (query.placement && *query.placement != profile::multi_device::Form::single)))
+        invalid("--moe-topk expansion requires a single local target");
     if (query.topology && query.asset.empty()) {
         if (!alias(entry, req.model)) query.asset = req.model;
         else if (!req.args.empty() && value_token(req.args.front())) query.asset = req.args.front();
@@ -526,7 +538,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
         if (req.kv.given()) invalid("--kv inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
-                                                    query).config;
+                                                    query, width).config;
         profile::loop::launch(description, req.profile, req.loop, req.loop_exit).report(config);
         out << config.dump() << '\n';
         return 0;

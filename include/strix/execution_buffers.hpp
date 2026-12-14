@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/model_contract.hpp"
+#include "strix/moe/expansion.hpp"
 
 #include <cstdint>
 
@@ -34,6 +35,7 @@ struct ExecutionBufferRequest {
     std::uint32_t stream_element_bytes = 0;
     bool fp32_router_input = false;
     bool moe_route_validation = false;
+    moe::Expansion moe_expansion{};
 };
 
 struct ExecutionBufferPlan {

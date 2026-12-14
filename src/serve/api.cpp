@@ -166,8 +166,8 @@ private:
 // <tool_call> on is kept for the final tool-call parse.
 class ChatSplitter {
 public:
-    explicit ChatSplitter(bool thinking, std::string tool_marker = "<tool_call>")
-        : phase_(thinking ? Phase::reasoning : Phase::content), tool_marker_(std::move(tool_marker)) {}
+    ChatSplitter(bool thinking, std::string_view reasoning_end, std::string_view tool_marker)
+        : phase_(thinking ? Phase::reasoning : Phase::content), reasoning_end_(reasoning_end), tool_marker_(tool_marker) {}
     struct Delta { bool reasoning; std::string text; Json tool_calls = {}; };
     std::vector<Delta> push(std::string_view text) {
         std::vector<Delta> out;
@@ -181,17 +181,17 @@ public:
                     buffer_.erase(0, first);
                     reasoning_leading_ = false;
                 }
-                const auto end = buffer_.find("</think>");
+                const auto end = buffer_.find(reasoning_end_);
                 if (end != std::string::npos) {
                     auto before = buffer_.substr(0, end);
                     const auto last = before.find_last_not_of(" \t\r\n");
                     before.erase(last == std::string::npos ? 0U : last + 1U);
                     emit(out, true, before);
-                    buffer_.erase(0, end + 8U);
+                    buffer_.erase(0, end + reasoning_end_.size());
                     phase_ = Phase::content;
                     leading_ = true;
                     progress = true;
-                } else hold_tail(out, true, 7U);
+                } else hold_tail(out, true, reasoning_end_.size() - 1U);
             } else if (phase_ == Phase::content) {
                 if (leading_) {
                     const auto first = buffer_.find_first_not_of(" \t\r\n");
@@ -245,14 +245,13 @@ private:
     // Emits all but a possible partial marker (`hold` bytes) and the trailing whitespace, which is
     // stripped if the block ends there (as the final parse strips it).
     void hold_tail(std::vector<Delta>& out, bool reasoning, std::size_t hold) {
-        auto keep = std::min<std::size_t>(buffer_.size(), hold);
-        const auto last = buffer_.find_last_not_of(" \t\r\n");
-        if (last == std::string::npos) keep = buffer_.size();
-        else keep = std::max(keep, buffer_.size() - last - 1U);
-        emit_cut(out, reasoning, buffer_.size() - keep);
+        if (buffer_.size() <= hold) return;
+        // Whitespace immediately before a partial marker can still be trimmed by the parser.
+        const auto last = buffer_.find_last_not_of(" \t\r\n", buffer_.size() - hold - 1U);
+        if (last != std::string::npos) emit_cut(out, reasoning, last + 1U);
     }
     Phase phase_;
-    std::string tool_marker_;
+    std::string_view reasoning_end_, tool_marker_;  // borrowed from the service config
     std::string buffer_, tools_;
     bool leading_ = false, reasoning_leading_ = true;
 };
@@ -899,6 +898,7 @@ struct ApiService::Impl {
         : config(std::move(c)), tokenizer(std::move(t)), queue(q), context_tokens(context),
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
+        if (config.reasoning_end_marker.empty()) throw std::invalid_argument("empty reasoning end marker");
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         build_media();
         if (config.capabilities) build_capabilities();
@@ -1088,6 +1088,8 @@ struct ApiService::Impl {
         catch (const JsonError& e) { throw ollama::RequestError(400, "invalid_json", std::string("invalid JSON body: ") + e.what()); }
         if (!body.is_object()) throw ollama::RequestError(400, "invalid_json", "the request body must be a JSON object");
         if (show) { ollama::require_model(body, served, true); document(ollama::show(served)); return; }
+        try { refuse_moe_overrides(body); }
+        catch (const RequestFieldError& e) { throw ollama::RequestError(400, "invalid_request_error", e.what()); }
         const auto route = chat ? ollama::Route::chat : ollama::Route::generate;
         auto translated = ollama::translate(route, body, served);
         ollama::ResponseWriter writer(response, route, config.model_id, translated.no_effect);
@@ -1286,7 +1288,7 @@ struct ApiService::Impl {
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
         spec->starts_in_reasoning = prompt.thinking;
-        const auto end = tokenizer->find("</think>");
+        const auto end = tokenizer->find(config.reasoning_end_marker);
         if (end < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), end) == spec->eos_ids.end()) spec->end_thinking_id = end;
         if (prompt.thinking && !spec->end_thinking_id) bad(responses ? "text.format" : "response_format", "constraints unavailable: missing end-thinking token");
         return spec;
@@ -1401,7 +1403,7 @@ struct ApiService::Impl {
             if (base && !base->program && !base->thinking) {
                 auto selection = std::make_shared<ConstraintSpec>(*base);
                 selection->starts_in_reasoning = prompt.thinking;
-                const auto end = tokenizer->find("</think>");
+                const auto end = tokenizer->find(config.reasoning_end_marker);
                 if (end < tokenizer->vocab_size()) selection->end_thinking_id = end;
                 return selection;
             }
@@ -1436,8 +1438,9 @@ struct ApiService::Impl {
         spec->eos_ids = config.stop_tokens;
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
-        if (!thinking_closure_usable(*tokenizer, spec->eos_ids)) bad("thinking_policy", "missing usable end-thinking control token");
-        const auto end = tokenizer->find("</think>");
+        if (!thinking_closure_usable(*tokenizer, spec->eos_ids, config.reasoning_end_marker))
+            bad("thinking_policy", "missing usable end-thinking control token");
+        const auto end = tokenizer->find(config.reasoning_end_marker);
         spec->end_thinking_id = end;
         thinking.closure_ids.push_back(end);
         const auto suffix = tokenizer->encode(thinking_answer_separator, false);
@@ -2183,7 +2186,7 @@ struct ApiService::Impl {
             return chunk(std::move(first), Json());
         };
         if (!config.compact_chat_envelope) start_stream();  // existing default event after headers
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt));
         std::int64_t streamed_tool_index=0;
         const auto send_deltas = [&](const std::vector<ChatSplitter::Delta>& deltas) {
             if (!config.compact_chat_envelope && !start_stream()) return false;
@@ -2555,7 +2558,7 @@ struct ApiService::Impl {
             auto p = fields(); p.set("part", part(reasoning, "")); event("response.content_part.added", std::move(p));
         };
         start_stream();  // the first event right after the headers, as before; keepalive comments follow it
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt));
         const auto deltas = [&](const std::vector<ChatSplitter::Delta>& values) {
             if (!start_stream()) return false;
             for (const auto& d : values) {
@@ -2914,7 +2917,7 @@ struct ApiService::Impl {
             event("content_block_start", start);
         };
         start_stream();  // the first event right after the headers, as before; keepalive comments follow it
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt));
         const auto send_deltas = [&](const std::vector<ChatSplitter::Delta>& deltas) {
             if (!start_stream()) return false;
             for (const auto& d : deltas) {
@@ -3283,6 +3286,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
             request.path=="/v1/messages" || request.path=="/v1/responses" || request.path=="/tokenize" || request.path=="/detokenize";
+        if (token_route && request.path.starts_with("/v1/")) {
+            try { refuse_moe_overrides(body); }
+            catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+        }
         if (!impl.tokenizer && token_route) throw ApiError(503,"server_error","tokenizer is unavailable");
         if (token_route && impl.config.validate_request) family_call([&] { impl.config.validate_request(request, body); });
         if (request.path == "/v1/chat/completions") impl.chat_completions(request, response, body);

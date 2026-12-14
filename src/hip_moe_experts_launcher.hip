@@ -29,6 +29,7 @@
 #include "moe_core/wave_raw_decode.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "strix/moe/routed_window_batch.hpp"
+#include "moe_core/slot_sum.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -288,6 +289,12 @@ constexpr std::uint32_t kA8DownContentLayers =
 
 void validate_config(
     const HipMoeExpertsLauncherConfig& config) {
+    if (config.expansion != moe::Expansion{} &&
+        (config.top_k != moe::execution_top_k(config.expansion, config.expansion.trained_k, config.expert_count) ||
+         config.activation != HipActivationStorage::bf16 || config.q4k_a8g32_gate_up || config.decode_bf16_dot2 ||
+         config.h32_stage || config.prefill_f16wmma || config.prefill_moe_route_bf16 || config.prompt_kquant_wmma ||
+         config.prompt_moe_w4a4 || config.prompt_defer_routed_merge || config.prefill_moe_route_prune.active()))
+        throw std::invalid_argument("MoE expansion requires matching reference routed-expert arithmetic");
     if (config.q5k_a8g32_gate_up &&
         (!config.q4k_a8g32_gate_up || !config.a8_down_q51 || !config.a8_down_q80))
         throw std::invalid_argument("Q5_K A8 gate/up requires the complete Q5_1/Q8_0 A8 down profile");
@@ -325,7 +332,7 @@ void validate_config(
         config.intermediate_size == 0 ||
         config.expert_count == 0 ||
         config.top_k == 0 ||
-        config.top_k > config.expert_count) {
+        config.top_k > config.expert_count || config.top_k > moe::kMaxExpandedTopK) {
         throw std::invalid_argument(
             "HIP routed-expert geometry is invalid");
     }
@@ -2522,6 +2529,9 @@ PreparedMoeExperts prepare_moe_experts(
             HipMoeExpertsLauncherConfig*>(
                 user_data);
     validate_config(config);
+    if (config.expansion.active() && (!context.resources || context.resources->distributed_stage ||
+        hip_graph_status() || (current_hip_launch_context() && current_hip_launch_context()->graph_capture)))
+        throw std::invalid_argument("MoE expansion requires unpartitioned eager expert execution");
     if (config.a8_down_q51 || config.a8_down_q80) {
         if (!config.q4k_a8_quiescence)
             throw std::invalid_argument("A8 down requires retained setup completion guard on every layer");
@@ -2720,6 +2730,10 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
     const auto prepared = prepare_moe_experts(context, user_data, true);
     const auto& config = *prepared.config;
     const auto h256 = h256_routed_banks(config, prepared.tensors);
+    // Also guard direct library bindings, where a registered pack can replace
+    // the stored expert banks without going through CLI admission.
+    if (config.expansion.active() && (h256 || rot_lut_routed_bound(config, prepared.tensors)))
+        throw std::invalid_argument("MoE expansion requires the checkpoint's routed expert banks");
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     // A layer whose three routed banks are a bound rot-lut pack runs the pack (launch_typed: rot_lut_routed_banks)
     // under an A8 configuration too; a bound layer the pack cannot serve keeps the A8 launch (its decline recorded).
@@ -2767,7 +2781,7 @@ std::string kernel_id(
             config.expert_count) +
         ".k" +
         std::to_string(
-            config.top_k) +
+            config.top_k) + moe::expansion_kernel_tag(config.expansion) +
         ".r" +
         std::to_string(
             request.logical_rows) +
@@ -2793,6 +2807,7 @@ std::uint64_t implementation_identity(
     hash_u64(hash, config.intermediate_size);
     hash_u64(hash, config.expert_count);
     hash_u64(hash, config.top_k);
+    if (config.expansion.active()) hash_u64(hash, moe::expansion_identity(config.expansion));
     hash_u64(
         hash,
         static_cast<std::uint64_t>(
@@ -3050,8 +3065,10 @@ void register_hip_moe_experts_kernel_variant(
             model.moe_intermediate_size ||
         config.expert_count !=
             model.num_experts ||
-        config.top_k !=
-            model.num_experts_per_token) {
+        config.expansion != request.moe_expansion ||
+        config.top_k != moe::execution_top_k(config.expansion, model.num_experts_per_token, model.num_experts) ||
+        (config.expansion.active() && (!model.norm_topk_probability || request.require_graph_safe ||
+                                      request.device_graph_inputs))) {
         throw std::invalid_argument(
             "HIP routed-expert config does not match model contract");
     }
@@ -3104,13 +3121,13 @@ void register_hip_moe_experts_kernel_variant(
     variant.numerics.deterministic = true;
     variant.qualification =
         qualification;
-    variant.graph_safe = !config.deferred_moe_status && !config.q51_slot_parallel_down;
+    variant.graph_safe = !config.deferred_moe_status && !config.q51_slot_parallel_down && !config.expansion.active();
     variant.input_layout =
         "row-major+device-topk";
     variant.output_layout =
         "row-major";
     variant.compiler_identity =
-        "hip-gfx1151-moe-experts-v2";
+        "hip-gfx1151-moe-experts-v2" + moe::expansion_kernel_tag(config.expansion);
     if (config.q4k_a8g32_gate_up) {
         variant.resources.lds_bytes = 3328;
         variant.resources.scratch_bytes = moe_q4k_a8::build_runtime_workspace(config.hidden_size,
@@ -3166,6 +3183,8 @@ make_hip_moe_experts_launcher(
             "HIP routed-expert launcher requires id and config");
     }
     validate_config(*config);
+    if (!moe::expansion_kernel_matches(kernel_id_value, config->expansion))
+        throw std::invalid_argument("MoE expert launcher and expansion kernel ID differ");
     validate_q51_slot_kernel_id(kernel_id_value,*config);
     if ((kernel_id_value.find(".batched-slot-activation-v1")!=std::string::npos)!=config->batched_slot_activation)
         throw std::invalid_argument("batched routed activation launcher id differs from config");
@@ -3619,25 +3638,27 @@ __global__ void known_moe_rows_merge_kernel(View view, KnownMoeCsrDevice csr,
     float current = 0.0F;
     if constexpr (requires { view.sum(out); }) {
         current = view.sum(row * hidden_size + out);
-    } else {
+    } else if constexpr (requires { view.valid(top_k); } || requires { view.dot(row, top_k, 0U, hidden_size, out); }) {
         if constexpr (requires { view.valid(top_k); }) {
             if (!view.valid(top_k)) {
                 if (!out) atomicOr(view.status[row], 1U);
                 return;
             }
         }
-        float dots[10];
+        float dots[16];
 #pragma unroll
-        for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+        for (std::uint32_t slot = 0; slot < 16U; ++slot) if (slot < top_k) {
             if constexpr (requires { view.dot(row, top_k, slot, hidden_size, out); })
                 dots[slot] = view.dot(row, top_k, slot, hidden_size, out);
             else dots[slot] = view.rawdots[row][static_cast<std::uint64_t>(slot) * hidden_size + out];
         }
 #pragma unroll
-        for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+        for (std::uint32_t slot = 0; slot < 16U; ++slot) if (slot < top_k) {
             const float weight = view.route_weights[row][slot];
             asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
         }
+    } else {
+        current = moe_core::ordered_slot_sum(view.rawdots[row], view.route_weights[row], hidden_size, out, top_k);
     }
     view.accumulation[row][out] = current;
     if ((__float_as_uint(current) & 0x7fffffffU) >= 0x7f7f8000U) atomicOr(view.status[row], 8U);
@@ -3742,6 +3763,8 @@ hipStream_t known_moe_rows_stream() {
 // striped_weights: the caller checks the row stripes against every weight tensor once.
 KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false) {
+    if (config.expansion.active())
+        throw std::invalid_argument("MoE expansion does not support grouped A8 expert rows");
     // Other row counts are cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
         !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
@@ -3753,7 +3776,7 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     if (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down || !config.q51_slot_parallel_down ||
         !config.deferred_moe_status || config.activation != HipActivationStorage::bf16)
         throw std::invalid_argument("known-window routed rows require BF16 A8 slot-parallel Q5_1 D1 configuration");
-    if (config.intermediate_size % 32U || config.intermediate_size > 768U || config.hidden_size % 64U || config.top_k > 10U)
+    if (config.intermediate_size % 32U || config.intermediate_size > 768U || config.hidden_size % 64U || config.top_k > q51_known_rows::a8_decode_max_top_k)
         throw std::invalid_argument("known-window routed rows union down geometry is unsupported");
     const bool a8 = config.a8_down_q51 || config.a8_down_q80;
     if (a8 && !config.q4k_a8_quiescence)
@@ -4090,15 +4113,7 @@ __global__ void known_moe_prefill_merge_kernel(KnownMoePrefillDevice view, std::
     for (std::uint32_t slot = 0; slot < top_k; ++slot) if (routes[slot] >= experts) return;
     const auto* rawdots = known_moe_prefill_row(view.rawdots, row);
     const auto* route_weights = known_moe_prefill_row(view.route_weights, row);
-    float dots[10];
-#pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) dots[slot] = rawdots[static_cast<std::uint64_t>(slot) * hidden_size + out];
-    float current = 0.0F;
-#pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
-        const float weight = route_weights[slot];
-        asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
-    }
+    const float current = moe_core::ordered_slot_sum(rawdots, route_weights, hidden_size, out, top_k);
     known_moe_prefill_row(view.accumulation, row)[out] = current;
     if ((__float_as_uint(current) & 0x7fffffffU) >= 0x7f7f8000U) { atomicOr(status, 8U); atomicOr(header, 8U); }
 }
@@ -4698,6 +4713,8 @@ template <bool Cohort = false, template <class> class Addr = ExactAddr>
 ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, MoeExactSerialScratch serial,
     bool prefill, bool rot_lut = false) {
+    if (config.expansion.active() && (rot_lut || !moe_exact_window_rows_profile(config)))
+        throw std::invalid_argument("MoE expansion requires exact grouped BF16 expert rows");
     if constexpr (Cohort) {
         if (prefill || rows.size() < 4U || rows.size() > kCohortOperatorMaxRows || !known_window_cohort_active())
             throw std::invalid_argument("exact routed cohort requires 4..128 rows in a cohort scope");
@@ -5433,10 +5450,12 @@ static bool prompt_rot_lut_banks(const HipMoeExpertsLauncherConfig& config, cons
     step.tables = owners.gate && owners.up && owners.down && owners.gate->tables && owners.up->tables && owners.down->tables;
     step.route_prune = config.prefill_moe_route_prune.active();
     step.a8_union = x.a8_rows;
-    const auto decision = moe_rot_lut_prompt::step_decision(true, hip_rot_lut::prompt_scope(), step);
+    const auto scope = hip_rot_lut::prompt_scope();
+    const auto decision = moe_rot_lut_prompt::step_decision(true, scope, step);
     if (!decision.pack) {
         if (decision.decline)
-            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline);
+            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline +
+                moe_rot_lut_prompt::scope_suffix(scope));
         owners = {};
         return false;
     }
@@ -5877,16 +5896,17 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
 #endif  // part 6
 #if STRIX_MOE_EXPERTS_IN(0)
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
-    std::uint32_t chunk_rows, int tile_mode) {
+    std::uint32_t chunk_rows, int tile_mode, std::uint32_t top_k) {
     // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
     HipMoeExpertsLauncherConfig c{};
-    c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
+    c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = top_k;
+    c.expansion = moe::resolve_expansion(8U, top_k, c.expert_count, moe::NormScale::eq4);
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
     if (rows == 0U || rows > 8192U ||
         (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U && down_ggml_type != 7U))
         throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 7, 12, 13 or 14");
     if (chunk_rows > 8192U) throw std::invalid_argument("exact grouped self-test: chunk rows 0..8192");
-    const std::uint32_t chunk = chunk_rows ? chunk_rows : moe_core::exact_grouped_max_chunk_rows;
+    const auto chunk = moe_core::ExactGroupedGeometry{H, I, E, K}.fit(chunk_rows ? chunk_rows : rows, UINT64_MAX).chunk_rows;
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -5917,9 +5937,24 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     std::vector<std::uint32_t> route(static_cast<std::size_t>(rows) * K);
     std::vector<float> weight(route.size());
-    for (std::size_t i = 0; i < route.size(); ++i) {
-        route[i] = static_cast<std::uint32_t>(next() % E);
-        weight[i] = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 0.3);
+    if (c.expansion.active()) {
+        // Different per-row masses and overlapping expert sets across chunk boundaries.
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            auto* ids = route.data() + r * K;
+            auto* ranked = weight.data() + r * K;
+            for (std::uint32_t s = 0; s < K; ++s) {
+                ids[s] = (r + 37U * s) % E;
+                ranked[s] = 0.125F / static_cast<float>(1U + s + r % 5U);
+            }
+            moe::RouteMass mass;
+            if (!moe::finalize_expanded_route(c.expansion, E, ids, ranked, ranked, mass))
+                throw std::logic_error("exact grouped self-test: invalid expanded row");
+        }
+    } else {
+        for (std::size_t i = 0; i < route.size(); ++i) {
+            route[i] = static_cast<std::uint32_t>(next() % E);
+            weight[i] = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 0.3);
+        }
     }
     std::vector<void*> owned;
     const auto upload = [&](const void* host, std::size_t bytes) {

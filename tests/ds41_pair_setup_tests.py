@@ -73,6 +73,62 @@ class PairSetupTests(unittest.TestCase):
         self.assertEqual(level, 'WARN')
         self.assertIn('re-seat that cable', text)
 
+    def netdev(self, name, carrier='1', **stats):
+        d = f'/sys/class/net/{name}'
+        put(self.root, f'{d}/carrier', carrier + '\n')
+        for k in ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_length_errors', 'tx_packets', 'tx_errors'):
+            put(self.root, f'{d}/statistics/{k}', f'{stats.get(k, 0)}\n')
+
+    def test_usb4_netdev_error_rate_verdicts(self):
+        # Counters from #1437: box A thunderbolt0 erred on 0.39% of received frames under load.
+        self.netdev('thunderbolt0', rx_packets=34157040, rx_errors=131691, rx_length_errors=3492)
+        self.netdev('thunderbolt1', rx_packets=1000000, rx_errors=10)
+        self.netdev('thunderbolt2', carrier='0')
+        self.netdev('thunderbolt3')
+        self.netdev('enp1s0', rx_packets=10, rx_errors=10)  # not a USB4 netdev
+        devs = {d['name']: d for d in self.m.usb4_netdevs()}
+        self.assertEqual(sorted(devs), ['thunderbolt0', 'thunderbolt1', 'thunderbolt2', 'thunderbolt3'])
+        level, text = self.m.netdev_verdict(devs['thunderbolt0'])
+        self.assertEqual(level, 'WARN')
+        self.assertIn('0.39%', text)
+        self.assertIn('marginal cable or retimer', text)
+        self.assertEqual(self.m.netdev_verdict(devs['thunderbolt1'])[0], 'PASS')
+        self.assertEqual(self.m.netdev_verdict(devs['thunderbolt2'])[0], 'WARN')
+        self.assertEqual(self.m.netdev_verdict(devs['thunderbolt3'])[0], 'INFO')
+
+    def test_usb4_netdev_one_way_dead_fails(self):
+        self.netdev('thunderbolt0', rx_packets=100, tx_packets=100)
+        self.netdev('thunderbolt1', rx_packets=100, tx_packets=100)
+        replies = {'thunderbolt0': 0, 'thunderbolt1': 3}
+        neigh = {'thunderbolt0': '10.40.0.1 lladdr 02:a3:5f:ea:2b:99 REACHABLE\n10.40.0.9 FAILED',
+                 'thunderbolt1': '10.40.1.1 lladdr 02:a3:5f:ea:2b:9a STALE'}
+
+        def fake_out(argv, timeout=30):
+            return neigh[argv[-1]]
+
+        def fake_run(argv, **kw):
+            self.assertEqual(argv[:2], ['ping', '-n'])
+            got = replies[argv[argv.index('-I') + 1]]
+            return mock.Mock(returncode=0 if got else 1, stdout=f'3 packets transmitted, {got} received\n')
+
+        buf = io.StringIO()
+        with (mock.patch.object(self.m, 'out', side_effect=fake_out),
+              mock.patch.object(self.m.shutil, 'which', return_value='/usr/bin/ping'),
+              mock.patch.object(self.m.subprocess, 'run', side_effect=fake_run),
+              contextlib.redirect_stdout(buf)):
+            self.m.report_usb4_netdevs()
+        text = buf.getvalue()
+        self.assertEqual(self.m.FAILS, ['netdev'])
+        self.assertIn('thunderbolt0: 10.40.0.1 resolves (ARP) but returns no echo replies', text)
+        self.assertNotIn('10.40.0.9', text)  # an unresolved neighbour is not probed
+        self.assertIn('thunderbolt1: 10.40.1.1 answers both ways (3 echo replies)', text)
+
+        self.m.FAILS.clear()
+        with (mock.patch.object(self.m.subprocess, 'run') as run, contextlib.redirect_stdout(io.StringIO())):
+            self.m.report_usb4_netdevs(probe=False)  # check --no-peer stays offline
+        run.assert_not_called()
+        self.assertEqual(self.m.FAILS, [])
+
     def test_gpu_target_decoding(self):
         put(self.root, '/sys/class/kfd/kfd/topology/nodes/0/properties', 'gfx_target_version 0\n')
         put(self.root, '/sys/class/kfd/kfd/topology/nodes/1/properties', 'cpu_cores_count 0\ngfx_target_version 110501\n')

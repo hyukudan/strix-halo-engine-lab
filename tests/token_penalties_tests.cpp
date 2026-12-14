@@ -430,7 +430,7 @@ std::vector<std::uint32_t> sampled_reply(const sv::LogitTransform& transform, st
 }
 
 // Publication runs after the backend committed the rows: it must not allocate (an allocation failure there would
-// escape the serving owner and leave a window half published), every allocation it needs is staged by seal(), and
+// escape the serving owner and leave a window half published), every allocation it needs is staged before commit, and
 // an allocation failure while sealing is a refusal of this request that changes nothing (regression: publish()
 // inserted into the reply counts and could throw std::bad_alloc after the commit).
 void allocation_free_publication() {
@@ -489,6 +489,15 @@ void allocation_free_publication() {
     (void)failing.select(kAttractor);
     failing.seal()->publish();  // the reply holds one token: the next window has a held token and new ones
     const auto before = failing.reply_counts();
+    // The row scratch is warm. Fail the next receipt's allocation during
+    // selection, then retry from the same committed history.
+    bool stage_refused = false;
+    (void)allocations_of([&] {
+        stage_refused = throws<strix::MtpSelectionError>([&] { (void)failing.select(kAttractor); });
+    }, 0U);
+    failing.discard();
+    expect(stage_refused && failing.selected() == 1U && failing.reply_counts() == before,
+           "failure to stage a receipt changed the reply or escaped the request");
     bool sealed = false;
     std::size_t refusals = 0;
     for (std::size_t fail_at = 0; !sealed && fail_at < 64U; ++fail_at) {

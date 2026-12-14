@@ -2,6 +2,7 @@
 
 #include "host_backend.hpp"
 #include "api.hpp"
+#include "strix/device/gate.hpp"
 #include "strix/profiles/gemma4.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "gemma4/eagle/session.hpp"
@@ -23,6 +24,7 @@ struct Options {
     static constexpr const char* default_backend = "host";
 #endif
     std::string prompt, output = "json", backend = default_backend, bind = "127.0.0.1";
+    device::CommandLine device_selection;
     std::uint32_t threads = 16, streams = 1;
     std::string deploy;
     bool deploy_check = false;

@@ -186,19 +186,6 @@ struct RowBind {
     }
 };
 
-template <unsigned R>
-void q8_vrows(const std::uint8_t* weights, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round,
-              const float* bias) {
-    strix::q8_rows::LinearRowsF32<R> site{};
-    for (unsigned r = 0; r < R; ++r) site.input[r] = x + std::size_t{r} * width;
-    site.segments = strix::q8_rows::segments({{weights, outputs}});
-    site.width = width;
-    site.outputs = outputs;
-    site.out = y;
-    site.bias = bias;
-    site.round = round && store_epilogue;
-    strix::q8_rows::launch(site, false, s);
-}
 // linear() over R rows x[R][width] -> y[R][outputs] (tight rows); R == 1 is linear() itself.
 void linear_vrows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R, float* y,
                   bool round = true, const float* bias = nullptr) {
@@ -236,16 +223,7 @@ void linear_vrows_w(const std::uint8_t* weights, std::uint32_t type, const float
                     std::uint32_t R, float* y, bool round, const float* bias) {
     const std::size_t total = std::size_t{R} * outputs;
     if (type == 8U && width % 32U == 0U) {
-        switch (R) {
-        case 2U: q8_vrows<2U>(weights, x, width, outputs, y, round, bias); break;
-        case 3U: q8_vrows<3U>(weights, x, width, outputs, y, round, bias); break;
-        case 4U: q8_vrows<4U>(weights, x, width, outputs, y, round, bias); break;
-        case 5U: q8_vrows<5U>(weights, x, width, outputs, y, round, bias); break;
-        case 6U: q8_vrows<6U>(weights, x, width, outputs, y, round, bias); break;
-        case 7U: q8_vrows<7U>(weights, x, width, outputs, y, round, bias); break;
-        case 8U: q8_vrows<8U>(weights, x, width, outputs, y, round, bias); break;
-        default: throw std::invalid_argument("hy4 hip forward: verify rows outside 1..8");
-        }
+        strix::q8_rows::launch_linear_rows_f32(weights, width, outputs, x, y, R, round && store_epilogue, bias, s);
         if (round && !store_epilogue) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, total, y, s);
         check(hipGetLastError(), "q8 verify rows launch");
         return;
@@ -651,13 +629,14 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
 bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, std::uint32_t ff,
                   std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out) {
     static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
-    if (!enabled || R < 2U || R > 8U || count == 0U || first_out > ff || count > ff - first_out ||
+    if (!enabled || R < 2U || R > strix::decode::kQ8WindowRows || count == 0U || first_out > ff || count > ff - first_out ||
         c.hidden % 32U != 0U) return false;
     const auto& wg = t(blk(l, gate_name));
     const auto& wu = t(blk(l, up_name));
     const auto pitch = row_bytes(8U, c.hidden);
     if (wg.type != 8U || wu.type != 8U || wg.dims.at(0) != c.hidden || wu.dims.at(0) != c.hidden ||
-        wg.bytes != pitch * ff || wu.bytes != pitch * ff) return false;
+        wg.bytes != pitch * ff || wu.bytes != pitch * ff ||
+        !strix::decode::original_q8_only(q6.sources, iu4.sources, {wg.p, wu.p})) return false;
     const auto run = [&]<unsigned Rows>() {
         const auto site = glu::q8_rows_glu_pair<glu::DeclaredExp, glu::Round::bf16, Rows>(
             vr.xn, c.hidden, nullptr, 0U, nullptr, wg.p + pitch * first_out, wu.p + pitch * first_out,
@@ -938,10 +917,11 @@ void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, W
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
 // host when asked (vr.logits_host [R][vocab]). Synchronises. commit_rows(k) must follow before the next pass / step.
 void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
-    const auto R = static_cast<std::uint32_t>(toks.size());
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: forward_rows needs ForwardOptions::verify_rows");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: forward_rows before commit_rows of the previous pass");
-    if (R == 0U || R > vr.max) throw std::invalid_argument("hy4 hip forward: verify rows outside 1 .. verify_rows");
+    if (toks.empty() || toks.size() > std::min(vr.max, rows::kMaxVerifyRows))
+        throw std::invalid_argument("hy4 hip forward: verify rows outside the single-slot window");
+    const auto R = static_cast<std::uint32_t>(toks.size());
     if (seqs.empty() && (first != 0U || last != c.layers))
         throw std::logic_error("hy4 hip forward: split verify rows need configured slots");
     if (pos + R > context) throw std::runtime_error("hy4 hip forward: context full");
@@ -1153,7 +1133,7 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
-    if (pf_mha) throw std::logic_error("hy4 hip forward: slots with STRIX_HY4_PF_MHA (its halo rows are one sequence's)");
+    if (pf_mha) throw std::logic_error("hy4 hip forward: STRIX_HY4_PF_MHA requires a single sequence");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: slots configured inside a verify window");
     book.configure(n, context, vr.max);
     book.set_committed(0U, pos);
@@ -1217,7 +1197,8 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (eager != 0U && rmax != 0U && (first != 0U || last != c.layers))
         throw std::invalid_argument("hy4 hip forward: a split stage's prompt piece runs forward_slot_prompt (prompt windows)");
     const bool prompt = n == 1U && eager == 1U && first == 0U && last == c.layers;
-    const auto& plan = book.plan(groups, n, prompt ? slot_prefill_cap : 0U);
+    const auto& plan = book.plan(std::span(groups, n), prompt ? slot_prefill_cap : 0U,
+                                 prompt ? 0U : rows::kMaxVerifyRows);
     const std::uint32_t R = book.planned_rows();
     for (std::uint32_t i = 0; i < R; ++i)
         if (toks[i] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");

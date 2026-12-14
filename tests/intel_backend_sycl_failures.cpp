@@ -1,11 +1,17 @@
 // Exercises the actual backend.cpp SYCL branch with a host fault-injection double.
 #include "intel/core/backend.hpp"
 #include "intel/core/reference.hpp"
+#include "strix/device/gate.hpp"
 #include <sycl/sycl.hpp>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #endif
@@ -94,16 +100,116 @@ void missing_reference_device() {
         bool declined = false;
         try { open(); }
         catch (const std::runtime_error& error) {
-            declined = std::string_view(error.what()) == "no Level Zero GPU at ordinal 0";
+            declined = std::string_view(error.what()).find("no intel device is visible") != std::string_view::npos;
         }
         require(declined && inject::live == 0, "missing Level Zero device must refuse without owning a queue");
     };
     check([] { (void)open_reference(); });
     check([] { (void)open_routed_reference(LinearPolicy::xmx_fp16_f32_v1); });
 }
+
+void selected_reference_device() {
+    using Facts = inject::DeviceInfo;
+    const Facts main;
+    const Facts second{"0000:04:00.0", 2};
+    const Facts integrated{"0000:00:02.0", 3, 0x8086U, 0x64a0U};
+    const Facts foreign{"0000:03:00.0", 1, 0x1234U};
+    const Facts other_backend{"0000:03:00.0", 1, 0x8086U, 0xe200U, false};
+    const auto select = [](std::vector<Facts> list, unsigned char uuid) {
+        inject::devices = std::move(list);
+        const auto count = inject::enumerations;
+        const auto queues = inject::queues.size();
+        const auto reference = open_reference();
+        require(reference && inject::enumerations == count + 1 && inject::queues.size() == queues + 1,
+                "selected device must come from one snapshot");
+        require(inject::queues.back()->selected.uuid == uuid, "wrong physical device");
+    };
+    select({other_backend, foreign, integrated, second, main}, 1);
+    select({main, second}, 1);
+    select({Facts{"", 1}}, 1); // UUID only
+    select({Facts{"0000:03:00.0", 0}}, 0); // PCI only
+
+    inject::devices = {main, second};
+    {
+        auto options = reference_options({{}, "alternate", {}});
+        options.gather_image_limit = 0;
+        auto dense = open_reference(options);
+        require(inject::queues.back()->selected.uuid == 2, "explicit selection overrides environment");
+        std::array<std::uint8_t, 128 * 34> table{};
+        std::array<float, 32> output{};
+        bool refused = false;
+        try { dense->gather({table.data(), 128, 32, 34}, 0, output); }
+        catch (const std::length_error&) { refused = true; }
+        require(refused && !inject::queues.back()->allocations, "declared budget must bound the reference");
+        auto routed = open_routed_reference(LinearPolicy::reference, options);
+        require(routed && inject::queues.back()->selected.uuid == 2, "routed reference uses the same device gate");
+    }
+
+    const auto deny = [](std::vector<Facts> list, std::string_view expected, ReferenceOptions options = {}) {
+        inject::devices = std::move(list);
+        const auto queues = inject::queues.size();
+        bool refused = false;
+        try { (void)open_reference(options); }
+        catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find(expected) != std::string_view::npos;
+        }
+        require(refused && !inject::live && inject::queues.size() == queues, "invalid binding must fail before queue creation");
+    };
+    deny({second}, "not visible");
+    deny({main, main}, "ambiguous identity");
+    deny({Facts{"0000:07:00.0", 1}}, "ambiguous identity");
+    deny({Facts{"0000:03:00.0", 7}}, "ambiguous identity");
+    deny({Facts{"", 0}}, "not visible");
+    deny({Facts{"0000:03:00.0", 1, 0x8086U, 0x64a0U}}, "arch");
+    deny({Facts{"0000:03:00.0", 1, 0x8086U, 0xe200U, true, false}}, "device USM");
+    deny({Facts{"0000:05:00.0", 5}}, "excluded", reference_options({{}, "blocked", {}}));
+    deny({other_backend, foreign}, "no intel device is visible");
+    Queue raw;
+    require(open_queue(0, &raw, nullptr) == Status::unsupported && !raw.impl, "foreign vendor in raw queue");
+}
+
+void failed_completion() {
+    inject::execute = true;
+    for (const bool unknown : {false, true}) {
+        ReferenceOptions options;
+        options.stats = std::make_shared<ReferenceStats>();
+        auto reference = open_reference(options);
+        const auto work = inject::queues.back();
+        std::array<std::uint8_t, 34> packed{};
+        std::array<float, 32> output{};
+        if (unknown) inject::fault = inject::Fault::wait;
+        else inject::async_wait = true;
+        bool failed = false;
+        try { reference->gather({packed.data(), 1, 32, 34}, 0, output); }
+        catch (const std::runtime_error& error) {
+            const std::string_view message(error.what());
+            failed = message.starts_with("Intel reference completion: device_error") &&
+                     message.find(unknown ? "wait threw" : "asynchronous error") != std::string_view::npos &&
+                     message.find("injected SYCL failure") != std::string_view::npos;
+        }
+        reference.reset();
+        inject::fault = inject::Fault::none;
+        require(failed && work->waits == 2 && work->copies == 1 && work->kernels == 0, "cold upload failure");
+        if (unknown) {
+            require(work->pending.size() == 1 && work->completed == 0, "wait failed before progress");
+            require(work->releases + 1 == work->allocations && options.stats->quarantined_bytes == packed.size(),
+                    "only the pending cold image must be quarantined");
+            require(options.stats->failed_waits == 2 && options.stats->async_errors == 0, "thrown wait accounting");
+        } else {
+            require(work->pending.empty() && work->completed == 1, "async failure after progress");
+            require(work->releases == work->allocations, "completed allocations must retire");
+            require(options.stats->failed_waits == 0 && options.stats->async_errors == 1, "async error accounting");
+        }
+    }
+}
 } // namespace
 
 void wfmt_intel_queue_test();
+void intel_reference_submission_test();
+void intel_reference_drain_test();
+void intel_reference_scratch_test();
+void intel_hy4_schedule_test();
+void intel_gemma4_schedule_test();
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -111,13 +217,28 @@ int main(int argc, char** argv) {
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        const auto fixture = std::filesystem::path(__FILE__).parent_path() / "intel_sycl_stub" / "devices.toml";
+        strix::device::set_process_environment("STRIX_DEVICES", fixture.string());
+        strix::device::set_process_environment("STRIX_DEVICE", "main");
+        strix::device::set_process_environment("STRIX_DEVICE_PROFILE", "");
         const std::string_view name = argc == 2 ? argv[1] : "";
         if (name == "async") async_failures();
         else if (name == "sync") sync_failures();
         else if (name == "open") open_failures();
         else if (name == "reference") missing_reference_device();
+        else if (name == "selection") selected_reference_device();
+        else if (name == "completion") failed_completion();
+        else if (name == "submission") intel_reference_submission_test();
+        else if (name == "drain") intel_reference_drain_test();
+        else if (name == "scratch") intel_reference_scratch_test();
+#if defined(STRIX_INTEL_TEST_HY4)
+        else if (name == "hy4") intel_hy4_schedule_test();
+#endif
+#if defined(STRIX_INTEL_TEST_GEMMA4)
+        else if (name == "gemma4") intel_gemma4_schedule_test();
+#endif
         else if (name == "queues") wfmt_intel_queue_test();
-        else throw std::runtime_error("expected async, sync or open");
+        else throw std::runtime_error("unknown SYCL boundary test");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "SYCL boundary host test: %s\n", e.what());
         return 1;

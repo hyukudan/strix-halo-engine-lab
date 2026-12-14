@@ -327,10 +327,11 @@ std::string tokenizer_path(const Options& options) {
 
 PrefixCacheStatus prefix_cache_status(const Options& options) {
     if (!options.prefix_reuse) return {false, false, "off (--prefix-cache off)"};
-    if (options.world != 1U)
-        return {false, true, "off (world 2): the layer pair restarts its attention caches for every request"};
+    if (options.world == 2U && options.tensor_pair)
+        return {false, true, "off (tensor layout): the tensor-parallel pair restarts its attention caches for every request"};
     if (options.pair.approximate_prefill())
         return {false, true, "off (approximate prefill): reuse needs exact KV rows"};
+    if (options.world == 2U) return {true, false, "on (layer pair: both ranks keep each lane's rows, resumed in step)"};
     return {true, false, "on"};
 }
 
@@ -484,7 +485,11 @@ sv::Json effective_config(const Options& options) {
     } else {
         lever("http_slots", options.pair_decode_batch ? "shared CohortSession over packed pair decode rounds"
             : "shared CohortSession over resident pair lanes, one physical decode row per pass");
-        lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
+        if (prefix_cache_status(options).active)
+            lever("prefix_cache", "both ranks keep each lane's rows; a request that shares an aligned prefix with the lane's "
+                                  "last prompt and reply resumes there on both ranks (CohortOp::resume) and prefills the suffix");
+        else
+            lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
         lever("schedule", options.lane_speculation ? "negotiated grouped verify with independent prefixes" :
               "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
         if (options.draft_lanes)
@@ -538,8 +543,8 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
 const char* usage() {
     return "ernie family options (strix-serve --model ernie-5.5-flash-preview --asset RANK_DIR -- OPTIONS):\n"
            "  --world 1|2               one node with the whole model, or the layer pair (default 2)\n"
-           "  --prefix-cache on|off     aligned resident prompt and reply reuse, --world 1 (default on); --world 2\n"
-           "                            keeps nothing between requests and reports prefix_cache off (world 2)\n"
+           "  --prefix-cache on|off     aligned resident prompt and reply reuse (default on); --world 2: both ranks\n"
+           "                            keep each lane's rows (match both ranks; the tensor layout keeps nothing)\n"
            "  --session-cache-mb N      bounded host RAM for named sessions, --world 1 (default 0)\n"
            "  --session-prompt FILE | --session-load DIR  run a named-session CLI test and exit\n"
            "  --session-save DIR       save the first turn of the session CLI\n"

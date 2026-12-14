@@ -230,6 +230,8 @@ public:
         bound_samplers.emplace_back(lane, sampler);
     }
     std::vector<std::pair<std::uint32_t, std::shared_ptr<strix::TokenSampler>>> bound_samplers;
+    void bind_score_selection(std::uint32_t lane) override { score_selections.push_back(lane); }
+    std::vector<std::uint32_t> score_selections;
     // The prompt length each scoped slice carried (a route chosen by it), then the plain prefill.
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
@@ -1304,6 +1306,7 @@ void run_bind_sampler(bool local_ops) {
     {
         ReplicatedCohort rep(be0, link.t0, options);
         rep.bind_sampler(1, sampler);
+        rep.bind_score_selection(0);
         rep.prefill(1, p, true);
         const CohortGroup groups[1] = {{1, 1}};
         const std::uint32_t tokens[1] = {4};
@@ -1320,6 +1323,8 @@ void run_bind_sampler(bool local_ops) {
               be0.bound_samplers.front().second == sampler,
           name + ": rank 0's lane received the request's sampler");
     check(be1.bound_samplers.empty(), name + ": rank 1 is never bound");
+    check(be0.score_selections == std::vector<std::uint32_t>{0U} && be1.score_selections.empty(),
+          name + ": only the deciding rank binds a score-reading selector");
     check(be0.log == be1.log, name + ": rank 1 saw rank 0's exact call sequence");
     // local: prefill + verify + close; sent: also commit and release. No message for the binding.
     check(follower.rounds == (local_ops ? 3U : 5U),

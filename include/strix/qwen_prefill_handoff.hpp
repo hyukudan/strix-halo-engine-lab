@@ -104,6 +104,17 @@ std::uint64_t handoff(bool producer, std::span<const StatePart> parts,
 using pair::StateStaging;
 std::unique_ptr<StateStaging> make_hip_state_staging();
 
+// The per-piece checksum of handoff_overlap. `elided` is the pair's agreed seam CRC elision (pair::LinkAgreement:
+// both links verify every delivered byte, so the host CRC32C is a second check of bytes the link already verified).
+// The agreement is the same on both ranks, so the producer stamps 0 and the consumer compares 0: no pass over the
+// state on either host. Without it, `crc` runs on both sides, as before.
+template<class Crc>
+auto handoff_checksum(bool elided, Crc crc) {
+    return [elided, crc](std::span<const std::byte> data) -> std::uint64_t {
+        return elided ? 0U : static_cast<std::uint64_t>(crc(data));
+    };
+}
+
 template<class Send, class Receive, class Copy, class Checksum, class Abort>
 std::uint64_t handoff_overlap(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,

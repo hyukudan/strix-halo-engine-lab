@@ -137,6 +137,18 @@ struct EnvelopeLayout {
     l.bytes = at;
     return l;
 }
+// Words of each row's clear row the pass prologue zeroes. The clear rows are the accumulation rows of the A8 merge
+// outside this envelope (its merge kernels and the fused Core-512 tail write and re-read them). A pass of this envelope
+// never reads them: the caller merges the slot dots into the output rows (deferred or not), and so do the W4A4 body
+// (a down_a4 image) and the rot-lut pack pass that run in its place. Every call whose down bank is a K-quant type
+// (GGML Q4_K 12, Q5_K 13, Q6_K 14) or that runs the rot-lut pack reaches only those passes (enqueue_prefill dispatches
+// K-quant down to the envelope before any other organization), so its prologue skips the fill: H x 4 bytes per row,
+// 128 MiB of writes per 16384-row pass at H 2048. Bitwise: no kernel reads the skipped words. Any other down type keeps
+// the fill (a caller that could reach the non-envelope schedule).
+[[nodiscard]] constexpr unsigned prologue_clear_words(unsigned hidden, unsigned down_type, bool rot_lut) noexcept {
+    const bool envelope_only = rot_lut || down_type == 12U || down_type == 13U || down_type == 14U;
+    return envelope_only ? 0U : hidden;
+}
 // Scratch a call of `call_rows` rows reserves at the pass `pass_rows` (reserved_rows of the call).
 [[nodiscard]] inline std::size_t envelope_scratch_bytes(unsigned call_rows, unsigned pass_rows, unsigned hidden,
     unsigned inter, unsigned experts, unsigned top_k, bool compact_rawdots = false) {

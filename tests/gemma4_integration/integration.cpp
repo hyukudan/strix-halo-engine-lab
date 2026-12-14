@@ -9,11 +9,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <numeric>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <string>
+#include <vector>
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -216,6 +219,26 @@ void prefill_taps_tests();
 void prefill_batch_tests();
 void decode_export_tests();
 void capture_guard_tests();
+void intel_device_options() {
+    // Neither shell should let the HIP gate consume the Intel declaration.
+    // Inspection must also work without that file or an initialized driver.
+    std::vector<std::string> tokens{"gemma4", "fixture.gguf", "--devices", "fixture.toml", "--backend", "intel",
+        "--device-id", "selected", "--device-profile", "fixture-profile", "--rope-tables", "tables",
+        "--tokenizer", "tokenizer.json", "--print-effective-config"};
+    std::vector<char*> args;
+    for (auto& token : tokens) args.push_back(token.data());
+    int count = static_cast<int>(args.size());
+    e::bind_main_device(count, args.data());
+    const auto check_selection = [](const e::Options& options) {
+        CHECK(options.inspect && options.backend == "intel");
+        CHECK(options.device_selection.devices_path == "fixture.toml");
+        CHECK(options.device_selection.select == "selected");
+        CHECK(options.device_selection.profile == "fixture-profile");
+    };
+    check_selection(e::parse_options(count, args.data()));
+    check_selection(e::prepare_serve(count, args.data()).options);
+}
+
 void host_tests(bool off) {
     const auto model = tiny(); const Tables tables; CountBackend backend(model,tables.view());
     auto r = request(); const auto reference = serial(backend,r);
@@ -382,6 +405,7 @@ void host_tests(bool off) {
     cancelled.cancel(cancelled_slot); cancelled.run(); CHECK(backend.calls == before_cancel);
     CHECK(cancelled.result(cancelled_slot).status == e::Status::cancelled);
     if (!off) { prefill_taps_tests(); prefill_batch_tests(); decode_export_tests(); capture_guard_tests(); }
+    intel_device_options();
     std::cout << "host: C1..C8, shared calls, unequal prompts, cancellation/reuse, DFlash windows/seeds/stops, sampling, costs and prompt taps passed\n";
 }
 
@@ -521,7 +545,7 @@ void prefill_taps_tests() {
         std::array<std::shared_ptr<StageLog>,2> logs;
         std::array<e::Result,2> results;
         std::array<Json,2> receipts;
-        for (int on = 0; on < 2; ++on) {
+        for (std::size_t on = 0; on < logs.size(); ++on) {
             set_env("STRIX_G4_PREFILL_PINNED_TAPS", on ? nullptr : "0");
             backend.requested.clear();
             auto log = logs[on] = std::make_shared<StageLog>();

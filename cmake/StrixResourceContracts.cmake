@@ -6,7 +6,7 @@ if(BUILD_TESTING)
     strix_session_warnings(strix-shared-sdk-free-headers-tests)
     add_test(NAME shared_sdk_free_headers_compile COMMAND strix-shared-sdk-free-headers-tests)
     set_tests_properties(shared_sdk_free_headers_compile PROPERTIES LABELS "cpu;contracts" TIMEOUT 30)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME shared_headers_sdk_free
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_headers_sdk_free.py"

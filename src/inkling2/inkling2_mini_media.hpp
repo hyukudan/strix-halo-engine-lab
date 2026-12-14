@@ -5,7 +5,7 @@
 #include "inkling2/inkling2_mini_config.hpp"
 #include "inkling2/inkling2_vision.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
-#include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/inkling2_chat_input.hpp"
 #include "strix/vision/serial_media.hpp"
 #include "strix/vision/encoder.hpp"
 #include "strix/weight/confined_file.hpp"

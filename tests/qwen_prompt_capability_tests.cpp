@@ -317,6 +317,146 @@ ModelManifest prompt_manifest_hc(const ModelContract& c) {
     return b.m;
 }
 
+// Feed the production Qwen4 bundle to the same parser as discovery, without
+// reading a model or loading a device. Exercise both admission passes.
+void check_expanded_mtp(const ModelContract& model, const ModelManifest& file,
+    const PrefillCapabilities& caps, PrefillMemory memory) {
+    const gguf::FileInfo info;
+    memory.serving = [](const Options& candidate) {
+        expect(candidate.product_profile.moe_expansion.executed_k() == 12U, "HTTP slot estimate keeps the target width");
+        constexpr auto gib = 1ULL << 30U;
+        return HttpServingMemory{gib, gib, gib, gib};
+    };
+    const auto parse = [](std::vector<std::string> args, std::string bundle_path = {}) {
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return parse_options(static_cast<int>(argv.size()), argv.data(), true, std::move(bundle_path), DecodeAssets::defer,
+                             "gfx1151");
+    };
+    for (const std::string_view tier : {"default", "exact", "fast", "turbo", "quality"}) {
+        std::vector<std::string> base{"decode", "target.gguf"};
+        const auto tokens = tier == "default" ? 4096U : 33U;
+        for (unsigned i = 1; i <= tokens; ++i) base.push_back(std::to_string(i));
+        if (tier != "default") base.insert(base.end(), {"--profile", std::string(tier)});
+        base.insert(base.end(), {"--generate", "32", "--context", "8192", "--moe-topk", "12", "--moe-norm-scale=eq4"});
+        auto serial_args = base;
+        serial_args.emplace_back("--no-mtp");
+        const auto reference = resolve_effective_config({parse(serial_args), {}}, model, info, file, "qwen4", caps, memory);
+        const auto& serial = reference.options;
+        validate_effective_startup(reference);
+        validate_effective_options(serial, model);
+        expect(reference.error.empty() && !serial.mtp.enabled && !serial.known_prefix_window &&
+            serial.product_profile.moe_expansion.mtp == false, "serial expanded reference");
+        if (tier == "exact") {
+            auto args = serial_args;
+            args.insert(args.end(), {"--known-prefix-window", "--known-prefix-rows", "4", "--known-prefix-full-rows",
+                "--known-prefix-expert-union", "--wave8-q8-gdn-input", "--wave8-q8-gdn-output"});
+            const auto window = resolve_effective_config({parse(args), {}}, model, info, file, "qwen4", caps, memory);
+            validate_effective_startup(window);
+            validate_effective_options(window.options, model);
+            expect(window.options.known_prefix_expert_union && window.options.moe_wave_rows &&
+                window.options.known_prefix_rows == 4U && !window.options.known_prefix_prefill_rows &&
+                window.options.product_profile.moe_expansion.plan == serial.product_profile.moe_expansion.plan,
+                "small explicit window admits the same expanded union without MTP");
+            auto incompatible = window.options;
+            incompatible.moe_wave_rows = false;
+            bool refused = false;
+            try { validate_resolved_known_prefix_window(incompatible); }
+            catch (const std::invalid_argument& e) {
+                refused = std::string_view(e.what()).find("--moe-topk") != std::string_view::npos;
+            }
+            expect(refused, "expanded small window requires its exact wave rows");
+        }
+        for (const std::string_view route : {"cli", "auto", "0", "4"}) {
+            auto args = base;
+            if (route != "cli") {
+                args.emplace_back("--http-serve");
+                if (route != "auto") args.insert(args.end(), {"--http-batch", std::string(route)});
+            }
+            const auto& draft = mtp_qwen4_draft_profile;
+            const bool batch = route == "auto" || route == "4";
+            const auto bundle = profile_mtp_bundle_arguments(draft,
+                {draft.logical_name, std::string(64, '1'), std::string(64, '2'), {}, batch});
+            args.insert(args.end(), bundle.argv.begin(), bundle.argv.end());
+            args.insert(args.end(), {"--mtp-calibration-rows", "16"});
+            const auto resolve = [&](std::vector<std::string> input) {
+                auto requested = parse(std::move(input), "profile.bundle");
+                requested.mtp_bundle_synthesized = "qwen4";
+                resolve_mtp_decode_policies(requested, model);
+                return resolve_effective_config({requested, {}}, model, info, file, "qwen4", caps, memory);
+            };
+            const auto resolved = resolve(args);
+            const auto& o = resolved.options;
+            const auto label = std::string(tier) + "/" + std::string(route) + " expanded MTP";
+            // HTTP owns a separate prefill admission after the CLI auto-route decision.
+            const bool admitted = o.http_serve ? o.automatic_prefill && resolved.serve_prefill_refusal.empty() : resolved.admitted;
+            expect(admitted && resolved.error.empty() && mtp_tiled_prompt(o), label + " tiled prompt " +
+                resolved.error + " " + resolved.reason + " " + resolved.serve_prefill_notice);
+            validate_effective_startup(resolved);
+            validate_effective_options(o, model);
+            const auto prompt = resolve_http_prefill_policy(o, 4096U);
+            expect(o.prefill_exact_fp16 && !resolved.prefill_option_mask && !prompt.option_mask &&
+                !prompt.qsa_budget && !prompt.moe_route_bf16 && !resolved.environment.contains("STRIX_QPF2K_QSA_BUDGET") &&
+                !resolved.environment.contains("STRIX_QPF2K_GDN_FP16_CHUNK"),
+                label + " tiled prompt retains serial attention budget and recurrence");
+            if (tier == "fast" && route == "cli") {
+                for (const auto& [flag, value] : {std::pair{"--qsa-budget", "1536"}, std::pair{"--gdn-fp16-chunk", "1"}}) {
+                    auto conflict = args;
+                    conflict.insert(conflict.end(), {flag, value});
+                    bool refused = false;
+                    try { (void)resolve(conflict); }
+                    catch (const std::invalid_argument& e) {
+                        refused = std::string_view(e.what()).find("--moe-topk") != std::string_view::npos;
+                    }
+                    expect(refused, label + " refuses explicit " + flag);
+                    conflict.back() = "0";
+                    expect(resolve(conflict).error.empty(), label + " admits explicit off for " + flag);
+                }
+            }
+            const auto& width = o.product_profile.moe_expansion;
+            expect(width.mtp == true && width.plan == moe::resolve_expansion(8, 12, 256, moe::NormScale::eq4) &&
+                o.mtp.window_expert_union && o.mtp.window_prefix && o.mtp.draft_chain &&
+                o.mtp.window_rows_set == std::vector<std::uint32_t>{2, 4, 8} && mtp_builds_target_windows(o) &&
+                o.parallel_moe_router && o.moe_wave_rows && o.deferred_moe_status && o.prompt_grouped_moe &&
+                o.known_prefix_expert_union && o.known_window_router_rows && !o.q4k_a8g32_gate_up &&
+                !o.prefix_cache && !o.session_cache && numerical_profile_pair(o).fast_components == 0U,
+                label + " exact target windows, native drafter and no cache reuse");
+            expect(serial.product_profile.moe_expansion.plan == width.plan &&
+                serial.product_profile.moe_expansion.workspace.selector == width.workspace.selector &&
+                serial.moe_wave_rows == o.moe_wave_rows && serial.hc_splitk_capability == o.hc_splitk_capability &&
+                serial.numerical_profile == o.numerical_profile && !numerical_profile_pair(o).split(),
+                label + " keeps the --no-mtp target arithmetic");
+            const auto compiler = prompt_compiler_requests(o, model, file);
+            const auto buffers = build_serial_execution_buffer_plan(model, compiler.buffers);
+            expect(!compiler.catalog.product_tier_fast && !compiler.catalog.fast_prefill_components &&
+                compiler.catalog.moe_expansion == width.plan && compiler.binding.moe_expansion == width.plan &&
+                compiler.buffers.moe_expansion == width.plan && compiler.buffers.moe_route_validation &&
+                buffers.route_index_bytes == 52U && buffers.route_weight_bytes == 48U &&
+                buffers.mlp_intermediate_bytes == width.workspace.intermediate,
+                label + " prompt and serving estimation retain every slot and the status word");
+            const auto receipt = serve::parse_json(effective_config_json(resolved));
+            auto capabilities = serve::Json::object();
+            width.report(capabilities);
+            const auto* reported = capabilities.find("moe_expansion");
+            expect(reported && receipt.find("moe_expansion") && reported->dump() == receipt.find("moe_expansion")->dump() &&
+                reported->find("draft")->as_bool() &&
+                reported->find("draft_top_k")->dump() == "8" && reported->find("executed_k")->dump() == "12" &&
+                (o.http_batch != 0U) == batch && (route != "4" || o.http_batch_cap == 4U) &&
+                receipt.find("http_slots")->find("route")->as_string() == (batch ? "batch" : "single"),
+                label + " inspection reports the startup policy");
+            const auto key = mtp_bundle_golden_identity(o, model);
+            for (const auto plan : {moe::Expansion{}, moe::Expansion{8, 12, moe::NormScale::none},
+                                    moe::Expansion{8, 16, moe::NormScale::eq4}}) {
+                auto other = o;
+                other.product_profile.moe_expansion.plan = plan;
+                expect(mtp_bundle_golden_identity(other, model) != key &&
+                    mtp_target_profile_identity(o.numerical_profile, width.plan) != mtp_target_profile_identity(o.numerical_profile, plan),
+                    label + " calibration cannot cross target policies");
+            }
+        }
+    }
+}
+
 qwen_lever::Capability full_decode() {
     qwen_lever::Capability c;
     c.hyper_parallel = c.hyper_typed = c.hyper_q8_output = c.hyper_lane_chain = true;
@@ -1158,6 +1298,8 @@ int main() try {
             }
             b.m.layout_identity = model_manifest_layout_identity(b.m);
             const auto a8_file = b.m;
+            check_expanded_mtp(q4_gated, a8_file, caps, memory);
+            check_expanded_mtp(q4_gated, a8_file, {false, true, false}, memory);
             for (const std::string_view tier : {"exact", "fast", "turbo"}) {
                 const auto parse_run = [&](bool graph, std::size_t rows = 1031U, std::size_t generate = 32U) {
                     std::vector<std::string> args{"decoder", "MODEL.gguf"};

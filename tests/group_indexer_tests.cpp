@@ -52,6 +52,9 @@ void test_shape_rules() {
     CHECK(gi::dense(g, 2050) && !gi::dense(g, 2051));
     CHECK(gi::tail_begin(h, 11) == 8 && gi::tail_begin(g, 11) == 12);  // own complete group: MODEL_B tail, GLM scored
     CHECK(gi::group_rope_slot(h, 5) == 20 && gi::closed_groups(h, 23) == 5 && gi::token_ring_slots(h, 16) == 19);
+    CHECK(gi::group_cache_slots(h, 0) == 0 && gi::group_cache_slots(h, 1) == 1);
+    CHECK(gi::group_cache_slots(h, 23) == 6 && gi::group_cache_slots(h, 24) == 6);
+    CHECK(gi::group_cache_slots(h, UINT32_MAX) == (1U << 30U));
     CHECK(bits(gi::head_weight_scale(h)) == bits(static_cast<float>(0.25 * 0.08838834764831845)));
 }
 

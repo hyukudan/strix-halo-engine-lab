@@ -6,6 +6,7 @@
 #include "strix/model_runtime_binding.hpp"
 
 namespace strix {
+namespace spec { class MtpSelectorExchange; }
 struct MtpQ4SourceIdentity {
     std::shared_ptr<const void> owner;
     std::uint64_t generation=0,elements=0;
@@ -56,11 +57,13 @@ static_assert(hip_mtp_fast_moe_workspace_floats==7041U &&
     "the Flash Next fast MoE keeps its 7041-float workspace");
 // Draft-only Q8_0 GEMV y[rows]=W[rows][width]*x, one wave per row (lanes own
 // 8-column groups, then a wave tree). Input BF16 or F32, output F32 or BF16 RNE.
-// width must be a multiple of 32.
+// width must be a multiple of 32. first_row offsets the full input bank
+// after Q4 lookup. output already points to the first local destination.
 // any_order drops the barrier bit: the caller guarantees independence from the kernel queued before.
 void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* q8,std::uint32_t width,
-    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order=false,const std::uint32_t* halt=nullptr);
-void launch_hip_mtp_fast_moe(const HipMtpFastMoeViews&,void* stream);
+    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order=false,const std::uint32_t* halt=nullptr,
+    std::uint32_t first_row=0);
+void launch_hip_mtp_fast_moe(const HipMtpFastMoeViews&,void* stream,spec::MtpSelectorExchange* pair=nullptr);
 // Multi-session draft batch (STRIX_MTP_DRAFT_BATCH): at most this many tokens (one per session) per batched step.
 inline constexpr std::uint32_t hip_mtp_draft_batch_rows=8U;
 // Batched draft GEMV: up to three weight segments sharing one width (outputs first[s]..first[s+1]-1 of the

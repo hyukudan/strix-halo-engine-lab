@@ -351,6 +351,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QPF2K_INDEX_BATCH` | qwen | ON | [exact-indexer-projection-batching](optimizations.md#exact-indexer-projection-batching) |
 | `STRIX_QPF2K_MOE_DA16` | qwen | 1 | [qwen-moe](optimizations.md#qwen-moe) |
 | `STRIX_QPF2K_MOE_DIRECT_B` | qwen | OFF; explicit candidate only | [qwen-moe-compressed-planes](optimizations.md#qwen-moe-compressed-planes) |
+| `STRIX_QPF2K_MOE_H_FP16` | qwen | OFF; candidato FAST (h SwiGLU en FP16 con exponente por tile) | [moe-swiglu-h](engine/prefill/moe-swiglu-h.md) |
 | `STRIX_QPF2K_MOE_HDR` | qwen | 1 | [qwen-moe-header-reuse](optimizations.md#qwen-moe-header-reuse) |
 | `STRIX_QPF2K_MOE_MC` | qwen | 1 (mode 1; mode 2 needs an explicit v... | [qwen-moe-merge-commit](optimizations.md#qwen-moe-merge-commit) |
 | `STRIX_QPF2K_MOE_ROUTE` | qwen | 14 | [qwen-moe](optimizations.md#qwen-moe) |
@@ -440,7 +441,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 filas (limitado a 8..128; 8 restaura los lotes originales) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 filas de salida por wave (1: una fila por wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: desactivar) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
-| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | ON: una unidad de cola que termina mientras las filas asíncronas del predictor del bloque anterior siguen en curso aplaza las suyas detrás (mismas filas, tokens y orden; oculta la cadena de cebado del T16K de una pasada bajo todas las colas). 0: esperar en la primera cola | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
+| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | 1: una unidad de cola que termina mientras siguen en curso las filas del predictor de un bloque de pasada única (la única unidad del propietario de bloques en el prompt) aplaza las suyas detrás (mismas filas, tokens y orden; oculta la cadena de cebado T16K de pasada única bajo todas las colas). Una unidad del propietario de bloques nunca se aplaza. 2: también detrás del último bloque de un prompt de varios bloques (sin recibo en dispositivo). 0: espera en la primera cola | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
 ### Exacto frente a FAST (10)

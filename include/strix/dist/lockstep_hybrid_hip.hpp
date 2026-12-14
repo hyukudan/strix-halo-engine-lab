@@ -14,7 +14,8 @@ public:
     ~HybridJoin() override;
     [[nodiscard]] unsigned rank() const noexcept override;
     [[nodiscard]] float* local(std::size_t bytes) const;
-    void gather(const ColumnGroup& group, const std::function<void()>& independent = {});
+    void gather(const ColumnGroup& group, const std::function<void()>& independent = {},
+                LockstepGraph* draft_replay = nullptr);
     // Each segment contains consecutive pairs of exactly BF16-rounded
     // FP32 values. Each word names two such values on the wire.
     void gather_rounded(const ColumnGroup& group, Payload payload = Payload::join,

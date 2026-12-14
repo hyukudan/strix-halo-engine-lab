@@ -294,6 +294,9 @@ void CudaEngine::Impl::init() {
     CK(cudaMallocHost(h_step_uploads.put(), step_uploaded.size() * sizeof(StepUpload)));
     for (auto& event : step_uploaded) CK(cudaEventCreateWithFlags(event.put(), cudaEventDisableTiming));
     d_top = alloc<std::uint32_t>(RM);
+    CK(cudaMallocHost(h_top_owner.put(), CudaEngine::kTopStages * RM * sizeof(std::uint32_t)));
+    h_top = static_cast<std::uint32_t*>(h_top_owner.get());
+    for (auto& event : top_ev) CK(cudaEventCreateWithFlags(event.put(), cudaEventDisableTiming));
     d_parity = alloc<std::uint32_t>(1, true);
     d_argws = alloc<unsigned char>(cc::kArgmaxWorkspaceBytes);
     if (mtp_ok) {

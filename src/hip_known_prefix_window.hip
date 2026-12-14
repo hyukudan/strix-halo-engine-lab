@@ -55,7 +55,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_launch_context.hpp"
 #include <functional>
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"
@@ -197,6 +197,7 @@ ExecutionBindingRequest binding_request(const HipLauncherCatalogConfig& config) 
     ExecutionBindingRequest request;
     request.minimum_qualification = kernels::QualificationStatus::experimental;
     request.device_graph_inputs = config.enable_device_graph_inputs;
+    request.moe_expansion = config.moe_expansion;
     request.prefetch_q8_lm_head = config.prefetch_q8_lm_head;
     request.wave8_q8_lm_head = config.wave8_q8_lm_head;
     request.wave8_q8_gdn_input = config.wave8_q8_gdn_input;
@@ -361,6 +362,9 @@ struct HipKnownPrefixWindow::Impl {
           allowed_folds(known_window_folds_for_route(serial_rows_required,{true,true,true})),
           config(std::move(config_source)), resources(serial_resources),
           scratch(memory), scope(native_scope), routed_workspace(std::move(union_workspace)) {
+        if (serial.moe_expansion != config.moe_expansion ||
+            window.geometry != KnownWindowGeometry::of(model, serial.moe_expansion))
+            throw std::invalid_argument("known-window target geometry or MoE expansion differs from its catalog");
         require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
         if(model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,scope.stream);
         scope.gsq_model = resources.model_manifest && qpf2k::has_gsq_gate(*resources.model_manifest);
@@ -523,7 +527,7 @@ struct HipKnownPrefixWindow::Impl {
             throw std::invalid_argument("known prefill union rows must be a multiple of 8 within T");
         auto& slot = prefill_union_workspace[rows];
         if (slot.owner) return slot;
-        const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
+        const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, routed_config.expert_count, routed_config.top_k);
         if (lazy_prefill_csr) {
             // Deferred summary copies precede the next block on scope.stream.
             // The view shares the slab but keeps the identity of an eager slot of these rows.
@@ -683,7 +687,9 @@ struct HipKnownPrefixWindow::Impl {
             namespace ro = prefill_router_overlap;
             const bool shared = step.op == SerialOp::shared_expert && !rows.empty();
             bool beside = false;
+            // A shared step the observer reads keeps the serial order too (its copies follow it on the owner's stream).
             if (shared && step.layer && *step.layer == route_ledger.layer() && !(prefill_schedule() & 65U) &&
+                !route_step_observed(i) &&
                 rows.front().reads_state == PersistentState::none && rows.front().writes_state == PersistentState::none) {
                 step_extents(rows, shared_extents);
                 beside = ro::independent(route_extents, shared_extents);
@@ -753,7 +759,7 @@ struct HipKnownPrefixWindow::Impl {
         if (step.op != SerialOp::moe_experts) join_all_shared();
         if (step.op == SerialOp::moe_route && !rows.empty() &&
             prefill->tile8.r2_variant[i] == KnownWindowR2Variant::moe_route_rows_v1)
-            return fork_route(layer, rows);
+            return fork_route(i, layer, rows);
         return false;
     }
     // STRIX_QPF2K_ROUTER_OVERLAP=1 (default 0; tiled prefill only, EXACT schedule): a layer's full-row router step is
@@ -763,6 +769,10 @@ struct HipKnownPrefixWindow::Impl {
     // buffer independence proof and the join order are host policy (strix/prefill_router_overlap.hpp); a step that
     // is not admitted or not proven independent runs in the serial order. With STRIX_QPF2K_SCHED bits 1 / 64 the
     // shared expert is itself detached after the router's join (no overlap with the router).
+    // Admission is per step: the block's step observer keeps the serial order only for a step it reads (the MTP tap
+    // observer of the default route names the tap step alone; a step dump reads every step), and a handoff slot only
+    // once a router published into it (tiled prefill rows carry none; the prefill router writes routes only, which
+    // the check after its launch enforces).
     static bool router_overlap_enabled() {
         static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_ROUTER_OVERLAP", false, strix::EnvFlagMatch::exact);
         return on && !qpf2k::baseline;
@@ -789,15 +799,25 @@ struct HipKnownPrefixWindow::Impl {
         family(&resolve_dispatch_write, rows.front().writes.size(), out.writes);
         family(&resolve_dispatch_temporary, rows.front().temporaries.size(), out.writes);
     }
-    bool fork_route(std::uint32_t layer, std::span<const ExecutionDispatchContext> rows) {
+    // The block's step observer reads step i's output (prefill_router_overlap::step_observed).
+    bool route_step_observed(std::size_t i) const {
+        return prefill_router_overlap::step_observed(prefill_observed, static_cast<bool>(route_observes),
+            route_observes && route_observes(i));
+    }
+    static bool route_handoff_live(std::span<const ExecutionDispatchContext> rows) {
+        for (const auto& row : rows)
+            if (prefill_router_overlap::live_handoff(row.shared_gate, row.route_validation)) return true;
+        return false;
+    }
+    bool fork_route(std::size_t i, std::uint32_t layer, std::span<const ExecutionDispatchContext> rows) {
         namespace ro = prefill_router_overlap;
         if (!router_overlap_enabled()) return false;
         const auto& head = rows.front();
         const auto* saved = active_hip_launch_context;
-        const auto decline = ro::admit({true, prefill_observed || !saved, strix::moe::RouteTap::instance().active(),
-            head.shared_gate != nullptr || head.route_validation != nullptr,
+        const auto decline = ro::admit({true, route_step_observed(i) || !saved, strix::moe::RouteTap::instance().active(),
+            route_handoff_live(rows),
             head.reads_state != PersistentState::none || head.writes_state != PersistentState::none, rows.size()});
-        if (decline != ro::Decline::none) { ++route_declined; return false; }
+        if (decline != ro::Decline::none) { ++route_declined; ++route_decline_reason[static_cast<std::size_t>(decline)]; return false; }
         step_extents(rows, route_extents);
         auto& d = detach_state();
         const auto e = route_event_next;
@@ -813,6 +833,9 @@ struct HipKnownPrefixWindow::Impl {
         hip_check(hipEventRecord(d.route_joined[e], d.side), "record known prefill router join");
         route_event = e;
         route_ledger.fork(layer);
+        // The prefill router publishes no handoff (route_prefill writes routes only). A record tagged with the side
+        // stream would silently change what the shared expert or the routed experts consume: fail closed instead.
+        if (route_handoff_live(rows)) throw std::logic_error("router overlap: the prefill router published a handoff record");
         return true;
     }
     void join_route() {
@@ -828,6 +851,8 @@ struct HipKnownPrefixWindow::Impl {
     prefill_router_overlap::StepExtents route_extents, shared_extents;
     std::size_t route_event = 0, route_event_next = 0;
     std::uint64_t route_declined = 0;
+    std::array<std::uint64_t, prefill_router_overlap::kDeclines> route_decline_reason{};  // by Decline, this owner
+    std::function<bool(std::size_t)> route_observes;  // the block's step predicate (empty: its observer reads every step)
     // STRIX_QPF2K_SCHED bit 64 (tiled prefill only; the bit-1 side stream, detached launch, workspace and join): the
     // full-T shared expert is enqueued on the side stream from inside the layer's routed enqueue, right after its stage
     // STRIX_QPF2K_SIDE_FORK (1 = CSR, 2 = gate/up [default], 3 = before the merge), so it runs beside the memory-bound
@@ -1621,7 +1646,7 @@ struct HipKnownPrefixWindow::Impl {
             routed_config.prompt_kquant_wmma);
         if(moe_rows == KnownPrefillMoeRows::a8_csr) {
             prefill_csr_bytes = q51_known_rows::prefill_scratch_bytes(prefill->logical_rows,
-                u32(model.num_experts), u32(model.num_experts_per_token));
+                routed_config.expert_count, routed_config.top_k);
             static const bool lazy = envcfg::flag("STRIX_HIP_PREFILL_CSR_ARENA", false, EnvFlagMatch::exact);
             lazy_prefill_csr = lazy;
             if (!lazy_prefill_csr) prepare_prefill_union();
@@ -1764,15 +1789,15 @@ struct HipKnownPrefixWindow::Impl {
             !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
             workspace.execution_identity!=execution_identity() ||
             !workspace.arena_base || workspace.arena_base%256U || !workspace.allocation_generation ||
-            workspace.arena_bytes!=q51_known_rows::required_scratch_bytes(window.logical_rows,
-                u32(model.num_experts),u32(model.num_experts_per_token)) ||
+            workspace.arena_bytes!=window.routed_union_workspace_bytes() ||
             workspace.arena_bytes>std::numeric_limits<std::uintptr_t>::max()-workspace.arena_base)
             throw std::invalid_argument("known-window routed union requires its exact retained extra workspace and configured serial policy");
         status_disjoint(workspace.arena_base,workspace.arena_bytes);
         routed_config.hidden_size=u32(model.hidden_size);
         routed_config.intermediate_size=u32(model.moe_intermediate_size);
         routed_config.expert_count=u32(model.num_experts);
-        routed_config.top_k=u32(model.num_experts_per_token);
+        routed_config.top_k=u32(window.geometry.top_k);
+        routed_config.expansion=config.moe_expansion;
         routed_config.activation=config.activation;
         routed_config.q4k_a8g32_gate_up=config.q4k_a8g32_gate_up;
         routed_config.batched_slot_activation=config.batched_moe_activation;
@@ -2026,11 +2051,12 @@ struct HipKnownPrefixWindow::Impl {
         // (HipLauncherCatalogConfig::product_tier_fast, from the shared profile resolver) may admit it, and only with
         // STRIX_LM_HEAD_COHORT_A8_WMMA=1. A cohort admits the wide head only when every member agrees (cohort_wide_step).
         head_config.cohort_rows_a8_wmma=config.product_tier_fast;
-        if(!screened_head && config.product_tier_fast && config.prefetch_q8_lm_head &&
+        const bool tiered = core::tiered_head::resolve().enabled;
+        if(!screened_head && (config.product_tier_fast || tiered) && config.prefetch_q8_lm_head &&
             config.activation==HipActivationStorage::bf16) {
             static const bool screen_on=core::screened_head_plan::enabled() &&
                 strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
-            if(screen_on && resources.model_manifest && resources.model_weights) {
+            if((tiered || screen_on) && resources.model_manifest && resources.model_weights) {
                 for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
                     const auto& mt=resources.model_manifest->tensors[ti];
                     if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
@@ -2039,11 +2065,15 @@ struct HipKnownPrefixWindow::Impl {
                     if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
                     const auto q8_row_bytes=mt.byte_size/model.vocab_size;
                     const unsigned max_lanes=window.logical_rows;
+                    if (tiered && (max_lanes > core::tiered_head::max_lanes ||
+                        !core::hip_screened_head::tiered_prefetch_supported(reinterpret_cast<const void*>(rt.address),
+                            mt.byte_size, u32(model.hidden_size), u32(model.vocab_size)))) break;
                     try {
                         auto screen=std::make_unique<core::hip_screened_head::ResidentScreen>(
                             reinterpret_cast<const std::uint8_t*>(rt.address),
                             q8_row_bytes,u32(model.vocab_size),u32(model.hidden_size),
-                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,max_lanes);
+                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,max_lanes,
+                            tiered ? core::tiered_head::Order::q8_prefetch8 : core::tiered_head::Order::dense16);
                         if(screen && screen->usable()) {
                             const auto fp32_bytes=std::size_t{max_lanes}*model.hidden_size*sizeof(float);
                             void* fp32_mem=nullptr;
@@ -2096,6 +2126,7 @@ struct HipKnownPrefixWindow::Impl {
                         static_cast<const float*>(self.screened_fp32_scratch.get()),
                         n,self.screened_fp32_stride,self.greedy_replies,stream);
                     if(rc==hipSuccess) return;
+                    if (self.screened_head->tiered()) hip_check(rc, "tiered head enqueue");
                 }
                 static const bool fused=strix::envcfg::flag("STRIX_LM_HEAD_ROWS_GREEDY", true);
                 if(self.greedy_replies && self.head_config.rows_lean && fused) {
@@ -2116,7 +2147,8 @@ struct HipKnownPrefixWindow::Impl {
     }
     void setup_router_elementwise_rows() {
         route_config.hidden_size=u32(model.hidden_size); route_config.expert_count=u32(model.num_experts);
-        route_config.top_k=u32(model.num_experts_per_token); route_config.activation=config.activation;
+        route_config.top_k=u32(window.geometry.top_k); route_config.activation=config.activation;
+        route_config.expansion=config.moe_expansion;
         route_config.normalize_selected=model.norm_topk_probability;
         route_config.parallel_projection=config.parallel_moe_router; route_config.staged_logits=config.staged_moe_router_logits;
         route_config.ranked_topk=config.ranked_moe_router_topk; route_config.wave_topk=config.wave_moe_router_topk;
@@ -2278,11 +2310,11 @@ struct HipKnownPrefixWindow::Impl {
         if(full_prefill_union()) {
             // One CSR over all T rows: histogram buckets saturate at 8, batches hold <= 64 assignments.
             const auto& s=pending_union_summary;
-            const auto assignments=prefill_rows_done*u32(model.num_experts_per_token);
+            const auto assignments=prefill_rows_done*routed_config.top_k;
             std::uint64_t experts=0,batches=0;
             for(std::uint32_t i=0;i<8U;++i){experts+=s.rows_per_expert_histogram[i];batches+=s.batch_size_histogram[i];}
             // RoutePrune plans the kept assignments only: at least the best one of every row, at most all of them.
-            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),u32(model.num_experts_per_token)).active();
+            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),routed_config.top_k).active();
             const bool planned=pruned ? s.assignments>=prefill_rows_done && s.assignments<=assignments : s.assignments==assignments;
             if(s.status || s.version!=1U || s.logical_rows!=prefill_rows_done || !planned ||
                 !s.touched || s.touched>assignments || s.touched>model.num_experts ||
@@ -2294,7 +2326,7 @@ struct HipKnownPrefixWindow::Impl {
         } else if(window.routed_expert_union_steps && !cohort_member) {
             const auto& s=pending_union_summary;
             const auto union_rows=active_rows?active_rows:window.logical_rows;
-            const auto assignments=union_rows*u32(model.num_experts_per_token);
+            const auto assignments=union_rows*routed_config.top_k;
             std::uint64_t experts=0,batches=0,batch_assignments=0,unique_row_assignments=0;
             for(std::uint32_t i=0;i<8U;++i) {
                 experts+=s.rows_per_expert_histogram[i];
@@ -2727,6 +2759,7 @@ struct HipKnownPrefixWindow::Impl {
     // first condition that keeps them per chunk owner (a step wider than one owner then runs them once per member).
     // The wide-step planner adds the grouped / listed-wide gate; the union of owner-width chunks does not need it.
     static const char* moe_union_gap(const HipMoeExpertsLauncherConfig& lead, const HipMoeExpertsLauncherConfig& c) {
+        if (lead.top_k != c.top_k || lead.expansion != c.expansion) return "moe: target width or scaling differs";
         const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
         if (exact) {
             if (!c.wave_rows || !moe_exact_window_rows_profile(c)) return "moe: exact union needs the wave rows profile";
@@ -3558,8 +3591,10 @@ struct HipKnownPrefixWindow::Impl {
                 // runs on the side stream before that step's join is recorded (prefill_observe).
                 if(prefill_schedule()||router_overlap_enabled()) {
                     prefill_observed=static_cast<bool>(hooks.after_step);prefill_join_due=0U;reset_late_shared();reset_route_overlap();
+                    route_observes=hooks.after_step_observes;
                     const auto route_forks_before=route_ledger.forks(),route_overlapped_before=route_ledger.overlapped(),
                         route_serial_before=route_ledger.serial_joins(),route_declined_before=route_declined;
+                    const auto route_reason_before=route_decline_reason;
                     const auto detached_before=prefill_detached_shared;
                     const auto late_before=prefill_late_launched,fallback_before=prefill_late_fallback;
                     const auto deferred_before=deferred_blocks,checked_before=deferred_checked;
@@ -3572,7 +3607,7 @@ struct HipKnownPrefixWindow::Impl {
                         hooks.after_step=[this,inner=hooks.after_step](std::size_t i,const std::function<ExecutionDispatchContext(std::uint32_t)>& row){
                             prefill_observe(i,row,inner);};
                     hooks.complete=[&,inner=hooks.complete,detached_before,deferred_before,checked_before,late_before,fallback_before,
-                            route_forks_before,route_overlapped_before,route_serial_before,route_declined_before]{
+                            route_forks_before,route_overlapped_before,route_serial_before,route_declined_before,route_reason_before]{
                         if(prefill_join_due) throw std::logic_error("known prefill detached step left without its join");
                         settle_late_shared();
                         if(late_shared_due){launch_late_shared(scope.stream);++prefill_late_fallback;}
@@ -3580,12 +3615,18 @@ struct HipKnownPrefixWindow::Impl {
                         join_all_shared();inner();
                         // Execution witness (STRIX_QPF2K_ROUTER_OVERLAP): routers of this block on the side stream, those
                         // with their shared expert beside them, those joined in the serial order, and declined steps.
-                        if(router_overlap_enabled())
-                            std::fprintf(stderr,"qpf2k router overlap block rows=%u forked=%llu overlapped=%llu serial=%llu declined=%llu\n",block_rows,
+                        if(router_overlap_enabled()) {
+                            // Declines by reason (prefill_router_overlap::name), e.g. " step-observer=40"; empty when none.
+                            std::string route_reasons;
+                            for(std::size_t reason=0;reason<route_decline_reason.size();++reason)
+                                if(const auto reason_count=route_decline_reason[reason]-route_reason_before[reason])
+                                    route_reasons+=std::string(" ")+prefill_router_overlap::name(static_cast<prefill_router_overlap::Decline>(reason))+"="+std::to_string(reason_count);
+                            std::fprintf(stderr,"qpf2k router overlap block rows=%u forked=%llu overlapped=%llu serial=%llu declined=%llu%s\n",block_rows,
                                 static_cast<unsigned long long>(route_ledger.forks()-route_forks_before),
                                 static_cast<unsigned long long>(route_ledger.overlapped()-route_overlapped_before),
                                 static_cast<unsigned long long>(route_ledger.serial_joins()-route_serial_before),
-                                static_cast<unsigned long long>(route_declined-route_declined_before));
+                                static_cast<unsigned long long>(route_declined-route_declined_before),route_reasons.c_str());
+                        }
                         // Execution witness (STRIX_QPF2K_SCHED): detached shared-expert steps of this block.
                         // S2: whether this block was deferred, deferred blocks checked in its completion, still pending.
                         std::fprintf(stderr,"qpf2k sched block rows %u detached_shared %llu late %llu fallback %llu deferred %llu checked %llu pending %d\n",block_rows,
@@ -3658,7 +3699,7 @@ struct HipKnownPrefixWindow::Impl {
                 } catch(...) {run.fail();throw;}
                 return run.publish();
             };
-            const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
+            const bool graph=resident && !config.moe_expansion.active() && spec::mtp_window_graph_enabled() && !hooks.before_step &&
                 !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
             const bool paired=pair_execution && capture && !prefill;
             auto result=(graph || paired) ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
@@ -4094,9 +4135,10 @@ std::string HipKnownPrefixWindow::arithmetic_witness() const {
 }
 bool HipKnownPrefixWindow::policy_selection_admitted() const noexcept {
     const auto& i=*impl_;
-    // Preserve native lazy-reader ordering as well as its selected arithmetic.
-    if(i.prefill || i.scope.gsq_model || i.inject_norm_enabled() || i.combine_inject_enabled() || i.commit_combine_enabled()) return false;
-    return known_window_policy_selection_admitted(i.window,false,false,{});
+    // One rule (known_window_policy_selection_admitted): the dispatch-fuse folds keep the separate launches' bytes
+    // and stay admitted; prefill, GSQ and the explicit combine + inject fold decline.
+    return known_window_policy_selection_admitted(i.window,!!i.prefill,i.scope.gsq_model,
+        {i.inject_norm_enabled(),i.combine_inject_enabled(),i.commit_combine_enabled()});
 }
 bool HipKnownPrefixWindow::defers_state() const noexcept {
     return impl_->window.gdn_deferred_rows_steps || impl_->window.ple_rows_steps;

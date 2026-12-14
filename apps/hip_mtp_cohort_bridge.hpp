@@ -32,7 +32,8 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
         throw std::invalid_argument("MTP cohort requires two to four requests");
     const auto pair = numerical_profile_pair(options);
     if (pair.split()) throw std::invalid_argument("MTP cohort requires one numerical profile for prompt and decode");
-    const auto profile_identity = numerical_profile_identity(pair.decode);
+    const auto expansion = options.product_profile.moe_expansion.plan;
+    const auto profile_identity = mtp_target_profile_identity(pair.decode, expansion);
     const auto width = mtp_cli_mul(model.hidden_size, model.hc_count);
     const auto& actual0 = *requests.front().parents->experiment;
     HipMtpAssetLoadRequest load; load.sidecar_path = m.sidecar; load.sidecar_logical_name = m.sidecar_logical_name;
@@ -86,7 +87,7 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
                 session.execution_identity != compiled.execution_identity || request.tokens.size() < 3U)
                 throw std::invalid_argument("MTP cohort request requires a fresh actual target session, prompt and window factory");
             const auto golden = read_mtp_forward_golden_file(request.golden, mtp_cli_digest(request.golden_sha256), m.golden_max_bytes);
-            if (golden.target_decode_profile_identity && (golden.target_prefill_profile_identity != profile_identity ||
+            if ((golden.target_decode_profile_identity || expansion.active()) && (golden.target_prefill_profile_identity != profile_identity ||
                 golden.target_decode_profile_identity != profile_identity))
                 throw std::invalid_argument("MTP cohort golden was dumped under another numerical profile");
             if (golden.rows.size() + 1U != request.tokens.size())

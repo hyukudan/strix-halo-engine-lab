@@ -52,10 +52,8 @@ using Borrowed = strix::xport::BorrowedTransport<
 // prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
 // context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
 // generations count the calls, the same on both ranks.
-// Drafter contexts for prompts beyond one engine chunk (default on; STRIX_MM_SERVE_DSPARK_LONG=0 or baseline mode keeps
-// the one-chunk limit). The runner's prefill tap sink receives every chunk's taps in order (Engine::prefill_resume calls
-// it per chunk, as strix-minimax-rank's session does), so the drafter context covers the whole prompt; a prompt with a
-// context runs chunk-serial (the grouped unit carries no taps), the same bits.
+// Drafter contexts beyond one chunk are opt-in with one slot. Engine::prefill_resume streams each
+// chunk's taps in order. A prompt with a context runs chunk-serial because grouped units carry no taps.
 struct CohortNative {
     explicit CohortNative(Runner& runner, bool by_slot) : run(runner), slot_draft(by_slot) {}
     Runner& run;
@@ -295,12 +293,9 @@ public:
         }
         // The prefill exchange module is decided before model loading. Pair hello checks
         // the same route, chunk size and CRC settings before either rank serves work.
-        // Unset: loaded and enabled on USB4 outside baseline mode, as strix-minimax-rank does; STRIX_MM_SERVE_PFX=0
-        // keeps the communicator prefill exchange and =1 enables the module on any transport.
-        // STRIX_MM_PFX=on|load|off applies as on the rank CLI.
-        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", std::string_view(transport_spec).starts_with("usb4"),
-                                                   strix::EnvFlagMatch::exact) &&
-                               !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
+        const bool serve_pfx = md::serve_pfx_default(cli);
+        const bool long_contexts = ms::serve_long_prompt_contexts(
+            strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup), opt.slots);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
         comm_owner = std::make_unique<strix::dist::Communicator>(group, std::make_unique<Borrowed>(*transport),
                                                                  std::move(gpu_direct), max_bytes);
@@ -550,8 +545,7 @@ public:
             shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
-            shared.policy.context_rows = ms::serve_long_prompt_contexts(
-                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : 0U;
+            shared.policy.context_rows = long_contexts ? eng.capacity() : 0U;
             shared.policy.draft_slots = static_cast<std::uint32_t>(std::clamp(env_num("STRIX_MM_SERVE_DRAFT_SLOTS", 8), 1.0, 8.0));
         }
         auto& session_service = sessions;
@@ -617,8 +611,7 @@ public:
             drafter_policy.inflight = cohort_options.drafter_inflight;
             drafter_policy.live_gate = lane_spec == sv::PairLaneSpec::speculate;
             drafter_policy.chunk_rows = opt.max_rows;
-            drafter_policy.max_rows = ms::serve_long_prompt_contexts(
-                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : opt.max_rows;
+            drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows;
             drafter_policy.prompt_text = [tok](const std::vector<std::uint32_t>& ids) { return tok->decode(ids, true); };
             auto hooks = cohort::session_hooks(eng.capacity(), cohort_options.sampling, shared.sampler_options,
                                                std::move(drafter_policy), [this] {

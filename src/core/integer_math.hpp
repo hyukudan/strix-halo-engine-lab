@@ -39,6 +39,12 @@ STRIX_INT_HD inline int a4_code_f(float value, float step) {
     const float q = ::rintf(value / step);
     return q < -7.0f ? -7 : (q > 7.0f ? 7 : (q == q ? int(q) : 0));
 }
+// The same code with the low clamp at `lo` (-7: a4_code_f; -8: the 16-level weight codes of the iu4a4_rot mse_s16 rule,
+// whose block step carries the sign that puts the extra level on either tail). The signed IU4 nibble holds [-8, 7].
+STRIX_INT_HD inline int a4_code_f(float value, float step, int lo) {
+    const float q = ::rintf(value / step);
+    return q < static_cast<float>(lo) ? lo : (q > 7.0f ? 7 : (q == q ? int(q) : 0));
+}
 // a4_code_f of N values at one step, bit for bit, with one division per call instead of N (filtered division). The
 // quotient is y = RN(v * RN(1 / step)) and the code is rint(y), clamped as a4_code_f. Exactness: for a step with
 // 2^-126 <= |step| <= 2^126 the reciprocal and every product are normal or harmless (a subnormal y is far below 1/2), so
@@ -48,16 +54,19 @@ STRIX_INT_HD inline int a4_code_f(float value, float step) {
 // magnitude and clamp to the same +-7. Any other value (within 2^-18 of a half-integer, non-finite or NaN) or a step
 // outside that range sends the whole call to a4_code_f, the unfiltered rule (about 2^-17 of finite values). A fused
 // v * r - rint(y) moves the filter test by at most 2^-21 below |y| = 8, inside the margin.
+// Lo = -8 (the 16-level weight codes): below |y| = 8 the same bound puts y within 2^-20 of the quotient, and at y <= -8
+// both quotients are below -7.5 and clamp to the same -8; the positive side is unchanged.
 inline constexpr float kA4NearHalf = 0.5f - 0x1p-18f;
 STRIX_INT_HD inline bool a4_reciprocal_safe(float step) {
     const float a = step < 0.0f ? -step : step;
     return a >= 0x1p-126f && a <= 0x1p126f;  // false for 0, subnormals, huge, Inf and NaN
 }
-template <unsigned N, class V>
+template <int Lo = -7, unsigned N, class V>
 STRIX_INT_HD inline void a4_codes_f(const V& v, float step, int (&code)[N]) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(Lo == -7 || Lo == -8, "A4 codes clamp at -7 (symmetric) or -8 (16-level weight codes)");
     bool exact = a4_reciprocal_safe(step);
     const float r = 1.0f / (exact ? step : 1.0f);
     for (unsigned j = 0; j < N; ++j) {
@@ -66,10 +75,14 @@ STRIX_INT_HD inline void a4_codes_f(const V& v, float step, int (&code)[N]) {
         const float f = y - q;
         if (!(f < kA4NearHalf && f > -kA4NearHalf)) exact = false;  // NaN fails both tests
         // a4_code_f's clamp without branches: equal for every q but NaN, and a NaN q has failed the filter above.
-        code[j] = static_cast<int>(::fminf(::fmaxf(q, -7.0f), 7.0f));
+        code[j] = static_cast<int>(::fminf(::fmaxf(q, static_cast<float>(Lo)), 7.0f));
     }
-    if (!exact)
-        for (unsigned j = 0; j < N; ++j) code[j] = a4_code_f(v[j], step);
+    if (!exact) {
+        for (unsigned j = 0; j < N; ++j) {
+            if constexpr (Lo == -7) code[j] = a4_code_f(v[j], step);
+            else code[j] = a4_code_f(v[j], step, Lo);
+        }
+    }
 }
 // Clip candidates of a load-time MSE step search (the schedule of the host low-bit packers, weight/host_lowbit.hpp):
 // ratio 1.00, 0.98, ..., 0.60 of the unclipped maximum.

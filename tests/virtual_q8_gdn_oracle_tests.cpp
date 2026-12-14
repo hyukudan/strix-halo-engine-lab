@@ -96,11 +96,19 @@ int main() {
         if (width >= 257U) {
             std::fill(input.begin(), input.end(), 0.0F);
             std::fill(weights.begin(), weights.end(), 0.0F);
-            // Canonical half scale 32768 in the shared block of features 0/16.
+            // Canonical half scale 32768 in the shared block of features 0, 1 and 16.
             input[0] = 8.0F; weights[0] = 32768.0F * 64.0F;
             input[128] = 4.0F; weights[128] = 32768.0F * -128.0F;
             input[16] = std::ldexp(1.0F, -15); weights[16] = 32768.0F;
             assess();
+            // Put +1 in the same lane as +2^24. The 128-first tree cancels
+            // the large terms before adding it. A local-first fold loses it
+            // to round-to-even, independent of the random corpus.
+            input[1] = input[16]; weights[1] = weights[16];
+            input[16] = weights[16] = 0.0F;
+            assess();
+            if (bf16_bits(virtual_q8_test::legacy_oracle(input, weights)) != std::bit_cast<std::uint32_t>(1.0F) ||
+                bf16_bits(virtual_q8_test::legacy_oracle(input, weights, Mutation::local_first)) != 0U) return 8;
             std::fill(input.begin(), input.end(), 0.0F);
             std::fill(weights.begin(), weights.end(), 0.0F);
             input[0] = 1.8515625F; input[256] = 1.921875F;

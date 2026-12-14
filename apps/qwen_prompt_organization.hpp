@@ -46,7 +46,10 @@ inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Opti
     catalog.qsa_fast_int8 = options.qsa_fast_int8;
     catalog.capability_prefill_f16 = options.capability_prompt_f16 & kFastPrefillCapWmma;
     const auto tier = lever_tier(options.product_profile.profile);
-    catalog.product_tier_fast = !options.baseline && (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo);
+    // Cohort-only arithmetic (in particular the A8 head) has no serial
+    // counterpart. An expanded verifier must reproduce the selected target.
+    catalog.product_tier_fast = !options.baseline && !options.product_profile.moe_expansion.active() &&
+        (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo);
     catalog.prefill_hc_recompute_default = !options.baseline &&
         options.product_profile.profile == profile::Name::turbo &&
         (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;
@@ -93,6 +96,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     binding_request.require_graph_safe = graph_mode;
     binding_request.device_graph_inputs = graph_mode;
     strix::HipLauncherCatalogConfig catalog_config;
+    catalog_config.moe_expansion = binding_request.moe_expansion = options.product_profile.moe_expansion.plan;
     catalog_config.activation = strix::HipActivationStorage::bf16;
     catalog_config.enable_device_graph_inputs = graph_mode;
     catalog_config.parallel_hyper_mix = options.parallel_hyper_mix;
@@ -180,6 +184,8 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
         buffer_request;
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
+    buffer_request.moe_expansion = binding_request.moe_expansion;
+    buffer_request.moe_route_validation = buffer_request.moe_expansion.active() && options.parallel_moe_router;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;

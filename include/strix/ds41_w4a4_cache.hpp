@@ -4,6 +4,7 @@
 // src/hip_deepseek41_prefill_w4a4.inc). Code buffers are a cache: they never decline W4A4 and never take host memory below
 // the shared admission floor (strix::host_memory::floor_bytes).
 #include "strix/ds41_prefill.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/lowprec/a4_policy.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
@@ -22,39 +23,91 @@ namespace model = ::strix::model_data::deepseek_v4_1_flash;
 inline constexpr auto kPolicy = STRIX_A4_POLICY(::strix::model_data::deepseek_v4_1_flash::moe);
 static_assert(model::dims::layers <= 64);
 
-// Extra whole-layer A8 fallbacks use the model policy's inclusive, zero-based range syntax.
-// A malformed list declines the entire override, including any valid leading ranges.
-[[nodiscard]] inline std::optional<std::uint64_t> a8_layers(std::string_view list) {
-    std::uint64_t mask = 0;
-    if (list.empty() || list == "none") return mask;
+// STRIX_DS41_W4A4_A8_LAYERS: extra A8 fallbacks in the model policy's inclusive, zero-based range syntax. A bare
+// "L" / "L-M" (or ":all") keeps the whole layer at A8; ":down" keeps only the down projection at A8 (the layer's gate /
+// up stays on the W4A4 body and its SwiGLU rows feed the incumbent A8 down: moe-a4-policy-v1 per-projection fallback).
+// ":gate_up" alone is not a DS41 route (no W4A4 down after an A8 gate / up) and fails closed, as does any malformed
+// word; a malformed list declines the entire override, including any valid leading ranges.
+struct A8Override {
+    std::uint64_t all = 0;   // whole layer at A8
+    std::uint64_t down = 0;  // down at A8, gate / up on W4A4
+    constexpr bool operator==(const A8Override&) const = default;
+};
+[[nodiscard]] inline std::optional<A8Override> a8_layers(std::string_view list) {
+    A8Override out;
+    if (list.empty() || list == "none") return out;
     for (;;) {
         const auto comma = list.find(',');
+        const auto word = list.substr(0, comma);
         lowprec::a4::LayerFallback range;
-        if (!lowprec::a4::parse_fallback(std::string(list.substr(0, comma)) + ":all", range) ||
-            range.last >= model::dims::layers) return std::nullopt;
-        for (auto l = range.first; l <= range.last; ++l) mask |= std::uint64_t{1} << l;
-        if (comma == std::string_view::npos) return mask;
+        const bool suffixed = word.find(':') != std::string_view::npos;
+        if (!lowprec::a4::parse_fallback(suffixed ? std::string(word) : std::string(word) + ":all", range) ||
+            range.last >= model::dims::layers || (range.gate_up && !range.down))
+            return std::nullopt;
+        for (auto l = range.first; l <= range.last; ++l) (range.gate_up ? out.all : out.down) |= std::uint64_t{1} << l;
+        if (comma == std::string_view::npos) {
+            out.down &= ~out.all;  // a whole-layer fallback wins over a down-only one
+            return out;
+        }
         list.remove_prefix(comma + 1U);
     }
 }
 
-[[nodiscard]] constexpr bool policy_layer(std::uint32_t layer) noexcept {
+// The model policy's class is the one the DS41 binding implements (rotation 128, group 32, no smoothing on either
+// projection). A policy outside it keeps every layer at A8 and names the reason (policy_reason) instead of silently
+// running a different recipe.
+[[nodiscard]] constexpr bool policy_class_ok() noexcept {
     namespace a4 = ::strix::lowprec::a4;
-    return layer < model::dims::layers &&
-           kPolicy.act_class(layer, a4::Projection::gate_up) == a4::ActClass::a4 &&
-           kPolicy.act_class(layer, a4::Projection::down) == a4::ActClass::a4 && kPolicy.gate_up.smooth == a4::Smooth::off &&
-           kPolicy.down.smooth == a4::Smooth::off && kPolicy.gate_up.rotation == 128U && kPolicy.down.rotation == 128U &&
-           kPolicy.gate_up.group == 32U && kPolicy.down.group == 32U;
+    return kPolicy.gate_up.smooth == a4::Smooth::off && kPolicy.down.smooth == a4::Smooth::off && kPolicy.gate_up.rotation == 128U &&
+           kPolicy.down.rotation == 128U && kPolicy.gate_up.group == 32U && kPolicy.down.group == 32U;
+}
+[[nodiscard]] constexpr const char* policy_reason() noexcept {
+    return policy_class_ok() ? nullptr
+                             : "the model's [moe.a4_policy] asks for smoothing, a rotation or a group outside the DS41 W4A4 class "
+                               "(h128.g32, smooth off)";
 }
 
-// Vote and execute the same set. An override can remove an A4 layer, never add one.
+// Per-layer route of the model policy: 0 = A8 (incumbent), 1 = W4A4 gate / up and down, 2 = W4A4 gate / up with the
+// incumbent A8 down (an a8_layers ":down" word). A ":gate_up"-only policy word keeps the layer at A8.
+inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
+[[nodiscard]] constexpr std::uint8_t policy_route(std::uint32_t layer) noexcept {
+    namespace a4 = ::strix::lowprec::a4;
+    if (layer >= model::dims::layers || !policy_class_ok() || kPolicy.act_class(layer, a4::Projection::gate_up) != a4::ActClass::a4)
+        return kRouteA8;
+    return kPolicy.act_class(layer, a4::Projection::down) == a4::ActClass::a4 ? kRouteFull : kRouteGateUp;
+}
+[[nodiscard]] constexpr bool policy_layer(std::uint32_t layer) noexcept { return policy_route(layer) != kRouteA8; }
+
+// STRIX_DS41_W4A4_WEIGHT: the weight image rule of the W4A4 layers (gate / up and down). `policy` (default; unset or
+// empty) keeps the model's [moe.a4_policy] weight rule; `mse_s16` takes the 16-level rule of core/iu4a4_rot.hpp (contract
+// dense-iu4a4-rot-v3: weight codes in [-8, 7] with a signed block step, every block error at most the mse_clip one; the
+// kernels and the activation side are unchanged). Read once per process: the step tables are searched once per layer.
+// Two ranks vote it with the D1 fingerprint, so a pair never mixes rules.
+[[nodiscard]] inline bool weight_s16() {
+    static const bool value = ::strix::env_choice("STRIX_DS41_W4A4_WEIGHT", 0U, {"policy", "mse_s16"}) == 1U;
+    return value;
+}
+
+// Vote and execute the same set: mask[l] is the layer's route (kRoute*). An override can remove an A4 layer or move
+// its down to A8, never add A4 work.
 [[nodiscard]] inline std::vector<std::uint8_t> layer_mask(const std::vector<std::uint32_t>& rows, std::uint32_t min_rows,
-                                                          std::uint64_t a8) {
-    std::vector<std::uint8_t> mask(rows.size(), 0U);
-    for (std::size_t l = 0; l < rows.size() && l < model::dims::layers; ++l)
-        mask[l] = policy_layer(static_cast<std::uint32_t>(l)) && rows[l] != 0U && rows[l] >= min_rows &&
-                  (a8 & (std::uint64_t{1} << l)) == 0U ? 1U : 0U;
+                                                          const A8Override& a8) {
+    std::vector<std::uint8_t> mask(rows.size(), kRouteA8);
+    for (std::size_t l = 0; l < rows.size() && l < model::dims::layers; ++l) {
+        const std::uint64_t bit = std::uint64_t{1} << l;
+        const std::uint8_t route = policy_route(static_cast<std::uint32_t>(l));
+        if (route == kRouteA8 || rows[l] == 0U || rows[l] < min_rows || (a8.all & bit) != 0U) continue;
+        mask[l] = (a8.down & bit) != 0U ? kRouteGateUp : route;
+    }
     return mask;
+}
+
+// Layers whose down stays at A8 (route kRouteGateUp): the second word of the pair vote.
+[[nodiscard]] inline std::uint64_t down_a8_bits(const std::vector<std::uint8_t>& mask) noexcept {
+    std::uint64_t bits = 0;
+    for (std::size_t l = 0; l < mask.size() && l < model::dims::layers; ++l)
+        if (mask[l] == kRouteGateUp) bits |= std::uint64_t{1} << l;
+    return bits;
 }
 
 [[nodiscard]] inline std::uint64_t layer_bits(const std::vector<std::uint8_t>& mask) noexcept {
@@ -146,8 +199,12 @@ struct Vote {
                 static_cast<std::uint32_t>((v >> 32U) & 255U)};
     }
 };
-[[nodiscard]] constexpr Vote agree(Vote a, Vote b, std::uint64_t a_mask, std::uint64_t b_mask) noexcept {
-    if (!a.word() || !b.word() || !a_mask || a_mask != b_mask || a.threshold != b.threshold) return {};
+// a_down / b_down: each rank's down_a8_bits (the layers whose down stays A8); both ranks must run the same route per layer.
+[[nodiscard]] constexpr Vote agree(Vote a, Vote b, std::uint64_t a_mask, std::uint64_t b_mask, std::uint64_t a_down = 0U,
+                                   std::uint64_t b_down = 0U) noexcept {
+    if (!a.word() || !b.word() || !a_mask || a_mask != b_mask || a_down != b_down || (a_down & ~a_mask) != 0U ||
+        a.threshold != b.threshold)
+        return {};
     return {a.threshold, std::min(a.rows, b.rows), std::min(a.codes, b.codes)};
 }
 

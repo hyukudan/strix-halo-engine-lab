@@ -646,6 +646,9 @@ void refreshed_selector_proofs() {
     // their dedicated native/host gates, without claiming host numerical qualification.
     struct Wiring { const char* id; const char* path; const char* required; };
     constexpr Wiring wiring[] = {
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "md::serve_pfx_default(cli)"},
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "shared.policy.context_rows = long_contexts ? eng.capacity() : 0U"},
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows"},
         {"serve-cycle-pack", "include/strix/session/cycle_pack.hpp", R"("STRIX_SERVE_CYCLE_PACK", lever::Exactness::bitwise, false)"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", "mode == 2 && !g_pipe_n16_pair"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", R"(env_choice("STRIX_MMX_PREFILL_PIPE_N16", 0, {"0", "1", "auto"}))"},

@@ -241,16 +241,45 @@ The layer set therefore depends on the prompt length, and a quality gate
 of this route is scored per prompt-length band. Each run prints one line,
 `ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
 steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..
-a8_layers=.. w4a4_mask=..`, with the device time of the encodes and step
+a8_layers=.. w4a4_mask=.. down_a8_mask=..`, with the device time of the encodes and step
 searches, the admitted pass window and the effective layer set.
 
 `STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38` is an example of an explicit
 quality experiment. The list adds zero-based layers or inclusive ranges to
-the model's A8 exclusions for both projections. Unset or `none` restores
-the model policy. Invalid ranges decline W4A4. The example leaves layers
-4 through 35 eligible before the row threshold. Use the same value on
-both ranks. Each changed layer set needs its own gate v2 and timing
-receipts. W4A4 remains off by default in every tier.
+the model's A8 exclusions. A bare range (or `L-M:all`) covers both
+projections. `L-M:down` keeps only the down projection at A8: the layer
+runs gate/up on the W4A4 body, which writes the SwiGLU rows `h` to the
+raw slots, and the incumbent A8 down (`PrefillMoe::down_from_slots`: the
+a8g32 rows of `h`, then the FAST batch down) turns them into the slot rows
+the combine reads. A whole-layer entry wins over a `:down` entry for the
+same layer. `:gate_up` alone is not a DS41 route and declines W4A4, as do
+invalid ranges. A `:down` word in the model's `[moe.a4_policy]
+a8_layers` takes the same route. Unset or `none` restores the model
+policy. Examples: `1-3,36-38` leaves layers 4 through 35 eligible before
+the row threshold, and `1-3,36-38,4-35:down` keeps their gate/up on W4A4
+with the down at A8. Use the same value on both ranks: the D1 vote
+compares the layer set and the down-only set. Each changed layer set
+needs its own gate v2 and timing receipts. W4A4 remains off by default in
+every tier.
+
+A model policy outside the DS41 binding's class (smoothing on either
+projection, or a rotation or group other than 128 / 32) keeps every layer
+at A8 and records the reason as a decline. It is never silently replaced
+by the plain recipe.
+
+`STRIX_DS41_W4A4_WEIGHT` (default `policy`) selects the weight image rule of
+those layers. `policy` keeps the model's `[moe.a4_policy]` rule (`mse_clip`).
+`mse_s16` takes the 16-level rule of `src/core/iu4a4_rot.hpp` (contract
+`dense-iu4a4-rot-v3`). Weight codes use the whole signed nibble `[-8, 7]`,
+and each block's step carries the sign that puts level -8 on either tail.
+Per clip ratio the search tries the `mse_clip` step and both signed `amax / 8`
+steps, so no block error exceeds the `mse_clip` image's. Only the step search
+and the code clamp of the encode change. The kernels, the integer bounds
+(`|code product| <= 56`) and the activation side stay the same. On Gaussian
+(rotated) blocks the weight error is 16 % lower in squared terms. The rule is
+read once per process, and two ranks vote it with the D1 fingerprint. The
+summary line names it (`weight=`). It changes bits and needs its own gate v2
+receipt.
 
 `STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
 every prompt) keeps the codes of the first W4A4 layers of a run resident

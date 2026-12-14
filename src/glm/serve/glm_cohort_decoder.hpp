@@ -19,8 +19,11 @@
 //  - propose_slot = the lane's MTP drafter chain (SlotSpec seeded by the prefill bootstrap or the last catch-up),
 //    extended by spec_draft up to the room the decoder asks for; propose_slot_local names the asks the resident chain
 //    already covers (a rank 0 query, no message).
-//  - prefill_slot_first = Engine::prefill / prefill_mtp in the lead's chunks (cut points at multiples of the chunk from
-//    position 0, `last` on the prompt's final chunk), returning the greedy id of the prompt's last row.
+//  - prefill_slot_first = Engine::prefill / prefill_mtp, returning the greedy id of the prompt's last row. The geometry
+//    is the shared solo-prefill policy (strix/serve/solo_prefill.hpp): a prompt opened by a call holding all its rows
+//    (no other lane decoding) runs as ONE engine call, which the engine cuts into its max-rows calls as the rank CLI
+//    does (so the FAST admission sees the CLI regime); a prompt opened beside decoding lanes runs in the lead's chunks
+//    (cut points at multiples of the chunk from position 0, `last` on the prompt's final chunk) to its end.
 // Every engine call is collective on the pair (both ranks make it; ids are merged): rank 1 runs the same adapter behind
 // follow_cohort with ReplicaOptions{local_ops = true (commit and release are bookkeeping; their engine work rides in
 // the next call), collective_reads = true (propose runs drafter forwards)}.
@@ -38,6 +41,7 @@
 #include "strix/serve/round_mtp.hpp"
 #include "strix/serve/speculative_lookahead.hpp"
 #include "strix/serve/prompt_piece.hpp"
+#include "strix/serve/solo_prefill.hpp"
 #include "strix/serve/row_budget.hpp"
 
 #include "glm_serve_control.hpp"
@@ -76,6 +80,9 @@ struct CohortDecoderConfig {
     bool mtp = false;                 // prompts prefilled with the MTP bootstrap (drafter chain seeded)
     std::uint32_t kmax = 0;           // drafts of one window (the CLI kmax); 0 = one row per lane, plain steps only
     std::uint32_t prefill_chunk = 0;  // rows of one prefill call (the lead's chunk); 0 = the whole piece in one call
+    // Solo-prefill parity (serve::SoloPrefill::whole_when_solo, STRIX_SERVE_SOLO_WHOLE_PROMPT): a prompt read while no
+    // other lane decodes runs in the CLI geometry; prefill_chunk then bounds only prompts read beside decoding lanes.
+    bool solo_whole_prompt = true;
     bool batch_mtp = false;          // run the catch-up and each proposal depth on packed slots
     bool sparse_drafts = false;       // allow ragged draft rows after every lane has its anchor
     bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
@@ -121,6 +128,8 @@ public:
         if (cfg_.kmax != 0U && !cfg_.mtp) throw std::invalid_argument("GLM cohort decoder: drafts need the MTP drafter");
         pos_.assign(cfg_.slots, 0U);
         prefill_wmma_.assign(cfg_.slots, false);
+        regime_.assign(cfg_.slots, ::strix::serve::PrefillRegime::interleaved);
+        regime_open_.assign(cfg_.slots, true);
         if (cfg_.sampled_windows && (!kOpsScores || !cfg_.mtp))
             throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
         if constexpr (kOpsDraftContext) {
@@ -188,6 +197,7 @@ public:
             ops_.restore_state(slot, image->bytes, rows);
             pos_[slot] = rows;
             prefill_wmma_[slot] = false;  // restored prompt suffixes keep their incumbent arithmetic
+            regime_open_[slot] = true;    // the suffix's first call decides its geometry
             return true;
         }
         return false;
@@ -206,16 +216,20 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("GLM cohort decoder: prompt exceeds the slot capacity");
         const std::uint64_t total = prompt_rows_ != 0U ? prompt_rows_ : end;
         if (end > total) throw std::logic_error("GLM cohort decoder: prompt piece past the prompt");
-        if (first) prefill_wmma_[slot] = select_wmma(total, prompt_positions_, kPromptPrefillLanes);
+        if (first) regime_open_[slot] = true;
+        if (regime_open_[slot]) {
+            // The call that opens the prompt (or a restored suffix) holds every row only while no other lane decodes.
+            regime_[slot] = solo_.regime(tokens.size(), total - pos_[slot]);
+            regime_open_[slot] = false;
+        }
+        if (first)
+            prefill_wmma_[slot] = select_wmma(total, prompt_positions_, kPromptPrefillLanes,
+                                              solo_.admission_rows(regime_[slot]));
         const pf::wmma_x::ProfileScope arithmetic(prefill_wmma_[slot]);
         std::uint32_t next = 0;
         std::size_t at = 0;
         while (at < tokens.size()) {
-            std::size_t n = tokens.size() - at;
-            if (cfg_.prefill_chunk != 0U) {
-                const auto into = static_cast<std::size_t>(pos_[slot] % cfg_.prefill_chunk);
-                n = std::min<std::size_t>(n, cfg_.prefill_chunk - into);
-            }
+            const auto n = static_cast<std::size_t>(solo_.call_rows(regime_[slot], pos_[slot], tokens.size() - at));
             const auto chunk = tokens.subspan(at, n);
             const bool last = pos_[slot] + n == total;
             if constexpr (requires { ops_.cohort_prefill(slot, chunk, pos_[slot], last, cfg_.mtp); })
@@ -255,7 +269,7 @@ public:
             const auto width = static_cast<unsigned>(slots.size());
             unsigned selected = 0;
             for (const auto prompt : prompts)
-                if (select_wmma(prompt.size(), 0U, width)) ++selected;
+                if (select_wmma(prompt.size(), 0U, width, 0U)) ++selected;  // a member is one whole-prompt call
             if (selected != 0U && selected != width) {
                 for (std::size_t i = 0; i < slots.size(); ++i) {
                     set_prompt_scope({prompts[i].size(), 0U});
@@ -268,6 +282,8 @@ public:
                 ops_.reset(slot);
                 pos_[slot] = 0U;
                 prefill_wmma_[slot] = selected != 0U;
+                regime_[slot] = ::strix::serve::PrefillRegime::solo;  // one whole-prompt call per member
+                regime_open_[slot] = false;
             }
             const pf::wmma_x::ProfileScope arithmetic(selected != 0U);
             ops_.prefill_mtp_group(slots, prompts, firsts);
@@ -300,12 +316,16 @@ public:
         return 0U;
     }
 
-    // The lead's cut points: multiples of the chunk (from position 0), and one call reads at most one chunk.
-    [[nodiscard]] PromptPieceRule prefill_piece_rule() const {
-        return PromptPieceRule{cfg_.prefill_chunk, 0U};
-    }
-    [[nodiscard]] std::uint64_t prefill_call_chunk_rows(std::uint64_t rows) const {
-        return cfg_.prefill_chunk != 0U ? std::min<std::uint64_t>(rows, cfg_.prefill_chunk) : rows;
+    // Cut points (serve::SoloPrefill): with the solo regime bound, one call is one chunk and pieces beside decoding
+    // lanes land on chunk multiples; otherwise the lead's cut points, multiples of the chunk (from position 0), and
+    // one call reads at most one chunk.
+    [[nodiscard]] PromptPieceRule prefill_piece_rule() const { return solo_.piece_rule(); }
+    [[nodiscard]] std::uint64_t prefill_call_chunk_rows(std::uint64_t rows) const { return solo_.call_chunk(rows); }
+    [[nodiscard]] const ::strix::serve::SoloPrefill& solo_prefill() const noexcept { return solo_; }
+    // The geometry the slot's current prompt runs in (decided by its opening call).
+    [[nodiscard]] ::strix::serve::PrefillRegime prefill_regime(std::uint32_t slot) const {
+        check_slot(slot);
+        return regime_[slot];
     }
 
     void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward)
@@ -748,13 +768,16 @@ private:
         { v.prefill_group_supported() } -> std::convertible_to<bool>;
         { v.prefill_group_rows() } -> std::convertible_to<std::uint64_t>;
     };
-    [[nodiscard]] bool select_wmma(std::uint64_t total, std::uint64_t positions, unsigned lanes) const {
-        if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, lanes, cfg_.prefill_chunk); }) {
+    // `rows`: the call rows the prompt runs in (serve::SoloPrefill::admission_rows; 0 = the CLI's whole-prompt calls).
+    [[nodiscard]] bool select_wmma(std::uint64_t total, std::uint64_t positions, unsigned lanes, unsigned rows) const {
+        if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, lanes, rows); }) {
             const auto generated = static_cast<unsigned>(std::min<std::uint64_t>(
                 positions > total ? positions - total : 0U, UINT32_MAX));
-            return ops_.select_turbo_prefill(total, generated, true, lanes, cfg_.prefill_chunk);
+            return ops_.select_turbo_prefill(total, generated, true, lanes, rows);
+        } else {
+            (void)total, (void)positions, (void)lanes, (void)rows;
+            return false;
         }
-        return false;
     }
     [[nodiscard]] bool group_ready() const {
         if constexpr (kOpsGroups) return cfg_.mtp && ops_.prefill_group_supported();
@@ -796,6 +819,9 @@ private:
     std::uint64_t prompt_rows_ = 0;
     std::uint64_t prompt_positions_ = 0;
     std::vector<bool> prefill_wmma_;
+    ::strix::serve::SoloPrefill solo_{cfg_.prefill_chunk, cfg_.capacity, cfg_.solo_whole_prompt};
+    std::vector<::strix::serve::PrefillRegime> regime_;  // per slot: the geometry of its current prompt
+    std::vector<bool> regime_open_;                       // per slot: the next prefill call decides regime_
     std::vector<std::size_t> order_, lane_order_;
     std::vector<WireRow> rows_;
     std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, pass_slots_;
@@ -824,8 +850,10 @@ private:
     config.bind_verify_live_lanes = c.draft_context.rows_per_slot != 0U;
     config.max_draft = c.kmax;
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
-    config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
+    // Solo prompts in the CLI geometry (the whole slot per slice), pieces of the lead's chunk beside decoding lanes;
+    // STRIX_SERVE_SOLO_WHOLE_PROMPT=0 (solo_whole_prompt false): one lead chunk per slice, as before.
+    ::strix::serve::bind_solo_prefill(config, {c.prefill_chunk, c.capacity, c.solo_whole_prompt});
     // The backend offers groups only for the bitwise-eligible chunked MTP bootstrap.
     config.prompt_group.short_rows = kGroupShortRows;
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {

@@ -2713,24 +2713,29 @@ struct RowsStepFixture {
     HipElementwiseLauncherConfig elementwise{2560U, 4U, HipActivationStorage::bf16, {}};
     std::vector<unsigned char> seed;
     const std::uint32_t rows;
-    explicit RowsStepFixture(std::uint32_t row_count, std::uint32_t router_type = 0U) : rows(row_count) {
+    explicit RowsStepFixture(std::uint32_t row_count, std::uint32_t router_type = 0U, moe::Expansion expansion = {})
+        : model(expansion.active() ? ModelContract::qwen4_35b_a3b() : ModelContract::qwen38_flash_next()), rows(row_count) {
         ExecutionBufferRequest request; request.parallel_moe_router = true;
+        request.moe_expansion = expansion;
+        request.moe_route_validation = expansion.active();
         serial = build_serial_execution_arena_plan(model, request, execution, io, 256U);
-        window = build_known_window_arena(serial, 256U, rows);
+        window = rows > 8U ? build_known_prefill_arena(serial, 256U, rows) : build_known_window_arena(serial, 256U, rows);
         scratch = owner.allocate(window.physical.total_bytes);
         memory = {0x4b4e4f574e523301ULL + rows, scratch.address, scratch.bytes, 31U};
         manifest.architecture = "qwen4_exp";
         const auto route = step(SerialOp::moe_route, 0U);
         ManifestTensor tensor;
         tensor.name = "blk.0.ffn_gate_inp.weight"; tensor.role = TensorRole::moe_router; tensor.layer = 0U;
-        tensor.ggml_type = router_type; tensor.dimensions = {2560U, 512U};
+        const auto hidden = static_cast<std::uint32_t>(model.hidden_size);
+        const auto experts = static_cast<std::uint32_t>(model.num_experts);
+        tensor.ggml_type = router_type; tensor.dimensions = {hidden, experts};
         std::vector<unsigned char> bytes;
-        if (router_type == 8U) bytes = q8(2560U, 512U, 9U);
+        if (router_type == 8U) bytes = q8(hidden, experts, 9U);
         else {
             // Experts 7/300 and 11/12 are identical: exact logit ties exercise index order.
-            std::vector<float> values(2560U * 512U);
+            std::vector<float> values(hidden * experts);
             for (std::size_t i = 0; i < values.size(); ++i) {
-                const auto expert = i / 2560U, feature = i % 2560U;
+                const auto expert = i / hidden, feature = i % hidden;
                 const auto source = expert == 300U ? 7U : expert == 12U ? 11U : expert;
                 values[i] = 0.0007F * static_cast<float>(static_cast<int>((feature * 13U + source * 29U) % 61U) - 30) *
                     (1.0F + 0.01F * static_cast<float>(source % 17U));
@@ -2762,7 +2767,7 @@ struct RowsStepFixture {
         for (std::size_t i = 0; i + 1U < seed.size(); i += 2U) {
             state = state * 1664525U + 1013904223U;
             auto value = bf16(static_cast<float>(static_cast<int>(state >> 20U) - 2048) * 0.00061F);
-            if (i % 4093U == 0U) value = edge[(i / 4093U) % edge.size()];
+            if (!expansion.active() && i % 4093U == 0U) value = edge[(i / 4093U) % edge.size()];
             std::memcpy(seed.data() + i, &value, sizeof(value));
         }
     }
@@ -2795,7 +2800,9 @@ struct RowsStepFixture {
 };
 HipMoeRouteLauncherConfig router_config(const RowsStepFixture& f, bool staged, bool ranked, bool wave) {
     HipMoeRouteLauncherConfig config;
-    config.hidden_size = 2560U; config.expert_count = 512U; config.top_k = 10U;
+    config.hidden_size = static_cast<std::uint32_t>(f.model.hidden_size);
+    config.expert_count = static_cast<std::uint32_t>(f.model.num_experts);
+    config.top_k = static_cast<std::uint32_t>(f.model.num_experts_per_token);
     config.normalize_selected = f.model.norm_topk_probability; config.parallel_projection = true;
     config.staged_logits = staged; config.ranked_topk = ranked; config.wave_topk = wave;
     if (wave) config.wave_manifest_admission = f.admission;
@@ -2829,6 +2836,44 @@ template <class Preflight> void rows_rejections(RowsStepFixture& f, const std::v
     bad([](auto& c) { c.back().arena = c.front().arena; }); // cross-row output alias
     bad([](auto& c) { c.back().kernel_id = "hip.other"; });
     static_cast<void>(f);
+}
+void expanded_router_rows() {
+    for (const auto k : {10U, 12U, 16U}) for (const auto rows : {2U, 4U, 8U, 16U, 40U}) {
+        const auto plan = moe::resolve_expansion(8U, k, 256U, moe::NormScale::eq4);
+        RowsStepFixture f(rows, 0U, plan);
+        for (const auto mode : {0U, 1U, 2U}) {
+            if (mode && rows > 8U) continue;
+            auto config = router_config(f, false, mode == 1U, mode == 0U);
+            config.top_k = k;
+            config.expansion = plan;
+            ExecutionBindingRequest request;
+            request.parallel_moe_router = true;
+            request.wave_moe_router_topk = config.wave_topk;
+            request.ranked_moe_router_topk = config.ranked_topk;
+            request.moe_expansion = plan;
+            kernels::KernelRegistry registry;
+            register_hip_moe_route_kernel_variant(f.model, request, config, registry);
+            const auto launcher = make_hip_moe_route_launcher(registry.variants().front().id, &config);
+            const auto contexts = f.contexts(f.step(SerialOp::moe_route, 0U), launcher.key);
+            const auto one = [&](const ExecutionDispatchContext& c) { launcher.function(c, launcher.user_data); };
+            rows_equal_serial(f, contexts, one, [&](std::span<const ExecutionDispatchContext> c) {
+                if (rows > 8U) moe_route_known_prefill_rows_launch(c, config);
+                else moe_route_known_window_rows_launch(c, config);
+            }, "expanded router logits, ordered weights, IDs and validation status");
+            if (rows <= 8U) {
+                auto other = config;
+                other.expansion.scale = moe::NormScale::none;
+                invalid([&] { moe_route_known_window_rows_preflight(contexts, other); });
+            } else {
+                // Narrow and wide HTTP cohorts, each segment with independent row storage.
+                rows_equal_serial(f, contexts, one, [&](std::span<const ExecutionDispatchContext> c) {
+                    std::vector<std::span<const ExecutionDispatchContext>> segments;
+                    for (std::size_t r = 0; r < c.size(); r += 8U) segments.push_back(c.subspan(r, 8U));
+                    moe_route_known_window_cohort_launch(segments, config);
+                }, "expanded HTTP cohort router");
+            }
+        }
+    }
 }
 void router_rows_family() {
     for (const auto type : {0U, 30U, 8U}) for (const auto rows : {2U, 4U, 8U}) {
@@ -3387,6 +3432,7 @@ int main(int argc, char** argv) try {
         std::cout << "known-window all-Q8 GDN prefill rows/tiles bit-exact vs R2 pairs\n";
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--router-expanded") { expanded_router_rows(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--router-bf16") { router_bf16_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--router-cohort") { router_cohort_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-lifecycle") { qsa_pool_idle_owner(); return 0; }
@@ -3409,14 +3455,15 @@ int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
         // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512;
         // argv[3] grouped chunk rows, default 0 = the prompt step's cap; argv[4] grouped form: 0 wave, 1 tile trait,
-        // default both).
+        // default both; argv[5] target top-k, default 8).
         const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
         const auto chunk = argc > 3 ? static_cast<std::uint32_t>(std::atoi(argv[3])) : 0U;
         const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+        const auto top_k = argc > 5 ? static_cast<std::uint32_t>(std::atoi(argv[5])) : 8U;
         for (const int tile : {0, 1}) {
             if (only >= 0 && tile != only) continue;
             for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
-                const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk, tile);
+                const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk, tile, top_k);
                 std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << " form "
                           << (tile ? "tile" : "wave") << ": " << r[1] << " of " << r[0] << " differ, serial " << r[2]
                           << " ms, grouped " << r[3] << " ms\n";
