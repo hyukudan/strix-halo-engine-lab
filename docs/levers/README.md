@@ -1777,7 +1777,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPERSIST_QSA_TAIL` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_QPF2K_COMPACT_IMAGES` | text | site | unclassified | `docs/engine/prefill/compact-stage-images.md` |
 | `STRIX_QPF2K_COMPACT_INPUTS` | text | site | profile | `docs/engine/prefill/compact-stage-images.md` |
-| `STRIX_QPF2K_DEFAULTS` | flag | on | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
+| `STRIX_QPF2K_DEFAULTS` | flag | on | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
 | `STRIX_QPF2K_DENSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_DENSE_INLINE` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_DENSE_LEAN_SITES` | integer | site | unclassified | `docs/optimizations.md` |
@@ -1819,7 +1819,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_OUT16_VEC8` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_HC_OUTPUT3` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUTPUT3_BAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
+| `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | exact | `docs/engine/prefill/hc-normalized-recompute.md` |
 | `STRIX_QPF2K_HC_RECOMPUTE_NORM` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_UPCOPY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_HC_UPCOPY_BASE` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1946,7 +1946,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_WIDE_RULE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_WINDOW_ROWS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QSA_ATTEND_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_QSA_ATTEND_KV_TILED` | flag | off | exact | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
+| `STRIX_QSA_ATTEND_KV_TILED` | flag | on | exact | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_QSA_ATTEND_SHARED_SOFTMAX` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_COHORT_POOL` | flag | on | unclassified | **UNDOCUMENTED** |

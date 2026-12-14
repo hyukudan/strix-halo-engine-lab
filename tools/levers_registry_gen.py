@@ -47,6 +47,9 @@ SITE_TIERS = {
     # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
     # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
     "STRIX_GDN_Q8_GATES_GROUPED": "exact",
+    # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
+    # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
+    "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
