@@ -1120,6 +1120,7 @@
 {"STRIX_MMX_MOE_W", "text", "site", "unclassified", ""},
 {"STRIX_MMX_MOE_WIDE", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_MMX_PF_IU4", "text", "site", "unclassified", "docs/minimax-grouped-prefill.md"},
+{"STRIX_MMX_PF_LDS_INPUT", "choice", "site", "exact", "docs/optimizations.json"},
 {"STRIX_MMX_PF_ORDER", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_MMX_PF_PLAN", "text", "site", "unclassified", ""},
 {"STRIX_MMX_PREFILL_CORE8", "text", "site", "unclassified", "docs/minimax-prefill-core8.md"},

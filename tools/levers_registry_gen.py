@@ -86,6 +86,9 @@ SITE_TIERS = {
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/optimizations.md#mm-pf-lds-input: the MT8 PIPE A rows staged once per CTA in LDS; same fragments, K chains
+    # and stores (tests/moe_pipe_input_stage_tests.cpp; incumbent kernels ISA-identical). Opt-in, default 0.
+    "STRIX_MMX_PF_LDS_INPUT": "exact",
     # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
     "STRIX_INTEL_REFERENCE_BATCH": "exact",
     "STRIX_INTEL_REFERENCE_REUSE": "exact",

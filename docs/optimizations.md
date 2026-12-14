@@ -3900,6 +3900,42 @@ LDS stage, one barrier per k tile. Rows beyond the last full band keep the PIPE 
 - **Measured gain:** None that clears noise, so it stays opt-in. Kernel bench at T4096 (band vs PIPE, interleaved): band 4 q -0.9 %, o -3.9 %, q+k+v -1.3 %, k+v +5.7 %; band 8 is slower (+2.3 to +13.6 %). TP2 32K TTFT, band 4 vs PIPE: -1.05 % (band first) and -0.57 % (PIPE first), mean -0.8 %, below the ±3 % single-run spread; band 8 +0.6 % (one pair). Default flip needs more pairs.
 - **Implementation / evidence:** [kernel](../src/moe_core/grouped_core.hpp), [dispatch](../src/minimax/moe/mmx_prefill.hip), [bench tests](../tests/hip_mmx_moe_bench.hip)
 
+<a id="mm-pf-lds-input"></a>
+
+### Prefill MT8 PIPE input rows staged in LDS (opt-in)
+
+**Engine:** `minimax`. **Control:** `STRIX_MMX_PF_LDS_INPUT`. **Default:** 0 (off).
+
+The four waves of an MT8 PIPE CTA cover different output columns of the same 128 rows, so without the stage each
+wave loads the same eight A row tiles of every K step from global memory. With the switch on, the CTA loads them once:
+each of the 128 threads loads one 32-byte row of the next K step and stores it into an 8 KiB LDS double buffer; the
+waves read their fragments from LDS (bank 0 before the weight decode, bank 1 after bank 0's WMMAs). There is one
+LDS-only barrier per K step, so global prefetches stay in flight across it. The two 16-byte halves of a row are kept in
+two planes, so every LDS access of a wave touches consecutive 16-byte slots (no bank conflicts; lanes 16-31 read the
+same slots as lanes 0-15). Applies to the unpaired CTAs of `dq_pipe_pair_kernel` and `dq_pipe_kernel` (device plan)
+and to `dense_pipe_fused_kernel<8>`. The paired bands, N16, the PIPE_TAIL instantiations and the host-plan kernels keep
+the global loads.
+
+- **Preconditions:** v4 prefill core with PIPE (the default) and the device plan; values 0 or 1; restart both ranks.
+- **Resources (gfx1151):** LDS 8 KiB per CTA (the pair kernel's exchange grows from 4 to 8 KiB and also holds the
+  stage; the dense kernel reuses its 8 KiB drain). VGPRs with clang 23: pair kernel 233 (incumbent 239-247), unpaired
+  kernel 224 (239-247), dense kernel 213-221 (239-247); no scratch and no spills, occupancy 6 (Packed dense: 7). The CI
+  image's ROCm 7.2.4 compiler builds the staged dense kernel without scratch (212-229 VGPRs). There, the staged pair and
+  unpaired kernels keep the incumbent's spill (48 B / 28 spills; 60 B / 30 spills against the incumbent's 56 B / 31). Their
+  allowance lines carry these values. A staged kernel that needs scratch is declined at its first launch
+  (`strix-decline/v1`, origin backend), and the incumbent kernel runs.
+- **Exactness evidence:** Pure data movement: same fragments, WMMA chain and stores. Host test
+  `strix-moe-pipe-input-stage-tests` checks that the copy covers every byte once and that fragments equal the global
+  loads byte for byte. It also checks that the schedule never reads a buffer in the barrier phase that writes it, and
+  that the LDS accesses are free of bank conflicts (a row-major negative control is caught). With the switch off, the
+  kernels are ISA-identical per function to the incumbent build. Native device-bench arms (`test_prefill_device` `*.lds`,
+  `test_prefill_dense` `lds`) and the MiniMax 8K/32K token identities are pending a device run.
+- **Off switch:** `STRIX_MMX_PF_LDS_INPUT=0` (default)
+- **Measured gain:** Pending a device receipt.
+- **Implementation / evidence:** [stage map](../src/moe_core/pipe_input_stage.hpp), [kernel](../src/moe_core/grouped_core.hpp),
+  [dispatch](../src/minimax/moe/mmx_prefill.hip), [host test](../tests/moe_pipe_input_stage_tests.cpp),
+  [bench tests](../tests/hip_mmx_moe_bench.hip)
+
 <a id="core-iu4-wscale-defer"></a>
 
 ### IU4 tiled core: weight scale converted at the LDS store

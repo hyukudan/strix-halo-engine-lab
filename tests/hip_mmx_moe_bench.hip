@@ -1511,10 +1511,13 @@ struct Bench {
     // MT8 kernel switches; routes in the router layout with each row's slots rotated (the planner sorts them); an
     // invalid row (repeated id) is reported by prefill_moe_device_check.
     void test_prefill_device() {
-        struct Arm { const char* name; int pipe, pair, core8, tails, n16 = -1; };
+        // lds: STRIX_MMX_PF_LDS_INPUT arms (MT8 A rows staged in LDS by the unpaired PIPE CTAs).
+        struct Arm { const char* name; int pipe, pair, core8, tails, n16 = -1, lds = -1; };
         const Arm arms[] = {{"default", -1, -1, -1, -1}, {"pipe0", 0, -1, 0, -1}, {"core8.1", 0, -1, 1, -1}, {"core8.2", 0, -1, 2, -1},
                             {"pipe.pair", 1, 1, 0, -1}, {"pipe2.pair", 2, 1, 0, -1}, {"pipe2", 2, 0, 0, -1}, {"tails0", -1, -1, -1, 0},
-                            {"pipe.n16", 1, -1, 0, -1, 1}, {"pipe2.n16", 2, -1, 0, -1, 1}};
+                            {"pipe.n16", 1, -1, 0, -1, 1}, {"pipe2.n16", 2, -1, 0, -1, 1},
+                            {"default.lds", -1, -1, -1, -1, -1, 1}, {"pipe.lds", 1, 0, 0, -1, 0, 1}, {"pipe.pair.lds", 1, 1, 0, -1, 0, 1},
+                            {"pipe2.lds", 2, 0, 0, -1, 0, 1}, {"pipe2.pair.lds", 2, 1, 0, -1, 0, 1}};
         opt::ExpertSlices* ex_d = nullptr;
         for (unsigned T : {5U, 16U, 100U, 333U, 2048U, 4096U}) {
             Prefill q = make_prefill(T);
@@ -1544,6 +1547,7 @@ struct Bench {
                 if (arm.pipe >= 0) opt::set_prefill_pipe(arm.pipe);
                 if (arm.pair >= 0) opt::set_prefill_pipe_pair(arm.pair);
                 if (arm.n16 >= 0) opt::set_prefill_pipe_n16(arm.n16);
+                if (arm.lds >= 0) opt::set_prefill_lds_input(arm.lds);
                 if (arm.core8 >= 0) opt::set_prefill_core8(arm.core8);
                 if (arm.tails >= 0) opt::set_prefill_tail_stream(arm.tails);
                 check(opt::prefill_moe_device_plan(T), "device plan selected");
@@ -1555,6 +1559,7 @@ struct Bench {
                 opt::set_prefill_pipe(-1);
                 opt::set_prefill_pipe_pair(-1);
                 opt::set_prefill_pipe_n16(-1);
+                opt::set_prefill_lds_input(-1);
                 opt::set_prefill_core8(-1);
                 opt::set_prefill_tail_stream(-1);
                 std::size_t at = 0;
@@ -2444,16 +2449,83 @@ struct Bench {
     // M4 auto-select receipt: whole MoE call, production PIPE (A) vs paired bands (B), 10 A B B A blocks per T, real
     // routes. Per block delta = mean(B) / mean(A) - 1; mean and a normal 95 % interval over the blocks.
     // Cells "n16abba T": production (A, pairs auto) vs the N16 PIPE on every MT8 call (B), same receipt.
+    // Cells "ldsabba T": the production device-plan call (the engine's route) without (A) and with (B) the MT8 PIPE input
+    // rows staged in LDS (STRIX_MMX_PF_LDS_INPUT), same receipt; the device-plan output of both arms must be bitwise equal.
     void bench_pair_abba() {
         bench_moe_abba("pairabba", "pair", {1024U, 2048U, 4096U}, [](int on) { opt::set_prefill_pipe_pair(on); });
         bench_moe_abba("n16abba", "n16", {512U, 1024U, 1536U, 2048U, 4096U, 8192U}, [](int on) { opt::set_prefill_pipe_n16(on); });
+        bench_moe_abba<true>("ldsabba", "lds", {1024U, 2048U, 4096U, 8192U}, [](int on) { opt::set_prefill_lds_input(on); });
     }
-    template <class Set> void bench_moe_abba(const char* prefix, const char* label, std::initializer_list<unsigned> ts, Set set) {
-        struct Restore { ~Restore() { opt::set_prefill_pipe_pair(-1); opt::set_prefill_pipe_n16(-1); opt::set_prefill_mtfit(-1); } } restore;
+    // The device-plan view of q (test_prefill_device's setup without the slot rotation) for the Device ABBA arms.
+    struct DeviceRun {
+        opt::ExpertSlices* ex = nullptr;
+        std::uint32_t* routes = nullptr;
+        void* ws = nullptr;
+        std::size_t bytes = 0;
+        float* out = nullptr;
+        opt::PrefillMoeDeviceView view{};
+    };
+    DeviceRun make_device_run(const Prefill& q) {
+        DeviceRun r;
+        const unsigned T = q.T;
+        r.ex = dalloc<opt::ExpertSlices>(opt::kExperts);
+        hip_ok(hipMemcpy(r.ex, q.ex.data(), opt::kExperts * sizeof(opt::ExpertSlices), hipMemcpyHostToDevice), "experts");
+        std::vector<std::uint32_t> routes(std::size_t{T} * 8);
+        for (std::size_t i = 0; i < std::size_t{T} * 4; ++i) {
+            routes[i] = q.ids[i];
+            std::memcpy(&routes[std::size_t{T} * 4 + i], &q.w4[i], 4);
+        }
+        r.routes = dalloc<std::uint32_t>(routes.size());
+        hip_ok(hipMemcpy(r.routes, routes.data(), routes.size() * 4, hipMemcpyHostToDevice), "routes");
+        r.bytes = std::max(q.ws_bytes, opt::prefill_moe_workspace_bound(T));
+        hip_ok(hipMalloc(&r.ws, r.bytes), "device plan ws");
+        r.out = dalloc<float>(std::size_t{T} * H);
+        r.view.rows = T;
+        r.view.y = q.yy;
+        r.view.routes = r.routes;
+        r.view.experts = r.ex;
+        r.view.shared = L.shared;
+        r.view.out = r.out;
+        return r;
+    }
+    void free_device_run(DeviceRun& r) {
+        for (void* p : {static_cast<void*>(r.ex), static_cast<void*>(r.routes), r.ws, static_cast<void*>(r.out)})
+            hip_ok(hipFree(p), "free");
+        r = DeviceRun{};
+    }
+    // Device: time the device-plan call (enqueue_prefill_moe_device) instead of the host plan, and require the two arms'
+    // outputs to be bitwise equal.
+    template <bool Device = false, class Set>
+    void bench_moe_abba(const char* prefix, const char* label, std::initializer_list<unsigned> ts, Set set) {
+        struct Restore {
+            ~Restore() {
+                opt::set_prefill_pipe_pair(-1);
+                opt::set_prefill_pipe_n16(-1);
+                opt::set_prefill_lds_input(-1);
+                opt::set_prefill_mtfit(-1);
+            }
+        } restore;
         for (unsigned T : ts) {
             const std::string cell = std::string(prefix) + " T" + std::to_string(T);
             if (!wanted(cell)) continue;
             Prefill q = make_prefill_expert_assignments(T);
+            DeviceRun dev;
+            if constexpr (Device) {
+                dev = make_device_run(q);
+                std::vector<float> out[2];
+                for (int on = 0; on < 2; ++on) {
+                    set(on);
+                    hip_ok(hipMemsetAsync(dev.out, 0xff, std::size_t{T} * H * 4, nullptr), "poison");
+                    opt::enqueue_prefill_moe_device(dev.view, dev.ws, dev.bytes, nullptr);
+                    hip_ok(hipDeviceSynchronize(), "abba device identity");
+                    opt::prefill_moe_device_check();
+                    out[on] = d2h(dev.out, std::size_t{T} * H);
+                }
+                std::size_t at = 0;
+                const bool same = same_bits(out[0], out[1], &at);
+                check(same, cell + ": arms differ at " + std::to_string(at));
+                std::printf("%s: device-plan output A == B(%s): %s\n", cell.c_str(), label, same ? "bitwise" : "DIFF");
+            }
             hipEvent_t e0, e1;
             hip_ok(hipEventCreate(&e0), "abba event");
             hip_ok(hipEventCreate(&e1), "abba event");
@@ -2462,7 +2534,10 @@ struct Bench {
                 set(on);
                 hip_ok(hipDeviceSynchronize(), "abba idle");
                 hip_ok(hipEventRecord(e0, nullptr), "abba e0");
-                for (int i = 0; i < 4; ++i) prefill_B(q);
+                for (int i = 0; i < 4; ++i) {
+                    if constexpr (Device) opt::enqueue_prefill_moe_device(dev.view, dev.ws, dev.bytes, nullptr);
+                    else prefill_B(q);
+                }
                 hip_ok(hipEventRecord(e1, nullptr), "abba e1");
                 hip_ok(hipEventSynchronize(e1), "abba e1 sync");
                 float ms = 0;
@@ -2489,6 +2564,7 @@ struct Bench {
             std::fflush(stdout);
             (void)hipEventDestroy(e0);
             (void)hipEventDestroy(e1);
+            if constexpr (Device) free_device_run(dev);
             free_prefill(q);
         }
     }
@@ -2789,15 +2865,17 @@ struct Bench {
             check(refused && !opt::prefill_dense_supported(w), "dense_v4 refuses 7-bit weights");
             std::printf("dense_v4 7-bit descriptor: %s\n", refused ? "refused" : "ACCEPTED");
         }
-        // band 0 = MT8 PIPE CTAs; 4 / 8 = tall bands (full bands + PIPE tiles + tail at 1700 rows).
-        struct RestoreBand { ~RestoreBand() { opt::set_prefill_dense_band(-1); } } restore_band;
-        for (int band : {0, 4, 8})
+        // band 0 = MT8 PIPE CTAs; 4 / 8 = tall bands (full bands + PIPE tiles + tail at 1700 rows); 1 = band 0 with
+        // STRIX_MMX_PF_LDS_INPUT (dense_pipe_fused_kernel<8> stages its A rows in the drain LDS).
+        struct RestoreBand { ~RestoreBand() { opt::set_prefill_dense_band(-1); opt::set_prefill_lds_input(-1); } } restore_band;
+        for (int band : {0, 4, 8, 1})
         // 1023: 7 full tiles in the PIPE epilogue + a 127-row MT8-class remainder on partials and dense_finish_kernel.
         // Under the PIPE tail (STRIX_MMX_PREFILL_PIPE_TAIL=1, K split 1) the MT 1..7 remainders take the fused epilogue
         // too: 9 / 17 / 100 alone (no full tile), 129 (MT1), 1135 (8 tiles + 111 rows, MT7), 1700 (MT3).
         for (unsigned T : {9U, 17U, 100U, 129U, 1023U, 1024U, 1135U, 1700U, 4096U}) {
-            if (band != 0 && T < 1024U) continue;
-            opt::set_prefill_dense_band(band);
+            if (band > 1 && T < 1024U) continue;
+            opt::set_prefill_dense_band(band == 1 ? 0 : band);
+            opt::set_prefill_lds_input(band == 1 ? 1 : 0);
             for (const auto& g : dense_v4_groups()) {
                 const unsigned K = g[0]->input;
                 std::vector<float> hin(std::size_t{T} * K);
@@ -2836,7 +2914,7 @@ struct Bench {
                     detail += " " + g[i]->name + (same ? " bitwise" : " DIFF " + std::to_string(diff) + "/" + std::to_string(a.size()));
                 }
                 const std::string cell = "dense_v4 " + group_name(g) + " T" + std::to_string(T) +
-                                         (band != 0 ? " band" + std::to_string(band) : std::string());
+                                         (band > 1 ? " band" + std::to_string(band) : band == 1 ? std::string(" lds") : std::string());
                 check(all, cell + " differs:" + detail);
                 if (g[0]->name == "q" && g[0]->output % 128U == 0U) {
                     // the q image (MSA FAST flash query_op): dense finish image + lo == the flash prologue on the FP32 q

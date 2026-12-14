@@ -33,10 +33,14 @@ template <class Types> struct GroupedF16Fragments;
 // PipeTail: partial row blocks of the pipelined MT8 item run on item_pipe with a row guard on the store instead of
 // the scalar core (same fragments, K-ascending chains, split ranges and stores: bitwise). The decode form stays the
 // engine's Traits::Decode<Bits>::kPacked. Needs inputs padded to the item's MT x 16 rows (unguarded A loads).
-template <bool Xor64 = false, bool PipeTail = false>
+// LdsInput: the MT8 PIPE core (item_pipe_run, Tiles 2) stages each K step's A rows once per CTA in LDS
+// (pipe_input_stage.hpp) instead of every wave loading them from global memory; the caller passes the
+// PipeInputStage<8>::kBytes stage. Same fragments, K chains and stores: bitwise. Off by default.
+template <bool Xor64 = false, bool PipeTail = false, bool LdsInput = false>
 struct GroupedPrefillPolicy {
     static constexpr bool xor64 = Xor64;
     static constexpr bool kPipeTail = PipeTail;
+    static constexpr bool kLdsInput = LdsInput;
 };
 
 // Per-matrix numeric order contract (chunk invariance). It fixes the K chain of every output: S partitions with K16

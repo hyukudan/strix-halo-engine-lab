@@ -1,6 +1,8 @@
 #pragma once
 #include "grouped_policy.hpp"
 #include "exl3_trellis.hpp"
+#include "pipe_input_stage.hpp"
+#include "../core/lds_barrier.hpp"
 
 namespace strix::moe_core {
 namespace dev = ::strix::moe_core;
@@ -393,6 +395,17 @@ static __device__ __forceinline__ Half16 pipe_load_a(const unsigned char* base, 
     asm("" : "+v"(offset));
     return *(GlobalHalf16*)(base + offset);
 }
+// PipeInputStage (Policy::kLdsInput): a 32-byte row as two 16-byte slots, half 1 `plane` bytes after half 0.
+using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+static __device__ __forceinline__ void stage_store(unsigned char* stage, std::uint32_t slot, std::uint32_t plane, Half16 v) {
+    *reinterpret_cast<Half8*>(stage + slot) = __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+    *reinterpret_cast<Half8*>(stage + slot + plane) = __builtin_shufflevector(v, v, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+static __device__ __forceinline__ Half16 stage_load(const unsigned char* stage, std::uint32_t slot, std::uint32_t plane) {
+    const Half8 lo = *reinterpret_cast<const Half8*>(stage + slot);
+    const Half8 hi = *reinterpret_cast<const Half8*>(stage + slot + plane);
+    return __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
 
 // MT row tiles in two A banks: bank 0 = tiles [0, G) loaded before the decode, bank 1 = [G, MT) after it.
 // FullRows = false (tail rows, partial blocks) only guards the store; the A loads stay unguarded, so the input must be
@@ -406,10 +419,19 @@ static __device__ __forceinline__ Half16 pipe_load_a(const unsigned char* base, 
 // so an adapter epilogue can finish whole 128-column blocks (item_pipe passes the partial store). Tiles 2, wave w,
 // lane l: acc0[m][j] is row first_row + 16 m + 2 j + (l >> 4) at column col0 = bx 128 + 32 w + (l & 15); acc1 is
 // col0 + 16.
+// Policy::kLdsInput (MT 8, Tiles 2, 128 threads): `stage` (PipeInputStage<8>::kBytes of LDS, 16-byte aligned) carries the
+// A rows. Bank 0 is read from LDS before the decode (its latency under the decode); thread t's row of step k + 1 is
+// loaded from global memory just before the next weight words; bank 1 is read after bank 0's WMMAs, so the two banks never hold
+// registers at once (the 8 registers of the prefetched row fit in their place); the row goes to the other buffer after
+// the WMMAs, then one LDS-only barrier (global loads stay in flight across it).
 template <int Bits, int MT, int G, bool Simplify, int Tiles, class Epi>
-static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, unsigned bz, Epi epi) {
+static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, unsigned bz, Epi epi,
+                                     [[maybe_unused]] unsigned char* stage = nullptr) {
     static_assert(MT >= 1 && MT <= 8 && G == (MT < 4 ? MT : 4));
     static_assert(Tiles == 1 || Tiles == 2);
+    constexpr bool kLds = Policy::kLdsInput;
+    static_assert(!kLds || (MT == 8 && Tiles == 2), "the LDS input stage is the MT8 column-pair core");
+    using Stage = PipeInputStage<static_cast<unsigned>(MT)>;
     constexpr int G1 = MT - G;  // bank 1 tiles
     using NW = typename WeightDecode<Bits>::Norm;
     constexpr int NS = 8 * Tiles;                               // decoded states per lane
@@ -438,18 +460,38 @@ static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, u
     const auto* x = dev::uniform(it.x + static_cast<std::size_t>(first_row / 16U) * tiles_k * 256U);
     Float8 acc0[MT] = {}, acc1[Tiles == 2 ? MT : 1] = {};
     std::uint32_t ln[kNL];
+    [[maybe_unused]] std::uint32_t a_src = 0U, a_dst = 0U;  // kLds: this thread's copy row (global, LDS buffer 0)
+    if constexpr (kLds) {
+        a_src = Stage::global_offset(threadIdx.x, tiles_k);
+        a_dst = Stage::copy_slot(0U, threadIdx.x);
+    }
     if (begin < end) {
+        [[maybe_unused]] Half16 first;  // kLds: this thread's row of step `begin`, loaded before the weight words
+        if constexpr (kLds)
+            first = pipe_load_a(reinterpret_cast<const unsigned char*>(dev::uniform(x + static_cast<std::size_t>(begin) * 256U)), a_src);
         const auto* kb = reinterpret_cast<const unsigned char*>(dev::uniform(weights + static_cast<std::size_t>(begin) * k_stride));
 #pragma unroll
         for (int i = 0; i < kNL; ++i) ln[i] = dev::load_u32(kb, loff[i]);
+        if constexpr (kLds) {
+            stage_store(stage, a_dst, Stage::kHalfBytes, first);
+            ::strix::core::lds_barrier();
+        }
     }
     for (int tile_k = begin; tile_k < end; ++tile_k) {
         Half16 a0[G];
+        [[maybe_unused]] std::uint32_t buffer = 0U;  // kLds: the buffer step k reads
+        if constexpr (kLds) {
+            buffer = static_cast<std::uint32_t>(tile_k - begin) & 1U;
 #pragma unroll
-        for (int m = 0; m < G; ++m) {
-            const auto* ab = reinterpret_cast<const unsigned char*>(dev::uniform(
-                x + (static_cast<std::size_t>(m) * tiles_k + static_cast<unsigned>(tile_k)) * 256U));
-            a0[m] = pipe_load_a(ab, static_cast<std::uint32_t>(c) * 32U);
+            for (int m = 0; m < G; ++m)
+                a0[m] = stage_load(stage, Stage::fragment_slot(buffer, static_cast<unsigned>(m), static_cast<unsigned>(c)), Stage::kHalfBytes);
+        } else {
+#pragma unroll
+            for (int m = 0; m < G; ++m) {
+                const auto* ab = reinterpret_cast<const unsigned char*>(dev::uniform(
+                    x + (static_cast<std::size_t>(m) * tiles_k + static_cast<unsigned>(tile_k)) * 256U));
+                a0[m] = pipe_load_a(ab, static_cast<std::uint32_t>(c) * 32U);
+            }
         }
         Half16 b0, b1;
         { // Decode temporaries die before the second A bank becomes live.
@@ -507,13 +549,26 @@ static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, u
             }
         }
         Half16 a1[G1 > 0 ? G1 : 1];
+        if constexpr (!kLds) {
 #pragma unroll
-        for (int m = 0; m < G1; ++m) {
-            const auto* ab = reinterpret_cast<const unsigned char*>(dev::uniform(
-                x + (static_cast<std::size_t>(G + m) * tiles_k + static_cast<unsigned>(tile_k)) * 256U));
-            a1[m] = pipe_load_a(ab, static_cast<std::uint32_t>(c) * 32U);
+            for (int m = 0; m < G1; ++m) {
+                const auto* ab = reinterpret_cast<const unsigned char*>(dev::uniform(
+                    x + (static_cast<std::size_t>(G + m) * tiles_k + static_cast<unsigned>(tile_k)) * 256U));
+                a1[m] = pipe_load_a(ab, static_cast<std::uint32_t>(c) * 32U);
+            }
         }
-        if (tile_k + 1 < end) {
+        [[maybe_unused]] Half16 next;  // kLds: this thread's row of step k + 1
+        if constexpr (kLds) {
+            // The row, then the weight words, both branch-free: the last step reloads its own row (into the idle buffer)
+            // and its own words (never decoded). Loads return in order and no path skips them, so the row's store below
+            // waits only for the row and the words stay in flight across the barrier.
+            const int next_k = tile_k + 1 < end ? tile_k + 1 : tile_k;
+            const auto* nb = reinterpret_cast<const unsigned char*>(dev::uniform(x + static_cast<std::size_t>(next_k) * 256U));
+            next = pipe_load_a(nb, a_src);
+            const auto* kb = reinterpret_cast<const unsigned char*>(dev::uniform(weights + static_cast<std::size_t>(next_k) * k_stride));
+#pragma unroll
+            for (int i = 0; i < kNL; ++i) ln[i] = dev::load_u32(kb, loff[i]);
+        } else if (tile_k + 1 < end) {
             const auto* kb = reinterpret_cast<const unsigned char*>(dev::uniform(weights + static_cast<std::size_t>(tile_k + 1) * k_stride));
 #pragma unroll
             for (int i = 0; i < kNL; ++i) ln[i] = dev::load_u32(kb, loff[i]);
@@ -523,10 +578,24 @@ static __device__ void item_pipe_run(const Item& it, unsigned bx, unsigned by, u
             acc0[m] = STRIX_HIP_WMMA_F16(a0[m], b0, acc0[m]);
             if constexpr (Tiles == 2) acc1[m] = STRIX_HIP_WMMA_F16(a0[m], b1, acc1[m]);
         }
+        if constexpr (kLds) {
+            // Bank 1 is read after bank 0's WMMAs, so its registers replace bank 0's. Without this scheduling fence the
+            // reads are hoisted above the WMMAs: 249-251 VGPR, occupancy 5 (gfx1151); with it 219-233, occupancy 6.
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int m = 0; m < G1; ++m)
+                a1[m] = stage_load(stage, Stage::fragment_slot(buffer, static_cast<unsigned>(G + m), static_cast<unsigned>(c)), Stage::kHalfBytes);
+        }
 #pragma unroll
         for (int m = 0; m < G1; ++m) {
             acc0[G + m] = STRIX_HIP_WMMA_F16(a1[m], b0, acc0[G + m]);
             if constexpr (Tiles == 2) acc1[G + m] = STRIX_HIP_WMMA_F16(a1[m], b1, acc1[G + m]);
+        }
+        if constexpr (kLds) {
+            // The other buffer was last read in step k - 1, before that step's barrier. This step's barrier publishes it
+            // and, on the last step, orders every read of the stage before the caller's next use of that LDS.
+            stage_store(stage, a_dst + (buffer ^ 1U) * Stage::kBufferBytes, Stage::kHalfBytes, next);
+            ::strix::core::lds_barrier();
         }
     }
     const unsigned col0 = static_cast<unsigned>((Tiles == 2 ? 2 * tile_pair : my_tile) * 16 + c);
@@ -554,18 +623,30 @@ struct PipePartialStore {
 };
 
 template <int Bits, int MT, int G, bool FullRows = true, bool Simplify = false, int Tiles = 2>
-static __device__ __forceinline__ void item_pipe(const Item& it, unsigned bx, unsigned by, unsigned bz) {
-    item_pipe_run<Bits, MT, G, Simplify, Tiles>(it, bx, by, bz, PipePartialStore<MT, FullRows, Tiles>{});
+static __device__ __forceinline__ void item_pipe(const Item& it, unsigned bx, unsigned by, unsigned bz,
+                                                 [[maybe_unused]] unsigned char* stage = nullptr) {
+    if constexpr (Policy::kLdsInput)
+        item_pipe_run<Bits, MT, G, Simplify, Tiles>(it, bx, by, bz, PipePartialStore<MT, FullRows, Tiles>{}, stage);
+    else item_pipe_run<Bits, MT, G, Simplify, Tiles>(it, bx, by, bz, PipePartialStore<MT, FullRows, Tiles>{});
 }
 
 // Tiles 1 runs on 256 threads: the scalar fallback (4 waves, no barrier) runs on threads 0..127, the rest return.
+// Policy::kLdsInput: `stage` is the PipeInputStage<8> LDS of item_pipe_run (the scalar fallback does not use it).
 template <int Bits, int MT, int G, bool Simplify, int Tiles = 2>
-static __device__ __forceinline__ void pipe_or_tail(const Item& it, unsigned bx, unsigned by, unsigned bz) {
+static __device__ __forceinline__ void pipe_or_tail(const Item& it, unsigned bx, unsigned by, unsigned bz,
+                                                    [[maybe_unused]] unsigned char* stage = nullptr) {
     // Uniform check includes row0 for exact-fit remainder items.
-    if (it.row0 + by * 16U * static_cast<unsigned>(MT) + 16U * static_cast<unsigned>(MT) <= it.rows)
-        item_pipe<Bits, MT, G, true, Simplify, Tiles>(it, bx, by, bz);
-    else if constexpr (Policy::kPipeTail) item_pipe<Bits, MT, G, false, Simplify, Tiles>(it, bx, by, bz);
-    else if (Tiles == 2 || threadIdx.x < 128U) item_core_v3<Bits, MT, 0, true>(it, bx, by, bz);
+    if constexpr (Policy::kLdsInput) {
+        if (it.row0 + by * 16U * static_cast<unsigned>(MT) + 16U * static_cast<unsigned>(MT) <= it.rows)
+            item_pipe<Bits, MT, G, true, Simplify, Tiles>(it, bx, by, bz, stage);
+        else if constexpr (Policy::kPipeTail) item_pipe<Bits, MT, G, false, Simplify, Tiles>(it, bx, by, bz, stage);
+        else item_core_v3<Bits, MT, 0, true>(it, bx, by, bz);
+    } else {
+        if (it.row0 + by * 16U * static_cast<unsigned>(MT) + 16U * static_cast<unsigned>(MT) <= it.rows)
+            item_pipe<Bits, MT, G, true, Simplify, Tiles>(it, bx, by, bz);
+        else if constexpr (Policy::kPipeTail) item_pipe<Bits, MT, G, false, Simplify, Tiles>(it, bx, by, bz);
+        else if (Tiles == 2 || threadIdx.x < 128U) item_core_v3<Bits, MT, 0, true>(it, bx, by, bz);
+    }
 }
 
 // Tail class MT (1..7) on the pipelined loop: G = min(MT, 4), row guard on the store (Policy::kPipeTail callers).
@@ -707,10 +788,13 @@ static __device__ void item_pipe_pair(const Item& it, unsigned bx, unsigned by, 
 
 // A band of two full 128-row tiles runs paired, every other tile PIPE / the tail. The test reads only by & ~1 and
 // by | 1, so both CTAs of a band agree.
+// Policy::kLdsInput: `exchange` holds PipeInputStage<8>::kBytes; the unpaired PIPE CTAs use it as their input stage
+// (one item per CTA, so a CTA never uses it for both).
 template <int Bits, bool Simplify>
 static __device__ __forceinline__ void pipe_pair_or_tail(const Item& it, unsigned bx, unsigned by, unsigned bz, Half16* exchange) {
     if ((by | 1U) < it.gy && it.row0 + (by & ~1U) * 128U + 256U <= it.rows)
         item_pipe_pair<Bits, Simplify>(it, bx, by, bz, exchange);
+    else if constexpr (Policy::kLdsInput) pipe_or_tail<Bits, 8, 4, Simplify>(it, bx, by, bz, reinterpret_cast<unsigned char*>(exchange));
     else pipe_or_tail<Bits, 8, 4, Simplify>(it, bx, by, bz);
 }
 
