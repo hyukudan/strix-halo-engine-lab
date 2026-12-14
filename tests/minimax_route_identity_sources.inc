@@ -19,7 +19,7 @@
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
 {"cmake/StrixServeSources.cmake", 0x9f7c9ec7387d519aULL},
 {"cmake/StrixSession.cmake", 0x1cd326b5d4d7d724ULL},
-{"cmake/families/builtin.cmake", 0xc98af4a62b690134ULL},
+{"cmake/families/builtin.cmake", 0xf0c41b11cefd5fb3ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
 {"include/strix/core/parse_number.hpp", 0xb07e5386eb9b92c8ULL},
 {"include/strix/dist/block_partials.hpp", 0xceb7fc6a92d69f39ULL},

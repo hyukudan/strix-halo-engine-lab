@@ -10,7 +10,7 @@ strix_register_model_family(KEY minimax DESCRIPTIONS minimax_m3_1_flash
     SERVICE strix_minimax_session_service ADAPTER strix::minimax::serve EXPECT MINIMAX)
 strix_register_model_family(KEY gemma4 DESCRIPTIONS nemotron_3_5_bolt_e4b
     SERVICE strix_gemma4_session_service ADAPTER strix::gemma4::engine EXPECT GEMMA4)
-strix_register_model_family(KEY deepseek41 DESCRIPTIONS deepseek_v4_1_flash
+strix_register_model_family(KEY deepseek41 DESCRIPTIONS deepseek_v4_1_flash deepseek_v4_1_flash_1214
     SERVICE strix_ds41_serve_entry ADAPTER strix::deepseek41 EXPECT DS41
     HIP_PRODUCTS strix-deepseek41-rank strix-deepseek41-prefill strix-deepseek41-prefix
         strix-deepseek41-batch strix-deepseek41-pipeline-front strix-deepseek41-dspark-rank strix-ds41-prefill-pair
