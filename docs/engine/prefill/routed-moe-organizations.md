@@ -9,6 +9,7 @@ organization or their composition for production.
 | `STRIX_QPF2K_MOE_TIERS` | `1`: padded narrow tier; `2`: compact narrow tier | Unset or `0`: incumbent batches |
 | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | `1`: coalesced down stores through LDS | Unset or `0`: incumbent stores; unaligned views retain scalar stores |
 | `STRIX_QPF2K_MOE_TILE64` | `1`: wider register tile for eligible complete batches | Unset or `0`: incumbent register tile |
+| `STRIX_QPF2K_MOE_UNPIN` | `1`: core2 Q8_0/Q5_1 down values pinned to 8 waves per SIMD (tune 82) run the same body with the default launch bounds | Unset or `0`: pinned kernels |
 
 The tier organization takes precedence over the wider register tile. When no
 tier split is admitted, an admitted LDS epilogue also takes precedence over the
@@ -16,6 +17,15 @@ wider tile. A declined tile request prints its reason once. This selection
 preserves the separately gated transaction; it does not combine their proposed
 gains. An unsupported LDS view can still admit the tile under its existing
 guards. The wider tile retains its baseline and GSQ-OFF restrictions.
+
+`STRIX_QPF2K_MOE_UNPIN` is an EXACT register-allocation A/B for the opt-in core2
+down (`STRIX_QPF2K_MOE`): one body, so the bits are unchanged. The pin
+(`prefill_core2_min_waves`, at most 192 VGPRs) is reachable in WGP mode, but the
+deeper prefetch, whole-plane and 256-row values spill under it. The unpinned twin
+trades residency for no scratch. Values that fit the pin (Q5_1 at 3, 7, 17, 641)
+only lose residency. It prints `qpf2k-moe core2 down unpinned` once, and
+`STRIX_INTPREFILL_RESOURCES=1` reports `down_q80_core2_unpinned` /
+`down_q51_core2_unpinned`.
 
 The listed-batch selector and private remainder instantiation tag occupy
 separate template parameters. Incumbent entry points use neither; list kernels

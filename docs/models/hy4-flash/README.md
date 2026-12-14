@@ -213,7 +213,13 @@ restores the plain tensor lane alone. `--profile fast|turbo`, `--prompt-rows R` 
 one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a
 tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced step_ms=... trip_ms=... gathers=...
 link=...] prompt=... head=...`. Tensor-parallel ranks
-refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head. The
+refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head.
+Under `--profile fast|turbo`, `STRIX_HY4_PF_ROUTER_WMMA=1` (lever `pf_router_wmma`, identity `router-f16-wmma-v1`)
+computes the prompt windows' MoE router logits on the shared dense FP16 WMMA core
+([`src/moe_core/router_f16_wmma.hpp`](../../../src/moe_core/router_f16_wmma.hpp)): an FP16 copy of each FP32
+`ffn_gate_inp` (3 MiB per layer) is made at load and a row whose FP16 product overflows is recomputed on the exact
+chain form. Selection, bias and weights are unchanged. The lever is explicit opt-in until its FAST gate and timing
+receipt; EXACT refuses it, and a router compacted by `STRIX_HY4_ROUTER_BF16=1` keeps the exact rows path. The
 [2026-12-11 results](../../../README.md#results) report a FAST TP2 HTTP device run
 on USB4 with token IDs matching `--no-mtp`. The evidence applies to the reported greedy workload.
 Sampled-request parity on the device pair and broader serving qualification remain pending.

@@ -147,8 +147,9 @@ void wide_dense(const Tensor& w, float* out, unsigned rows, hipStream_t s, const
     v.row_bytes = std::uint32_t(w.row_bytes); v.k_bytes = 0U; v.in = w.inputs; v.count = w.outputs; v.rows = rows;
     v.x_stride = w.inputs; v.out_stride = w.outputs; v.accumulate = 0U;
     if (!q::supported(v)) throw std::runtime_error("q8a8 view not supported");
-    if (q::waves_for(rows, w.inputs) == 16U) q::launch_form<16>(v, q::form_for(), s);
-    else q::launch_form<8>(v, q::form_for(), s);
+    const unsigned form = q::form_for();
+    if (q::waves_of(v, 0U, form) == 16U) q::launch_form<16>(v, form, s);
+    else q::launch_form<8>(v, form, s);
 }
 void wide_quant(const float* x, unsigned inputs, unsigned rows, hipStream_t s, const WideScratch& wide) {
     STRIX_HIP_LAUNCH(Rdna3Layout, ops::a8::quantize_codes_deltas_kernel<<<dim3((inputs / 32U + 7U) / 8U, rows), 256, 0, s>>>(x, inputs, wide.codes, wide.deltas));

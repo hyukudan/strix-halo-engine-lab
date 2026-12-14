@@ -107,6 +107,13 @@ inline constexpr sp::Lever table[] = {
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
+    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 ffn_gate_inp, 512 x 3072) on the shared dense
+    // FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact FP32 dense rows chains; overflow rows recompute
+    // on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in until its gate and timing receipt.
+    {.name = "pf_router_wmma", .env = "STRIX_HY4_PF_ROUTER_WMMA", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit MoE router logits of prompt windows on the shared FP16 WMMA core; quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between

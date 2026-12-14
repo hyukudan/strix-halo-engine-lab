@@ -90,6 +90,32 @@ template<> struct OperandSource<Q8_0Tag,F16TileTag,Gfx1151,DenseQ8A8F16V1> {
             }
         }
     }
+    // One 32-weight block in two steps (the 32-k stage of f16_dense_tall.hpp ColsStageHalf): block_load issues the 32 code
+    // bytes and the scale, block_decode gives nb[q] = weights 8 q .. 8 q + 7 by the packed pair function of stage_decode
+    // <Form 1> on the same two code bytes and the same scale: the bits of that form for every weight.
+    struct BlockRaw {
+        U4 c0, c1;
+        std::uint32_t scale;
+    };
+    __device__ __forceinline__ static BlockRaw block_load(const std::uint8_t* p) {
+        std::uint16_t scale_bits;
+        __builtin_memcpy(&scale_bits, p, sizeof(scale_bits));
+        return {*(gfx1151::GlobalBytes16*)(p + 2U), *(gfx1151::GlobalBytes16*)(p + 18U), static_cast<std::uint32_t>(scale_bits)};
+    }
+    __device__ __forceinline__ static void block_decode(const BlockRaw& r, U4* nb) {
+        const gfx1151::Half2 scale2 = __builtin_bit_cast(gfx1151::Half2, r.scale | (r.scale << 16U));
+#pragma unroll
+        for (unsigned q = 0; q < 4U; ++q) {
+            U4 h;
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {  // codes 8 q + 2 j, + 1: half (4 q + j) % 2 of code word (4 q + j) / 2
+                const unsigned i = 4U * q + j;
+                const std::uint32_t word = i < 8U ? r.c0[i / 2U] : r.c1[i / 2U - 4U];
+                h[j] = __builtin_bit_cast(std::uint32_t, gfx1151::w16_pair(word ^ 0x80808080U, i % 2U, scale2));
+            }
+            nb[q] = h;
+        }
+    }
     // Lower-register panel stager. The block's code bytes are loaded independently
     // of its two-byte scale. The existing per-code conversions define the bits.
     template<unsigned Form> __device__ __forceinline__ static void stage_block(const std::uint8_t* p,U4* lds) {

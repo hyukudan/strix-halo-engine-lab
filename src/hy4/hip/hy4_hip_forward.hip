@@ -29,6 +29,7 @@
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
 #include "moe_core/compact_route_plan.hpp"
+#include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "ops/a8/a8_quant_device.hpp"
@@ -92,6 +93,7 @@
 #include <initializer_list>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -178,6 +180,11 @@ struct Forward::Impl {
     std::vector<std::optional<strix::moe_core::grouped_iu4_g64::LayerImage>> w4a4_layers;
     bool prompt_q8_f16 = false;
     bool window_q8_f16 = false;
+    // FAST router-f16-wmma-v1 (pf_router_wmma, explicit FAST/TURBO): FP16 images of the FP32 routers of this rank (by tensor
+    // name, built once at load) and the overflow flags of one window ([rmax], zeroed, left zero by the fallback).
+    bool pf_router_wmma = false;
+    std::unordered_map<std::string, std::uint16_t*> router_w16;
+    unsigned* router_flags = nullptr;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
     // Expanded-MHA prompt attention (FAST): one transposed K_b per sliding layer and
@@ -828,6 +835,50 @@ struct Forward::Impl {
         report.queue_line += "decode head weights.head.q8_0@1 source_GiB=" + std::to_string(static_cast<double>(tw.bytes) / 1073741824.0) +
                              " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) +
                              " input=f32 sites=prompt_last,step,verify,shared_draft_head\n";
+    }
+    // pf_router_wmma: one FP16 image per FP32 router of this rank (shared moe_core::router_f16_wmma::convert_weights, RNE).
+    // A router that is not FP32 [hidden][experts] (STRIX_HY4_ROUTER_BF16 compacts it) keeps the exact rows path, by name.
+    // A matrix with a weight whose FP16 image overflows is declined too (contract load guard): its layer keeps the exact path.
+    void build_router_wmma() {
+        namespace rw = strix::moe_core::router_f16_wmma;
+        if (!pf_router_wmma || rmax == 0U) return;
+        std::size_t declined = 0, bytes = 0;
+        auto* overflow = alloc<unsigned>(1U);
+        for (const auto& [name, tw] : w) {
+            if (!name.ends_with(".ffn_gate_inp.weight")) continue;
+            if (tw.type != 0U || tw.dims.size() != 2U || tw.dims[0] != c.hidden || tw.dims[1] != c.experts ||
+                !rw::supported(rmax, c.hidden, c.experts)) {
+                ++declined;
+                continue;
+            }
+            const std::size_t n = std::size_t{c.hidden} * c.experts;
+            auto* d = alloc<std::uint16_t>(n);
+            check(hipMemsetAsync(overflow, 0, sizeof(unsigned), s), "router f16 overflow clear");
+            rw::hip::convert_weights(tw.f(), d, n, overflow, s);
+            check(hipGetLastError(), "router f16 convert launch");
+            unsigned overflowed = 0;
+            check(hipMemcpyAsync(&overflowed, overflow, sizeof(unsigned), hipMemcpyDeviceToHost, s), "router f16 overflow read");
+            check(hipStreamSynchronize(s), "router f16 convert sync");
+            if (overflowed != 0U) {
+                ++declined;
+                continue;
+            }
+            router_w16.emplace(name, d);
+            bytes += n * 2U;
+        }
+        router_flags = alloc<unsigned>(rmax);
+        check(hipMemsetAsync(router_flags, 0, std::size_t{rmax} * sizeof(unsigned), s), "router flags clear");
+        check(hipStreamSynchronize(s), "router flags sync");
+        report.queue_line += std::string("prompt router ") + rw::kIdentity + " layers=" + std::to_string(router_w16.size()) +
+                             " declined=" + std::to_string(declined) + " copy_MiB=" + std::to_string(bytes >> 20U) + "\n";
+    }
+    // The router logits of a prompt window on the FP16 image (pf_router_wmma); false: the exact rows path runs.
+    bool router_rows_wmma(const std::string& name, std::uint32_t R, float* y) {
+        const auto it = router_w16.find(name);
+        if (it == router_w16.end()) return false;
+        a8_drop(y);
+        strix::moe_core::router_f16_wmma::hip::logits(pr.xn, it->second, t(name).f(), y, R, c.hidden, c.experts, router_flags, s);
+        return true;
     }
     void build_iu4() {
         namespace hp = strix::hy4::profile;
@@ -2144,7 +2195,8 @@ struct Forward::Impl {
                 pr.act, c.dense_ff, h, R, pr.f);
         } else {
             const std::uint64_t K = c.top_k, L = c.latent;
-            linear_rows(blk(l, "ffn_gate_inp.weight"), pr.xn, h, c.experts, R, pr.rlog, false);
+            if (const auto router = blk(l, "ffn_gate_inp.weight"); !router_rows_wmma(router, R, pr.rlog))
+                linear_rows(router, pr.xn, h, c.experts, R, pr.rlog, false);
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(pr.rlog, t(blk(l, "exp_probs_b.bias")).f(), pr.ids, pr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, pr.ids, pr.rw, s);
             linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
@@ -3078,6 +3130,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->pf_expert_a8 = o.prefill_expert_a8;
     impl_->pf_w4a4 = o.prefill_moe_w4a4;
     impl_->prompt_q8_f16 = o.prompt_q8_f16;
+    impl_->pf_router_wmma = o.pf_router_wmma;
     impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
@@ -3091,6 +3144,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     impl_->build_q6();
     if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
+    if (impl_->rmax) impl_->build_router_wmma();
     if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->rmax && (impl_->nx.on || !o.dfly.empty())) impl_->allocate_prompt_hidden();

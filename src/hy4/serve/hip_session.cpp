@@ -619,6 +619,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.prefill_expert_a8 = resolved->prefill_expert_a8;
     native.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
     native.prompt_q8_f16 = load_profile.prompt_q8_f16;
+    native.pf_router_wmma = load_profile.pf_router_wmma;
     const bool exact = resolved->resolution.profile == ::strix::profile::Name::standard;
     if (options.pair_cut != 0U) {
         sv::CohortConfig pair_schedule;
