@@ -850,6 +850,30 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               g275.wide == strix::core::rot_lut275::Shape{2048U, 4096U, 128U} && g275.down == strix::core::rot_lut275::Shape{4096U, 2048U, 128U},
           "ds41 routed geometry: exact bytes of a rank's banks");
     check(!ds::routed_geometry<strix::core::rot_lut275::Shape>(4096U, 2048U, 8U, 8U).valid(), "ds41 routed geometry: an empty range is no bank");
+    // Expert-TP2 (STRIX_DS41_EXPERT_TP=1): DS41 full dimensions H = 5120, I = 2304, E = 384 -> I/2 = 1152 = 18 * 64.
+    const auto tp325_r0 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(5120U, 2304U, 384U, 2U, 0U);
+    const auto tp325_r1 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(5120U, 2304U, 384U, 2U, 1U);
+    const auto tp275_r0 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true);
+    const auto tp275_r1 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 384U, 2U, 1U, true);
+    const auto ep275_r0 = ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 192U, 2U, 0U, false);
+    const std::uint64_t tp_weights = 3ULL * 5120U * 1152U * 384U;
+    check(tp325_r0.valid() && tp325_r1.valid() && tp325_r0.is_expert_tp() && tp325_r1.is_expert_tp() &&
+              tp325_r0.wide == strix::core::rot_lut325::Shape{1152U, 5120U, 384U} &&
+              tp325_r0.down == strix::core::rot_lut325::Shape{5120U, 1152U, 384U} &&
+              tp325_r0.inter_first == 0U && tp325_r1.inter_first == 1152U && tp325_r0.inter_width == 1152U &&
+              tp325_r0.inter_first_group() == 0U && tp325_r1.inter_first_group() == 18U && tp325_r0.inter_groups() == 18U &&
+              tp325_r0.experts() == 384U && tp325_r0.bank_bytes() == tp_weights / 2048U * 832U,
+          "ds41 routed geometry: Expert-TP2 rot-lut325 exact slice (I/2 = 1152 = 18 * 64)");
+    check(tp275_r0.valid() && tp275_r1.valid() && tp275_r0.is_expert_tp() && !ep275_r0.is_expert_tp() &&
+              tp275_r0.wide == strix::core::rot_lut275::Shape{1152U, 5120U, 384U} &&
+              tp275_r0.down == strix::core::rot_lut275::Shape{5120U, 1152U, 384U} &&
+              tp275_r0.bank_bytes() == tp_weights / 2048U * 704U && tp275_r0.bank_bytes() == ep275_r0.bank_bytes(),
+          "ds41 routed geometry: Expert-TP2 rot-lut275 matches EP per-rank residency");
+    check(!ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 0U).valid() &&
+              !ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 2U, 2U).valid() &&
+              !ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(5120U, 64U, 384U, 2U, 0U).valid() &&
+              !ds::routed_geometry<strix::core::rot_lut275::Shape>(5120U, 2304U, 384U, 0U, 385U, 2U, 0U, false).valid(),
+          "ds41 routed geometry: invalid TP2 / EP partitions are refused");
 
     // Small scale: 2 experts, hidden 128, expert width 64. Layer 0 at 2.75 bit, layer 1 at 3.25, layer 2 mixes widths.
     const unsigned experts = 2U, hidden = 128U, width = 64U, layers = 3U;
@@ -1011,6 +1035,62 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
     };
     run.template operator()<rl::PackTiles275, P275>(n, plan275, 0U, P275{}, "ds41 routed rot-lut275");
     run.template operator()<rl::PackTiles, P325>(w, plan325, 1U, P325{}, "ds41 routed rot-lut325");
+
+    // Expert-TP2 slicing + host reference check on both pair widths: rank 0 + rank 1 partials sum bit-identically
+    // to full-width evaluation when each rank holds one 64-group slice (down lanes = 2 -> lane0 + lane1).
+    const auto check_tp2_slice = [&]<class Pair>(Pair, const char* what) {
+        using Shape = decltype(Pair::shape(0U, 0U, 0U));
+        constexpr unsigned kH = 128U, kI = 128U, kE = 2U, kRows = 2U, kTop = 2U;
+        const auto g_full = ds::routed_geometry<Shape>(kH, kI, 0U, kE);
+        const auto g_r0 = ds::routed_geometry_tp<Shape>(kH, kI, kE, 2U, 0U);
+        const auto g_r1 = ds::routed_geometry_tp<Shape>(kH, kI, kE, 2U, 1U);
+        check(g_full.valid() && g_r0.valid() && g_r1.valid(), std::string(what) + ": TP2 test geometry");
+        std::mt19937 rng(313U);
+        std::normal_distribution<float> dist(0.0F, 1.0F);
+        std::array<std::vector<std::uint8_t>, 3> full_bank, r0_bank, r1_bank;
+        for (unsigned m = 0; m < 3U; ++m) {
+            const bool is_wide = m != 2U;
+            const Shape sf = is_wide ? g_full.wide : g_full.down;
+            const Shape s0 = is_wide ? g_r0.wide : g_r0.down;
+            full_bank[m].resize(sf.bytes());
+            r0_bank[m].resize(s0.bytes());
+            r1_bank[m].resize(s0.bytes());
+            for (unsigned e = 0; e < kE; ++e) {
+                std::vector<float> mat_w(std::size_t{sf.rows} * sf.columns);
+                for (auto& v : mat_w) v = dist(rng);
+                const auto img = Pair::pack(Shape{sf.rows, sf.columns, 1U}, mat_w);
+                const auto view = Pair::open(Pair::bytes(img));
+                ds::slice_routed_matrix(view, g_full, m, std::span(full_bank[m]).subspan(e * (sf.bytes() / kE), sf.bytes() / kE));
+                ds::slice_routed_matrix(view, g_r0, m, std::span(r0_bank[m]).subspan(e * (s0.bytes() / kE), s0.bytes() / kE));
+                ds::slice_routed_matrix(view, g_r1, m, std::span(r1_bank[m]).subspan(e * (s0.bytes() / kE), s0.bytes() / kE));
+            }
+        }
+        std::vector<float> x(std::size_t{kRows} * kH);
+        for (auto& v : x) v = dist(rng) * 8.0F;
+        const std::vector<std::uint32_t> ids{0U, 1U, 1U, 0U};
+        std::vector<float> y_full(ids.size() * kH), y_r0(ids.size() * kH), y_r1(ids.size() * kH);
+        ds::routed_reference(Pair::open(full_bank[0]), Pair::open(full_bank[1]), Pair::open(full_bank[2]), x, kRows, ids, kTop, 10.0F, y_full);
+        ds::routed_reference(Pair::open(r0_bank[0]), Pair::open(r0_bank[1]), Pair::open(r0_bank[2]), x, kRows, ids, kTop, 10.0F, y_r0);
+        ds::routed_reference(Pair::open(r1_bank[0]), Pair::open(r1_bank[1]), Pair::open(r1_bank[2]), x, kRows, ids, kTop, 10.0F, y_r1);
+        std::vector<float> y_sum(ids.size() * kH);
+        for (std::size_t i = 0; i < y_sum.size(); ++i) y_sum[i] = y_r0[i] + y_r1[i];
+        check(std::memcmp(y_full.data(), y_sum.data(), y_full.size() * sizeof(float)) == 0,
+              std::string(what) + ": Expert-TP2 rank0 + rank1 partials match full-width routed_reference bit for bit");
+    };
+    struct S325 {
+        static auto shape(unsigned r, unsigned c, unsigned e) { return strix::core::rot_lut325::Shape{r, c, e}; }
+        static auto pack(strix::core::rot_lut325::Shape s, std::span<const float> w) { return strix::core::rot_lut325::pack(s, w); }
+        static auto bytes(const strix::core::rot_lut325::Image& i) { return strix::core::rot_lut325::bytes(i); }
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut325::View::open(b); }
+    };
+    struct S275 {
+        static auto shape(unsigned r, unsigned c, unsigned e) { return strix::core::rot_lut275::Shape{r, c, e}; }
+        static auto pack(strix::core::rot_lut275::Shape s, std::span<const float> w) { return strix::core::rot_lut275::pack(s, w); }
+        static auto bytes(const strix::core::rot_lut275::Image& i) { return strix::core::rot_lut275::bytes(i); }
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut275::View::open(b); }
+    };
+    check_tp2_slice(S275{}, "ds41 tp2 rot-lut275");
+    check_tp2_slice(S325{}, "ds41 tp2 rot-lut325");
 }
 
 void test_glm_routed_plan() {

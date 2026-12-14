@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace strix::ds41::hybrid_rot_lut {
@@ -126,23 +127,81 @@ namespace detail {
 inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
                                           hy::mask(hy::Role::head), 0, true, true};
 
-// The banks one rank holds for one replaced layer: whole experts [expert_first, expert_end) of the layer (the rank
-// owns the experts of its range; the routed step sends a row's selections to their owners). gate / up
-// [expert_width, hidden], down [hidden, expert_width], one resident image per matrix.
+// Partition of a replaced layer's routed banks across ranks:
+// - expert_parallel (EP): each rank owns whole experts [expert_first, expert_end) at full expert_width.
+// - expert_tp (STRIX_DS41_EXPERT_TP=1): each rank owns all experts [0, experts) on its contiguous intermediate slice
+//   [inter_first, inter_first + inter_width) where inter_width = expert_width / world is a multiple of kGroup (64).
+//   For DS41 TP2 (I = 2304, world = 2): inter_width = 1152 = 18 * 64, an exact group multiple with no half-block split.
+enum class RoutedPartition : std::uint8_t { expert_parallel, expert_tp };
+
 template <class Shape>
 struct BasicRoutedGeometry {
     Shape wide{}, down{};
+    unsigned expert_first = 0, expert_end = 0;
+    unsigned inter_first = 0, inter_width = 0;
+    RoutedPartition partition = RoutedPartition::expert_parallel;
     [[nodiscard]] constexpr bool valid() const noexcept { return wide.bytes() != 0U && down.bytes() != 0U; }
+    [[nodiscard]] constexpr bool is_expert_tp() const noexcept { return partition == RoutedPartition::expert_tp; }
+    [[nodiscard]] constexpr unsigned experts() const noexcept { return expert_end > expert_first ? expert_end - expert_first : 0U; }
+    [[nodiscard]] constexpr unsigned inter_first_group() const noexcept { return inter_first / core::rot_lut_pair::kGroup; }
+    [[nodiscard]] constexpr unsigned inter_groups() const noexcept { return inter_width / core::rot_lut_pair::kGroup; }
     [[nodiscard]] constexpr std::uint64_t bank_bytes() const noexcept { return 2ULL * wide.bytes() + down.bytes(); }
 };
 using RoutedGeometry325 = BasicRoutedGeometry<core::rot_lut325::Shape>;
 using RoutedGeometry275 = BasicRoutedGeometry<core::rot_lut275::Shape>;
+
+// EP rank bank geometry: whole experts [expert_first, expert_end) at full expert_width.
 template <class Shape>
 [[nodiscard]] constexpr BasicRoutedGeometry<Shape> routed_geometry(unsigned hidden, unsigned expert_width, unsigned expert_first,
                                                                    unsigned expert_end) noexcept {
     if (expert_end <= expert_first) return {};
-    const unsigned experts = expert_end - expert_first;
-    return {Shape{expert_width, hidden, experts}, Shape{hidden, expert_width, experts}};
+    const unsigned count = expert_end - expert_first;
+    const Shape wide{expert_width, hidden, count}, down{hidden, expert_width, count};
+    if (wide.bytes() == 0U || down.bytes() == 0U) return {};
+    return {wide, down, expert_first, expert_end, 0U, expert_width, RoutedPartition::expert_parallel};
+}
+
+// Expert-TP rank bank geometry (STRIX_DS41_EXPERT_TP=1): all `experts` experts on this rank's intermediate slice
+// [rank * (expert_width / world), (rank + 1) * (expert_width / world)). gate / up keep rows [inter_first, +inter_width);
+// down keeps input groups [inter_first / 64, +inter_width / 64).
+template <class Shape>
+[[nodiscard]] constexpr BasicRoutedGeometry<Shape> routed_geometry_tp(unsigned hidden, unsigned expert_width, unsigned experts,
+                                                                      unsigned world, unsigned rank) noexcept {
+    if (world == 0U || rank >= world || experts == 0U || expert_width == 0U || expert_width % world != 0U) return {};
+    const unsigned slice = expert_width / world;
+    if (slice % core::rot_lut_pair::kGroup != 0U) return {};
+    const Shape wide{slice, hidden, experts}, down{hidden, slice, experts};
+    if (wide.bytes() == 0U || down.bytes() == 0U) return {};
+    return {wide, down, 0U, experts, rank * slice, slice, RoutedPartition::expert_tp};
+}
+
+// Unified rank bank geometry for either EP or Expert-TP. When expert_tp is true, expert_first / expert_end (which
+// batch_forward_load sets to [0, experts) under STRIX_DS41_EXPERT_TP=1) map to the TP slice across `world` ranks.
+template <class Shape>
+[[nodiscard]] constexpr BasicRoutedGeometry<Shape> routed_geometry(unsigned hidden, unsigned expert_width, unsigned experts,
+                                                                   unsigned expert_first, unsigned expert_end, unsigned world,
+                                                                   unsigned rank, bool expert_tp) noexcept {
+    if (expert_tp) return routed_geometry_tp<Shape>(hidden, expert_width, experts, world, rank);
+    if (expert_end > experts) return {};
+    return routed_geometry<Shape>(hidden, expert_width, expert_first, expert_end);
+}
+
+// Slice one checkpoint-shaped expert matrix (matrix 0 gate / 1 up / 2 down) into one expert slot of the rank's bank
+// described by `geometry`. Handles both EP (full width) and Expert-TP (output rows of gate/up, input groups of down).
+template <class View, class Shape>
+inline void slice_routed_matrix(View matrix, const BasicRoutedGeometry<Shape>& geometry, unsigned matrix_kind,
+                                std::span<std::uint8_t> out) {
+    if (!geometry.valid() || matrix_kind >= kRoutedMatrices)
+        throw std::invalid_argument("ds41 routed slice: invalid geometry or matrix kind");
+    const bool wide = matrix_kind != 2U;
+    const Shape bank = wide ? geometry.wide : geometry.down;
+    if constexpr (std::is_same_v<Shape, core::rot_lut325::Shape>) {
+        if (wide) core::rot_lut325::window(matrix, 0U, geometry.inter_first, geometry.inter_width, 0U, bank.groups(), bank, out);
+        else core::rot_lut325::window(matrix, 0U, 0U, bank.rows, geometry.inter_first_group(), geometry.inter_groups(), bank, out);
+    } else {
+        if (wide) core::rot_lut275::window(matrix, 0U, geometry.inter_first, geometry.inter_width, 0U, bank.groups(), bank, out);
+        else core::rot_lut275::window(matrix, 0U, 0U, bank.rows, geometry.inter_first_group(), geometry.inter_groups(), bank, out);
+    }
 }
 
 // Which layers the pack replaces (the shared rule, this family's names). Every layer [0, layers) of the target is a
