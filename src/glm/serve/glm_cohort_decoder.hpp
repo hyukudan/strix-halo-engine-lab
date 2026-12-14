@@ -337,6 +337,9 @@ public:
     // ---- one row per lane
     void set_verify_live_lanes(std::uint32_t live) noexcept { verify_live_lanes_ = live; }
 
+    // A decode round reaches this pass only when none of its lanes reads final scores (a sampled lane's round takes
+    // the scored stage_slot_rows path, which settles every tape of its pass first): each row commits the target's
+    // greedy pick, so the deferred draft context below only ever holds greedy lanes' rows.
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, max_mixed_round_rows()});

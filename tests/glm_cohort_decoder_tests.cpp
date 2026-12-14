@@ -224,8 +224,12 @@ struct Engine : FakeGlm {
     }
 };
 
-struct DeferredEngine : Engine {
-    using Engine::Engine;
+template <class Base>
+struct DeferredContext : Base {
+    using Base::Base;
+    using Base::staged;
+    using Base::ctx;
+    using Base::pending_;
     struct Capture {
         gs::WireRow row;
         std::uint32_t successor;
@@ -235,11 +239,11 @@ struct DeferredEngine : Engine {
 
     void keep_deferred_draft_context(const gs::WireRow& row, std::uint32_t index, std::size_t destination) {
         if (staged.at(index) != row) throw std::logic_error("wrong verify row retained");
-        spec_keep(row.slot, index, row.pos, 1U, {});
+        this->spec_keep(row.slot, index, row.pos, 1U, {});
         if (destination >= saved.size()) saved.resize(destination + 1U);
         saved[destination] = {row, next_id(ctx.at(row.slot))};
         ++retained_rows;
-        note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
+        this->note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
     }
 
     void reseed_draft_context(std::uint32_t slot, std::size_t source, std::uint64_t pos,
@@ -253,11 +257,12 @@ struct DeferredEngine : Engine {
                 throw std::logic_error("reseed used the wrong retained row");
         }
         pending_.at(slot) = tokens.back();
-        seed(slot, tokens.back());
+        this->seed(slot, tokens.back());
         reseed_rows += tokens.size();
-        note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
+        this->note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
     }
 };
+using DeferredEngine = DeferredContext<Engine>;
 
 // The grouped prompt pass (EngineOps::prefill_mtp_group): one call for several whole prompts; each member's state and
 // seed are those of its prefill_mtp(slot, prompt, 0, last) (the engine contract), so ids must still equal solo runs.
@@ -410,8 +415,8 @@ std::array<float, 2U * kShard> sample_scores(std::uint32_t top) {
 }
 
 struct ScoredEngine : GroupEngine {
-    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead)
-        : GroupEngine(slots, 32U), link(wire), selecting(lead) {}
+    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead, std::uint32_t chunk = 32U)
+        : GroupEngine(slots, chunk), link(wire), selecting(lead) {}
 
     QueueTransport& link;
     bool selecting, device_candidate = true;
@@ -755,18 +760,93 @@ std::vector<std::string> run_deferred_context_pair(sv::DraftContextPolicy policy
     return lead.log;
 }
 
+// The pair's sampled capability admits the deferred draft context for its greedy lanes (G09b): sampled lanes run
+// scored rounds (their tapes are always settled), greedy lanes defer while the cohort is wider than the draft regime.
+// Greedy ids equal solo, coupled sampled ids equal serial sampling, both ranks make the same calls.
+void deferred_context_sampled_pair() {
+    using ScoredDeferred = DeferredContext<ScoredEngine>;
+    constexpr std::uint32_t slots = 8U;
+    const auto policy = sv::DraftContextPolicy::resolve(4U, true, true, true, slots, 64U, 16384U);
+    check(policy.rows_per_slot != 0U && std::string_view(policy.reason) == "admitted-greedy-lanes",
+          "sampled capability admits the tape for greedy lanes");
+    auto cc = config(3U, 64U);
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.lane_spec_regime = true;
+    cc.batch_mtp = true;
+    cc.sampled_windows = true;
+    cc.draft_context = policy;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    schedule.exact_schedule = true;
+    schedule.learn_cost = false;
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    ScoredDeferred lead(slots, t0, true, 64U), peer(slots, t1, false, 64U);
+    auto lead_backend = gs::make_glm_cohort(lead, cc);
+    auto peer_backend = gs::make_glm_cohort(peer, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    options.window_scores_on_lead = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*peer_backend, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+            t1.abort(follower_error);
+        }
+    });
+    auto reqs = requests(slots);
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        auto& r = reqs[i];
+        r.stop.clear();
+        if (i < 2U) {  // sampled, short: the cohort then runs six greedy lanes, wider than the four-lane regime
+            r.sampling = {0.6F, 2U, 1.0F, 0.0F, i + 41U};
+            r.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            r.max_tokens = 5U;
+        } else {
+            r.max_tokens = i < 4U ? 12U : 28U;  // then four greedy lanes draft again and replay their tapes
+        }
+    }
+    std::vector<sv::CohortResult> results;
+    try {
+        sv::ReplicatedCohort pair(*lead_backend, t0, options);
+        sv::CohortDecoder dec(pair, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        results = dec.take_finished();
+        pair.close();
+    } catch (const std::exception& e) {
+        check(false, std::string("sampled deferred context lead: ") + e.what());
+        t0.abort(e.what());
+    }
+    follower.join();
+    check(follower_error.empty(), "sampled deferred context peer: " + follower_error);
+    check(results.size() == reqs.size(), "sampled deferred context: every request finished");
+    for (const auto& result : results) {
+        const auto& r = reqs.at(static_cast<std::size_t>(result.id - 100U));
+        check(result.error.empty(), "sampled deferred context: request succeeded (" + result.error + ")");
+        if (r.sampling.temperature == 0.0F) check(result.ids == solo(r), "sampled deferred context: greedy ids match solo");
+        else check(result.ids == solo_sampled(r), "sampled deferred context: coupled sampled ids match serial sampling");
+    }
+    check(lead.log == peer.log && lead.ctx == peer.ctx, "sampled deferred context: identical pair calls and commits");
+    check(lead.retained_rows > 0U && lead.reseed_rows > 0U, "greedy lanes deferred and replayed beside sampled capability");
+}
+
 void deferred_draft_context() {
     constexpr auto admitted = sv::DraftContextPolicy::resolve(4U, true, true, false, 8U, 4096U, 16384U);
     static_assert(admitted.rows_per_slot == 256U && admitted.defers(5U) && !admitted.defers(4U));
     static_assert(sv::DraftContextPolicy::resolve(0U, true, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, false, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, false, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
-    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    // The sampled capability admits the tape (greedy lanes defer; sampled lanes never do).
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 256U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, true, false, 4U, 4096U, 16384U).rows_per_slot == 0U);
     const auto incumbent = run_deferred_context_pair<Engine>({});
     check(run_deferred_context_pair<DeferredEngine>({}) == incumbent,
           "GLM draft-context OFF executes the incumbent call trace byte for byte");
     (void)run_deferred_context_pair<DeferredEngine>(admitted);
+    deferred_context_sampled_pair();
 
     // Check bounded storage without making the engine fixture generate beyond the context.
     sv::DraftContextTape tape(2U, {1U, 1U, "admitted"});
