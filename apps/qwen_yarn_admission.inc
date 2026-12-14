@@ -506,7 +506,7 @@ inline EffectiveConfig resolve_yarn_config(const RequestedOptions& request,
         }
         o.known_prefill_workspace_budget = 8U * gib;
         o.known_prefill_metadata_budget = gib;
-        o.known_prefill_uma_budget = std::min(120U * gib, *memory.total);
+        o.known_prefill_uma_budget = std::min(memory.uma_policy.ceiling_bytes, *memory.total);
         o.known_prefill_host_headroom = env_is(result.environment,"STRIX_QWEN_YARN_HOST_RESERVE","1")
             ? yarn_legacy_host_reserve : 0U;
         o.known_prefix_prefill_rows = 8192U;

@@ -14,9 +14,9 @@ foreach(test runtime http_replay registry turn_cache)
     set_tests_properties(session_${test} PROPERTIES TIMEOUT 120)
 endforeach()
 set(_strix_session_root "${REPO_ROOT}")
-    add_library(strix_lookup STATIC "${REPO_ROOT}/src/spec/lookup/index.cpp")
-    target_include_directories(strix_lookup PUBLIC "${REPO_ROOT}/include")
-    target_compile_features(strix_lookup PUBLIC cxx_std_20)
+    include("${REPO_ROOT}/cmake/StrixDeploy.cmake")
+    strix_add_deploy_tests()
+    include("${REPO_ROOT}/cmake/StrixSpec.cmake")
     add_library(minimax_service_host STATIC
         "${REPO_ROOT}/src/minimax/engine/mm_defaults.cpp"
         "${REPO_ROOT}/src/minimax/model_description.cpp"
@@ -24,16 +24,13 @@ set(_strix_session_root "${REPO_ROOT}")
         "${REPO_ROOT}/src/model_graph/model_graph.cpp"
         "${REPO_ROOT}/src/model_graph/plan.cpp"
         "${REPO_ROOT}/src/minimax/engine/deployment.cpp"
-        "${REPO_ROOT}/src/deploy/device.cpp"
-        "${REPO_ROOT}/src/deploy/spec.cpp"
-        "${REPO_ROOT}/src/deploy/plan.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_api.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_observe.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_chat.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_tokenizer.cpp")
     target_include_directories(minimax_service_host PUBLIC "${REPO_ROOT}/include" "${REPO_ROOT}/src")
     target_compile_features(minimax_service_host PUBLIC cxx_std_20)
-    target_link_libraries(minimax_service_host PUBLIC strix_session_runtime strix_lookup)
+    target_link_libraries(minimax_service_host PUBLIC strix_session_runtime strix_lookup strix_deploy)
     add_library(strix_minimax_session_service STATIC
         "${REPO_ROOT}/src/minimax/serve/session_service.cpp"
         "${REPO_ROOT}/src/minimax/serve/serve_runtime.cpp")
@@ -97,19 +94,23 @@ endif()
 
 
 # Independent archived-source witnesses never replace frozen expectations.
-get_target_property(original_headers minimax_original_family INTERFACE_INCLUDE_DIRECTORIES)
-list(GET original_headers 0 original_include)
-get_filename_component(original_root "${original_include}" DIRECTORY)
-if(EXISTS "${original_root}/tests/minimax_api_tests.cpp")
-    add_executable(minimax_original_api_r7 "${original_root}/tests/minimax_api_tests.cpp")
-    target_link_libraries(minimax_original_api_r7 PRIVATE minimax_original_family)
-    add_test(NAME minimax-original-api COMMAND minimax_original_api_r7)
-    set_tests_properties(minimax-original-api PROPERTIES TIMEOUT 120)
+if(TARGET minimax_original_family)
+    get_target_property(original_headers minimax_original_family INTERFACE_INCLUDE_DIRECTORIES)
+    list(GET original_headers 0 original_include)
+    get_filename_component(original_root "${original_include}" DIRECTORY)
+    if(EXISTS "${original_root}/tests/minimax_api_tests.cpp")
+        add_executable(minimax_original_api_r7 "${original_root}/tests/minimax_api_tests.cpp")
+        target_link_libraries(minimax_original_api_r7 PRIVATE minimax_original_family)
+        add_test(NAME minimax-original-api COMMAND minimax_original_api_r7)
+        set_tests_properties(minimax-original-api PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 set(MINIMAX_WIRE_CAPTURE_SOURCE "" CACHE FILEPATH "Optional host wire witness source")
 if(MINIMAX_WIRE_CAPTURE_SOURCE)
     add_executable(minimax_wire_current "${MINIMAX_WIRE_CAPTURE_SOURCE}")
     target_link_libraries(minimax_wire_current PRIVATE minimax_service_host)
-    add_executable(minimax_wire_original "${MINIMAX_WIRE_CAPTURE_SOURCE}")
-    target_link_libraries(minimax_wire_original PRIVATE minimax_original_family)
+    if(TARGET minimax_original_family)
+        add_executable(minimax_wire_original "${MINIMAX_WIRE_CAPTURE_SOURCE}")
+        target_link_libraries(minimax_wire_original PRIVATE minimax_original_family)
+    endif()
 endif()

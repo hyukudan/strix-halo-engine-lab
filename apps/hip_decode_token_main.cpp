@@ -2611,8 +2611,8 @@ static int run_decode_entry(
     auto target_architecture = original_work_device->architecture();
     if (const auto suffix = target_architecture.find(':'); suffix != std::string::npos)
         target_architecture.resize(suffix);
-    if (target_architecture != "gfx1151")
-        throw std::invalid_argument("native decoder requires observed gfx1151 without architecture override");
+    if (!strix::device::qualified_hip_uma(bound, target_architecture, original_work_device->device_index()))
+        throw std::invalid_argument("native decoder requires a qualified bound HIP UMA target and matching wave layout");
 
     strix::ExecutionBindingRequest
         binding_request;
@@ -3656,17 +3656,17 @@ static int run_decode_entry(
     const auto registered_observation = [&] {
         auto caps=prompt_capabilities;
         auto post=prompt_memory;
-        const auto physical=strix::observe_linux_uma_memory().memory;
         const auto device=strix::decode_cli::observe_prefill_memory(caps);
-        post.total=physical.mem_total_bytes; post.available=physical.mem_available_bytes;
+        post.total=device.total; post.available=device.available;
+        post.uma_policy=device.uma_policy;
         post.gtt_limit=device.gtt_limit; post.gtt_used=device.gtt_used;
         post.yarn_registered_rolling_owner=ple_reclaimer && ple_reclaimer->rolling()?ple_reclaimer->owner_bytes():0U;
         post.refresh_registered=[&](strix::decode_cli::PrefillMemory& sample) {
             auto fresh_caps=prompt_capabilities;
-            const auto fresh_physical=strix::observe_linux_uma_memory().memory;
             const auto fresh_device=strix::decode_cli::observe_prefill_memory(fresh_caps);
-            sample.total=fresh_physical.mem_total_bytes.value_or(0);
-            sample.available=fresh_physical.mem_available_bytes.value_or(0);
+            sample.total=fresh_device.total.value_or(0);
+            sample.available=fresh_device.available.value_or(0);
+            sample.uma_policy=fresh_device.uma_policy;
             sample.gtt_limit=fresh_device.gtt_limit.value_or(0);
             sample.gtt_used=fresh_device.gtt_used.value_or(0);
         };

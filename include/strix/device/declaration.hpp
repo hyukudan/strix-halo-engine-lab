@@ -5,6 +5,7 @@
 #include "strix/r1_rows_tiles.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -116,6 +117,16 @@ struct Link {
     double gbps_measured = 0.0;
     std::uint64_t rtt_us_measured = 0;
     std::string port; // shared resource; default "link-<name>"
+    // A topology projection already has a resolved cost (including fractional
+    // RTTs and explicitly unknown rates). Never re-price it from the class.
+    std::optional<DirectLinkCost> projected_cost{};
+};
+
+// A rank's raw device counters, projected only from an observation. Neither
+// value can be declared in a device file or inferred from an installed size.
+struct MemoryObservation {
+    std::uint64_t visible_bytes = 0;
+    std::optional<std::uint64_t> free_bytes{};
 };
 
 struct Descriptor {
@@ -154,7 +165,18 @@ struct Descriptor {
     std::string driver;
     std::string firmware;
     std::string corun_qualification;
+    MemoryObservation observation{}; // topology projections only, never a bindable identity
 };
+
+// Project a declaration for offline inspection only. Inferred properties never become identity
+// requirements on a bindable entry. A remote attachment is independent of the remote GPU's backing.
+struct PlanningView {
+    std::string arch;
+    Attach attach;
+    bool unified = false;
+    std::string host_link;
+};
+[[nodiscard]] PlanningView planning_view(const Descriptor& gpu);
 
 struct Policy {
     std::string name;

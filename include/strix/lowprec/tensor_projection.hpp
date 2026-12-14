@@ -80,7 +80,7 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 [[nodiscard]] constexpr TensorActivation tensor_w8a8_activation(
     TensorWeight weight, DeviceCaps device, unsigned k) noexcept {
     const bool cuda = device.family == InstructionFamily::nv_blackwell;
-    const bool hip = device.device == Device::rdna3 || device.device == Device::rdna35;
+    const bool hip = device.device == Device::rdna3 || is_rdna35(device.device);
     if (k == 0U) return TensorActivation::bf16;
     if (weight == TensorWeight::int8_row && k <= kTensorInt8DotMaxK &&
         ((cuda && device.supports(MatrixClass::int8)) ||

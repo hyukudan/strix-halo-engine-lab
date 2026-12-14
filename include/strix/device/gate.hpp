@@ -70,7 +70,7 @@ struct Request {
     std::string select; // declared device id; empty = the single eligible device
     int ordinal = -1;   // an operator-given runtime index: it must name an eligible device, it is never an identity
     std::string role;   // optional: the device must carry this role
-    std::string profile; // optional: --device-profile / STRIX_DEVICE_PROFILE, replaces the entry's profile and memory_gib
+    std::string profile; // optional: --device-profile / STRIX_DEVICE_PROFILE, selects a profile independently of memory_gib
 };
 
 struct Bound {
@@ -87,6 +87,10 @@ struct Bound {
     // backend binder publishes them for the runtime device it bound, after it owns it (publish_bound_plans).
     std::vector<r1_rows_tiles::DeviceTable> r1_rows_tiles;
 };
+
+// Qualification requires a bound, observed target and its actual wave layout. A planning profile,
+// generic family match or memory emulation cannot certify a native operation.
+[[nodiscard]] bool qualified_hip_uma(const Bound* bound, std::string_view observed_arch, int ordinal) noexcept;
 
 // Thrown for every refusal; what() is the one line to show the operator.
 struct Refusal : std::runtime_error {
@@ -118,7 +122,11 @@ struct Environment {
 // Loads the declaration (explicit path > STRIX_DEVICES > per-user default), enumerates and resolves.
 // `request.select` empty falls back to STRIX_DEVICE. Throws Refusal.
 [[nodiscard]] Bound start_gate(Enumerator& enumerator, Request request, const std::string& devices_path = {});
-// The binding's measured plan data, published for the runtime device the backend binder now owns (HIP / CUDA gate,
+// Replace a preliminary management listing with the confirmed runtime identity and capacity before publication.
+// Throws Refusal without changing the existing binding if the runtime mapping or budget is invalid.
+void confirm_runtime_device(Bound& bound, const Visible& runtime);
+
+// The binding's budget and measured plan data, published for the runtime device the backend binder now owns (HIP / CUDA gate,
 // after the device is set): that device's launches read these tables and no other start's.
 void publish_bound_plans(const Bound& bound, r1_rows_tiles::Runtime runtime, int runtime_ordinal);
 

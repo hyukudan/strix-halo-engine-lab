@@ -73,8 +73,21 @@ constexpr const ArchCaps& caps(Target t) {
     return kUnknown;
 }
 
+// A target ID can qualify its ISA with signed features. Refuse malformed or
+// conflicting qualifiers before using the base ISA to select a kernel.
 constexpr std::string_view base_name(std::string_view name) {
-    return name.substr(0, name.find(':'));
+    const auto base = name.substr(0, name.find(':'));
+    name.remove_prefix(base.size());
+    bool xnack = false, sramecc = false;
+    while (!name.empty()) {
+        name.remove_prefix(1);
+        const auto feature = name.substr(0, name.find(':'));
+        if (!xnack && (feature == "xnack+" || feature == "xnack-")) xnack = true;
+        else if (!sramecc && (feature == "sramecc+" || feature == "sramecc-")) sramecc = true;
+        else return {};
+        name.remove_prefix(feature.size());
+    }
+    return base;
 }
 
 constexpr Target target_from_name(std::string_view name) {
@@ -122,7 +135,7 @@ constexpr std::string_view launch_refusal(std::string_view name, unsigned wave_s
 // Compile-time dispatch: template kernels take a Target parameter and read ArchTraits<T>::caps.
 template <Target T>
 struct ArchTraits {
-    static constexpr const ArchCaps& value = caps(T);
+    static constexpr ArchCaps value = caps(T);
     static constexpr bool wave32 = value.wave_size == 32U;
     static constexpr bool unified = value.memory == Memory::Unified;
 };

@@ -1,5 +1,6 @@
 #include "strix/device/topology.hpp"
 
+#include "strix/device/budget.hpp"
 #include "strix/device/link_class.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/model_description.hpp"
@@ -103,11 +104,8 @@ TopologyNode parse_node(const std::string& id, const Value& v) {
         const double gib = positive(*x, key + ".memory_gib");
         // Not capped by the profile: a unified-memory profile's size depends on the node's GTT setting. The observation
         // (observe()) refuses a declared size above what the node reports.
-        // Range check before the conversion: llround of >= 2^63 is undefined, and a size that rounds to 0 bytes would read as
-        // "no limit" downstream.
-        const double bytes = gib * kGiB;
-        if (!(bytes >= 0.5 && bytes < 9.0e18)) bad(key + ".memory_gib", "out of range (1 byte .. 8 EiB)");
-        n.memory_bytes = static_cast<std::uint64_t>(std::llround(bytes));
+        if (gib * kGiB < 0.5 || gib * kGiB >= 9.0e18) bad(key + ".memory_gib", "out of range (1 byte .. 8 EiB)");
+        n.memory_bytes = gib_bytes(gib, key + ".memory_gib");
         n.memory_source = FactSource::declared;
     }
     if (profile && profile->name == "custom" && !find(t, "memory_gib")) bad(key + ".memory_gib", "required with profile custom");
@@ -225,7 +223,11 @@ std::string body_json(const Topology& t) {
            << ",\"fp16_tflops\":" << num(n.fp16_tflops) << ",\"units\":" << n.units
            << ",\"compute_source\":" << quoted(fact_source_name(n.compute_source)) << ",\"roles\":[";
         for (std::size_t r = 0; r < n.roles.size(); ++r) os << (r ? "," : "") << quoted(n.roles[r]);
-        os << "]}";
+        os << "]";
+        if (n.observation.visible_bytes) os << ",\"visible_bytes\":" << n.observation.visible_bytes;
+        if (n.observation.free_bytes)
+            os << ",\"free_bytes\":" << *n.observation.free_bytes << ",\"available_bytes\":" << n.placement_bytes();
+        os << "}";
     }
     os << "],\"links\":[";
     for (std::size_t i = 0; i < t.links.size(); ++i) {
@@ -285,18 +287,21 @@ std::vector<const TopologyLink*> Topology::links_between(std::uint32_t a, std::u
     return out;
 }
 
+DirectLinkCost Topology::direct_cost(std::uint32_t a, std::uint32_t b) const {
+    DirectLinkCost cost;
+    for (const auto* link : links_between(a, b))
+        cost.add(link->gbytes_ps, link->rtt_us, link->uncertainty);
+    return cost;
+}
+
 double Topology::direct_gbytes_ps(std::uint32_t a, std::uint32_t b) const {
-    double sum = 0;
-    for (const auto* l : links_between(a, b)) {
-        if (l->gbytes_ps <= 0) return 0; // one unknown link makes the total unknown
-        sum += l->gbytes_ps;
-    }
-    return sum;
+    return direct_cost(a, b).gbytes_ps;
 }
 
 bool Topology::uniform() const noexcept {
     for (const auto& n : nodes)
-        if (n.memory_bytes != nodes.front().memory_bytes || n.memory_gbytes_ps != nodes.front().memory_gbytes_ps ||
+        if (n.memory_bytes != nodes.front().memory_bytes || n.placement_bytes() != nodes.front().placement_bytes() ||
+            n.memory_gbytes_ps != nodes.front().memory_gbytes_ps ||
             n.fp16_tflops != nodes.front().fp16_tflops || n.units != nodes.front().units)
             return false;
     return true;
@@ -431,24 +436,34 @@ Topology resolve_topology(const Topology* declared, const LocalIdentity& identit
 
 void observe(Topology& t, std::uint32_t rank, const ObservedNode& o) {
     if (rank >= t.size()) throw std::invalid_argument("observe: rank " + std::to_string(rank) + " is not declared");
-    auto& n = t.nodes[rank];
+    auto n = t.nodes[rank]; // validate the complete sample before publishing any field
     const std::string key = "nodes." + n.id;
     if (!o.arch.empty()) {
         if (!n.arch.empty() && n.arch != o.arch)
             throw std::invalid_argument(key + ": declared arch " + n.arch + " but this node reports " + o.arch);
         n.arch = o.arch;
     }
-    if (!o.vendor.empty() && n.vendor.empty()) n.vendor = o.vendor;
+    if (!o.vendor.empty()) {
+        if (!n.vendor.empty() && n.vendor != o.vendor)
+            throw std::invalid_argument(key + ": declared vendor " + n.vendor + " but this node reports " + o.vendor);
+        n.vendor = o.vendor;
+    }
+    if (o.memory_free_bytes && (!o.memory_total_bytes || *o.memory_free_bytes > o.memory_total_bytes))
+        throw std::invalid_argument(key + ": inconsistent free memory observation");
     if (o.memory_total_bytes) {
+        n.observation = {o.memory_total_bytes, o.memory_free_bytes};
         if (n.memory_source == FactSource::declared && n.memory_bytes > o.memory_total_bytes)
             throw std::invalid_argument(key + ".memory_gib: declares " + gib_text(n.memory_bytes) + " but the node reports " +
                                         gib_text(o.memory_total_bytes) + " usable");
         if (n.memory_source != FactSource::declared) {
             n.memory_bytes = o.memory_total_bytes;
+            if (const auto* p = find_profile(n.profile); p && p->unified && p->memory_source == "specified")
+                n.memory_bytes = std::min(n.memory_bytes, p->memory_bytes);
             n.memory_source = FactSource::observed;
         }
     }
     if (o.units && n.compute_source != FactSource::declared && n.units == 0) n.units = o.units;
+    t.nodes[rank] = std::move(n);
 }
 
 TopologyEnvironment read_topology_environment() { return {env("STRIX_TOPOLOGY"), env("STRIX_NODE")}; }
@@ -550,6 +565,7 @@ Declaration to_declaration(const Topology& t) {
         if (!n.vendor.empty()) g.vendor = parse_vendor(n.vendor);
         g.arch = n.arch;
         g.memory_bytes = n.memory_bytes;
+        g.observation = n.observation;
         // attach left empty: a cluster has no declaring machine, every node is reached only through [links].
         g.roles = n.roles.empty() ? std::vector<std::string>{"pair", "decode", "prefill"} : n.roles;
         g.profile = n.profile;
@@ -568,6 +584,7 @@ Declaration to_declaration(const Topology& t) {
         k.gbps_measured = l.measured ? l.gbytes_ps * 8.0 : 0.0;
         k.rtt_us_measured = l.rtt_measured ? static_cast<std::uint64_t>(std::llround(l.rtt_us)) : 0;
         k.port = l.port;
+        k.projected_cost.emplace().add(l.gbytes_ps, l.rtt_us, l.uncertainty);
         d.links.push_back(std::move(k));
     }
     return d;

@@ -125,6 +125,9 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     require(planned.find("kind")->as_string() == "plan" && !planned.find("measurement")->as_bool() &&
             planned.find("status")->as_string() == "refused" && planned.find("device_budgets")->size() == 1,
             "plan reports budgets and preserves unknown admission");
+    const auto& ceiling = planned.find("device_budgets")->as_array().front();
+    require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
+            ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
     require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
     require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
 
@@ -681,6 +684,41 @@ void deployment(const fs::path& fixture, const Probes& probes, const ExecutableE
     const auto native = strix::deploy::resolve_native_route(spec, observations, *provider);
     require(!native.refused && parse_json(native.route_json).find("route_id")->as_string() ==
         result.find("route")->find("route_id")->as_string(), "CLI route equals provider resolution with the same budgets");
+
+    const auto dual_file = file.parent_path().parent_path() / "two-ports.toml";
+    {
+        std::ofstream ports(dual_file);
+        ports << R"(schema = "strix-devices-v1"
+[devices.a]
+profile = "strix-halo-128"
+[devices.b]
+profile = "gorgon-halo-192"
+memory_gib = 160
+[links.first]
+between = ["a", "b"]
+class = "usb4"
+gbps_measured = 16
+rtt_us_measured = 20
+[links.second]
+between = ["b", "a"]
+class = "usb4"
+gbps_measured = 24
+rtt_us_measured = 60
+)";
+    }
+    const auto dual = parse({"plan", asset.string(), "--context", "2048", "--devices", dual_file.string(), "--json"});
+    std::ostringstream dual_out;
+    const auto status = dispatch(dual, "test bin", STRIX_CLI_BUILD_DATA, probes, exists, dual_out);
+    fs::remove(dual_file);
+    require(status == 0, "CLI plan for heterogeneous pair");
+    const auto heterogeneous = parse_json(dual_out.str());
+    const auto& nodes = heterogeneous.find("deployment")->find("devices")->as_array();
+    const auto& transfers = heterogeneous.find("route")->find("options")->as_array().at(0).find("transfers")->as_array();
+    require(nodes.size() == 2 && nodes[0].find("mem_total_bytes")->as_int() == 125829120000LL &&
+            nodes[1].find("mem_total_bytes")->as_int() == (160LL << 30) &&
+            nodes[0].find("unified")->as_bool() && nodes[1].find("unified")->as_bool() &&
+            transfers.size() == 2 && transfers[0].find("edges")->size() == 2 && transfers[1].find("edges")->size() == 2,
+            "CLI carries both planning budgets and both ports into each direction of the route");
 }
 
 // Collect launcher examples from inline code spans and fenced blocks in each quick-start guide.

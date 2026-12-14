@@ -150,7 +150,7 @@ struct Workspace {
 // value and step, bit for bit (host test). The scalar statement of the min / max clamp that integer_math::a4_codes_f (the
 // stream encoder's filtered division) applies to its non-NaN quotients.
 STRIX_CSR_HD inline int a4_code_of_rint(float q) {
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__CUDACC__)
     const float c = std::fmin(std::fmax(q, -7.0F), 7.0F);
 #else
     const float c = __builtin_fminf(__builtin_fmaxf(q, -7.0F), 7.0F);

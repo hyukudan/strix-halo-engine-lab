@@ -25,6 +25,21 @@ typed launch bindings for its kernels and supported operand forms. The
 input to admission alongside route, format and numerical policy.
 [Model specifications](../model-specification.md) · [Español](shared-cores.es.md#ejecución-y-admisión-de-pesos)
 
+The catalogue keeps the original ordered key list for inspection. A key can
+have several implementations when their target masks are disjoint. The
+[launcher declarations](../../data/catalog/instances.toml) name each additional
+target and any required CUDA feature. SM89, SM120 and SM121 have distinct
+implementation identities. The same rule separates HIP target identity from
+the RDNA 3.5 instruction class.
+
+A mask or a CUDA capability query without a module describes a host inventory.
+For a runtime lookup, supply the selected module's
+[image set](../../include/strix/cuda/arch/native_images.hpp). An empty set
+declines every CUDA candidate. A native NVFP4 launcher requires its matching
+120a or 121a feature object. A dependent launch requires support in both the
+module and the device. Virtual targets alone establish no real image.
+Matching a declaration supplies no model qualification or performance result.
+
 ## Resources and ownership
 
 `Buffer`, `Queue` and `Event` are opaque, move-only RAII handles. Default,

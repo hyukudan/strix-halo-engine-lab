@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/cuda/arch/native_images.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/graph/stage_graph.hpp"
 #include "strix/lever.hpp"
@@ -7,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <span>
 #include <string_view>
@@ -24,6 +26,11 @@ enum class ArchMask : std::uint8_t {
     none = 0,
     sm120 = 1U << 0U,
     gfx1151 = 1U << 1U,
+    sm89 = 1U << 2U,
+    sm121 = 1U << 3U,
+    gfx1150 = 1U << 4U,
+    gfx1152 = 1U << 5U,
+    gfx1153 = 1U << 6U,
 };
 
 constexpr ArchMask operator|(ArchMask lhs, ArchMask rhs) noexcept {
@@ -94,6 +101,7 @@ struct LaunchSite {
 struct LauncherRef {
     std::string_view symbol, source, mode;
     std::uint32_t max_rows; // Can be smaller than the top of a rows class.
+    cuda::arch::Feature feature = cuda::arch::Feature::portable;
 };
 
 struct EntryLaunch {
@@ -141,12 +149,12 @@ struct KernelEntry {
 
 class Catalog {
 public:
-    // Borrows static rows and key strings. Each backend key is unique.
-    // Duplicate keys or incomplete entries reject the entire addition.
+    // Borrows static rows and key strings. A key can have disjoint target variants.
+    // Overlapping masks, duplicate identities for a key or incomplete entries reject the entire addition.
     void add(std::span<const KernelEntry> entries);
     [[nodiscard]] std::span<const KernelEntry* const> find(const KernelKey&, device::ArchMask) const;
-    // The present runtime capability type describes CUDA compute capability.
-    // HIP callers pass arch_mask(runtime.arch) through the mask overload.
+    // An architecture-only query lists declarations. A bound query also enforces
+    // the module images and launch features of the selected runtime.
     [[nodiscard]] std::span<const KernelEntry* const> find(const KernelKey&, const device::Capabilities&) const;
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] static std::span<const KernelEntry> builtin_entries(Backend) noexcept;
@@ -156,7 +164,7 @@ private:
     struct Less {
         bool operator()(const KernelKey&, const KernelKey&) const noexcept;
     };
-    std::map<KernelKey, const KernelEntry*, Less> entries_;
+    std::map<KernelKey, std::list<const KernelEntry*>, Less> entries_;
 };
 
 // Bind one step of the compiled serial schedule to a typed HIP launcher. The

@@ -69,9 +69,10 @@ Un único resolvedor (`include/strix/device/budget.hpp`) sirve a todas las rutas
 3. la memoria del perfil;
 4. nada: la ruta usa lo que la tarjeta tiene libre, como sin perfil.
 
-Un presupuesto declarado mayor que la tarjeta se rechaza al arrancar. Uno menor es una emulación: la ruta se comporta
-como en el dispositivo menor (memoria libre = el presupuesto menos lo que ya ocupa la tarjeta). La línea de recibo del
-dispositivo y `/api/status` muestran `profile=` y el presupuesto solo cuando se declara uno.
+Seleccionar un perfil con `--device-profile` o `STRIX_DEVICE_PROFILE` conserva el límite explícito de `memory_gib`.
+Al arrancar se rechaza un límite explícito superior al total visible. De un presupuesto menor se descuenta
+la memoria ya ocupada. Si falta la lectura de memoria libre, su valor sigue siendo desconocido. La línea de
+recibo del dispositivo y `/api/status` muestran `profile=` y el presupuesto solo cuando se declara uno.
 
 | Ruta | Qué dimensiona el presupuesto |
 |---|---|
@@ -121,6 +122,14 @@ para esa observación.
 Para planificar, `gorgon-halo-192` usa por defecto 192 GiB de memoria unificada total. El ancho de banda y el
 número de CU siguen sin medirse y figuran como cero. El identificador de arquitectura del runtime está por
 confirmar, así que `arch` está vacío y el perfil se selecciona por nombre.
+Una declaración sin identidad aporta el tipo de memoria y la arquitectura conocida solo para planificar.
+Para vincular una GPU hacen falta una identidad y un rol. Si se observan 176 GiB visibles, ese es el límite
+del perfil. Con un tope explícito de 160 GiB y 20 GiB ocupados quedan 140 GiB antes de las reservas. La
+memoria disponible del host y la GPU limitan por separado las asignaciones sobre el mismo respaldo físico.
+
+El prefill automático en UMA mantiene el límite de 120 GiB del host para Strix Halo y comprueba la GTT
+por separado. Aumentar el límite declarado requiere lecturas compatibles del host, del runtime y de la GTT.
+La ejecución nativa sigue exigiendo una arquitectura cualificada con el tamaño de onda correspondiente.
 
 Para ajustar un rango durante la ejecución, selecciona su perfil y fija `memory_gib`, `bandwidth_gbytes_ps` o
 `units` en su entrada de la declaración de dispositivos o de la topología. Un `memory_gib` explícito tiene

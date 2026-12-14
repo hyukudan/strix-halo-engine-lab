@@ -72,7 +72,7 @@ __global__ void read_kernel(lp::KvQReadContract contract, lp::KvQReadArgs args) 
 } // namespace detail
 
 inline constexpr bool supports_native(lp::DeviceCaps caps, lp::MatrixClass matrix) {
-    return (caps.device == lp::Device::rdna3 || caps.device == lp::Device::rdna35) && caps.supports(matrix) &&
+    return (caps.device == lp::Device::rdna3 || lp::is_rdna35(caps.device)) && caps.supports(matrix) &&
            (matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::fp16 || matrix == lp::MatrixClass::iu8 || matrix == lp::MatrixClass::iu4);
 }
 

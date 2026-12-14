@@ -107,7 +107,7 @@ template <class Format>
                 .max_rows = exec::kCohortTableMaxRows, .register_wmma = false,
                 .includes_verify = fixed_cuda, .cuda_fixed = fixed_cuda};
     if (fixed_cuda) return {};
-    if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
+    if (is_rdna35(caps.device) || caps.device == Device::rdna3)
         return {.activation = MatrixClass::bf16, .min_rows = 1U, .max_rows = exec::kCohortTableMaxRows,
                 .register_wmma = false, .includes_verify = true};
     return {};

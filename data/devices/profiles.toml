@@ -72,6 +72,9 @@ display = "AMD Ryzen AI Max+ 395 / Radeon 8060S (128 GB)"
 vendor = "amd"
 arch = "gfx1151"
 memory_bytes = 125829120000
+installed_bytes = 137438953472
+# Incumbent automatic UMA prefill envelope, independent of GPU aperture and current host availability.
+prefill_uma_bytes = 128849018880
 memory_gbytes_ps = 243
 peaks = { fp32 = 29.7, fp16 = 59.4, bf16 = 59.4, fp8 = 0, fp4 = 0, int8 = 59.4 }
 units = 40

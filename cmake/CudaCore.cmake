@@ -619,6 +619,8 @@ if(BUILD_TESTING)
     set_tests_properties(cuda_core_flash_bench PROPERTIES LABELS "gpu;cuda")
 endif()
 
+strix_cuda_module_images(strix_cuda_core_kernels strix_cuda_core_fp4)
+
 # FAST8 needs a feature-specific image and must not select a generic SM120
 # image whose MMA helper traps. Other device generations are rejected at runtime.
 get_target_property(_cc_archs strix_cuda_core_kernels CUDA_ARCHITECTURES)
