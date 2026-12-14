@@ -7,6 +7,7 @@
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
+#include "strix/ds41_prefill_budget.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
 #include "strix/ds41_flash_runs.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
@@ -828,8 +829,10 @@ struct DevicePrefill::Impl : LayerTemps {
         Dev<std::uint32_t> idx, idx_count;  // [rows][topk], [rows]
     };
     std::vector<LayerState> attn;
-    Dev<std::uint8_t> candidates;  // per window of the candidate source: window_rows x ceil(max_count / block) bytes
-    std::size_t cand_window_bytes = 0;
+    // Candidate pool (ds41_prefill_budget.hpp CandidateTable): one slot per window THIS RANK computes in a run (its local
+    // window number), each window_rows rows of candidate bits (one bit per block, strix/attn/candidate_bits.hpp)
+    Dev<std::uint32_t> candidates;
+    std::size_t cand_window_words = 0, cand_slots = 0;
     // The window ring of the layer being run, one slot per position (capacity max_positions + window_rows): every
     // window K/V of the layer is written before its attention windows, which then depend only on the layer's caches and
     // run on several lanes. Its live window goes to the layer's decode ring at the end.
@@ -1608,8 +1611,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         }
         m.attn.push_back(std::move(L));
     }
-    m.cand_window_bytes = W * ((P + attn::kCandBlockSize) / attn::kCandBlockSize);
-    m.candidates = Dev<std::uint8_t>((T / W + 1U) * m.cand_window_bytes);
+    {
+        const bool row_split = options.world == 2U && options.row_split;  // prefill_row_storage's rule for local rows
+        const std::size_t group_rows_cap = std::min<std::size_t>(options.chunk_rows, options.max_rows != 0U ? options.max_rows : options.max_positions);
+        const auto table = ds41::prefill_budget::candidate_table(T, P, W, m.split_min_rows, row_split, group_rows_cap, options.group_members);
+        m.cand_window_words = table.window_words;
+        m.cand_slots = table.slots;
+        m.candidates = Dev<std::uint32_t>(table.words());
+    }
     // a run's rows plus the window before it (restored from the layer's ring by extend) never share a slot
     m.prefill_capacity = static_cast<std::uint32_t>(T + W + attn::kWindow);
     m.prefill_ring = Dev<std::uint8_t>(std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes);
@@ -3945,7 +3954,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // window's rows, its window number in the run (candidate slot), and the member whose state it uses
                     for (std::size_t jw = grp != nullptr ? 0U : r0 / W; jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; ++jw) {
                         const auto& win = wins[mine_wins[jw]];
-                        const std::uint32_t w0 = win.lrow0, Rw = win.rows, wi = mine_wins[jw];
+                        const std::uint32_t w0 = win.lrow0, Rw = win.rows;
+                        // the window's candidate slot: its number among this rank's windows (the source layer and the
+                        // user layers of a run walk the same windows, so they meet in the same slot)
+                        if (jw >= m.cand_slots) throw std::logic_error("deepseek41 prefill: a rank's windows exceed the candidate slots");
                         auto& L = Lof(win.seg);
                         // the member's idx / idx_count rows are numbered from its first local row (solo: the run's)
                         const std::uint32_t ibase = grp != nullptr ? seg_lbase[win.seg][me] : 0U;
@@ -3981,7 +3993,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                           : r.candidate_user ? attn::Pool::candidate_user : attn::Pool::plain;
                                 sv.pos = pos;
                                 sv.scores = ln.index_scores.p;
-                                sv.candidates = m.candidates.p + std::size_t{wi} * m.cand_window_bytes;
+                                sv.candidates = m.candidates.p + jw * m.cand_window_words;
                                 sv.keys = ln.select_keys.p;
                                 sv.idx = L.idx.p + std::size_t{w0 - ibase} * attn::kTopK;
                                 sv.idx_count = L.idx_count.p + (w0 - ibase);
@@ -5169,7 +5181,7 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.rows = std::min(o.chunk_rows, o.max_rows != 0U ? o.max_rows : o.max_positions);
     cap.member_rows = group_rows();
     cap.window_rows = o.window_rows;
-    if (m.cand_window_bytes != 0U) cap.windows = m.candidates.n / m.cand_window_bytes;
+    if (m.cand_window_words != 0U) cap.windows = m.cand_slots;
     cap.local_rows = m.streams[0].n / (std::size_t{m.model.config.hc_mult} * m.model.config.hidden_size);
     cap.split_class_mask = 1U;
     cap.rejected_class_mask = kSoloRouteClass;  // the dense route class of every member is represented (bit 2 of #591 retired)
@@ -5254,7 +5266,7 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
     }
     // one chunk of rows (the attention chunk loop, the MoE chunk and the row buffers hold the whole group), and a candidate slot per window
     if (total > std::min(o.chunk_rows, max_rows)) throw std::invalid_argument("deepseek41 prefill: the group's rows exceed chunk_rows / max_rows");
-    if (m.cand_window_bytes != 0U && std::size_t{windows} * m.cand_window_bytes > m.candidates.n)
+    if (m.cand_window_words != 0U && windows > m.cand_slots)  // a rank never has more local windows than the group has windows
         throw std::invalid_argument("deepseek41 prefill: the group's windows exceed the candidate slots");
     plan.split = (cls & 1U) != 0U;
     plan.joint = (cls & 2U) != 0U;

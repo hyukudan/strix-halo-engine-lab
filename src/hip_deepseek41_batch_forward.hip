@@ -644,6 +644,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // of the source layers, the top-k rows into the scratch of their index sources and the candidate rows into the
     // segment's part of the candidate pool (as the source layer's selection leaves them in a whole step)
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging, alive until the step's synchronisation
+    std::vector<std::vector<std::uint32_t>> boundary_cand;  // the same for the candidate rows (the wire bytes as bit rows)
     if (tail) {
         namespace pipe = ds41::pipe;
         const std::size_t row_floats = std::size_t{hc} * H;
@@ -692,12 +693,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             }
             if (cut.candidate_source >= 0) {
                 const auto* k = b.find(pipe::SectionKind::candidates, static_cast<std::uint32_t>(cut.candidate_source));
-                if (k->bytes.size() > std::size_t{g.count} * m.cand_bytes)
-                    throw std::out_of_range("deepseek41 batch forward: boundary candidates past the segment's pool");
-                if (!k->bytes.empty())
-                    check(hipMemcpyAsync(m.candidates.p + std::size_t{g.first} * m.cand_bytes, k->bytes.data(), k->bytes.size(), hipMemcpyHostToDevice,
-                                         st),
+                // the wire carries one byte per block (k->first per row); the pool holds the same membership as bit rows
+                namespace bits = ::strix::attn::candidate_bits;
+                const std::size_t row_words = static_cast<std::size_t>(bits::words(k->first));
+                if (row_words > m.cand_words) throw std::out_of_range("deepseek41 batch forward: boundary candidates past the segment's pool");
+                if (!k->bytes.empty()) {
+                    auto& host = boundary_cand.emplace_back(std::size_t{g.count} * row_words, 0U);
+                    bits::pack_rows(k->bytes.data(), g.count, k->first, host.data());
+                    check(hipMemcpyAsync(m.candidates.p + std::size_t{g.first} * m.cand_words, host.data(), host.size() * sizeof(bits::Word),
+                                         hipMemcpyHostToDevice, st),
                           "boundary candidates");
+                }
             }
         }
         m.identity_pre = false;  // layer first_layer - 1's FFN ran: its pre collapses layer first_layer's attention input
@@ -1594,7 +1600,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 sv.pool = r.candidate_source ? attn::Pool::candidate_source : r.candidate_user ? attn::Pool::candidate_user : attn::Pool::plain;
                 sv.pos = m.pos64.p + g.first;
                 sv.scores = iv.scores;
-                sv.candidates = m.candidates.p + std::size_t{g.first} * m.cand_bytes;
+                sv.candidates = m.candidates.p + std::size_t{g.first} * m.cand_words;
                 sv.keys = m.select_keys.p + std::size_t{g.first} * m.max_count;
                 sv.idx = X.idx.p + std::size_t{g.first} * attn::kTopK;
                 sv.idx_count = X.idx_count.p + g.first;
@@ -2214,8 +2220,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             if (fcut.candidate_source >= 0) {
                 const std::uint32_t count = (g.position + g.count) / fcut.candidate_ratio;
                 const std::uint32_t stride = (count + geo.candidate_block - 1U) / geo.candidate_block;
-                pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(fcut.candidate_source), stride, g.count,
-                                download(m.candidates.p + std::size_t{g.first} * m.cand_bytes, std::size_t{g.count} * stride)};
+                // the wire bytes (one per block) from the pool's bit rows; a row's blocks past its own count are 0
+                namespace bits = ::strix::attn::candidate_bits;
+                const auto row_words = static_cast<std::size_t>(bits::words(stride));
+                const auto raw = download(m.candidates.p + std::size_t{g.first} * m.cand_words, std::size_t{g.count} * row_words * sizeof(bits::Word));
+                std::vector<bits::Word> words(std::size_t{g.count} * row_words);
+                if (!raw.empty()) std::memcpy(words.data(), raw.data(), raw.size());
+                pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(fcut.candidate_source), stride, g.count, {}};
+                k.bytes.resize(std::size_t{g.count} * stride);
+                bits::unpack_rows(words.data(), g.count, stride, [&](std::size_t r) {
+                    return bits::blocks((std::uint64_t{g.position} + r + 1U) / fcut.candidate_ratio, geo.candidate_block);
+                }, k.bytes.data());
                 b.sections.push_back(std::move(k));
             }
             front_out->push_back(std::move(b));

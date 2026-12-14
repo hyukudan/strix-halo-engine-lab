@@ -286,8 +286,8 @@ struct BatchForward::Impl {
     };
     std::vector<LayerScratch> scratch;
     std::vector<Dev<float>> ckv, cscore;  // per KV-owning layer: compressor inputs of the last step's rows (commit)
-    Dev<std::uint8_t> candidates;
-    std::size_t cand_bytes = 0, max_count = 1;  // per-row strides of the candidate pool and the index scores
+    Dev<std::uint32_t> candidates;  // candidate bits (strix/attn/candidate_bits.hpp): a step row's words start at row x cand_words
+    std::size_t cand_words = 0, max_count = 1;  // per-row strides of the candidate pool (32-bit words) and the index scores
     Dev<float> index_scores, iq, iw, attn_partial;
     Dev<std::uint32_t> select_keys;
     Dev<std::uint8_t> index_qprep;

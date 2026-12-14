@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
             auto* dcache = dev(cache); auto* dq = dev(rnd(rows * 32 * 128, -2, 2)); auto* dw = dev(rnd(rows * 32, -1, 1));
             auto* dpos = dev(pos); auto* drope = dev(rope);
             auto* dscores = dev_zero<float>(std::size_t{rows} * count); auto* dprep = dev_zero<std::uint8_t>(rows * g::kIdxPrepBytes);
-            auto* dcand = dev_zero<std::uint8_t>(std::size_t{rows} * (count / 8 + 1)); auto* dkeys = dev_zero<std::uint32_t>(std::size_t{rows} * count);
+            auto* dcand = dev_zero<std::uint32_t>(std::size_t{rows} * g::candidate_words(count)); auto* dkeys = dev_zero<std::uint32_t>(std::size_t{rows} * count);
             auto* didx = dev_zero<std::uint32_t>(rows * a::kTopK); auto* dcnt = dev_zero<std::uint32_t>(rows);
             const g::IndexView iv{rows, 1, count, dq, dw, drope, dpos, dcache, dscores, dprep};
             const g::SelectView sv{rows, 1, count, a::kTopK, a::kCandBlocks, a::kCandBlockSize, a::Pool::candidate_source, dpos, dscores, dcand, dkeys, didx, dcnt};

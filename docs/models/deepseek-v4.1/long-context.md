@@ -34,7 +34,7 @@ index keys); the rings are 2.9 MB whatever the length. 128K = 114 MB, 512K = 448
 
 The prefill computes all rows of a run layer by layer, so its row buffers grow with the rows of a run: about 366 KB per
 row on a row-split rank (two residual streams of 4 × 5120 floats are 160 KB of it), plus a candidate table of
-`rows × positions / 8` bytes. A whole 128K prompt would need ~50 GB next to the 80.2 GiB of weights.
+`rows × positions / 64` bytes (one bit per 8-position block; a row-split rank holds the rows of its own windows only). A whole 128K prompt would need ~50 GB next to the 80.2 GiB of weights.
 
 `PrefillOptions::max_rows` sizes the row buffers for one run and `max_positions` the caches for the whole sequence;
 `run(tokens)` starts a sequence, `extend(tokens)` continues it at `positions()`:
@@ -61,7 +61,7 @@ Every row and the final state equal those of one run of the whole prompt. A run'
 | prefill, runs of 32K rows | | | 93.05 | 93.69 | 94.97 |
 
 The decode state of one 512K sequence is 0.47 GiB. The prefill's peak is set by the rows of a run (~366 KB per row on a
-row-split rank) plus the candidate table (rows x positions / 8 bytes); a whole 128K prompt in one run would need ~50 GB
+row-split rank) plus the candidate table (rows x positions / 64 bytes, a rank's own windows); a whole 128K prompt in one run would need ~50 GB
 next to the weights, which does not fit, so long prompts run in pieces. The decode forward and the prefill are never
 resident together (the prefill's weights are freed before the decode loads).
 

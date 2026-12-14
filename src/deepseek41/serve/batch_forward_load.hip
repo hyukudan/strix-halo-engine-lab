@@ -93,7 +93,7 @@ std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOp
     std::uint32_t partial_blocks = 0;
     for (std::uint32_t r = 0; r < 2U; ++r)
         partial_blocks = std::max(partial_blocks, ds41::argmax_partial_blocks(ds41::vocab_slice(c.vocab_size, 2U, r).count));
-    n += W * cand_bytes + 2U * W * max_count * 4U;                                         // candidates, scores, keys
+    n += W * attn::hip::candidate_words(cand_bytes, 1U) * 4U + 2U * W * max_count * 4U;    // candidate bits, scores, keys
     n += W * attn::kIdxHeads * attn::kIdxDim * 4U + W * attn::kIdxHeads * 4U;              // iq, iw
     n += W * attn::hip::kIdxPrepBytes + W * attn::hip::kAttnGroupCount * 4U + 4U;          // qprep, tickets (+ router)
     n += W * attn::kHeads * attn::kMaxChunks * (2U + D) * 4U;                             // attention partials
@@ -644,9 +644,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.ckv[l] = m.track<float>(W * attn::kHeadDim);
             m.cscore[l] = m.track<float>(W * attn::kHeadDim);
         }
-    m.cand_bytes = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
-                                      : (m.max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
-    m.candidates = m.track<std::uint8_t>(W * m.cand_bytes);
+    {   // blocks of the longest row (one bit each)
+        const std::size_t blocks = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
+                                                      : (m.max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
+        m.cand_words = attn::hip::candidate_words(blocks, 1U);
+    }
+    m.candidates = m.track<std::uint32_t>(W * m.cand_words);
     check(hipMemsetAsync(m.candidates.p, 0, m.candidates.bytes(), m.stream), "candidates");
     m.index_scores = m.track<float>(W * m.max_count);
     m.select_keys = m.track<std::uint32_t>(W * m.max_count);

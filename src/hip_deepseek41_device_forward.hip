@@ -316,7 +316,7 @@ struct DeviceForward::Impl {
         Dev<float> ckv, cscore;  // compressor inputs of the last step's rows (the ratio-2 carry of a rolled-back window)
     };
     std::vector<LayerState> attn;
-    Dev<std::uint8_t> candidates;
+    Dev<std::uint32_t> candidates;  // candidate bits (strix/attn/candidate_bits.hpp): W rows of the longest row's words
     std::vector<hipEvent_t> op_events;  // op_timing: one per plan step + 1
     std::unique_ptr<ds41::StepTrace> trace;  // STRIX_DS41_STEP_TRACE (hip_ds41_step_trace.hpp), null when unset
     Dev<std::uint32_t> op_ids;           // op_timing: every layer's route ids of the step (copied on the stream)
@@ -399,6 +399,7 @@ struct DeviceForward::Impl {
     ds41::pipe::BoundaryGeometry geo;
     std::uint32_t last_position = 0;  // position of row 0 of the last step (export_boundary)
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
+    std::vector<std::uint32_t> boundary_cand;               // the same for its candidate rows (the wire bytes as bit rows)
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
     [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
@@ -877,8 +878,8 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     const std::size_t cand_bytes = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
                                                       : (max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
-    m.candidates = Dev<std::uint8_t>(W * cand_bytes);
-    check(hipMemsetAsync(m.candidates.p, 0, W * cand_bytes, m.stream), "candidates");
+    m.candidates = Dev<std::uint32_t>(W * attn::hip::candidate_words(cand_bytes, 1U));  // cand_bytes: blocks of the longest row, one bit each
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "candidates");
     m.index_scores = Dev<float>(W * max_count);
     m.select_keys = Dev<std::uint32_t>(W * max_count);
     m.iq = Dev<float>(W * attn::kIdxHeads * attn::kIdxDim);
@@ -1318,7 +1319,14 @@ ds41::pipe::Boundary DeviceForward::export_boundary() const {
         const std::uint32_t count = (p + R) / m.cut.candidate_ratio;
         const std::uint32_t stride = (count + m.geo.candidate_block - 1U) / m.geo.candidate_block;
         pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source), stride, R, {}};
-        if (stride != 0U) k.bytes = download(m.candidates.p, std::size_t{R} * stride, m.stream);
+        if (stride != 0U) {  // the wire bytes (one per block) from the pool's bit rows; a row's blocks past its own count are 0
+            namespace bits = ::strix::attn::candidate_bits;
+            const auto words = download(m.candidates.p, std::size_t{R} * static_cast<std::size_t>(bits::words(stride)), m.stream);
+            k.bytes.resize(std::size_t{R} * stride);
+            bits::unpack_rows(words.data(), R, stride, [&](std::size_t r) {
+                return bits::blocks((std::uint64_t{p} + r + 1U) / m.cut.candidate_ratio, m.geo.candidate_block);
+            }, k.bytes.data());
+        }
         b.sections.push_back(std::move(k));
     }
     return b;
@@ -1415,7 +1423,7 @@ void DeviceForward::reset() {
         zero(L.idx.p, L.idx.n * 4U);
         zero(L.idx_count.p, L.idx_count.n * 4U);
     }
-    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n, m.stream), "reset");
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "reset");
     check(hipStreamSynchronize(m.stream), "reset");
     m.hasher->reset();
     m.history.clear();
@@ -1703,9 +1711,16 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
         if (m.cut.candidate_source >= 0) {
             const auto* k = b.find(pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source));
-            if (k->bytes.size() > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
-            if (!k->bytes.empty())
-                check(hipMemcpyAsync(m.candidates.p, k->bytes.data(), k->bytes.size(), hipMemcpyHostToDevice, st), "boundary candidates");
+            // the wire carries one byte per block (k->first per row); the pool holds the same membership as bit rows
+            namespace bits = ::strix::attn::candidate_bits;
+            const std::size_t row_words = static_cast<std::size_t>(bits::words(k->first));
+            if (std::size_t{R} * row_words > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
+            m.boundary_cand.assign(std::size_t{R} * row_words, 0U);  // alive until the sync below
+            if (!k->bytes.empty()) {
+                bits::pack_rows(k->bytes.data(), R, k->first, m.boundary_cand.data());
+                check(hipMemcpyAsync(m.candidates.p, m.boundary_cand.data(), m.boundary_cand.size() * sizeof(bits::Word), hipMemcpyHostToDevice, st),
+                      "boundary candidates");
+            }
         }
     }
     check(hipStreamSynchronize(st), "step inputs");  // the uploads above read host temporaries (and the pinned staging)

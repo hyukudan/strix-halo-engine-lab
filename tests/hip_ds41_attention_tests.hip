@@ -22,6 +22,7 @@
 
 namespace a = strix::ds41::attn;
 namespace g = strix::ds41::attn::hip;
+namespace cbits = strix::attn::candidate_bits;
 
 namespace {
 int failures = 0;
@@ -243,7 +244,9 @@ void index_and_select(std::uint64_t last, unsigned rows, unsigned ratio, unsigne
     for (unsigned r = 0; r < rows; ++r) ok = ok && std::memcmp(&ds[std::size_t{r} * max_count], scores[r].data(), scores[r].size() * 4) == 0;
     expect(ok, "index scores rows " + std::to_string(rows) + " count " + std::to_string(max_count));
     const std::uint32_t nb = (max_count + bs - 1) / bs;
-    Dev<std::uint8_t> dcand(std::size_t{rows} * nb);
+    const std::size_t nw = g::candidate_words(max_count, bs);  // the pool: one bit per block, rows of nw words
+    Dev<std::uint32_t> dcand(std::size_t{rows} * nw);
+    check(hipMemset(dcand.p, 0xA5, dcand.n * 4));  // the source must write every word of a row it owns, tail bits 0
     Dev<std::uint32_t> dkeys(std::size_t{rows} * max_count), didx(std::size_t{rows} * topk), dcnt(rows);
     std::vector<std::vector<std::uint8_t>> cands(rows, std::vector<std::uint8_t>(nb, 0));
     for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
@@ -258,7 +261,11 @@ void index_and_select(std::uint64_t last, unsigned rows, unsigned ratio, unsigne
             sel_ok = sel_ok && dc[r] == mine.size() && std::equal(mine.begin(), mine.end(), &di[std::size_t{r} * topk]);
             if (pool == a::Pool::candidate_source) {
                 const std::uint32_t nbr = (static_cast<std::uint32_t>(scores[r].size()) + bs - 1) / bs;
-                cand_ok = cand_ok && std::equal(cands[r].begin(), cands[r].begin() + nbr, &dm[std::size_t{r} * nb]);
+                const std::uint32_t* row = &dm[std::size_t{r} * nw];
+                for (std::uint32_t blk = 0; blk < nbr; ++blk) cand_ok = cand_ok && cbits::test(row, blk) == (cands[r][blk] != 0U);
+                // the bits of the row's last word above its own blocks are 0; the words after it stay untouched
+                for (std::uint32_t blk = nbr; blk < static_cast<std::uint32_t>(cbits::words(nbr)) * 32U; ++blk) cand_ok = cand_ok && !cbits::test(row, blk);
+                for (std::size_t wd = static_cast<std::size_t>(cbits::words(nbr)); wd < nw; ++wd) cand_ok = cand_ok && row[wd] == 0xA5A5A5A5U;
             }
         }
         const char* name = pool == a::Pool::plain ? "plain" : pool == a::Pool::candidate_source ? "source" : "user";
@@ -303,7 +310,7 @@ void select_ties(std::uint32_t count, unsigned rows, unsigned levels, unsigned t
     Dev<float> dscores(flat);
     Dev<std::uint64_t> dpos(pos);
     const std::uint32_t nb = (count + bs - 1) / bs;
-    Dev<std::uint8_t> dcand(std::size_t{rows} * nb);
+    Dev<std::uint32_t> dcand(std::size_t{rows} * g::candidate_words(count, bs));
     Dev<std::uint32_t> dkeys(std::size_t{rows} * count), didx(std::size_t{rows} * topk), dcnt(rows);
     std::vector<std::vector<std::uint8_t>> cands(rows, std::vector<std::uint8_t>(nb, 0));
     for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
@@ -328,7 +335,10 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     const std::uint32_t max_count = static_cast<std::uint32_t>((last + 1) / ratio), nb = (max_count + bs - 1) / bs;
     const auto cache = random_idx_cache(max_count);
     const auto q = random_f(rows * 32 * 128, -2, 2), w = random_f(rows * 32, -1, 1);
-    Dev<std::uint8_t> dcache(cache), dprep(std::size_t{rows} * g::kIdxPrepBytes), dcand(std::size_t{rows} * nb), dcand2(std::size_t{rows} * nb);
+    const std::size_t nw = g::candidate_words(max_count, bs);  // the pool: one bit per block, rows of nw words
+    Dev<std::uint8_t> dcache(cache), dprep(std::size_t{rows} * g::kIdxPrepBytes);
+    Dev<std::uint32_t> dcand(std::size_t{rows} * nw), dcand2(std::size_t{rows} * nw);
+    (void)nb;
     Dev<float> dq(q), dw(w), dscores(std::size_t{rows} * max_count), dscores2(std::size_t{rows} * max_count);
     Dev<std::uint64_t> dpos(pos);
     Dev<a::RopeRow> drope(ropes(a::RopeKind::compressed, pos));
@@ -336,21 +346,22 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     const auto poison = [&] {
         for (auto* d : {&didx, &dcnt, &didx2, &dcnt2, &dkeys}) check(hipMemset(d->p, 0xA5, d->n * 4));
         check(hipMemset(dscores2.p, 0xFF, dscores2.n * 4));
-        check(hipMemset(dcand2.p, 0xA5, dcand2.n));
+        check(hipMemset(dcand2.p, 0xA5, dcand2.n * 4));
     };
     const g::IndexView iv{rows, ratio, max_count, dq.p, dw.p, drope.p, dpos.p, dcache.p, dscores.p, dprep.p};
-    const auto sel = [&](a::Pool pool, float* scores, std::uint8_t* c, std::uint32_t* idx, std::uint32_t* cnt) {
+    const auto sel = [&](a::Pool pool, float* scores, std::uint32_t* c, std::uint32_t* idx, std::uint32_t* cnt) {
         return g::SelectView{rows, ratio, max_count, topk, cand, bs, pool, dpos.p, scores, c, dkeys.p, idx, cnt};
     };
     poison();
-    check(hipMemset(dcand.p, 0xA5, dcand.n));
+    check(hipMemset(dcand.p, 0xA5, dcand.n * 4));
     g::enqueue_index_scores(iv, nullptr);
     g::enqueue_select(sel(a::Pool::candidate_source, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);   // publishes the pool
     g::enqueue_select(sel(a::Pool::candidate_user, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);
     check(hipDeviceSynchronize());
     const auto ref_idx = didx.get(), ref_cnt = dcnt.get();
     const auto ref_scores = dscores.get();
-    const auto pool_bytes = dcand.get();
+    const auto pool_words = dcand.get();
+    const auto in_pool = [&](unsigned r, std::uint32_t t) { return cbits::test(&pool_words[std::size_t{r} * nw], t / bs); };
     g::IndexView fv = iv;
     fv.scores = dscores2.p;
     fv.candidates = dcand.p;
@@ -364,7 +375,7 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     for (unsigned r = 0; r < rows; ++r) {
         const std::uint32_t n = static_cast<std::uint32_t>((pos[r] + 1) / ratio);
         for (std::uint32_t t = 0; t < n; ++t)
-            if (pool_bytes[std::size_t{r} * nb + t / bs] != 0U) {
+            if (in_pool(r, t)) {
                 ++scored;
                 scores_ok = scores_ok && std::memcmp(&fs[std::size_t{r} * max_count + t], &ref_scores[std::size_t{r} * max_count + t], 4) == 0;
             }
@@ -385,7 +396,7 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     if (max_count > 4096U) {   // a candidate score of -inf: the compact path must fall back to today's selection
         std::vector<float> poked = dscores2.get();
         for (std::uint32_t t = 0; t < max_count; ++t)
-            if (pool_bytes[t / bs] != 0U) { poked[t] = -std::numeric_limits<float>::infinity(); break; }
+            if (in_pool(0U, t)) { poked[t] = -std::numeric_limits<float>::infinity(); break; }
         dscores2.put(poked);
         auto plain_user = compact;
         plain_user.compact = false;
@@ -400,14 +411,14 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     if (max_count <= topk) {
         for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
             poison();
-            check(hipMemset(dcand.p, 0xA5, dcand.n));
+            check(hipMemset(dcand.p, 0xA5, dcand.n * 4));
             g::enqueue_index_scores(iv, nullptr);
             g::enqueue_select(sel(pool, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);
             g::enqueue_select_direct(sel(pool, dscores2.p, dcand2.p, didx2.p, dcnt2.p), nullptr);
             check(hipDeviceSynchronize());
             expect(didx2.get() == didx.get() && dcnt2.get() == dcnt.get() && dcand2.get() == dcand.get(),
                    "direct selection == select, pool " + std::to_string(static_cast<int>(pool)) + " count " + std::to_string(max_count));
-            check(hipMemset(didx2.p, 0xA5, didx2.n * 4)); check(hipMemset(dcnt2.p, 0xA5, dcnt2.n * 4)); check(hipMemset(dcand2.p, 0xA5, dcand2.n));
+            check(hipMemset(didx2.p, 0xA5, didx2.n * 4)); check(hipMemset(dcnt2.p, 0xA5, dcnt2.n * 4)); check(hipMemset(dcand2.p, 0xA5, dcand2.n * 4));
             const std::vector<g::SelectView> one{sel(pool, dscores2.p, dcand2.p, didx2.p, dcnt2.p)};
             g::enqueue_select_direct_segments(one, nullptr);
             check(hipDeviceSynchronize());
@@ -589,8 +600,8 @@ void segments() {
         std::unique_ptr<Dev<std::uint64_t>> dpos;
         std::unique_ptr<Dev<a::RopeRow>> drope, dcrope;
         std::unique_ptr<Dev<float>> kv, sc, sin, sout, q, w, scores, aq, part, out, deltas;
-        std::unique_ptr<Dev<std::uint32_t>> vin, vout, keys, idx, cnt, tick, aidx, acnt;
-        std::unique_ptr<Dev<std::uint8_t>> ring, kvc, ixc, prep, cand, akv, aring;
+        std::unique_ptr<Dev<std::uint32_t>> vin, vout, keys, idx, cnt, tick, aidx, acnt, cand;
+        std::unique_ptr<Dev<std::uint8_t>> ring, kvc, ixc, prep, akv, aring;
         std::unique_ptr<Dev<std::int8_t>> codes;
         std::unique_ptr<Dev<std::int32_t>> sums;
         std::uint32_t max_count = 0;
@@ -618,8 +629,7 @@ void segments() {
         x.w = std::make_unique<Dev<float>>(random_f(std::size_t{s.rows} * 32, -1, 1));
         x.scores = std::make_unique<Dev<float>>(std::size_t{s.rows} * x.max_count);
         x.prep = std::make_unique<Dev<std::uint8_t>>(std::size_t{s.rows} * g::kIdxPrepBytes);
-        const std::uint32_t nb = (x.max_count + a::kCandBlockSize - 1) / a::kCandBlockSize;
-        x.cand = std::make_unique<Dev<std::uint8_t>>(std::size_t{s.rows} * nb);
+        x.cand = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * g::candidate_words(x.max_count));
         x.keys = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * x.max_count);
         x.idx = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * a::kTopK);
         x.cnt = std::make_unique<Dev<std::uint32_t>>(s.rows);
@@ -658,7 +668,8 @@ void segments() {
     Dev<float> dsink(sink);
     const auto reset = [&] {   // every output to the same pattern
         for (auto& x : b) {
-            for (auto* d : {x.ring.get(), x.kvc.get(), x.cand.get()}) check(hipMemset(d->p, 0xA5, d->n));
+            for (auto* d : {x.ring.get(), x.kvc.get()}) check(hipMemset(d->p, 0xA5, d->n));
+            check(hipMemset(x.cand->p, 0xA5, x.cand->n * 4));
             for (auto* d : {x.sout.get(), x.scores.get(), x.out.get(), x.deltas.get(), x.part.get()}) check(hipMemset(d->p, 0xA5, d->n * 4));
             for (auto* d : {x.vout.get(), x.keys.get(), x.idx.get(), x.cnt.get()}) check(hipMemset(d->p, 0xA5, d->n * 4));
             check(hipMemset(x.codes->p, 0xA5, x.codes->n)); check(hipMemset(x.sums->p, 0xA5, x.sums->n * 4));
@@ -670,7 +681,7 @@ void segments() {
     const auto snapshot = [&] {
         std::vector<std::vector<std::uint8_t>> out;
         for (auto& x : b) {
-            out.push_back(x.ring->get()); out.push_back(x.kvc->get()); out.push_back(x.ixc->get()); out.push_back(x.cand->get());
+            out.push_back(x.ring->get()); out.push_back(x.kvc->get()); out.push_back(x.ixc->get()); out.push_back(bytes_of(x.cand->get()));
             out.push_back(bytes_of(x.sout->get())); out.push_back(bytes_of(x.vout->get())); out.push_back(bytes_of(x.scores->get()));
             out.push_back(bytes_of(x.idx->get())); out.push_back(bytes_of(x.cnt->get())); out.push_back(bytes_of(x.out->get()));
             out.push_back(bytes_of(x.codes->get())); out.push_back(bytes_of(x.deltas->get())); out.push_back(bytes_of(x.sums->get()));
@@ -1288,6 +1299,15 @@ int main() {
         index_and_select(4000, 2, 1, 64, 8, 8, false);                                          // small pool parameters
         index_and_select(9000, 2, 1, 64, 8, 8, false);                                          // two-level selection, small k
         index_and_select(4600, 3, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);     // two slices, the last short
+        // candidate bit rows at the word boundaries (32 blocks per word): rows of one call on both sides of a word
+        index_and_select(255, 8, 1, 64, 8, 8, false);                                           // 32 blocks: one full word, threshold pass
+        index_and_select(259, 8, 1, 64, 8, 8, false);                                           // 32 and 33 blocks in one call
+        index_and_select(515, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);      // 64 / 65 blocks, every block taken
+        index_and_select(1029, 8, 2, 64, 8, 8, false);                                          // ratio 2: 64 / 65 blocks
+        index_and_select(8195, 8, 1, 64, 8, 8, false);                                          // two-level: 1024 / 1025 blocks (merge block 1)
+        index_and_select(16390, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);    // two-level, 2048 / 2049 blocks: the pool bound
+        index_filter_direct(259, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);   // direct across a word boundary
+        index_filter_direct(16390, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false); // filter + compact at the pool bound
         index_filter_direct(99, 1, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);    // direct, one row
         index_filter_direct(1023, 8, 2, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);  // direct, ratio 2, count 512
         index_filter_direct(511, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);   // direct at count = topk
