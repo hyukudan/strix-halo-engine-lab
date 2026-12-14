@@ -93,6 +93,13 @@ inline unsigned short_occupancy_lds() {
 // Persistent trait of the short schedule (default off): CTAs per CU walk the (expert tile, panel) items, and the
 // predecoded schedules may keep two K64 stages in flight. Work moves between CTAs only; every output keeps one wave
 // over ascending K, so the bits are those of the one-CTA-per-item grid at every setting (short_persistent_plan.hpp).
+// Budget unit: this binding has always multiplied the knob by HIP's reported processor count
+// (short_persistent_budget_units), which on RDNA counts WGPs: STRIX_HIP_MOE_SHORT_PERSIST=N launches N CTAs per WGP,
+// N / 2 per CU (gfx1151: 20 x N). The receipt states the unit and the CU count.
+inline unsigned short_persistent_budget_units(const hip::arch::ProcessorUnits& processors) noexcept {
+    // Incumbent unit, kept until a device A/B qualifies processors.compute_units (twice the CTAs on RDNA).
+    return processors.reported;
+}
 inline short_persistent::Config short_persistent_config() {
     static const short_persistent::Config config{
         envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_PERSIST", 0U, 0U, short_persistent::kMaxCtasPerCu),
@@ -810,16 +817,19 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
             const auto config = short_persistent_config();
             constexpr bool has_finish = requires { Binding::kPanelFinish; } ||
                                         requires { Binding::template finish<waves * kWaveThreads>(args); };
+            const auto& processors = hip::arch::detail::current_device_caps().processors;
             const unsigned width = has_finish || !config.persistent() ? 0U
-                : short_persistent::launch_width(panels * args.count,
-                                                 hip::arch::detail::current_device_caps().compute_units,
+                : short_persistent::launch_width(panels * args.count, short_persistent_budget_units(processors),
                                                  config.ctas_per_cu);
             static const bool receipt = [&] {
-                if (config.persistent() || config.depth != 1U)
-                    std::fprintf(stderr, "strix-hip-moe-short persist_per_cu=%u depth=%u (0 auto: 2 at <= %u rows) "
-                                 "compute_units=%u finish_refused=%d identity=unchanged\n", config.ctas_per_cu,
-                                 config.depth, short_persistent::kAutoDepthMaxRows,
-                                 hip::arch::detail::current_device_caps().compute_units, has_finish ? 1 : 0);
+                if (config.persistent() || config.depth != 1U) {
+                    const auto unit = hip::arch::reported_unit_name(processors);
+                    std::fprintf(stderr, "strix-hip-moe-short persist_per_unit=%u depth=%u (0 auto: 2 at <= %u rows) "
+                                 "units=%u unit=%.*s compute_units=%u finish_refused=%d identity=unchanged\n",
+                                 config.ctas_per_cu, config.depth, short_persistent::kAutoDepthMaxRows,
+                                 short_persistent_budget_units(processors), static_cast<int>(unit.size()), unit.data(),
+                                 processors.compute_units, has_finish ? 1 : 0);
+                }
                 return true;
             }();
             (void)receipt;

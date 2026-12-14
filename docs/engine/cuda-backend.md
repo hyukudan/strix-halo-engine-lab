@@ -166,3 +166,13 @@ warm side by side per arm. Comparing a 2-prompt warm mean that contains a 1-toke
 what made warm look slower than cold in #680.
 Arms that differ only by request fields run inside one server load with `scripts/bench/cuda/qwen_serve_inproc_abab.sh`
 (`ARMS='A|{"copy_rows":8} ;; B|{"copy_rows":16}'`, the client's `--extra-json`): 3 pairs fit a 10-minute GPU turn.
+
+## Dense launch facts per context (exact)
+
+The tall dense launchers (`src/cuda/core/dense/dense_big.cu`, the e4m3 form in `src/cuda/core/lowprec/bound_fp8.cuh`)
+resolve two facts once per CUDA context instead of on every launch: the dynamic shared memory ceiling of each kernel
+specialization, and the FAST8 admission of the device. Both live in the shared table of
+`src/cuda/core/launch_context_table.hpp`, keyed by context id and guarded by a shared mutex, so a second device, a second
+host thread and a context recreated by a reset each resolve their own; a failed resolution is not recorded. No bits
+change. `STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE=0` (read at first use), or a runtime without context ids, resolves on every
+launch as before. Host fixture: `tests/qwen35_host_guards` (`qwen35-audit-*`). No device timing is recorded for it.

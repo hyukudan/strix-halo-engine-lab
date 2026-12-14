@@ -234,6 +234,71 @@ int main(int argc, char** argv) {
             CHECK(cuda.code == 0 && cuda.out.ends_with("native config\n"));
         }
         {
+            // --backend is a shell option: the adapter receives it typed in the selection, never dropped, and a
+            // family --backend after `--` has to agree with it.
+            struct Seen { unsigned calls = 0; std::string backend; std::vector<std::string> arguments; } seen;
+            const auto make = [&seen](bool serves_cuda) {
+                sv::ServiceFactory factory{
+                    [&seen](const sv::ServiceSelection& s) { ++seen.calls; seen.backend = s.backend; seen.arguments = s.arguments; },
+                    [](const sv::ServiceSelection&, std::ostream&) {},
+                    [](const sv::ServiceSelection&) -> std::unique_ptr<sv::SessionService> {
+                        throw std::logic_error("inspection constructed a service");
+                    },
+                    [](const sv::ServiceSelection&, std::ostream&) -> std::optional<int> { return 0; }};
+                factory.serves_cuda = serves_cuda;
+                sv::ServiceFactories factories;
+                factories.install("gemma4", std::move(factory));
+                return factories;
+            };
+            const auto both = make(true), hip_only = make(false);
+            const auto run_with = [&](const sv::ServiceFactories& factories, std::vector<std::string> shell_backend,
+                                      std::vector<std::string> family_backend) {
+                std::vector<std::string> args{"serve", "--registry-root", root, "--model", "gemma4"};
+                args.insert(args.end(), shell_backend.begin(), shell_backend.end());
+                args.insert(args.end(), {"--asset", "model.gguf", "--print-effective-config"});
+                if (!family_backend.empty()) {
+                    args.emplace_back("--");
+                    args.insert(args.end(), family_backend.begin(), family_backend.end());
+                }
+                seen = {};
+                return invoke(std::move(args), factories);
+            };
+            const auto carries = [&](const std::vector<std::string>& arguments, std::string_view word) {
+                const auto at = std::ranges::find(arguments, "--backend");
+                return at != arguments.end() && at + 1 != arguments.end() && *(at + 1) == word;
+            };
+            for (const std::string word : {"hip", "cuda"}) {
+                const std::string other = word == "hip" ? "cuda" : "hip";
+                // Before `--`: consumed by the shell, delivered typed, not re-spelled into the family arguments.
+                auto result = run_with(both, {"--backend", word}, {});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend == word &&
+                      std::ranges::find(seen.arguments, "--backend") == seen.arguments.end());
+                // After `--`: the family's own option, left in its arguments; the shell selected nothing.
+                result = run_with(both, {}, {"--backend", word});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend.empty() && carries(seen.arguments, word));
+                // Both, in agreement.
+                result = run_with(both, {"--backend", word}, {"--backend", word});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend == word && carries(seen.arguments, word));
+                // Both, contradicting: refused before the adapter is asked anything.
+                result = run_with(both, {"--backend", word}, {"--backend", other});
+                CHECK(result.code == 2 && seen.calls == 0 && result.error.find("contradicts the family argument --backend " +
+                      other) != std::string::npos);
+                result = run_with(both, {"--backend", word, "--backend", other}, {});
+                CHECK(result.code == 2 && seen.calls == 0 &&
+                      result.error.find("--backend " + word + " contradicts --backend " + other) != std::string::npos);
+                result = run_with(both, {"--backend", word, "--backend", word}, {});
+                CHECK(result.code == 0 && seen.backend == word);
+            }
+            // A backend this build cannot serve is refused before the adapter: no silent run on the other one.
+            auto result = run_with(hip_only, {"--backend", "cuda"}, {});
+            CHECK(result.code == 2 && seen.calls == 0 && result.error.find("no CUDA launcher in this build") != std::string::npos);
+            result = run_with(hip_only, {"--backend", "hip"}, {});
+            CHECK(result.code == 0 && seen.backend == "hip");
+            // No --backend anywhere: the selection carries none and the adapter keeps its own default.
+            result = run_with(both, {}, {});
+            CHECK(result.code == 0 && seen.calls == 1 && seen.backend.empty());
+        }
+        {
             namespace profile = strix::profile;
             sv::ServiceFactories factories;
             std::optional<std::string_view> expected_tier;

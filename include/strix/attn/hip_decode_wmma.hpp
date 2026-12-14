@@ -26,8 +26,9 @@ struct HipDecodeWmma {
     unsigned max_window_rows = 0U;  // Zero when the launch only knows its total row count.
 
     bool row_schedule = false;
-    // STRIX_HIP_DECODE_SPLIT_FILL (FAST/TURBO, strix/attn/decode_split_fill.hpp): compute units the batch split
+    // STRIX_HIP_DECODE_SPLIT_FILL (FAST/TURBO, strix/attn/decode_split_fill.hpp): the processor count the batch split
     // planner fills; 0 keeps the incumbent per-position split rule. Lane launches that run the WMMA kernels ignore it.
+    // The HIP binding stores its reported count here (WGPs on RDNA, half the CUs: split_fill_budget_units).
     unsigned split_fill_cus = 0U;
     // Live requests of the step (set by the forward that owns the cohort; 0 = unknown). The sequence and paged-row
     // routes take the split planner only for one live request (split_fill::sequence_route_admits).

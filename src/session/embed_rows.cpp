@@ -230,6 +230,23 @@ void EmbedTable::validate(std::span<const std::uint32_t> ids) const {
     }
 }
 
+void EmbedPrevalidation::admit(std::span<const std::uint32_t> ids, const std::shared_ptr<const EmbedTable>& table) {
+    const bool resumes = valid_ && table_ == table && rows_ <= ids.size();
+    const auto pending = ids.subspan(resumes ? rows_ : 0);
+    scanned_ += pending.size();
+    if (table) table->validate(pending);
+    else reject_embed_ids(pending);
+    table_ = table;
+    rows_ = ids.size();
+    valid_ = true;
+}
+
+void EmbedPrevalidation::reset() noexcept {
+    table_.reset();
+    rows_ = 0;
+    valid_ = false;
+}
+
 std::vector<EmbedManifestEntry> EmbedTable::manifest() const {
     std::vector<EmbedManifestEntry> out;
     out.reserve(leases_.size());

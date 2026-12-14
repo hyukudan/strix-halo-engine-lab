@@ -38,6 +38,14 @@ struct WeightCopyRange {
     }
 };
 
+// Resident block budget of the bounded MoE grid (STRIX_HIP_MOE_BOUNDED_GRID, gfx1151 only): four CTAs per workgroup
+// processor, i.e. two per compute unit (gfx1151: 20 WGPs -> 80 blocks). An admission budget, not an occupancy
+// estimate. The unit is the WGP: the budget this path has always launched with.
+inline constexpr unsigned kBoundedGridCtasPerWgp = 4U;
+constexpr unsigned bounded_grid_resident_blocks(unsigned workgroup_processors) {
+    return kBoundedGridCtasPerWgp * workgroup_processors;
+}
+
 // The alternative MoE launch keeps each column panel and row slice in its
 // original CTA coordinates and only caps the z dimension.
 constexpr unsigned bounded_tile_grid(unsigned capacity, unsigned panels, unsigned slices, unsigned resident_blocks) {

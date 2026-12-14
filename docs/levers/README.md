@@ -83,7 +83,6 @@ Removal candidates, not proven dead.
 - `STRIX_HIP_MOE_NVFP4_WIDTH_TILE`
 - `STRIX_HIP_MOE_REGISTER_MIN_ROWS`
 - `STRIX_HIP_MOE_REGISTER_WMMA`
-- `STRIX_HIP_MOE_SHORT_PERSIST`
 - `STRIX_HIP_MOE_SPARSE_CSR_IMAGE`
 - `STRIX_HIP_MOE_SPARSE_DOWN_COMBINE`
 - `STRIX_HIP_MOE_SPARSE_EARLY_LOOKAHEAD`
@@ -295,6 +294,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_DECODE_KEY_BLOCK` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_DECODE_PLAN_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_DECODE_ROWS_MAX` | text | site | unclassified | `docs/engine/cuda-backend.md` |
+| `STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE` | flag | on | unclassified | `docs/engine/cuda-backend.md` |
 | `STRIX_CUDA_DFLASH_LOCAL_GROUP` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_DFLASH_RADIX_TOP16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ENGRAM_BF16` | flag | off | unclassified | `docs/optimizations.md` |

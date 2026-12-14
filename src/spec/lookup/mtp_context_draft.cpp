@@ -29,7 +29,8 @@ void MtpContextDraft::reset(std::span<const std::uint32_t> prompt) {
     context_.clear(); index_.clear();
     right_.assign(kSuffixCells * 2 * kRowCells, config_.prior * config_.prior_weight);
     tried_.assign(kSuffixCells * 2 * kRowCells, config_.prior_weight);
-    started_ = false; wide_ = false; selected_rows_ = 0; shadow_ = {}; pending_probe_ = {}; stats_ = {}; edited_.clear();
+    started_ = false; wide_ = false; selected_rows_ = 0; shadow_.clear(); pending_probe_.clear(); stats_ = {}; edited_.clear();
+    anchor_valid_ = false;
     chain_kept_ = chain_rows_ = chain_source_ = chain_next_ = 0; chain_open_ = chain_established_ = false;
     chain_right_ = 0.9; chain_tried_ = 1.0;
     context_.reserve(prompt.size() + 1024); index_.reserve(prompt.size() + 1024);
@@ -40,6 +41,7 @@ void MtpContextDraft::push(std::uint32_t token) {
         throw std::length_error("MTP n-gram context exceeds index capacity");
     context_.push_back(token);
     index_.push(context_);
+    anchor_valid_ = false;  // the committed context changed: its cached suffix search is stale
 }
 double MtpContextDraft::acceptance(std::uint32_t suffix, bool unanimous, std::size_t row) const {
     const auto c = cell(suffix, unanimous, row);
@@ -47,44 +49,78 @@ double MtpContextDraft::acceptance(std::uint32_t suffix, bool unanimous, std::si
 }
 std::vector<std::uint32_t> MtpContextDraft::lookup(std::span<const std::uint32_t> extra, std::size_t length,
     std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences) const {
-    suffix = 0; support = 0;
+    std::vector<std::uint32_t> out;
+    lookup_into(extra, length, out, suffix, support, occurrences);
+    return out;
+}
+void MtpContextDraft::lookup_into(std::span<const std::uint32_t> extra, std::size_t length,
+    std::vector<std::uint32_t>& out, std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences) const {
+    out.clear(); suffix = 0; support = 0;
     if (occurrences) *occurrences = 0;
-    if (!length) return {};
+    if (!length) return;
     const auto total = context_.size() + extra.size();
     const std::uint32_t min_n = config_.min_suffix;
-    if (total < min_n) return {};
-    const auto at = [&](std::size_t i) { return i < context_.size() ? context_[i] : extra[i - context_.size()]; };
-    std::vector<std::uint32_t> key(min_n);
-    for (std::size_t i = 0; i < min_n; ++i) key[i] = at(total - min_n + i);
-    // The longest exact suffix n (min_suffix..max_suffix) of context + extra that occurred before with a committed
-    // continuation, and every end where it occurred: the candidates of its min_suffix-token key, each measured.
-    std::vector<std::pair<std::size_t, std::uint32_t>> found;  // (end, exact common suffix), most recent first
-    std::uint32_t longest = 0;
-    index_.for_each(key, [&](std::size_t end) {
-        if (end + 1 >= context_.size()) return true;
-        std::uint32_t m = 0;
-        while (m < config_.max_suffix && m <= end && m < total && context_[end - m] == at(total - 1 - m)) ++m;
-        if (m >= min_n) { found.emplace_back(end, m); longest = std::max(longest, m); }
-        return true;
-    });
-    if (found.empty()) return {};
-    const std::uint32_t n = longest;
-    std::vector<std::size_t> positions;
-    for (auto f = found.rbegin(); f != found.rend(); ++f)
-        if (f->second >= n) positions.push_back(f->first + 1);  // ascending
+    if (total < min_n) return;
+    auto& positions = positions_scratch_;  // ascending continuation positions of the longest exact suffix
+    std::uint32_t n = 0;
+    if (extra.empty() && anchor_valid_) {
+        // The same committed context was searched already (begin_copy_cycle's eligibility row, then the cycle).
+        positions.assign(anchor_positions_.begin(), anchor_positions_.end());
+        n = anchor_suffix_;
+    } else {
+        const auto at = [&](std::size_t i) { return i < context_.size() ? context_[i] : extra[i - context_.size()]; };
+        auto& key = key_scratch_;
+        key.resize(min_n);
+        for (std::size_t i = 0; i < min_n; ++i) key[i] = at(total - min_n + i);
+        // The longest exact suffix n (min_suffix..max_suffix) of context + extra that occurred before with a
+        // committed continuation, and every end where it occurred: the candidates of its min_suffix-token key, each
+        // measured.
+        auto& found = found_scratch_;  // (end, exact common suffix), most recent first
+        found.clear();
+        std::uint32_t longest = 0;
+        index_.for_each(key, [&](std::size_t end) {
+            if (end + 1 >= context_.size()) return true;
+            std::uint32_t m = 0;
+            while (m < config_.max_suffix && m <= end && m < total && context_[end - m] == at(total - 1 - m)) ++m;
+            if (m >= min_n) { found.emplace_back(end, m); longest = std::max(longest, m); }
+            return true;
+        });
+        positions.clear();
+        n = found.empty() ? 0U : longest;
+        for (auto f = found.rbegin(); f != found.rend(); ++f)
+            if (f->second >= n) positions.push_back(f->first + 1);  // ascending
+        if (extra.empty()) {
+            anchor_positions_.assign(positions.begin(), positions.end());
+            anchor_suffix_ = n; anchor_valid_ = true;
+        }
+    }
+    if (positions.empty()) return;
     if (occurrences) *occurrences = static_cast<std::uint32_t>(positions.size());
-    std::vector<std::uint32_t> out;
     // Vote at each step among spans that agreed with every previous winning token.
-    // Ties use the latest occurrence, then token id; unordered-map iteration is immaterial.
+    // Ties use the latest occurrence (two tokens never share one), so the order of the tally is immaterial.
+    auto& votes = vote_scratch_;  // (token, position)
     while (!positions.empty() && out.size() < length) {
-        struct Vote { std::size_t count = 0, latest = 0; };
-        std::unordered_map<std::uint32_t, Vote> votes;
-        for (const auto pos : positions) { auto& v = votes[context_[pos]]; ++v.count; v.latest = std::max(v.latest, pos); }
-        std::uint32_t winner = 0; Vote best;
-        for (const auto& [token, v] : votes)
-            if (v.count > best.count || (v.count == best.count && (v.latest > best.latest ||
-                (v.latest == best.latest && token < winner)))) { winner = token; best = v; }
-        if (out.empty()) support = static_cast<std::uint32_t>(best.count);
+        std::uint32_t winner = context_[positions.front()];
+        std::size_t count = positions.size();
+        const bool unanimous = std::all_of(positions.begin(), positions.end(),
+            [&](std::size_t pos) { return context_[pos] == winner; });
+        if (!unanimous) {
+            votes.clear();
+            for (const auto pos : positions) votes.emplace_back(context_[pos], pos);
+            std::sort(votes.begin(), votes.end());  // by token, then ascending position: a group ends at its latest
+            count = 0;
+            std::size_t latest = 0;
+            for (std::size_t first = 0; first < votes.size();) {
+                std::size_t last = first;
+                while (last + 1 < votes.size() && votes[last + 1].first == votes[first].first) ++last;
+                const std::size_t group = last - first + 1;
+                if (group > count || (group == count && votes[last].second > latest)) {
+                    winner = votes[first].first; count = group; latest = votes[last].second;
+                }
+                first = last + 1;
+            }
+        }
+        if (out.empty()) support = static_cast<std::uint32_t>(count);
         out.push_back(winner);
         positions.erase(std::remove_if(positions.begin(), positions.end(), [&](std::size_t pos) {
             return context_[pos] != winner || pos + 1 >= context_.size();
@@ -92,7 +128,6 @@ std::vector<std::uint32_t> MtpContextDraft::lookup(std::span<const std::uint32_t
         for (auto& pos : positions) ++pos;
     }
     suffix = n;
-    return out;
 }
 std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pending, std::size_t room,
     std::vector<double>& acceptance_out, double min_probability, double mtp_expected) {
@@ -102,7 +137,9 @@ std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pendi
         throw std::invalid_argument("MTP n-gram minimum probability is out of range");
     if (!started_) { push(pending); started_ = true; }
     std::uint32_t suffix = 0, support = 0, occurrences = 0;
-    const auto anchor = lookup({}, 1, suffix, support, &occurrences);
+    // Eligibility row. Its suffix search is kept (lookup_into) and reused by the begin_cycle below.
+    auto& anchor = anchor_row_scratch_;
+    lookup_into({}, 1, anchor, suffix, support, &occurrences);
     if (anchor.empty() || suffix < config_.copy_anchor || support != occurrences ||
         acceptance(suffix, true, 0) < std::max(config_.floor, min_probability))
         return {};
@@ -114,7 +151,7 @@ std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pendi
         if (expected <= mtp_expected) {
             // Not a proposal: MTP drafts this cycle and begin_cycle() may still extend or replace it.
             stats_ = saved; ++stats_.copy_first_declined;
-            shadow_ = {}; pending_probe_ = {}; selected_rows_ = 0; acceptance_out.clear();
+            shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; acceptance_out.clear();
             return {};
         }
     }
@@ -157,21 +194,21 @@ std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t p
     std::vector<double>& acceptance_out, double min_probability, double kept_expected) {
     if (!std::isfinite(min_probability) || min_probability < 0.0 || min_probability > 1.0)
         throw std::invalid_argument("MTP n-gram minimum probability is out of range");
-    acceptance_out.clear(); shadow_ = {}; pending_probe_ = {}; selected_rows_ = 0; wide_ = false;
+    acceptance_out.clear(); shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; wide_ = false;
     if (!started_) { push(pending); started_ = true; }
     confident = std::min({confident, drafts.size(), room});
-    const auto probe = [&](std::size_t kept) {
-        Shadow s; s.prefix.assign(drafts.begin(), drafts.begin() + static_cast<std::ptrdiff_t>(kept));
+    // Fills a cleared shadow in place: its vectors keep their storage from cycle to cycle.
+    const auto probe = [&](std::size_t kept, Shadow& s) {
+        s.prefix.assign(drafts.begin(), drafts.begin() + static_cast<std::ptrdiff_t>(kept));
         std::uint32_t support = 0, occurrences = 0;
-        if (kept < room) s.tokens = lookup(s.prefix, std::min<std::size_t>(config_.max_rows, room - kept), s.suffix, support,
-            &occurrences);
+        if (kept < room) lookup_into(s.prefix, std::min<std::size_t>(config_.max_rows, room - kept), s.tokens, s.suffix,
+            support, &occurrences);
         s.unanimous = !s.tokens.empty() && support == occurrences;
         if (config_.copy_edit && !s.tokens.empty()) {
             const auto previous = s.prefix.empty() ? context_.back() : s.prefix.back();
             const auto edit = first_edit(previous, s.tokens);
             if (edit < s.tokens.size()) { s.tokens.resize(edit); ++stats_.edit_cuts; }
         }
-        return s;
     };
     const double gate = std::max(config_.floor, min_probability);
     // Expected accepted rows of a proposal: sum over rows of the product of the learned acceptances.
@@ -184,8 +221,8 @@ std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t p
         }
         return e;
     };
-    shadow_ = probe(confident);
-    if (confident) pending_probe_ = probe(0);
+    probe(confident, shadow_);
+    if (confident) probe(0, pending_probe_);
     // Copy/edit can restart at a long exact span even when MTP filled its entire chain, when the span is
     // expected to deliver more accepted rows than the confident prefix plus its continuation.
     // Without copy/edit, pending-only proposals are used when no draft is confident.
@@ -196,7 +233,7 @@ std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t p
         if (confident) ++stats_.replaced_cycles;
         std::swap(shadow_, pending_probe_);
         // Keep only the independent pending-only probe; the displaced prefix is not scored twice.
-        pending_probe_ = {};
+        pending_probe_.clear();
     }
     if (shadow_.tokens.empty()) return {};
     ++stats_.cycles;
@@ -212,7 +249,7 @@ std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t p
 std::vector<std::uint32_t> MtpContextDraft::propose_wide(std::uint32_t pending, std::size_t rows, double min_acceptance) {
     if (!std::isfinite(min_acceptance) || min_acceptance < 0.0 || min_acceptance > 1.0)
         throw std::invalid_argument("MTP wide copy minimum acceptance is out of range");
-    shadow_ = {}; pending_probe_ = {}; selected_rows_ = 0; wide_ = false;
+    shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; wide_ = false;
     if (!config_.copy_edit || !rows) return {};
     if (!started_) { push(pending); started_ = true; }
     std::uint32_t suffix = 0, support = 0, occurrences = 0;
@@ -236,7 +273,8 @@ std::size_t MtpContextDraft::chain_match(std::span<const std::uint32_t> extra, s
     // Occurrences of the last 3 tokens: the candidates of the min_suffix-token key (<= 3 with chain copy on) that
     // match at least 3 tokens.
     if (config_.min_suffix > 3 || config_.max_suffix < 3) return 0;
-    std::vector<std::uint32_t> key(config_.min_suffix);
+    auto& key = key_scratch_;
+    key.resize(config_.min_suffix);
     for (std::size_t i = 0; i < key.size(); ++i) key[i] = at(total - key.size() + i);
     constexpr std::size_t kMaxMatch = 64;
     bool occurred = false;
@@ -305,12 +343,18 @@ std::vector<std::uint32_t> MtpContextDraft::chain_first(std::uint32_t pending, s
     acceptance_out.assign(out.size(), chain_right_ / chain_tried_);
     return out;
 }
-void MtpContextDraft::chain_finish(std::size_t accepted_candidates) {
+void MtpContextDraft::chain_finish(std::size_t emitted_rows, std::size_t accepted_candidates) {
     if (!chain_open_) return;
-    const auto accepted = accepted_candidates > chain_kept_ ? std::min(chain_rows_, accepted_candidates - chain_kept_) : 0;
-    stats_.chain_accepted_rows += accepted;
-    // Learned per-row acceptance (rows up to and including the first rejected one).
-    chain_tried_ += static_cast<double>(std::min(chain_rows_, accepted + 1)); chain_right_ += static_cast<double>(accepted);
+    // Copy rows the verifier reached. Candidate k was compared with the target exactly when the cycle emitted a token
+    // at index k (the accepted candidate, or the target's own selection where it rejected one). A rejection inside
+    // the kept predictor prefix, a budget stop and an EOS all end the cycle before the following copy rows are
+    // compared: those rows are neither right nor wrong and leave the learned acceptance as it was.
+    const auto observed = emitted_rows > chain_kept_ ? std::min(chain_rows_, emitted_rows - chain_kept_) : 0;
+    const auto accepted =
+        accepted_candidates > chain_kept_ ? std::min(observed, accepted_candidates - chain_kept_) : 0;
+    stats_.chain_observed_rows += observed; stats_.chain_accepted_rows += accepted;
+    // Learned per-row acceptance over the observed rows (the accepted ones and, when reached, the first rejected one).
+    chain_tried_ += static_cast<double>(observed); chain_right_ += static_cast<double>(accepted);
     chain_established_ = accepted == chain_rows_;
     chain_next_ = chain_source_ + accepted;
     chain_open_ = false;
@@ -320,7 +364,7 @@ void MtpContextDraft::finish_cycle(std::span<const std::uint32_t> emitted, std::
     if (accepted_candidates > verified_candidates || accepted_candidates > emitted.size())
         throw std::invalid_argument("MTP n-gram verifier counts are inconsistent");
     const bool chain_was_open = chain_open_;
-    chain_finish(accepted_candidates);
+    chain_finish(emitted.size(), accepted_candidates);
     // While a copy is established, a cycle without copy rows scores the copy it would have proposed against the
     // emitted tokens (rows up to the first wrong one), so copy-first learns its acceptance on every cycle.
     if (config_.chain_fresh && !chain_was_open && chain_established_ && !emitted.empty()) {
@@ -340,7 +384,7 @@ void MtpContextDraft::finish_cycle(std::span<const std::uint32_t> emitted, std::
             if (accepted_candidates > p) stats_.accepted_rows += std::min(rows, accepted_candidates - p); }
     }
     score(shadow_, emitted, true); score(pending_probe_, emitted, false);
-    shadow_ = {}; pending_probe_ = {}; selected_rows_ = 0; wide_ = false;
+    shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; wide_ = false;
     for (const auto t : emitted) push(t);
     // A cycle without copy rows (the predictor drafted, or a wide cycle) still establishes a copy when the output
     // tail now matches the history by chain_fresh tokens: the next cycle continues it copy-first.
@@ -356,7 +400,7 @@ void MtpContextDraft::abandon_wide(std::span<const std::uint32_t> truth) {
     // Learning only: not a scored primary cycle and nothing pushed (the ordinary cycle commits these tokens).
     ++stats_.wide_abandoned;
     score(shadow_, truth, false);
-    shadow_ = {}; pending_probe_ = {}; selected_rows_ = 0; wide_ = false;
+    shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; wide_ = false;
 }
 std::size_t MtpContextDraft::first_edit(std::uint32_t previous, std::span<const std::uint32_t> span) const {
     if (edited_.empty()) return span.size();

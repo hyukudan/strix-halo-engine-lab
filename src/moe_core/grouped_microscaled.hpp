@@ -419,8 +419,9 @@ inline unsigned bounded_grid_tiles(const Args& args, unsigned slices, unsigned c
     if (!requested) return 0U;
     const auto& device = hip::arch::detail::current_device_caps();
     if (hip::arch::target_from_name(device.arch) != hip::arch::Target::Gfx1151) return 0U;
-    // Four CTAs per CU is an admission budget, not an occupancy estimate.
-    return core::bounded_tile_grid(args.count, args.outputs / columns, slices, 4U * device.compute_units);
+    // Four CTAs per WGP (two per CU): core::bounded_grid_resident_blocks. gfx1151 reports WGPs.
+    return core::bounded_tile_grid(args.count, args.outputs / columns, slices,
+                                   core::bounded_grid_resident_blocks(device.processors.workgroup_processors));
 }
 
 template <class Binding, class Sched = gemm::IncumbentSchedule, class A>

@@ -3,15 +3,38 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "wide_copy_host.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <limits>
 #include <stdexcept>
 #include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
+// Counts every allocation of this test program (the replaceable global operator new): the hot-path check below reads
+// the count around its cycles. Array and nothrow forms forward here by default.
+// Kept out of line so the compiler pairs each new with its delete, not with the malloc/free inside them.
+#if defined(_MSC_VER)
+#define STRIX_TEST_NOINLINE __declspec(noinline)
+#else
+#define STRIX_TEST_NOINLINE __attribute__((noinline))
+#endif
 namespace {
+std::atomic<std::uint64_t> g_allocations{0};
+}
+STRIX_TEST_NOINLINE void* operator new(std::size_t bytes) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+STRIX_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+STRIX_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+namespace {
+std::uint64_t allocations() noexcept { return g_allocations.load(std::memory_order_relaxed); }
 int failures = 0;
 void check(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", what.c_str()); }
@@ -556,6 +579,74 @@ int main() {
         MtpContextDraft o(off); o.reset(prompt);
         check(o.chain_extend(text[11], {}, 7, acc).empty() && !o.chain_enabled(), "chain copy is off by default");
     }
+    {
+        // Chain copy learns only from copy rows the exact verifier reached. Window: 2 kept predictor drafts, then
+        // 5 copy rows. emitted[k] is the target's selection at candidate k.
+        MtpContextDraftConfig c; c.copy_edit = true; c.chain_fresh = 12; c.chain_resume = 5;
+        V text; for (std::uint32_t t = 300; t < 360; ++t) text.push_back(t);
+        V prompt = text; prompt.push_back(999); prompt.insert(prompt.end(), text.begin(), text.begin() + 11);
+        const V kept{text[12], text[13]};
+        const V rows(text.begin() + 14, text.begin() + 19);
+        const auto close_to = [](double a, double b) { return a > b - 1e-12 && a < b + 1e-12; };
+        struct Case {
+            const char* name;
+            V emitted;
+            std::size_t accepted;
+            double right, tried;                 // added to the prior (0.9 / 1.0)
+            std::uint64_t observed, accepted_rows;
+        };
+        V full = kept; full.insert(full.end(), rows.begin(), rows.end());
+        const auto lead = [&](std::size_t n, const V& tail) {
+            V out(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(n));
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+        const Case cases[] = {
+            // (a) a kept predictor draft is rejected: no copy row was compared.
+            {"reject at kept draft 0", lead(0, V{777}), 0, 0.0, 0.0, 0, 0},
+            {"reject at kept draft 1", lead(1, V{777}), 1, 0.0, 0.0, 0, 0},
+            // (b) every kept draft accepted, the first copy row rejected: one wrong observation.
+            {"reject at copy row 0", lead(2, V{777}), 2, 0.0, 1.0, 1, 0},
+            // (c) partial and full copy acceptance.
+            {"reject at copy row 3", lead(5, V{777}), 5, 3.0, 4.0, 4, 3},
+            {"all copy rows accepted, bonus row", lead(7, V{text[19]}), 7, 5.0, 5.0, 5, 5},
+            {"all copy rows accepted, no bonus row", lead(7, V{}), 7, 5.0, 5.0, 5, 5},
+            // (d) a budget or EOS stop: the row after the last emitted token was never compared.
+            {"stop after the kept drafts", lead(2, V{}), 2, 0.0, 0.0, 0, 0},
+            {"stop inside the kept drafts", lead(1, V{}), 1, 0.0, 0.0, 0, 0},
+            {"stop after 3 copy rows", lead(5, V{}), 5, 3.0, 3.0, 3, 3},
+        };
+        for (const auto& k : cases) {
+            MtpContextDraft d(c); d.reset(prompt);
+            std::vector<double> acc;
+            check(close_to(d.chain_acceptance(), 0.9), std::string(k.name) + ": the prior is 0.9");
+            const auto copy = d.chain_extend(text[11], kept, 5, acc);
+            check(copy == rows && acc.size() == 5 && close_to(acc[0], 0.9),
+                  std::string(k.name) + ": 5 copy rows after 2 kept drafts");
+            d.finish_cycle(k.emitted, 7, k.accepted);
+            check(close_to(d.chain_acceptance(), (0.9 + k.right) / (1.0 + k.tried)),
+                  std::string(k.name) + ": learned chain acceptance");
+            check(d.stats().chain_observed_rows == k.observed && d.stats().chain_accepted_rows == k.accepted_rows &&
+                  d.stats().chain_rows == 5 && d.stats().chain_cycles == 1,
+                  std::string(k.name) + ": observed and accepted copy rows");
+        }
+        // The audit case: a rejected kept draft must not take an established copy below the copy-first threshold.
+        MtpContextDraft d(c); d.reset(prompt);
+        std::vector<double> acc;
+        (void)d.chain_extend(text[11], kept, 5, acc);
+        d.finish_cycle(lead(0, V{777}), 7, 0);
+        check(d.chain_acceptance() > 0.89, "an unreached copy keeps its confidence (0.9, not 0.45)");
+        // Copy-first (no kept drafts): a rejection at row 0 is an observed wrong row.
+        MtpContextDraft f(c); f.reset(prompt);
+        auto first = f.chain_extend(text[11], {}, 7, acc);
+        V all(first); all.push_back(text[19]);
+        f.finish_cycle(all, 7, 7);                               // 7 of 7: (0.9 + 7) / (1 + 7)
+        check(close_to(f.chain_acceptance(), 7.9 / 8.0), "a fully accepted copy-first window learns 7 right rows");
+        check(f.chain_first(text[19], 7, acc).size() == 7, "the established copy continues copy-first");
+        f.finish_cycle(V{800}, 7, 0);                            // rejected at copy row 0
+        check(close_to(f.chain_acceptance(), 7.9 / 9.0) && f.stats().chain_observed_rows == 8,
+              "a copy-first rejection at row 0 is one wrong observation");
+    }
     std::printf("mtp n-gram/copy draft tests: failures=%d\n", failures);
     {
         // Records share long anchors but differ in their values: copy-first and replacement need a unanimous
@@ -627,6 +718,105 @@ int main() {
         std::printf("context draft 80K reset: single-key index %.1f ms, per-length index %.1f ms (%zu keys)\n",
             std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count(),
             per_length.size());
+    }
+    {
+        // The kept suffix search of the committed context (empty extra) answers exactly as a fresh search does, at
+        // every length, across appends (finish_cycle) and rewinds (reset to a shorter prompt).
+        std::mt19937 rng(23);
+        std::size_t compared = 0, hits = 0, mismatches = 0;
+        for (int trial = 0; trial < 200; ++trial) {
+            MtpContextDraftConfig c; c.min_suffix = static_cast<std::uint32_t>(1 + rng() % 3); c.max_suffix = 16;
+            const auto alphabet = static_cast<std::uint32_t>(2 + rng() % 4);
+            V context(20 + rng() % 120);
+            for (auto& t : context) t = static_cast<std::uint32_t>(rng() % alphabet);
+            MtpContextDraft d(c);
+            d.reset(context);
+            V out;
+            const auto same = [&](const V& extra, std::size_t length) {
+                std::uint32_t suffix = 99, support = 99, occurrences = 99;
+                d.lookup_into(extra, length, out, suffix, support, &occurrences);
+                const auto r = ref_lookup(context, extra, length, c.min_suffix, c.max_suffix);
+                ++compared; hits += r.out.empty() ? 0U : 1U;
+                if (out != r.out || suffix != r.suffix || support != r.support || occurrences != r.occurrences) ++mismatches;
+            };
+            for (int step = 0; step < 6; ++step) {
+                same({}, 1);                       // the eligibility row of begin_copy_cycle
+                same({}, 1 + rng() % 8);           // the cycle that follows reuses its search
+                same(V{static_cast<std::uint32_t>(rng() % alphabet)}, 1 + rng() % 8);  // a kept draft searches afresh
+                same({}, 1 + rng() % 8);
+                if (step == 3) {                   // rewind: a shorter prompt must not see the longer one's search
+                    context.resize(context.size() / 2);
+                    d.reset(context);
+                } else {                           // append: the first cycle commits its pending token as well
+                    V emitted(1 + rng() % 3);
+                    for (auto& t : emitted) t = static_cast<std::uint32_t>(rng() % alphabet);
+                    if (step == 0 || step == 4) {
+                        const auto pending = static_cast<std::uint32_t>(rng() % alphabet);
+                        std::vector<double> acc;
+                        (void)d.begin_cycle(pending, {}, 0, 7, acc);
+                        context.push_back(pending);
+                    }
+                    d.finish_cycle(emitted);
+                    context.insert(context.end(), emitted.begin(), emitted.end());
+                }
+            }
+        }
+        check(mismatches == 0, "the kept context search equals a fresh search after appends and rewinds (" +
+            std::to_string(mismatches) + " of " + std::to_string(compared) + ")");
+        check(hits > compared / 4, "the kept-search sample exercises matches");
+        // begin_copy_cycle (eligibility row, then the cycle) proposes exactly what begin_cycle alone proposes.
+        MtpContextDraftConfig c; c.copy_edit = true;
+        V text; for (std::uint32_t t = 100; t < 140; ++t) text.push_back(t);
+        V prompt = text; prompt.push_back(999); prompt.insert(prompt.end(), text.begin(), text.begin() + 9);
+        MtpContextDraft a(c), b(c);
+        a.reset(prompt); b.reset(prompt);
+        std::vector<double> acc_a, acc_b;
+        const auto first = a.begin_copy_cycle(text[9], 7, acc_a, 0.5);
+        const auto plain = b.begin_cycle(text[9], {}, 0, 7, acc_b, 0.5);
+        check(!first.empty() && first == plain && acc_a == acc_b, "copy-first reuses its eligibility search bit for bit");
+        check(a.stats().selected_rows == b.stats().selected_rows && a.stats().cycles == b.stats().cycles &&
+              a.stats().copy_first_cycles == 1, "copy-first keeps the cycle counters");
+    }
+    {
+        // Hot path: lookup_into and begin_cycle_view allocate nothing once their vectors have grown, and the kept
+        // search answers the repeated committed-context query without walking the index again (printed, not asserted).
+        const auto prompt = prompt_like(80291, 11);
+        MtpContextDraft d(MtpContextDraftConfig{});
+        d.reset(prompt);
+        const V drafts(prompt.end() - 60, prompt.end() - 53);
+        V out; out.reserve(64);
+        std::vector<double> acc; acc.reserve(64);
+        std::uint32_t suffix = 0, support = 0, occurrences = 0;
+        std::size_t rows = 0;
+        const auto cycle = [&] {
+            d.lookup_into({}, 1, out, suffix, support, &occurrences);
+            rows += out.size();
+            rows += d.begin_cycle_view(prompt.back(), drafts, 3, 7, acc).size();
+            d.discard_selection();
+        };
+        for (int warm = 0; warm < 4; ++warm) cycle();
+        const auto before = allocations();
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr int kCycles = 2000;
+        for (int n = 0; n < kCycles; ++n) cycle();
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto allocated = allocations() - before;
+        check(allocated == 0, "lookup_into and begin_cycle_view allocate nothing per cycle (" +
+            std::to_string(allocated) + " allocations in " + std::to_string(kCycles) + " cycles)");
+        // The same committed-context row, searched afresh every time (a one-token extra defeats the kept search).
+        const V one(prompt.end() - 1, prompt.end());
+        MtpContextDraft fresh(MtpContextDraftConfig{});
+        fresh.reset(V(prompt.begin(), prompt.end() - 1));
+        const auto t2 = std::chrono::steady_clock::now();
+        for (int n = 0; n < kCycles; ++n) { fresh.lookup_into(one, 1, out, suffix, support, &occurrences); rows += out.size(); }
+        const auto t3 = std::chrono::steady_clock::now();
+        for (int n = 0; n < kCycles; ++n) { d.lookup_into({}, 1, out, suffix, support, &occurrences); rows += out.size(); }
+        const auto t4 = std::chrono::steady_clock::now();
+        const auto ns = [&](auto from, auto to) {
+            return std::chrono::duration<double, std::nano>(to - from).count() / kCycles;
+        };
+        std::printf("context draft 80K hot path: cycle %.0f ns, eligibility row fresh %.0f ns, kept %.0f ns (%zu rows)\n",
+            ns(t0, t1), ns(t2, t3), ns(t3, t4), rows);
     }
     return failures ? 1 : 0;
 }

@@ -4,9 +4,12 @@
 #include "strix/spec/verify/engine_target.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include "../../src/core/tall_k_plan.hpp"
+#include "../../src/cuda/core/launch_context_table.hpp"  // the real per-context table of the dense_big launch cache
 #include "../../src/ops/glu/glu.hpp"
 #include "strix/env_flags.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <memory>
 #include <stdexcept>
@@ -16,6 +19,12 @@
 #include <vector>
 
 #include "strix/cuda_core/gdn_chunk.hpp"  // host-includable: the chunk family's Scan trait (engine slot setup names it)
+
+#if defined(STRIX_CUDA_FAST8_SM121A)
+#define STRIX_AUDIT_FAST8_MINOR 1
+#else
+#define STRIX_AUDIT_FAST8_MINOR 0
+#endif
 
 namespace cc = strix::cuda_core;
 namespace q = strix::qwen35;
@@ -32,6 +41,15 @@ DenseArith dense_arith() { return process_policy; }
 std::uint32_t nvfp4_split_k(std::uint32_t, std::uint32_t) { return 1; }
 namespace ftile = ::strix::cuda::core::nvfp4::tile;  // as in dense_big.cu (BigCtx::feed)
 namespace tall = ::strix::cuda::core::tall;
+// The launch cache of dense_big.cu keys the table by the id of the current context. The fixture has one context per
+// device; a reset (or another device) is a new id.
+inline std::array<unsigned long long, 2> audit_contexts{100U, 200U};
+inline bool audit_context_ids = true;
+namespace launch_smem {
+Context current_context() {
+    return audit_context_ids ? Context{audit_contexts[static_cast<std::size_t>(current_device)]} : Context{};
+}
+}  // namespace launch_smem
 #include "audit_big.inc"
 cudaError_t dense_big_reserve(std::uint32_t, std::uint32_t, std::uint64_t, int, BigCtx* ctx) {
     CK(bind_device(*ctx));
@@ -158,6 +176,20 @@ core::f16_dense_tall::iu4a16::View wide_iu4_view(const Tensor&, const float*, fl
 std::map<std::pair<int, int>, unsigned> attributes;
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 1;
 int cudaFuncSetAttribute(int kernel, int, int) { ++attributes[{current_device, kernel}]; return cudaSuccess; }
+// reserve_smem (dense_big.cu, verbatim in audit_attributes.inc) names a kernel by its address: kernel k is
+// audit_symbol(k). The next `attribute_failures` ceilings are refused.
+inline const char audit_symbols[4] = {};
+const char* audit_symbol(int kernel) { return audit_symbols + kernel; }
+inline int attribute_failures = 0;
+namespace strix::cuda_core::launch_smem {
+int set_ceiling(const void* kernel, int bytes) {
+    if (attribute_failures > 0) { --attribute_failures; return cudaErrorInvalidValue; }
+    return cudaFuncSetAttribute(static_cast<int>(static_cast<const char*>(kernel) - audit_symbols),
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+}
+}  // namespace strix::cuda_core::launch_smem
+namespace launch_smem = strix::cuda_core::launch_smem;
+using strix::cuda_core::launch_cache_enabled;
 // attn_flash.cu reserves dynamic shared memory through the shared per-context cache; the fixture applies it per device.
 namespace flash_smem {
 template <int Bytes>
@@ -280,6 +312,51 @@ int main() {
         for (int kernel = 1; kernel <= 3; ++kernel)
             check(attributes[{device, kernel}] != 0, "686-4 attributes initialized on each device");
     }
+    {
+        // The dense_big launch cache: one ceiling per (context, specialization), never a process-wide flag.
+        const auto count = [&](int device, int kernel) { return attributes[{device, kernel}]; };
+        const auto launch_all = [&] {
+            for (int device = 0; device < 2; ++device) { current_device = device; CK(attr_big()); CK(attr_big8()); }
+        };
+        check(launch_cache_enabled(), "launch cache on by default");
+        launch_all(); launch_all();
+        check(count(0, 1) == 1 && count(1, 1) == 1 && count(0, 2) == 1 && count(1, 2) == 1,
+              "one shared memory ceiling per device and specialization");
+        // A reset recreates the context of device 0: its ceilings are set again, device 1 keeps its own.
+        cc::audit_contexts[0] = 101U;
+        launch_all(); launch_all();
+        check(count(0, 1) == 2 && count(0, 2) == 2 && count(1, 1) == 1 && count(1, 2) == 1,
+              "a recreated context sets its ceilings again");
+        // A refused ceiling is reported and not recorded.
+        cc::audit_contexts[1] = 201U;
+        current_device = 1;
+        attribute_failures = 1;
+        check(attr_big() == cudaErrorInvalidValue && count(1, 1) == 1, "a refused ceiling reaches the caller");
+        CK(attr_big()); CK(attr_big());
+        check(count(1, 1) == 2, "a refused ceiling is set by the next launch, once");
+        // A runtime that cannot name its context sets the ceiling on every launch, as before the cache.
+        cc::audit_context_ids = false;
+        CK(attr_big()); CK(attr_big());
+        check(count(1, 1) == 4, "no context id: every launch sets the ceiling");
+        cc::audit_context_ids = true;
+        // Host threads on two devices: each (context, specialization) is set by exactly one of them.
+        cc::audit_contexts = {300U, 400U};
+        const auto before = std::array{count(0, 1), count(0, 2), count(1, 1), count(1, 2)};
+        std::atomic<int> refused{0};
+        {
+            std::vector<std::thread> workers;
+            for (int worker = 0; worker < 8; ++worker)
+                workers.emplace_back([&refused, worker] {
+                    current_device = worker % 2;  // thread-local, as the current device of a host thread is
+                    for (int launch = 0; launch < 200; ++launch)
+                        if (attr_big() != cudaSuccess || attr_big8() != cudaSuccess) ++refused;
+                });
+            for (auto& worker : workers) worker.join();
+        }
+        check(refused == 0 && count(0, 1) == before[0] + 1 && count(0, 2) == before[1] + 1 &&
+              count(1, 1) == before[2] + 1 && count(1, 2) == before[3] + 1,
+              "concurrent launches set each ceiling once per context");
+    }
     current_device = 0;
     { cc::BigCtx ctx; CK(cc::bind_device(ctx)); fail_after = 1;
       check(cc::plan_table(ctx) == nullptr && live_allocations.empty(), "686-4 partial plan allocation cleanup"); fail_after = -1; }
@@ -302,16 +379,49 @@ int main() {
     check(cc::dense_big_fast4_supported(), "native FP4 tile independent of FAST8 image");
     cc::ftile::available = false;
     check(!cc::dense_big_fast4_supported(), "missing FP4 tile");
+    // FAST8 admission is one answer per context: a device with other properties is another context.
+    const auto other_device = [] { ++cc::audit_contexts[static_cast<std::size_t>(current_device)]; };
+    other_device();
 #if defined(STRIX_CUDA_FAST8_SM120A)
     check(cc::dense_big_fast8_supported(), "686-6 specific implementation available");
-    device_prop.minor = 1; check(!cc::dense_big_fast8_supported(), "SM120a image cannot serve SM121");
-    device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "686-6 unsupported device");
+    other_device(); device_prop.minor = 1; check(!cc::dense_big_fast8_supported(), "SM120a image cannot serve SM121");
+    other_device(); device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "686-6 unsupported device");
 #elif defined(STRIX_CUDA_FAST8_SM121A)
     check(!cc::dense_big_fast8_supported(), "SM121a image cannot serve SM120");
-    device_prop.minor = 1; check(cc::dense_big_fast8_supported(), "SM121a implementation available");
-    device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "SM121a image cannot serve SM8x");
+    other_device(); device_prop.minor = 1; check(cc::dense_big_fast8_supported(), "SM121a implementation available");
+    other_device(); device_prop.major = 8; check(!cc::dense_big_fast8_supported(), "SM121a image cannot serve SM8x");
 #else
     check(!cc::dense_big_fast8_supported(), "686-6 generic build unavailable");
+#endif
+#if defined(STRIX_CUDA_FAST8_SM120A) || defined(STRIX_CUDA_FAST8_SM121A)
+    {
+        // The properties are read once per context, on each device, and a failed query is asked again.
+        const cudaDeviceProp native{12, STRIX_AUDIT_FAST8_MINOR}, left = device_prop;
+        const int device = current_device;
+        other_device(); device_prop = native;
+        int queries = property_queries;
+        check(cc::dense_big_fast8_supported() && property_queries == queries + 1, "FAST8 admission reads the device once");
+        device_prop.major = 8;  // not what this context's device is: the recorded answer stands
+        check(cc::dense_big_fast8_supported() && cc::dense_big_fast8_supported() && property_queries == queries + 1,
+              "FAST8 admission is recorded per context");
+        current_device = 1 - device;
+        other_device();
+        check(!cc::dense_big_fast8_supported() && property_queries == queries + 2, "the other device answers for itself");
+        current_device = device;
+        check(cc::dense_big_fast8_supported() && property_queries == queries + 2, "the first device keeps its answer");
+        other_device(); device_prop = native;
+        property_failures = 1; queries = property_queries;
+        check(!cc::dense_big_fast8_supported(), "a failed property query admits nothing");
+        check(cc::dense_big_fast8_supported() && cc::dense_big_fast8_supported() && property_queries == queries + 2,
+              "a failed property query is asked again, then recorded");
+        cc::audit_context_ids = false;
+        queries = property_queries;
+        check(cc::dense_big_fast8_supported() && cc::dense_big_fast8_supported() && property_queries == queries + 2,
+              "no context id: every call reads the device");
+        cc::audit_context_ids = true;
+        other_device(); device_prop = left;  // the unsupported device the checks below continue with
+        check(!cc::dense_big_fast8_supported(), "unsupported device again");
+    }
 #endif
     e.opt.prefill_arith = q::PrefillArith::fast8; ids.back() = 1;
     check(rejects([&] { e.admit(ids.data(), 160); }) && e.work == 0, "686-6 reject before state mutation");

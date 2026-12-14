@@ -23,6 +23,10 @@ struct ServiceSelection {
     std::vector<std::string> arguments;
     mutable std::shared_ptr<const ServicePreparation> preparation = {};
     TokenSamplerOptions sampler_options{};
+    // The backend the shell selected: `hip` or `cuda` from --backend before `--` (or the model's local launch
+    // default), empty when none was given. The shell consumes that option, so an adapter that serves more than one
+    // backend in process reads its selection here; a family --backend after `--` must agree with it.
+    std::string backend = {};
 };
 // An adapter owns its assets, engine, store, queue, runtime and production
 // handler. Members must be ordered so assets outlive their users. No main()

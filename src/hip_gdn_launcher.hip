@@ -6254,8 +6254,8 @@ std::uint32_t gdn_commit_spans_groups() {
 // Compute units of the current device as the runtime reports them (0: not reported; the plan then keeps the plain grid).
 std::uint32_t gdn_commit_spans_compute_units() {
     const auto& device = hip::arch::detail::current_device_caps();
-    const unsigned units = hip::arch::compute_units_from(device.arch, device.compute_units);
-    return units ? units : device.compute_units;
+    const unsigned units = device.processors.compute_units;
+    return units ? units : device.processors.reported;
 }
 // One launch over at most kMaxSpans validated spans.
 void enqueue_gdn_commit_span_table(std::span<const GdnRowSpanCommitSpan> spans, const HipGdnLauncherConfig& config,

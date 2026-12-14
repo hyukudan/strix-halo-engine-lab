@@ -115,9 +115,13 @@ void admit(const Decision& decision) {
     if (decision.plan.selective())
         throw std::invalid_argument(std::string(kExitOption) + " on: no engine executes selective exit in this build");
     if (!decision.changes_schedule()) return;
+    // The refusal is the launcher's: it forwards no depth adapter. The Qwen 27B HIP engine executes a declared depth
+    // from its native entry point (apps/hip_qwen35_decode_main.hip, strix/serve/loop_cli.hpp).
     throw std::invalid_argument(std::string(kOption) + " " + decision.value.word + " selects " +
                                 std::to_string(decision.passes) + " passes (native " + std::to_string(decision.native) +
-                                "): no engine executes a run-time loop depth in this build");
+                                "): the common launchers (strix run, strix serve, strix-serve) have no run-time loop "
+                                "depth binding in this build; the native entry point that executes it is "
+                                "strix-hip-qwen35-decode --loop N --loop-spec MODEL.toml --loop-adapter FILE");
 }
 
 }  // namespace strix::profile::loop
