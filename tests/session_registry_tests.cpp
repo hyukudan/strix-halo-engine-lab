@@ -1,8 +1,12 @@
 #include "strix/serve/run.hpp"
+#include "strix/serve/model_service.hpp"
+#include "strix/serve/model_sampling.hpp"
+#include "strix/serve/token_output.hpp"
 #include "strix/serve/native_control_owner.hpp"
 #include "strix/serve/native_loop_service.hpp"
 #include "session_replay/legacy_reference.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <set>
 #include <fstream>
@@ -42,11 +46,83 @@ Invocation invoke(std::vector<std::string> args, const sv::ServiceFactories& f, 
     const auto code = sv::run(static_cast<int>(pointers.size()), pointers.data(), f, out, error, shell);
     return {code, out.str(), error.str()};
 }
+void generation_bindings() {
+    sv::ApiConfig config;
+    const strix::TokenSamplingPolicy policy{0.0F, 4U, 0.9F, 0.05F, 0U};
+    sv::apply_sampling_defaults(config, policy, sv::FilterTemperature::infer);
+    CHECK(config.infer_filter_temperature && !config.default_temperature && config.default_seed == 0U &&
+          config.float_sampling_parameters && config.default_top_k == 4U &&
+          config.default_top_p == static_cast<double>(policy.top_p) &&
+          config.default_min_p == static_cast<double>(policy.min_p));
+    sv::apply_sampling_defaults(config, policy, sv::FilterTemperature::infer, true);
+    CHECK(config.default_temperature == 0.0);
+    sv::apply_sampling_defaults(config, policy);
+    CHECK(!config.infer_filter_temperature && config.default_temperature == 0.0);
+
+    struct Parser {
+        unsigned& calls;
+        explicit Parser(unsigned& count) : calls(count) {}
+        void push(std::span<const std::uint32_t> ids, sv::GenerationOutput&) { calls += unsigned(ids.size()); }
+        void finish(sv::GenerationOutput&) { ++calls; }
+    };
+    unsigned calls = 0;
+    auto output = sv::make_token_output<Parser>(calls);
+    const std::weak_ptr<sv::GenerationOutput> weak = output;
+    const auto consume = output->consume_tokens;
+    const auto finish = output->finish_tokens;
+    const std::uint32_t ids[]{3, 5};
+    CHECK(output->tool_frames_parsed && consume(ids));
+    finish();
+    CHECK(calls == 3U);
+    output.reset();
+    CHECK(weak.expired() && consume(ids));
+    finish();
+    CHECK(calls == 3U);
+}
+
+void typed_preparation() {
+    struct State {
+        struct { bool help = false, print_effective_config = false; } options;
+        std::string value;
+    };
+    constexpr sv::ModelServiceBinding<State> binding{"fixture", "--checkpoint"};
+    constexpr sv::ModelServiceBinding<State> other{"other", "--checkpoint"};
+    unsigned parses = 0;
+    auto factory = binding.factory([&](const sv::ServiceSelection& selection, State& state) {
+        ++parses;
+        if (selection.arguments.empty()) throw std::invalid_argument("missing fixture");
+        state.value = selection.arguments.front();
+        state.options.print_effective_config = true;
+    }, [] { return "fixture help"; }, [](const State& state) { return sv::Json(state.value); });
+    sv::ServiceSelection selection{};
+    selection.model.id = "shape";
+    selection.arguments = {"pack"};
+    const auto rejected = [&](const auto& descriptor) {
+        try { (void)descriptor.prepared(selection); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    CHECK(rejected(binding));
+    factory.validate(selection);
+    CHECK(factory.asset_option == "--checkpoint" && rejected(other));
+    std::ostringstream config, inspection;
+    CHECK(factory.early_exit(selection, config) == 0);
+    factory.inspect(selection, inspection);
+    CHECK(config.str() == "\"pack\"\n" && inspection.str() == "shape\t\t\n\"pack\"\n");
+    CHECK(binding.prepared(selection).value == "pack" && parses == 1U);
+    selection.arguments.clear();
+    bool refused = false;
+    try { factory.validate(selection); } catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused && rejected(binding));
+}
+
 void write(const std::filesystem::path& p, const std::string& text) { std::ofstream f(p); f << text; CHECK(bool(f)); }
 }
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 2);
+        generation_bindings();
+        typed_preparation();
         const std::string root = argv[1];
         sv::ServiceFactories production;sv::install_service_factories(production);
         {
@@ -187,12 +263,17 @@ int main(int argc, char** argv) {
             sv::ServiceFactories none;
             CHECK(!sv::install_serve_engine("no-such-engine", none) && !sv::install_serve_engine("", none));
             CHECK(!none.find("gemma4") && !none.find("minimax") && !none.find("hy4_flash") && !none.find("qwen"));
+            const auto entries = strix::model_registry::load(root + "/models/registry.toml");
             std::set<std::string> keys;
             for (const auto& engine : sv::built_serve_engines()) {
                 CHECK(engine.key && engine.install && keys.insert(engine.key).second);
                 sv::ServiceFactories one;
                 CHECK(sv::install_serve_engine(engine.key, one));
-                CHECK(one.find(engine.key) && production.find(engine.key));  // the engine key is its registry family
+                // A shape-specific installer can register its family's existing key.
+                CHECK(std::ranges::any_of(entries, [&](const auto& entry) {
+                    return (entry.family == engine.key || entry.id == engine.key) &&
+                           one.find(entry.family) && production.find(entry.family);
+                }));
             }
         }
 #ifdef STRIX_EXPECT_GEMMA4_SERVICE

@@ -3,12 +3,12 @@
 #include "dense_wide_scratch.hpp"
 #include "lds_barrier.hpp"
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/core/parse_number.hpp"
 // Dense decode projection binding of the shared small-row sweep (gemv_rows_direct.inc) to the shared
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
 // Epilogue kinds include store, accumulate into FP32, and SiLU(gate) * up over two matrices sharing activation reads.
 // Home: shared (core): no model names; qwen35 binds it, Gemma4/Qwen4 can later.
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -42,13 +42,6 @@ void dense_row_sweeps(unsigned rows, F&& run) {
 
 
 // Host admission for embedding/dense inputs, shared by backend adapters.
-inline std::uint32_t parse_u32(std::string_view text) {
-    std::uint32_t value = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size())
-        throw std::invalid_argument("expected an unsigned 32-bit decimal integer");
-    return value;
-}
 inline std::size_t checked_product(std::initializer_list<std::size_t> factors) {
     std::size_t result = 1;
     for (auto n : factors) {

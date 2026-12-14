@@ -1,9 +1,10 @@
 #pragma once
 
+#include "strix/option_value.hpp"
+#include "strix/spec/verify/row_rule.hpp"
 #include "strix/token_penalties.hpp"
 #include "strix/token_sampling.hpp"
 
-#include <charconv>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -32,12 +33,12 @@ public:
         if (flag == "--temperature" || flag == "--temp") temperature_ = real(value(), flag, 0.0, kMaxSamplingTemperature);
         else if (flag == "--top-p") policy_.top_p = real(value(), flag, 0.0, 1.0, true);
         else if (flag == "--min-p") policy_.min_p = real(value(), flag, 0.0, 1.0, false, true);
-        else if (flag == "--top-k") policy_.top_k = number<std::uint32_t>(value(), flag);
-        else if (flag == "--seed") policy_.seed = number<std::uint64_t>(value(), flag);
+        else if (flag == "--top-k") policy_.top_k = cli::option_number<std::uint32_t>(flag, value());
+        else if (flag == "--seed") policy_.seed = cli::option_number<std::uint64_t>(flag, value());
         else if (penalty(flag)) {
             if (!executes_penalties_)
                 throw std::invalid_argument(std::string(flag) + " is not executed by this command");
-            const auto number_value = number<double>(value(), flag);
+            const auto number_value = cli::option_number<double>(flag, value());
             const bool repetition = flag == "--repetition-penalty";
             if (!(repetition ? token_repetition_penalty_valid(number_value) : token_additive_penalty_valid(number_value)))
                 throw std::invalid_argument("invalid " + std::string(flag));
@@ -60,24 +61,20 @@ public:
     }
     [[nodiscard]] bool temperature_supplied() const noexcept { return temperature_.has_value(); }
 
+    // Validate the CLI policy before resolving the request's RNG identity.
+    [[nodiscard]] spec::RowRule row_rule() const {
+        const auto resolved = policy();
+        return spec::RowRule(resolved, next_token_sampling_request_identity());
+    }
+
 private:
     [[nodiscard]] static constexpr bool penalty(std::string_view flag) noexcept {
         return flag == "--presence-penalty" || flag == "--frequency-penalty" || flag == "--repetition-penalty";
     }
 
-    template<class T>
-    static T number(std::string_view text, std::string_view flag) {
-        T value{};
-        const auto end = text.data() + text.size();
-        const auto parsed = std::from_chars(text.data(), end, value);
-        if (parsed.ec != std::errc{} || parsed.ptr != end)
-            throw std::invalid_argument("invalid " + std::string(flag));
-        return value;
-    }
-
     static float real(std::string_view text, std::string_view flag, double lower, double upper,
                       bool open_lower = false, bool open_upper = false) {
-        const auto value = number<double>(text, flag);
+        const auto value = cli::option_number<double>(flag, text);
         if (!sampling_parameter_valid(value, lower, upper, open_lower, open_upper))
             throw std::invalid_argument("invalid " + std::string(flag));
         return static_cast<float>(value);

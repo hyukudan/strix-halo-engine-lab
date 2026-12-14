@@ -107,6 +107,18 @@ void shell_tests(const std::filesystem::path& root) {
     check(e::parse_options(std::vector<std::string>{"--tp", "--ctx", "32768"}).slots == 1U &&
               e::parse_options(std::vector<std::string>{"--tp", "--ctx", "32768"}).tensor_pair,
           "the tensor layout keeps one lane at any context");
+    const auto rejects = [](std::vector<std::string> args, std::string_view reason) {
+        try { (void)e::parse_options(args); }
+        catch (const std::invalid_argument& error) { return reason == error.what(); }
+        return false;
+    };
+    check(rejects({"--slots", "0"}, "--slots needs a positive integer, got '0'") &&
+          rejects({"--max-tokens", "-1"}, "--max-tokens needs a positive integer, got '-1'") &&
+          rejects({"--session-cache-mb", "4294967296"}, "--session-cache-mb needs a nonnegative integer") &&
+          rejects({"--world", "3"}, "--world needs an integer in 1..2"), "family numeric diagnostics");
+    check(rejects({"--prompt-u32"}, "--prompt-u32 needs a value") &&
+          rejects({"--prefix-cache", "0"}, "--prefix-cache needs on or off") &&
+          rejects({"--pair-decode-batch", "false"}, "--pair-decode-batch needs on or off"), "service option diagnostics");
     // Packed pair rounds are the default wherever they apply: the layer pair with two or more slots. Every other
     // geometry keeps one row per pass, and `off` restores it on the pair.
     {
@@ -430,6 +442,7 @@ public:
     [[nodiscard]] std::uint32_t logit_width() const { return 11U; }
     void read_slot_logits(std::uint32_t, std::span<float> out) const {
         if (!scores) throw std::logic_error("read without scores");
+        if (fail_after == score_reads) throw std::runtime_error("follower score link closed");
         if (finite_rows) {
             std::ranges::fill(out, -4.0F);
             out[score_id] = 3.0F;
@@ -437,12 +450,14 @@ public:
             return;
         }
         std::ranges::fill(out, -1.0F);
-        out[score_id] = 100.0F;
+        out[score_id] = peak;
+        ++score_reads;
     }
     void bind_slot(std::uint32_t, std::uint64_t, std::span<const std::uint32_t> traits) {
         check(traits.size() == 1U, "resident request score trait");
         scores = traits.front() != 0U;
         score_bindings.push_back(traits.front());
+        score_traits.push_back(traits.front());
     }
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("prompt in one call");
@@ -472,6 +487,10 @@ public:
     std::vector<std::uint32_t> context;
     std::vector<std::uint32_t> score_bindings;
     bool finite_rows = false;
+    std::vector<std::uint32_t> score_traits;
+    mutable unsigned score_reads = 0;
+    std::optional<unsigned> fail_after;
+    float peak = 100.0F;
     bool scores = false;
     std::uint32_t score_id = 0;
     unsigned prefills = 0, windows = 0;
@@ -629,6 +648,61 @@ void session_witness(const std::filesystem::path& root) {
     write(options.pair.expert_pack, "bb");
     check(packed != replacement && packed != e::local_state_identity(options, {}) &&
           packed != e::local_state_identity(options, "changed"), "a changed pack invalidates the saved turn");
+}
+
+void served_score_demand() {
+    FakeSlot* slot = nullptr;
+    e::LeaderAssets assets;
+    assets.backend = fake_backend(slot, "off", 64U);
+    assets.config = pr::cohort_config(64U, "off");
+    unsigned aborts = 0;
+    assets.abort = [&aborts] { ++aborts; };
+    slot->peak = 0.0F;
+    e::CohortOwner owner(assets);
+    const auto run = [&](sv::LogitTransform transform, double temperature = 0.0) {
+        sv::GenerationJob job;
+        job.prompt = {1U, 2U};
+        job.max_tokens = 3U;
+        job.sampling.temperature = temperature;
+        job.sampling.seed = 17U;
+        if (transform.active()) {
+            auto spec = std::make_shared<sv::ConstraintSpec>();
+            spec->transform = std::move(transform);
+            spec->prompt_ids = job.prompt;
+            job.constraint = std::move(spec);
+        }
+        auto ticket = owner.queue().submit(job);
+        if (!ticket) throw std::runtime_error("score policy request refused");
+        for (unsigned step = 0; step < 100U; ++step) {
+            const auto state = owner.queue().snapshot();
+            if (!state.running && !state.queued) break;
+            owner.session().runtime().step(false);
+        }
+        bool done = false;
+        auto ids = ticket->wait(std::chrono::milliseconds(0), done, false);
+        if (slot->fail_after)
+            check(done && contains(ticket->error(), "follower score link closed"), "missing scores fail the request");
+        else check(done && ticket->error().empty(), "score policy request: " + ticket->error());
+        return ids;
+    };
+    const auto neutral = run({});
+    check(neutral == std::vector<std::uint32_t>{6, 5, 6} && slot->score_reads == 0U,
+          "neutral greedy uses only the follower's IDs");
+    sv::LogitTransform bias;
+    bias.bias = {{9U, 100.0}};
+    const std::vector<std::uint32_t> forced{9U, 9U, 9U};
+    check(run(bias) == forced && slot->score_reads == 3U, "greedy bias reads prompt and decode scores");
+    sv::LogitTransform penalty;
+    penalty.presence = 2.0;
+    check(run(penalty) == std::vector<std::uint32_t>{6, 5, 0} && slot->score_reads == 6U,
+          "presence changes the first repeated ID on the third row");
+    check(run(bias, 0.5) == forced && slot->score_reads == 9U, "sampled transform keeps its score policy");
+    check(run({}) == neutral && slot->score_reads == 9U, "the next request returns to ID-only traffic");
+    check(slot->score_traits == std::vector<std::uint32_t>{0, 1, 1, 2, 0}, "ERNIE score demand before lane binding");
+    check(aborts == 0U, "healthy score and ID traffic leaves the pair open");
+    slot->fail_after = slot->score_reads + 1U;
+    check(run(bias) == std::vector<std::uint32_t>{9U} && aborts == 1U,
+          "a failed follower aborts the pair without publishing the unscored row");
 }
 
 void prefill_identity_binding() {
@@ -1078,6 +1152,7 @@ int main(int argc, char** argv) {
         parity_tests();
         score_demand();
         session_witness(root);
+        served_score_demand();
         prefill_identity_binding();
         mixed_round_binding();
         draft_lanes_binding();

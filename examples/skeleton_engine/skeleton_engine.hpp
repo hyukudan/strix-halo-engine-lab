@@ -8,7 +8,7 @@
 // The "model" is a counter: the next token is a letter chosen by the number of
 // rows already consumed. Replace next_token() with a forward pass and the rest
 // of the file is what a real family still has to provide.
-#include "strix/serve/run.hpp"
+#include "strix/serve/model_service.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/session/backend_cpu.hpp"
 
@@ -21,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace skeleton {
@@ -37,7 +38,7 @@ class ByteTokenizer final : public sv::ApiTokenizer {
 public:
     std::vector<std::uint32_t> encode(std::string_view text, bool = true) const override {
         std::vector<std::uint32_t> ids;
-        for (const unsigned char c : text) ids.push_back(c);
+        for (const char c : text) ids.push_back(static_cast<unsigned char>(c));
         return ids;
     }
     std::string decode(std::span<const std::uint32_t> ids, bool = false) const override {
@@ -193,10 +194,10 @@ private:
 // OpenAI front end, in the order they must outlive each other.
 class Service final : public sv::SessionService {
 public:
-    explicit Service(const sv::ServiceSelection& selection)
+    explicit Service(const std::string& model)
         : engine_(backend_), runtime_(queue_, engine_, engine_.store, {}, session_hooks()) {
         sv::ApiConfig config;
-        config.model_id = selection.model.name;
+        config.model_id = model;
         config.sampling_policy = "reject"; // the counter has no sampler
         config.stop_tokens = {kEos};
         config.default_thinking = false;
@@ -226,16 +227,22 @@ private:
     std::unique_ptr<sv::ApiService> api_;
 };
 
+// The counter only needs the model name. A checkpoint-backed family can
+// store a validated manifest and resolved options in the prepared type.
+inline constexpr sv::ModelServiceBinding<std::string> binding{"skeleton", {}};
+
 // Hook 6: registration under the registry `family` value.
 inline void install_session_service(sv::ServiceFactories& factories) {
-    factories.install("skeleton", {
-        [](const sv::ServiceSelection&) {},
-        [](const sv::ServiceSelection& selection, std::ostream& out) {
-            out << "skeleton family: model " << selection.model.name << ", cpu backend, "
-                << kSlots << " slots, context " << kContext << "\n";
-        },
-        [](const sv::ServiceSelection& selection) -> std::unique_ptr<sv::SessionService> {
-            return std::make_unique<Service>(selection);
-        }});
+    auto factory = binding.factory([](const sv::ServiceSelection& selection, std::string& model) {
+        model = selection.model.name;
+    });
+    factory.inspect = [](const sv::ServiceSelection& selection, std::ostream& out) {
+        out << "skeleton family: model " << binding.prepared(selection) << ", cpu backend, "
+            << kSlots << " slots, context " << kContext << "\n";
+    };
+    factory.create = [](const sv::ServiceSelection& selection) {
+        return std::make_unique<Service>(binding.prepared(selection));
+    };
+    factories.install(std::string(binding.label), std::move(factory));
 }
 } // namespace skeleton

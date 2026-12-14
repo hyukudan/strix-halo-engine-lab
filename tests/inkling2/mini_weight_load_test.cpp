@@ -121,7 +121,7 @@ void test_conversion() {
             const float bound = 0.5001F * scale + 127.0F * std::abs(scale - stored_scale[0]);
             for (std::size_t lane = 0; lane < values.size(); ++lane)
                 require(std::abs(decoded[first + lane] - values[lane]) <= bound, "Q8 round trip error bound");
-            if (!amax) require(stored_scale[0] == 0, "zero block scale");
+            if (amax == 0.0F) require(stored_scale[0] == 0.0F, "zero block scale");
         }
     }
 
@@ -844,6 +844,11 @@ void test_drafter_resolver() {
             "a directory selects the published single shard");
     const auto published = root / "Inkling-2-Mini-DFlash2";
     fs::rename(sibling, published);
+    // On a case-insensitive volume the declared suffix already finds the
+    // directory. Discovery and an explicit path each keep their own spelling.
+    const auto alias = root / "Inkling-2-Mini-dflash2";
+    const auto discovered = fs::is_regular_file(alias / "config.json") ? alias : published;
+    require(fs::equivalent(discovered, published), "the discovered spelling must name the published directory");
     const strix::TokenSampler sampler(strix::TokenSamplingPolicy{.temperature = 1.0F}, strix::TokenSamplerOptions{});
     for (const auto tier : {strix::profile::Name::fast, strix::profile::Name::turbo}) {
         for (const bool hip : {false, true}) {
@@ -858,10 +863,12 @@ void test_drafter_resolver() {
             const auto serve_named = mini::mini_resolve_drafters(request, ckpt, ok, ok);
             request.serving = false;
             const auto cli_named = mini::mini_resolve_drafters(request, ckpt, ok, ok);
-            require(cli_auto.block.path == name && serve_auto.block.path == name &&
+            require(cli_auto.block.path == discovered.string() && serve_auto.block.path == cli_auto.block.path &&
                     serve_named.block.path == name && cli_named.block.path == name &&
                     cli_auto.block.source == DrafterSource::sibling_directory &&
-                    serve_named.block.source == DrafterSource::explicit_file,
+                    serve_auto.block.source == cli_auto.block.source &&
+                    serve_named.block.source == DrafterSource::explicit_file &&
+                    cli_named.block.source == serve_named.block.source,
                     "published spelling binds the same checkpoint with either source on both entry points");
             require(cli_auto.route == serve_auto.route && cli_auto.route == serve_named.route &&
                     cli_auto.route == cli_named.route && cli_auto.route.measured_cohort &&

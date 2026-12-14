@@ -66,6 +66,7 @@ std::uint64_t fingerprint(const fs::path& path) {
 // libraries remain under their own gates. Recursive rules fail closed on adds.
 struct ScopeRule { const char* dir; const char* prefix; bool recursive; const char* why; };
 constexpr ScopeRule scope_rules[] = {
+    {"cmake/families", "", true, "shared launch, product and service declarations"},
     {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
     {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
     {"tools/bench/minimax", "", true, "MiniMax HIP qualification and shared identity fixtures"},
@@ -137,6 +138,9 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
+    // PackReader exposes the queue interface. Its file-backed implementation
+    // still owns direct I/O and worker/staging defaults in the native build.
+    "src/core/weight_file_source.hpp", "src/core/weight_load_queue.hpp",
     "src/core/trellis_tile_policy.hpp",
     "src/core/trellis_wmma_tile.hpp", "src/core/trellis_wmma_tile_scope.hpp",
     "include/strix/prefill_headless.hpp",
@@ -144,10 +148,19 @@ constexpr const char* exact_scope_files[] = {
     // The MoE input transforms and their local helpers moved out of moe_core.
     "src/hip/weight/trellis_sources.hpp",
     "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp", "src/core/pointwise.hpp",
-    "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
+    // Product selection and the service registration moved out of the root
+    // build and session fragment. The rank CLI shares its numeric parser.
+    "cmake/StrixModelFamilies.cmake", "cmake/StrixCli.cmake",
+    "cmake/StrixSession.cmake", "cmake/StrixServeSources.cmake",
+    "include/strix/model_binding.hpp", "src/cli/cli.cpp",
+    "include/strix/option_value.hpp", "include/strix/core/parse_number.hpp", "src/core/dense_linear.hpp",
+    "include/strix/serve/sampling_cli.hpp", "include/strix/token_sampling.hpp",
+    "include/strix/spec/verify/row_rule.hpp", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
     "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "include/strix/weight/admission.hpp", "src/weight/model_binding.cpp",
+    "src/weight/adapters/minimax.cpp", "src/weight/adapters/schema.hpp",
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",

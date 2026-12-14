@@ -7,6 +7,8 @@
 
 namespace strix::gemma4::serve {
 
+[[nodiscard]] std::vector<std::uint32_t> stop_tokens(const Tokenizer&);
+
 // Family rendering and tokenization over the shared generation contract.
 struct PreparedPrompt {
     std::string rendered;

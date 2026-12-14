@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -146,6 +147,8 @@ struct Draft final : e::DraftSession {
     }
 };
 Json normalize(const Json& j, const std::string& key={}) {
+    if(key=="prompt_per_second" || key=="predicted_per_second")
+        check(j.is_number() && std::isfinite(j.as_double()) && j.as_double()>=0,"invalid request timing rate");
     // Keep shapes and every scheduler/cache/draft/state value. Only clocks and
     // measured durations and rates are masked, including timing arrays in cost receipts.
     if(key=="created" || key.ends_with("_ms") || key.find("_ms_")!=std::string::npos ||
@@ -165,12 +168,16 @@ struct Writer final : strix::serve::HttpResponseWriter {
     void end_stream() override {}
     bool client_gone() const override {return gone;}
 };
-std::string normalized_wire(const std::string& body) {
-    if(!body.starts_with("data: ")) return normalize(strix::serve::parse_json_unique(body)).dump();
+template<class Project>
+std::string map_wire(const std::string& body, Project project) {
+    if(!body.starts_with("data: ")) return project(strix::serve::parse_json_unique(body)).dump();
     std::string out; std::size_t at=0;
     while(at<body.size()) {auto end=body.find("\n\n",at);check(end!=std::string::npos,"bad SSE");
-        auto line=body.substr(at+6,end-at-6); out+="data: "+(line=="[DONE]"?line:normalize(strix::serve::parse_json_unique(line)).dump())+"\n\n";at=end+2;}
+        auto line=body.substr(at+6,end-at-6); out+="data: "+(line=="[DONE]"?line:project(strix::serve::parse_json_unique(line)).dump())+"\n\n";at=end+2;}
     return out;
+}
+std::string normalized_wire(const std::string& body) {
+    return map_wire(body, [](const Json& value) { return normalize(value); });
 }
 Json read(const std::filesystem::path& p) {std::ifstream f(p);check(bool(f),"missing fixture");return strix::serve::parse_json_unique(std::string(std::istreambuf_iterator<char>(f),{}));}
 void write(const std::filesystem::path& p,const Json& j) {std::ofstream f(p,std::ios::binary);f<<j.dump()<<'\n';check(bool(f),"fixture write failed");}
@@ -206,6 +213,54 @@ Json concurrent_api(const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,
     trace=b.trace;env("STRIX_G4_SERVE_SLOTS","1");return out;
 }
 #ifndef G4_CAPTURE_BASELINE
+// Extend only the frozen expectation. The current executable never supplies
+// expected IDs, counters, policy or state. Keep the byte comparison, including
+// member order, for every response and SSE event.
+Json expected_phase(const Json& phase, std::size_t inferred_draws = 0) {
+    const bool sampled = inferred_draws || phase.find("temperature")->as_double() > 0;
+    auto out = Json::object();
+    for (const auto& [key, value] : phase.as_object()) {
+        if (key == "temperature" && inferred_draws) out.set(key, 1);
+        else if (key == "rng_draws" && inferred_draws) out.set(key, std::uint64_t(inferred_draws));
+        else if (key == "dflash_admission" && value.as_string() == "serial-sampling")
+            out.set(key, phase.find("dflash_requested")->as_string() == "off" ? "request-off" : "no-drafter");
+        else out.set(key, value);
+        if (key == "dflash_admission") out.set("verify_selection", sampled ? "coupled-sampling" : "greedy");
+    }
+    return out;
+}
+void extend_expected_http(Json& cases) {
+    for (auto& row : cases.as_array()) {
+        // The original "invalid" case supplies only min_p. The shared policy
+        // infers temperature one and consumes a draw per frozen output ID.
+        const bool inferred = row.find("case") && row.find("case")->as_string() == "invalid";
+        std::int64_t cached = 0;
+        const auto expected = [&](Json event) {
+            if (const auto* receipt = event.find("strix")) {
+                auto fields = Json::object();
+                for (const auto& [key, value] : receipt->as_object()) {
+                    if (key == "phases") {
+                        auto phases = Json::array();
+                        for (const auto& phase : value.as_array()) {
+                            cached += phase.find("serve_prefix")->find("cached_tokens")->as_int();
+                            phases.push(expected_phase(phase, inferred ? receipt->find("generated_ids")->size() : 0));
+                        }
+                        fields.set(key, phases);
+                    } else fields.set(key, value);
+                    if (inferred && key == "generated_ids") fields.set("sampling", "sampling-v1");
+                }
+                event.set("strix", fields);
+            }
+            // In SSE, usage follows the event containing the phase receipts.
+            if (const auto* usage = event.find("usage"))
+                event.set("timings", Json(Json::Object{{"queue_ms",0},{"prompt_n",*usage->find("prompt_tokens")},
+                    {"cache_n",cached},{"prompt_ms",0},{"prompt_per_second",0},
+                    {"predicted_n",*usage->find("completion_tokens")},{"predicted_ms",0},{"predicted_per_second",0}}));
+            return event;
+        };
+        row.set("wire", map_wire(row.find("wire")->as_string(), expected));
+    }
+}
 void check_sampled_replay(const e::Request& request, const e::Result& result) {
     Backend backend;
     auto state = backend.create_stream();
@@ -681,18 +736,27 @@ int gemma4_session_replay(int argc,char** argv) {
 #endif
     }
 #ifdef G4_CAPTURE_BASELINE
-    const auto* expected_http="legacy_expected.json";
-    const auto* expected_trace="legacy_trace.json";
+    const auto expected_http=read(root/"legacy_expected.json");
+    const auto expected_trace=read(root/"legacy_trace.json");
 #else
-    const auto* expected_http="sampling_v1_expected.json";
-    const auto* expected_trace="sampling_v1_trace.json";
+    auto expected_http=read(root/"sampling_v1_expected.json");
+    auto expected_trace=read(root/"sampling_v1_trace.json");
+    // Captures that already include verification mode compare directly.
+    if (!expected_trace.find("coordinator_results")->as_array().at(0).find("verify_selection")) {
+        extend_expected_http(expected_http);
+        for (auto& [key, value] : expected_trace.as_object()) {
+            if (key == "concurrent_results") extend_expected_http(value);
+            if (key == "coordinator_results")
+                for (auto& phase : value.as_array()) phase = expected_phase(phase);
+        }
+    }
 #endif
-    if(actual.dump()!=read(root/expected_http).dump()) {
+    if(actual.dump()!=expected_http.dump()) {
         write(std::filesystem::path(argv[1]).parent_path()/"actual_http.json",actual);
         write(std::filesystem::path(argv[1]).parent_path()/"actual_trace.json",traces);
         throw std::runtime_error("HTTP/SSE/receipt oracle mismatch (actual_http.json in build directory)");
     }
-    check(traces.dump()==read(root/expected_trace).dump(),"grouped row/state/receipt oracle mismatch");
+    check(traces.dump()==expected_trace.dump(),"grouped row/state/receipt oracle mismatch");
 #ifndef G4_CAPTURE_BASELINE
     Json adopted_trace;const auto adopted=adopted_coordinator_replay(adopted_trace);
     check(adopted.dump()==coordinator.dump(),"adopted mixed runtime receipts differ from standalone Coordinator");

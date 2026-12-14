@@ -2,6 +2,7 @@
 # handoff library under it, host sources only. One function, so the full host build links the same graph in a test
 # (strix-serve-standalone-link-tests) and a caller added to src/serve/api.cpp without its library fails there, not
 # only on a machine with a CUDA toolchain.
+include(${CMAKE_CURRENT_LIST_DIR}/StrixServeSources.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/StrixPower.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/StrixLeversRegistry.cmake)
 function(strix_add_standalone_serve serve_target handoff_target)
@@ -15,12 +16,8 @@ function(strix_add_standalone_serve serve_target handoff_target)
     if(WIN32)
         target_link_libraries(${handoff_target} PUBLIC ws2_32)
     endif()
-    add_library(${serve_target} STATIC
-        ${_root}/src/serve/json_constraint.cpp ${_root}/src/serve/constraint_selection.cpp ${_root}/src/serve/bpe_tokenizer.cpp
-        ${_root}/src/serve/chat_template.cpp ${_root}/src/serve/deepseek_chat.cpp ${_root}/src/serve/engine.cpp
-        ${_root}/src/serve/repetition_guard.cpp
-        ${_root}/src/serve/api.cpp ${_root}/src/serve/ollama.cpp ${_root}/src/serve/media.cpp ${_root}/src/serve/request_fields.cpp ${_root}/src/serve/health.cpp
-        ${_root}/src/serve/http_server.cpp ${_root}/src/serve/token_memo.cpp
+    strix_serve_frontend_sources(frontend)
+    add_library(${serve_target} STATIC ${frontend}
         # select_greedy_window: thinking-budget selection over the device-greedy windows of the RTX engine.
         ${_root}/src/spec/verify/mtp_selection_transaction.cpp
         # PrefixDirectory methods used by the RTX standalone serving admission path.
@@ -28,7 +25,7 @@ function(strix_add_standalone_serve serve_target handoff_target)
         # Shared conversation keep: the RTX Qwen server keeps reply-end lane states through it (--reply-cache).
         ${_root}/src/serve/conversation_keep.cpp
         # Called by src/serve/api.cpp (deployment routes, preflight view of the status).
-        ${_root}/src/serve/deployment.cpp ${_root}/src/serve/adaptive_cluster.cpp
+        ${_root}/src/serve/adaptive_cluster.cpp
         ${_root}/src/preflight.cpp ${_root}/src/linux_uma_observation.cpp
         ${_root}/src/uma_owner_inventory.cpp)
     # generated/: strix/build_info.hpp (cmake/StrixBuildInfo.cmake), read by src/preflight.cpp.

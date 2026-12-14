@@ -11,6 +11,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-k10c-lookup-host-test COMMAND strix-k10c-lookup-host-test)
     set_tests_properties(strix-k10c-lookup-host-test PROPERTIES LABELS "cpu;plan")
+    add_test(NAME strix-k10c-source-slices COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_FILE}")
+    set_tests_properties(strix-k10c-source-slices PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" LABELS "cpu;plan")
 endif()
 
 option(STRIX_K10C_RESIDENT_FIXTURE "Compile shared resident embedding/catalogue activation regression" OFF)
@@ -39,14 +41,14 @@ if(STRIX_K10C_RESIDENT_FIXTURE)
 endif()
 
 option(STRIX_K10C_CUDA_FIXTURE "Build the K10c lookup conformance fixture for sm_120a" OFF)
-if(STRIX_K10C_CUDA_FIXTURE)
-    enable_language(CUDA)
-
+if(STRIX_K10C_CUDA_FIXTURE OR CMAKE_SCRIPT_MODE_FILE)
     # Follow K11c: compile the incumbent private kernel bodies directly from
     # their sources so this fixture can link without any production engine.
     function(strix_k10c_incumbent file first last out)
         set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/${file}")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        if(NOT CMAKE_SCRIPT_MODE_FILE)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        endif()
         file(READ "${path}" source)
         string(FIND "${source}" "${first}" begin)
         if(begin LESS 0)
@@ -77,8 +79,15 @@ if(STRIX_K10C_CUDA_FIXTURE)
     strix_k10c_incumbent(cuda/models/ds41/ds41_core_io.cu "__global__ void embed_kernel(" "// ---- Engram" ds41_kernel)
     set(dspark cuda/models/ds41/ds41_dspark.cu)
     strix_k10c_incumbent(${dspark} "__device__ __forceinline__ float f16_device(" "// Wave-order reduction" dspark_math)
-    strix_k10c_incumbent(${dspark} "__global__ __launch_bounds__(256) void embed_block_kernel("
+    strix_k10c_incumbent(spec/dspark/device/block_drafter_kernels.inc "__global__ __launch_bounds__(256) void embed_block_kernel("
         "__global__ __launch_bounds__(32) void confidence_kernel(" dspark_kernel)
+    # Pin the original DS41 CUDA oracle before the shared drafter move
+    # (0f9992d093^). Only the trailing blank line changed in the move.
+    string(STRIP "${dspark_kernel}" dspark_oracle)
+    string(SHA256 dspark_hash "${dspark_oracle}")
+    if(NOT dspark_hash STREQUAL "3d6726a292364eb1be246e2ddb92bfeb21665a558425f33a8a4350268e35a2f2")
+        message(FATAL_ERROR "K10c fixture: DSpark embedding oracle changed")
+    endif()
 
     set(glm cuda/models/glm/producer/runtime.cu)
     strix_k10c_incumbent(${glm} "__device__ float bf16_to_float(" "\n" glm_math)
@@ -89,6 +98,10 @@ if(STRIX_K10C_CUDA_FIXTURE)
     strix_k10c_incumbent(${nvfp4} "__device__ __forceinline__ std::uint32_t hmul2(" "__device__ __forceinline__ void mma16816(" fp4_mul)
     strix_k10c_incumbent(${nvfp4} "__global__ void __launch_bounds__(256) expand_f16_kernel(" "\n\nnamespace {" fp4_expand)
 
+    if(CMAKE_SCRIPT_MODE_FILE)
+        return()  # Host boundary check uses exactly the slices compiled below.
+    endif()
+    enable_language(CUDA)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/k10c_lookup_incumbents.cuh" CONTENT
 "namespace strix::cuda_core {
 namespace {

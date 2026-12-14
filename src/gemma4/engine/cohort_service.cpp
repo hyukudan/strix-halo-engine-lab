@@ -7,6 +7,7 @@
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/greedy_row_selection.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 
 #include <algorithm>
@@ -283,7 +284,7 @@ private:
         config.default_max_tokens = static_cast<std::uint32_t>(request.max_tokens);
         config.strict_context_limit = true;
         config.request_timings = true;
-        config.stop_tokens.assign(stops_.begin(), stops_.end());
+        config.stop_tokens = stops_;
         config.responses = false;
         config.ollama_api = false;
         config.validate_request = [](const sv::HttpRequest& req, const sv::Json& body) {

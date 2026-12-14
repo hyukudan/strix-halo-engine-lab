@@ -158,6 +158,10 @@ void option_tests() {
     check(refused({"--ctx"}), "missing value refused");
     check(refused({"--max-tokens", "0"}), "zero max tokens refused");
     check(refused({"--ctx", "-1"}), "negative ctx refused");
+    check(o.model_id_given && o.max_tokens_given, "explicit service settings retained");
+    check(refused({"--pair-port", "0"}) && refused({"--pair-port", "65536"}), "pair port must fit and be nonzero");
+    check(refused({"--prompt-u32", ""}) && refused({"--model-id", ""}), "empty prompt path and model id refused");
+    check(refused({"--pair-cut", "0"}) && refused({"--prefix-cache-mb", "-1"}), "invalid pair capacity refused");
     using Args = std::vector<std::string>;
     for (const auto* tier : {"exact", "default", "quality", "fast", "turbo"}) {
         for (auto preset_args : {Args{"--profile", tier}, Args{std::string("--profile=") + tier}}) {

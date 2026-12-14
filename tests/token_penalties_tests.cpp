@@ -4,6 +4,7 @@
 #include "strix/core/loop_adapter.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/sampling_cli.hpp"
+#include "strix/serve/serial_selection.hpp"
 #include "strix/serve/stop_tokens.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/token_penalties.hpp"
@@ -363,6 +364,48 @@ void indexed_penalties() {
         ++counts[want];
     }
     expect(sampled.reply_counts() == counts, "indexed publication lost committed counts");
+}
+
+void serial_selection() {
+    const std::array<std::uint32_t, 1> prompt{0U};
+    constexpr std::array<float, 3> logits{1.0F, 3.0F, 2.0F};
+    unsigned reads = 0, attempts = 0;
+    const auto read = [&](std::span<float> row) {
+        ++reads;
+        std::ranges::copy(logits, row.begin());
+    };
+    bool fused = false;
+    const auto attempt = [&](strix::TokenSampler& sampler, std::uint64_t position, std::uint32_t& id) {
+        ++attempts;
+        expect(sampler.coupled(), "serial device sampler must be coupled");
+        id = sampler.decide_uncounted(logits, position, nullptr).token;
+        return fused;
+    };
+    sv::SamplingCli cli{sv::SamplingCli::Penalties::executed};
+    sv::SerialRowSelection greedy(cli.row_rule(), {}, prompt, 3U);
+    expect(!greedy.device_sampler() && throws<std::logic_error>([&] { (void)greedy.select(1, attempt, read); }) &&
+           reads == 0U && attempts == 0U, "neutral greedy must keep its device ID");
+    cli.read("--presence-penalty", [] { return "1.5"; });
+    sv::SerialRowSelection penalized(cli.row_rule(), cli.penalties(), prompt, 3U);
+    const auto first = penalized.select(1, attempt, read);
+    expect(first == 1U && penalized.select(1, attempt, read) == first, "a provisional ID entered penalty history");
+    penalized.accept(first);
+    expect(penalized.select(2, attempt, read) == 2U && reads == 3U && !attempts, "committed penalty or full row missing");
+    cli.read("--top-p", [] { return "0.95"; });
+    cli.read("--seed", [] { return "120"; });
+    const auto rule = cli.row_rule();
+    sv::SerialRowSelection sampled(rule, {}, prompt, 3U);
+    expect(rule.sampled() && sampled.device_sampler(), "filter-only serial sample lost its sampler");
+    for (std::uint64_t pos = 1; pos <= 16U; ++pos) {
+        fused = pos % 2U == 0U;
+        expect(sampled.select(pos, attempt, read) == rule.row_token(logits, pos), "device and fallback draw differ");
+    }
+    expect(attempts == 16U && reads == 11U, "a fused pick read a host row or skipped fallback");
+    sv::SerialRowSelection both(rule, cli.penalties(), prompt, 3U);
+    both.accept(1U);
+    const std::array<float, 3> transformed{1.0F, 1.5F, 2.0F};
+    expect(!both.device_sampler() && both.select(2, attempt, read) == rule.row_token(transformed, 2) &&
+           attempts == 16U && reads == 12U, "sampled penalty must draw from the transformed row");
 }
 
 // Compare the FP32 bits before selection for every split between committed and speculative IDs.
@@ -745,6 +788,20 @@ void stop_tokens() {
     const Vocabulary none{{"a", "b"}, UINT32_MAX};
     expect(sv::chatml_stop_tokens(none).empty(), "an absent EOS became a stop token");
 
+    for (const auto first : {true, false}) {
+        sv::StopTokenCli options;
+        unsigned loads = 0;
+        const auto discover = [&] { ++loads; return sv::chatml_stop_tokens(chatml); };
+        const auto eos = [&] { options.read("--stop-on-eos", [] { return ""; }); };
+        expect(options.resolve(discover).empty() && !loads, "omitted stop flags read the pack");
+        if (first) eos();
+        options.read("--stop-token", [] { return "4,2"; });
+        options.read("--stop-token", [] { return "2"; });
+        if (!first) eos();
+        expect(options.resolve(discover) == std::vector<std::uint32_t>{2, 4} && !loads,
+               "explicit IDs must replace tokenizer stops in either order");
+    }
+
     std::vector<std::uint32_t> stops;
     sv::read_stop_token_list("248046", "--stop-token", stops);
     sv::read_stop_token_list("248044,248046,7", "--stop-token", stops);
@@ -980,7 +1037,14 @@ void gguf_stops_without_encoder() {
             string("<|endoftext|>");
         }
     };
-    const auto stops = [&] { return sv::gguf_chatml_stop_tokens(path.string(), 2U); };
+    sv::StopTokenCli options;
+    bool consumed = false;
+    const auto next = [&] { consumed = true; return "1"; };
+    expect(!options.read("--unrelated", next) && options.read("--stop-on-eos", next) && !consumed,
+           "the EOS switch must leave the following argument untouched");
+    const auto stops = [&] {
+        return options.resolve([&] { return sv::gguf_chatml_stop_tokens(path.string(), 2U); });
+    };
     write(1U, false);
     expect(stops() == std::vector<std::uint32_t>{1U}, "a token-ID-only GGUF lost its EOS");
     write(1U, true);
@@ -1028,6 +1092,7 @@ int main() {
     penalties_break_the_greedy_attractor();
     sampling_cli_flags();
     indexed_penalties();
+    serial_selection();
     transform_selection();
     allocation_free_publication();
     sampled_transform_selection();

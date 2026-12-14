@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "native_memory.hpp"
 #include "session_engine.hpp"

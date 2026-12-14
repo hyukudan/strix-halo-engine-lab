@@ -99,6 +99,13 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
         CHECK(detokenized.status==200 && srv::parse_json_unique(detokenized.bytes).find("text")->as_string()==tok->decode(expected));
     }
     RealBackend backend(m,rope);e::Api api(backend,tok,{},e::DraftMode::off,"model");
+    // The default warns on unknown optional fields. It still refuses fields
+    // that would change selection without an implementation.
+    auto optional=body();optional.set("unknown_policy",true);
+    CHECK(generated(response(http(api,optional)))==ids);
+    auto transform=body();transform.set("presence_penalty",1);
+    const auto rejected=http(api,transform);
+    CHECK(rejected.status==400 && rejected.bytes.find("presence_penalty")!=std::string::npos);
     for(bool stream:{false,true}) {
         Json raw=Json::array();for(auto id:expected)raw.push(std::uint64_t(id));
         auto request=Json(Json::Object{{"prompt",raw},{"max_tokens",3},{"temperature",1.0},{"seed",*b.find("seed")},{"stream",stream}});
@@ -481,7 +488,11 @@ int main(int argc,char** argv) {
         packed_ple_serve_parity();  // options only: no model, before any served request
         auto tok=tokenizer(std::filesystem::absolute(argv[1]));auto m=http_model();identify(m);Tables tables;auto rope=tables.view();
         ratio_request(m,rope,tok);
-        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);invalid(m,rope,tok);serve_options();grouped(m,rope,tok);grouped(m,rope,tok,32);wire_no_store(m,rope,tok);features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
+        environment("STRIX_G4_SERVE_STRICT_FIELDS","0");
+        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);
+        invalid(m,rope,tok);
+        serve_options();grouped(m,rope,tok);grouped(m,rope,tok,32);wire_no_store(m,rope,tok);
+        features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
         // Existing independent model/cursor/cache proofs now execute through the
         // same production frontend, including failed restoration and accounting.
         two_turns(m,rope,tok);refusals(m,rope,tok);mismatches(m,rope,tok);retention(m,rope,tok);

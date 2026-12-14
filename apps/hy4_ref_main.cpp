@@ -3,6 +3,8 @@
 //   --ids-file F reads the comma/space-separated prompt ids from F (strix-tokenize ... encode output).
 // Prints one line per position: pos, input id, argmax, top-K (id:logit), FNV-1a 64 of the logits' bits, step ms;
 // then "ids" with the N greedy ids generated after the prompt. Everything is the oracle's declared arithmetic.
+#include "strix/cli/binary_io.hpp"
+#include "strix/cli/token_input.hpp"
 #include "hy4/ref/hy4_host_ref.hpp"
 #if defined(STRIX_HY4_INTEL)
 #include "intel/core/reference.hpp"
@@ -15,7 +17,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -30,33 +31,6 @@
 
 namespace {
 
-std::vector<std::uint32_t> parse_ids(const std::string& text) {
-    std::vector<std::uint32_t> ids;
-    std::string token;
-    for (const char ch : text + ",") {
-        if (ch >= '0' && ch <= '9') {
-            token += ch;
-        } else if (!token.empty()) {
-            ids.push_back(static_cast<std::uint32_t>(std::stoul(token)));
-            token.clear();
-        }
-    }
-    return ids;
-}
-
-std::uint64_t fnv(const std::vector<float>& v) {
-    std::uint64_t h = 1469598103934665603ULL;
-    for (const float f : v) {
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &f, sizeof bits);
-        for (int b = 0; b < 4; ++b) {
-            h ^= (bits >> (8 * b)) & 0xFFU;
-            h *= 1099511628211ULL;
-        }
-    }
-    return h;
-}
-
 int run(int argc, char** argv) {
 #if defined(STRIX_HY4_INTEL)
     const auto selection = strix::device::take_command_line(argc, argv);
@@ -70,12 +44,12 @@ int run(int argc, char** argv) {
         const std::string a = argv[i];
         const bool more = i + 1 < argc;
         if (a == "--ids" && more) {
-            prompt = parse_ids(argv[++i]);
+            prompt = strix::cli::digit_run_ids(argv[++i]);
         } else if (a == "--ids-file" && more) {
             std::ifstream in(argv[++i]);
             std::stringstream s;
             s << in.rdbuf();
-            prompt = parse_ids(s.str());
+            prompt = strix::cli::digit_run_ids(s.str());
         } else if (a == "--gen" && more) {
             gen = static_cast<std::uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--threads" && more) {
@@ -140,7 +114,7 @@ int run(int argc, char** argv) {
         const auto next = ref.next_token();
         std::cout << "pos " << p << " in " << token << " argmax " << next << " top";
         for (std::size_t j = 0; j < k; ++j) std::cout << ' ' << order[j] << ':' << std::setprecision(4) << logits[order[j]];
-        std::cout << " fnv " << std::hex << fnv(logits) << std::dec << " ms " << std::setprecision(0) << step_ms << "\n"
+        std::cout << " fnv " << std::hex << strix::cli::logits_fnv(logits) << std::dec << " ms " << std::setprecision(0) << step_ms << "\n"
                   << std::flush;
         if (p + 1U >= prompt.size() && generated.size() < gen) {
             generated.push_back(next);

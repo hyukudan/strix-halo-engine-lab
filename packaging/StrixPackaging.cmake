@@ -7,6 +7,7 @@ include_guard(GLOBAL)
 # does not create is skipped. Release flow and support matrix: docs/install.md.
 include(GNUInstallDirs)
 include("${CMAKE_CURRENT_LIST_DIR}/StrixSupportMatrix.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/StrixModelFamilies.cmake")
 
 get_filename_component(_strix_pkg_src "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(_strix_pkg_dir "${CMAKE_CURRENT_LIST_DIR}")
@@ -39,13 +40,10 @@ set(STRIX_PACKAGE_CORE_TARGETS strix-serve strix-router strix-skeleton-serve str
     strix-qwen-chain-plan strix-deepseek41-expert-server)
 set(STRIX_PACKAGE_TOOLS_TARGETS strix strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
     strix-deepseek41-model-describe strix-ds41-prepare-load strix-gemma4-tokenize strix-pack strix-lowbit-pack-plan strix-lowbit-calib-pack)
-set(STRIX_PACKAGE_HIP_TARGETS strix-hip-decode-token strix-deepseek41-rank strix-deepseek41-serve
-    strix-deepseek41-prefill strix-deepseek41-prefix strix-deepseek41-batch strix-deepseek41-pipeline-front
-    strix-deepseek41-dspark-rank strix-ds41-prefill-pair strix-minimax-rank strix-minimax-serve strix-glm5-rank
-    strix-glm5-serve strix-gemma4-decode strix-gemma4-serve strix-hip-qwen35-decode strix-hy4-rank)
-set(STRIX_PACKAGE_CUDA_TARGETS strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-ds41-replica
-    strix-cuda-ds41-decode strix-cuda-ds41-prefill strix-cuda-ds41-prefill-service strix-cuda-ds41-pipeline-front
-    strix-cuda-ds41-multi-front strix-cuda-qwen35-decode strix-cuda-qwen35-serve)
+# Launcher products and dedicated family entry points share one catalog.
+foreach(_backend HIP CUDA)
+    strix_model_products(STRIX_PACKAGE_${_backend}_TARGETS ${_backend})
+endforeach()
 
 if(STRIX_PACKAGE_BACKEND STREQUAL "host")
     list(APPEND STRIX_PACKAGE_CORE_TARGETS strix-gemma4-decode strix-gemma4-serve)
@@ -86,7 +84,7 @@ _strix_pkg_install_executables(hip ${STRIX_PACKAGE_HIP_TARGETS})
 _strix_pkg_install_executables(cuda ${STRIX_PACKAGE_CUDA_TARGETS})
 
 if(BUILD_TESTING AND STRIX_PACKAGE_BACKEND STREQUAL "host")
-    foreach(_t IN ITEMS strix-gemma4-decode strix-gemma4-serve)
+    foreach(_t IN LISTS STRIX_PACKAGE_CORE_TARGETS)
         if(TARGET ${_t})
             get_target_property(_excluded ${_t} EXCLUDE_FROM_ALL)
         endif()

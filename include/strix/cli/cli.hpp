@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/model_registry.hpp"
+#include "strix/model_binding.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/support/matrix.hpp"
@@ -77,6 +77,7 @@ struct Command {
     // --pair-mode the launcher resolved for a family whose engine does not read the option (strix-pair-mode/v1,
     // the receipt strix-serve writes for the same request). Unset when the engine or strix-serve resolves it.
     std::optional<serve::Json> pair_mode = {};
+    model::LaunchKind launch_kind = model::LaunchKind::native;
 };
 using ExecutableExists = std::function<bool(const std::filesystem::path&)>;
 

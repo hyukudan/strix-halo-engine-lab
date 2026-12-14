@@ -4,7 +4,7 @@
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/chat_template_kit.hpp"
-#include "strix/serve/engine.hpp"
+#include "strix/serve/token_output.hpp"
 
 #include <algorithm>
 #include <array>
@@ -478,21 +478,6 @@ private:
     GenerationOutput::Delta pending_;  // text of one kind (content or reasoning), not yet published
 };
 
-std::shared_ptr<GenerationOutput> make_output(std::shared_ptr<const BpeTokenizer> tokenizer, MarkerTable markers, Json tools) {
-    auto output = std::make_shared<GenerationOutput>();
-    output->tool_frames_parsed = true;
-    auto parser = std::make_shared<Inkling2Completion>(std::move(tokenizer), std::move(markers), std::move(tools));
-    const std::weak_ptr<GenerationOutput> weak = output;
-    output->consume_tokens = [parser, weak](std::span<const std::uint32_t> ids) {
-        if (const auto presentation = weak.lock()) parser->push(ids, *presentation);
-        return true;
-    };
-    output->finish_tokens = [parser, weak] {
-        if (const auto presentation = weak.lock()) parser->finish(*presentation);
-    };
-    return output;
-}
-
 bool chat_route(std::string_view path) {
     return path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses";
 }
@@ -503,7 +488,7 @@ std::shared_ptr<GenerationOutput> make_inkling2_output(std::shared_ptr<const Bpe
                                                        std::vector<std::uint32_t> stop_ids, Json tools) {
     if (!tokenizer) throw std::invalid_argument("Inkling 2 tokenizer is required");
     MarkerTable markers(*tokenizer, std::move(stop_ids));
-    return make_output(std::move(tokenizer), std::move(markers), std::move(tools));
+    return make_token_output<Inkling2Completion>(std::move(tokenizer), std::move(markers), std::move(tools));
 }
 
 AssistantOutput parse_inkling2_output(const std::string& text, bool, const Json& tools) {
@@ -548,7 +533,7 @@ void bind_inkling2_chat(ApiConfig& config, std::shared_ptr<const BpeTokenizer> t
         if (previous) previous(request, body, job);
         if (!chat_route(request.path)) return;  // raw completions keep plain token decoding
         const auto* tools = body.find("tools");
-        job.output = make_output(tokenizer, markers, tools ? *tools : Json{});
+        job.output = make_token_output<Inkling2Completion>(tokenizer, markers, tools ? *tools : Json{});
     };
 }
 

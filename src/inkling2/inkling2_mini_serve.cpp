@@ -1,3 +1,4 @@
+#include "strix/option_value.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
@@ -26,7 +27,6 @@
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -39,20 +39,11 @@
 namespace strix::inkling2 {
 namespace {
 
-std::uint64_t number(std::string_view name, std::string_view input, std::uint64_t max) {
-    std::uint64_t parsed = 0;
-    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), parsed);
-    if (error != std::errc{} || end != input.data() + input.size() || parsed == 0 || parsed > max)
-        throw std::invalid_argument("invalid " + std::string(name));
-    return parsed;
-}
-
 double nonnegative(std::string_view name, std::string_view input) {
-    double value = 0.0;
-    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
-    if (error != std::errc{} || end != input.data() + input.size() || !std::isfinite(value) || value < 0.0)
+    const auto value = core::parse_number<double>(input);
+    if (!value || !std::isfinite(*value) || *value < 0.0)
         throw std::invalid_argument("Inkling " + std::string(name) + " requires a finite nonnegative number");
-    return value;
+    return *value;
 }
 
 struct ResolvedService {
@@ -74,10 +65,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
-        const auto next = [&]() -> const std::string& {
-            if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
-            return args[i];
-        };
+        const auto next = cli::value_after(args, i, cli::MissingValue::missing);
         if (session::kv_precision::take(name, next, kv_request)) continue;
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
         if (session::speculation_opt_out_argument(name)) {
@@ -111,28 +99,28 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--devices") out.devices_path = value;
         else if (name == "--device-id") out.device_id = value;
         else if (name == "--device-profile") out.device_profile = value;
-        else if (name == "--context") out.context = static_cast<unsigned>(number(name, value, kMaxContext));
+        else if (name == "--context") out.context = cli::positive_option<unsigned>(name, value, kMaxContext);
         else if (name == "--prefill-rows" || name == "--prefill-chunk")
-            explicit_rows = static_cast<unsigned>(number(name, value, 65535U));
+            explicit_rows = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--prefill-rows-decoding")
-            out.prefill_rows_decoding = static_cast<unsigned>(number(name, value, 65535U));
+            out.prefill_rows_decoding = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--prefill-gap-ms") out.prefill_gap_ms = nonnegative(name, value);
         else if (name == "--prompt-share") out.prompt_share = nonnegative(name, value);
         else if (name == "--slots" || name == "--parallel")
-            out.slots = static_cast<unsigned>(number(name, value, 65535U));
+            out.slots = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--conversation-cache-bytes")
-            out.conversation_cache_bytes = value == "0" ? 0U : number(name, value, UINT64_MAX);
-        else if (name == "--queue-depth") out.queue_depth = static_cast<unsigned>(number(name, value, 65535U));
+            out.conversation_cache_bytes = value == "0" ? 0U : cli::positive_option<std::uint64_t>(name, value);
+        else if (name == "--queue-depth") out.queue_depth = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--admission") {
             if (value == "fifo") out.admission = serve::QueueSelection::fifo;
             else if (value == "shortest") out.admission = serve::QueueSelection::short_first;
             else if (value == "longest") out.admission = serve::QueueSelection::long_first;
             else throw std::invalid_argument("Inkling --admission requires fifo, shortest or longest");
         } else if (name == "--admission-max-wait-ms") {
-            out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
-        } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
+            out.admission_max_wait_ms = static_cast<double>(cli::positive_option(name, value));
+        } else if (name == "--kv-bytes") out.kv_bytes = cli::positive_option<std::uint64_t>(name, value);
         else if (name == "--kv-host-tail")
-            out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
+            out.kv_host_tail_rows = value == "0" ? 0U : cli::positive_option<unsigned>(name, value, kMaxContext);
         else if (name == "--dflash") {
             out.dflash_off = spec::drafter_option_off(name, value);
             out.dflash = out.dflash_off ? std::string{} : value;
@@ -534,7 +522,7 @@ private:
                 model_content_identity_hex(pack_content_identity(opt.checkpoint)), mini_profile_name(opt.tier),
                 "cfg=" + model_content_identity_hex(sha256_bytes_fast(std::as_bytes(std::span(text)))));
         }
-        config.infer_filter_temperature = true;
+        serve::apply_filter_temperature(config, serve::FilterTemperature::infer);
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      co_forward = device_.backend->forward_prompt_rows().co_forward_rows,

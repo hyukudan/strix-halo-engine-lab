@@ -1865,7 +1865,7 @@ if(BUILD_TESTING)
     # H32 IQ4_NL host encoder and the load-time image of a stored expert matrix: converter bytes, error bound, row repack.
     add_executable(strix-h32-encode-host-test tests/moe_core/h32_encode_host_test.cpp)
     target_link_libraries(strix-h32-encode-host-test PRIVATE strix_core)
-    target_compile_options(strix-h32-encode-host-test PRIVATE -ffp-contract=off)
+    target_compile_options(strix-h32-encode-host-test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     strix_target_warnings(strix-h32-encode-host-test)
     add_test(NAME strix-h32-encode-host-test COMMAND strix-h32-encode-host-test)
     set_tests_properties(strix-h32-encode-host-test PROPERTIES LABELS "cpu;moe")
@@ -2284,6 +2284,17 @@ add_executable(strix-memory-plan apps/memory_plan_main.cpp)
 target_link_libraries(strix-memory-plan PRIVATE strix_core)
 strix_target_warnings(strix-memory-plan)
 
+# The host package includes the chain planner even when the test suite is disabled.
+add_executable(strix-qwen-chain-plan apps/qwen_chain_plan_main.cpp)
+target_include_directories(strix-qwen-chain-plan PRIVATE include)
+target_compile_features(strix-qwen-chain-plan PRIVATE cxx_std_20)
+target_link_libraries(strix-qwen-chain-plan PRIVATE strix_serve_json)
+if(MSVC)
+    target_compile_options(strix-qwen-chain-plan PRIVATE /W4 /WX /EHsc /wd4996)
+else()
+    target_compile_options(strix-qwen-chain-plan PRIVATE -Wall -Wextra -Werror -Wshadow -Wsign-conversion)
+endif()
+
 # Syntax-only model description reader (models/*.toml); model contracts live in explicit per-engine adapters.
 # Backend-neutral descriptive graph; no runtime/device dependencies or global src include.
 add_library(strix_model_graph STATIC src/model_graph/model_graph.cpp src/model_graph/plan.cpp)
@@ -2659,14 +2670,11 @@ target_link_libraries(strix-hy4-dfly PRIVATE strix_hy4_dfly_ref)
 strix_target_warnings(strix-hy4-dfly)
 
 # Host-only serving front end (no GPU): JSON, tokenizer, chat template, HTTP and the API mapping.
+include(cmake/StrixServeSources.cmake)
+strix_serve_frontend_sources(_serve_frontend)
 add_library(strix_serve STATIC
-    src/serve/json_constraint.cpp
-    src/serve/constraint_selection.cpp
-    src/serve/bpe_tokenizer.cpp
+    ${_serve_frontend}
     src/serve/prompt_stream.cpp
-    src/serve/token_memo.cpp
-    src/serve/chat_template.cpp
-    src/serve/deepseek_chat.cpp
     src/serve/glm_chat.cpp
     src/serve/chat_template_kit.cpp
     src/serve/hy4_chat.cpp
@@ -2674,17 +2682,8 @@ add_library(strix_serve STATIC
     src/serve/ernie_chat.cpp
     src/serve/serial_generation_cli.cpp
     src/serve/qgate_runner.cpp
-    src/serve/repetition_guard.cpp
     src/core/sha256.cpp
     src/serve/file_key.cpp
-    src/serve/http_server.cpp
-    src/serve/engine.cpp
-    src/serve/api.cpp
-    src/serve/ollama.cpp
-    src/serve/deployment.cpp
-    src/serve/request_fields.cpp
-    src/serve/health.cpp
-    src/serve/media.cpp
 )
 target_include_directories(strix_serve PUBLIC include PRIVATE src/serve src)
 target_compile_features(strix_serve PUBLIC cxx_std_20)
@@ -6099,6 +6098,26 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix-inkling2-mini-pair PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
+    # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
+    add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
+    target_link_libraries(strix-ernie-rank PRIVATE strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
+        strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
+    target_include_directories(strix-ernie-rank PRIVATE include src)
+    strix_target_warnings(strix-ernie-rank)
+    target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+    set_target_properties(strix-ernie-rank PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
+    # serve shell by cmake/StrixErnieServe.cmake
+    add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
+    target_link_libraries(strix_ernie_hip_session PUBLIC strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core
+        strix_dist strix_serve strix_hip_runtime)  # strix_tp_xport: the pair gather of --pair-layout tensor
+    target_include_directories(strix_ernie_hip_session PUBLIC include src)
+    strix_target_warnings(strix_ernie_hip_session)
+    target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
+    set_target_properties(strix_ernie_hip_session PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+
     if(BUILD_TESTING)
         add_executable(strix-hip-resident-q8-tile-tests tests/hip_resident_q8_tile_tests.hip)
         set_target_properties(strix-hip-resident-q8-tile-tests PROPERTIES
@@ -6420,25 +6439,6 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-ernie-ffn-fixture)
         target_compile_options(strix-hip-ernie-ffn-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
         set_target_properties(strix-hip-ernie-ffn-fixture PROPERTIES
-            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
-        add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
-        target_link_libraries(strix-ernie-rank PRIVATE strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
-            strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
-        target_include_directories(strix-ernie-rank PRIVATE include src)
-        strix_target_warnings(strix-ernie-rank)
-        target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
-        set_target_properties(strix-ernie-rank PROPERTIES
-            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
-        # serve shell by cmake/StrixErnieServe.cmake
-        add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
-        target_link_libraries(strix_ernie_hip_session PUBLIC strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core
-            strix_dist strix_serve strix_hip_runtime)  # strix_tp_xport: the pair gather of --pair-layout tensor
-        target_include_directories(strix_ernie_hip_session PUBLIC include src)
-        strix_target_warnings(strix_ernie_hip_session)
-        target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
-        set_target_properties(strix_ernie_hip_session PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # resident picker over a reply the screened head produced (enqueue_produced)
         target_link_libraries(strix-hip-screened-head-test PRIVATE strix_hip_runtime)
@@ -11172,21 +11172,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-pair-window-ring-tests)
     add_test(NAME strix-pair-window-ring-tests COMMAND strix-pair-window-ring-tests)
     set_tests_properties(strix-pair-window-ring-tests PROPERTIES TIMEOUT 60)
-    add_executable(strix-qwen-chain-plan apps/qwen_chain_plan_main.cpp)
-    target_include_directories(strix-qwen-chain-plan PRIVATE include)
-    target_compile_features(strix-qwen-chain-plan PRIVATE cxx_std_20)
-    target_link_libraries(strix-qwen-chain-plan PRIVATE strix_serve_json)
-    if(MSVC)
-        target_compile_options(strix-qwen-chain-plan PRIVATE /W4 /WX /EHsc /wd4996)
-    else()
-        target_compile_options(strix-qwen-chain-plan PRIVATE -Wall -Wextra -Werror -Wshadow -Wsign-conversion)
+    if(TARGET strix-qwen-chain-plan)
+        add_test(NAME strix-qwen-chain-plan-help COMMAND strix-qwen-chain-plan --help)
+        add_test(NAME strix-qwen-chain-plan-1gbe COMMAND strix-qwen-chain-plan --rows 32768 --card-rate 4320
+            --node-rate 1600 --link-mbps 118 --decoder card)
+        set_tests_properties(strix-qwen-chain-plan-1gbe PROPERTIES
+            PASS_REGULAR_EXPRESSION "chosen card[.][.]card decoder=card cuts=0/48")
+        add_test(NAME strix-qwen-chain-plan-invalid-numbers COMMAND ${CMAKE_COMMAND}
+            -DPLANNER=$<TARGET_FILE:strix-qwen-chain-plan> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_chain_cli.cmake)
     endif()
-    add_test(NAME strix-qwen-chain-plan-1gbe COMMAND strix-qwen-chain-plan --rows 32768 --card-rate 4320
-        --node-rate 1600 --link-mbps 118 --decoder card)
-    set_tests_properties(strix-qwen-chain-plan-1gbe PROPERTIES
-        PASS_REGULAR_EXPRESSION "chosen card[.][.]card decoder=card cuts=0/48")
-    add_test(NAME strix-qwen-chain-plan-invalid-numbers COMMAND ${CMAKE_COMMAND}
-        -DPLANNER=$<TARGET_FILE:strix-qwen-chain-plan> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_chain_cli.cmake)
     # Shared placement over N ranks from the topology declaration: N-stage balance (balance_split = its N = 2 form,
     # bit-identical), chain planner topology binding (1-4 ranks, unequal memory / speed, slow link, lab plan unchanged),
     # Qwen MoE cut with rank speeds, host mesh collectives and facts exchange over N.

@@ -18,6 +18,14 @@
 #include <sstream>
 
 namespace strix::serve {
+
+void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
+    request.prompt = job.prompt;
+    request.max_tokens = job.max_tokens;
+    request.stop = job.stop_tokens;
+    request.sampling = job_sampling_policy(job.sampling);
+}
+
 namespace {
 
 session::Hooks request_lease_hooks() {
@@ -482,10 +490,7 @@ void CohortSession::turn(SessionRuntime& owner) {
                 if (job.cluster_lease.guard && !job.cluster_lease)
                     throw std::runtime_error("cluster ownership expired before admission");
                 request.id = id;
-                request.prompt = job.prompt;
-                request.max_tokens = job.max_tokens;
-                request.stop = job.stop_tokens;
-                request.sampling = job_sampling_policy(job.sampling);
+                bind_cohort_generation(job, request);
                 request.retain = CacheWrites{job.cache_retention}.allowed();  // reuse stays the backend's (no_store keeps reads)
                 request.cache_conversation = job.cache_conversation;
                 if (cohort_.visible_prefill()) {
@@ -496,12 +501,17 @@ void CohortSession::turn(SessionRuntime& owner) {
                 if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
+                // A transform needs the full target row, including the first
+                // prompt decision. Resolve demand before any rank builds its
+                // traits, but construct the transaction after sampler setup.
+                const auto* spec = job.constraint.get();
+                const bool shared_transform = spec && !spec->program && !spec->logprobs && shared_logit_transforms() &&
+                                              (spec->thinking ? shared_thinking_budget() : spec->transform.active());
+                request.selection_reads_logits = shared_transform;
                 if (owner_.prepare) owner_.prepare(job, request);
-                if (job.constraint && !request.selection) {
+                if (spec && !request.selection) {
                     // JSON programs, scores and owner-specific policies still need an owner selection.
-                    const auto& spec = *job.constraint;
-                    if (spec.program || spec.logprobs || !shared_logit_transforms() ||
-                        (spec.thinking ? !shared_thinking_budget() : !spec.transform.active()))
+                    if (!shared_transform)
                         throw std::invalid_argument("selection: the engine did not bind this request's selection policy");
                     entry.mapped().selection = std::make_shared<LogitTransformSelection>(
                         job.constraint, request.prompt.size(), make_job_sampler(job.sampling, request.sampler_options));

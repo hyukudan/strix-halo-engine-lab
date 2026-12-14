@@ -1617,6 +1617,15 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             require(refused, "native KV does not make request-dependent arithmetic safe for conversation checkpoints");
             selection.arguments.back() = "0";
             factory->validate(selection);
+            for (const auto* invalid : {"00", "-1", "18446744073709551616"}) {
+                selection.arguments.back() = invalid;
+                bool rejected = false;
+                try { factory->validate(selection); }
+                catch (const std::invalid_argument& error) {
+                    rejected = std::string_view(error.what()) == "invalid --conversation-cache-bytes";
+                }
+                require(rejected, "only literal zero or a positive byte count is valid");
+            }
         }
     }
     for (const auto* directory : {"", "DRAFTER_DIR"}) {

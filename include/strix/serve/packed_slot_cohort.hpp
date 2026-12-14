@@ -315,6 +315,7 @@ public:
         if constexpr (kDrafts) return drafts_.on();
         else return false;
     }
+    using CohortBackend::propose;  // the proposal overload forwards to this lane implementation
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override {
         if constexpr (kDrafts) drafts_.propose(lane, room, tokens, probability);
