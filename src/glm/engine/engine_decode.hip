@@ -516,7 +516,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
     if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
     const auto R = static_cast<unsigned>(rows.size());
-    pair::check_tp_step(stage, resident, R, kHc * kHidden, seam.size());
+    pair::check_tp_step(stage, resident, R, kSeamFloatsPerRow, seam.size());  // == partition seam_bytes_per_row / 4
     if (stage) {
         if (units.paused || layer_dump || null_layer >= 0)
             throw std::invalid_argument("grouped step needs reference TP, plain decode and an idle engine");

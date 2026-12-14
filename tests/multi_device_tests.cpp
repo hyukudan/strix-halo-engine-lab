@@ -518,6 +518,20 @@ void registered_models(const std::filesystem::path& root) {
         const auto description = strix::model_description::load((root / entry.description).string());
         const auto p = md::parse_policy(description);
         require(strix::pair::partition::declared_spec(description).has_value(), entry.name + ": partition specification");
+        if (entry.name == "glm-5.3-flash") {
+            // The layer-cut seam the planner prices is the one Engine::step_group moves: FP32 [hc rank][width] per row
+            // (4 x 4096 x 4 = 65,536 B), not one FP16 hidden row. The TOML is read here, the generated header by
+            // glm_dims.hpp's static_assert; either drifting fails.
+            const auto integer = [&](const char* key) {
+                const auto* value = description.find(key);
+                const auto* n = value != nullptr ? std::get_if<std::int64_t>(&value->data) : nullptr;
+                require(n != nullptr, std::string("glm-5.3-flash: ") + key);
+                return n != nullptr ? static_cast<double>(*n) : 0.0;
+            };
+            const double seam = integer("extras.hyper_connections.rank") * integer("multi_device.partition.width") * 4.0;
+            require(seam == 65536.0 && strix::pair::partition::declared_spec(description)->seam_bytes_per_row == seam,
+                    "glm-5.3-flash: seam_bytes_per_row is the step_group seam (hc rank x width x FP32)");
+        }
         // Today's behaviour: one device always resolves single, whatever the model declares.
         for (Name tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto d = md::select(p, query(tier, 1, md::Phase::prefill, 65536, 16));
