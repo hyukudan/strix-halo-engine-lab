@@ -104,7 +104,7 @@ endif()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/strix" "${CMAKE_CURRENT_BINARY_DIR}/share/strix")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/include/strix/build_info.hpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/share/strix/build-info.json" "${STRIX_BUILD_JSON}\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/share/strix/build-info.json" CONTENT "@STRIX_BUILD_JSON@\n" @ONLY)
 if(TARGET strix_core)  # absent in the standalone CUDA configuration, which includes this file for the header only
     target_include_directories(strix_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 endif()

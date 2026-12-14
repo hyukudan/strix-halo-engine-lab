@@ -438,6 +438,77 @@ def report_gpu_direct():
             f'attribute on {exposed}/{len(streams)} configfs channels, {enabled} enabled locally')
 
 
+NETDEV_ERROR_WARN = 1e-3  # rx_errors / rx_packets above this on a USB4 netdev: a marginal cable or retimer (#1437)
+
+
+def usb4_netdevs():
+    """thunderbolt_net interfaces (thunderbolt*) with their carrier and receive/transmit counters."""
+    found = []
+    for d in sorted(glob.glob(str(sysp('/sys/class/net')) + '/thunderbolt*')):
+        stats = {k: int(read(f'{d}/statistics/{k}', '0') or 0)
+                 for k in ('rx_packets', 'rx_errors', 'rx_dropped', 'rx_length_errors', 'tx_packets', 'tx_errors')}
+        found.append({'name': os.path.basename(d), 'carrier': read(d + '/carrier'), **stats})
+    return found
+
+
+def netdev_verdict(dev):
+    """(level, text) for one USB4 netdev's error counters since the link came up."""
+    name, rx, err = dev['name'], dev['rx_packets'], dev['rx_errors']
+    if dev['carrier'] != '1':
+        return 'WARN', f'{name}: no carrier'
+    if not rx:
+        return 'INFO', f'{name}: carrier up, no frames received yet'
+    rate = err / rx
+    text = (f'{name}: {err} rx_errors in {rx} frames ({100 * rate:.2f}%), rx_dropped {dev["rx_dropped"]}, '
+            f'rx_length_errors {dev["rx_length_errors"]}')
+    if rate > NETDEV_ERROR_WARN:
+        return 'WARN', text + ' - receive errors under load point at a marginal cable or retimer: swap or re-seat it'
+    return 'PASS', text
+
+
+def neighbour_addresses(dev):
+    """IPv4 neighbours that ARP resolved on one netdev (the peer node on a direct USB4 cable)."""
+    text = out(['ip', '-4', 'neigh', 'show', 'dev', dev]) or ''
+    return [l.split()[0] for l in text.splitlines()
+            if l.split() and re.search(r'\b(REACHABLE|STALE|DELAY|PROBE|PERMANENT)\b', l)]
+
+
+def ping_replies(dev, addr, count=3):
+    """Echo replies received from addr over dev (None when ping is unavailable or the probe could not run)."""
+    if not shutil.which('ping'):
+        return None
+    try:
+        r = subprocess.run(['ping', '-n', '-q', '-c', str(count), '-W', '1', '-I', dev, addr], text=True,
+                           capture_output=True, timeout=count + 5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r'(\d+) packets transmitted, (\d+) (?:packets )?received', r.stdout)
+    return int(m[2]) if m else None
+
+
+def report_usb4_netdevs(probe=True):
+    """Health of the thunderbolt_net interfaces when the pair runs over them (host TCP/proxy collectives).
+
+    A link that ARP resolves but returns no echo replies is half dead: requests leave, replies never come
+    back. That state was seen after a rank crash and survives engine restarts and ip link down/up (#1437).
+    Run check on both nodes: the half-dead direction only shows from the node whose replies are lost."""
+    for dev in usb4_netdevs():
+        level, text = netdev_verdict(dev)
+        say(level, 'netdev', text)
+        if not probe or dev['carrier'] != '1':
+            continue
+        for addr in neighbour_addresses(dev['name']):
+            got = ping_replies(dev['name'], addr)
+            if got is None:
+                say('INFO', 'netdev', f'{dev["name"]}: could not probe {addr} (ping unavailable)')
+            elif got == 0:
+                say('FAIL', 'netdev', f'{dev["name"]}: {addr} resolves (ARP) but returns no echo replies: the link '
+                    'is one-way dead; engine restarts and ip link down/up did not recover it in #1437, '
+                    'a reboot or re-seating both cables did')
+            else:
+                say('PASS', 'netdev', f'{dev["name"]}: {addr} answers both ways ({got} echo replies)')
+
+
 def cmd_check(args):
     cfg = load_config(args)
     print(f'ds41-pair check: rank {cfg["RANK"]}, config {cfg["_path"]}')
@@ -533,6 +604,7 @@ def cmd_check(args):
     if not sysp('/run/usb4stream-layout.json').is_file() and module_loaded('thunderbolt_stream'):
         say('WARN', 'streams', '/run/usb4stream-layout.json missing: the usb4stream service has not run')
     report_gpu_direct()
+    report_usb4_netdevs(probe=not args.no_peer)
     # Storage
     need, present = model_files_status(cfg)
     free = free_bytes(cfg['MODEL_DIR'])

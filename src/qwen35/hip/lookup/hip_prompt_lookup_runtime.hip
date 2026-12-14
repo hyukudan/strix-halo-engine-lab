@@ -1,6 +1,6 @@
 #include "strix/qwen35/lookup/hip_prompt_lookup_runtime.hpp"
 #include "strix/deferred_moe_status.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_session_snapshot_transfer.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"

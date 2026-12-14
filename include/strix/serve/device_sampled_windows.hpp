@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/token_sampling_device.hpp"
 

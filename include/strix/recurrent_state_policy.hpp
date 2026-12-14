@@ -7,7 +7,7 @@
 // STRIX_RECURRENT_STATE_ACCUM = row (default, incumbent bits of the chosen type) | window (TURBO, opt-in): the rounding
 // cadence of a 16-bit state across a known window (strix/recurrent_state_type.hpp, RecurrentStateCadence). window with
 // an f32 state is the same bits and resolves to row.
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/recurrent_state_type.hpp"
 

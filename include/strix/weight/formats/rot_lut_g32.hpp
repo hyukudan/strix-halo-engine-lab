@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -444,9 +445,11 @@ using Lut6Image = Image<6>;
 // Signed A8 codes and the scale of one rotated 256-block: the host statement of core::iu4r::quantize_lane8 (same FP32
 // operations). A non-finite input gives a NaN scale and zero codes.
 inline float pack_activation_block(const float* rotated, std::int8_t* codes) noexcept {
+    // The Windows HUGE_VALF macro uses an overflowing conversion under nvcc.
+    constexpr float invalid_peak = std::numeric_limits<float>::infinity();
     float peak = 0.0F;
     for (unsigned j = 0; j < kTile; ++j)
-        peak = std::fmax(peak, std::isfinite(rotated[j]) ? std::fabs(rotated[j]) : HUGE_VALF);
+        peak = std::fmax(peak, std::isfinite(rotated[j]) ? std::fabs(rotated[j]) : invalid_peak);
     for (unsigned j = 0; j < kTile; ++j) codes[j] = 0;
     if (!std::isfinite(peak)) return std::nanf("");
     const float scale = peak / kActivationCodeMax;
