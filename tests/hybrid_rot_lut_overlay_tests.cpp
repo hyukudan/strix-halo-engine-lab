@@ -207,6 +207,15 @@ void test_request() {
         check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
         env[hy::kRoutedEnv] = "rot-lut275";
         check(hy::request_from(lookup(env)).routed275 && !hy::request_from(lookup(env)).routed, "the 2.75-bit routed replacement is its own word");
+        for (const char* mixed_word : {"rot-lut275+325", "rot-lut325+275", "auto"}) {
+            env[hy::kRoutedEnv] = mixed_word;
+            const hy::Request mr = hy::request_from(lookup(env));
+            check(mr.routed && mr.routed275 && hy::routed_word(mr) == "rot-lut275+325",
+                  std::string("mixed routed selector word: ") + mixed_word);
+        }
+        check(hy::routed_word(false, false) == "off" && hy::routed_word(true, false) == "rot-lut325" &&
+                  hy::routed_word(false, true) == "rot-lut275" && hy::routed_word(true, true) == "rot-lut275+325",
+              "routed_word covers all four routed combinations");
         const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
         check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
     }
@@ -788,6 +797,10 @@ void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
         const Opened o = open(routed_family, r);
         check(o.overlay.on() && o.log.find("codes no routed-expert rot-lut325 entry") != std::string::npos,
               "routed: the switch on a pack without routed entries is one decline record");
+        r.routed275 = true;
+        const Opened o_mixed = open(routed_family, r);
+        check(o_mixed.overlay.on() && o_mixed.log.find("codes no routed-expert rot-lut275+325 entry") != std::string::npos,
+              "routed: mixed selector on a pack without routed entries names rot-lut275+325");
     }
 }
 
@@ -878,15 +891,29 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               !plan325.replaces(0U) && plan325.width(0U) == 0U,
           "ds41 routed: rot-lut325 binds the 3.25-bit layer only");
     {
-        // Both widths bound at once (a forward that reads both): layer 2 mixes them and keeps its incumbent bank.
-        std::vector<hy::AdmittedSite> all(n.overlay.sites().begin(), n.overlay.sites().end());
-        for (auto& site : all) site.bound = site.role == Role::routed_expert || site.bound;
-        const auto both = ds::plan_routed(all, layers, experts, hidden, width);
-        check(both.replaced == 2U && !both.replaces(2U) && both.declines.size() == 1U &&
-                  both.declines[0].find("mixes the pair widths") != std::string::npos,
-              "ds41 routed: a layer of two widths is not replaced: " + (both.declines.empty() ? std::string("-") : both.declines[0]));
-        check(ds::plan_routed(all, 1U, experts, hidden, width).replaced == 1U && ds::plan_routed(all, layers, experts + 1U, hidden, width).replaced == 0U,
-              "ds41 routed: layers outside the target and incomplete banks are not replaced");
+        // Both widths bound at once through the runtime selector (rot-lut275+325 / auto): layer 0 binds 275, layer 1
+        // binds 325, and layer 2 mixes widths within a single layer so it keeps its incumbent bank.
+        for (const char* word : {"rot-lut275+325", "auto"}) {
+            const Env env{{hy::kPackEnv, path}, {hy::kCheckpointEnv, hex(checkpoint)}, {hy::kRoutedEnv, word}, {hy::kTierEnv, "turbo"}};
+            const hy::Resolution res = hy::resolve(ds::kRoutedFamily, lookup(env), profile::Name::turbo, false);
+            check(res.request.routed && res.request.routed275 &&
+                      hy::describe(ds::kRoutedFamily, res).find("routed=rot-lut275+325 (requested; in place of ") != std::string::npos,
+                  std::string("ds41 routed describe names rot-lut275+325 for ") + word);
+            const hy::Resolution glm_res = hy::resolve(strix::glm::hybrid_rot_lut::kFamily, lookup(env), profile::Name::turbo, false);
+            check(hy::describe(strix::glm::hybrid_rot_lut::kFamily, glm_res).find("routed=rot-lut325 (requested; in place of ") != std::string::npos,
+                  std::string("glm routed describe caps to supported rot-lut325 for ") + word);
+            const Opened mixed = open(ds::kRoutedFamily, res.request);
+            const auto both = ds::plan_routed(mixed.overlay.sites(), layers, experts, hidden, width);
+            check(mixed.overlay.on() && mixed.overlay.routed_bound() == 18U &&
+                      mixed.overlay.describe().find("routed-expert:18 matrices(rot-lut275+325,18 bound)") != std::string::npos &&
+                      both.replaced == 2U && both.replaces(0U) && both.width(0U) == hy::kRouted275Bits &&
+                      both.replaces(1U) && both.width(1U) == hy::kRoutedBits && !both.replaces(2U) && both.declines.size() == 1U &&
+                      both.declines[0].find("mixes the pair widths") != std::string::npos,
+                  std::string("ds41 routed (") + word + "): mixed pack replaces 275 and 325 layers cleanly and declines mixed-within-layer");
+            check(ds::plan_routed(mixed.overlay.sites(), 1U, experts, hidden, width).replaced == 1U &&
+                      ds::plan_routed(mixed.overlay.sites(), layers, experts + 1U, hidden, width).replaced == 0U,
+                  "ds41 routed: layers outside the target and incomplete banks are not replaced");
+        }
     }
     hy::Request exact = narrow;
     exact.tier = hy::Tier::exact;

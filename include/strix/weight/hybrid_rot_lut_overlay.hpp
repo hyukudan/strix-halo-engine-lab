@@ -22,8 +22,9 @@
 // (core::rot_lut325::kIntegerIdentity), for every pass. Off (the default), routed entries of an admitted pack stay
 // unbound and the routed banks are untouched. A family without a routed site refuses a pack that codes a routed
 // bank, as before. kRoutedEnv=rot-lut275 is the same statement for rot-lut275 entries (2.75 bit per weight,
-// core::rot_lut275::kIntegerIdentity) of a family whose routed launch reads that width (Family::routed275_site); the
-// switch selects one width, and entries of the other width stay unbound.
+// core::rot_lut275::kIntegerIdentity) of a family whose routed launch reads that width (Family::routed275_site);
+// kRoutedEnv=rot-lut275+325 (or rot-lut325+275 / auto) binds both widths so a mixed pack replaces each layer at the
+// width the pack codes for it. Selecting a single width leaves entries of the other width unbound.
 //
 // One contract for every family and backend. A family supplies its tensor naming map (Family::classify) and the
 // matrices its build has a launch site for; everything else is here: the switches, the tier rule, the pack admission
@@ -39,9 +40,9 @@
 //                                      checks every bound matrix's shape against the loaded model.)
 //   STRIX_HYBRID_ROT_LUT_PACK_ID       64 hex digits: pinned content identity of the pack (optional).
 //   STRIX_HYBRID_ROT_LUT_ROLES         comma list of head, dense, shared-expert, drafter (default: all four).
-//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325 | rot-lut275: bind the pack's routed-expert entries
-//                                      of that pair width in place of the family's routed banks (TURBO first gate;
-//                                      refused under EXACT).
+//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325 | rot-lut275 | rot-lut275+325 | rot-lut325+275 | auto:
+//                                      bind the pack's routed-expert entries of the selected pair width(s) in place of
+//                                      the family's routed banks (TURBO first gate; refused under EXACT).
 //   STRIX_HYBRID_ROT_LUT_WIDE          off (default) | f16: draft and prefill passes of 17 rows or more through the
 //                                      FP16 evaluation (its own numerical identity; decode and verify stay integer).
 //   STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN  0 (default) | 1: admit the overlay under the EXACT / quality profile as an
@@ -163,12 +164,19 @@ struct Request {
     std::optional<Digest256> checkpoint, pin;
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
-    bool routed = false;              // kRoutedEnv=rot-lut325: bind rot-lut325 routed-expert entries
-    bool routed275 = false;           // kRoutedEnv=rot-lut275: bind rot-lut275 routed-expert entries
+    bool routed = false;              // kRoutedEnv=rot-lut325|rot-lut275+325|auto: bind rot-lut325 routed-expert entries
+    bool routed275 = false;           // kRoutedEnv=rot-lut275|rot-lut275+325|auto: bind rot-lut275 routed-expert entries
     bool exact_opt_in = false;
     Tier tier = Tier::exact;
     [[nodiscard]] bool on() const noexcept { return !pack.empty(); }
 };
+
+[[nodiscard]] constexpr std::string_view routed_word(bool routed325, bool routed275) noexcept {
+    return routed325 && routed275 ? "rot-lut275+325" : routed275 ? "rot-lut275" : routed325 ? "rot-lut325" : "off";
+}
+[[nodiscard]] constexpr std::string_view routed_word(const Request& r) noexcept {
+    return routed_word(r.routed, r.routed275);
+}
 
 using Lookup = std::function<const char*(const char*)>;
 
@@ -461,7 +469,12 @@ inline Request request_from(const Lookup& env) {
         const std::string_view routed = parameters[5].value;
         if (routed == "rot-lut325") request.routed = true;
         else if (routed == "rot-lut275") request.routed275 = true;
-        else if (routed != "off") detail::reject(kRoutedEnv, routed, "expected off, rot-lut325 or rot-lut275");
+        else if (routed == "rot-lut275+325" || routed == "rot-lut325+275" || routed == "auto") {
+            request.routed = true;
+            request.routed275 = true;
+        } else if (routed != "off") {
+            detail::reject(kRoutedEnv, routed, "expected off, rot-lut325, rot-lut275, rot-lut275+325 or auto");
+        }
     }
     return request;
 }
@@ -530,12 +543,13 @@ inline std::string describe(const Family& family, const Resolution& resolution) 
                                    resolution.decline->reason + "\"";
     const Request& r = resolution.request;
     if (!r.on()) return out + " off";
+    const bool want325 = r.routed && family.routed_site;
+    const bool want275 = r.routed275 && family.routed275_site;
     return out + " pack=" + r.pack + " tier=" + std::string(tier_word(r.tier)) + " roles=" + roles_text(r.roles) +
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
            (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
-           (r.routed && family.routed_site ? std::string("rot-lut325 (requested; in place of ") + std::string(family.routed_storage) + ")"
-            : r.routed275 && family.routed275_site
-                ? std::string("rot-lut275 (requested; in place of ") + std::string(family.routed_storage) + ")"
+           ((want325 || want275)
+                ? std::string(routed_word(want325, want275)) + " (requested; in place of " + std::string(family.routed_storage) + ")"
                 : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
 }

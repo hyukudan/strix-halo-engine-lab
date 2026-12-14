@@ -130,7 +130,7 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
     }
     // A selected width the pack (or the family's build) has no routed entry for: the routed banks stay, one record.
     if ((request.routed || request.routed275) && out.routed_bound_ == 0U) {
-        const std::string width = request.routed275 ? "rot-lut275" : "rot-lut325";
+        const std::string width(routed_word(request));
         static_cast<void>(profile::record_decline(
             decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
                        std::string(kRoutedEnv) + "=" + width + ": the pack codes no routed-expert " + width +

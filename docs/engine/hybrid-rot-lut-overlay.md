@@ -30,7 +30,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
-| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325`, `rot-lut275` | Bind the pack's routed-expert entries of that pair width in place of the family's routed banks (a family with a routed launch site for the width only; first gate TURBO). Default `off`. |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325`, `rot-lut275`, `rot-lut275+325`, `rot-lut325+275`, `auto` | Bind the pack's routed-expert entries of the selected pair width(s) in place of the family's routed banks (a family with a routed launch site for the width only; first gate TURBO). Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
 | `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |
@@ -117,8 +117,10 @@ entries of the pack in place of the family's routed banks. It is off
 by default. Off, an admitted pack's routed entries stay unbound and
 the routed banks are untouched. `rot-lut275` is the same statement for
 [2.75-bit entries](rot-lut325.md#rotlut-275) of a family whose routed
-launch reads that width. The switch selects one width; entries of the
-other width stay unbound.
+launch reads that width. `rot-lut275+325` (`rot-lut325+275`, `auto`)
+binds both widths, so a mixed pack replaces each layer at the pair
+width the pack codes for it. Selecting a single width leaves entries of
+the other width unbound.
 
 - **Entries.** One [pair entry](rot-lut325.md#pack-entries) per
   expert matrix, labelled `routed-expert` (or `expert`), of the
