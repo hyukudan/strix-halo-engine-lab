@@ -109,6 +109,26 @@ void cohort_default_small_plan(std::vector<Item> items, std::size_t member_count
         }
     execute(groups, solo, why);
 }
+// The padding repair of the default small plan above for a budget-tail group (HipMtpCohortBackend::plan_pass):
+// owner rows (2, 4 or 8 each) of two or more lanes that sum to neither 4 nor 8 would bin into lone chunks
+// (cohort_step_plan), every lane then launching each dense family for itself. One lane's owner, from the last
+// (smallest) one, grows x2 or x4 when that makes the sum 4 or 8 and fits(k, grown) admits it, so the group shares one
+// primary; the added rows are padding outside the lane's active prefix. Returns the group's rows after the repair
+// (unchanged when no growth fits or none is needed).
+template<class Fits>
+[[nodiscard]] std::uint32_t cohort_tail_repair(std::span<std::uint32_t> rows, Fits fits) {
+    std::uint32_t sum = 0;
+    for (const auto r : rows) sum += r;
+    if (rows.size() < 2U || sum >= 8U || sum == 4U) return sum;
+    const auto target = sum < 4U ? 4U : 8U;
+    for (std::size_t k = rows.size(); k-- != 0U;)
+        for (const auto grown : {rows[k] * 2U, rows[k] * 4U})
+            if (rows[k] != 0U && (grown == 4U || grown == 8U) && sum - rows[k] + grown == target && fits(k, grown)) {
+                rows[k] = grown;
+                return target;
+            }
+    return sum;
+}
 // The prefix owner of one lane's verify window: the smallest owner (2, 4 or 8 rows) that holds its `rows` real rows
 // (the pending row plus its drafts) and that fits(owner) admits; 0 when none does. Rows past the real ones are padding.
 template<class Fits>

@@ -228,6 +228,31 @@ inline std::uint64_t& known_window_cohort_cycle() noexcept {
     return known_window_cohort_feature_off_at(true, known_window_cohort_cycle(), list, feature);
 }
 
+// The routed experts of a cohort tile of one chunk of at most eight rows outside the exact rows profile: true = the
+// chunk's primary runs them for every physical row (the R4 / R8 window form), false = the round union runs them
+// (HipKnownPrefixWindow cohort_round_union). With `trim`, a chunk that holds padding rows (active < total: plain lanes
+// on padded R2 owners, windows shorter than their owner) takes the union, which reads experts for the active rows
+// only; the per-row arithmetic is the one the union already runs when the same rows span two chunks. A chunk without
+// padding keeps its primary. Served C2 / C4 target-only rounds were 4 / 8 expert rows for 2 / 4 tokens.
+[[nodiscard]] constexpr bool cohort_small_union_refused(bool exact, std::uint32_t total, std::size_t chunks,
+                                                        std::size_t active, bool trim) noexcept {
+    return !exact && total <= 8U && chunks <= 1U && !(trim && active < total);
+}
+// Opt-in, STRIX_COHORT_SMALL_UNION_TRIM=1 (EXACT schedule change: off until the same-build served ids check against
+// the one-request run passes on the device); off keeps the primary's full-width expert launch. In-process A/B name
+// `smalltrim`.
+[[nodiscard]] inline bool cohort_small_union_trim_enabled() {
+    static const bool on = envcfg::flag("STRIX_COHORT_SMALL_UNION_TRIM", false);
+    return on && !known_window_cohort_feature_off("smalltrim");
+}
+// Opt-in, STRIX_COHORT_TAIL_REPAIR=1 (EXACT schedule change, same condition): a budget-tail group of six owner rows
+// shares one 8-row primary (cohort_tail_repair, strix/cohort_small_plan.hpp); off keeps its lone chunks. In-process
+// A/B name `tailrepair`.
+[[nodiscard]] inline bool cohort_tail_repair_enabled() {
+    static const bool on = envcfg::flag("STRIX_COHORT_TAIL_REPAIR", false);
+    return on && !known_window_cohort_feature_off("tailrepair");
+}
+
 // Per-parity wall and tokens of the A/B cycles, printed at exit (one table per process for every cohort route).
 struct KnownWindowCohortAbTiming {
     double ms[2]{};
