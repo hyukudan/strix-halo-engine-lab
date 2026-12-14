@@ -1007,10 +1007,12 @@ __device__ __forceinline__ void attention_tile(const void* tile, unsigned cnt, u
     if (mark) DS41_CMARK(3U);
 }
 // Combine of one (row, head) in chunk order, sink, 1 / L, inverse RoPE. Sel (STRIX_DS41_ATTN_LEAN 3): exp_f_sel, the same
-// polynomial with the range tests as selects.
-template <bool Sel = false>
+// polynomial with the range tests as selects. Slots: chunk slots per (row, head) in v.partial (kMaxChunks; the flash
+// form's single partial: 1, a compact R x heads x (2 + 512) scratch).
+template <bool Sel = false, unsigned Slots = kMaxChunks>
 __device__ __forceinline__ void attention_combine_head(const AttentionView& v, unsigned r, unsigned h, unsigned lane, unsigned chunks) {
-    const float* part = v.partial + (static_cast<std::size_t>(r) * v.heads + h) * kMaxChunks * (2 + kHeadDim);
+    static_assert(Slots >= 1U && Slots <= kMaxChunks, "chunk slots of the partial");
+    const float* part = v.partial + (static_cast<std::size_t>(r) * v.heads + h) * Slots * (2 + kHeadDim);
     // every chunk's (m, l) and the lane's 16 accumulators are loaded at once (one memory round trip), then combined
     // in chunk order
     float mc[kMaxChunks], lc[kMaxChunks], pa[kMaxChunks][16], mm = -__builtin_inff();
@@ -1764,7 +1766,11 @@ void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream) 
     hip_check(hipGetLastError(), "ds41 flash mirror");
 }
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream) {
-    (void)attention_hpw(v);  // the incumbent view checks
+    // the incumbent view checks but the call's row limit: a flash work-group reads only its row (one call covers a run of
+    // a chunk's windows, strix/ds41_flash_runs.hpp); the partial is compact (R x heads x (2 + 512))
+    if (v.rows == 0U || v.rows > kFlashMaxCallRows) throw std::invalid_argument("ds41 flash attention: rows 1..kFlashMaxCallRows");
+    if (v.capacity < kWindow + v.rows || (v.idx_count != nullptr && v.topk > kTopK)) throw std::invalid_argument("ds41 attention capacity / topk");
+    if (v.heads == 0U || v.heads > kHeads || v.heads % kAttnMinBlockHeads != 0U) throw std::invalid_argument("ds41 attention heads: multiple of 8, at most 64");
     if (v.heads % 32U != 0U) throw std::invalid_argument("ds41 flash attention: heads must be a multiple of 32");
     if (v.kv != nullptr || v.ring_out != nullptr) throw std::invalid_argument("ds41 flash attention: no window fold");
     if (v.ring16 == nullptr || (v.idx_count != nullptr && v.kv16 == nullptr)) throw std::invalid_argument("ds41 flash attention: key mirrors");

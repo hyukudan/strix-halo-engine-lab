@@ -165,6 +165,55 @@ STRIX_ROT_HD inline float weight_candidate(float amax, unsigned k, WeightRule ru
     const float s = a4s16_step_f(clipped);
     return j == 1U ? s : -s;
 }
+// One candidate's block error of weight_step, bit for bit: sum_k (y_k - s * weight_code(y_k, s))^2 in ascending k from
+// 0, no contraction, Lo = weight_code_min of the rule. The codes use a4_codes_f's filtered division (one reciprocal per
+// candidate, the per-value proof in integer_math.hpp): while every value passes the filter the clamped rint(y * 1 / s)
+// is a4_code_f's code; the first block with a value that fails it (or a step outside the reciprocal-safe range) is
+// summed again with a4_code_f, so the sum always uses a4_code_f's codes. A zero code may carry a sign here (rint of a
+// small negative quotient): s * (+-0) is a zero, y - (a zero) is y for y != 0 and a zero for y = +-0, and either zero
+// squares to +0, so the summed terms are the same bits. A NaN quotient fails the filter. Device form: one thread per
+// (block, candidate) of a CTA's blocks (grouped_iu4a4_csr stream_steps_kernel), so no candidate waits on another.
+template <int Lo>
+STRIX_ROT_HD inline float candidate_error(const float* v, float s) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    static_assert(Lo == -7 || Lo == -8, "weight codes clamp at -7 (v1 / v2) or -8 (v3)");
+    bool exact = integer_math::a4_reciprocal_safe(s);
+    const float r = 1.0f / (exact ? s : 1.0f);
+    float err = 0.0f;
+    for (unsigned i = 0; i < kBlock; ++i) {
+        const float y = v[i] * r;
+        const float q = ::rintf(y);
+        const float f = y - q;
+        exact = exact && f < integer_math::kA4NearHalf && f > -integer_math::kA4NearHalf;  // NaN fails both tests
+        const float code = ::fminf(::fmaxf(q, static_cast<float>(Lo)), 7.0f);
+        const float d = v[i] - s * code;
+        err += d * d;
+    }
+    if (exact) return err;
+    err = 0.0f;
+    for (unsigned i = 0; i < kBlock; ++i) {
+        const float d = v[i] - s * static_cast<float>(integer_math::a4_code_f(v[i], s, Lo));
+        err += d * d;
+    }
+    return err;
+}
+STRIX_ROT_HD inline float candidate_error(const float* v, float s, WeightRule rule) {
+    return rule == WeightRule::mse_s16 ? candidate_error<-8>(v, s) : candidate_error<-7>(v, s);
+}
+// weight_step's choice among errors already summed (err[c] of candidate c, candidate_error): the first least error.
+STRIX_ROT_HD inline float pick_step(float amax, const float* err, WeightRule rule) {
+    float step = integer_math::a4_step_f(amax), best = 0.0f;
+    if (rule == WeightRule::amax) return step;
+    for (unsigned c = 0; c < weight_candidates(rule); ++c) {
+        if (c == 0U || err[c] < best) {  // strict: the first (widest) candidate wins a tie; a NaN error never wins
+            best = err[c];
+            step = weight_candidate(amax, c, rule);
+        }
+    }
+    return step;
+}
 // The step of one rotated block under `rule` (contract above): amax / 7, or the least-error clip candidate.
 STRIX_ROT_HD inline float weight_step(const float (&v)[kBlock], WeightRule rule) {
 #if defined(__clang__)

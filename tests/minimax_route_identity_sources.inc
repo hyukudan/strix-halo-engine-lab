@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xcef673eca44251e0ULL},
+{"CMakeLists.txt", 0x1546d59a05a23c77ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -303,7 +303,7 @@
 {"src/moe_core/grouped_iu4_g64.hpp", 0x2e5382361059af75ULL},
 {"src/moe_core/grouped_iu4a4.hpp", 0xf2af2b423f11a5beULL},
 {"src/moe_core/grouped_iu4a4_contract.hpp", 0x80b5cfedaaa32887ULL},
-{"src/moe_core/grouped_iu4a4_csr.hpp", 0x4ed6b284ba9c2b7bULL},
+{"src/moe_core/grouped_iu4a4_csr.hpp", 0xd7ea561f6a6ec419ULL},
 {"src/moe_core/grouped_iu4a4_gguf_steps.hpp", 0x603814f3d5036fdbULL},
 {"src/moe_core/grouped_iu4a4_stream.hpp", 0xa55f5c05da352c65ULL},
 {"src/moe_core/grouped_iu4a4_plan.hpp", 0x39d0682f6b095e15ULL},

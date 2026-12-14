@@ -173,6 +173,42 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
             std::printf("%-22s flash pipelined loads (STRIX_ATTN_FLASH_PF 1 vs 0 vs default) bitwise %s\n", name, same ? "equal" : "DIFFER");
             expect(same, std::string(name) + " flash STRIX_ATTN_FLASH_PF 1 / 0 / default bitwise");
         }
+        // The prefill's flash runs (strix/ds41_flash_runs.hpp): one call over the rows == the same rows as calls of 8-row
+        // windows (each window's view offset by its first row, the partial call-relative), output and A8 bytes
+        {
+            check(hipMemset(dout.p, 0, dout.n * sizeof(float)));
+            g::enqueue_attention_flash_prefill(vf, nullptr);
+            check(hipDeviceSynchronize());
+            const auto run_out = dout.get();
+            const auto run_codes = dcodes.get();
+            check(hipMemset(dout.p, 0, dout.n * sizeof(float)));
+            check(hipMemset(dcodes.p, 0, dcodes.n));
+            const std::size_t row_q = std::size_t{heads} * 512U;
+            for (unsigned w0 = 0; w0 < rows; w0 += 8U) {
+                g::AttentionView wv = vf;
+                wv.rows = std::min(8U, rows - w0);
+                wv.q += w0 * row_q;
+                wv.o += w0 * row_q;
+                wv.pos += w0;
+                wv.rope += w0;
+                wv.idx += std::size_t{w0} * wv.topk;
+                if (wv.idx_count != nullptr) wv.idx_count += w0;
+                if (wv.codes != nullptr) {
+                    wv.codes += w0 * row_q;
+                    wv.deltas += w0 * row_q / 32U;
+                    wv.sums += w0 * row_q / 32U;
+                }
+                g::enqueue_attention_flash_prefill(wv, nullptr);
+            }
+            check(hipDeviceSynchronize());
+            const auto win_out = dout.get();
+            const auto win_codes = dcodes.get();
+            const bool same = win_out.size() == run_out.size() &&
+                              std::memcmp(win_out.data(), run_out.data(), run_out.size() * sizeof(float)) == 0 &&
+                              (!case_a8 || win_codes == run_codes);
+            std::printf("%-22s flash one call vs 8-row windows bitwise %s\n", name, same ? "equal" : "DIFFER");
+            expect(same, std::string(name) + " flash run == per-window calls bitwise");
+        }
         std::printf("%-22s flash_ms=%.4f speedup=%.2f rel_l2=%.3g max_abs=%.3g nonfinite=%zu flash_bits=%016llx\n", name, flash_ms,
                     flash_ms > 0.0F ? exact_ms / flash_ms : 0.0F, ef.rel_l2, ef.max_abs, ef.nonfinite, bits_hash(gf));
         // Declared limit of the BF16 operands (8 significant bits): the score error is about 2^-9 of the score's size, so

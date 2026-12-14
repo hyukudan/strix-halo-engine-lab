@@ -106,7 +106,7 @@ struct AttentionView {
     const std::uint8_t* kv_cache; // may be null when idx_count is null (window-only layer)
     const std::uint32_t* idx;     // R x topk
     const std::uint32_t* idx_count; // R, or null
-    float* partial;               // scratch R x heads x kMaxChunks x (2 + 512)
+    float* partial;               // scratch R x heads x kMaxChunks x (2 + 512) (the flash form: R x heads x (2 + 512))
     float* o;                     // R x heads x 512
     std::uint32_t* tickets = nullptr; // R x kAttnGroupCount counters, zero before the first call and left zero by every
                                   // call: the last chunk block of each (row, head group) combines; null: combine kernel

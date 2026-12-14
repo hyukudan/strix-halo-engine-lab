@@ -8,6 +8,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
+#include "strix/ds41_flash_runs.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -700,6 +701,9 @@ struct DevicePrefill::Impl {
     Dev<std::uint8_t> prefill_ring;
     // ds41-attn-bf16flash-v1: BF16 mirrors of the ring (per entry, as written) and of the layer's compressed cache
     Dev<std::uint16_t> ring16, kv16;
+    // ds41-attn-bf16flash-v1: the flash calls' partials, chunk_rows x kHeads x (2 + kHeadDim) (one slot per row and head;
+    // a call covers a run of a chunk's windows, ds41_flash_runs.hpp)
+    Dev<float> flash_partial;
     Dev<std::uint64_t> restore_pos;  // absolute positions of an imported D1 window, rebuilt once per suffix
     bool flash_run = false;   // fresh prompt, or an admitted D1 suffix that also mirrors the restored history
     bool flash_attn_at(std::uint32_t layer) const {
@@ -729,6 +733,8 @@ struct DevicePrefill::Impl {
         };
         make(prefill_capacity, ring16, kv16);
         for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
+        if (flash_partial.p == nullptr)
+            flash_partial = Dev<float>(std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim));
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
     // above (attn / prefill_ring / rows_done / local_rows_done / last_row_local are the solo sequence's), sized for
@@ -3606,6 +3612,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // deltas and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass
                     const bool fast_o_a = m.options.fp16_fast && m.fp16_at(8U, layer, n);
                     const bool o_a8_fused = !fast_o_a && !m.bf16_at(layer) && !m.fast_attn_at(layer) && prefill_o_a8_fused();
+                    // ds41-attn-bf16flash-v1: the chunk's flash calls, one per run of windows (ds41_flash_runs.hpp)
+                    std::vector<ds41::flash_runs::Run> flash_runs;
+                    std::vector<attn::hip::AttentionView> flash_views;
                     // this rank's windows of the chunk in local order (a chunk starts at a window; a group pass has one chunk): the
                     // window's rows, its window number in the run (candidate slot), and the member whose state it uses
                     for (std::size_t jw = grp != nullptr ? 0U : r0 / W; jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; ++jw) {
@@ -3698,7 +3707,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             if (v.ring16 == nullptr || (r.ratio != 0U && v.kv16 == nullptr))
                                 throw std::logic_error("ds41-attn-bf16flash-v1: missing mirror of the window's sequence");
                             if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(q_bank(r0)) + std::size_t{w0 - r0} * QL;
-                            attn::hip::enqueue_attention_flash_prefill(v, ls);
+                            // one call per run of the chunk's windows, after the lanes join (ds41_flash_runs.hpp)
+                            if (ds41::flash_runs::append(flash_runs, win.seg, w0, Rw, static_cast<std::uint32_t>(jw))) flash_views.push_back(v);
                             if (!flash_reported) {
                                 std::fprintf(stderr, "deepseek41 prefill effective attention: ds41-attn-bf16flash-v1 q16=%d\n", q16_chunk ? 1 : 0);
                                 flash_reported = true;
@@ -3710,6 +3720,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (auto& ln : m.lanes) {
                         check(hipEventRecord(ln.done, ln.stream), "lane done");
                         check(hipStreamWaitEvent(st, ln.done, 0), "chunk join");
+                    }
+                    // every window's index list is in: the chunk's flash attention, one call per run (the runs share the
+                    // chunk-sized partial in stream order)
+                    for (std::size_t k = 0; k < flash_runs.size(); ++k) {
+                        attn::hip::AttentionView fv = flash_views[k];
+                        fv.rows = flash_runs[k].rows;
+                        fv.partial = m.flash_partial.p;
+                        fv.tickets = nullptr;
+                        if (fv.rows > m.options.chunk_rows) throw std::logic_error("ds41-attn-bf16flash-v1: a flash run exceeds the chunk partial");
+                        attn::hip::enqueue_attention_flash_prefill(fv, st);
                     }
                     mark_part(3);
                     drain_windows(2U);
