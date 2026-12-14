@@ -772,6 +772,7 @@ int main() try {
         return 0;
     }
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);  // the host reference drafts with the full chain (test_cand sets cand)
+    setenv("STRIX_DS41_DSPARK_SHORTLIST", "0", 1);  // and over the full head (the shortlist is a draft identity of its own)
     test_synthetic();
     if (!f.q2.empty() && !f.dspark.empty()) {
         test_real(f);

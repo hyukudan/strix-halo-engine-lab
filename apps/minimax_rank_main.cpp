@@ -2557,7 +2557,7 @@ int main(int argc, char** argv) {
                 dopt.capacity = opt.capacity;
                 // drafter attention kernels (1..3 gated bit-identical to 0, 4 / 5 not gated): STRIX_MM_DSPARK_ATTN=0..5 (DeviceDrafter::Options::attn_variant, default 2; 0 = the d4 kernels)
                 if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
-                // STRIX_MM_DSPARK_TP2 (default off): output-split drafter over the pair, as strix-minimax-serve binds it
+                // STRIX_MM_DSPARK_TP2 (resolver default all; 0 = replicated): output-split drafter over the pair, as strix-minimax-serve binds it
                 // (strix/spec/dspark/output_split.hpp; same drafts bit for bit). Spec sessions run their block passes on
                 // both ranks in lockstep; the ranks agree the placement before the upload.
                 namespace osplit = strix::spec::dspark::output_split;

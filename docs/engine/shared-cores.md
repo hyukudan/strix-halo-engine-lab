@@ -85,9 +85,12 @@ dwords: conflict-free reads), so no A row is loaded or decoded by two waves; wit
 tiles x 4 column tiles per wave: one LDS fragment feeds four WMMAs) becomes possible. The Q8_0 x A8 policy binds them
 as `kStageA` (`STRIX_F16_Q8A8_STAGE_A`), `kStageA | kRows2` and `kRows4` (`STRIX_F16_Q8A8_ROWS4`, implies the A
 stage) on 128-row CTAs (55,296 bytes of LDS, 208-228 VGPRs, no scratch), and `kColFast`
-(`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches, default off until
-their device receipt (`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times
-the Hy4 shapes). The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
+(`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches
+(`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times the Hy4 shapes). The
+default rule is `kRows4` with `kHold` on the column-fast grid (`STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and
+`STRIX_F16_Q8A8_COLFAST` default on; each at `0` drops its bit and all three at `0` restore the one-row-tile form);
+`STRIX_F16_Q8A8_ROWS2`, `STRIX_F16_Q8A8_STAGE_A` alone, `STRIX_F16_Q8A8_STAGE32` and `STRIX_F16_Q8A8_COLFAST_AUTO` stay
+opt-in. The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
 (`StorageA<TC, rows, 32>`, a `ColsStageHalf` policy) holds two k units per stage instead of four, so each thread stages
 one weight block and one A fragment and the CTA takes 30,720 bytes. The policy binds it as `kStage32`
 (`STRIX_F16_Q8A8_STAGE32=1`, with `kRows4`: 215 VGPRs, three CTAs per work group) and with the core's `kStageLate`
@@ -97,7 +100,7 @@ next stage's weight and A loads with no branch around them (the last stage re-is
 loads under `stager && more` the compiler moves the first decode step of the weight words into the load branch, and
 every stager waits for its weight load ahead of the stage's WMMAs (gfx1151 ISA: `s_waitcnt vmcnt` directly after the
 load clause, 0 WMMAs between issue and wait). The 32-k stages without `kLate` always run it; the 64-k `kRows4` form
-binds it as `kHold` (`STRIX_F16_Q8A8_STAGE_HOLD=1`, 223 VGPRs, a kernel of its own so the `kRows4` kernel is
+binds it as `kHold` (`STRIX_F16_Q8A8_STAGE_HOLD`, default on, 223 VGPRs, a kernel of its own so the `kRows4` kernel is
 unchanged). A full two-buffer 32-k stage (one barrier per stage) takes 61,440 bytes and does not fit three CTAs per
 work group; the 64-k stage is that layout at 55,296. `STRIX_F16_Q8A8_COLFAST_AUTO` chooses the grid per launch:
 column-fast whenever the launch has more than one column block and more than one row block, the measured rule (the

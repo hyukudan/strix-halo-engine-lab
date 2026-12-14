@@ -50,9 +50,10 @@ enum class Form : unsigned char { host, device };
 [[nodiscard]] constexpr const char* name(Form f) noexcept { return f == Form::device ? "device" : "host"; }
 
 // Switch value: unset or "" -> off (host form, the incumbent); "0" -> off; "1" -> device form requested.
-// Anything else is refused at construction (never switched off silently).
-[[nodiscard]] inline bool parse_switch(const char* raw, std::string_view lever_name) {
-    if (raw == nullptr || raw[0] == '\0') return false;
+// Anything else is refused at construction (never switched off silently). `unset` is the binding's default for an
+// unset or empty value (a binding whose device receipt made the form its default passes true; "0" stays the off switch).
+[[nodiscard]] inline bool parse_switch(const char* raw, std::string_view lever_name, bool unset = false) {
+    if (raw == nullptr || raw[0] == '\0') return unset;
     const std::string_view v(raw);
     if (v == "0") return false;
     if (v == "1") return true;

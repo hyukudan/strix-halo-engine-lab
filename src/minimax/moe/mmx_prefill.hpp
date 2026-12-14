@@ -190,7 +190,7 @@ void set_prefill_pipe_n16(int value);
 // 4 / 8 waves over 512 / 1024 rows.
 void set_prefill_dense_band(int value);
 // Under PIPE: the MT8 A rows staged once per CTA in LDS (unpaired dq_pipe_pair / dq_pipe CTAs, dense_pipe_fused<8>).
-// -1 = STRIX_MMX_PF_LDS_INPUT (default 0 = off), 0 = off, 1 = on. Same bits.
+// -1 = STRIX_MMX_PF_LDS_INPUT (raw default 0; the MiniMax resolver exports 1), 0 = off, 1 = on. Same bits.
 void set_prefill_lds_input(int value);
 // v4 + mtfit tail classes beside the MT8 launch on a side stream: -1 = STRIX_MMX_PREFILL_TAIL_STREAM (default on),
 // 0 = off, 1 = on. cleanup_ releases the side stream and its events (Engine teardown).

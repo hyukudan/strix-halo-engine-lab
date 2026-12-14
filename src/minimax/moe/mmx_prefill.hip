@@ -913,7 +913,7 @@ unsigned prefill_dense_band() {
     if (prefill_pipe() == 0) return 0;
     return static_cast<unsigned>(g_dense_band_override < 0 ? prefill_dense_band_default() : g_dense_band_override);
 }
-// STRIX_MMX_PF_LDS_INPUT (under PIPE, opt-in): 0 (default) = every wave of an MT8 PIPE CTA loads the K step's A rows
+// STRIX_MMX_PF_LDS_INPUT (under PIPE; raw default 0, the MiniMax resolver item pf_lds_input exports 1): 0 = every wave of an MT8 PIPE CTA loads the K step's A rows
 // from global memory (four waves, four loads of the same 4 KiB); 1 = the CTA loads them once into an LDS double buffer
 // (moe_core/pipe_input_stage.hpp, 8 KiB, one LDS-only barrier per K step) for the unpaired CTAs of dq_pipe_pair_kernel
 // and dq_pipe_kernel and for dense_pipe_fused_kernel<8>. Same fragments, K chains and stores: bitwise. The paired bands,

@@ -422,6 +422,10 @@ std::span<const strix::profile::DefaultItem> default_items() {
         {"attn_tile_f16", "STRIX_DS41_ATTN_TILE_F16", "", "0", ""},
         {"serve_warm", "STRIX_DS41_SERVE_WARM", "", "0", ""},
         {"dspark_calib", "STRIX_DS41_DSPARK_CALIB", "", "0", ""},
+        // 2026-12-14 DSpark drafter (served ids unchanged, the target verifies every drafted row): candidate-chain
+        // admission on the device and the shortlist draft head, both on by default with one rank.
+        {"dspark_markov_device_gate", "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", "", "0", ""},
+        {"dspark_shortlist", "STRIX_DS41_DSPARK_SHORTLIST", "", "0", ""},
         // 2026-11-14 DS41 prefill schedule (bitwise): window drain arm 1 (ABAB -239 ms at 11,594, -85 at 2,952)
         {"window_drain", "STRIX_DS41_PREFILL_WINDOW_DRAIN", "", "0", ""},
         // 2026-11-14 DS41 prefill schedule (bitwise): one MoE window per pass, cap 8192 (ABAB -218 ms at 11,594, hashes equal)

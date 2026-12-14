@@ -586,12 +586,12 @@ struct DeviceDrafter::Impl {
         Buffer<mc::Cand> cand;
         std::array<std::uint32_t, 2U * block_size> counts{};  // both payloads' row counts (the fallback decision)
     } cs;
-    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE=1 (markov_cand_gate.hpp Form::device; default 0, read at construction): with one
+    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE (markov_cand_gate.hpp Form::device; default 1, 0 = host form; read at construction): with one
     // rank the candidate chain decides its admission on the device and the counts ride the draft's reply in pinned host
     // words (2 x block_size per draft or lane); a refused chain (a nonfinite head logit) is redone with the full chain
     // after that reply. The drafts equal the host form's bit for bit; no device memory is added.
     bool gate_requested = gate::parse_switch(::strix::levers::raw("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE"),
-                                             "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE");
+                                             "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", true);
     struct PinnedCounts {
         std::uint32_t* words = nullptr;
         std::size_t slots = 0;  // 2 x block_size words each
@@ -617,7 +617,7 @@ struct DeviceDrafter::Impl {
         }
     } gate_counts;
     DeviceDrafter::MarkovGateStats gstats;
-    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 0, read at construction): the shortlist domain of a
+    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 1, 0 = the full head; read at construction): the shortlist domain of a
     // full-vocabulary install (sl engaged) and the full head of the draft it decides so (FullHead).
     shortlist::Settings sl_settings = shortlist::settings(::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST"),
                                                           ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_ROWS"),

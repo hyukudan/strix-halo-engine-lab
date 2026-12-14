@@ -1,7 +1,7 @@
 #pragma once
 // DeepSeek V4.1 DSpark shortlist head: the model's binding of the shared draft domain (strix/spec/dspark/shortlist_domain.hpp).
 // Policy values are model data ([drafter.policy.block_shortlist] of models/deepseek-v4.1-flash.toml); the switches:
-//   STRIX_DS41_DSPARK_SHORTLIST        0 / unset (default): off, the incumbent domain; 1: on (anything else is refused)
+//   STRIX_DS41_DSPARK_SHORTLIST        unset / 1 (default): on; 0: off, the incumbent domain (anything else is refused)
 //   STRIX_DS41_DSPARK_SHORTLIST_ROWS   static rows (ids [0, N) read in place), 1 .. control_begin - 1
 //   STRIX_DS41_DSPARK_SHORTLIST_SLOTS  dynamic slots (gathered prompt / committed ids), 1 .. 65536
 // Admission (DeviceDrafter::set_vocabulary): the requested vocabulary is the full one (an explicit restricted
@@ -31,7 +31,7 @@ struct Settings {
 [[nodiscard]] inline Settings settings(const char* on, const char* rows, const char* slots) {
     namespace plan = ::strix::spec::dspark::markov_cand_plan;
     Settings s;
-    s.requested = ::strix::spec::dspark::markov_gate::parse_switch(on, "STRIX_DS41_DSPARK_SHORTLIST");
+    s.requested = ::strix::spec::dspark::markov_gate::parse_switch(on, "STRIX_DS41_DSPARK_SHORTLIST", true);
     auto& g = s.config.geometry;
     g.vocab = kVocab;
     const auto control_begin = static_cast<std::uint32_t>(policy::control_begin);

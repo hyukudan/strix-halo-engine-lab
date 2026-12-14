@@ -43,8 +43,8 @@ bool throws(F&& f) {
 
 void test_settings() {
     const auto off = ds::settings(nullptr, nullptr, nullptr);
-    EXPECT(!off.requested, "unset: off");
-    EXPECT(!ds::settings("0", nullptr, nullptr).requested && !ds::settings("", nullptr, nullptr).requested, "0 / empty: off");
+    EXPECT(off.requested, "unset: on (the default)");
+    EXPECT(!ds::settings("0", nullptr, nullptr).requested && ds::settings("", nullptr, nullptr).requested, "0: off; empty: the default");
     EXPECT(ds::settings("1", nullptr, nullptr).requested, "1: on");
     const auto& g = off.config.geometry;
     EXPECT(g.vocab == 129280U && g.static_rows == ds::policy::static_rows && g.dynamic_rows == ds::policy::dynamic_rows &&

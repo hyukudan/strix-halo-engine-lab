@@ -136,7 +136,7 @@ public:
     [[nodiscard]] static MarkovConfig markov_config();
     [[nodiscard]] MarkovConfig markov() const noexcept;
     // Admission of the candidate chain (strix/spec/dspark/markov_cand_gate.hpp), read at construction:
-    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE=1 decides it on the device with one rank (no host wait inside a draft, none
+    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE (default 1; 0 = this host form) decides it on the device with one rank (no host wait inside a draft, none
     // per lane of a batched pass; the counts ride the reply in pinned host words and a refused chain is redone with the
     // full chain after it); 0 or unset keeps the host form (the counts are downloaded mid-draft). Same drafts bit for bit.
     // form / reason: the last chain call's resolution; device_chains: candidate chains admitted on the device; refused:

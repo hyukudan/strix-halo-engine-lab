@@ -2316,9 +2316,9 @@
     "engine": "minimax",
     "name": "Prefill MT8 PIPE input rows staged in LDS",
     "flag_or_env": "STRIX_MMX_PF_LDS_INPUT",
-    "default": "0",
-    "exact": "Pure data movement: the CTA loads each A row of the next K step once into an 8 KiB LDS double buffer and the four waves read the same fragments from LDS; same WMMA chain and stores. Host test strix-moe-pipe-input-stage-tests: copy coverage, fragments byte-equal to the global loads, race-free barrier schedule, conflict-free LDS banks. Switch off: per-function ISA identical to the incumbent build (clang 23 and the CI ROCm 7.2.4 compiler). Device bench arms and the 8K/32K token identities pending a device run.",
-    "gain": "Pending a device receipt.",
+    "default": "1",
+    "exact": "Pure data movement: the CTA loads each A row of the next K step once into an 8 KiB LDS double buffer and the four waves read the same fragments from LDS; same WMMA chain and stores. Host test strix-moe-pipe-input-stage-tests: copy coverage, fragments byte-equal to the global loads, race-free barrier schedule, conflict-free LDS banks. Switch off: per-function ISA identical to the incumbent build (clang 23 and the CI ROCm 7.2.4 compiler). Device bench arms test_prefill_device *.lds and test_prefill_dense lds compare both arms bitwise.",
+    "gain": "EXACT, gfx1151 pair prefill of 2 x 32.5K tokens: -581 ms. Resolver item pf_lds_input (default 1, baseline 0).",
     "preconditions": "v4 prefill core with PIPE and the device plan; unpaired MT8 CTAs of dq_pipe_pair_kernel and dq_pipe_kernel, and dense_pipe_fused_kernel<8>; values 0 or 1; a staged kernel that needs scratch is declined at its first launch.",
     "off_switch": "STRIX_MMX_PF_LDS_INPUT=0",
     "doc_anchor": "docs/optimizations.md#mm-pf-lds-input"

@@ -326,15 +326,18 @@ inline unsigned waves_for(unsigned rows, unsigned in, unsigned waves = 0U) {
 //             16-tile CTA columns; remainder launches keep the one-row-tile waves.
 //   kStageA : STRIX_F16_Q8A8_STAGE_A (default off until its device receipt; an EXACT schedule switch). With kWPacked only
 //             (dropped otherwise); its calls run 128-row CTAs (8 waves) on the 16-tile launch.
-//   kColFast: STRIX_F16_Q8A8_COLFAST (default off; an EXACT schedule switch). With kStageA only (dropped otherwise).
-//   kRows4  : STRIX_F16_Q8A8_ROWS4 (default off; an EXACT schedule switch). Implies kStageA and replaces kRows2.
+//   kColFast: STRIX_F16_Q8A8_COLFAST (default on, 0 = the rows-fast grid; an EXACT schedule switch). With kStageA only (dropped otherwise).
+//   kRows4  : STRIX_F16_Q8A8_ROWS4 (default on, 0 = the one-row-tile form; an EXACT schedule switch). Implies kStageA and replaces kRows2.
 //   kStage32: STRIX_F16_Q8A8_STAGE32 (default 0 = off; an EXACT schedule switch). 1 = the 32-k stages, 2 = the 32-k stages
 //   kLate     with the late loads (kLate). With kStageA and kRows2 or kRows4 only (dropped otherwise); kRows2 takes the
 //             late form at either value.
-//   kHold   : STRIX_F16_Q8A8_STAGE_HOLD (default off; an EXACT schedule switch). With kRows4 and the 64-k stages only
+//   kHold   : STRIX_F16_Q8A8_STAGE_HOLD (default on, 0 = the kRows4 kernel; an EXACT schedule switch). With kRows4 and the 64-k stages only
 //             (dropped otherwise; the 32-k stages without kLate hold their loads already).
 //   kColAuto: STRIX_F16_Q8A8_COLFAST_AUTO (default off; an EXACT schedule switch). With kStageA only; it then decides
 //             kColFast per launch (col_fast_rule) whatever STRIX_F16_Q8A8_COLFAST says.
+// The default rule is therefore kWPacked | kRows4 (with its A stage) | kHold | kColFast: the device-verified form (no
+// scratch, bitwise against the one-row-tile form). Each switch at 0 drops its bit; all three at 0 restore the previous
+// default (kWPacked alone).
 // An explicit form (a test, a bench) names its bits itself (the same admission applies).
 inline constexpr unsigned kFormRule = ~0U;
 inline unsigned form_for(unsigned form = kFormRule) {
@@ -342,10 +345,10 @@ inline unsigned form_for(unsigned form = kFormRule) {
     static const unsigned rule = (envcfg::flag("STRIX_F16_Q8A8_WPACK", true) ? kWPacked : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_ROWS2", false) ? kRows2 : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_STAGE_A", false) ? kStageA : 0U) |
-                                 (envcfg::flag("STRIX_F16_Q8A8_COLFAST", false) ? kColFast : 0U) |
-                                 (envcfg::flag("STRIX_F16_Q8A8_ROWS4", false) ? kRows4 : 0U) |
+                                 (envcfg::flag("STRIX_F16_Q8A8_COLFAST", true) ? kColFast : 0U) |
+                                 (envcfg::flag("STRIX_F16_Q8A8_ROWS4", true) ? kRows4 : 0U) |
                                  (stage32 >= 1 ? kStage32 : 0U) | (stage32 >= 2 ? kLate : 0U) |
-                                 (envcfg::flag("STRIX_F16_Q8A8_STAGE_HOLD", false) ? kHold : 0U) |
+                                 (envcfg::flag("STRIX_F16_Q8A8_STAGE_HOLD", true) ? kHold : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_COLFAST_AUTO", false) ? kColAuto : 0U);
     unsigned f = (form == kFormRule ? rule : form) & (kWPacked | kSchedule | kColAuto);
     if ((f & kRows4) != 0U) f = (f & ~kRows2) | kStageA;

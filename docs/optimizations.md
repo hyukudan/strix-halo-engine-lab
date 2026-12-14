@@ -3779,7 +3779,8 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 
 ### DSpark Markov device gate
 
-**Engine:** `minimax`. **Control:** `STRIX_MM_MARKOV_DEVICE_GATE`. **Default:** 0 (opt-in, EXACT schedule; native receipt pending).
+**Engine:** `minimax`. **Control:** `STRIX_MM_MARKOV_DEVICE_GATE`. **Default:** 1 (EXACT schedule; resolver item
+`markov_device_gate`, `STRIX_MM_BASELINE=1` resolves 0).
 
 With the candidate form and the device payload exchange, each drafted block waits on the host three times: after the
 top-C selection, for the two count arrays, and for the picks. With `=1` the shared gated chain kernels
@@ -3797,15 +3798,16 @@ wait.
   proposes the same drafts bit for bit. The target verifies every token. Host tests: the predicate equals the
   incumbent decision on all 3^14 count patterns at three values of C, plus a two-rank protocol model. ISA: all 9
   pre-existing candidate-chain kernels are identical. The two gated kernels have 0 scratch and 0 spills.
-- **Off switch:** `STRIX_MM_MARKOV_DEVICE_GATE=0` (default). Any value other than 0 or 1 is refused.
+- **Off switch:** `STRIX_MM_MARKOV_DEVICE_GATE=0` restores the host form. Any value other than 0 or 1 is refused.
+- **Measured gain:** pair decode +2 % together with the output-split drafter (EXACT, gfx1151 pair, same drafts).
 - **Implementation:** [form resolver](../src/minimax/dspark/markov_form.hpp), [CandMarkov::draft_gated](../src/minimax/dspark/markov_cand.hip).
 
 <a id="mm-dspark-tp2"></a>
 
 ### DSpark output-split drafter (TP2)
 
-**Engine:** `minimax`. **Control:** `STRIX_MM_DSPARK_TP2` (`0`/`none`, `mlp`, `1`/`all`). **Default:** 0 (opt-in, EXACT
-schedule; native receipt pending).
+**Engine:** `minimax`. **Control:** `STRIX_MM_DSPARK_TP2` (`0`/`none`, `mlp`, `1`/`all`). **Default:** `all` (EXACT
+schedule; resolver item `dspark_tp2`, `STRIX_MM_BASELINE=1` resolves `none`).
 
 The 5-layer MXFP8 drafter body (1.72 GB) is replicated, so each rank reads all of it for every drafted block. With the
 split, rank r stores and reads only its half of the output rows of the split linears. One device exchange of the two
@@ -3828,10 +3830,12 @@ The saving also applies to device memory, per node.
   the target verifies every token. Host test: a replica of the kernels' lane order (chunk-16, xor butterfly), split vs
   replicated, bitwise at 1, 7 and 32 rows on both ranks, with a negative control. ISA: all 89 drafter kernels are
   identical, with no new kernel and no new device buffer (the halves use the pass's existing activation buffers).
-- **Cost to measure:** 20 (all) or 10 (mlp) device exchanges per drafted block, plus 2 strided copies each. Whether
-  they cost less than the bytes they save depends on the link's small-message latency, so the default stays off until
-  an ABBA receipt.
-- **Off switch:** `STRIX_MM_DSPARK_TP2=0` (default). Any value other than those listed is refused.
+- **Cost:** 20 (all) or 10 (mlp) device exchanges per drafted block, plus 2 strided copies each. Whether they cost
+  less than the bytes they save depends on the link's small-message latency.
+- **Measured gain:** `all` on the gfx1151 pair: 840 MB less device memory per node and, with the Markov device gate,
+  pair decode +2 % (EXACT, same drafts). A configuration that does not meet the preconditions resolves `none` and
+  prints its reason (`world`, `linear-hook`, `rank-local-drafts`, `baseline`).
+- **Off switch:** `STRIX_MM_DSPARK_TP2=0` restores the replicated drafter. Any value other than those listed is refused.
 - **Implementation:** [drafter](../src/minimax/dspark/hip_minimax_dspark.hip) (`gather_halves`, `split_linear`), serve
   startup ([serve_runtime.cpp](../src/minimax/serve/serve_runtime.cpp)), rank CLI spec sessions.
 
@@ -3988,9 +3992,10 @@ LDS stage, one barrier per k tile. Rows beyond the last full band keep the PIPE 
 
 <a id="mm-pf-lds-input"></a>
 
-### Prefill MT8 PIPE input rows staged in LDS (opt-in)
+### Prefill MT8 PIPE input rows staged in LDS
 
-**Engine:** `minimax`. **Control:** `STRIX_MMX_PF_LDS_INPUT`. **Default:** 0 (off).
+**Engine:** `minimax`. **Control:** `STRIX_MMX_PF_LDS_INPUT`. **Default:** 1 (resolver item `pf_lds_input`;
+`STRIX_MM_BASELINE=1` resolves 0, and the kernel library's own default without the resolver stays 0).
 
 The four waves of an MT8 PIPE CTA cover different output columns of the same 128 rows, so without the stage each
 wave loads the same eight A row tiles of every K step from global memory. With the switch on, the CTA loads them once:
@@ -4014,10 +4019,10 @@ the global loads.
   `strix-moe-pipe-input-stage-tests` checks that the copy covers every byte once and that fragments equal the global
   loads byte for byte. It also checks that the schedule never reads a buffer in the barrier phase that writes it, and
   that the LDS accesses are free of bank conflicts (a row-major negative control is caught). With the switch off, the
-  kernels are ISA-identical per function to the incumbent build. Native device-bench arms (`test_prefill_device` `*.lds`,
-  `test_prefill_dense` `lds`) and the MiniMax 8K/32K token identities are pending a device run.
-- **Off switch:** `STRIX_MMX_PF_LDS_INPUT=0` (default)
-- **Measured gain:** Pending a device receipt.
+  kernels are ISA-identical per function to the incumbent build. Native device-bench arms: `test_prefill_device` `*.lds`
+  and `test_prefill_dense` `lds` (both arms bitwise equal).
+- **Off switch:** `STRIX_MMX_PF_LDS_INPUT=0` restores the global loads.
+- **Measured gain:** EXACT, gfx1151 pair prefill of 2 x 32.5K tokens: -581 ms.
 - **Implementation / evidence:** [stage map](../src/moe_core/pipe_input_stage.hpp), [kernel](../src/moe_core/grouped_core.hpp),
   [dispatch](../src/minimax/moe/mmx_prefill.hip), [host test](../tests/moe_pipe_input_stage_tests.cpp),
   [bench tests](../tests/hip_mmx_moe_bench.hip)

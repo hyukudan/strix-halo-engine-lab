@@ -357,7 +357,7 @@ public:
             dopt.packed_blocks = lane_spec == sv::PairLaneSpec::speculate;
             dopt.capacity = opt.capacity;
             if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
-            // STRIX_MM_DSPARK_TP2 (default off): output-split placement of the drafter's dense linears over the pair
+            // STRIX_MM_DSPARK_TP2 (resolver default all, item dspark_tp2; 0 = replicated): output-split placement of the drafter's dense linears over the pair
             // (strix/spec/dspark/output_split.hpp). Each rank stores and reads half of the split weights; every block pass
             // gathers the split activations with device exchanges. Same drafts bit for bit (per-output arithmetic is
             // unchanged). Needs lockstep block passes (no slot-owner drafts) and the built-in MXFP8 linears (no EXL3
@@ -391,7 +391,7 @@ public:
                 run.cand_markov = std::make_unique<ds::CandMarkov>(w.markov_w1, w.markov_w2, ds::vocab, v0, vn,
                                                                    markov.candidates, markov.high_norm);
                 run.cand = {run.cand_markov.get(), markov.device_exchange, markov.check};
-                // STRIX_MM_MARKOV_DEVICE_GATE=1: admission on the device, one host wait per block (same picks; no
+                // STRIX_MM_MARKOV_DEVICE_GATE=1 (the resolver default): admission on the device, one host wait per block (same picks; no
                 // protocol change: both forms issue the same exchanges, so it needs no pair agreement).
                 run.cand_markov->set_device_gate(ds::markov_gate_form(markov).form == strix::spec::dspark::markov_gate::Form::device);
             }

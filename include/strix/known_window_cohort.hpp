@@ -238,14 +238,14 @@ inline std::uint64_t& known_window_cohort_cycle() noexcept {
                                                         std::size_t active, bool trim) noexcept {
     return !exact && total <= 8U && chunks <= 1U && !(trim && active < total);
 }
-// Opt-in, STRIX_COHORT_SMALL_UNION_TRIM=1 (EXACT schedule change: off until the same-build served ids check against
-// the one-request run passes on the device); off keeps the primary's full-width expert launch. In-process A/B name
+// Default on (EXACT schedule change; the same-build served ids check against the one-request run passed on the
+// device); STRIX_COHORT_SMALL_UNION_TRIM=0 keeps the primary's full-width expert launch. In-process A/B name
 // `smalltrim`.
 [[nodiscard]] inline bool cohort_small_union_trim_enabled() {
-    static const bool on = envcfg::flag("STRIX_COHORT_SMALL_UNION_TRIM", false);
+    static const bool on = envcfg::flag("STRIX_COHORT_SMALL_UNION_TRIM", true);
     return on && !known_window_cohort_feature_off("smalltrim");
 }
-// Opt-in, STRIX_COHORT_TAIL_REPAIR=1 (EXACT schedule change, same condition): a budget-tail group of six owner rows
+// Opt-in, STRIX_COHORT_TAIL_REPAIR=1 (EXACT schedule change, off until its own device check): a budget-tail group of six owner rows
 // shares one 8-row primary (cohort_tail_repair, strix/cohort_small_plan.hpp); off keeps its lone chunks. In-process
 // A/B name `tailrepair`.
 [[nodiscard]] inline bool cohort_tail_repair_enabled() {

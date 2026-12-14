@@ -114,11 +114,11 @@ shared planner's window at R rows. The target decides every committed token.
   (`strix-ds41-dspark-batch-plan-tests`). Identity gate: `strix-hip-ds41-dspark-tests` compares every lane's
   tokens and confidence bits against one draft per context for both Markov forms, several passes (one of them
   16 + 1 lanes), a repeated sequence and the wide rows. Status: implemented, device gate and timing pending; not a default.
-- **Candidate-chain admission on the device (opt-in, `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE=1`, read at
-  construction; EXACT schedule):** the candidate Markov chain (`STRIX_DS41_DSPARK_MARKOV=cand`, the default) is
+- **Candidate-chain admission on the device (default on, `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE=0` restores the host
+  form; read at construction; EXACT schedule):** the candidate Markov chain (`STRIX_DS41_DSPARK_MARKOV=cand`, the default) is
   admitted only when every chained row of both vocabulary halves holds C candidates (a nonfinite head logit refuses
-  it). The default host form downloads those counts and waits on the stream in the middle of every draft, once per lane
-  of a batched pass. With the switch and one rank, the chain kernels test the counts themselves
+  it). The host form downloads those counts and waits on the stream in the middle of every draft, once per lane
+  of a batched pass. With the device form and one rank, the chain kernels test the counts themselves
   (`gated_cand_kernel` / `gated_pick_kernel` of the shared `markov_cand_kernels.hpp`, predicate
   `include/strix/spec/dspark/markov_cand_gate.hpp`) and the counts reach the host in pinned words with the draft's own
   reply, so a draft or a whole batched pass enqueues with no host wait between the head and the reply. A refused
@@ -128,8 +128,8 @@ shared planner's window at R rows. The target decides every committed token.
   its full chain exchanges every step. No device memory is added; the pinned words are 40 bytes per draft or lane.
   `DeviceDrafter::markov_gate_stats()` reports the form, its reason, the chains admitted on the device and the
   refused ones. Host tests: `strix-dspark-markov-gate-tests`. Device identity: `strix-hip-ds41-dspark-tests`
-  (`test_markov_gate`, host form against device form for single and batched drafts). Status: implemented, device
-  gate and timing pending; not a default.
+  (`test_markov_gate`, host form against device form for single and batched drafts). Status: default on with one
+  rank; with the shortlist head, one-rank decode +8.3 % (served ids unchanged). `STRIX_DS41_BASELINE=1` exports 0.
 - **Markov chain:** one fused pass per step over the vocabulary rows (one wave per row, a 16-byte load per
   lane: `markov_dot` order, lane l takes elements 8l..8l+7) with a per-block argmax and a pick kernel.
   Certified pruning by norm bounds was measured and dropped: the Markov bias is as large as the logit
@@ -147,7 +147,7 @@ shared planner's window at R rows. The target decides every committed token.
   otherwise core48k. Prompt tokens and every committed token are added as context rows
   (`Drafter::add_context`, `DeviceDrafter::add_vocabulary`). `STRIX_DS41_DSPARK_VOCAB=full|<N>|auto:<dir>|files:...`.
   A restricted vocabulary is a draft-only identity; the target's output is unchanged.
-- **Shortlist head (opt-in, `STRIX_DS41_DSPARK_SHORTLIST=1`, read at construction; default 0).** A full-vocabulary
+- **Shortlist head (default on, `STRIX_DS41_DSPARK_SHORTLIST=0` restores the full head; read at construction).** A full-vocabulary
   `set_vocabulary` of a drafter with one context on one rank takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
   `include/strix/spec/dflash/shortlist_head.hpp`). The head reads ids `[0, static_rows)` in place from the resident
@@ -161,8 +161,9 @@ shared planner's window at R rows. The target decides every committed token.
   domain (`shortlist_stats().reason`). With the defaults (32,768 static + 1,280 control + 8,192 slots), a shortlist
   draft reads 42,240 of 129,280 head rows. Prediction from bytes alone: about 452 MiB less head traffic per draft,
   about 2.2 ms at 215 GB/s, before the cost of the full-head drafts that follow misses. It is a draft identity
-  (`shortlist`): the target verifies every drafted row, so served ids are unchanged. Acceptance and draft time
-  against the full head are not yet measured on device. Host tests: `strix-dspark-shortlist-domain-tests`.
+  (`shortlist`): the target verifies every drafted row, so served ids are unchanged. Measured with the device gate:
+  one-rank decode +8.3 % against the full head. `STRIX_DS41_BASELINE=1` exports 0. Host tests:
+  `strix-dspark-shortlist-domain-tests`.
 - `DeviceDrafter::set_rank(rank, 2, exchange)`: each rank evaluates half of the vocabulary rows (head product and
   Markov pass) and exchanges an 8-byte candidate (value, id) per Markov step; both ranks keep the better one (larger
   value, lower id), so the tokens equal the one-rank draft. `strix-ds41-dspark-rank` runs one rank over the
