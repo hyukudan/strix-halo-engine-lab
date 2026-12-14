@@ -52,6 +52,19 @@ then links the CUDA runtime/driver and Windows `avrt`/`winmm` libraries.
 Leaving that variable empty omits the replica target. The executable links
 `strix_ds41_cuda_tier`, `strix_ds41_cuda_prefill`, and `strix_ds41_cuda_dspark`.
 
+## Admission and integrity
+
+Full-model startup reads the entire open file for SHA-256 on every admission.
+The receipt must contain matching string fields `sha256` and `admitted_sha256`,
+integer `bytes` and `mtime_ns`, and boolean `match` set to true. Duplicate keys
+are refused. Tierstream must open the same file by volume, file number and size.
+`--weight-verify always` also builds per-expert XXH64 values from the held
+primary and checks initial loads and deferred FILE reads, even on one disk.
+This adds a second pass over expert payloads. With N greater than zero,
+`--verify N` independently rehashes the full admitted file after the run
+and samples N units for cached-copy checks. A FILE-only unit has no cached
+copy to compare.
+
 ## Run and persistent worker
 
 This is an imported-state decode runner. Supply the admitted model, its

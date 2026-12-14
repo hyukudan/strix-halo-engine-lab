@@ -7,7 +7,11 @@
 
 #include "tierstream/ts.h"
 
+#include "strix/bp_codec.hpp"
+#include "strix/serve/json.hpp"
+
 #include <algorithm>
+#include <iomanip>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -27,22 +31,40 @@ void ts_check(ss_status s, const char* what) {
 
 // desc-v1 of the routed experts of layers [0, layers): one moe layer per decoder layer, parts gate / up / down at
 // their GGUF tensors (stride = bytes, so the library's arena stride is the engine's part size).
-std::string descriptor(const GgufExpertReader& r, const std::string& model, std::uint32_t layers) {
+std::string descriptor(const GgufExpertReader& r, const std::string& model, std::uint32_t layers, const weight::Source* verify) {
     const MoeShape& s = r.shape();
     const std::uint64_t bytes[3] = {s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
     const char* names[3] = {"gate", "up", "down"};
     const char* formats[3] = {"IQ2_XXS", "IQ2_XXS", "Q2_K"};
-    std::string path = model;
-    std::replace(path.begin(), path.end(), '\\', '/');
     std::ostringstream j;
-    j << R"({"schema":"tierstream/desc-v1","engine":"strix-ds41-replica","unit_align":256,"sources":[{"path":")" << path << R"(","align":4096}],"layers":[)";
+    j << R"({"schema":"tierstream/desc-v1","engine":"strix-ds41-replica","unit_align":256,"sources":[{"path":)"
+      << serve::Json(model).dump() << R"(,"align":4096}],"layers":[)";
+    std::vector<std::uint8_t> unit;
+    if (verify) unit.resize(static_cast<std::size_t>(bytes[0] + bytes[1] + bytes[2]));
     for (std::uint32_t l = 0; l < layers; ++l) {
         if (!r.has_layer(l)) throw std::runtime_error("ds41 tier site: the model has no routed experts at layer " + std::to_string(l));
         j << (l ? "," : "") << R"({"index":)" << l << R"(,"kind":"moe","n_units":)" << s.experts << R"(,"top_k":)" << s.top_k << R"(,"parts":[)";
         for (int p = 0; p < 3; ++p)
             j << (p ? "," : "") << R"({"name":")" << names[p] << R"(","format":")" << formats[p] << R"(","offset":)" << r.tensor_offset(l, p) << R"(,"stride":)"
               << bytes[p] << R"(,"bytes":)" << bytes[p] << "}";
-        j << "]}";
+        j << "]";
+        if (verify) {
+            // Tierstream checks XXH64 over the concatenated part payloads, excluding padding.
+            j << R"(,"hash":[)";
+            for (std::uint32_t e = 0; e < s.experts; ++e) {
+                std::size_t at = 0;
+                for (int p = 0; p < 3; ++p) {
+                    const auto offset = r.tensor_offset(l, p) + e * bytes[p];
+                    auto dst = std::as_writable_bytes(std::span(unit)).subspan(at, static_cast<std::size_t>(bytes[p]));
+                    if (auto status = verify->read({offset, bytes[p]}, dst); !status) throw std::runtime_error(status.detail);
+                    at += dst.size();
+                }
+                j << (e ? "," : "") << '"' << std::hex << std::setw(16) << std::setfill('0')
+                  << bp_codec::xxh64(unit.data(), unit.size()) << std::dec << '"';
+            }
+            j << "]";
+        }
+        j << "}";
     }
     j << "]}";
     return j.str();
@@ -85,7 +107,13 @@ struct TierSite::Impl {
         for (const std::uint32_t k : o.seed)
             if (k < keys) seed.push_back(ss_dg_unit{static_cast<std::int32_t>(k / E), static_cast<std::int32_t>(k % E)});
 
-        const std::string json = descriptor(r, o.model, L);
+        if (!o.source) {
+            if (auto status = weight::open_source(o.model, o.source); !status) throw std::runtime_error(status.detail);
+        }
+        const auto key = weight::source_file_key(*o.source);
+        if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
+        const ss_file_identity expected{key->device, key->file, o.source->size()};
+        const std::string json = descriptor(r, o.model, L, o.verify_hash ? o.source.get() : nullptr);
         ts_check(ts_desc_from_json(json.data(), json.size(), &desc), "descriptor");
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
@@ -159,7 +187,9 @@ struct TierSite::Impl {
 #endif
         so.forward_mode = TS_FORWARD_DEVICE_GATED;
         so.pin_planned = 0;
-        so.verify_hash = 0;
+        so.source_identity_n = 1;
+        so.source_identities = &expected;
+        so.verify_hash = o.verify_hash ? 1 : 0;
         so.dg_max_ids = o.max_rows * K;
         so.dg_prefetch_per_layer = o.prefetch_per_layer;
         so.dg_prefetch_per_token = o.prefetch_per_token;
@@ -194,7 +224,9 @@ struct TierSite::Impl {
             so.dg_wb_layer_bytes = p.layer_bytes;
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
+        (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_open(desc, &b, plan, &so, &c), "open");
+        (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_dg_get_device_view(c, &v), "device view");
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
         // the routed GEMVs derive the slot stride from the shape: the library's arena must match it exactly
@@ -384,6 +416,7 @@ void TierSite::end_token(std::uint32_t rows) {
     (void)rows;
     ts_check(ts_end(m.c), "token not accepted");
 #endif
+    (void)weight::source_mtime_ns(*m.o.source);
 }
 
 std::vector<TierLayer> TierSite::collect() {

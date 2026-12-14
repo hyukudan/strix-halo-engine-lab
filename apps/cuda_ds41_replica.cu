@@ -102,6 +102,7 @@
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/spec/selector/cohort_arms.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
 #include "cuda_ds41_session_draft.hpp"
@@ -257,37 +258,6 @@ std::vector<std::uint32_t> seed_order(const std::string& routes, const std::stri
     std::iota(idx.begin(), idx.end(), 0U);
     std::stable_sort(idx.begin(), idx.end(), [&](std::uint32_t a, std::uint32_t b) { return freq[a] > freq[b]; });
     return idx;
-}
-
-// The model receipt (one full SHA-256 of this file) must bind the file being
-// loaded (size, modification time) to the admitted hash of the pinned target; otherwise nothing is loaded.
-std::string json_field(const std::string& j, const std::string& key) {
-    const auto k = j.find("\"" + key + "\"");
-    if (k == std::string::npos) return {};
-    auto v = j.find(':', k);
-    if (v == std::string::npos) return {};
-    ++v;
-    while (v < j.size() && (j[v] == ' ' || j[v] == '"')) ++v;
-    auto e = v;
-    while (e < j.size() && j[e] != '"' && j[e] != ',' && j[e] != '\n' && j[e] != '}') ++e;
-    return j.substr(v, e - v);
-}
-void check_receipt(const std::string& model, const std::string& receipt) {
-    std::ifstream in(receipt);
-    if (!in) usage("cannot read --receipt");
-    const std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
-    std::uint64_t size = 0, mtime_ns = 0;
-#ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (!GetFileAttributesExA(model.c_str(), GetFileExInfoStandard, &fa)) usage("cannot stat the model file");
-    size = (std::uint64_t{fa.nFileSizeHigh} << 32U) | fa.nFileSizeLow;
-    const std::uint64_t ticks = (std::uint64_t{fa.ftLastWriteTime.dwHighDateTime} << 32U) | fa.ftLastWriteTime.dwLowDateTime;
-    mtime_ns = (ticks - 116444736000000000ULL) * 100ULL;
-#endif
-    const bool ok = json_field(j, "sha256") == pin.sha256_hex && json_field(j, "admitted_sha256") == pin.sha256_hex && json_field(j, "match") == "true" &&
-                    json_field(j, "bytes") == std::to_string(pin.bytes) && size == pin.bytes && json_field(j, "mtime_ns") == std::to_string(mtime_ns);
-    if (!ok) usage("the model receipt does not bind this file to the admitted SHA-256 (size / mtime / hash)");
 }
 
 constexpr std::uint32_t dspark_rows() { return strix::ds41::dspark::block_size + 1U; }  // t + 5 drafts
@@ -1326,10 +1296,13 @@ int main(int argc, char** argv) {
     prepare_request();
     if (!drafter_plain.empty())
         std::fprintf(stderr, "drafter: not loaded (%s); running the plain phases %s\n", drafter_sel.reason.c_str(), drafter_plain.c_str());
-    if (layers_arg == 40U) {
+    std::shared_ptr<const strix::weight::Source> admitted;
+    if (layers_arg == 40U || !receipt.empty()) {
         if (receipt.empty()) usage("the full model needs --receipt (admitted SHA-256 of this file)");
-        check_receipt(model, receipt);
-        o.weight_read.primary_sha256 = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex;
+        const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
+        try { admitted = strix::weight::admit_file(model, receipt, pin.bytes, pin.sha256_hex); }
+        catch (const std::exception& e) { usage(e.what()); }
+        o.weight_read.primary_sha256 = pin.sha256_hex;
     }
     std::ofstream js, tl;
     // a step's record (JSON line + timeline lines) is formatted and written while the next step runs (CudaStepIo::
@@ -1613,6 +1586,8 @@ int main(int argc, char** argv) {
             TierSiteOptions to;
             to.model = model;
             to.weight_read = o.weight_read;
+            to.source = admitted;
+            to.verify_hash = o.weight_read.weight_verify == "always";
             to.layers = L;
             to.slots = slots;
             to.spare_slots = spare_reserve;                       // slots - spare_slots experts start resident
@@ -3258,6 +3233,7 @@ int main(int argc, char** argv) {
             emit("{\"event\":\"drain\",\"ms\":" + std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()) + "}");
         }
         if (verify_n) {
+            if (admitted) strix::weight::verify_admitted_file(admitted);
             const std::uint32_t bad = tier->verify(verify_n, 12345);
             emit("{\"event\":\"verify\",\"checked\":" + std::to_string(verify_n) + ",\"mismatches\":" + std::to_string(bad) + "}");
             if (bad) ++failures;

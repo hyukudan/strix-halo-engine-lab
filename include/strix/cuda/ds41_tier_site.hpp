@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/weight/source.hpp"
+
 // deepseek41 CUDA MoE site of the streamed-expert replica on tierstream's device-gated decode mode (the one weight cache
 // of every engine; design notes). Per layer, in the step's (captured) graph:
 //
@@ -48,6 +50,8 @@ inline constexpr std::uint32_t kDiskQueueAuto = 0xFFFFFFFFu;
 
 struct TierSiteOptions {
     WeightReadOptions weight_read;
+    std::shared_ptr<const weight::Source> source;  // held, authenticated primary for a full model
+    bool verify_hash = false;  // verify every unit at load and on deferred FILE reads
     std::string model;                     // the GGUF the library reads the experts from
     std::uint32_t layers = 40;
     std::uint32_t slots = 0;               // persistent device slots, spares included

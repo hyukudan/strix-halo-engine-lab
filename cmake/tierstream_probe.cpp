@@ -12,6 +12,7 @@ static_assert(SS_DG_PROTOCOL == 1 && sizeof(ss_dg_device_view::absent_err) == si
 
 int main() {
 #ifdef STRIX_PROBE_DEVICE_GATED
+    static_assert(sizeof(ss_options::source_identities) == sizeof(ss_file_identity*));
     auto* volatile view = &ts_dg_get_device_view_sized;
     auto* volatile export_ids = &ts_dg_enqueue_export;
     auto* volatile pressure = &ss_test_dg_pressure;
