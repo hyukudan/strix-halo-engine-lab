@@ -58,11 +58,14 @@ this change.
 
 | switch | values | default | class | identity |
 |---|---|---|---|---|
-| `STRIX_QSA_ATTEND_KV_TILED` | `0`, `1` | `0` | EXACT schedule | unchanged |
+| `STRIX_QSA_ATTEND_KV_TILED` | `0`, `1` | `1` | EXACT schedule | unchanged |
 | `STRIX_PREFILL_QSA_KV_F16V` | `0`, `1` | `0` | FAST / TURBO candidate, outside READY | `qsa-kvf16v-v1` |
 
-`STRIX_QSA_ATTEND_KV_TILED=1` is off under the baseline, `STRIX_QPF2K_DEFAULTS=0` and GSQ
-checkpoints. When the image is not taken (memory), the batch runs the row attend: same bits.
+`STRIX_QSA_ATTEND_KV_TILED` is on by default (Qwen4 32K: same last-row logits and state hash
+`b3670cfe2ccf` as the row source); `=0` restores the row source. It is off under the baseline,
+`STRIX_QPF2K_DEFAULTS=0` and GSQ checkpoints. When the image is not taken (memory), the batch runs
+the row attend: same bits. Only an explicit `=1` records a decline on a form without the image
+loaders; the default runs that form's rows silently.
 
 `STRIX_PREFILL_QSA_KV_F16V=1` is the governed prefill option `qsa_kv_f16v`
 (`--prefill-disable qsa_kv_f16v`, config `prefill_disable = ["qsa_kv_f16v"]`, master

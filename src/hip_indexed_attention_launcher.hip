@@ -6679,18 +6679,26 @@ bool qsa_fast_kv_pair_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_FAST_KV_PAIR", false);
     return enabled;
 }
-// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED=1 reads
+// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED reads
 // a per-call block-tiled image of the batch's BF16 KV prefix (EXACT schedule: the staged tiles are the row source's;
-// default 0; off under the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED). The
-// governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads the image with FP16 V.
+// default ON (Qwen4 32K: same logits and state hash b3670cfe2ccf); =0 restores the row source; off under the baseline,
+// STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED; without the memory for the image the row
+// attend runs, same bits). The governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads
+// the image with FP16 V.
+bool qsa_attend_kv_tiled_explicit() {
+    static const bool set = strix::envcfg::lookup_unrecorded("STRIX_QSA_ATTEND_KV_TILED") != nullptr;
+    return set;
+}
 strix::attn_core::selected_flash_kv::Source qsa_attend_kv_source() {
-    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", false);
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", true);
     const bool tiled = requested && qpf2k::long_context_item_enabled("STRIX_QSA_ATTEND_KV_TILED");
     return strix::attn_core::selected_flash_kv::requested_source(tiled, prefill_option_enabled(PrefillOption::qsa_kv_f16v));
 }
 // A requested image that the launched attend form does not read: said once, so a run cannot pass for the image.
 void qsa_attend_kv_declined(strix::attn_core::selected_flash_kv::Source request, strix::attn_core::selected_flash_kv::AttendDecline why) {
     namespace kvs = strix::attn_core::selected_flash_kv;
+    // The code default (unset) is not a request: a form without the image loaders runs the rows without a decline.
+    if (request == kvs::Source::tiled_bf16 && !qsa_attend_kv_tiled_explicit()) return;
     static const bool noted = [=] {
         const bool f16v = request == kvs::Source::tiled_f16v;
         return strix::profile::record_decline({f16v ? "STRIX_PREFILL_QSA_KV_F16V" : "STRIX_QSA_ATTEND_KV_TILED", "1", "rows_bf16",
