@@ -750,6 +750,12 @@ commands above, replace `"${ORG[@]}"` with the same `"${DENSE_A8[@]}"` array.
 Regenerate the golden and use its new SHA. Keep the explicit T8192 flags on
 the dump only. The serving command can use `--http-batch 4` to admit up to
 four concurrent requests, subject to the available KV and workspace budget.
+The dump and the server may report different `qwen.prefill_identity` values: governed
+HTTP MTP keeps `hc_output_wmma`, `gdn_fp16_chunk` and the other
+[governed MTP prefill exclusions](#default-prompt-prefill) off, while the
+CLI dump keeps the prefill options it resolves. A native golden records the calibration
+and decode rows that replay recomputes, not the prompt prefill options, so replay is
+unaffected. Only YaRN goldens also pin the prompt prefill profile identity.
 
 ```bash
 DENSE_A8=(--unqualified-context --optimization-profile auto

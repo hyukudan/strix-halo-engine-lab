@@ -1,4 +1,5 @@
 #include "strix/session_executor_handoff.hpp"
+#include "strix/execution_buffers.hpp"
 
 #include <iostream>
 #include <set>
@@ -26,7 +27,7 @@ template <class Work> void rejects(Work&& work, const char* message) {
 // Registry whose variants carry `prefix` in their ids: two prefixes give two executions with the
 // same steps, IO and arena and different kernel bindings (arithmetic), i.e. siblings.
 strix::kernels::KernelRegistry make_registry(const strix::ModelContract& model,
-    const strix::ExecutionBindingRequest& request, const std::string& prefix) {
+    const strix::ExecutionBindingRequest& request, const std::string& prefix, const std::string& route_suffix = {}) {
     strix::kernels::KernelRegistry registry;
     std::set<std::string> added;
     for (const auto& step : strix::build_serial_decode_execution_plan(model).steps) {
@@ -36,7 +37,7 @@ strix::kernels::KernelRegistry make_registry(const strix::ModelContract& model,
         const auto key = std::to_string(static_cast<unsigned>(*family)) + "." + std::to_string(shape.auxiliary_size);
         if (!added.insert(key).second) continue;
         strix::kernels::KernelVariant variant;
-        variant.id = prefix + key;
+        variant.id = prefix + key + (step.op == strix::SerialOp::moe_route ? route_suffix : std::string());
         variant.family = *family;
         variant.phase = strix::kernels::ExecutionPhase::decode;
         variant.shape = shape;
@@ -81,6 +82,52 @@ int main() {
         "an execution is not its own sibling");
     rejects([&] { strix::validate_sibling_serial_executions(wide_arena, decode); },
         "a different arena layout is not a sibling");
+    {
+        // Issue #758: the decode request carries the default-on shared router gate slot and fused route status
+        // word (STRIX_ROUTER_SHARED_GATE, STRIX_MOE_ROUTE_VALIDATE_FUSED). A split prefill sibling copies that
+        // request, so the pair shares one arena; a sibling that drops either field sizes the route buffers
+        // differently and is refused before it could view the decode scratch.
+        auto routed_binding = binding_request;
+        routed_binding.parallel_moe_router = true;
+        const auto routed_registry_a = make_registry(model, routed_binding, "decode.", ".parallel");
+        const auto routed_registry_b = make_registry(model, routed_binding, "prefill.", ".parallel");
+        auto routed = buffer_request;
+        routed.parallel_moe_router = true;
+        routed.shared_router_gate = true;
+        routed.moe_route_validation = true;
+        const auto routed_plan = strix::build_serial_execution_buffer_plan(model, routed);
+        const auto top_k = static_cast<std::uint64_t>(model.num_experts_per_token);
+        expect(routed_plan.route_weight_bytes == top_k * sizeof(float) + sizeof(float) &&
+               routed_plan.route_index_bytes == ((top_k * sizeof(std::uint32_t) + 15U) & ~std::uint64_t{15U}) +
+                   sizeof(std::uint32_t),
+               "the default decode request reserves the gate slot and the route status word");
+        const auto routed_decode = strix::compile_serial_execution(model, routed_registry_a, routed_binding, routed, 256);
+        const auto routed_prefill = strix::compile_serial_execution(model, routed_registry_b, routed_binding, routed, 256);
+        strix::validate_sibling_serial_executions(routed_prefill, routed_decode);
+        strix::validate_sibling_serial_executions(routed_decode, routed_prefill);
+        strix::ExecutionMemoryBinding routed_scratch;
+        routed_scratch.execution_identity = routed_decode.execution_identity;
+        routed_scratch.arena_base = static_cast<std::uintptr_t>(0x70000000ULL);
+        routed_scratch.arena_bytes = routed_decode.arena.total_bytes;
+        routed_scratch.allocation_generation = 3;
+        const auto routed_view = strix::sibling_scratch_binding(routed_prefill, routed_decode, routed_scratch);
+        expect(routed_view.execution_identity == routed_prefill.execution_identity &&
+               routed_view.arena_base == routed_scratch.arena_base && routed_view.arena_bytes == routed_scratch.arena_bytes,
+               "a gate/validation sibling views the decode scratch");
+        for (const auto drop : {0, 1}) {
+            auto partial = routed;
+            (drop ? partial.moe_route_validation : partial.shared_router_gate) = false;
+            const auto diverged = strix::compile_serial_execution(model, routed_registry_b, routed_binding, partial, 256);
+            std::string reason;
+            try { strix::validate_sibling_serial_executions(diverged, routed_decode); }
+            catch (const std::invalid_argument& e) { reason = e.what(); }
+            expect(reason == "sibling serial executions differ in arena layout",
+                drop ? "a sibling without the route status word differs in arena layout"
+                     : "a sibling without the shared gate slot differs in arena layout");
+            rejects([&] { (void)strix::sibling_scratch_binding(diverged, routed_decode, routed_scratch); },
+                "a diverged sibling cannot view the decode scratch");
+        }
+    }
     auto extra_step = prefill;
     extra_step.execution.steps.pop_back();
     rejects([&] { strix::validate_sibling_serial_executions(extra_step, decode); },

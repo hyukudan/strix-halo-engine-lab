@@ -2859,9 +2859,11 @@ static int run_decode_entry(
             throw std::invalid_argument("prefill numerical profile may differ from the decode profile only in dense A8 "
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
+        // The sibling runs on the decode serial arena (sibling_scratch_binding), so it keeps every arena-shaping
+        // field of the decode request, the shared router gate slot and the route status word included. The route
+        // launcher admits each from the bound bytes and both keep the incumbent bits (the gate row runs the scalar
+        // gemv_tree body; the fused selector runs the same select and only adds the status word).
         auto prefill_buffer_request = buffer_request;
-        prefill_buffer_request.shared_router_gate = false;
-        prefill_buffer_request.moe_route_validation = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {
