@@ -164,4 +164,41 @@ struct RouteTableMessage {
     return {message.substr(0, cut), message.substr(cut + 1U)};
 }
 
+
+// The host path carries at most `max_bytes` (the communicator's staging buffers), so a table's host band ends there
+// and every larger message goes to the device exchange (rings 0: the engine's own rule from the size). The explicit
+// host mode and a calibration the host path wins at its largest size share this tail.
+[[nodiscard]] inline std::string host_capped_tail(std::size_t max_bytes) {
+    if (max_bytes == SIZE_MAX) return "inf:host";  // no finite bound to end the band at
+    return std::to_string(max_bytes) + ":host,inf:gpu";
+}
+
+// One point of a route calibration: the fastest candidate at `bytes` (the host path, or the device exchange on
+// `rings` rings).
+struct RoutePick {
+    std::size_t bytes = 0;
+    bool direct = true;
+    unsigned rings = 0;
+};
+// The table of a calibration, one band per point in increasing size and the last one open ended. The host path is
+// only measured up to its capacity, so a host band never reaches past `max_bytes`: when the host path wins the
+// largest point its band ends at the capacity (host_capped_tail), never at `inf`.
+[[nodiscard]] inline std::string calibrated_route_table(std::span<const RoutePick> picks, std::size_t max_bytes) {
+    if (picks.empty()) throw std::invalid_argument("route calibration: no measured point");
+    std::string table;
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        const auto& pick = picks[i];
+        const bool last = i + 1U == picks.size();
+        if (i != 0U && pick.bytes <= picks[i - 1U].bytes) throw std::invalid_argument("route calibration: sizes must increase");
+        if (!pick.direct && pick.bytes > max_bytes)
+            throw std::invalid_argument("route calibration: the host path was picked at " + std::to_string(pick.bytes) +
+                                        " B, above its capacity of " + std::to_string(max_bytes) + " B");
+        if (i != 0U) table += ',';
+        if (pick.direct) table += (last ? std::string("inf") : std::to_string(pick.bytes)) + ":gpu:" + std::to_string(pick.rings);
+        else if (last) table += host_capped_tail(max_bytes);
+        else table += std::to_string(pick.bytes) + ":host";
+    }
+    return table;
+}
+
 }  // namespace strix::dist::rules

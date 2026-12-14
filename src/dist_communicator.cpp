@@ -2758,7 +2758,7 @@ void Communicator::configure_routes() {
     if (mode == "gpu") { routes_ = {Route{SIZE_MAX, true, 0}}; return; }
     if (mode == "host") {
         if (!host_allowed) throw std::invalid_argument("STRIX_DIST_ROUTE=host: the transport is only a control channel here");
-        routes_ = {Route{max_bytes_, false, 0}, Route{SIZE_MAX, true, 0}};
+        routes_ = parse_routes(rules::host_capped_tail(max_bytes_));
         return;
     }
     // auto_loaded (opt-in): the same measurement as auto, taken in the regime the routes are used in. A memory-read
@@ -2844,7 +2844,7 @@ void Communicator::configure_routes() {
     struct Candidate { bool direct; unsigned rings; };
     std::vector<Candidate> candidates;
     for (unsigned r = 1; r <= direct_->rings(); ++r) candidates.push_back({true, r});
-    std::ostringstream table;
+    std::vector<rules::RoutePick> picks;
     std::uint32_t round = 0;
     for (std::size_t i = 0; i < grid.size(); ++i) {
         const auto g = grid[i];
@@ -2881,10 +2881,10 @@ void Communicator::configure_routes() {
             const double p50 = t[t.size() / 2U];
             if (p50 < best) { best = p50; pick = c; }
         }
-        table << (i + 1U == grid.size() ? std::string("inf") : std::to_string(g)) << ':' << (pick.direct ? "gpu" : "host");
-        if (pick.direct) table << ':' << pick.rings;
-        if (i + 1U < grid.size()) table << ',';
+        picks.push_back({g, pick.direct, pick.rings});
     }
+    // A host band ends at the host capacity (the validation below): the builder never emits `inf:host` above it.
+    const std::string table = rules::calibrated_route_table(picks, max_bytes_);
     check(hipStreamSynchronize(s), "route calibration");
     (void)hipFree(local);
     (void)hipFree(remote);
@@ -2892,7 +2892,7 @@ void Communicator::configure_routes() {
     // The lower endpoint's table, as a fixed-size message (both endpoints send the same size).
     std::vector<std::byte> out(1024), in(1024);
     // A plain `auto` calibration sends its table alone (the incumbent bytes); a loaded one states its mode and regime.
-    const auto mine = rules::route_table_message(calibration, table.str());
+    const auto mine = rules::route_table_message(calibration, table);
     if (mine.size() >= out.size()) throw std::logic_error("route table too long");
     std::memcpy(out.data(), mine.data(), mine.size());
     transport_->exchange(out, in);
@@ -2901,7 +2901,7 @@ void Communicator::configure_routes() {
     if (peer.mode != calibration)
         throw std::runtime_error("dist routes: the ranks calibrated differently (this rank: " + calibration + "; peer: " + peer.mode +
                                  "): STRIX_DIST_ROUTE and STRIX_DIST_ROUTE_LOAD must match on both ranks");
-    routes_ = parse_routes(group_.link_rank() == 0U ? table.str() : peer.table);
+    routes_ = parse_routes(group_.link_rank() == 0U ? table : peer.table);
     for (const auto& r : routes_)
         if (!r.direct && r.up_to > max_bytes_) throw std::runtime_error("route table sends " + std::to_string(r.up_to) + " B over the host path (max " +
                                                                          std::to_string(max_bytes_) + ")");

@@ -304,7 +304,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_USB4_FAST_CABLE_FIRST` | 1 | See "Order and plan". `0`: rank 0's stream index order. |
 | `STRIX_DIST_USB4_CALIBRATE` | per-cable weights | `joint`: see "Per-cable capacity". |
 | `STRIX_DIST_USB4_CABLE_CEILING` | 0 (none) | `N` per mille of the cable's link rate. |
-| `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. |
+| `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. A calibrated host band ends at the host capacity: when the host path wins the largest grid size the table ends in `<capacity>:host,inf:gpu`, as `STRIX_DIST_ROUTE=host` does. |
 | `STRIX_DIST_GPU_WEIGHTED` | 1 mixed, 0 all-Direct | `1` weights each ring by its link rate. Explicit `0` forces equal parts and disables cable shares. |
 | `STRIX_DIST_GPU_SPREAD_CABLES` | 0 | `1` spreads the ring order across controllers and cables before applying the stream limit. |
 | `STRIX_DIST_GPU_CABLE_SHARES` | 0 | `1` divides each cable's weight among its active rings. Enables weighting unless explicitly disabled. |
