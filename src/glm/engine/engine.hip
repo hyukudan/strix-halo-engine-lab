@@ -511,6 +511,13 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
                 std::string(::strix::levers::raw("STRIX_GLM_LOAD_TEST")) == "1";
     if (opt.world == 2 && comm == nullptr && !load_test && !opt.external_exchange)
         throw std::invalid_argument("world 2 needs a communicator (or Options::external_exchange + set_exchange)");
+    // The BF16 prefill wire exists only inside the sequence-parallel exchange: a process that can never install it
+    // refuses the switch instead of running FP32 under a BF16 receipt (rank_defaults::prefill_seqpar_decline is the
+    // resolver's form of the same rule; a single prefill path without the pipeline declines per install, logged).
+    if (prefill_wire_bf16() && !load_test && (!(pf_seqpar || pf_seqpar_auto_eligible) || opt.max_rows < 2))
+        throw std::invalid_argument(std::string("STRIX_GLM_PF_WIRE_BF16=1 needs the TP2 sequence-parallel prefill exchange (") +
+            (opt.max_rows < 2 ? "max_rows < 2" : opt.world != 2 ? "requires TP2" : opt.external_exchange ? "external exchange" :
+             kv_shard || kv_shard_auto ? "kv-shard policy" : c == nullptr ? "no TP2 communicator" : "STRIX_GLM_PF_SEQPAR=0") + ")");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
     if (const char* env = ::strix::levers::raw("STRIX_GLM_IDENTITY")) {
         const std::string mode(env);
@@ -1603,8 +1610,9 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
     if (pf_seqpar_auto_eligible) {
         pf_seqpar = p.supports_pipeline() && opt.max_rows >= 2;
         if (!pf_seqpar)
-            std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
-                         !p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2");
+            std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path%s\n",
+                         !p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2",
+                         prefill_wire_bf16() ? " (prefill wire fp32 on this path)" : "");
     }
     const auto need = prefill_install_bytes(p.needs_prepared_shared());
     if (need != 0) {
@@ -1629,7 +1637,8 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
         Lib::admit(xfer::SeqparExchange::workspace_bytes(opt.max_rows), p.admission_margin(), "prefill seqpar channel");
         xch->complete(stream);
         hip_ok(hipStreamSynchronize(stream), "seqpar install");
-        seqpar_xch = std::make_unique<xfer::SeqparExchange>(comm->transport(), opt.rank, opt.max_rows, stream, pf_streams);
+        seqpar_xch = std::make_unique<xfer::SeqparExchange>(comm->transport(), opt.rank, opt.max_rows, stream, pf_streams,
+                                                            opt.prefill_wire_qualification);
         std::fprintf(stderr, "glm prefill seqpar: on even chunks=owner-mhc-norm odd/singleton=legacy pipeline=%u\n",
                      opt.pf_pipeline);
     }

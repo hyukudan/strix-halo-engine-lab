@@ -430,6 +430,9 @@ struct Options {
     // The tier admits the FAST sharded KV layout (rank_defaults::Effective::kv_shard_fast: --profile fast or turbo,
     // baseline off). false: STRIX_GLM_KV_SHARD=1 is refused and `auto` admits only the replicated layouts.
     bool kv_shard_fast = false;
+    // Qualification of the BF16 prefill wire as the resolver derived it (rank_defaults::Effective::
+    // wire_bf16_qualification); printed by the sequence-parallel exchange when it runs the wire.
+    std::string prefill_wire_qualification = "unresolved";
     bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).

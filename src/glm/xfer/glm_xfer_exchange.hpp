@@ -19,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace strix::glm::xfer {
 
@@ -27,7 +28,7 @@ namespace strix::glm::xfer {
 class SeqparExchange {
 public:
     SeqparExchange(dist::Transport& transport, unsigned rank, unsigned max_rows, hipStream_t stream,
-                   unsigned compute_streams = 2);
+                   unsigned compute_streams = 2, const std::string& qualification = "unresolved");
     ~SeqparExchange();
     static std::size_t workspace_bytes(unsigned max_rows);
     void materialize_last(float* residual, unsigned rows);
