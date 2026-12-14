@@ -26,10 +26,11 @@ for the library side.
 Use an x64 MSVC developer PowerShell with CMake (3.24 or newer), Ninja, and
 a CUDA toolkit supporting architecture 120. Build tierstream's CUDA static
 library first, using a compatible toolchain.
-This replica is built and tested against tierstream `main` at commit
-`4c823b4` (#14); the three-tier placement, whole-device budgets and file-read
-queue use its device-gated file tier and budget planner. The schedule and
-budget CPU tests link its CPU library (`build-cpu`) when that build exists.
+The replica uses tierstream's device-gated file tier and budget planner.
+The schedule and budget tests use the same archive as the replica.
+Configuration checks ABI 1,
+`SS_MFILE`, linked symbols and native option sizes. Set `STRIX_TIERSTREAM_LIBRARY`
+for an out-of-tree archive. Changing the tree or backend clears a stale override.
 
 From the repository root, with a tierstream checkout at the relative
 placeholder `TIERSTREAM`:
