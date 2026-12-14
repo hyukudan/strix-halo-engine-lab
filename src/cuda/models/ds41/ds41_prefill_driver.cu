@@ -1462,6 +1462,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     const auto& c = m.cfg;
     require(o.first_layer < o.end_layer && o.end_layer <= c.num_hidden_layers, "layer range [first, end)");
     require(o.decode_rows >= 1U && o.decode_rows <= 8U && o.decode_bucket > 0U, "decode rows 1..8, decode bucket > 0");
+    require(!o.share_step_storage || (o.decode_only && !o.expert_tp && !o.pass_rows),
+            "shared step storage needs serialized decode-only steps");
     require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= 128U && !o.expert_tp &&
             !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows");
     require(o.window_rows >= 1U && o.window_rows <= at::kMaxCallRows, "window rows 1..64");
@@ -1483,7 +1485,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
 
     // dense weights of the range (tensor-core forms), embedding and head
     const std::size_t dense0 = device_buffer_bytes();
-    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st);
+    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage);
     m.attn_w.assign(c.num_hidden_layers, {});
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -1594,7 +1596,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
                                o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
     const auto decode_alloc = at::decode_allocations(da);
-    m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
+    if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));
     m.moe_ws.resize(decode_alloc.bytes("moe_ws"));
     if (o.prompt_rows) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
@@ -1915,9 +1917,18 @@ bool CudaPrefill::set_fast_attention(bool on) {
     return want;
 }
 double CudaPrefill::load_seconds() const noexcept { return impl_->load_seconds; }
-std::size_t CudaPrefill::device_bytes() const noexcept {
+CudaPrefill::StepInventory CudaPrefill::step_inventory() const noexcept {
     const auto& m = *impl_;
-    return m.dense_bytes + m.buffer_bytes + m.state_bytes + m.batch_bytes + (m.streamer ? m.streamer->device_bytes() : m.experts->device_bytes());
+    const auto core = m.core->buffers().working_bytes;
+    const auto sweep = m.sweep ? m.sweep->device_bytes() : 0U;
+    const auto decode = m.dec ? m.dec->pos.size() * sizeof(std::uint64_t) + m.dec->kvrows.size() * sizeof(float) +
+        m.dec->router_counters.size() * sizeof(std::uint32_t) + m.dec->sec_dev.size() : 0U;
+    return {m.dense_bytes - core, core, m.state_bytes, m.buffer_bytes - sweep + decode, sweep, m.batch_bytes,
+            m.streamer ? m.streamer->device_bytes() : m.experts->device_bytes()};
+}
+
+std::size_t CudaPrefill::device_bytes() const noexcept {
+    return step_inventory().total();
 }
 std::shared_ptr<attn::ExportCapture> CudaPrefill::export_capture() const noexcept { return impl_->export_capture; }
 
@@ -3846,7 +3857,7 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
 }
 }  // namespace
 
-void CudaPrefill::reserve_decode_buffers() {
+void CudaPrefill::reserve_decode_buffers(bool sections) {
     auto& m = *impl_;
     require(m.o.pass_rows == 0U, "decode buffers need pass_rows 0");
     if (!m.dec) m.dec = std::make_unique<Impl::Decode>(m.decode_alloc_options);
@@ -3858,6 +3869,7 @@ void CudaPrefill::reserve_decode_buffers() {
     }
     const auto engram_bytes = m.cfg.engram_layer_ids.size() * std::size_t{m.o.step_capacity()} * m.g.engram_cols * 264U;
     if (!d.engram.size() && engram_bytes) d.engram.resize(engram_bytes);
+    if (!sections) return;
     if (!d.sec_dev.size()) d.sec_dev.resize(a.bytes("sec_dev"));
     if (!d.sec_host.size()) d.sec_host.resize(a.bytes("sec_dev"), true);
 }
@@ -3968,6 +3980,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     cudaStream_t st = m.st;
     auto& core = *m.core;
     auto& b = core.buffers();
+    float* const raw = b.shared_storage ? b.logits.get() : m.raw.get();
     CudaStepResult result;
     result.position = P;
     result.rows = R;
@@ -4178,8 +4191,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.x = b.xa.view();
             v.x.rows = R;
             v.out = b.qkv.get();
-            v.split_scratch = b.split_scratch.get();
-            v.split_scratch_floats = b.split_scratch.size();
+            v.split_scratch = b.split_storage().get();
+            v.split_scratch_floats = b.split_storage().size();
             if (o.decode_qakv_s1) v.split = 1U;
             v.pdl = o.decode_pdl;
             enqueue_q8_0_a8(v, st);
@@ -4233,8 +4246,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             qb.x = b.qa.view();
             qb.x.rows = R;
             qb.out = b.q.get();
-            qb.split_scratch = b.split_scratch.get();
-            qb.split_scratch_floats = b.split_scratch.size();
+            qb.split_scratch = b.split_storage().get();
+            qb.split_scratch_floats = b.split_storage().size();
             qb.pdl = o.decode_pdl;
             enqueue_q8_0_a8(qb, st);
         }
@@ -4258,8 +4271,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             a.width = g.q_out / g.o_groups;
             a.x = oa;
             a.out = b.o_low.get();
-            a.split_scratch = b.split_scratch.get();
-            a.split_scratch_floats = b.split_scratch.size();
+            a.split_scratch = b.split_storage().get();
+            a.split_scratch_floats = b.split_storage().size();
             a.pdl = o.decode_pdl;
             enqueue_q8_0_a8(a, st);
             auto la = b.la.view();
@@ -4281,8 +4294,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                     v.hc_out = b.stream.get();
                     v.hc_hidden = H;
                 }
-                v.split_scratch = b.split_scratch.get();
-                v.split_scratch_floats = b.split_scratch.size();
+                v.split_scratch = b.split_storage().get();
+                v.split_scratch_floats = b.split_storage().size();
                 v.pdl = o.decode_pdl;
             enqueue_q8_0_a8(v, st);
             }
@@ -4406,7 +4419,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.ids = b.route_ids.get();
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();
-            v.raw = m.raw.get();
+            v.raw = raw;
             v.y = b.y.get();
             v.workspace = m.moe_ws.get();
             v.capacity = o.step_capacity();
@@ -4425,7 +4438,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             site.ids = b.route_ids.get();
             site.weights = b.route_w.get();
             site.shared = b.shared.get();
-            site.raw = m.raw.get();
+            site.workspace = {m.moe_ws.get(), m.moe_ws.size()};
+            site.raw = raw;
             site.y = b.y.get();
             if (shared_fork) site.shared_join = D.shared_join[layer]->e;
             else site.shared_expert = shared_expert;
@@ -4507,7 +4521,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.ids = b.route_ids.get();
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();
-            v.raw = m.raw.get();
+            v.raw = raw;
             v.raw1 = o.expert_tp ? m.raw1.get() : nullptr;  // ds41-expert-tp2-i1152-v1 sum order (decode steps)
             v.y = b.y.get();
             v.workspace = m.moe_ws.get();

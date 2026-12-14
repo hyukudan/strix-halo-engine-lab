@@ -61,6 +61,14 @@ struct LayerCoreBuffers {
     A8Buffer xa, qa, oa, la;
     DeviceBuffer<ArgmaxCandidate> candidates;
     DeviceBuffer<float> logits;
+    // In a serialized step, split K completes before the routed site, which
+    // completes before head. None of the three spans cross a step boundary.
+    void reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share);
+    [[nodiscard]] DeviceBuffer<float>& split_storage() noexcept {
+        return shared_storage ? logits : split_scratch;
+    }
+    bool shared_storage = false;
+    std::size_t working_bytes = 0;
     std::uint32_t kv_offset = 0, qkv_stride = 0;  // the kv rows inside qkv: qkv + kv_offset, row stride qkv_stride
 };
 
@@ -71,7 +79,7 @@ class LayerCore {
 public:
     // Loads the core tensors of layers [first, end), plus the embedding when embed and the head when head.
     LayerCore(TensorFile& file, std::uint32_t first, std::uint32_t end, bool embed, bool head, std::uint32_t max_rows,
-              cudaStream_t stream);
+              cudaStream_t stream, bool share_step_storage = false);
     [[nodiscard]] const LayerCoreGeometry& geometry() const noexcept { return g_; }
     [[nodiscard]] LayerCoreBuffers& buffers() noexcept { return b_; }
     [[nodiscard]] const LayerCoreWeights& weights(std::uint32_t layer) const { return *layers_.at(layer - first_); }

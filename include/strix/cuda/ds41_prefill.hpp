@@ -176,6 +176,7 @@ struct CudaPrefillOptions {
 
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
     // Separate admission from verify. Both use the same physical step buffers and attention state.
+    bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
     std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
@@ -327,6 +328,7 @@ struct CudaMoeSite {
     const std::uint32_t* ids = nullptr;  // [rows][top_k] router order
     const float* weights = nullptr;      // [rows][top_k]
     float* shared = nullptr;           // [rows][hidden]: written by shared_expert(stream)
+    std::span<std::uint8_t> workspace;  // borrowed for this site only, stable across graph replays
     float* raw = nullptr;              // [rows * top_k][hidden] scratch for the raw expert vectors
     float* y = nullptr;                // [rows][hidden]: the site's output, y = (shared + low) + high
     std::function<void(cudaStream_t)> shared_expert;  // enqueues the shared expert into `shared`
@@ -489,7 +491,14 @@ public:
     // be known); step() / decode_residency() refuse such objects.
     void import_state(const deepseek41::AttentionState& state);
     void clear_decode_graphs() noexcept;  // drain before freeing external capture destinations
-    void reserve_decode_buffers();  // fixed ABI and boundary staging, before external arena planning
+    void reserve_decode_buffers(bool sections = true);
+    struct StepInventory {
+        std::size_t weights, core, attention, driver, sweep, batch, experts;
+        [[nodiscard]] std::size_t total() const noexcept {
+            return weights + core + attention + driver + sweep + batch + experts;
+        }
+    };
+    [[nodiscard]] StepInventory step_inventory() const noexcept;
     // A fresh sequence at position 0 without a prefill: every cache, carry and selection zeroed, no tokens; the next
     // step's rows start at position 0 (a pipeline FRONT that feeds the prompt as decode rows, as the pair's decode does).
     void reset_sequence();

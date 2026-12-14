@@ -64,7 +64,6 @@ struct TierSite::Impl {
     std::vector<cudaEvent_t> ev_fork, ev_join;
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
-    DeviceBuffer<std::uint8_t> workspace;
     std::vector<ss_dg_unit> seed;  // the seed keys as (gated, unit), read by ts_open
     ss_dg_stats before{};
     TierTokenStats last{};
@@ -137,7 +136,7 @@ struct TierSite::Impl {
         b.margin_fraction = 0;
         b.tier_mode = TS_TIER_MODE_EXCLUSIVE;
         b.dynamic_slots_per_layer = 2;  // the plan's billing only: dg_spare_slots sets the arena's D
-        b.ring_slots = 2U * o.max_rows * K + 1U;
+        b.ring_slots = static_cast<std::uint32_t>(TierSite::bank_slots(o.max_rows, K));
         b.host_spare_units = o.host_spares;  // (+ the inclusive share: the replica adds it)
         ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan), "plan");
         ss_options so;
@@ -194,6 +193,7 @@ struct TierSite::Impl {
             so.dg_wb_layer_bytes = p.layer_bytes;
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
+        so.budget = o.ledger;
         ts_check(ts_open(desc, &b, plan, &so, &c), "open");
         ts_check(ts_dg_get_device_view(c, &v), "device view");
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
@@ -220,7 +220,6 @@ struct TierSite::Impl {
         d_pred.zero();
         d_scores.resize(std::size_t{o.max_rows} * s.experts);
         d_pred_w.resize(kMaxPred);
-        workspace.resize(moe_layer_workspace_bytes(o.max_rows, s));
         ts_check(ts_stats_dg(c, &before), "stats");
     }
     ~Impl() {
@@ -239,13 +238,14 @@ TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& option
 
 TierSite::~TierSite() = default;
 
-void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
+void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry) {
     auto& m = *impl_;
     if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     const auto& s = m.s;
+    if (workspace.size() < moe_layer_workspace_bytes(m.o.max_rows, s)) throw std::invalid_argument("tier site MoE scratch");
     const int g = static_cast<int>(l);
     if (l == 0U) ts_check(ts_dg_enqueue_begin(m.c, st), "enqueue begin");
     int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
@@ -266,7 +266,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     // every routed slot is in the library's arena now: the all-resident MoE with id -> slot routes, guarded like
     // ts_dg_slot (abort -> the zeroed guard slot; an entry < 0 -> the view's absent_err + guard), so a refused or
     // unauthorized step never reads a live slot; ts_end then fails the token.
-    const MoeLayerScratch scratch = moe_layer_workspace_views(m.workspace.get(), m.o.max_rows, s);
+    const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), m.o.max_rows, s);
     ExpertWeights w;
     w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
     w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
@@ -657,6 +657,10 @@ std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
 
 std::uint32_t TierSite::device_experts() const noexcept { return impl_->residents; }
 
+std::uint64_t TierSite::predictor_bytes() const noexcept {
+    const auto& m = *impl_;
+    return m.d_pred.size() * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
+}
 std::uint64_t TierSite::device_bytes() const noexcept { return std::uint64_t{impl_->v.slots} * impl_->s.expert_bytes(); }
 
 std::uint64_t TierSite::host_bytes() const noexcept { return impl_->before.blocks * impl_->s.expert_bytes(); }

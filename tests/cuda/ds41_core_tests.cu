@@ -3,6 +3,7 @@
 
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_layer_core.hpp"
 
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_layer.hpp"
@@ -525,6 +526,48 @@ void test_embed_engram(cudaStream_t s) {
     expect_bits("engram injection", got_s.data(), want.data(), want.size());
 }
 
+void test_step_storage(cudaStream_t s) {
+    c::LayerCoreGeometry g{};
+    g.hidden = 5120;
+    g.q_lora = 1280;
+    g.q_out = 32768;
+    g.head_dim = 512;
+    g.o_groups = 8;
+    g.o_lora = 1024;
+    g.inter = 2304;
+    g.top_k = 6;
+    g.vocab = 129280;
+    c::LayerCoreBuffers b;
+    b.rows = 128;
+    b.reserve_step_storage(g, true, true);
+    const auto split = c::q8_0_a8_split_scratch_floats(g.q_lora + g.head_dim, b.rows, 2U);
+    const auto raw = std::size_t{b.rows} * g.hidden * g.top_k;
+    const auto head = std::size_t{b.rows} * g.vocab;
+    if (b.split_storage().get() != b.logits.get() || b.split_scratch.size() ||
+        b.logits.size() != std::max({split, raw, head})) throw std::runtime_error("shared step layout");
+    c::DeviceBuffer<std::uint8_t> witness(3);
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    STRIX_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    auto consume = [&](float* ptr, std::size_t count, int value, unsigned i) {
+        STRIX_CUDA_CHECK(cudaMemsetAsync(ptr, value, count * sizeof(float), s));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(witness.get() + i, ptr + count - 1, 1, cudaMemcpyDeviceToDevice, s));
+    };
+    consume(b.split_storage().get(), split, 0x11, 0);
+    consume(b.logits.get(), raw, 0x22, 1);
+    consume(b.logits.get(), head, 0x33, 2);
+    STRIX_CUDA_CHECK(cudaStreamEndCapture(s, &graph));
+    STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    for (int i = 0; i < 2; ++i) STRIX_CUDA_CHECK(cudaGraphLaunch(exec, s));
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(s));
+    STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (witness.download() != std::vector<std::uint8_t>{0x11, 0x22, 0x33}) throw std::runtime_error("step reuse");
+    b.reserve_step_storage(g, false, true);
+    if (b.shared_storage || b.logits.size() || b.split_storage().size() < split) throw std::runtime_error("headless step layout");
+    std::puts("ok   step scratch reuse and graph replay");
+}
+
 void test_argmax(cudaStream_t s) {
     const std::uint32_t vocab = 129280, rows = 3;
     auto logits = random_floats(std::size_t{rows} * vocab, 3.0F);
@@ -566,6 +609,7 @@ int main() try {
     test_router(stream.get());
     test_shared_expert(stream.get());
     test_embed_engram(stream.get());
+    test_step_storage(stream.get());
     test_argmax(stream.get());
     if (failures) {
         std::printf("%d check(s) FAILED\n", failures);

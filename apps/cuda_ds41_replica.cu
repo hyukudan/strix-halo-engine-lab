@@ -1392,6 +1392,7 @@ int main(int argc, char** argv) {
         o.tiers.assign(40, ExpertTier::file);
         o.slots = 0;  // no expert bytes of its own (and no background expert loader): the MoE sites are TierSite's
         o.decode_rows = 8;
+        o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = true;
         o.timing = timing;
@@ -1455,7 +1456,6 @@ int main(int argc, char** argv) {
         auto shape = reader->shape();
         if (shape.top_k == 0) shape.top_k = 6;
         DeviceBuffer<float> hidden_dev, hidden_raw;
-        if (load_drafter || o.stream_hashes) hidden_dev.resize(std::size_t{o.step_capacity()} * 3U * shape.hidden);
         // the drafter on another GPU: the step's capture writes the rows straight into portable mapped pinned memory
         // (stores from the kernel, no copy engine: a D2H copy would queue behind the stream cache's writebacks) and the
         // drafter's GPU reads them from there
@@ -1468,13 +1468,14 @@ int main(int argc, char** argv) {
         if ((load_drafter && ddev != target_device) || (force_mapped && (load_drafter || o.stream_hashes)))
             STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{o.step_capacity()} * 3U * shape.hidden * sizeof(float),
                                            cudaHostAllocPortable | cudaHostAllocMapped));
+        if (!hidden_map.p && (load_drafter || o.stream_hashes)) hidden_dev.resize(std::size_t{o.step_capacity()} * 3U * shape.hidden);
         float* const hidden_cap = hidden_map.p ? hidden_map.p : hidden_dev.get();  // the speculative phases' capture
         if (o.stream_hashes) hidden_raw.resize(std::size_t{8} * 3U * 4U * shape.hidden);
         struct DecodeGraphReset {
             CudaPrefill& p;
             ~DecodeGraphReset() { p.clear_decode_graphs(); }
         };
-        if (arena_auto || meter) p.reserve_decode_buffers();  // (budgets: the fixed decode buffers land before the measurement)
+        p.reserve_decode_buffers(false);  // all steps use the complete target, never a sections_cut
         if (meter) {  // hidden rows, decode ABI / boundary buffers, router counters, Engram rows
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             meter->stage("workspaces");
@@ -1510,9 +1511,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
-        const std::uint64_t bank_reserve = (2ULL * shape.top_k * max_rows + 1U) * shape.expert_bytes();
-        const std::uint64_t site_reserve = 4ULL * (L + 1U) + 4ULL * L * 64U +
-            4ULL * max_rows * E + 4ULL * 64U + moe_layer_workspace_bytes(max_rows, shape);
+        const std::uint64_t bank_reserve = TierSite::bank_slots(max_rows, shape.top_k) * shape.expert_bytes();
+        // Predictor runs concurrently. Route scratch already landed in the step owner.
+        const std::uint64_t site_reserve = 4ULL * (L * 64U + max_rows * E + 64U);
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto) {
             std::size_t free_b = 0, total_b = 0;
@@ -1587,8 +1588,7 @@ int main(int argc, char** argv) {
             }
             const double need_dev = arena_auto ? double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve +
                 site_reserve + graph_reserve + headroom_bytes + capture_reserve) / 1073741824.0 :
-                ((static_cast<double>(slots) + 2.0 * shape.top_k * max_rows) * static_cast<double>(shape.expert_bytes()) +
-                 static_cast<double>(capture_reserve)) / 1073741824.0 + 1.5;
+                double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve + capture_reserve) / 1073741824.0 + 1.5;
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
@@ -1612,11 +1612,17 @@ int main(int argc, char** argv) {
             if (have_host < need_host) throw std::runtime_error("not enough available host memory for the pinned tier");
             if (pinned_peak > max_pinned_gib) throw std::runtime_error("the pinned peak exceeds --max-pinned-gib");
         }
+        // Separate uncapped accounting from the sampled, capped budget. The
+        // library bills its live arena, table and controls and releases them on close.
+        ss_budget_ledger* ledger = nullptr;
+        strix::ds41::rtx::budget_check(ss_budget_ledger_create(0, 0, &ledger));
+        std::unique_ptr<ss_budget_ledger, decltype(&ss_budget_ledger_free)> tier_ledger(ledger, ss_budget_ledger_free);
         std::unique_ptr<TierSite> tier;
         bool tier_test_hooks = false;
         const std::uint64_t commit_before_tiers = meter ? replica_budget::host_mem().commit : 0U;
         {
             TierSiteOptions to;
+            to.ledger = tier_ledger.get();
             to.model = model;
             to.weight_read = o.weight_read;
             to.layers = L;
@@ -1682,6 +1688,29 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string("budget: ") + ss_last_error());
             budget_ledger.reset(l);
         }
+        ss_budget_stats charges{};
+        charges.struct_size = sizeof(charges);
+        strix::ds41::rtx::budget_check(ss_budget_ledger_stats(tier_ledger.get(), &charges));
+        const auto library = charges.kind[SS_BUDGET_DEVICE].current;
+        const auto inv = p.step_inventory();
+        const auto hidden_bytes = (hidden_dev.size() + hidden_raw.size()) * sizeof(float);
+        const auto draft_bytes = drafter ? drafter->device_bytes() : 0U;
+        const auto persistent = std::uint64_t{slots} * shape.expert_bytes();
+        if (library < tier->device_bytes() || tier->device_bytes() != persistent + bank_reserve ||
+            tier->predictor_bytes() != site_reserve)
+            throw std::runtime_error("replica device inventory differs from the admitted arena or predictor");
+        const auto target_bytes = inv.total() + hidden_bytes + library + tier->predictor_bytes() +
+            (ddev == target_device ? draft_bytes : 0U);
+        std::ostringstream inventory;
+        inventory << "{\"weights\":" << inv.weights << ",\"layer_scratch\":" << inv.core
+                  << ",\"attention\":" << inv.attention << ",\"driver\":" << inv.driver
+                  << ",\"sweep\":" << inv.sweep << ",\"batch\":" << inv.batch << ",\"provider\":" << inv.experts
+                  << ",\"hidden\":" << hidden_bytes << ",\"predictor\":" << tier->predictor_bytes()
+                  << ",\"resident\":" << persistent - spare_reserve * shape.expert_bytes()
+                  << ",\"spares\":" << spare_reserve * shape.expert_bytes()
+                  << ",\"banks_and_guard\":" << bank_reserve << ",\"tier_controls\":" << library - tier->device_bytes()
+                  << ",\"drafter\":" << draft_bytes << ",\"draft_device\":" << ddev
+                  << ",\"target_device\":" << target_device << ",\"target_total\":" << target_bytes << "}";
         bool pinned_in_commit = true;
         std::string budget_load_detail;    // the load event's breakdown (declared + measured)
         if (meter) {
@@ -1691,19 +1720,12 @@ int main(int argc, char** argv) {
             const std::uint64_t tier_pinned = tier->host_bytes();
             const std::uint64_t seen = hm.commit != replica_budget::kNone && hm.commit > commit_before_tiers ? hm.commit - commit_before_tiers : 0U;
             pinned_in_commit = static_cast<double>(seen) >= 0.9 * static_cast<double>(tier_pinned);
-            const std::string d = p.describe();
-            const auto gb = [&](const char* key) -> std::uint64_t {  // describe()'s GB (1e9) figures, as bytes
-                const std::string k = std::string("\"") + key + "\":";
-                const auto at = d.find(k);
-                if (at == std::string::npos) return 0U;
-                try { return static_cast<std::uint64_t>(std::stod(d.substr(at + k.size())) * 1e9); } catch (const std::exception&) { return 0U; }
-            };
             std::ostringstream os;
             os << ",\"measured_device\":{";
             for (std::size_t i = 0; i < meter->stages().size(); ++i)
                 os << (i ? "," : "") << rs::json_str(meter->stages()[i].first) << ":" << meter->stages()[i].second;
-            os << "},\"declared_device\":{\"dense\":" << gb("dense_gb") << ",\"attention_state\":" << gb("state_gb") << ",\"prefill_buffers\":" << gb("buffers_gb")
-               << ",\"batch\":" << gb("batch_gb") << ",\"drafter\":" << (drafter ? drafter->device_bytes() : 0U)
+            os << "},\"declared_device\":{\"dense\":" << (inv.weights + inv.core) << ",\"attention_state\":" << inv.attention << ",\"prefill_buffers\":" << (inv.driver + inv.sweep)
+               << ",\"batch\":" << inv.batch << ",\"drafter\":" << (drafter ? drafter->device_bytes() : 0U)
                << ",\"arena_library\":" << tier->device_bytes() << ",\"arena_slots\":" << std::uint64_t{slots} * shape.expert_bytes()
                << ",\"bank_reserve\":" << bank_reserve << ",\"site_reserve\":" << site_reserve << ",\"graph_reserve\":" << graph_reserve << "}"
                << ",\"max_positions\":" << o.max_positions << ",\"draft_device\":" << ddev << ",\"target_device\":" << target_device
@@ -1763,7 +1785,8 @@ int main(int argc, char** argv) {
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         {
             std::ostringstream os;
-            os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
+            os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
+               << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
                << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << tier->device_bytes() / shape.expert_bytes()
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
@@ -1890,7 +1913,7 @@ int main(int argc, char** argv) {
             io.logits = false;
         }
         io.moe_site = [&](const CudaMoeSite& s) {
-            tier->enqueue(s.layer, s.rows, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
+            tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
                           s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry);
         };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
