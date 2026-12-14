@@ -1422,8 +1422,9 @@ private:
             if (!s.job || s.phase != Phase::decode) continue;
             live.push_back(&s);
             streams.push_back(s.stream);
-            streams.back().tokens_left = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                UINT32_MAX, s.job->job.max_tokens - s.st.generated_tokens));
+            const std::uint64_t remaining_tokens =
+                s.job->job.max_tokens > s.st.generated_tokens ? s.job->job.max_tokens - s.st.generated_tokens : 0U;
+            streams.back().tokens_left = static_cast<std::uint32_t>(std::min<std::uint64_t>(UINT32_MAX, remaining_tokens));
             if (s.sampler) sample_row = kSampling.decide;
         }
         if (live.empty()) return;

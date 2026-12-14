@@ -63,6 +63,35 @@ inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std:
     return passes.base + (index < passes.first(passes.extra) ? 1U : 0U);
 }
 
+// Per-session draft depths bounded by each session's own upper limit (remaining output tokens,
+// context room, depth_max, sampling / deferred eligibility). In fair mode, rows freed by short or
+// non-drafting sessions are redistributed round-robin among the other eligible sessions in the same
+// window (matching pack()).
+inline std::vector<std::uint32_t> plan_draft_depths(std::span<const std::uint32_t> max_draft,
+                                                    DepthPolicy policy = DepthPolicy::fair,
+                                                    std::uint32_t budget = kWindowRows,
+                                                    std::uint32_t session_limit = kMaxWindowSessions) {
+    const auto n = static_cast<std::uint32_t>(max_draft.size());
+    std::vector<std::uint32_t> depths(n, 0U);
+    if (n == 0U || budget <= 1U) return depths;
+    if (policy == DepthPolicy::max) {
+        for (std::uint32_t i = 0; i < n; ++i)
+            depths[i] = draft_depth_cap(window_of(i, n, budget, session_limit), max_draft[i], DepthPolicy::max, budget);
+        return depths;
+    }
+    std::vector<std::uint32_t> want(n, 1U);
+    for (std::uint32_t i = 0; i < n; ++i) want[i] = 1U + max_draft[i];
+    for (const auto& w : pack(want, budget, session_limit))
+        for (const auto& e : w.entries)
+            depths[e.index] = e.rows > 0U ? e.rows - 1U : 0U;
+    return depths;
+}
+
+// Clamp a requested wide copy window width by the session's remaining rows (output + context) and kMaxWindowRows.
+inline std::uint32_t clamp_wide_copy_rows(std::uint32_t requested_rows, std::uint32_t max_rows_left) {
+    return std::min(std::min(requested_rows, kMaxWindowRows), std::max(max_rows_left, 1U));
+}
+
 // Window budget of one step when a budget above 8 rows is allowed (STRIX_QRTX_WINDOW_ROWS > 8): the marginal rule. A
 // window of 9..16 rows costs a different kernel form than one of <= 8 rows, so the wider budget is taken only when its
 // expected tokens per millisecond beat the 8-row packing by `min_gain`. Expected tokens of a session with r rows:

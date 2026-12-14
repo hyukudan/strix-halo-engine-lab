@@ -299,6 +299,16 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
     }
     const auto t0 = Clock::now();
     const bool batch = o.draft_batch < 0 ? draft_batch_default() : o.draft_batch != 0;
+    // Per-session upper bound on verifiable rows this step: min(tokens_left, context room), saturated at [1, kMaxWindowRows].
+    std::vector<std::uint32_t> max_rows_left(n, 1U);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const auto& stream = streams[i];
+        const auto capacity = std::min<std::uint64_t>(o.max_positions, p.capacity(stream.session));
+        const auto position_room = capacity > stream.position ? capacity - stream.position : 0U;
+        const auto left = std::min<std::uint64_t>(position_room, stream.tokens_left);
+        max_rows_left[i] = static_cast<std::uint32_t>(
+            std::max<std::uint64_t>(std::min<std::uint64_t>(left, kMaxWindowRows), 1U));
+    }
     if (round_cost) {
         std::vector<serve::LaneDemand> demands;
         demands.reserve(n);
@@ -323,23 +333,45 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
     // Config::defer_prompt_mtp: a session whose prompt MTP rows are still deferred verifies its pending token alone
     // (the first token never depends on drafts); its rows are enqueued after this step's tokens, for the next drafts.
     std::vector<char> deferred(n, 0);
+    std::vector<std::uint32_t> max_draft(n, 0U);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const auto& s = streams[i];
+        // Greedy draft verification cannot accept a plain sampled trajectory.
+        const bool mtp = o.mtp && !s.sampler;
+        if (mtp && p.mtp_deferred(s.session)) {
+            deferred[i] = 1;
+            continue;
+        }
+        if (!mtp) continue;
+        std::uint32_t cap = std::min(o.depth, max_rows_left[i] - 1U);
+        if (s.depth_max) cap = std::min(cap, s.depth_max);
+        max_draft[i] = cap;
+    }
+    const auto planned_depths = round_cost ? std::vector<std::uint32_t>{}
+                                           : plan_draft_depths(max_draft, o.policy, o.budget, priced.session_limit);
     for (std::uint32_t i = 0; i < n; ++i) {
         auto& s = streams[i];
         rows[i].push_back(s.pending);
         const auto m = window_of(i, n, o.budget, priced.session_limit);
         out[i].window_sessions = m;
-        // Greedy draft verification cannot accept a plain sampled trajectory.
-        const bool mtp = o.mtp && !s.sampler;
-        std::uint32_t depth = mtp ? (round_cost ? priced.rows[i] - 1U : draft_depth_cap(m, o.depth, o.policy, o.budget)) : 0U;
-        if (s.depth_max) depth = std::min(depth, s.depth_max);
-        if (mtp && p.mtp_deferred(s.session)) {
-            depth = 0;
-            deferred[i] = 1;
-        }
+        const std::uint32_t depth = round_cost
+            ? std::min(priced.rows[i] > 0U ? priced.rows[i] - 1U : 0U, max_draft[i])
+            : planned_depths[i];
         requests[i] = {s.session, s.pending, depth, o.min_p};
     }
     // copy-first: a gated context span replaces this stream's MTP chain (no predictor forward)
     std::vector<std::uint32_t> room(n, 0);
+    std::vector<std::uint32_t> copy_only_depths;
+    if (!o.mtp) {
+        std::vector<std::uint32_t> copy_max(n, 0U);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            if (streams[i].sampler || !streams[i].context) continue;
+            std::uint32_t cap = std::min(kWindowRows - 1U, max_rows_left[i] - 1U);
+            if (streams[i].depth_max) cap = std::min(cap, streams[i].depth_max);
+            copy_max[i] = cap;
+        }
+        copy_only_depths = plan_draft_depths(copy_max, o.policy, o.budget);
+    }
     std::vector<std::vector<std::uint32_t>> copy(n);
     const std::uint32_t copy_rows = std::min(o.copy_rows ? o.copy_rows : copy_rows_default(), kMaxWindowRows);
     const double wide_accept = o.copy_wide_accept < 0.0 ? copy_wide_accept_default() : std::min(o.copy_wide_accept, 1.0);
@@ -349,10 +381,7 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
         auto* c = streams[i].sampler ? nullptr : streams[i].context;
         if (!c) continue;
         // Copy uses target verify rows even when there is no model drafter to buy them for it.
-        if (!o.mtp) {
-            room[i] = draft_depth_cap(window_of(i, n, o.budget), kWindowRows - 1U, o.policy, o.budget);
-            if (streams[i].depth_max) room[i] = std::min(room[i], streams[i].depth_max);
-        }
+        if (!o.mtp) room[i] = copy_only_depths[i];
         c->copy_first = false;
         std::vector<double> acceptance;
         const auto h0 = Clock::now();
@@ -362,9 +391,10 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
             (void)c->drafter.begin_cycle(streams[i].pending, {}, 0, 0, acceptance, o.min_p);
         } else {
             bool wide = false;
-            const std::uint32_t wide_rows = streams[i].copy_rows ? std::min(streams[i].copy_rows, kMaxWindowRows) : copy_rows;
+            const std::uint32_t requested_wide = streams[i].copy_rows ? streams[i].copy_rows : copy_rows;
+            const std::uint32_t wide_rows = clamp_wide_copy_rows(requested_wide, max_rows_left[i]);
             const int sw = copy_wide_switch();
-            const bool wide_on = streams[i].copy_rows ? streams[i].copy_rows > kWindowRows
+            const bool wide_on = streams[i].copy_rows ? wide_rows > kWindowRows
                 : sw < 0 ? copy_wide_pays(wide_rows, copy_wide_model()) : sw == 1;
             if (n == 1 && wide_on && wide_rows > kWindowRows && c->copy_edit) {
                 copy[i] = c->drafter.propose_wide(streams[i].pending, wide_rows - 1U, wide_accept);
@@ -452,9 +482,7 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
             }
         }
         rows[i].insert(rows[i].end(), d.tokens.begin(), d.tokens.end());
-        const std::uint64_t cap = std::min<std::uint64_t>(o.max_positions, p.capacity(s.session));  // the session's reservation
-        const std::uint64_t position_room = cap > s.position ? cap - s.position : 0U;
-        want[i] = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows[i].size(), std::max<std::uint64_t>(position_room, 1U)));
+        want[i] = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows[i].size(), max_rows_left[i]));
     }
     const auto t1 = Clock::now();
     std::uint32_t windows_run = 0, rows_run = 0;
