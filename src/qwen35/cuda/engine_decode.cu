@@ -50,6 +50,12 @@ bool CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t 
         float* const ys[2] = {k, v};
         multi(ws, ys, 2, b.xn, rows);
         const cc::GroupedView kvv{rows, c.kv_heads, D, c.kv_heads * D, D};
+        const auto fused = cc::qk_norm_rope_kv_store(ad, nullptr, {}, nullptr, nullptr, {}, k, w.kn, v, c.rotary_dim, cos_t,
+                                                     sin_t, c.rms_eps, b.kc, b.vc, b.pos, rows, s, b.rm);
+        if (fused != cudaErrorNotSupported) {
+            CK(fused);
+            return false;
+        }
         CK(cc::rmsnorm(k, kvv, w.kn, k, kvv, c.rms_eps, s));
         CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
@@ -62,11 +68,18 @@ bool CudaEngine::Impl::attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t 
     }
     const cc::GroupedView qsrc{rows, c.heads, D, qgw, 2 * D}, qdst{rows, c.heads, D, c.heads * D, D};
     const cc::GroupedView kvv{rows, c.kv_heads, D, c.kv_heads * D, D};
-    CK(cc::rmsnorm(qg, qsrc, w.qn, q, qdst, c.rms_eps, s));
-    CK(cc::rmsnorm(k, kvv, w.kn, k, kvv, c.rms_eps, s));
-    CK(cc::rope_apply(q, qdst, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
-    CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
-    CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
+    // q/k norm, rope and the K/V store: one launch when admitted (bitwise the five, qk_norm_rope_kv_store).
+    const auto fused = cc::qk_norm_rope_kv_store(ad, qg, qsrc, w.qn, q, qdst, k, w.kn, v, c.rotary_dim, cos_t, sin_t, c.rms_eps,
+                                                 b.kc, b.vc, b.pos, rows, s, b.rm);
+    if (fused != cudaErrorNotSupported) {
+        CK(fused);
+    } else {
+        CK(cc::rmsnorm(qg, qsrc, w.qn, q, qdst, c.rms_eps, s));
+        CK(cc::rmsnorm(k, kvv, w.kn, k, kvv, c.rms_eps, s));
+        CK(cc::rope_apply(q, qdst, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
+        CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
+        CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
+    }
     if (b.sh4) CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh4, b.pos, rows, ao, scratch, s, b.rm));
     else CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
     return project_norm(w.o, attn_output_activation, b.trunk_projection, ao, b.x, rows, b.x, post_gain, b.xn);
