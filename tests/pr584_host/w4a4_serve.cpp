@@ -160,7 +160,7 @@ int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden
     return 0;
 }
 int enqueue_stream_gguf(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full, const float* table,
-                        std::uint8_t* codes, hipStream_t) {
+                        std::uint8_t* codes, hipStream_t, rot::WeightRule = {}, rot::WeightRule = {}) {
     require(pool.contains(codes, stream_layout(experts, hidden, inter, full).bytes) &&
             pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "image overflow");
     require(*table == *w.gate.base && *w.gate.base == *w.up.base && *w.up.base == *w.down.base,
