@@ -292,6 +292,9 @@ public:
     [[nodiscard]] std::string diagnose() const;
 private:
     static bool check_on_caller();
+    // The constructor's rollback: every buffer, the pipeline and the trace file it had acquired when a later step threw
+    // (a constructor that throws runs no destructor). Nothing was handed to a stream yet.
+    void release_construction() noexcept;
     class Progress;
     std::unique_ptr<Progress> progress_;
     class Pipeline;

@@ -993,10 +993,58 @@ void pipeline_over_links() {
     }
     unsetenv("STRIX_DIST_HOST_CHUNK_BYTES");
 }
+
+// A communicator whose constructor throws releases everything it had acquired: each of its allocations fails in turn,
+// then the steps behind them (the chunk size, the trace file) do, and the stub's live allocations return to the count
+// before the attempt every time.
+void constructor_rollback() {
+    const auto build = [](std::size_t max_bytes) {
+        auto p = memory_pair();
+        const Group group{0U, 2U, 1U, 0x7465737400000001ULL};
+        Communicator made(group, std::make_unique<Counting>(std::move(p.first), -1L, true), max_bytes);
+    };
+    const long before = stub_live_allocations.load();
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "65536", 1);  // a pipeline: its allocations fail in turn as well
+    unsigned failed = 0;
+    bool completed = false;
+    for (long nth = 1; nth <= 64 && !completed; ++nth) {
+        stub_fail_allocation_in.store(nth);
+        try {
+            build(std::size_t{1} << 20U);
+            completed = true;
+        } catch (const std::exception&) {
+            ++failed;
+        }
+        stub_fail_allocation_in.store(0);
+        expect(stub_live_allocations.load() == before,
+               "constructor rollback: allocation " + std::to_string(nth) + " failed and " +
+                   std::to_string(stub_live_allocations.load() - before) + " earlier allocation(s) stayed");
+    }
+    expect(completed && failed >= 6U, "constructor rollback: every allocation failed once (" + std::to_string(failed) + "), then none");
+    const auto refused = [&](const char* what) {
+        bool threw = false;
+        try {
+            build(std::size_t{1} << 20U);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        expect(threw && stub_live_allocations.load() == before,
+               std::string("constructor rollback: ") + what + " leaves " + std::to_string(stub_live_allocations.load() - before) +
+                   " allocation(s)");
+    };
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "1000", 1);  // refused after the staging buffers exist
+    refused("a refused chunk size");
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "65536", 1);
+    setenv("STRIX_DIST_TRACE", "/nonexistent-strix-directory/trace", 1);  // refused after the pipeline exists
+    refused("a trace file that cannot be opened");
+    unsetenv("STRIX_DIST_TRACE");
+    unsetenv("STRIX_DIST_HOST_CHUNK_BYTES");
+}
 } // namespace
 
 int main() {
     setenv("STRIX_HOST_ANON_PIN", "0", 1);
+    constructor_rollback();
     {
         PairOptions options;
         options.direct = true;

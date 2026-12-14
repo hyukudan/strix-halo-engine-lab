@@ -1,6 +1,7 @@
 #pragma once
 // Synchronous CPU stand-in for the HIP runtime calls of src/dist_communicator.cpp (host contract tests only): device
 // memory is host memory, every copy completes at once, events are complete when recorded. No device or DMA evidence.
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -29,8 +30,16 @@ inline const char* hipGetErrorString(hipError_t) { return "hip stub error"; }
 inline const char* hipGetErrorName(hipError_t) { return "hip stub error"; }
 inline hipError_t hipGetLastError() { return hipSuccess; }
 inline hipError_t hipPeekAtLastError() { return hipSuccess; }
+// Failure-path seams of the host tests: the allocations of this stub that are live, and one injected failure
+// (n > 0: the n-th allocation from now reports out of memory, once).
+inline std::atomic<long> stub_live_allocations{0};
+inline std::atomic<long> stub_fail_allocation_in{0};
+inline bool stub_allocation_fails() {
+    return stub_fail_allocation_in.load() > 0 && stub_fail_allocation_in.fetch_sub(1) == 1;
+}
 inline hipError_t hipMalloc(void** p, std::size_t n) {
-    *p = std::calloc(1U, n == 0U ? 1U : n);
+    *p = stub_allocation_fails() ? nullptr : std::calloc(1U, n == 0U ? 1U : n);
+    if (*p) ++stub_live_allocations;
     return *p ? hipSuccess : hipErrorOutOfMemory;
 }
 // Real HIP pinned host allocations are sufficiently aligned for StagedReady (alignas(64)).
@@ -39,12 +48,18 @@ inline hipError_t hipHostMalloc(void** p, std::size_t n, unsigned = 0U) {
     constexpr std::size_t alignment = 64U;
     if (n > (~std::size_t{0}) - (alignment - 1U)) return hipErrorOutOfMemory;
     const std::size_t bytes = ((n == 0U ? 1U : n) + alignment - 1U) & ~(alignment - 1U);
-    *p = std::aligned_alloc(alignment, bytes);
+    *p = stub_allocation_fails() ? nullptr : std::aligned_alloc(alignment, bytes);
     if (!*p) return hipErrorOutOfMemory;
     std::memset(*p, 0, bytes);
+    ++stub_live_allocations;
     return hipSuccess;
 }
-inline hipError_t hipFree(void* p) { std::free(p); return hipSuccess; }
+inline hipError_t stub_free(void* p) {
+    if (p) --stub_live_allocations;
+    std::free(p);
+    return hipSuccess;
+}
+inline hipError_t hipFree(void* p) { return stub_free(p); }
 inline void* stub_signal = nullptr;
 inline hipError_t hipExtMallocWithFlags(void** p, std::size_t n, unsigned flags) {
     const auto status = hipMalloc(p, n);
@@ -54,7 +69,7 @@ inline hipError_t hipExtMallocWithFlags(void** p, std::size_t n, unsigned flags)
 inline hipError_t hipStreamWaitValue64(hipStream_t, void*, unsigned long long, unsigned, unsigned long long) {
     return hipSuccess;
 }
-inline hipError_t hipHostFree(void* p) { std::free(p); return hipSuccess; }
+inline hipError_t hipHostFree(void* p) { return stub_free(p); }
 inline hipError_t hipHostRegister(void*, std::size_t, unsigned) { return hipSuccess; }
 inline hipError_t hipHostUnregister(void*) { return hipSuccess; }
 inline hipError_t hipHostGetDevicePointer(void** p, void* host, unsigned) { *p = host; return hipSuccess; }

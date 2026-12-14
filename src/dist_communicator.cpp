@@ -2576,19 +2576,20 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // transports keep exactly the old allocation.
     direct_staging_ = transport_ && transport_->direct_capable();
     const auto staging_alloc = direct_staging_ ? &strix::host_pin::allocate_io : &strix::host_pin::allocate;
+    // From here on this constructor owns raw buffers. Any later step that throws (the second buffer, the staged
+    // readiness pools, a bad STRIX_DIST_HOST_CHUNK_BYTES, the pipeline, the trace file) releases all of them.
+    struct Rollback {
+        Communicator* owner;
+        ~Rollback() {
+            if (owner) owner->release_construction();
+        }
+    } rollback{this};
     check(staging_alloc(reinterpret_cast<void**>(&send_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned send buffer");
     check(staging_alloc(reinterpret_cast<void**>(&receive_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned receive buffer");
-    if (d2h_kernel_bytes_) {
-        const auto status = hipHostGetDevicePointer(&send_device_alias_, send_host_, 0);
-        if (status != hipSuccess) {
-            (void)strix::host_pin::release(receive_host_);
-            (void)strix::host_pin::release(send_host_);
-            receive_host_ = send_host_ = nullptr;
-            check(status, "mapped pinned send buffer for copy kernel");
-        }
-    }
+    if (d2h_kernel_bytes_)
+        check(hipHostGetDevicePointer(&send_device_alias_, send_host_, 0), "mapped pinned send buffer for copy kernel");
     if (staged_ready_bytes_) {
-        try {
+        {
             int device = 0, native_atomics = 0;
             check(hipGetDevice(&device), "staged ready device");
             check(hipDeviceGetAttribute(&native_atomics, hipDeviceAttributeHostNativeAtomicSupported, device), "host atomics");
@@ -2612,15 +2613,6 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
             check(hipHostGetDevicePointer(&staged_receive_device_, staged_receive_host_, 0), "staged receive alias");
             check(hipHostGetDevicePointer(reinterpret_cast<void**>(&producer_flag_device_), producer_flag_, 0), "producer readiness alias");
             check(hipHostGetDevicePointer(reinterpret_cast<void**>(&consumer_flag_device_), consumer_flag_, 0), "consumer readiness alias");
-        } catch (...) {
-            if (staged_counters_) (void)hipFree(staged_counters_);
-            if (consumer_flag_) (void)hipHostFree(consumer_flag_);
-            if (producer_flag_) (void)hipHostFree(producer_flag_);
-            if (staged_receive_host_) (void)strix::host_pin::release(staged_receive_host_);
-            if (staged_send_host_) (void)strix::host_pin::release(staged_send_host_);
-            (void)strix::host_pin::release(receive_host_);
-            (void)strix::host_pin::release(send_host_);
-            throw;
         }
     }
     // default on (ds41/xfer t1: R6 -0.7 %, R1/N8 equal or better, exact); =0: inline CRCs
@@ -2646,6 +2638,22 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
                              "# wall-clock ns; produced: the CPU saw the producer done; consumer: the received bytes are in device\n"
                              "# memory for the next kernel (host: H2D copy end, GPU-direct: gather end, both from GPU events)\n");
     }
+    rollback.owner = nullptr;  // constructed: the destructor owns them from here
+}
+void Communicator::release_construction() noexcept {
+    pipeline_.reset();  // its own streams, events and slabs, before the buffers below
+    if (trace_) std::fclose(trace_);
+    trace_ = nullptr;
+    if (staged_counters_) (void)hipFree(staged_counters_);
+    if (consumer_flag_) (void)hipHostFree(consumer_flag_);
+    if (producer_flag_) (void)hipHostFree(producer_flag_);
+    if (staged_receive_host_) (void)strix::host_pin::release(staged_receive_host_);
+    if (staged_send_host_) (void)strix::host_pin::release(staged_send_host_);
+    if (receive_host_) (void)strix::host_pin::release(receive_host_);
+    if (send_host_) (void)strix::host_pin::release(send_host_);
+    staged_counters_ = nullptr;
+    consumer_flag_ = producer_flag_ = nullptr;
+    staged_receive_host_ = staged_send_host_ = receive_host_ = send_host_ = nullptr;
 }
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes)
     : Communicator(group, std::move(transport), std::move(direct), max_bytes, DeviceRouting::configured) {}
