@@ -13,6 +13,7 @@
 //     message, and folds into the chunk-major layout its consumers index.
 #include "xport/row_fold.hpp"
 #include "xport/split_frame.hpp"
+#include "xport/zero_copy_grant.hpp"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -620,6 +621,85 @@ void packed_rules() {
     }
 }
 
+// Replay phase and fold-slot ring wraparound (K03): TX, RX, fold slots and replay_phase() must all share
+// the physical slot period `slots = physical_slot_count(depth, direct_slots)`, including when direct_slots
+// adds a spare slot (depth + 1) and the channel wraps across a full lcm(depth, slots) cycle.
+void replay_fold_ring_wrap() {
+    for (const unsigned depth : {2U, 4U}) {
+        for (const bool direct_slots : {false, true}) {
+            const unsigned slots = x::physical_slot_count(depth, direct_slots);
+            expect(slots == depth + (direct_slots ? 1U : 0U), "physical_slot_count");
+            // Capture one graph per replay phase (each graph holds `msgs` messages, mixing folded and unfolded).
+            for (const unsigned msgs : {1U, 2U, 3U}) {
+                std::vector<std::vector<std::size_t>> captured_tx(slots), captured_fx(slots);
+                std::vector<std::vector<bool>> captured_has_fold(slots);
+                for (unsigned phase = 0; phase < slots; ++phase) {
+                    const std::uint64_t base = phase;
+                    expect(x::ring_replay_phase(base, slots) == phase, "capture phase matches base");
+                    for (unsigned m = 1; m <= msgs; ++m) {
+                        const std::uint64_t seq = base + m;
+                        const bool is_folded = (m % 2U) == 1U;
+                        captured_tx[phase].push_back(x::ring_slot_index(seq, slots));
+                        captured_fx[phase].push_back(x::ring_slot_index(seq, slots));
+                        captured_has_fold[phase].push_back(is_folded);
+                    }
+                }
+                // Walk through 3 full lcm(depth, slots) cycles, alternating eager steps and replayed rounds,
+                // writing a distinct per-sequence pattern into the worker's fold slot and reading from the
+                // captured graph's fixed fold slot.
+                std::vector<std::uint64_t> fx_ring(slots, 0ULL);
+                std::vector<std::uint8_t> folded_flags(slots, 0U);
+                std::uint64_t next = 0;
+                const std::uint64_t total_rounds = static_cast<std::uint64_t>(depth) * slots * 3U;
+                for (std::uint64_t round = 0; round < total_rounds; ++round) {
+                    if (round % 3U == 0U) {
+                        // Eager message (unfolded): shifts replay phase by 1.
+                        const std::uint64_t s = ++next;
+                        const std::size_t idx = x::ring_slot_index(s, slots);
+                        folded_flags[idx] = 0U;
+                        fx_ring[idx] = 0xDEADBEEFULL;
+                        continue;
+                    }
+                    const unsigned phase = x::ring_replay_phase(next, slots);
+                    for (unsigned m = 0; m < msgs; ++m) {
+                        const std::uint64_t seq = ++next;
+                        const std::size_t worker_idx = x::ring_slot_index(seq, slots);
+                        const std::size_t graph_tx_idx = captured_tx[phase][m];
+                        const std::size_t graph_fx_idx = captured_fx[phase][m];
+                        expect(worker_idx == graph_tx_idx, "replay TX/RX slot wrap match");
+                        expect(worker_idx == graph_fx_idx, "replay fold slot wrap match");
+                        const bool is_folded = captured_has_fold[phase][m];
+                        folded_flags[worker_idx] = is_folded ? 1U : 0U;
+                        if (is_folded) {
+                            const std::uint64_t pattern = (seq << 16U) ^ 0x5A5AULL;
+                            fx_ring[worker_idx] = pattern;
+                            expect(folded_flags[graph_fx_idx] == 1U && fx_ring[graph_fx_idx] == pattern,
+                                   "replay consumer reads worker's folded sequence pattern");
+                        } else {
+                            expect(folded_flags[graph_fx_idx] == 0U, "unfolded message clears folded flag");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Planted control: the former `% depth` fold index collides when depth = 4, direct_slots = true (slots = 5).
+    {
+        constexpr unsigned depth = 4U;
+        constexpr unsigned slots = x::physical_slot_count(depth, true);
+        static_assert(slots == 5U);
+        constexpr std::uint64_t capture_base = 0U, replay_base = 5U;
+        expect(x::ring_replay_phase(capture_base, slots) == x::ring_replay_phase(replay_base, slots),
+               "control: replay_phase admits base 5 for a graph captured at base 0");
+        const std::size_t old_captured_fx = static_cast<std::size_t>((capture_base + 1U - 1U) % depth);
+        const std::size_t old_worker_fx = static_cast<std::size_t>((replay_base + 1U - 1U) % depth);
+        expect(old_captured_fx == 0U && old_worker_fx == 1U && old_captured_fx != old_worker_fx,
+               "control: legacy % depth fold index diverged across slots_ wrap");
+        expect(x::ring_slot_index(capture_base + 1U, slots) == x::ring_slot_index(replay_base + 1U, slots),
+               "unified % slots_ fold index matches across wrap");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -636,6 +716,7 @@ int main() {
         requests();
         carried_request_survives_decline();
         packed_rules();
+        replay_fold_ring_wrap();
     } catch (const std::exception& e) {
         std::cerr << "xport row fold tests: " << e.what() << "\n";
         return 1;

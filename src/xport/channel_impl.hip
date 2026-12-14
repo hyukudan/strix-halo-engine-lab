@@ -375,7 +375,7 @@ void Channel<Traits>::init() {
     const bool direct_collective = options_.zero_copy && transport_->direct_capable() &&
                                    options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
     direct_slots_ = direct_collective && env_u64((std::string(Traits::kEnvironment) + "DIRECT").c_str(), 1U, 1U) != 0;
-    slots_ = options_.depth + (direct_slots_ ? 1U : 0U);
+    slots_ = physical_slot_count(options_.depth, direct_slots_);
     const std::size_t total = stride_ * slots_;
     const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
     // A constructor that throws never runs ~Channel: whatever was allocated so far is released here.
@@ -428,10 +428,10 @@ void Channel<Traits>::init() {
     hip_check(hipStreamSynchronize(nullptr), "initialize channel counter and gate");
     if (options_.fold_capacity != 0) {
         fx_stride_ = (options_.fold_capacity + 4095) & ~std::size_t{4095};
-        hip_check(hipHostMalloc(reinterpret_cast<void**>(&fx_host_), fx_stride_ * options_.depth, flags), "fold slots");
+        hip_check(hipHostMalloc(reinterpret_cast<void**>(&fx_host_), fx_stride_ * slots_, flags), "fold slots");
         hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&fx_dev_), fx_host_, 0), "fold slots");
-        std::memset(fx_host_, 0, fx_stride_ * options_.depth);
-        folded_.assign(options_.depth, 0);
+        std::memset(fx_host_, 0, fx_stride_ * slots_);
+        folded_.assign(slots_, 0);
     }
     if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "RX_TRACE").c_str()); v != nullptr && *v != '\0') {
         rx_trace_path_ = v;
@@ -520,9 +520,13 @@ Channel<Traits>::~Channel() {
 }
 
 template<class Traits>
-std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + ((sequence - 1) % slots_) * stride_; }
+std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + slot_index(sequence) * stride_; }
 template<class Traits>
-std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + ((sequence - 1) % slots_) * stride_; }
+std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + slot_index(sequence) * stride_; }
+template<class Traits>
+std::byte* Channel<Traits>::fx_slot_host(std::uint64_t sequence) const { return fx_host_ + slot_index(sequence) * fx_stride_; }
+template<class Traits>
+std::byte* Channel<Traits>::fx_slot_dev(std::uint64_t sequence) const { return fx_dev_ + slot_index(sequence) * fx_stride_; }
 
 template<class Traits>
 void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
@@ -592,7 +596,7 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
         job.sequence = ++next_;
         job.tag.step = step;
         job_at(jobs_posted_++) = job;
-        if (!folded_.empty()) folded_[(next_ - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
+        if (!folded_.empty()) folded_[slot_index(next_)] = job.fold != RowFold::none ? 1 : 0;
     }
     received_ = next_;
     const auto bytes = replay.jobs.back().bytes;
@@ -602,7 +606,7 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
         job_at(jobs_posted_++) = Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true};
     tail_deferred_ = false;
     last_local_ = tx_dev_ + (tx_slot(next_) - tx_host_);
-    last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_dev_ + ((next_ - 1) % options_.depth) * fx_stride_ : nullptr;
+    last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_slot_dev(next_) : nullptr;
     replay_ring_.launch(jobs_posted_);
     publish_jobs();
 }
@@ -707,7 +711,7 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     }
     next_ = s;
     tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
-    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
+    if (!folded_.empty()) folded_[slot_index(s)] = job.fold != RowFold::none ? 1 : 0;
     post(job);
 }
 
@@ -775,7 +779,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
         hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "direct host producer ready");
         next_ = s;
         tail_deferred_ = false;  // a CRC worker must never retain borrowed host spans
-        if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+        if (!folded_.empty()) folded_[slot_index(s)] = 0;
         post(Job{s, bytes, tag, false, static_cast<const std::byte*>(local), static_cast<std::byte*>(remote)});
         (void)recv();
         return;
@@ -789,7 +793,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
     else hip_check(hipMemcpy(tx, local, bytes, hipMemcpyHostToDevice), "host exchange: TX slot");
     next_ = s;
     tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
-    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+    if (!folded_.empty()) folded_[slot_index(s)] = 0;
     __atomic_store_n(&flags_host_[kTxFlag], s, __ATOMIC_RELEASE);
     post(Job{s, bytes, tag, false});
     // A failure releases the RX flag with ~0 and cancels the host wait.
@@ -865,7 +869,7 @@ RxView Channel<Traits>::recv_view() {
                             flags_dev_ + kAbortWord, wait_budget_, gate_dev_ + kDeviceReplayBase};
     received_ = s;
     last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
-    last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
+    last_folded_ = !folded_.empty() && folded_[slot_index(s)] != 0 ? fx_slot_dev(s) : nullptr;
     return RxView{payload, flags_dev_ + kRxFlag, s, gate_dev_, flags_dev_ + kAbortWord, wait_budget_};
 }
 
@@ -878,7 +882,7 @@ template<class Traits>
 const void* Channel<Traits>::last_folded() const noexcept {
     if (!recording_) return last_folded_;
     if (recording_->received == 0 || recording_->jobs[recording_->received - 1].fold == RowFold::none) return nullptr;
-    return fx_dev_ + ((last_received() - 1) % options_.depth) * fx_stride_;
+    return fx_slot_dev(last_received());
 }
 
 template<class Traits>
@@ -1102,7 +1106,7 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     if (metered) busy_link_.received(t, p, options_.rank, job.tag.step);  // after the identity check: equal flags
     if (job.fold != RowFold::none) {  // rank 0's partial first on both ranks; the consumer reads it only after the flag
         ++folds_;
-        std::byte* const folded = fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_;
+        std::byte* const folded = fx_slot_host(job.sequence);
         const std::byte* const rank0 = options_.rank == 0 ? tx : rx;
         const std::byte* const rank1 = options_.rank == 0 ? rx : tx;
         if (job.fold == RowFold::sum_f32) fold_rows(job.fold, folded, rank0, rank1, job.bytes);
