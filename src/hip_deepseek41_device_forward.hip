@@ -977,6 +977,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
             if (!window) {  // nothing is half bound
                 m.hybrid_head.clear();
+                m.hybrid = {};
                 break;
             }
             m.hybrid_head.emplace_back(sl, window);
@@ -1094,6 +1095,16 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         std::fprintf(stderr, "deepseek41 device forward: window rows %u, ring %u entries, window-sized buffers %.2f MiB\n", m.W, m.ring_capacity,
                      static_cast<double>(m.scratch_bytes) / 1048576.0);
     check(hipStreamSynchronize(m.stream), "setup");
+    if (m.distributed()) {
+        // Both ranks agree on the post-load effective head before any cross-slice argmax or logits exchange:
+        // a local decline (memory, shape, pin) or mismatched pack content refuses the pair.
+        strix::weight::hybrid_rot_lut::agree_head_identity(
+            "deepseek41 device forward", options.rank, hybrid_head_identity(),
+            [&](std::span<const std::byte> out, std::span<std::byte> in) {
+                options.communicator->exchange_host(
+                    out, in, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6879686dU, 0U});
+            });
+    }
     load_seconds_ = seconds_since(t_load);
 }
 
@@ -1150,6 +1161,11 @@ std::size_t DeviceForward::cb4_tensors() const noexcept {
 }
 
 std::string DeviceForward::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }
+std::string DeviceForward::hybrid_head_identity() const {
+    return impl_->hybrid.effective_head_identity(
+        impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
+        impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second);
+}
 
 std::string DeviceForward::storage_description() const {
     const auto& m = *impl_;

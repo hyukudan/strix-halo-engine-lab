@@ -632,6 +632,11 @@ void Engine::Impl::route_levers() const {
                   inv ? rr::Reason::selected : rr::Reason::disabled);
     }
     rr::lever("minimax.moe_kernels", moe_opt ? "1" : "0", moe_opt ? "1" : "0");
+    if (const auto& hy_req = ::strix::weight::hybrid_rot_lut::process_request();
+        (resident.head && hy_req.on()) || static_cast<bool>(hybrid_head)) {
+        rr::lever("minimax.hybrid_rot_lut_head", hy_req.on() ? "pack" : "off", hybrid_head_identity(),
+                  hybrid_head ? rr::Reason::selected : rr::Reason::assets);
+    }
 }
 
 void Engine::Impl::alloc() {
@@ -990,7 +995,10 @@ void Engine::Impl::load_hybrid_rot_lut(std::uint64_t vocab_first) {
     hybrid = ::strix::hip_rot_lut::HybridDevice::open(minimax::hybrid_rot_lut::kFamily, request, regime,
                                                       static_cast<unsigned>(kGatherRows), std::cerr);
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab_first, vn, std::cerr);
-    if (!hybrid_head) return;
+    if (!hybrid_head) {
+        hybrid = {};
+        return;
+    }
     std::printf("mm rank %u: hybrid rot-lut head on (%s, vocabulary [%llu, +%llu), serves %s, +%.3f GiB resident next to the "
                 "trellis image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(),
                 static_cast<unsigned long long>(vocab_first), static_cast<unsigned long long>(vn),
@@ -1232,6 +1240,12 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             "prefill framing or CRC", "prefill message chunk", strix::serve::kPairStepRowsField};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
+        ::strix::weight::hybrid_rot_lut::agree_head_identity(
+            "minimax", m.opt.rank, m.hybrid_head_identity(),
+            [&](std::span<const std::byte> out, std::span<std::byte> in) {
+                m.comm.exchange_host(
+                    out, in, strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d4859U, 0U});
+            });
         if ((m.pf_fmt == strix::xport::ExchangeFormat::bf16 || strix::xport::exchange_block_bits(m.pf_fmt) != 0) &&
             (!m.pf_on || m.pf_force_comm))
             throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +

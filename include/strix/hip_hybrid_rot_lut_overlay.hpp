@@ -90,7 +90,14 @@ public:
     // Device bytes the rows outside the head window would have taken (zero for a whole upload).
     [[nodiscard]] std::uint64_t trimmed_bytes() const noexcept { return trimmed_; }
     [[nodiscard]] const std::string& tag() const noexcept { return tag_; }
+    [[nodiscard]] const std::string& content_hex() const noexcept { return content_hex_; }
     [[nodiscard]] weight::hybrid_rot_lut::WideRoute wide() const noexcept { return wide_; }
+    [[nodiscard]] bool wide_f16_resident() const noexcept { return fp16_ != nullptr; }
+    // Post-load effective identity for cross-rank agreement and cache keys (content-addressed, never path-based).
+    [[nodiscard]] std::string effective_head_identity(bool requested, const HeadWindow& window) const {
+        return weight::hybrid_rot_lut::effective_head_identity(
+            requested, on() && static_cast<bool>(window), tag_, content_hex_, window.role, wide_, fp16_ != nullptr);
+    }
 
     bool launch(const MatrixView& view, weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass, const float* input,
                 unsigned rows, float* out, hipStream_t stream) const;
@@ -117,7 +124,7 @@ private:
     std::uint16_t* fp16_ = nullptr;    // max_rows x widest K, wide route only
     unsigned max_rows_ = 0, width_ = 0;
     std::uint64_t bytes_ = 0, trimmed_ = 0;
-    std::string tag_, regime_;
+    std::string tag_, content_hex_, regime_;
     weight::hybrid_rot_lut::WideRoute wide_ = weight::hybrid_rot_lut::WideRoute::off;
 };
 

@@ -534,6 +534,9 @@ public:
     // "hybrid-head declined-incumbent ..." when the pair kept the trellis head; empty when STRIX_HYBRID_ROT_LUT_PACK is off.
     [[nodiscard]] const std::string& hybrid_identity() const;
     [[nodiscard]] unsigned prefill_pipeline() const;
+    // Post-load effective hybrid rot-lut identities (content-addressed, never path-based; "none" when not requested).
+    [[nodiscard]] std::string hybrid_head_identity() const;
+    [[nodiscard]] std::string hybrid_routed_identity() const;
     void set_prefill(std::shared_ptr<PrefillPath> p);
     // Bytes the installed MoE seam would still allocate lazily (sum of warm_bytes over the loaded MoE layers); 0 after
     // a prefill install or a set_moe with a prefill installed (test hook: a prefill must not allocate).

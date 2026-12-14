@@ -1,19 +1,24 @@
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
+#include "core/sha256.hpp"
+
 #include <utility>
 
 namespace strix::weight::hybrid_rot_lut {
 namespace {
 
-std::string hex16(const Digest256& d) {
+std::string hex_of(const Digest256& d, std::size_t bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string s;
-    for (std::size_t i = 0; i < 8U; ++i) {
+    s.reserve(bytes * 2U);
+    for (std::size_t i = 0; i < bytes; ++i) {
         s.push_back(digits[d.bytes[i] >> 4U]);
         s.push_back(digits[d.bytes[i] & 15U]);
     }
     return s;
 }
+
+std::string hex16(const Digest256& d) { return hex_of(d, 8U); }
 
 }  // namespace
 
@@ -164,6 +169,17 @@ Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) co
 Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles275& out) const {
     if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
     return rot_lut::bind_tiles(*pack_, site.tensor, out);
+}
+
+std::string Overlay::content_hex() const {
+    if (!pack_) return {};
+    return hex_of(pack_->identity(), pack_->identity().bytes.size());
+}
+
+Digest256 effective_head_digest(std::string_view identity) {
+    strix::core::Sha256 h;
+    h.update(identity.data(), identity.size());
+    return {h.finish()};
 }
 
 std::string Overlay::describe() const {

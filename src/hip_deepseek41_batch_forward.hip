@@ -80,8 +80,9 @@ std::string BatchForward::trellis_identity() const { return impl_->trellis_annou
 std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trellis_device; }
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
 std::string BatchForward::hybrid_head_identity() const {
-    if (!impl_->hybrid_head.empty()) return impl_->hybrid.tag();
-    return strix::weight::hybrid_rot_lut::process_request().on() ? "declined" : "none";
+    return impl_->hybrid.effective_head_identity(
+        strix::weight::hybrid_rot_lut::process_request().on(),
+        impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second);
 }
 
 std::string BatchForward::overlay_description() const {

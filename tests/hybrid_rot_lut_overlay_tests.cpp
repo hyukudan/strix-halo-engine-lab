@@ -1270,6 +1270,102 @@ void test_auto_plan_hybrid_roles(const std::string& dir) {
                  ap::Mix::lut6, false);
 }
 
+void test_head_agreement(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace fs = std::filesystem;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    const std::string path_a = (fs::path(dir) / "agree_a.rotlut-pack").string();
+    const std::string path_b = (fs::path(dir) / "agree_b.rotlut-pack").string();
+    const std::string path_c = (fs::path(dir) / "agree_c.rotlut-pack").string();
+    (void)write_pack(path_a, checkpoint, {{"lm_head.weight", "head", 6U}});
+    fs::copy_file(path_a, path_b, fs::copy_options::overwrite_existing);  // identical bytes at a different mount path
+    (void)write_pack(path_c, checkpoint, {{"lm_head.weight", "head", 4U}});  // different content
+
+    const auto open_for = [&](const std::string& path, hy::Tier tier, hy::WideRoute wide = hy::WideRoute::off) {
+        hy::Request req;
+        req.pack = path;
+        req.checkpoint = checkpoint;
+        req.tier = tier;
+        req.wide = wide;
+        std::ostringstream log;
+        return hy::Overlay::open(glm::kFamily, req, "phase=load", log);
+    };
+    const hy::Overlay ov_a = open_for(path_a, hy::Tier::fast);
+    const hy::Overlay ov_b = open_for(path_b, hy::Tier::fast);
+    const hy::Overlay ov_c = open_for(path_c, hy::Tier::turbo);
+    check(ov_a.on() && ov_b.on() && ov_c.on(), "head agreement: test packs open");
+    check(ov_a.content_hex().size() == 64U && ov_a.content_hex() == ov_b.content_hex(),
+          "head agreement: identical bytes at different paths share the same 64-hex content digest");
+    check(ov_a.content_hex() != ov_c.content_hex(), "head agreement: different pack contents yield different digests");
+
+    // Path-independent describe() for pair hashing vs full describe() for --print-effective-config.
+    const auto res_a = hy::resolve(glm::kFamily,
+        [&](const char* k) -> const char* { return std::string_view(k) == hy::kPackEnv ? path_a.c_str() : nullptr; },
+        strix::profile::Name::fast, false);
+    const auto res_b = hy::resolve(glm::kFamily,
+        [&](const char* k) -> const char* { return std::string_view(k) == hy::kPackEnv ? path_b.c_str() : nullptr; },
+        strix::profile::Name::fast, false);
+    check(hy::describe(glm::kFamily, res_a, true) != hy::describe(glm::kFamily, res_b, true),
+          "head agreement: default describe includes mount path");
+    check(hy::describe(glm::kFamily, res_a, false) == hy::describe(glm::kFamily, res_b, false),
+          "head agreement: include_path=false omits mount path");
+
+    // Canonical post-load effective head identities.
+    const std::string id_a = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_b = hy::effective_head_identity(
+        true, true, ov_b.summary().tag, ov_b.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_c = hy::effective_head_identity(
+        true, true, ov_c.summary().tag, ov_c.content_hex(), hy::Role::head, hy::WideRoute::off, false);
+    const std::string id_draft = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::drafter, hy::WideRoute::off, false);
+    const std::string id_f16 = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::f16, true);
+    const std::string id_f16_degraded = hy::effective_head_identity(
+        true, true, ov_a.summary().tag, ov_a.content_hex(), hy::Role::head, hy::WideRoute::f16, false);
+    const std::string id_declined = hy::effective_head_identity(
+        true, false, "", "", hy::Role::unknown, hy::WideRoute::off, false);
+    const std::string id_none = hy::effective_head_identity(
+        false, false, "", "", hy::Role::unknown, hy::WideRoute::off, false);
+
+    check(id_a == id_b, "head agreement: identical bytes at different paths have identical effective head identity");
+    check(id_a != id_c, "head agreement: different pack content produces distinct effective head identity");
+    check(id_a != id_draft, "head agreement: head vs drafter role produces distinct identity");
+    check(id_a != id_f16, "head agreement: resident wide=f16 differs from wide=off");
+    check(id_a == id_f16_degraded, "head agreement: wide=f16 without fp16 scratch reports effective wide=off");
+    check(id_declined == "declined" && id_none == "none", "head agreement: declined vs unrequested sentinel forms");
+
+    // Simulate two-rank exchange helper.
+    const auto run_pair = [](std::string_view r0, std::string_view r1) {
+        const auto d0 = hy::effective_head_digest(r0);
+        const auto d1 = hy::effective_head_digest(r1);
+        hy::agree_head_identity("test-engine", 0U, r0, [&](std::span<const std::byte>, std::span<std::byte> in) {
+            std::memcpy(in.data(), d1.bytes.data(), 32U);
+        });
+        hy::agree_head_identity("test-engine", 1U, r1, [&](std::span<const std::byte>, std::span<std::byte> in) {
+            std::memcpy(in.data(), d0.bytes.data(), 32U);
+        });
+    };
+    const auto refuses = [&](std::string_view r0, std::string_view r1, const std::string& label) {
+        bool threw = false;
+        try {
+            run_pair(r0, r1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, label);
+    };
+    run_pair(id_none, id_none);
+    run_pair(id_a, id_b);  // same bytes at different mount paths: agrees
+    run_pair(id_declined, id_declined);  // both declined to incumbent: agrees
+    refuses(id_a, id_declined, "head agreement: refuses when rank 1 declines locally (OOM / SP4 / shape)");
+    refuses(id_declined, id_a, "head agreement: refuses when rank 0 declines locally");
+    refuses(id_a, id_none, "head agreement: refuses when only one rank requests a pack");
+    refuses(id_declined, id_none, "head agreement: refuses asymmetric request/decline vs unrequested");
+    refuses(id_a, id_c, "head agreement: refuses different pack content");
+    refuses(id_a, id_draft, "head agreement: refuses head vs drafter role mismatch");
+    refuses(id_a, id_f16, "head agreement: refuses wide=off vs wide=f16 mismatch");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -1305,6 +1401,7 @@ int main() {
         test_glm_routed_plan();
         test_ds41_routed(dir.string(), checkpoint);
         test_auto_plan_hybrid_roles(dir.string());
+        test_head_agreement(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

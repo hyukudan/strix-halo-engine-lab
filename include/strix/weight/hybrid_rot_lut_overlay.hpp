@@ -229,8 +229,9 @@ struct Resolution {
 // a preset kTierEnv that names another tier (std::invalid_argument). A tier refusal is the record Overlay::open
 // writes for the same request, so a run that meets both declines once.
 [[nodiscard]] inline Resolution resolve(const Family& family, const Lookup& env, profile::Name tier, bool baseline);
-// One line for --print-effective-config.
-[[nodiscard]] inline std::string describe(const Family& family, const Resolution& resolution);
+// One line for --print-effective-config (with include_path=false, omits mount paths so path-independent pair hashes
+// depend only on verified pack identity rather than filesystem layout).
+[[nodiscard]] inline std::string describe(const Family& family, const Resolution& resolution, bool include_path = true);
 
 // ---- load side -------------------------------------------------------------------------------------------------------------
 struct AdmittedSite {
@@ -256,6 +257,8 @@ public:
 
     [[nodiscard]] bool on() const noexcept { return pack_ != nullptr; }
     [[nodiscard]] const rot_lut::PackSummary& summary() const noexcept { return summary_; }
+    // Full 64-hex SHA-256 content identity of the verified pack (empty when off).
+    [[nodiscard]] std::string content_hex() const;
     [[nodiscard]] const std::vector<AdmittedSite>& sites() const noexcept { return sites_; }
     [[nodiscard]] const AdmittedSite* find(std::string_view tensor) const noexcept;
     // The vocabulary head of the pack (at most one is admitted), or nullptr.
@@ -537,21 +540,63 @@ inline Resolution resolve(const Family& family, const Lookup& env, profile::Name
     return out;
 }
 
-inline std::string describe(const Family& family, const Resolution& resolution) {
+inline std::string describe(const Family& family, const Resolution& resolution, bool include_path) {
     std::string out = "hybrid_rot_lut family=" + std::string(family.name);
-    if (resolution.decline) return out + " requested=" + resolution.decline->requested + " effective=incumbent reason=\"" +
-                                   resolution.decline->reason + "\"";
+    if (resolution.decline) {
+        out += include_path ? " requested=" + resolution.decline->requested : std::string(" requested=pack");
+        return out + " effective=incumbent reason=\"" + resolution.decline->reason + "\"";
+    }
     const Request& r = resolution.request;
     if (!r.on()) return out + " off";
     const bool want325 = r.routed && family.routed_site;
     const bool want275 = r.routed275 && family.routed275_site;
-    return out + " pack=" + r.pack + " tier=" + std::string(tier_word(r.tier)) + " roles=" + roles_text(r.roles) +
+    return out + (include_path ? " pack=" + r.pack : std::string()) + " tier=" + std::string(tier_word(r.tier)) +
+           " roles=" + roles_text(r.roles) +
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
            (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
            ((want325 || want275)
                 ? std::string(routed_word(want325, want275)) + " (requested; in place of " + std::string(family.routed_storage) + ")"
                 : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
+}
+
+// Canonical post-load effective identity of a rank's hybrid rot-lut head, for cross-rank agreement and cache keys.
+// Depends only on verified pack content, bound role and active wide arithmetic (never on the filesystem path), so two
+// ranks mounting the same bytes at different paths agree, two ranks with different bytes at the same path disagree,
+// and a rank that declined locally (OOM, SP4 conflict, shape mismatch) disagrees with a peer that bound the head.
+[[nodiscard]] inline std::string effective_head_identity(bool requested, bool bound, std::string_view tag,
+                                                         std::string_view content_hex, Role role,
+                                                         WideRoute wide, bool wide_f16_resident) {
+    if (!bound) return requested ? "declined" : "none";
+    std::string out(tag);
+    out += ":role=";
+    out += role_name(role);
+    out += ":wide=";
+    out += (wide == WideRoute::f16 && wide_f16_resident) ? "f16" : "off";
+    if (!content_hex.empty()) {
+        out += ":content=";
+        out += content_hex;
+    }
+    return out;
+}
+
+// 256-bit SHA-256 digest of a canonical effective head identity string.
+[[nodiscard]] Digest256 effective_head_digest(std::string_view identity);
+
+// Post-load effective hybrid head agreement across a rank pair. Exchanges the 32-byte SHA-256 digest of
+// `local_identity` and refuses the pair whenever the two ranks' effective heads differ (local memory/SP4/shape
+// decline on one rank, different pack bytes under the same path, different role, or different active wide route).
+template <class Exchange>
+inline void agree_head_identity(std::string_view engine, std::uint32_t rank, std::string_view local_identity,
+                                Exchange&& exchange) {
+    const Digest256 local = effective_head_digest(local_identity);
+    Digest256 peer{};
+    exchange(std::as_bytes(std::span<const std::uint8_t, 32>(local.bytes)),
+             std::as_writable_bytes(std::span<std::uint8_t, 32>(peer.bytes)));
+    if (peer.bytes != local.bytes)
+        throw std::runtime_error(std::string(engine) + ": the ranks disagree on the hybrid rot-lut head (rank " +
+                                 std::to_string(rank) + " runs " + std::string(local_identity) +
+                                 "); bind the same STRIX_HYBRID_ROT_LUT_PACK on both ranks, or on neither");
 }
 
 }  // namespace strix::weight::hybrid_rot_lut

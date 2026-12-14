@@ -1346,6 +1346,10 @@ struct Engine::Impl {
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
     void load_hybrid_rot_lut(std::uint64_t vocab_first);
+    [[nodiscard]] std::string hybrid_head_identity() const {
+        return hybrid.effective_head_identity(
+            resident.head && ::strix::weight::hybrid_rot_lut::process_request().on(), hybrid_head);
+    }
     // True when the overlay's head ran the pass ([count][kHidden] FP32 -> y [count][vn]); false: the caller's head runs.
     bool hybrid_head_rows(const float* x, std::size_t count, float* y, ::strix::weight::hybrid_rot_lut::Pass pass,
                           hipStream_t stream) {

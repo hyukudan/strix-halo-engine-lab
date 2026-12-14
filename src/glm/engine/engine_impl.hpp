@@ -511,12 +511,14 @@ struct Engine::Impl {
     // unchanged. The routed experts are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
+    std::string hybrid_head_id = "none";
     void bind_hybrid_rot_lut();
     // The effective outcome both ranks agreed on (hybrid_rot_lut_agreement.hpp identity_text), "" when the request is off:
     // published to the receipts, the pair hello and the prefix identity through Engine::hybrid_identity().
     std::string hybrid_identity;
     // Device bytes of the overlay head staged beside the trellis head (0: no overlay head to stage); the ledger's swap peak.
     std::uint64_t hybrid_swap_peak_bytes() const;
+    [[nodiscard]] std::string hybrid_routed_identity() const;
     // STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325 (glm/load/glm_hybrid_rot_lut.hpp): the MoE layers whose 288 x 3 routed
     // matrices the pack codes as rot-lut325 entries. Decided before the memory plan (open_routed_rot_lut325, host only),
     // so the plan and the load both skip those layers' EXL3 routed slices and allocate one bank per layer instead

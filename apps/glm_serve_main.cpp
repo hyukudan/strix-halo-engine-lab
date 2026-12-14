@@ -1663,6 +1663,12 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                      (eng.decode_xfer_enabled() ? "1" : "0") + " prefill " + prefill_mode + " pipeline " +
                      std::to_string(eng.prefill_pipeline()) + " mtp " + std::to_string(mtp_on ? 1 : 0) + " g2 " + std::to_string(serve_g2 ? 1 : 0) +
                      " kmax " + std::to_string(eff.kmax) + " adaptive " + std::to_string(eff.adaptive ? 1 : 0) + "\n";
+            // Post-load effective hybrid rot-lut identity (verified SHA-256 content, role, wide route, replaced layers,
+            // or "declined"): path-independent for rank pairing and content-addressed for prefix-cache invalidation.
+            if (const std::string hy_head = eng.hybrid_head_identity(); hy_head != "none")
+                ident += "hybrid_rot_lut_head " + hy_head + "\n";
+            if (const std::string hy_routed = eng.hybrid_routed_identity(); hy_routed != "none")
+                ident += "hybrid_rot_lut_routed " + hy_routed + "\n";
             hello.identity_hash = gs::fnv1a64(ident);
             if (deployment.plan) hello.identity_hash = gs::fnv1a64(deployment.plan->hash(), hello.identity_hash);
         }

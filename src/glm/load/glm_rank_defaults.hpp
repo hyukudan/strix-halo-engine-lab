@@ -1043,7 +1043,7 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
         // The pair identity (include_asset_receipt false) carries the request without its path: device peers may mount the
         // same pack elsewhere, and the loaded pack's content is agreed by the post-load head vote and the hybrid lever.
         s += include_asset_receipt || !e.hybrid_rot_lut.request.on()
-                 ? "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n"
+                 ? "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut, include_asset_receipt) + "\n"
                  : "effective " + strix::weight::hybrid_rot_lut::request_identity(e.hybrid_rot_lut.request) + "\n";
     for (const auto& decline : e.unbound_levers.declines)  // unset: the effective text is unchanged
         s += "effective " + strix::profile::decline_line(decline) + "\n";

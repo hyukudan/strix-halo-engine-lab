@@ -714,6 +714,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
             if (!window) {  // nothing is half bound
                 m.hybrid_head.clear();
+                m.hybrid = {};
                 break;
             }
             m.hybrid_head.emplace_back(sl, window);
@@ -868,16 +869,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         {   // Each rank binds its own vocabulary slice of the hybrid head, and the cross-slice arg-max compares the two
             // halves: both ranks must run the same head (the same pack, or the model's own on both). Both ranks call
             // this, with or without a pack; a disagreement refuses the pair instead of serving mixed logits.
-            const std::string mine = hybrid_head_identity();
-            std::uint64_t local = 14695981039346656037ULL, peer = 0;
-            for (const char ch : mine) local = (local ^ static_cast<unsigned char>(ch)) * 1099511628211ULL;
-            options.communicator->exchange_host(std::as_bytes(std::span<const std::uint64_t>(&local, 1U)),
-                                                std::as_writable_bytes(std::span<std::uint64_t>(&peer, 1U)),
-                                                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6879686dU, 0U});
-            if (peer != local)
-                throw std::runtime_error("deepseek41 batch forward: the ranks disagree on the hybrid rot-lut head (rank " +
-                                         std::to_string(options.rank) + " runs " + mine +
-                                         "); bind the same STRIX_HYBRID_ROT_LUT_PACK on both ranks, or on neither");
+            strix::weight::hybrid_rot_lut::agree_head_identity(
+                "deepseek41 batch forward", options.rank, hybrid_head_identity(),
+                [&](std::span<const std::byte> out, std::span<std::byte> in) {
+                    options.communicator->exchange_host(
+                        out, in, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6879686dU, 0U});
+                });
         }
         const bool requested = strix::ds41::engram_from_lead_default();
         // Use the maximum admitted step, independent of projection TP admission.

@@ -691,8 +691,9 @@ void Engine::Impl::bind_hc_bank() {
 // drafter-labelled head serves the draft pass only and the trellis head stays for the target passes.
 void Engine::Impl::bind_hybrid_rot_lut() {
     namespace hy = ::strix::weight::hybrid_rot_lut;
+    if (lib.planning()) return;
     const hy::Request& request = hy::process_request();
-    if (!request.on() || lib.planning()) return;
+    if (!request.on()) return;
     const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
     const bool pair = opt.world == 2;
     const bool can_vote = pair && comm != nullptr && !opt.external_exchange && !load_test;
@@ -783,6 +784,7 @@ void Engine::Impl::bind_hybrid_rot_lut() {
         // Every rank keeps the incumbent head: a rank that staged frees it, a rank that declined already holds nothing.
         const bool had = static_cast<bool>(hybrid_head);
         drop_staged();
+        hybrid_head_id = hybrid.effective_head_identity(request.on() && head.prepared != nullptr, hybrid_head);
         if (had)
             static_cast<void>(::strix::profile::record_decline(
                 hy::decline_of("head@" + routed325.overlay.summary().tag, ::strix::profile::DeclineOrigin::load, regime, decision.reason),
@@ -791,6 +793,7 @@ void Engine::Impl::bind_hybrid_rot_lut() {
     }
 
     // 3. Commit: the overlay head serves the passes it supersedes, so the trellis head is released.
+    hybrid_head_id = hybrid.effective_head_identity(true, hybrid_head);
     const bool release = hy::supersedes(hybrid_head.role);
     const std::uint64_t base_bytes = mem::prepared_bytes(Lib::raw_trellis_bytes(head.raw), std::uint64_t{head.raw.input} * 2U,
                                                          std::uint64_t{head.raw.output} * 2U, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);
@@ -2152,8 +2155,23 @@ std::shared_ptr<Exchange> Engine::exchange() const { return impl_->fallback_xch;
 bool Engine::decode_xfer_enabled() const { return impl_->decode_xch != nullptr; }
 bool Engine::model_fast_i4() const { return impl_->model_fast_i4; }
 bool Engine::kv_shard_enabled() const { return impl_->kv_shard != nullptr; }
+<<<<<<< HEAD
 const std::string& Engine::hybrid_identity() const { return impl_->hybrid_identity; }
+||||||| parent of abda9e81f6 (fix(weight,ds41,glm,minimax): enforce post-load effective hybrid head agreement across ranks (I-02))
+=======
+std::string Engine::Impl::hybrid_routed_identity() const {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    const hy::Request& request = hy::process_request();
+    if (routed325.plan.replaced == 0U) return request.on() && request.routed ? "declined" : "none";
+    std::string out = routed325.overlay.summary().tag + ":content=" + routed325.overlay.content_hex() + ":layers=";
+    for (unsigned l = 0; l < routed325.plan.layers.size(); ++l) out += routed325.plan.replaces(l) ? '1' : '0';
+    return out;
+}
+
+>>>>>>> abda9e81f6 (fix(weight,ds41,glm,minimax): enforce post-load effective hybrid head agreement across ranks (I-02))
 unsigned Engine::prefill_pipeline() const { return impl_->opt.pf_pipeline; }
+std::string Engine::hybrid_head_identity() const { return impl_->hybrid_head_id; }
+std::string Engine::hybrid_routed_identity() const { return impl_->hybrid_routed_identity(); }
 void Engine::set_prefill(std::shared_ptr<PrefillPath> p) {
     // Before load() the path is only stored; load() installs it once the weights exist (Impl::install_prefill).
     if (p && impl_->loaded) impl_->install_prefill(*p);

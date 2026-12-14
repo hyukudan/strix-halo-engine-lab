@@ -221,6 +221,9 @@ public:
     [[nodiscard]] std::size_t cb4_tensors() const noexcept;
     // The weight overlay's description line (empty without one).
     [[nodiscard]] std::string overlay_description() const;
+    // STRIX_HYBRID_ROT_LUT_PACK: post-load effective head identity ("none", "declined", or the bound pack's
+    // content-addressed head identity). Agreed across ranks at load before any cross-slice argmax.
+    [[nodiscard]] std::string hybrid_head_identity() const;
     // The exact storage forms in use: "packed sites N, BF16 routers N, F8 rows N".
     [[nodiscard]] std::string storage_description() const;
     // Device logits of the last step, [row][vocab] on stream(); with world 2 only this rank's vocabulary slice is valid.
