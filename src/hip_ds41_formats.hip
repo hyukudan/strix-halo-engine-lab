@@ -2047,6 +2047,16 @@ void enqueue_decode_engram_rows(const void* rows, std::size_t row_count, float* 
     engram::hip::enqueue_row_prep<engram::RowPrepForm::decode, engram::RowScale::e8m0_per32, 256U>(v, static_cast<hipStream_t>(stream));
     check(hipGetLastError(), "engram decode launch");
 }
+void enqueue_decode_engram_rows_bf16(const void* rows, std::size_t row_count, float* out, void* stream) {
+    engram::RowPrepView v;
+    v.form = engram::RowPrepForm::decode_bf16;
+    v.fmt = engram::RowFormat{256U, engram::RowScale::e8m0_per32};
+    v.rows = static_cast<const std::uint8_t*>(rows);
+    v.row_count = row_count;
+    v.out = out;
+    engram::hip::enqueue_row_prep<engram::RowPrepForm::decode_bf16, engram::RowScale::e8m0_per32, 256U>(v, static_cast<hipStream_t>(stream));
+    check(hipGetLastError(), "engram decode bf16 launch");
+}
 void enqueue_decode_scalar_tables(float* out, void* stream) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, scalar_tables_kernel, dim3(1), dim3(256), 0, static_cast<hipStream_t>(stream), out);
     check(hipGetLastError(), "scalar tables launch");

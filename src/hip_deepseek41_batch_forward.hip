@@ -1,4 +1,5 @@
 #include "deepseek41/serve/batch_forward_impl.hpp"
+#include "strix/ds41_a8_readers.hpp"
 #include "strix/levers.hpp"
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
@@ -867,8 +868,18 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         return bv;
     };
     bool x_a8 = false;  // codes/deltas/sums hold the A8 of the current x
+    // A8 operands are written only for a reader that takes them (strix/ds41_a8_readers.hpp): a site this process runs
+    // from the trellis pack (trellis_site / trellis_attn hold exactly those, after the pack's class selection and
+    // preparation) reads the F32 rows. Same F32 outputs, same bits.
+    const auto a8_routes = [&](std::uint32_t l, const std::string& prefix) {
+        ds41::A8SiteRoutes r;
+        r.q_a_trellis = m.trellis_site(prefix + "attn_q_a.weight") != nullptr;
+        r.kv_trellis = m.trellis_site(prefix + "attn_kv.weight") != nullptr;
+        r.o_a_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_a.empty();
+        r.o_b_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_b.empty();
+        return r;
+    };
     bool kv_done = false;
-    bool o_a_trellis = false;  // an o_a ran from the trellis pack (no A8 of o_low for a Q8 o_b)
     const auto flush_post = [&] {
         if (!post.on) return;
         ds41::enqueue_hc_expand(post.sub, post.residual, post.mixes, R, H, stream_now(), st, post.sub_low, post.sub_high);
@@ -1143,11 +1154,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 const ds41::HcMix* collapse = at ? (m.identity_pre ? nullptr : m.mix_ffn.p) : m.mix_attn.p;
                 // not with STRIX_DS41_BATCH_PREFETCH: its touch kernel already fills the o_b exchange window (P17.5 G6: +0.6..1.2 ms)
                 const bool late = at && site_mix && m.distributed() && m.options.tp_attention && (m.prefetch_bytes == 0U || m.prefetch_stream != nullptr) && late_hc_layer(layer);
-                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p, m.codes.p,
-                             m.deltas.p, m.sums.p);
+                // the ffn input's A8 always has a reader (the routed experts); the attention input's only a Q8 q_a / kv
+                const bool site_a8 = !at || ds41::a8_edges(a8_routes(layer, p)).attn_input;
+                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p,
+                             site_a8 ? m.codes.p : nullptr, site_a8 ? m.deltas.p : nullptr, site_a8 ? m.sums.p : nullptr);
                 if (late) late_mix = site_mix;
                 site_mix = nullptr;
-                x_a8 = true;
+                x_a8 = site_a8;
                 break;
             }
             float* v = s.site == "q" ? m.qr.p : s.site == "kv" ? m.kv.p : m.x.p;
@@ -1199,7 +1212,6 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         for (std::size_t g = 0; g < ta.o_a.size(); ++g)
                             ds41::enqueue_trellis_linear(*ta.o_a[g], m.o.p + g * o_width, m.o_low.p + g * c.o_lora_rank, R, in_width, out_width, false,
                                                          st);
-                    o_a_trellis = true;
                     break;
                 }
                 if (s.op == Op::o_b && !ta.o_b.empty()) {
@@ -1295,7 +1307,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 const std::uint32_t full = c.o_groups * c.o_lora_rank, half = full / 2U;
                 in = m.o_low.p;
                 in_width = tp ? half : full;
-                if (!attn_a8 || o_a_trellis) ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
+                // o_low's A8 for this Q8 o_b: from o_a's epilogue, else quantized here (THIS layer's o_a on the trellis
+                // pack, or the combine's A8 off)
+                if (ds41::o_b_quantizes(a8_routes(layer, p), attn_a8))
+                    ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 v.width = half;
                 v.row_width = full;
                 v.count = H;
@@ -1447,9 +1462,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             if (attn_a8 && s.op == Op::o_a) {  // its input's A8 from the attention combine; its output's A8 for o_b
                 v.codes = m.o_codes.p;
                 v.deltas = m.o_deltas.p;
-                v.a8_codes = m.site_codes.p;
-                v.a8_deltas = m.site_deltas.p;
-                v.a8_sums = m.site_sums.p;
+                if (ds41::a8_edges(a8_routes(layer, p)).o_low) {  // a trellis o_b reads the F32 o_low
+                    v.a8_codes = m.site_codes.p;
+                    v.a8_deltas = m.site_deltas.p;
+                    v.a8_sums = m.site_sums.p;
+                }
                 ds41::enqueue_q8_0_a8(v, st);
                 break;
             }
@@ -1662,7 +1679,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.o = m.o.p + std::size_t{g.first} * heads_local * D;
                 v.tickets = m.attn_tickets.p + std::size_t{g.first} * attn::hip::kAttnGroupCount;
                 v.heads = heads_local;
-                if (attn_a8) {
+                if (attn_a8 && ds41::a8_edges(a8_routes(layer, p)).attn_output) {  // a trellis o_a reads the F32 o
                     v.codes = m.o_codes.p + std::size_t{g.first} * heads_local * D;
                     v.deltas = m.o_deltas.p + std::size_t{g.first} * heads_local * D / 32U;
                     v.sums = m.o_sums.p + std::size_t{g.first} * heads_local * D / 32U;
@@ -1977,6 +1994,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         }
         case Op::head: {
             const bool hybrid_head = !m.hybrid_head.empty();
+            // the final norm's A8 only for the Q8 head (the overlay's and the trellis head read the F32 rows)
+            const bool head_a8 = ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
             m.head_rows_valid = ds41::head_rows_form(hybrid_head, !m.trellis_head.empty() && m.headout, R);
             // gate runs (gather) and world-1 kept logits read [row][vocab]: rows projected to head_rows go to logits too
             const auto head_rows_to_logits = [&] {
@@ -1995,12 +2014,12 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             const auto enqueue_head = [&] {
                 if (fuse_hc) {
                     enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p,
-                                 hybrid_head ? nullptr : m.site_codes.p, hybrid_head ? nullptr : m.site_deltas.p,
-                                 hybrid_head ? nullptr : m.site_sums.p, false);
+                                 head_a8 ? m.site_codes.p : nullptr, head_a8 ? m.site_deltas.p : nullptr,
+                                 head_a8 ? m.site_sums.p : nullptr, false);
                 } else {
                     ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
                     ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
-                    if (!hybrid_head)
+                    if (head_a8)
                         ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 }
                 if (hybrid_head) {  // the overlay's head, as DeviceForward: integer evaluation of the final-normed FP32 rows

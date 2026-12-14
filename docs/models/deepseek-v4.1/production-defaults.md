@@ -74,7 +74,7 @@ full-workload gate; confirmed in a combined measurement.
 | `STRIX_DS41_ATTN_LEAN` | 3 (`=0` off, `=1` keeps the previous key dequantisation, `=2` the previous QK, softmax and PV) | packed-attention chunk kernels in fewer instructions, same values in the same order; serve TTFT 8,399 / 32,499 / 44,699 tokens -1.9 / -1.4 / -2.4 % (level 2) vs `=0`, logits and generated ids identical; level 3 vs 2: prefill window -7.0 % (32 heads) / -9.2 % (64 heads) per 8-row window, bytes equal |
 | `STRIX_DS41_PREFILL_MOE_V2` | on (`=0` off; `STRIX_DS41_PREFILL_MOE_BAND`, default 4) | split IQ2_XXS gate/up and Q2_K down prefill kernels v2, same products and reduction tree; serve TTFT 8,399 / 32,499 / 44,699 tokens -5.9 / -6.9 / -8.0 % vs `=0`, logits and generated ids identical |
 | `STRIX_DS41_PREFILL_MOE_V2_Q8` | on (`=0` keeps the v1 split kernels for Q8_0) | v2 split kernels for the Q8_0 shared expert and the Q8_0 x A8 16-row projections, same products and reduction tree; shared expert gate/up -20 / -20 / -32 %, down -26 / -33 / -40 % at 2048 / 4096 / 8192 rows, routed experts unchanged; every non-NaN result and NaN position identical |
-| `STRIX_DS41_PREFILL_O_A8_FUSED` | on (`=0` keeps the separate quantization of o) | the exact attention combine writes o's A8 codes, deltas and sums; serve TTFT 8,399 / 32,499 tokens -1.3 / -1.2 % vs `=0`, logits and generated ids identical |
+| `STRIX_DS41_PREFILL_O_A8_FUSED` | on (`=0` keeps the separate quantization of o) | the attention combine writes o's A8 codes, deltas and sums (exact attention; also `ds41-attn-bf16flash-v1` layers, whose combine is the same code: same A8 bits as the separate pass, no timing receipt for that form yet); serve TTFT 8,399 / 32,499 tokens -1.3 / -1.2 % vs `=0` on the exact attention, logits and generated ids identical |
 | `STRIX_DS41_PREFILL_ROUTER_V2` | on (`=0` keeps the v1 scores kernel) | prefill router scores on 32-row x 32-expert blocks with the next chunk loaded during the current one, the decode router's chains; router 20.71 -> 5.87 ms per 8192-row call; serve TTFT 8,399 / 32,499 tokens -1.9 / -1.5 % vs `=0`, logits and generated ids identical |
 | `STRIX_DS41_DEFER_DECODER` | on (`=0` off) | a non-final server prefill piece skips its decoder cone (the next piece rebuilds what decoding needs; only the first decoder layer's compressed-KV / index entries of every row are kept); serve TTFT 32,499 / 44,699 tokens -3.3 / -5.9 % vs `=0`, logits and generated ids identical |
 | `STRIX_DS41_ENGRAM_SPLIT_READ` | on (`=0` off) | a prefill piece reads its first Engram layer's rows first, so that layer no longer waits for the later Engram layers' rows; serve TTFT 8,399 / 32,499 / 44,699 tokens -5.6 / -3.4 / -1.4 % vs `=0`, logits and generated ids identical |
@@ -117,6 +117,26 @@ With the trellis o_b site (below) the o_b product is the trellis plan, so the Q8
 the MoE half-sum ready path does.
 The read-ahead skips trellis sites (their own pack) and runs only in the Q8 o_b exchange windows, so with the trellis
 attention set it has little left to read in decode; it is kept on because it is exact and never slower.
+
+## Exact schedule controls without a device receipt
+
+These change launches only. Each keeps the bytes of the form it replaces, established by the host or device fixture
+named in its row; none has a timing receipt yet, so no gain is stated and every row keeps a switch that selects the
+previous form for a same-build comparison. A row that changes which launches overlap is off by default.
+
+| setting | default | what changes | identity evidence |
+|---|---|---|---|
+| `STRIX_DS41_PREFILL_KV16_REUSE` | on (`=0`: every layer converts again; read per run) | with `ds41-attn-bf16flash-v1`, a sequence's BF16 mirror of the compressed KV entries is converted once per KV source layer (2, 8, 14, 20) and entry count, and reused by the layers that read that source, instead of once on each of the 38 layers with compressed keys. A run always starts from an invalid mirror, and the source's own step (its compressor, the peer's final entries) or an imported state invalidates it. The per-layer mirror of the window ring is not affected. | the mirror is a pure function of the source's entries; `strix-ds41-kv16-mirror-tests` replays the layer walk (fresh, odd lengths, extends, group members, import, an abandoned run, the cone) and compares every mirror word read with the per-layer form |
+| `STRIX_DS41_ENGRAM_ROWS_FUSED` | on (`=0`: the decode launch, then the rounding launch; a cached lever) | prefill and decode steps prepare a piece's Engram rows (264-byte FP8 rows with E8M0 block scales to BF16-rounded FP32) in one launch of the shared row preparation's `decode_bf16` form instead of a decode launch followed by a rounding launch that read and wrote the same FP32 rows again. No norm is involved | the rounded value is the same FP32 product, rounded by the same function before the store instead of after a store and load; `strix-engram-row-prep-tests` compares the two forms and the model's CPU reference on all 65,536 (E4M3 code, E8M0 scale) pairs, NaN codes and zeros included; `strix-hip-ds41-formats-tests` holds the same comparison for the device kernels |
+| `STRIX_DS41_PREFILL_INDEX_SEGMENTS` | off (`=1` on; read per run) | the indexer of a prefill chunk's windows (query preparation, scores, selection, or the direct selection) runs in segment launches of up to four windows, the form the decode batch step uses, instead of one set of launches per window: 768 -> 192 launches for a 2,048-row chunk in windows of 8. A group's windows keep their lane scratches; the groups run in window order on the first lane's stream and the other lanes wait for them before their attention. This changes which launches overlap, so it is off until a device comparison. A layer with the opt-in BF16 tensor scores (`STRIX_DS41_HIP_INDEX_BF16`) keeps the per-window calls: the segment launcher has only the scalar scores kernel | the views and kernel bodies are those of the per-window calls; `strix-ds41-index-segments-tests` replays both schedules over the lane scratches (lanes 1 to 16, every mix of empty, direct and scored windows) with a negative control |
+
+Decode steps (DeviceForward and BatchForward) write an A8 operand (int8 codes, deltas and sums per 32 values) only
+for a site that reads it. A site the process runs from the trellis pack reads the FP32 rows, so with such a site the
+attention-site RMSNorm (when `attn_q_a` and `attn_kv` are both on the pack), the attention combine (`attn_output_a` on
+the pack), the `attn_output_a` product epilogue (`attn_output_b` on the pack) and the final norm (trellis head) leave
+the A8 out; a Q8 `attn_output_b` quantizes its input itself only on a layer whose `attn_output_a` is on the pack. The
+FP32 outputs and every A8 a site reads are unchanged; there is no switch. `strix-ds41-a8-readers-tests` walks every
+route combination against the previous rule (the table is `include/strix/ds41_a8_readers.hpp`).
 
 ## Current two-node defaults (2026-10-26)
 

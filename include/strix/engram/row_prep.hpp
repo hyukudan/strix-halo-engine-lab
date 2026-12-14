@@ -3,10 +3,12 @@
 //
 // Input: stored rows packed as the row reader writes them (include/strix/engram/row_reader.hpp: request i at
 // rows[i * fmt.bytes()]), in the RowFormat of include/strix/engram/spec.hpp. The gather (which table rows, read from
-// file / host / device) is the reader's; this stage turns packed rows into the projection input. Two forms:
+// file / host / device) is the reader's; this stage turns packed rows into the projection input. Three forms:
 //
-// decode (DeepSeek V4.1): out[i][j] = the decode_row value (E4M3 x scale, exact), FP32. DS41 rounds to BF16 in its
-//   own following launch (unchanged; enqueue_engram_rows_bf16).
+// decode: out[i][j] = the decode_row value (E4M3 x scale, exact), FP32.
+// decode_bf16 (DeepSeek V4.1): out[i][j] = bf(decode_j), the decode value rounded to BF16 (round to nearest even, a NaN
+//   kept as it is: numeric::round_to_bf16) in the FP32 container, in the same launch. The bits of decode followed by a
+//   rounding pass over out: the value between the two is an FP32 store and load. No norm.
 // head_rms_bf16: rows are (token, head) pairs, head-minor: head = i % heads. Per row, the model's
 //   torch.nn.RMSNorm(elements) with weight w[head] and eps = the dtype epsilon, in the declared arithmetic:
 //     x_j = bf(decode_j)                      (exact for unscaled E4M3: every E4M3 value is a BF16 value)
@@ -31,7 +33,7 @@
 
 namespace strix::engram {
 
-enum class RowPrepForm : std::uint8_t { decode, head_rms_bf16 };
+enum class RowPrepForm : std::uint8_t { decode, head_rms_bf16, decode_bf16 };
 
 // Device launch view (pointers are device memory; the same fields drive the host reference below).
 struct RowPrepView {
@@ -92,6 +94,10 @@ inline void row_prep_reference(const RowPrepView& v) {
         float* o = v.out + static_cast<std::size_t>(i) * n;
         if (v.form == RowPrepForm::decode) {
             for (std::uint32_t j = 0; j < n; ++j) o[j] = row_value(v.fmt, row, j);
+            continue;
+        }
+        if (v.form == RowPrepForm::decode_bf16) {
+            for (std::uint32_t j = 0; j < n; ++j) o[j] = numeric::round_to_bf16(row_value(v.fmt, row, j));
             continue;
         }
         for (std::uint32_t j = 0; j < n; ++j) x[j] = row_value(v.fmt, row, j);

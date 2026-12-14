@@ -6,6 +6,7 @@
 // follows ::strix::core::chunked_dot_of and the host reference bitwise.
 //
 // decode: one thread per value (the DeepSeek V4.1 kernel as qualified, moved here unchanged for e8m0_per32 x 256).
+// decode_bf16: the decode kernel with the BF16 rounding of its value before the store (one launch for DS41's rows).
 // head_rms_bf16: one wave per row (8 rows per 256-thread block); lane l holds values l, l + 32, ... in registers.
 #include "strix/engram/row_prep.hpp"
 
@@ -42,6 +43,17 @@ __global__ __launch_bounds__(256) void row_decode_kernel(const unsigned char* __
     const auto* row = rows + index / Elements * bytes;
     const unsigned j = static_cast<unsigned>(index % Elements);
     out[index] = row_value_device<Scale, Elements>(row, j);
+}
+
+template <RowScale Scale, std::size_t Elements>
+__global__ __launch_bounds__(256) void row_decode_bf16_kernel(const unsigned char* __restrict__ rows, unsigned long long row_count,
+                                                              float* __restrict__ out) {
+    constexpr std::size_t bytes = RowFormat{static_cast<std::uint32_t>(Elements), Scale}.bytes();
+    const unsigned long long index = static_cast<unsigned long long>(blockIdx.x) * 256U + threadIdx.x;
+    if (index >= row_count * Elements) return;
+    const auto* row = rows + index / Elements * bytes;
+    const unsigned j = static_cast<unsigned>(index % Elements);
+    out[index] = ::strix::numeric::round_to_bf16(row_value_device<Scale, Elements>(row, j));
 }
 
 template <RowScale Scale, unsigned Elements>
@@ -85,6 +97,10 @@ void enqueue_row_prep(const RowPrepView& v, hipStream_t stream) {
     if constexpr (Form == RowPrepForm::decode) {
         const auto values = static_cast<unsigned long long>(v.row_count) * Elements;
         hipLaunchKernelGGL((row_decode_kernel<Scale, Elements>), dim3(static_cast<unsigned>((values + 255U) / 256U)), dim3(256), 0,
+                           stream, v.rows, static_cast<unsigned long long>(v.row_count), v.out);
+    } else if constexpr (Form == RowPrepForm::decode_bf16) {
+        const auto values = static_cast<unsigned long long>(v.row_count) * Elements;
+        hipLaunchKernelGGL((row_decode_bf16_kernel<Scale, Elements>), dim3(static_cast<unsigned>((values + 255U) / 256U)), dim3(256), 0,
                            stream, v.rows, static_cast<unsigned long long>(v.row_count), v.out);
     } else {
         if (v.row_count > 0xFFFFFFFFULL - row_prep_rows_per_block) throw std::invalid_argument("Engram row prep: row_count");

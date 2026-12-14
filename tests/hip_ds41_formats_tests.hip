@@ -363,6 +363,50 @@ ExpertTensor expert_tensor(const std::map<std::string, const strix::gguf::Tensor
     return t;
 }
 
+// Engram rows to BF16 in one launch (enqueue_decode_engram_rows_bf16) against the decode launch with the rounding done
+// on the host over what it stored, and against the model's CPU reference, on every (E4M3 code, E8M0 scale) pair: row s
+// holds the 256 codes under the scale code s. NaN codes are compared too (the same product, the same kept NaN).
+void test_engram_rows_bf16() {
+    constexpr std::size_t rows = 256, row_bytes = strix::ds41::engram_row_bytes, n = strix::ds41::engram_row_elements;
+    std::vector<std::uint8_t> bytes(rows * row_bytes);
+    for (std::size_t s = 0; s < rows; ++s) {
+        auto* r = bytes.data() + s * row_bytes;
+        for (std::size_t j = 0; j < n; ++j) r[j] = static_cast<std::uint8_t>((j * 37U + s) & 0xffU);
+        for (std::size_t b = 0; b < row_bytes - n; ++b) r[n + b] = static_cast<std::uint8_t>(s);
+    }
+    Device<std::uint8_t> device(bytes.size());
+    device.upload(bytes.data(), bytes.size());
+    Device<float> plain(rows * n), fused(rows * n);
+    strix::ds41::enqueue_decode_engram_rows(device.data, rows, plain.data, nullptr);
+    strix::ds41::enqueue_decode_engram_rows_bf16(device.data, rows, fused.data, nullptr);
+    check(hipDeviceSynchronize(), "engram decode bf16");
+    auto two = plain.download();
+    for (auto& x : two) x = strix::numeric::round_to_bf16(x);
+    std::vector<float> host(rows * n);
+    for (std::size_t s = 0; s < rows; ++s) {
+        strix::ds41::decode_engram_row(std::span<const std::uint8_t, 264>(bytes.data() + s * row_bytes, 264),
+            std::span<float, 256>(host.data() + s * n, 256U));
+        for (std::size_t j = 0; j < n; ++j) host[s * n + j] = strix::numeric::round_to_bf16(host[s * n + j]);
+    }
+    const auto got = fused.download();
+    const auto bad_two = mismatches(got, two), bad_host = mismatches(got, host);
+    expect(bad_two == 0U, "Engram rows BF16 in one launch == decode launch + rounding, all 65,536 (code, scale) pairs (" +
+                              std::to_string(bad_two) + " differ)");
+    expect(bad_host == 0U, "Engram rows BF16 in one launch == host reference, all 65,536 (code, scale) pairs (" +
+                               std::to_string(bad_host) + " differ)");
+    // a row count that does not fill the last block
+    Device<float> tail(rows * n);
+    std::vector<float> filled(rows * n, 7.0F);
+    tail.upload(filled.data(), filled.size());
+    strix::ds41::enqueue_decode_engram_rows_bf16(device.data, 3U, tail.data, nullptr);
+    check(hipDeviceSynchronize(), "engram decode bf16 tail");
+    const auto t = tail.download();
+    bool ok = true;
+    for (std::size_t i = 0; i < t.size(); ++i)
+        ok = ok && std::bit_cast<std::uint32_t>(t[i]) == std::bit_cast<std::uint32_t>(i < 3U * n ? host[i] : 7.0F);
+    expect(ok, "Engram rows BF16 in one launch: 3 rows written, nothing after them");
+}
+
 void test_real_experts(const std::string& path, const std::vector<std::string>& names, const std::vector<std::uint32_t>& experts) {
     const auto file = strix::gguf::read_file(path);
     std::map<std::string, const strix::gguf::TensorInfo*> tensors;
@@ -1377,6 +1421,7 @@ int main() try {
     test_scalar_tables();
     test_declared_functions();
     test_synthetic();
+    test_engram_rows_bf16();
     const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
     const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
     if (const char* only = ::strix::levers::raw("STRIX_DS41_ROUTER_BENCH"); only && *only == '1' && q2 && *q2) {
