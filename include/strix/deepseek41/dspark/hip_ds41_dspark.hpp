@@ -124,6 +124,18 @@ public:
     };
     [[nodiscard]] static MarkovConfig markov_config();
     [[nodiscard]] MarkovConfig markov() const noexcept;
+    // Admission of the candidate chain (strix/spec/dspark/markov_cand_gate.hpp), read at construction:
+    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE=1 decides it on the device with one rank (no host wait inside a draft, none
+    // per lane of a batched pass; the counts ride the reply in pinned host words and a refused chain is redone with the
+    // full chain after it); 0 or unset keeps the host form (the counts are downloaded mid-draft). Same drafts bit for bit.
+    // form / reason: the last chain call's resolution; device_chains: candidate chains admitted on the device; refused:
+    // those redone with the full chain.
+    struct MarkovGateStats {
+        std::uint64_t device_chains = 0, refused = 0;
+        const char* form = "host";
+        const char* reason = "off";
+    };
+    [[nodiscard]] MarkovGateStats markov_gate_stats() const noexcept;
     // Forgets every appended row (new sequence).
     void reset();
     [[nodiscard]] ContextSnapshot export_context() const;
@@ -151,8 +163,10 @@ public:
     [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences);
 
 private:
+    // counts: pinned words of a device-admitted candidate chain (nullptr: host form); *gated_out: that form ran.
     [[nodiscard]] Draft draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
-                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply);
+                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply, std::uint32_t* counts,
+                                   bool* gated_out);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -276,6 +276,7 @@
 {"STRIX_DS41_DSPARK_COSTLOG", "text", "site", "unclassified", ""},
 {"STRIX_DS41_DSPARK_FORCE", "text", "site", "unclassified", ""},
 {"STRIX_DS41_DSPARK_MARKOV", "text", "site", "unclassified", "docs/measured-gains.es.md"},
+{"STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", "text", "site", "exact", "docs/models/deepseek-v4.1/dspark-drafter.md"},
 {"STRIX_DS41_DSPARK_MEMLOG", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_DSPARK_TRACE", "text", "site", "diagnostic", ""},
 {"STRIX_DS41_DSPARK_VOCAB", "text", "site", "unclassified", "docs/models/deepseek-v4.1/dspark-drafter.md"},

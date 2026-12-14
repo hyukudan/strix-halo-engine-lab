@@ -66,6 +66,9 @@ SITE_TIERS = {
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: where the candidate Markov chain's admission is decided (host wait or
+    # device test of the same counts); the same drafts bit for bit (tests/dspark_markov_gate_tests.cpp). Default off.
+    "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
     # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.

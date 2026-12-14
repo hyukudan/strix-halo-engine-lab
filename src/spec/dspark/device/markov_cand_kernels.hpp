@@ -11,6 +11,8 @@
 //
 // Payload (per rank, same size on every rank): ids [rows][C] u32 | counts [rows] u32 | scores [rows][C] f32 |
 // hval [rows][hmax] f32 (the values of the H members this rank owns, zero padded to hmax).
+#include "strix/spec/dspark/markov_cand_gate.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -432,11 +434,13 @@ __global__ __launch_bounds__(256) void v2_emit_kernel(L lg, std::uint32_t C, uns
     if (i < hmax) pv.hval[static_cast<std::size_t>(k) * hmax + i] = i < nh_own ? row[hpos[i]] : 0.0F;
 }
 // One chain step of row k over [own top-C | peer top-C | own H | peer H]; one wave per candidate, 8 per block. Both
-// payloads' counts of every chained row must be C: callers check them on the host (a nonfinite logit -> the full chain).
+// payloads' counts of every chained row must be C: callers check them on the host (a nonfinite logit -> the full chain),
+// or launch gated_cand_kernel, which checks them on the device (strix/spec/dspark/markov_cand_gate.hpp).
 template <class Dec>
-__global__ void cand_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k, unsigned rows,
-                            const unsigned char* own, const unsigned char* peer, unsigned C, const std::uint32_t* hown, unsigned nh_own,
-                            const std::uint32_t* hpeer, unsigned nh_peer, unsigned hmax, Cand* cand) {
+__device__ __forceinline__ void cand_body(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k,
+                                          unsigned rows, const unsigned char* own, const unsigned char* peer, unsigned C,
+                                          const std::uint32_t* hown, unsigned nh_own, const std::uint32_t* hpeer, unsigned nh_peer,
+                                          unsigned hmax, Cand* cand) {
     __shared__ float best_v[8];
     __shared__ std::uint32_t best_i[8];
     const Payload a = view(const_cast<unsigned char*>(own), C, rows), b = view(const_cast<unsigned char*>(peer), C, rows);
@@ -473,8 +477,14 @@ __global__ void cand_kernel(const std::uint16_t* w1, const std::uint16_t* w2, co
         cand[blockIdx.x] = bst;
     }
 }
+template <class Dec>
+__global__ void cand_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k, unsigned rows,
+                            const unsigned char* own, const unsigned char* peer, unsigned C, const std::uint32_t* hown, unsigned nh_own,
+                            const std::uint32_t* hpeer, unsigned nh_peer, unsigned hmax, Cand* cand) {
+    cand_body<Dec>(w1, w2, prev, k, rows, own, peer, C, hown, nh_own, hpeer, nh_peer, hmax, cand);
+}
 // The best of the per-block candidates, writing the next prev on device (and the pick when out != nullptr).
-__global__ void pick_kernel(const Cand* cand, std::uint32_t n, Cand* out, std::uint32_t* prev_out) {
+__device__ __forceinline__ void pick_body(const Cand* cand, std::uint32_t n, Cand* out, std::uint32_t* prev_out) {
     __shared__ float rv[256];
     __shared__ std::uint32_t ri[256];
     Cand b{-__builtin_huge_valf(), 0xffffffffU};
@@ -495,6 +505,29 @@ __global__ void pick_kernel(const Cand* cand, std::uint32_t n, Cand* out, std::u
         if (out != nullptr) *out = Cand{rv[0], ri[0]};
         *prev_out = ri[0];
     }
+}
+__global__ void pick_kernel(const Cand* cand, std::uint32_t n, Cand* out, std::uint32_t* prev_out) { pick_body(cand, n, out, prev_out); }
+
+// ---- device-admitted chain (markov_cand_gate.hpp, Form::device) ----
+// The same chain step and pick, run only when rows 0..chained-1 of both payloads hold C candidates (block-uniform test
+// over 2 x chained words, before any payload id is read). A refused chain writes nothing: the caller sees the counts in
+// its reply and runs the full chain. Same per-candidate arithmetic and order as cand_kernel / pick_kernel when admitted.
+__device__ __forceinline__ bool chain_admitted(const unsigned char* own, const unsigned char* peer, unsigned C, unsigned rows,
+                                               unsigned chained) {
+    const Payload a = view(const_cast<unsigned char*>(own), C, rows), b = view(const_cast<unsigned char*>(peer), C, rows);
+    return ::strix::spec::dspark::markov_gate::admitted(a.counts, b.counts, chained, C);
+}
+template <class Dec>
+__global__ void gated_cand_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, unsigned k, unsigned rows,
+                                  unsigned chained, const unsigned char* own, const unsigned char* peer, unsigned C, const std::uint32_t* hown,
+                                  unsigned nh_own, const std::uint32_t* hpeer, unsigned nh_peer, unsigned hmax, Cand* cand) {
+    if (!chain_admitted(own, peer, C, rows, chained)) return;
+    cand_body<Dec>(w1, w2, prev, k, rows, own, peer, C, hown, nh_own, hpeer, nh_peer, hmax, cand);
+}
+[[maybe_unused]] __global__ void gated_pick_kernel(const unsigned char* own, const unsigned char* peer, unsigned C, unsigned rows,
+                                                   unsigned chained, const Cand* cand, std::uint32_t n, std::uint32_t* prev_out) {
+    if (!chain_admitted(own, peer, C, rows, chained)) return;
+    pick_body(cand, n, nullptr, prev_out);
 }
 // Sum of squares of each W2 row (one wave per row, lane chains of 8 then the butterfly): ranking only.
 template <class Dec>

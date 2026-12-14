@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xabe16ed5203edc85ULL},
+{"CMakeLists.txt", 0x00302743c8dd1b07ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x8758cba494400769ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -125,6 +125,7 @@
 {"include/strix/spec/block/block_drafter.hpp", 0x73afab905f1d8913ULL},
 {"include/strix/spec/draft/drafter_discovery.hpp", 0xf68692918248568eULL},
 {"include/strix/spec/draft/speculation_default.hpp", 0x54810babf4ae3092ULL},
+{"include/strix/spec/dspark/markov_cand_gate.hpp", 0xf6bd728ffd01df80ULL},
 {"include/strix/spec/lane/draft_width.hpp", 0xba3e41fef31164d5ULL},
 {"include/strix/spec/lane/lane_speculation.hpp", 0xe795686f1c80c227ULL},
 {"include/strix/spec/lane/propose_round.hpp", 0xf4db5d16ac994c9dULL},
@@ -420,7 +421,7 @@
 {"src/session/parallel_job.cpp", 0x54ba14db5361338cULL},
 {"src/session/prefix_cache.cpp", 0x771f986a301ff239ULL},
 {"src/spec/block/block_drafter.cpp", 0xf44d5106f0488cf7ULL},
-{"src/spec/dspark/device/markov_cand_kernels.hpp", 0xf20c7f91a631cbc1ULL},
+{"src/spec/dspark/device/markov_cand_kernels.hpp", 0x42695242cb6c48ccULL},
 {"src/spec/dspark/device/tap_mean_device.hpp", 0x0858e4fda4d679e5ULL},
 {"src/spec/dspark/markov_wave_dot.hpp", 0x55962e59a77a5378ULL},
 {"src/spec/lane/lane_speculation.cpp", 0x2eecd8f3caa19d93ULL},
