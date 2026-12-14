@@ -1,22 +1,216 @@
 #pragma once
 // DeepSeek-V4.1 binding of the hybrid sidecar overlay (strix/weight/hybrid_rot_lut_overlay.hpp): the tensor naming map
 // and the roles this family's forwards (the rank command line's device forward and the server's batch forward) have a
-// launch site for. The routed expert banks (blk.N.ffn_*_exps) stay on the storage the family loads them in; the
-// overlay contract refuses a pack that codes one.
+// launch site for.
 //
 // Launch site today: the vocabulary head (output.weight), each rank's vocabulary slice as a row window, placed by
 // strix/ds41_head_rows.hpp in both forwards. The dense and shared-expert roles are admitted by the contract and stay
 // on their incumbent storage until their sites bind the shared launch (the pair cuts o_b by input columns, which a
 // row window does not express). The DSpark drafter is a checkpoint of its own: a pack bound to the target's
 // checkpoint carries no matrix of it.
+//
+// Routed replacement (kRoutedFamily below): the family's statement of a routed expert window on pair banks
+// (rot-lut325 or rot-lut275, STRIX_HYBRID_ROT_LUT_ROUTED), with its names, rank geometry, layer plan, identities and
+// host reference. kFamily, the family both forwards open, declares no routed site: neither forward has bound the
+// routed launch (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp: stage_a8, swiglu_clamped_a8,
+// project_a8) in place of its routed step yet, so a pack that codes a routed bank is refused by the serving paths as
+// before and every default path keeps its bits. A forward that binds the launch opens kRoutedFamily instead and skips
+// the incumbent bank of a replaced layer at plan time.
+#include "strix/core/rot_lut275.hpp"
+#include "strix/core/rot_lut325.hpp"
+#include "strix/moe/declared_exp.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
+#include "strix/weight/hybrid_rot_lut_routed.hpp"
+
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace strix::ds41::hybrid_rot_lut {
 
 namespace hy = weight::hybrid_rot_lut;
 
-
 inline constexpr hy::Family kFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", hy::classify_gguf_names,
                                     hy::mask(hy::Role::head), 0};
+
+// ---- routed replacement ----------------------------------------------------------------------------------------------------
+// Identity of a run with at least one replaced layer: the pair image evaluated by the integer walk
+// (core::rot_lut325::kIntegerIdentity / core::rot_lut275::kIntegerIdentity), the family's clamped SwiGLU and its
+// combine unchanged, the shared expert on its incumbent arithmetic. Not EXACT: its first gate is TURBO.
+inline constexpr std::string_view kRoutedIdentity325 = "ds41-routed-rot-lut325-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity275 = "ds41-routed-rot-lut275-a8g64-v1";
+[[nodiscard]] constexpr std::string_view routed_identity(unsigned bits) noexcept {
+    return bits == hy::kRouted275Bits ? kRoutedIdentity275 : bits == hy::kRoutedBits ? kRoutedIdentity325 : std::string_view{};
+}
+
+using hy::kRoutedMatrices;
+// Matrix 0 gate / 1 up / 2 down under the two namings of the checkpoint: the GGUF banks (one pack entry per expert,
+// "blk.L.ffn_gate_exps.weight#E", the plan tool's name of a bank member) and the per-expert tensors of the released
+// safetensors checkpoint ("layers.L.ffn.experts.E.w1.weight": w1 gate, w3 up, w2 down).
+inline constexpr std::array<std::string_view, kRoutedMatrices> kRoutedBankNames{"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+inline constexpr std::array<std::string_view, kRoutedMatrices> kRoutedTensorNames{"w1", "w3", "w2"};
+
+using hy::RoutedName;
+namespace detail {
+[[nodiscard]] constexpr bool number(std::string_view text, unsigned& out) noexcept {
+    if (text.empty() || text.size() > 9U) return false;
+    unsigned value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10U + static_cast<unsigned>(c - '0');
+    }
+    out = value;
+    return true;
+}
+[[nodiscard]] constexpr bool matrix_of(std::string_view name, const std::array<std::string_view, kRoutedMatrices>& names,
+                                       unsigned& out) noexcept {
+    for (unsigned m = 0; m < kRoutedMatrices; ++m)
+        if (name == names[m]) {
+            out = m;
+            return true;
+        }
+    return false;
+}
+}  // namespace detail
+
+[[nodiscard]] constexpr std::optional<RoutedName> parse_routed(std::string_view tensor) noexcept {
+    RoutedName name;
+    const auto field = [&](std::string_view& rest) {
+        const auto dot = rest.find('.');
+        const std::string_view head = rest.substr(0, dot);
+        rest = dot == std::string_view::npos ? std::string_view{} : rest.substr(dot + 1U);
+        return head;
+    };
+    if (tensor.starts_with("blk.")) {  // blk.L.ffn_{gate,up,down}_exps.weight#E
+        std::string_view rest = tensor.substr(4U);
+        if (!detail::number(field(rest), name.layer) || !detail::matrix_of(field(rest), kRoutedBankNames, name.matrix)) return std::nullopt;
+        if (!rest.starts_with("weight#") || !detail::number(rest.substr(7U), name.expert)) return std::nullopt;
+        return name;
+    }
+    if (tensor.starts_with("layers.")) {  // layers.L.ffn.experts.E.w{1,3,2}[.weight]
+        std::string_view rest = tensor.substr(7U);
+        if (!detail::number(field(rest), name.layer) || field(rest) != "ffn" || field(rest) != "experts") return std::nullopt;
+        if (!detail::number(field(rest), name.expert) || !detail::matrix_of(field(rest), kRoutedTensorNames, name.matrix)) return std::nullopt;
+        if (!rest.empty() && rest != "weight") return std::nullopt;
+        return name;
+    }
+    return std::nullopt;
+}
+
+// Both namings: a routed matrix by parse_routed; then the GGUF map, and for the released names the shared expert
+// (layers.L.ffn.shared_experts.wN.weight) and the attention projections (layers.L.attn.*.weight, norms excluded).
+[[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
+    if (parse_routed(tensor)) return {hy::Role::routed_expert, 0U, 0U};
+    if (tensor.find('#') != std::string_view::npos) return {};
+    if (const hy::Site site = hy::classify_gguf_names(tensor); site.role != hy::Role::unknown) return site;
+    if (!tensor.starts_with("layers.") || !tensor.ends_with(".weight") || tensor.find("norm") != std::string_view::npos) return {};
+    if (tensor.find(".ffn.shared_experts.w") != std::string_view::npos) return {hy::Role::shared_expert, 0U, 0U};
+    if (tensor.find(".attn.w") != std::string_view::npos) return {hy::Role::dense, 0U, 0U};
+    return {};
+}
+
+// The family of a forward that has bound the routed launch on both pair widths (see the note at the top).
+inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
+                                          hy::mask(hy::Role::head), 0, true, true};
+
+// The banks one rank holds for one replaced layer: whole experts [expert_first, expert_end) of the layer (the rank
+// owns the experts of its range; the routed step sends a row's selections to their owners). gate / up
+// [expert_width, hidden], down [hidden, expert_width], one resident image per matrix.
+template <class Shape>
+struct BasicRoutedGeometry {
+    Shape wide{}, down{};
+    [[nodiscard]] constexpr bool valid() const noexcept { return wide.bytes() != 0U && down.bytes() != 0U; }
+    [[nodiscard]] constexpr std::uint64_t bank_bytes() const noexcept { return 2ULL * wide.bytes() + down.bytes(); }
+};
+using RoutedGeometry325 = BasicRoutedGeometry<core::rot_lut325::Shape>;
+using RoutedGeometry275 = BasicRoutedGeometry<core::rot_lut275::Shape>;
+template <class Shape>
+[[nodiscard]] constexpr BasicRoutedGeometry<Shape> routed_geometry(unsigned hidden, unsigned expert_width, unsigned expert_first,
+                                                                   unsigned expert_end) noexcept {
+    if (expert_end <= expert_first) return {};
+    const unsigned experts = expert_end - expert_first;
+    return {Shape{expert_width, hidden, experts}, Shape{hidden, expert_width, experts}};
+}
+
+// Which layers the pack replaces (the shared rule, this family's names). Every layer [0, layers) of the target is a
+// MoE layer; a layer is replaced when every expert x 3 routed matrices of the model is a bound pair site of the
+// checkpoint shape and one width. A rank reads its own experts of a replaced layer and no incumbent bank of it.
+using hy::RoutedPlan;
+[[nodiscard]] inline RoutedPlan plan_routed(std::span<const hy::AdmittedSite> sites, unsigned layers, unsigned experts, unsigned hidden,
+                                            unsigned expert_width) {
+    hy::RoutedRule rule;
+    rule.experts = experts;
+    rule.hidden = hidden;
+    rule.expert_width = expert_width;
+    rule.lut275 = true;
+    rule.incumbent = "their incumbent storage";
+    return hy::plan_routed(sites, rule, parse_routed, [&](unsigned layer) -> std::string {
+        return layer < layers ? std::string{} : std::string("the layer is not a layer of the target");
+    });
+}
+
+// ---- host reference of the routed window on pair banks -----------------------------------------------------------------------
+// raw[slot][0, hidden) = L(down, e, A8(swiglu_clamped(L(gate, e, A8(x[r])), L(up, e, A8(x[r])), limit))) for slot =
+// r * top_k + k and e = ids[slot], an expert index of the bank. L is the format's integer evaluation (gemv_a8), A8 the
+// shared input stage (rot_lut_pair::stage_a8), the activation the family's declared clamped SwiGLU in FP32. x is
+// [rows][hidden]; the route weights and the ordered combine with the shared expert stay the family's own step, as
+// with every other routed storage. This is what the device sequence stage_a8, swiglu_clamped_a8, stage_a8, project_a8
+// computes, bit for bit.
+namespace detail {
+template <class Format, class View>
+void routed_reference(View gate, View up, View down, std::span<const float> x, unsigned rows, std::span<const std::uint32_t> ids,
+                      unsigned top_k, float limit, std::span<float> raw) {
+    const auto wide = gate.shape();
+    const auto narrow = down.shape();
+    const unsigned hidden = wide.columns, width = wide.rows;
+    if (wide.bytes() == 0U || narrow.bytes() == 0U || !(up.shape() == wide) || narrow.rows != hidden || narrow.columns != width ||
+        narrow.experts != wide.experts || rows == 0U || top_k == 0U || x.size() != std::size_t{rows} * hidden ||
+        ids.size() != std::size_t{rows} * top_k || raw.size() != ids.size() * hidden)
+        throw std::invalid_argument("ds41 routed pair reference: shapes do not agree");
+    for (const auto id : ids)
+        if (id >= wide.experts) throw std::out_of_range("ds41 routed pair reference: expert outside the bank");
+    const unsigned in_groups = hidden / core::rot_lut_pair::kGroup, act_groups = width / core::rot_lut_pair::kGroup;
+    std::vector<std::int8_t> codes(x.size()), act_codes(width);
+    std::vector<float> steps(std::size_t{rows} * in_groups), act_steps(act_groups), g(width), u(width);
+    core::rot_lut_pair::stage_a8(x, hidden, codes, steps);
+    for (std::size_t slot = 0; slot < ids.size(); ++slot) {
+        const std::size_t r = slot / top_k;
+        const auto row_codes = std::span<const std::int8_t>(codes).subspan(r * hidden, hidden);
+        const auto row_steps = std::span<const float>(steps).subspan(r * in_groups, in_groups);
+        Format::gemv_a8(gate, row_codes, row_steps, g, ids[slot]);
+        Format::gemv_a8(up, row_codes, row_steps, u, ids[slot]);
+        for (unsigned n = 0; n < width; ++n) g[n] = moe::declared_math::swiglu_clamped(g[n], u[n], limit);
+        core::rot_lut_pair::stage_a8(g, width, act_codes, act_steps);
+        Format::gemv_a8(down, act_codes, act_steps, raw.subspan(slot * hidden, hidden), ids[slot]);
+    }
+}
+struct Walk325 {
+    static void gemv_a8(core::rot_lut325::View m, std::span<const std::int8_t> codes, std::span<const float> steps, std::span<float> out,
+                        unsigned expert) {
+        core::rot_lut325::gemv_a8(m, codes, steps, 1U, out, expert);
+    }
+};
+struct Walk275 {
+    static void gemv_a8(core::rot_lut275::View m, std::span<const std::int8_t> codes, std::span<const float> steps, std::span<float> out,
+                        unsigned expert) {
+        core::rot_lut275::gemv_a8(m, codes, steps, 1U, out, expert);
+    }
+};
+}  // namespace detail
+
+inline void routed_reference(core::rot_lut325::View gate, core::rot_lut325::View up, core::rot_lut325::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk325>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut275::View gate, core::rot_lut275::View up, core::rot_lut275::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk275>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
 
 }  // namespace strix::ds41::hybrid_rot_lut

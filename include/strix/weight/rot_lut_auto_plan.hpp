@@ -5,6 +5,7 @@
 //
 //   mix "4+6"     routed expert banks 4-bit, dense projections and the vocabulary head 6-bit (rot-lut4+6-g32-v1)
 //   mix "325+6"   routed expert banks rot-lut325 (3.25-bit), dense projections and the vocabulary head 6-bit
+//   mix "275+6"   routed expert banks rot-lut275 (2.75-bit), dense projections and the vocabulary head 6-bit
 //   mix "6"       every matrix 6-bit (rot-lut6-g32-v1, the FAST candidate)
 //   mix "4"       every matrix 4-bit (rot-lut4-g32-v1)
 //
@@ -36,10 +37,11 @@
 
 namespace strix::weight::rot_lut::auto_plan {
 
-enum class Mix : std::uint8_t { lut4_6, lut325_6, lut6, lut4 };
+enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut6, lut4 };
 [[nodiscard]] constexpr std::optional<Mix> parse_mix(std::string_view text) noexcept {
     if (text == "4+6" || text == "6+4" || text == "mixed") return Mix::lut4_6;
     if (text == "325+6" || text == "6+325" || text == "pair+6") return Mix::lut325_6;
+    if (text == "275+6" || text == "6+275") return Mix::lut275_6;
     if (text == "6") return Mix::lut6;
     if (text == "4") return Mix::lut4;
     return std::nullopt;
@@ -47,6 +49,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut6, lut4 };
 [[nodiscard]] constexpr std::string_view mix_name(Mix mix) noexcept {
     return mix == Mix::lut4_6   ? "4+6"
          : mix == Mix::lut325_6 ? "325+6"
+         : mix == Mix::lut275_6 ? "275+6"
          : mix == Mix::lut6     ? "6"
                                 : "4";
 }
@@ -54,6 +57,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut6, lut4 };
     if (mix == Mix::lut6) return 6U;
     if (mix == Mix::lut4) return 4U;
     if (mix == Mix::lut325_6) return stage == family::Stage::moe ? kPairBits : 6U;
+    if (mix == Mix::lut275_6) return stage == family::Stage::moe ? kPair275Bits : 6U;
     return stage == family::Stage::moe ? 4U : 6U;
 }
 
@@ -162,17 +166,15 @@ struct Options {
         }
         const unsigned bits = bits_of(options.mix, stage);
         std::uint64_t bytes = 0;
-        if (bits == kPairBits) {
+        if (pair_width(bits)) {
             if (source.rows > UINT32_MAX || source.columns > UINT32_MAX) {
-                out.skipped.push_back({std::string(listed), "rows and columns must fit uint32 for rot-lut325"});
+                out.skipped.push_back({std::string(listed), "rows and columns must fit uint32 for " + std::string(pair_name(bits))});
                 return false;
             }
-            const auto shape = core::rot_lut325::Shape{static_cast<std::uint32_t>(source.rows),
-                                                       static_cast<std::uint32_t>(source.columns), 1U};
-            bytes = shape.bytes();
+            bytes = pair_payload_bytes(bits, source.rows, source.columns);
             if (bytes == 0U) {
                 out.skipped.push_back({std::string(listed),
-                                       "rot-lut325 needs complete 64-column groups and complete tiles"});
+                                       std::string(pair_name(bits)) + " needs complete 64-column groups and complete tiles"});
                 return false;
             }
         } else if (const auto status = rot_lut_payload_bytes(storage_of(bits), source.rows, source.columns, bytes); !status) {

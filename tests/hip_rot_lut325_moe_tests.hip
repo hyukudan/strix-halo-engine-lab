@@ -6,9 +6,19 @@
 //       1024 x 4096 gate / up and 4096 x 1024 down over 288 experts, top 8), integer walk against the FP32 walk of
 //       the same image, for a decode step, a verify window and grouped prompt rows. Synthetic codes; a number from
 //       here is a kernel receipt, not a model speed.
+// tests/hip_rot_lut275_moe_tests.hip includes this file with STRIX_PAIR_TEST_FORMAT rot_lut275: the same cases on the
+// 2.75-bit format (its walks; the input stage and the combine are shared).
 #include <hip/hip_runtime.h>
 
+#include "strix/moe/declared_exp.hpp"
+#include "strix/hip_rot_lut275_launcher.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
+
+#ifndef STRIX_PAIR_TEST_FORMAT
+#define STRIX_PAIR_TEST_FORMAT rot_lut325
+#define STRIX_PAIR_TEST_HIP hip_rot_lut325
+#define STRIX_PAIR_TEST_NAME "rot-lut325"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -25,8 +35,12 @@
 #include <vector>
 
 namespace {
-namespace rl = strix::core::rot_lut325;
-namespace gpu = strix::hip_rot_lut325;
+namespace rl = strix::core::STRIX_PAIR_TEST_FORMAT;
+namespace gpu {
+using strix::STRIX_PAIR_TEST_HIP::launch, strix::STRIX_PAIR_TEST_HIP::project_a8, strix::STRIX_PAIR_TEST_HIP::swiglu_a8;
+using strix::STRIX_PAIR_TEST_HIP::swiglu_clamped_a8;
+using strix::hip_rot_lut325::combine_pairs, strix::hip_rot_lut325::stage_a8;
+}  // namespace gpu
 
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
@@ -172,7 +186,8 @@ void stage_cases() {
 
 // One walk against the host statement: every pair p of `ids` (row-major [inputs, top]) on expert ids[p].
 // direct: pair p is group p. Otherwise the expert-major lists. chunk: 1 or 4.
-void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison) {
+// clamped: the gated walk with the clamped activation, on inputs large enough that both clamps act.
+void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false) {
     const std::string what = "N=" + std::to_string(s.rows) + " K=" + std::to_string(s.columns) + " E=" + std::to_string(s.experts) +
                              " R=" + std::to_string(inputs) + " top=" + std::to_string(top) + (grouped ? " grouped" : " direct") +
                              " chunk=" + std::to_string(chunk) + (gated ? " gated" : "");
@@ -182,7 +197,7 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     const auto gate_image = rl::pack(s, weights);
     const auto up_image = rl::pack(s, random_values(s.weights(), s.columns + 77U));
     const auto gate = rl::View::open(rl::bytes(gate_image)), up = rl::View::open(rl::bytes(up_image));
-    const auto x = random_values(std::size_t{inputs} * s.columns, inputs + 11U, 0.0031F);
+    const auto x = random_values(std::size_t{inputs} * s.columns, inputs + 11U, clamped ? 3.1F : 0.0031F);
     const auto staged = host_stage(x, s.columns);
     const unsigned pairs = inputs * top;
     std::vector<std::uint32_t> ids(pairs);
@@ -206,7 +221,9 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         rl::gemv_a8(gate, codes, steps, 1, gated ? std::span(g) : y, ids[slot]);
         if (gated) {
             rl::gemv_a8(up, codes, steps, 1, u, ids[slot]);
-            for (unsigned n = 0; n < s.rows; ++n) y[n] = rl::swiglu(g[n], u[n]);
+            for (unsigned n = 0; n < s.rows; ++n)
+                y[n] = clamped ? strix::moe::declared_math::swiglu_clamped(g[n], u[n], strix::core::rot_lut325::kSwigluClampLimit)
+                               : rl::swiglu(g[n], u[n]);
         }
     }
 
@@ -235,7 +252,10 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         bad.tiles[0] = bad.tiles[0].first(bad.tiles[0].size() - rl::kTileBytes);
         check(gpu::project_a8(bad, nullptr) == hipErrorInvalidValue, "short image accepted");
     }
-    ok(gated ? gpu::swiglu_a8(a, nullptr) : gpu::project_a8(a, nullptr));
+    if (clamped)
+        check(gpu::swiglu_clamped_a8(a, 6.0F, nullptr) == hipErrorInvalidValue, "a clamp limit without kernels accepted");
+    ok(clamped ? gpu::swiglu_clamped_a8(a, strix::core::rot_lut325::kSwigluClampLimit, nullptr)
+               : gated ? gpu::swiglu_a8(a, nullptr) : gpu::project_a8(a, nullptr));
     ok(hipDeviceSynchronize());
     const auto y = dy.read();
     check(y.front() == kGuard && y.back() == kGuard, "walk wrote outside its pairs");
@@ -423,8 +443,8 @@ double median_us(std::vector<double> v) {
 int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsigned samples) {
     const rl::Shape wide{inter, hidden, experts}, down{hidden, inter, experts};
     check(wide.bytes() && down.bytes() && top && top <= experts && samples >= 3, "bench shape");
-    std::printf("bench shape: gate/up %u x %u, down %u x %u, %u experts, top %u; bank %.3f GiB (3.25 bit / weight)\n", inter, hidden,
-                hidden, inter, experts, top, static_cast<double>(2 * wide.bytes() + down.bytes()) / double(1ULL << 30));
+    std::printf("bench shape: gate/up %u x %u, down %u x %u, %u experts, top %u; bank %.3f GiB (%.2f bit / weight)\n", inter, hidden,
+                hidden, inter, experts, top, static_cast<double>(2 * wide.bytes() + down.bytes()) / double(1ULL << 30), rl::kBitsPerWeight);
     DeviceBlock d(wide, down);
     {
         std::vector<std::uint8_t> host(wide.bytes());
@@ -512,7 +532,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
     }
     (void)hipEventDestroy(t0);
     (void)hipEventDestroy(t1);
-    std::puts("rot-lut325 moe bench: synthetic codes, median of the samples after one discarded; state the power state and the "
+    std::puts(STRIX_PAIR_TEST_NAME " moe bench: synthetic codes, median of the samples after one discarded; state the power state and the "
               "kernel with any use of these numbers");
     return 0;
 }
@@ -525,13 +545,13 @@ int main(int argc, char** argv) try {
     if (status == hipErrorNoDevice || status == hipErrorInsufficientDriver || (status == hipSuccess && devices == 0)) return 77;
     ok(status);
     if (devices != 1) {
-        std::puts("Select one visible device for RotLUT-3.25 MoE parity");
+        std::puts("Select one visible device for " STRIX_PAIR_TEST_NAME " MoE parity");
         return 77;
     }
     hipDeviceProp_t prop{};
     ok(hipGetDeviceProperties(&prop, 0));
     if (prop.warpSize != 32) return 77;
-    std::printf("rot-lut325 moe device=%s wave=%d identity=%s\n", prop.name, prop.warpSize, std::string(rl::kIntegerIdentity).c_str());
+    std::printf(STRIX_PAIR_TEST_NAME " moe device=%s wave=%d identity=%s\n", prop.name, prop.warpSize, std::string(rl::kIntegerIdentity).c_str());
     if (argc >= 2 && std::string(argv[1]) == "--bench") {
         const auto arg = [&](int i, unsigned fallback) { return argc > i ? static_cast<unsigned>(std::strtoul(argv[i], nullptr, 10)) : fallback; };
         return bench(arg(2, 1024), arg(3, 4096), arg(4, 288), arg(5, 8), arg(6, 9));
@@ -546,6 +566,8 @@ int main(int argc, char** argv) try {
         }
     for (const unsigned chunk : {1U, 4U}) {
         walk_case({37, 2048, 7}, 9, 4, false, chunk, true, false);  // 37 panels: a burst that ends inside the matrix
+        walk_case({37, 2048, 7}, 9, 4, true, chunk, true, false, true);   // the clamped activation, grouped
+        walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true, true);    // the same on a decode step with a poisoned pair
         walk_case({38, 1024, 7}, 9, 4, true, chunk, false, true);   // two rows per tile, a poisoned pair
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true);    // a decode step with one expert outside the bank
         walks += 3;
@@ -556,9 +578,9 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
     window_case();
-    std::printf("rot-lut325 moe PASS stage=4 walks=%u blocks=4 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=4 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
-    std::fprintf(stderr, "rot-lut325 moe test: %s\n", e.what());
+    std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());
     return 1;
 }

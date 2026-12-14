@@ -23,7 +23,11 @@ private:
 struct PackMatrixSource {
     // q8_0: a GGUF Q8_0 matrix (ggml type 8, rows of K/32 blocks of 34 bytes: FP16 d, 32 int8), codes = the whole
     // payload, no separate scale plane; value = float(d) * q (exact in FP32), the engines' Q8_0 dequantisation.
-    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert };
+    // fp8_block32: E4M3 codes [rows, columns] with one E8M0 scale per 32 x 32 block ("<module>.scale" of a
+    // "<module>.weight", F8_E8M0 [ceil(rows / 32), ceil(columns / 32)]); value = e4m3(code) * 2^(scale - 127).
+    // mxfp4 (I8 [rows, columns / 2], two E2M1 codes per byte, low nibble first, one E8M0 per 32 columns of a row)
+    // binds its scale plane as "<name>_scale_inv" or as that sibling "<module>.scale".
+    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert, fp8_block32 };
     Encoding encoding{};
     std::size_t rows{}, columns{};
     Slice codes{}, scales{};

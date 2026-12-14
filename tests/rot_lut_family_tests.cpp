@@ -648,10 +648,23 @@ void test_discovery(const std::filesystem::path& root) {
     check(plan3256.lines.size() == 3U && plan3256.lines[0].bits == 6U && plan3256.lines[1].bits == 6U &&
               plan3256.lines[2].bits == rl::kPairBits && plan3256.payload_bytes < plan46.payload_bytes,
         "auto plan 325+6: routed matrices use rot-lut325");
+    ap::Options pair275;
+    pair275.mix = ap::Mix::lut275_6;
+    const auto plan2756 = ap::make(opened, [](std::string_view t) { return ap::generic_stage(t); }, pair275);
+    check(plan2756.lines.size() == 3U && plan2756.lines[0].bits == 6U && plan2756.lines[1].bits == 6U &&
+              plan2756.lines[2].bits == rl::kPair275Bits && plan2756.skipped.empty() && plan2756.weights == plan3256.weights &&
+              plan2756.payload_bytes < plan3256.payload_bytes &&
+              (plan3256.payload_bytes - plan2756.payload_bytes) * 26U == (rl::pair_payload_bytes(rl::kPairBits, 8U, 256U)) * 4U,
+        "auto plan 275+6: routed matrices use rot-lut275, 22 bytes per group against 26");
+    check(ap::text(plan2756).find(" 275 expert\n") != std::string::npos, "auto plan 275+6 text carries the width word 275");
     check(ap::text(plan46).find("lm_head.weight 6 head\n") != std::string::npos, "auto plan text is the --plan form");
     check(ap::parse_mix("4+6") == ap::Mix::lut4_6 && ap::parse_mix("325+6") == ap::Mix::lut325_6 &&
               ap::parse_mix("6") == ap::Mix::lut6 && ap::parse_mix("4") == ap::Mix::lut4 && !ap::parse_mix("5") &&
-              ap::mix_name(ap::Mix::lut4_6) == "4+6" && ap::mix_name(ap::Mix::lut325_6) == "325+6",
+              ap::mix_name(ap::Mix::lut4_6) == "4+6" && ap::mix_name(ap::Mix::lut325_6) == "325+6" &&
+              ap::parse_mix("275+6") == ap::Mix::lut275_6 && ap::parse_mix("6+275") == ap::Mix::lut275_6 &&
+              ap::mix_name(ap::Mix::lut275_6) == "275+6" && !ap::parse_mix("275") &&
+              ap::bits_of(ap::Mix::lut275_6, fam::Stage::moe) == rl::kPair275Bits && ap::bits_of(ap::Mix::lut275_6, fam::Stage::dense) == 6U &&
+              ap::bits_of(ap::Mix::lut275_6, fam::Stage::head) == 6U,
         "mix words");
     check(ap::generic_stage("blk.3.ffn_up_exps.weight") == fam::Stage::moe && ap::generic_stage("output.weight") == fam::Stage::head &&
               ap::generic_stage("blk.3.attn_q.weight") == fam::Stage::dense && !ap::generic_stage("blk.3.attn_norm.weight") &&

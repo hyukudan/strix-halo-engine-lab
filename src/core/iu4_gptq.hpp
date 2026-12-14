@@ -34,23 +34,76 @@ inline void accumulate_hessian(const float* x, std::size_t rows, std::size_t k, 
     }
 }
 
-// Lower Cholesky in place (row-major K x K, lower triangle used); throws if not positive definite.
-inline void cholesky_lower(std::vector<double>& a, std::size_t k) {
-    for (std::size_t j = 0; j < k; ++j) {
-        double d = a[j * k + j];
-        for (std::size_t p = 0; p < j; ++p) d -= a[j * k + p] * a[j * k + p];
-        if (!(d > 0.0)) throw std::runtime_error("gptq: Hessian not positive definite (raise damp)");
-        const double l = std::sqrt(d);
-        a[j * k + j] = l;
-        for (std::size_t i = j + 1; i < k; ++i) {
-            double s = a[i * k + j];
-            const double* ai = a.data() + i * k;
-            const double* aj = a.data() + j * k;
-            for (std::size_t p = 0; p < j; ++p) s -= ai[p] * aj[p];
-            a[i * k + j] = s / l;
+// Lower Cholesky in place (row-major K x K, lower triangle used, upper zeroed); throws if not positive definite.
+// Every entry is the sequential sum L(i, j) = (a(i, j) - L(i, 0) L(j, 0) - L(i, 1) L(j, 1) - ... ) / L(j, j) (the
+// diagonal: sqrt of a(j, j) minus the squares), one multiply and one subtract per term in ascending order. The panels
+// below only change when each term is subtracted, never the order nor the operations: a panel of kPanel columns is
+// finished (its own terms on top of the earlier panels'), then its terms are subtracted from every later entry, term
+// by term in ascending order. So the result is bitwise that of the column-by-column loop, for every thread count.
+inline void cholesky_lower(std::vector<double>& a, std::size_t k, unsigned threads = 1U) {
+    constexpr std::size_t kPanel = 64, kChunk = 512;
+    const auto par = [&](std::size_t count, const auto& body) {
+        const unsigned nt = static_cast<unsigned>(std::max<std::size_t>(1U, std::min<std::size_t>(threads, count / 32U)));
+        if (nt <= 1U) {
+            for (std::size_t c = 0; c < count; ++c) body(c);
+            return;
         }
-        for (std::size_t p = j + 1; p < k; ++p) a[j * k + p] = 0.0;
+        std::vector<std::thread> pool;
+        pool.reserve(nt - 1U);
+        for (unsigned t = 1; t < nt; ++t)
+            pool.emplace_back([&, t] {
+                for (std::size_t c = t; c < count; c += nt) body(c);
+            });
+        for (std::size_t c = 0; c < count; c += nt) body(c);
+        for (auto& th : pool) th.join();
+    };
+    std::vector<double> panel;  // the finished panel transposed: panel[(p - p0) * k + j] = L(j, p), j >= p1
+    for (std::size_t p0 = 0; p0 < k; p0 += kPanel) {
+        const std::size_t p1 = std::min(k, p0 + kPanel);
+        // The diagonal block of the panel.
+        for (std::size_t j = p0; j < p1; ++j) {
+            double* aj = a.data() + j * k;
+            double d = aj[j];
+            for (std::size_t p = p0; p < j; ++p) d -= aj[p] * aj[p];
+            if (!(d > 0.0)) throw std::runtime_error("gptq: Hessian not positive definite (raise damp)");
+            aj[j] = std::sqrt(d);
+            for (std::size_t i = j + 1U; i < p1; ++i) {
+                double* ai = a.data() + i * k;
+                double s = ai[j];
+                for (std::size_t p = p0; p < j; ++p) s -= ai[p] * aj[p];
+                ai[j] = s / aj[j];
+            }
+        }
+        if (p1 == k) break;
+        // The panel's entries of every later row (a row needs only itself and the diagonal block).
+        par(k - p1, [&](std::size_t t) {
+            double* ai = a.data() + (p1 + t) * k;
+            for (std::size_t j = p0; j < p1; ++j) {
+                const double* aj = a.data() + j * k;
+                double s = ai[j];
+                for (std::size_t p = p0; p < j; ++p) s -= ai[p] * aj[p];
+                ai[j] = s / aj[j];
+            }
+        });
+        // The panel's terms, subtracted from every later lower entry in ascending order.
+        panel.resize((p1 - p0) * k);
+        for (std::size_t j = p1; j < k; ++j)
+            for (std::size_t p = p0; p < p1; ++p) panel[(p - p0) * k + j] = a[j * k + p];
+        par(k - p1, [&](std::size_t t) {
+            const std::size_t i = p1 + t;
+            double* ai = a.data() + i * k;
+            for (std::size_t j0 = p1; j0 <= i; j0 += kChunk) {
+                const std::size_t j1 = std::min(i + 1U, j0 + kChunk);
+                for (std::size_t p = p0; p < p1; ++p) {
+                    const double l = ai[p];
+                    const double* lp = panel.data() + (p - p0) * k;
+                    for (std::size_t j = j0; j < j1; ++j) ai[j] -= l * lp[j];
+                }
+            }
+        });
     }
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = i + 1U; j < k; ++j) a[i * k + j] = 0.0;
 }
 
 // From the symmetric H (lower triangle filled by accumulate_hessian): U upper with H^-1 = U^T U (row-major, float),
@@ -66,7 +119,7 @@ inline std::vector<float> inverse_factor(std::vector<double> h, std::size_t k, d
     }
     mean /= static_cast<double>(k);
     for (std::size_t i = 0; i < k; ++i) h[i * k + i] += damp * mean;
-    cholesky_lower(h, k);  // H = L L^T
+    cholesky_lower(h, k, threads);  // H = L L^T
     // Columns of Linv (lower) by forward substitution, stored column-major (col c = L^-1 e_c, rows >= c); then
     // Hinv[i][j] = sum_p Linv[p][i] Linv[p][j] (p >= max(i, j)) as dots of contiguous columns. Threads split columns /
     // rows; every value is one fixed-order sum, so the thread count never changes a bit.
@@ -101,7 +154,7 @@ inline std::vector<float> inverse_factor(std::vector<double> h, std::size_t k, d
             hinv[j * k + i] = acc;
         }
     });
-    cholesky_lower(hinv, k);  // Hinv = M M^T, U = M^T
+    cholesky_lower(hinv, k, threads);  // Hinv = M M^T, U = M^T
     std::vector<float> u(k * k, 0.0F);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = i; j < k; ++j) u[i * k + j] = static_cast<float>(hinv[j * k + i]);

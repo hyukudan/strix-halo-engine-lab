@@ -30,7 +30,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
-| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325` | `rot-lut325`: bind the pack's routed-expert rot-lut325 entries in place of the family's routed banks (a family with a routed launch site only; first gate TURBO). Default `off`. |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325`, `rot-lut275` | Bind the pack's routed-expert entries of that pair width in place of the family's routed banks (a family with a routed launch site for the width only; first gate TURBO). Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
 | `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |
@@ -115,14 +115,25 @@ plans. The head is the one site of these forwards that already is a single matri
 `STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325` binds the routed-expert
 entries of the pack in place of the family's routed banks. It is off
 by default. Off, an admitted pack's routed entries stay unbound and
-the routed banks are untouched.
+the routed banks are untouched. `rot-lut275` is the same statement for
+[2.75-bit entries](rot-lut325.md#rotlut-275) of a family whose routed
+launch reads that width. The switch selects one width; entries of the
+other width stay unbound.
 
-- **Entries.** One [rot-lut325](rot-lut325.md#pack-entries) entry per
+- **Entries.** One [pair entry](rot-lut325.md#pack-entries) per
   expert matrix, labelled `routed-expert` (or `expert`), of the
-  checkpoint shape. A routed matrix in another width or under another
-  label refuses the pack. So does a rot-lut325 entry for a matrix
-  that is not routed.
-- **Tier.** A pack with a 3.25-bit entry has first gate TURBO. EXACT
+  checkpoint shape. A routed matrix in a width the family has no routed
+  launch for, or under another label, refuses the pack. So does a pair
+  entry for a matrix that is not routed.
+- **Layers.** One rule for every family
+  (`include/strix/weight/hybrid_rot_lut_routed.hpp`): a layer is
+  replaced only as a whole, when every expert matrix of the layer is a
+  bound pair site of the checkpoint shape and one width. A resident
+  bank is contiguous tiles of one format, so a layer that mixes both
+  widths keeps its incumbent bank. Each layer that is coded and not
+  replaced gets one decline line. A family supplies its tensor names,
+  shapes, widths and the layers that are not this run's.
+- **Tier.** A pack with a pair entry has first gate TURBO. EXACT
   needs the explicit opt-in arm. A baseline run refuses it.
 - **Plan-time skip.** `keeps_incumbent` is false for a bound routed
   site. The family skips the incumbent bank in its memory plan and in
@@ -130,7 +141,8 @@ the routed banks are untouched.
   receipt counts a replaced layer whose incumbent matrix is resident
   as `double_resident_bytes` and the load stops.
 - **Evaluation.** The family's routed launch on the shared integer
-  walk (`rot-lut325-h64-pair-a8g64-v1`), for every pass.
+  walk (`rot-lut325-h64-pair-a8g64-v1`,
+  `rot-lut275-h64-pair-a8g64-v1`), for every pass.
 
 GLM-5.3 is the first family with a routed launch site
 (`src/glm/load/glm_hybrid_rot_lut.hpp`,
@@ -160,7 +172,44 @@ GLM-5.3 is the first family with a routed launch site
 The run identity is `glm-routed-rot-lut325-a8g64-v1`. It has no gate
 receipt yet: device parity of the walk, the FAST / TURBO gate against
 the EXL3 path and complete-workload receipts are owed before any
-default.
+default. The seam's device workspace is owned by one member, so a
+constructor that fails part-way releases what it allocated.
+
+### DeepSeek-V4.1
+
+`include/strix/ds41_hybrid_rot_lut.hpp` states the routed replacement
+for this family on both pair widths. It is a host statement and a
+launch trait; no forward binds it yet.
+
+- **Names.** A routed matrix is a member of a GGUF bank
+  (`blk.L.ffn_gate_exps.weight#E`, the plan tool's entry name) or a
+  tensor of the released checkpoint (`layers.L.ffn.experts.E.w1.weight`:
+  `w1` gate, `w3` up, `w2` down).
+- **Geometry.** A rank holds whole experts of its range: gate and up
+  `[expert width, hidden]`, down `[hidden, expert width]`, 832 bytes
+  per 2048 weights at 3.25 bits and 704 at 2.75.
+- **Window.** `routed_reference` is the CPU statement of one routed
+  window: the shared input stage, the integer walk of gate and up, the
+  family's clamped SwiGLU in FP32, the input stage of the activation
+  and the integer walk of down, one raw vector per slot. Route weights
+  and the ordered combine with the shared expert stay the family's
+  step. The device sequence is `stage_a8`, `swiglu_clamped_a8`,
+  `stage_a8`, `project_a8` of the shared launchers;
+  `swiglu_clamped_a8` is the gated walk with the clamp trait at limit
+  10 and refuses another limit. Its gfx1151 kernels use no scratch.
+- **Identity.** `ds41-routed-rot-lut325-a8g64-v1` and
+  `ds41-routed-rot-lut275-a8g64-v1`.
+- **Status.** The family the two forwards open declares no routed
+  site, so they refuse a pack that codes a routed bank, as before, and
+  every default path keeps its bits. `kRoutedFamily` is the admission
+  a forward opens once its routed step launches the sequence above
+  and its memory plan skips the incumbent bank of a replaced layer.
+  Owed before that: the launch seam in the batch forward, the device
+  forward and prefill, the plan-time skip with its residency receipt,
+  the two-rank agreement on replaced layers, device parity with
+  `routed_reference`, and the TURBO gate against the exact path.
+  `strix-hybrid-rot-lut-overlay-tests` covers names, admission, the
+  layer plan and the window on synthetic banks of both widths.
 
 ## Qualification still owed
 

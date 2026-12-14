@@ -10,6 +10,8 @@
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -120,6 +122,11 @@ wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpo
             rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {}, rl::build::code_pair_matrix(w, m.rows, m.columns));
             continue;
         }
+        if (e.bits == rl::kPair275Bits) {  // the same as rot-lut275 tiles
+            rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {},
+                                  rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, m.rows, m.columns));
+            continue;
+        }
         rl::build::Recipe recipe;
         recipe.bits = e.bits;
         recipe.threads = 1;
@@ -197,6 +204,8 @@ void test_request() {
         env[hy::kRoutedEnv] = "off";
         check(!hy::request_from(lookup(env)).routed, "routed replacement off by word");
         check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
+        env[hy::kRoutedEnv] = "rot-lut275";
+        check(hy::request_from(lookup(env)).routed275 && !hy::request_from(lookup(env)).routed, "the 2.75-bit routed replacement is its own word");
         const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
         check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
     }
@@ -782,6 +791,191 @@ void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
 }
 
 // GLM routed plan: which layers a pack replaces, and the rank bank geometry (host rule of the engine's plan-time skip).
+// DeepSeek-V4.1 routed binding (strix/ds41_hybrid_rot_lut.hpp): names, plan and host reference on both pair widths.
+// The serving family (kFamily) declares no routed site and refuses the same pack.
+void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    check(!ds::kFamily.routed_site && !ds::kFamily.routed275_site, "ds41: the serving family declares no routed site");
+    check(ds::kRoutedFamily.routed_site && ds::kRoutedFamily.routed275_site && ds::kRoutedFamily.head_serves == ds::kFamily.head_serves,
+          "ds41: the routed family reads both pair widths and serves the same head");
+    const auto a = ds::parse_routed("blk.7.ffn_up_exps.weight#19");
+    const auto b = ds::parse_routed("layers.42.ffn.experts.255.w2.weight");
+    const auto c = ds::parse_routed("layers.0.ffn.experts.3.w3");
+    check(a && a->layer == 7U && a->expert == 19U && a->matrix == 1U, "ds41 routed name: a member of a GGUF bank");
+    check(b && b->layer == 42U && b->expert == 255U && b->matrix == 2U && c && c->expert == 3U && c->matrix == 1U,
+          "ds41 routed name: released tensors (w1 gate, w3 up, w2 down)");
+    check(!ds::parse_routed("blk.7.ffn_up_exps.weight") && !ds::parse_routed("blk.7.ffn_up_shexp.weight#1") &&
+              !ds::parse_routed("layers.0.ffn.shared_experts.w1.weight") && !ds::parse_routed("layers.0.ffn.experts.x.w1.weight") &&
+              !ds::parse_routed("layers.0.ffn.experts.3.w4.weight") && !ds::parse_routed("layers.0.attn.wq_a.weight") &&
+              !ds::parse_routed("output.weight"),
+          "ds41 routed name: other tensors are not routed matrices");
+    using Role = hy::Role;
+    check(ds::classify("blk.7.ffn_gate_exps.weight#0").role == Role::routed_expert && ds::classify("layers.1.ffn.experts.0.w1.weight").role == Role::routed_expert &&
+              ds::classify("layers.1.ffn.shared_experts.w2.weight").role == Role::shared_expert && ds::classify("layers.1.attn.wkv.weight").role == Role::dense &&
+              ds::classify("output.weight").role == Role::head && ds::classify("blk.3.attn_q.weight").role == Role::dense &&
+              ds::classify("layers.1.attn_norm.weight").role == Role::unknown && ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
+          "ds41 classify: both namings");
+    check(ds::routed_identity(hy::kRoutedBits) == ds::kRoutedIdentity325 && ds::routed_identity(hy::kRouted275Bits) == ds::kRoutedIdentity275 &&
+              ds::routed_identity(6U).empty(),
+          "ds41 routed identities by width");
+
+    // A rank's banks: whole experts of its range. 2048 weights per tile: 832 bytes at 3.25 bit, 704 at 2.75.
+    const auto g325 = ds::routed_geometry<strix::core::rot_lut325::Shape>(4096U, 2048U, 128U, 256U);
+    const auto g275 = ds::routed_geometry<strix::core::rot_lut275::Shape>(4096U, 2048U, 128U, 256U);
+    const std::uint64_t weights = 3ULL * 4096U * 2048U * 128U;
+    check(g325.valid() && g275.valid() && g325.bank_bytes() == weights / 2048U * 832U && g275.bank_bytes() == weights / 2048U * 704U &&
+              g275.wide == strix::core::rot_lut275::Shape{2048U, 4096U, 128U} && g275.down == strix::core::rot_lut275::Shape{4096U, 2048U, 128U},
+          "ds41 routed geometry: exact bytes of a rank's banks");
+    check(!ds::routed_geometry<strix::core::rot_lut275::Shape>(4096U, 2048U, 8U, 8U).valid(), "ds41 routed geometry: an empty range is no bank");
+
+    // Small scale: 2 experts, hidden 128, expert width 64. Layer 0 at 2.75 bit, layer 1 at 3.25, layer 2 mixes widths.
+    const unsigned experts = 2U, hidden = 128U, width = 64U, layers = 3U;
+    const auto name = [](unsigned layer, unsigned expert, unsigned matrix) {
+        return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + std::string(ds::kRoutedTensorNames[matrix]) + ".weight";
+    };
+    std::vector<Entry> entries{{"output.weight", "head", 6U, 16U, 512U}};
+    for (unsigned l = 0; l < layers; ++l)
+        for (unsigned e = 0; e < experts; ++e)
+            for (unsigned m = 0; m < 3U; ++m) {
+                const unsigned bits = l == 0U || (l == 2U && e == 1U) ? rl::kPair275Bits : rl::kPairBits;
+                entries.push_back({name(l, e, m), "routed-expert", bits, m != 2U ? width : hidden, m != 2U ? hidden : width});
+            }
+    const std::string path = dir + "/ds41-routed.rotlut-pack";
+    (void)write_pack(path, checkpoint, entries);
+    const hy::Request off = request_for(path, checkpoint, hy::Tier::turbo);
+    check(declined(open(ds::kFamily, off), "routed experts keep their") && !open(ds::kFamily, off).overlay.on(),
+          "ds41: the serving family refuses a pack that codes a routed bank");
+    const Opened unselected = open(ds::kRoutedFamily, off);
+    check(unselected.overlay.on() && unselected.overlay.routed_sites() == 18U && unselected.overlay.routed_bound() == 0U &&
+              unselected.overlay.summary().lut275_entries == 9U && unselected.overlay.summary().lut325_entries == 9U &&
+              unselected.overlay.summary().first_gate == "turbo",
+          "ds41 routed: both widths are admitted unbound without the switch");
+    check(ds::plan_routed(unselected.overlay.sites(), layers, experts, hidden, width).replaced == 0U, "ds41 routed: nothing is replaced without the switch");
+    check(unselected.overlay.describe().find("routed-expert:18 matrices(rot-lut275+325,0 bound)") != std::string::npos, "ds41 routed: describe names both widths");
+
+    hy::Request narrow = off;
+    narrow.routed275 = true;
+    const Opened n = open(ds::kRoutedFamily, narrow);
+    const auto plan275 = ds::plan_routed(n.overlay.sites(), layers, experts, hidden, width);
+    check(n.overlay.routed_bound() == 9U && plan275.replaced == 1U && plan275.replaces(0U) && plan275.width(0U) == hy::kRouted275Bits &&
+              !plan275.replaces(1U) && !plan275.replaces(2U) && plan275.declines.size() == 2U,
+          "ds41 routed: rot-lut275 binds the 2.75-bit layer only");
+    hy::Request wide = off;
+    wide.routed = true;
+    const Opened w = open(ds::kRoutedFamily, wide);
+    const auto plan325 = ds::plan_routed(w.overlay.sites(), layers, experts, hidden, width);
+    check(w.overlay.routed_bound() == 9U && plan325.replaced == 1U && plan325.replaces(1U) && plan325.width(1U) == hy::kRoutedBits &&
+              !plan325.replaces(0U) && plan325.width(0U) == 0U,
+          "ds41 routed: rot-lut325 binds the 3.25-bit layer only");
+    {
+        // Both widths bound at once (a forward that reads both): layer 2 mixes them and keeps its incumbent bank.
+        std::vector<hy::AdmittedSite> all(n.overlay.sites().begin(), n.overlay.sites().end());
+        for (auto& site : all) site.bound = site.role == Role::routed_expert || site.bound;
+        const auto both = ds::plan_routed(all, layers, experts, hidden, width);
+        check(both.replaced == 2U && !both.replaces(2U) && both.declines.size() == 1U &&
+                  both.declines[0].find("mixes the pair widths") != std::string::npos,
+              "ds41 routed: a layer of two widths is not replaced: " + (both.declines.empty() ? std::string("-") : both.declines[0]));
+        check(ds::plan_routed(all, 1U, experts, hidden, width).replaced == 1U && ds::plan_routed(all, layers, experts + 1U, hidden, width).replaced == 0U,
+              "ds41 routed: layers outside the target and incomplete banks are not replaced");
+    }
+    hy::Request exact = narrow;
+    exact.tier = hy::Tier::exact;
+    hy::Request fast = narrow;
+    fast.tier = hy::Tier::fast;
+    check(!open(ds::kRoutedFamily, exact).overlay.on() && !open(ds::kRoutedFamily, fast).overlay.on(), "ds41 routed: EXACT and FAST refuse the pack");
+
+    // Host reference on the layer-0 (2.75 bit) and layer-1 (3.25 bit) banks, assembled from the pack as a rank would.
+    const auto run = [&]<class Tiles, class Pair>(const Opened& opened, const hy::RoutedPlan& plan, unsigned layer, Pair, const char* what) {
+        using Shape = decltype(Tiles{}.shape);
+        const Shape wide_shape{width, hidden, experts}, down_shape{hidden, width, experts};
+        std::array<std::vector<std::uint8_t>, 3> bank;
+        std::array<std::vector<float>, 3> dense;  // decoded weights [experts][rows][columns]
+        bool bound = plan.replaces(layer);
+        for (unsigned m = 0; m < 3U && bound; ++m) {
+            const Shape shape = m != 2U ? wide_shape : down_shape;
+            bank[m].resize(shape.bytes());
+            dense[m].resize(shape.weights());
+            for (unsigned e = 0; e < experts; ++e) {
+                Tiles tiles;
+                bound = bound && static_cast<bool>(opened.overlay.bind_tiles(*plan.layers[layer][e * 3U + m], tiles));
+                if (!bound) break;
+                Pair::window(tiles.view(), 0U, 0U, shape.rows, 0U, shape.groups(), shape,
+                             std::span(bank[m]).subspan(e * (shape.bytes() / experts), shape.bytes() / experts));
+            }
+        }
+        check(bound, std::string(what) + ": the banks of a replaced layer bind");
+        if (!bound) return;
+        const auto gate = Pair::open(bank[0]), up = Pair::open(bank[1]), down = Pair::open(bank[2]);
+        const unsigned rows = 3U, top = 2U;
+        std::mt19937 rng(77U + layer);
+        std::normal_distribution<float> dist(0.0F, 60.0F);
+        std::vector<float> x(std::size_t{rows} * hidden);
+        for (auto& v : x) v = dist(rng);
+        const std::vector<std::uint32_t> ids{0U, 1U, 1U, 0U, 1U, 1U};
+        std::vector<float> raw(ids.size() * hidden), loose(raw.size()), one(hidden);
+        ds::routed_reference(gate, up, down, x, rows, ids, top, 10.0F, raw);
+        // Every slot depends on its own row and expert only.
+        bool independent = true;
+        for (std::size_t slot = 0; slot < ids.size(); ++slot) {
+            const std::uint32_t id[1] = {ids[slot]};
+            ds::routed_reference(gate, up, down, std::span<const float>(x).subspan((slot / top) * hidden, hidden), 1U, id, 1U, 10.0F, one);
+            independent = independent && std::memcmp(one.data(), raw.data() + slot * hidden, hidden * sizeof(float)) == 0;
+        }
+        check(independent, std::string(what) + ": a slot is the single-row statement of its row and expert, bit for bit");
+        // The clamp is the family's: a looser limit changes the window on inputs that reach it.
+        ds::routed_reference(gate, up, down, x, rows, ids, top, 1.0e30F, loose);
+        check(std::memcmp(loose.data(), raw.data(), raw.size() * sizeof(float)) != 0, std::string(what) + ": the SwiGLU clamp acts");
+        // Against the FP32 products of the decoded weights (the integer walk codes the inputs to 8 bits per group).
+        double num = 0.0, den = 0.0;
+        std::vector<float> g(width), u(width), y(hidden);
+        for (std::size_t slot = 0; slot < ids.size(); ++slot) {
+            const auto row = std::span<const float>(x).subspan((slot / top) * hidden, hidden);
+            Pair::gemv(gate, row, g, ids[slot]);
+            Pair::gemv(up, row, u, ids[slot]);
+            for (unsigned i = 0; i < width; ++i) g[i] = strix::moe::declared_math::swiglu_clamped(g[i], u[i], 10.0F);
+            Pair::gemv(down, g, y, ids[slot]);
+            for (unsigned i = 0; i < hidden; ++i) {
+                const double d = static_cast<double>(raw[slot * hidden + i]) - static_cast<double>(y[i]);
+                num += d * d;
+                den += static_cast<double>(y[i]) * static_cast<double>(y[i]);
+            }
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : 1.0;
+        check(rel < 0.08, std::string(what) + ": integer window against the FP32 products, relative error " + std::to_string(rel));
+        std::vector<std::uint32_t> bad = ids;
+        bad[3] = experts;
+        bool threw = false;
+        try {
+            ds::routed_reference(gate, up, down, x, rows, bad, top, 10.0F, raw);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        check(threw, std::string(what) + ": an expert outside the bank is refused");
+    };
+    struct P325 {
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut325::View::open(b); }
+        static void window(strix::core::rot_lut325::View v, unsigned e, unsigned r0, unsigned r, unsigned g0, unsigned g,
+                           strix::core::rot_lut325::Shape bank, std::span<std::uint8_t> out) {
+            strix::core::rot_lut325::window(v, e, r0, r, g0, g, bank, out);
+        }
+        static void gemv(strix::core::rot_lut325::View m, std::span<const float> x, std::span<float> y, unsigned e) {
+            strix::core::rot_lut325::gemv(m, x, 1U, y, e);
+        }
+    };
+    struct P275 {
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut275::View::open(b); }
+        static void window(strix::core::rot_lut275::View v, unsigned e, unsigned r0, unsigned r, unsigned g0, unsigned g,
+                           strix::core::rot_lut275::Shape bank, std::span<std::uint8_t> out) {
+            strix::core::rot_lut275::window(v, e, r0, r, g0, g, bank, out);
+        }
+        static void gemv(strix::core::rot_lut275::View m, std::span<const float> x, std::span<float> y, unsigned e) {
+            strix::core::rot_lut275::gemv(m, x, 1U, y, e);
+        }
+    };
+    run.template operator()<rl::PackTiles275, P275>(n, plan275, 0U, P275{}, "ds41 routed rot-lut275");
+    run.template operator()<rl::PackTiles, P325>(w, plan325, 1U, P325{}, "ds41 routed rot-lut325");
+}
+
 void test_glm_routed_plan() {
     namespace glm = strix::glm::hybrid_rot_lut;
     check(glm::kFamily.routed_site, "glm: the family has a routed launch site");
@@ -890,6 +1084,7 @@ int main() {
         test_residency(dir.string(), checkpoint);
         test_routed(dir.string(), checkpoint);
         test_glm_routed_plan();
+        test_ds41_routed(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

@@ -233,26 +233,69 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
         h[i * k + i] += damp * mean;
     }
     f.h = h;
-    core::gptq::cholesky_lower(h, k);  // h = L L^T
+    core::gptq::cholesky_lower(h, k, threads);  // h = L L^T
     // Column c of L^-1 (rows >= c), contiguous; then h^-1[i][j] = sum over p >= max(i, j) of Linv[p][i] Linv[p][j].
+    // Both run four sums at a time per task (independent chains in flight), each its own sequential sum in ascending p:
+    // column c of L^-1 is y[i] = -(sum over c <= p < i of L[i][p] y[p]) / L[i][i].
     std::vector<double> li(k * k, 0.0), hinv(k * k, 0.0);
-    parallel_for(k, threads, [&](std::size_t c) {
-        double* y = li.data() + c * k;
-        y[c] = 1.0 / h[c * k + c];
-        for (std::size_t i = c + 1U; i < k; ++i) {
-            double acc = 0.0;
+    parallel_for((k + 3U) / 4U, threads, [&](std::size_t task) {
+        const std::size_t c0 = task * 4U, n = std::min<std::size_t>(4U, k - c0);
+        double* y[4] = {};
+        for (std::size_t m = 0; m < n; ++m) {
+            y[m] = li.data() + (c0 + m) * k;
+            y[m][c0 + m] = 1.0 / h[(c0 + m) * k + c0 + m];
+        }
+        for (std::size_t i = c0 + 1U; i < k; ++i) {
             const double* row = h.data() + i * k;
-            for (std::size_t p = c; p < i; ++p) acc += row[p] * y[p];
-            y[i] = -acc / row[i];
+            const std::size_t above = std::min(n, i - c0);  // columns c0 .. c0 + above - 1 are above row i
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            const std::size_t joint = c0 + above - 1U;  // the first term every column above row i has
+            for (std::size_t p = c0; p < joint; ++p)
+                for (std::size_t m = 0; m <= p - c0; ++m) acc[m] += row[p] * y[m][p];
+            if (above == 4U) {
+                double a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+                for (std::size_t p = joint; p < i; ++p) {
+                    const double r = row[p];
+                    a0 += r * y[0][p];
+                    a1 += r * y[1][p];
+                    a2 += r * y[2][p];
+                    a3 += r * y[3][p];
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+                acc[3] = a3;
+            } else {
+                for (std::size_t p = joint; p < i; ++p)
+                    for (std::size_t m = 0; m < above; ++m) acc[m] += row[p] * y[m][p];
+            }
+            for (std::size_t m = 0; m < above; ++m) y[m][i] = -acc[m] / row[i];
         }
     });
+    // h^-1[i][j] for j <= i (row i is written by task i only; the upper half is filled below).
     parallel_for(k, threads, [&](std::size_t i) {
         const double* ci = li.data() + i * k;
-        for (std::size_t j = 0; j <= i; ++j) {
+        std::size_t j = 0;
+        for (; j + 4U <= i + 1U; j += 4U) {
+            const double *c0 = li.data() + j * k, *c1 = c0 + k, *c2 = c1 + k, *c3 = c2 + k;
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (std::size_t p = i; p < k; ++p) {
+                const double x = ci[p];
+                a0 += x * c0[p];
+                a1 += x * c1[p];
+                a2 += x * c2[p];
+                a3 += x * c3[p];
+            }
+            hinv[i * k + j] = a0;
+            hinv[i * k + j + 1U] = a1;
+            hinv[i * k + j + 2U] = a2;
+            hinv[i * k + j + 3U] = a3;
+        }
+        for (; j <= i; ++j) {
             const double* cj = li.data() + j * k;
             double acc = 0.0;
             for (std::size_t p = i; p < k; ++p) acc += ci[p] * cj[p];
-            hinv[i * k + j] = acc;  // row i is written by slice i only; the upper half is filled below
+            hinv[i * k + j] = acc;
         }
     });
     // L and L^-1 are not read again: free them before U and the check allocate (inverse_factor_bytes is this peak).
@@ -260,32 +303,42 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     std::vector<double>().swap(h);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j < i; ++j) hinv[j * k + i] = hinv[i * k + j];
-    core::gptq::cholesky_lower(hinv, k);  // h^-1 = M M^T, U = M^T
+    core::gptq::cholesky_lower(hinv, k, threads);  // h^-1 = M M^T, U = M^T
     f.u.assign(k * k, 0.0);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = i; j < k; ++j) f.u[i * k + j] = hinv[j * k + i];
     std::vector<double>().swap(hinv);
-    // The check: T = U h (row p = sum over q >= p of U[p][q] h[q]), then row i of U^T T = sum over p <= i of U[p][i] T[p].
+    // The check: T = U h (row p = sum over q >= p of U[p][q] h[q]), then row i of U^T T = sum over p <= i of U[p][i] T[p],
+    // each element a sequential sum (ascending q, ascending p). A task takes kRows rows and walks the columns in kRows
+    // chunks of k / kRows, so every row of h or T it reads serves kRows rows while the chunk stays in cache; the terms
+    // of an element and their order are those of one whole-row axpy per term. The maxima are taken chunk by chunk.
+    const std::size_t rows_per_task = k % 16U == 0U ? 16U : 1U, chunk = k / rows_per_task, tasks = k / rows_per_task;
     std::vector<double> t(k * k, 0.0), worst(k, 0.0);
-    parallel_for(k, threads, [&](std::size_t p) {
-        double* tp = t.data() + p * k;
-        for (std::size_t q = p; q < k; ++q) {
-            const double a = f.u[p * k + q];
-            const double* hq = f.h.data() + q * k;
-            detail::axpy(a, hq, tp, k);
-        }
+    parallel_for(tasks, threads, [&](std::size_t task) {
+        const std::size_t p0 = task * rows_per_task, p1 = p0 + rows_per_task;
+        for (std::size_t c0 = 0; c0 < k; c0 += chunk)
+            for (std::size_t q = p0; q < k; ++q) {
+                const double* hq = f.h.data() + q * k + c0;
+                for (std::size_t p = p0; p < p1 && p <= q; ++p) detail::axpy(f.u[p * k + q], hq, t.data() + p * k + c0, chunk);
+            }
     });
-    parallel_for(k, threads, [&](std::size_t i) {
-        std::vector<double> row(k, 0.0);
-        for (std::size_t p = 0; p <= i; ++p) {
-            const double a = f.u[p * k + i];
-            const double* tp = t.data() + p * k;
-            detail::axpy(a, tp, row.data(), k);
+    parallel_for(tasks, threads, [&](std::size_t task) {
+        const std::size_t i0 = task * rows_per_task, i1 = i0 + rows_per_task;
+        std::vector<double> rows(rows_per_task * chunk);  // rows i0..i1 of U^T T, columns c0..c0 + chunk
+        for (std::size_t c0 = 0; c0 < k; c0 += chunk) {
+            std::fill(rows.begin(), rows.end(), 0.0);
+            for (std::size_t p = 0; p < i1; ++p) {
+                const double* tp = t.data() + p * k + c0;
+                for (std::size_t i = std::max(i0, p); i < i1; ++i) detail::axpy(f.u[p * k + i], tp, rows.data() + (i - i0) * chunk, chunk);
+            }
+            for (std::size_t i = i0; i < i1; ++i) {
+                double* row = rows.data() + (i - i0) * chunk;
+                if (i >= c0 && i < c0 + chunk) row[i - c0] -= 1.0;
+                double m = worst[i];
+                for (std::size_t c = 0; c < chunk; ++c) m = std::max(m, std::isfinite(row[c]) ? std::fabs(row[c]) : HUGE_VAL);
+                worst[i] = m;
+            }
         }
-        row[i] -= 1.0;
-        double m = 0.0;
-        for (const double v : row) m = std::max(m, std::isfinite(v) ? std::fabs(v) : HUGE_VAL);
-        worst[i] = m;
     });
     f.identity_error = *std::max_element(worst.begin(), worst.end());
     if (!(f.identity_error < bound))

@@ -31,8 +31,16 @@ constexpr g32::Codebook16 signed_table(const std::array<std::int8_t, 16>& levels
 inline constexpr auto kXLevels = signed_table(rl::kX);
 inline constexpr auto kYLevels = signed_table(rl::kY);
 
-struct Wave32 {
-    __device__ explicit Wave32(unsigned) {}
+// The register tables of one pair format: biased bytes for the FP32 walk, signed bytes for the integer walk.
+struct Tables325 {
+    using Format = rl::device::Pair325;
+    static constexpr auto x = kXTable, y = kYTable, x_levels = kXLevels, y_levels = kYLevels;
+};
+
+template <class Tables>
+struct Wave32Of {
+    using Format = typename Tables::Format;
+    __device__ explicit Wave32Of(unsigned) {}
     // One panel per complete wave. Keeping this base scalar on the
     // single-input schedule leaves room for independent activation loads.
     __device__ static __forceinline__ unsigned uniform_panel(unsigned v) {
@@ -47,7 +55,7 @@ struct Wave32 {
     }
     template <bool Y>
     __device__ __forceinline__ float4 lookup(unsigned codes, float scale) const {
-        constexpr auto lut = Y ? kYTable : kXTable;
+        constexpr auto lut = Y ? Tables::y : Tables::x;
         const unsigned v = g32::codebook16_select(lut, codes & 0x0f0f0f0fU);
         const float base = -128.0F * scale;
         return make_float4(fmaf(static_cast<float>(v & 255U), scale, base),
@@ -58,13 +66,14 @@ struct Wave32 {
     // Four nibbles, one per byte, to their four signed level bytes.
     template <bool Y>
     __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
-        constexpr auto lut = Y ? kYLevels : kXLevels;
+        constexpr auto lut = Y ? Tables::y_levels : Tables::x_levels;
         return g32::codebook16_select(lut, nibbles);
     }
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
         return STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels), true, __builtin_bit_cast(int, codes), sum, false);
     }
 };
+using Wave32 = Wave32Of<Tables325>;
 
 struct Runtime {
     using Grid = dim3;

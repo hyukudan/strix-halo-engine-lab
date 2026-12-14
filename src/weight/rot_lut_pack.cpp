@@ -18,10 +18,10 @@ Status entry_admitted(const LowbitPackEntry& e) {
     if (e.coding.coder != identity_of(bits))
         return fail(Error::unsupported_arithmetic,
                     e.tensor + ": coder label " + e.coding.coder + " is not the identity " + std::string(identity_of(bits)));
-    if (bits == kPairBits) {
-        if (!e.rot_lut_header.empty() || e.sp_header) return fail(Error::malformed, e.tensor + ": a rot-lut325 entry carries no header");
-        if (e.rows == 0U || e.rows > UINT32_MAX || e.columns > UINT32_MAX ||
-            core::rot_lut325::Shape{static_cast<std::uint32_t>(e.rows), static_cast<std::uint32_t>(e.columns), 1U}.bytes() != e.bytes)
+    if (pair_width(bits)) {
+        if (!e.rot_lut_header.empty() || e.sp_header)
+            return fail(Error::malformed, e.tensor + ": a " + std::string(pair_name(bits)) + " entry carries no header");
+        if (const auto want = pair_payload_bytes(bits, e.rows, e.columns); want == 0U || want != e.bytes)
             return fail(Error::malformed, e.tensor + ": payload size does not match the shape");
         return kOk;
     }
@@ -52,8 +52,9 @@ Status bind_matrix(const LowbitPack& pack, std::string_view tensor, PackMatrix& 
     const auto* e = pack.entry(tensor);
     if (!e) return fail(Error::malformed, "pack has no tensor " + std::string(tensor));
     if (const auto status = entry_admitted(*e); !status) return status;
-    if (is_rot_lut325_storage(e->storage))
-        return fail(Error::malformed, e->tensor + ": a rot-lut325 entry has no row scales (bind_tiles is its loader)");
+    if (is_rot_lut_pair_storage(e->storage))
+        return fail(Error::malformed, e->tensor + ": a " + std::string(pair_name(width_of(e->storage))) +
+                                          " entry has no row scales (bind_tiles is its loader)");
     MappedBytes mapping;
     if (const auto status = pack.map_tensor(tensor, mapping); !status) return status;
     if (mapping.bytes.size() != e->bytes) return fail(Error::malformed, e->tensor + ": short mapping");
@@ -91,19 +92,22 @@ Status bind_matrix(const LowbitPack& pack, std::string_view tensor, const PackMa
     return bind_matrix(pack, tensor, out);
 }
 
-Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& out) {
+namespace {
+
+template <class View>
+Status bind_pair_tiles(const LowbitPack& pack, std::string_view tensor, unsigned bits, BasicPackTiles<View>& out) {
     out = {};
     if (pack.version() != PackVersion::checked)
         return fail(Error::unsupported_arithmetic, "a rot-lut matrix is bound from a checked pack (strix-lowbit-pack/v3) only");
     const auto* e = pack.entry(tensor);
     if (!e) return fail(Error::malformed, "pack has no tensor " + std::string(tensor));
     if (const auto status = entry_admitted(*e); !status) return status;
-    if (!is_rot_lut325_storage(e->storage)) return fail(Error::malformed, e->tensor + ": not a rot-lut325 entry");
+    if (width_of(e->storage) != bits) return fail(Error::malformed, e->tensor + ": not a " + std::string(pair_name(bits)) + " entry");
     MappedBytes mapping;
     if (const auto status = pack.map_tensor(tensor, mapping); !status) return status;
     if (mapping.bytes.size() != e->bytes) return fail(Error::malformed, e->tensor + ": short mapping");
     const auto* base = reinterpret_cast<const std::uint8_t*>(mapping.bytes.data());
-    PackTiles t;
+    BasicPackTiles<View> t;
     t.tensor = e->tensor;
     t.role = e->coding.role;
     t.shape = {static_cast<std::uint32_t>(e->rows), static_cast<std::uint32_t>(e->columns), 1U};
@@ -112,7 +116,7 @@ Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& ou
     t.payload = e->payload;
     // The tiles describe themselves: every one must carry this entry's shape and finite positive scales.
     try {
-        if (core::rot_lut325::View::open(t.tiles).shape() != t.shape)
+        if (View::open(t.tiles).shape() != t.shape)
             return fail(Error::malformed, e->tensor + ": the tiles describe another shape than the entry");
     } catch (const std::exception& error) {
         return fail(Error::malformed, e->tensor + ": " + error.what());
@@ -120,6 +124,15 @@ Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& ou
     t.mapping = std::move(mapping);
     out = std::move(t);
     return kOk;
+}
+
+}  // namespace
+
+Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& out) {
+    return bind_pair_tiles(pack, tensor, kPairBits, out);
+}
+Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles275& out) {
+    return bind_pair_tiles(pack, tensor, kPair275Bits, out);
 }
 
 Status summarise(const LowbitPack& pack, PackSummary& out) {
@@ -131,17 +144,22 @@ Status summarise(const LowbitPack& pack, PackSummary& out) {
     for (const auto& e : pack.entries()) {
         if (const auto status = entry_admitted(e); !status) return status;
         const unsigned bits = width_of(e.storage);
-        ++(bits == kPairBits ? s.lut325_entries : bits == 4U ? s.lut4_entries : s.lut6_entries);
+        ++(bits == kPairBits ? s.lut325_entries : bits == kPair275Bits ? s.lut275_entries : bits == 4U ? s.lut4_entries : s.lut6_entries);
         s.weights += e.rows * e.columns;
         s.payload_bytes += e.bytes;
     }
     const bool g32 = s.lut4_entries + s.lut6_entries != 0U;
     if (g32) s.identity = std::string(s.lut4_entries == 0U ? kLut6Identity : s.lut6_entries == 0U ? kLut4Identity : kMixedIdentity);
-    if (s.lut325_entries != 0U)
-        s.identity = g32 ? std::string(kPairMixedPrefix) + s.identity : std::string(core::rot_lut325::kIdentity);
+    if (s.lut325_entries + s.lut275_entries != 0U) {
+        const bool both = s.lut325_entries != 0U && s.lut275_entries != 0U;
+        const std::string label = both ? "rot-lut275+325" : std::string(pair_name(s.lut275_entries != 0U ? kPair275Bits : kPairBits));
+        s.identity = g32 ? label + "+" + s.identity
+                   : both ? std::string(kPairBothIdentity)
+                          : std::string(identity_of(s.lut275_entries != 0U ? kPair275Bits : kPairBits));
+    }
     s.tag = s.identity + "@" + hex16(pack.identity());
-    // 3.25 bit per weight is below the 4-bit width, whose gate is TURBO: the same first gate until a receipt says FAST.
-    s.first_gate = s.lut4_entries == 0U && s.lut325_entries == 0U ? "fast" : "turbo";
+    // The pair widths are below the 4-bit width, whose gate is TURBO: the same first gate until a receipt says FAST.
+    s.first_gate = s.lut4_entries == 0U && s.lut325_entries == 0U && s.lut275_entries == 0U ? "fast" : "turbo";
     out = std::move(s);
     return kOk;
 }
