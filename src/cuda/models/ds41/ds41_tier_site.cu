@@ -676,18 +676,45 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
     const auto E = m.s.experts;
     std::vector<ExpertWeights> weights(std::size_t{m.L} * E);
 #if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
-    // Only Device keys appear in residency(). Never request a promotion. The engine is
-    // single-owner between token boundaries. No eviction, export or prediction here.
+    // Only Device keys appear in residency() (most recent first). Never request a promotion.
+    // The engine is single-owner between token boundaries. No eviction, export or prediction here.
+    // Note (C02): ExpertSweep consumes ExpertWeights::host_{gate,up,down} via direct H2D when populated,
+    // bypassing file reads; tierstream's current C ABI (SS_ABI_VERSION 1) does not yet expose a
+    // pinned host-block borrow API, so non-VRAM keys keep null host_* pointers and fall back to the reader.
     std::vector<std::vector<std::int32_t>> ids(m.L);
     for (auto k : residency()) ids.at(k / E).push_back(static_cast<std::int32_t>(k % E));
     std::vector<int> held;
     held.reserve(m.L);
     try {
-        for (std::uint32_t l = 0; l < m.L; ++l) {
+        bool capacity_reached = false;
+        for (std::uint32_t l = 0; l < m.L && !capacity_reached; ++l) {
             if (ids[l].empty()) continue;
             const auto g = static_cast<int>(l);
-            const auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
-            if (status == TS_E_CAPACITY) continue;  // pinned spare target: serve this layer entirely from file
+            auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
+            if (status == TS_E_CAPACITY) {
+                // Hold the largest prefix (most-recent-first) that fits within the remaining spare-target cap
+                // instead of dropping the entire layer's VRAM hits.
+                std::size_t lo = 0, hi = ids[l].size();
+                bool g_held = false;
+                while (lo + 1U < hi) {
+                    const std::size_t mid = lo + (hi - lo) / 2U;
+                    const auto s = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(mid));
+                    if (s == TS_OK) {
+                        lo = mid;
+                        if (!g_held) {
+                            held.push_back(g);
+                            g_held = true;
+                        }
+                    } else if (s == TS_E_CAPACITY) {
+                        hi = mid;
+                    } else {
+                        ts_check(s, "hold prompt hits");
+                    }
+                }
+                ids[l].resize(lo);
+                capacity_reached = true;
+                continue;
+            }
             ts_check(status, "hold prompt hits");
             held.push_back(g);
         }

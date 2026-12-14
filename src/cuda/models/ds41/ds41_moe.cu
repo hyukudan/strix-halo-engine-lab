@@ -162,6 +162,8 @@ __global__ __launch_bounds__(256) void routes_fill_kernel(RouteArgs a, const std
 struct GateUpParams {
     const std::uint8_t* gate;
     const std::uint8_t* up;
+    const std::uint8_t* const* gate_ptrs;
+    const std::uint8_t* const* up_ptrs;
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
     const std::uint32_t *experts, *begins, *rows, *slots, *counts;
@@ -194,8 +196,8 @@ __global__ __launch_bounds__(kThreads) void gate_up_gemv_kernel(GateUpParams p) 
     const std::uint32_t lane = threadIdx.x & 31U, warp = threadIdx.x / 32U;
     const std::uint64_t expert = p.experts[j];
     const std::uint32_t b0 = p.begins[j], b1 = p.begins[j + 1U];
-    const std::uint8_t* gate_base = p.gate + expert * p.expert_stride;
-    const std::uint8_t* up_base = p.up + expert * p.expert_stride;
+    const std::uint8_t* gate_base = p.gate_ptrs ? p.gate_ptrs[expert] : p.gate + expert * p.expert_stride;
+    const std::uint8_t* up_base = p.up_ptrs ? p.up_ptrs[expert] : p.up + expert * p.expert_stride;
     std::uint64_t* buf = rowbuf + warp * 2U * words;
     const auto* bytes = reinterpret_cast<const unsigned char*>(buf);
 
@@ -304,6 +306,7 @@ __global__ __launch_bounds__(kThreads) void gate_up_gemv_kernel(GateUpParams p) 
 // ------------------------------------------------------------------------------------------------- decode down
 struct DownParams {
     const std::uint8_t* down;
+    const std::uint8_t* const* down_ptrs;
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
     const std::uint32_t *experts, *begins, *slots, *counts;
@@ -357,7 +360,7 @@ __global__ __launch_bounds__(kThreads) void down_gemv_kernel(DownParams p) {
     const std::uint32_t lane = threadIdx.x & 31U, warp = threadIdx.x / 32U;
     const std::uint64_t expert = p.experts[j];
     const std::uint32_t b0 = p.begins[j], b1 = p.begins[j + 1U];
-    const std::uint8_t* base = p.down + expert * p.expert_stride;
+    const std::uint8_t* base = p.down_ptrs ? p.down_ptrs[expert] : p.down + expert * p.expert_stride;
     std::uint32_t* buf = rowbuf + warp * words;
     const auto* bytes = reinterpret_cast<const unsigned char*>(buf);
 
@@ -598,7 +601,8 @@ void enqueue_routed_gate_up(const RoutedGateUpView& v, cudaStream_t stream) {
     const std::uint32_t x_stride = v.x.stride ? v.x.stride : v.shape.hidden;
     if (x_stride != v.shape.hidden || (v.act.stride && v.act.stride != v.shape.inter))
         throw std::invalid_argument("ds41 cuda moe gate/up: A8 strides must equal the widths");
-    const GateUpParams p{v.weights.gate, v.weights.up, v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,
+    const GateUpParams p{v.weights.gate, v.weights.up, v.weights.gate_ptrs, v.weights.up_ptrs,
+                         v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,
                          v.routes.experts, v.routes.begins, v.routes.rows, v.routes.slots, v.routes.counts,
                          v.x.codes, v.x.deltas, v.shape.limit, v.act.codes, v.act.deltas, v.act.sums, v.gate_out, v.up_out};
     const std::uint32_t G = v.shape.hidden / 32U, J = (G + 31U) / 32U, words = static_cast<std::uint32_t>(v.shape.gate_row_bytes() / 8U);
@@ -620,7 +624,7 @@ void enqueue_routed_down(const RoutedDownView& v, cudaStream_t stream) {
     check_shape(v.shape);
     if (!v.max_union) return;
     if (v.act.stride && v.act.stride != v.shape.inter) throw std::invalid_argument("ds41 cuda moe down: A8 stride must equal inter");
-    const DownParams p{v.weights.down, v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
+    const DownParams p{v.weights.down, v.weights.down_ptrs, v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
                        v.routes.experts, v.routes.begins, v.routes.slots, v.routes.counts, v.act.codes, v.act.deltas, v.raw, v.raw1};
     if (v.raw1 && (v.shape.inter != 2304U || v.shape.down_row_bytes() != 9U * 84U))
         throw std::invalid_argument("ds41 cuda moe down: expert TP is declared for inter 2304 (Q2_K)");

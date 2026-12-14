@@ -190,6 +190,8 @@ __device__ __forceinline__ void mma_s8(std::uint32_t a0, std::uint32_t a1, std::
 struct GroupedParams {
     const std::uint8_t* w0;  // gate (IQ2_XXS) or down (Q2_K) tensor
     const std::uint8_t* w1;  // up (IQ2_XXS)
+    const std::uint8_t* const* w0_ptrs;  // optional per-expert device pointers (C05)
+    const std::uint8_t* const* w1_ptrs;
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
     const std::uint32_t *experts, *rows, *slots;
@@ -316,10 +318,12 @@ __device__ __forceinline__ void grouped_batch(const GroupedParams& p, const std:
         for (std::uint32_t i = tid; i < 256U; i += kGThreads) grid[i] = g_iq2_grid[i];
 
     // weight rows of the block: gate/up r < 32 gate output o0 + r, else up output o0 + r - 32; down output o0 + r
+    const std::uint8_t* const w0_base = p.w0_ptrs ? p.w0_ptrs[expert] : p.w0 + expert * p.expert_stride;
+    const std::uint8_t* const w1_base = kIq2 ? (p.w1_ptrs ? p.w1_ptrs[expert] : p.w1 + expert * p.expert_stride) : nullptr;
     const std::uint32_t o0 = tile * (kIq2 ? 32U : kRows);
     auto row_ptr = [&](std::uint32_t r) -> const std::uint8_t* {
-        if (kIq2) return (r < 32U ? p.w0 : p.w1) + expert * p.expert_stride + std::uint64_t{o0 + (r & 31U)} * rb;
-        return p.w0 + expert * p.expert_stride + std::uint64_t{o0 + r} * rb;
+        if (kIq2) return (r < 32U ? w0_base : w1_base) + std::uint64_t{o0 + (r & 31U)} * rb;
+        return w0_base + std::uint64_t{o0 + r} * rb;
     };
     // this thread's decode items (row, group) of a class: item = tid + kGThreads q; the raw weight bytes stay in
     // registers from the load (one class ahead) to the decode
@@ -587,7 +591,8 @@ void enqueue_routed_gate_up_grouped(const RoutedGateUpView& v, std::uint32_t row
     upload_grouped_grid();
     const Batches b = carve_batches(scratch, rows, v.shape);
     batches_kernel<<<1, 1024, 0, stream>>>(v.routes.begins, v.routes.counts, b);
-    const GroupedParams p{v.weights.gate, v.weights.up, v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden,
+    const GroupedParams p{v.weights.gate, v.weights.up, v.weights.gate_ptrs, v.weights.up_ptrs,
+                          v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden,
                           v.shape.inter, v.routes.experts, v.routes.rows, v.routes.slots, b, v.x.codes, v.x.deltas, v.shape.limit,
                           v.act.codes, v.act.deltas, v.act.sums, v.gate_out, v.up_out, nullptr,
                           dynamic_grid(v.max_union, v.shape)};
@@ -603,10 +608,11 @@ void enqueue_routed_down_grouped(const RoutedDownView& v, std::uint32_t rows, vo
     batches_kernel<<<1, 1024, 0, stream>>>(v.routes.begins, v.routes.counts, b);
     const std::uint64_t halves = std::uint64_t{rows} * v.shape.top_k * (v.shape.inter / 16U);
     half_sums_kernel<<<static_cast<unsigned>((halves + 255U) / 256U), 256, 0, stream>>>(v.act.codes, halves, b.half_sums);
-    const GroupedParams p{v.weights.down, nullptr, v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
+    const GroupedParams p{v.weights.down, nullptr, v.weights.down_ptrs, nullptr,
+                          v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
                           v.routes.experts, v.routes.rows, v.routes.slots, b, v.act.codes, v.act.deltas, 0.0F,
                           nullptr, nullptr, nullptr, nullptr, nullptr, v.raw, dynamic_grid(v.max_union, v.shape)};
-    if (reinterpret_cast<std::uintptr_t>(v.weights.down) % 16U)
+    if (!v.weights.down_ptrs && reinterpret_cast<std::uintptr_t>(v.weights.down) % 16U)
         throw std::invalid_argument("ds41 cuda moe grouped: down weights not 16-byte aligned");
     const std::size_t smem = grouped_smem(false, v.shape);
     STRIX_CUDA_CHECK(cudaFuncSetAttribute(grouped_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));

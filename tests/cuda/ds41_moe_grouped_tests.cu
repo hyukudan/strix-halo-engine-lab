@@ -324,22 +324,62 @@ void run_case(const dc::MoeShape& shape, const Experts& w, const std::vector<std
         const std::uint64_t offsets[] = {1, 1 + host->gate->size(), 1 + 2 * host->gate->size()};
         l.rows = rows; l.x = xa8; l.ids = did.get(); l.route_weights = dw.get(); l.shared = dsh.get();
         l.raw = raw.get(); l.y = y.get();
+        // Pinned host copies for C02 (TS_TIER_PINNED -> direct H2D without file reads).
+        dc::detail::PinnedBytes pin_gate(host->gate->size()), pin_up(host->up->size()), pin_down(host->down->size());
+        std::memcpy(pin_gate.get(), host->gate->data(), host->gate->size());
+        std::memcpy(pin_up.get(), host->up->data(), host->up->size());
+        std::memcpy(pin_down.get(), host->down->data(), host->down->size());
         std::vector<dc::ExpertWeights> hits(shape.experts);
-        for (unsigned mode : {0U, 1U, 2U}) {
+        // modes: 0=all file, 1=mixed VRAM+pinned+file, 2=all VRAM (zero D2D), 3=all pinned RAM (0 file reads), 4=VRAM+pinned (0 file reads)
+        for (unsigned mode : {0U, 1U, 2U, 3U, 4U}) {
+            hits.assign(shape.experts, dc::ExpertWeights{});
             for (unsigned e = 0; e < shape.experts; ++e) {
-                if (mode == 0 || (mode == 1 && e % 2)) continue;
-                hits[e] = {w.gate + e * shape.gate_expert_bytes(), w.up + e * shape.gate_expert_bytes(),
-                           w.down + e * shape.down_expert_bytes()};
+                const auto gb = shape.gate_expert_bytes(), db = shape.down_expert_bytes();
+                const bool use_vram = (mode == 2U) || (mode == 1U && e % 3U == 0U) || (mode == 4U && e % 2U == 0U);
+                const bool use_pinned = (mode == 3U) || (mode == 1U && e % 3U == 1U) || (mode == 4U && e % 2U == 1U);
+                if (use_vram) {
+                    hits[e].gate = w.gate + e * gb;
+                    hits[e].up = w.up + e * gb;
+                    hits[e].down = w.down + e * db;
+                } else if (use_pinned) {
+                    hits[e].host_gate = pin_gate.get() + e * gb;
+                    hits[e].host_up = pin_up.get() + e * gb;
+                    hits[e].host_down = pin_down.get() + e * db;
+                }
             }
             const auto prior = reader.stats().bytes;
             raw.zero(); y.zero();
             sweep.enqueue(l, reader, offsets, hits, nullptr, compute.get());
             compute.sync();
-            ok &= same_bits(ref_raw, raw.download(), "six-row vs sweep raw");
-            ok &= same_bits(ref_y, y.download(), "six-row vs sweep combine");
-            expect((reader.stats().bytes > prior) == (mode != 2), "file traffic only for cold experts");
+            ok &= same_bits(ref_raw, raw.download(), "six-row vs sweep raw mode " + std::to_string(mode));
+            ok &= same_bits(ref_y, y.download(), "six-row vs sweep combine mode " + std::to_string(mode));
+            const bool expect_file = (mode == 0U || mode == 1U);
+            expect((reader.stats().bytes > prior) == expect_file, "file traffic only for file-backed experts mode " + std::to_string(mode));
         }
-        std::printf("six-row vs 128-row sweep, cold/mixed/resident: %s\n", ok ? "PASS" : "FAIL");
+        // Also verify short-row decode GEMV path (< grouped_min_rows) with VRAM zero-copy pointer tables (C05).
+        {
+            l.rows = 8U;
+            l.x = {xc.get(), xd.get(), xs.get(), 8U, H, H};
+            hits.assign(shape.experts, dc::ExpertWeights{});
+            for (unsigned e = 0; e < shape.experts; ++e) {
+                hits[e].gate = w.gate + e * shape.gate_expert_bytes();
+                hits[e].up = w.up + e * shape.gate_expert_bytes();
+                hits[e].down = w.down + e * shape.down_expert_bytes();
+            }
+            const auto prior = reader.stats().bytes;
+            raw.zero(); y.zero();
+            sweep.enqueue(l, reader, offsets, hits, nullptr, compute.get());
+            compute.sync();
+            const auto got_raw = raw.download(), got_y = y.download();
+            ok &= same_bits(std::vector<float>(ref_raw.begin(), ref_raw.begin() + 8U * K * H),
+                            std::vector<float>(got_raw.begin(), got_raw.begin() + 8U * K * H), "short sweep VRAM direct raw");
+            ok &= same_bits(std::vector<float>(ref_y.begin(), ref_y.begin() + 8U * H),
+                            std::vector<float>(got_y.begin(), got_y.begin() + 8U * H), "short sweep VRAM direct combine");
+            expect(reader.stats().bytes == prior, "short sweep VRAM direct zero file reads");
+            l.rows = rows;
+            l.x = xa8;
+        }
+        std::printf("six-row vs 128-row sweep, cold/mixed/VRAM-direct/pinned-H2D/short: %s\n", ok ? "PASS" : "FAIL");
     }
 
     // the layer by ranges (enqueue_moe_layer_ranges): a random half of the experts "resident" in one buffer, the rest
