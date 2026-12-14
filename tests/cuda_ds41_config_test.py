@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--disk-prefetch', '--baseline'])['disk_prefetch'] is False
     assert diff(default, call(['--disk-staging', '4'])) == {'disk_staging'}
     # file reads in flight: default 4 (measured), env / flag, --baseline = one at a time
-    for knob in ('disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
+    for knob in ('hits_first', 'disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
         key = 'tier_' + knob
         override = {'STRIX_DS41_' + key.upper(): '1'}
         assert not default[key] and call(extra=override)[key] == 1

@@ -364,6 +364,7 @@ int main(int argc, char** argv) {
     double ram_expert_gib = -1.0, ram_inclusive_gib = 0.0;
     const char* file_tier_env = ::strix::levers::raw("STRIX_DS41_FILE_TIER");
     bool file_tier = !(file_tier_env && std::string(file_tier_env) == "0");
+    bool hits_first = strix::envcfg::flag("STRIX_DS41_TIER_HITS_FIRST", false);
     bool disk_queue_adapt = strix::envcfg::flag("STRIX_DS41_TIER_DISK_QUEUE_ADAPT", false);
     bool clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", false);
     bool revert_unused = strix::envcfg::flag("STRIX_DS41_TIER_REVERT_UNUSED", false);
@@ -484,6 +485,7 @@ int main(int argc, char** argv) {
         disk_prefetch = false;
         disk_staging = 8;
         disk_queue = 1;
+        hits_first = false;
         disk_queue_adapt = clean_evict = revert_unused = false;
         bank_keep = 0;
         evict = "lru";
@@ -1059,6 +1061,7 @@ int main(int argc, char** argv) {
         };
         str("ram_expert_gib", gib_str(ram_expert_gib));
         str("ram_inclusive_gib", gib_str(ram_inclusive_gib));
+        field("tier_hits_first", hits_first);
         field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
         field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
         field("disk_prefetch", disk_prefetch); field("disk_staging", disk_staging); if (disk_queue == strix::ds41::cuda::kDiskQueueAuto) str("disk_queue", "auto"); else field("disk_queue", disk_queue);
@@ -1610,6 +1613,7 @@ int main(int argc, char** argv) {
             to.disk_prefetch = disk_prefetch;
             to.disk_staging = disk_staging;
             to.disk_queue = disk_queue;
+            to.hits_first = hits_first;
             to.disk_queue_adapt = disk_queue_adapt;
             to.bank_keep = bank_keep;
             to.clean_evict = clean_evict;

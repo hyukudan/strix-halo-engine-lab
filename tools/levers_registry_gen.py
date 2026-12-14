@@ -44,6 +44,7 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
+    "STRIX_DS41_TIER_HITS_FIRST": "exact",
     "STRIX_DS41_TIER_BANK_KEEP": "exact",
     "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
     "STRIX_DS41_TIER_REVERT_UNUSED": "exact",

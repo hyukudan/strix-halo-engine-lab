@@ -9,6 +9,7 @@
 //   [predict]   layer l+1's router on layer l's F32 MoE input on a forked branch, then ts_dg_enqueue_predict(l)
 //   ts_dg_enqueue_export(l)   the window's ids (and the promised prediction count)
 //   the shared expert
+//   optional mixed window: freeze slots and run resident contributions
 //   ts_dg_enqueue_wait(l)
 //   resident routes (id -> slot through the library's table) + routed gate/up + down on the library's arena, combine,
 //   join of the predictor branch
@@ -77,6 +78,7 @@ struct TierSiteOptions {
     // keys by seed priority (then key order) take the pinned tier and the rest stay in the model file (read on demand,
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
+    bool hits_first = false;  // mixed routed windows only, frozen at open
     bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
     std::uint32_t bank_keep = 0;
     bool disk_prefetch = false;            // predictions may read file-tier experts too (off: demand reads only)

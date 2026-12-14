@@ -141,6 +141,7 @@ staging buffers):
 | `--ram-inclusive-gib G\|auto\|0` | Pinned blocks that device experts keep as clean copies after a promotion; evicting such an expert is a drop, not a device-to-host copy. Only RAM left after the pinned homes is used (`auto`: up to 16 GiB) | `0` (exclusive, as before) until measured |
 | `--disk-prefetch` | Predictions may also read file-tier experts (a synchronous read on the library's service thread) | off: demand reads only |
 | `--disk-staging N` | Pinned staging buffers of the file reads | 8 |
+| `STRIX_DS41_TIER_HITS_FIRST=1` | Mixed windows compute resident gate/up and down before waiting for transfers. The GPU freezes each distinct expert once. Both passes write the original slots for one ordered combine. Requires the slot acquire helper. | off |
 | `STRIX_DS41_TIER_DISK_QUEUE_ADAPT=1` | Calibrate demand depth between one and the allocated AUTO queue. Requires AUTO. The tier3 record reports disk_depth_adapt (0 off, 1 active, 2 declined for prefetch or a single reader) and active depth. | off |
 | `STRIX_DS41_TIER_BANK_KEEP=1` | Keep bank-served FILE misses in pinned RAM at the head of the recency list. Value 2 inserts at the midpoint on supporting builds. | 0 |
 | `STRIX_DS41_TIER_CLEAN_EVICT=1` | Drop file-backed victims when no pinned block is free, avoiding a write-back. | off |

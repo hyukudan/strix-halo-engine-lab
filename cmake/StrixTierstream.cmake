@@ -53,6 +53,11 @@ set_target_properties(strix_tierstream PROPERTIES IMPORTED_LOCATION "${STRIX_TIE
     INTERFACE_INCLUDE_DIRECTORIES "${_include}")
 target_link_libraries(strix_tierstream INTERFACE Threads::Threads "$<$<PLATFORM_ID:Windows>:avrt;winmm;bcrypt>" ${CMAKE_DL_LIBS})
 target_compile_definitions(strix_tierstream INTERFACE STRIX_HAVE_TIERSTREAM_MFILE=1)
+# The acquire helper predates a dedicated feature macro.
+file(STRINGS "${_include}/strix_stream/ss.h" strix_tierstream_slot_ready REGEX "int32_t +ss_dg_slot_if_ready[(]")
+if(strix_tierstream_slot_ready)
+    target_compile_definitions(strix_tierstream INTERFACE STRIX_HAVE_TIERSTREAM_SLOT_READY=1)
+endif()
 file(STRINGS "${_include}/strix_stream/ss.h" _devprof REGEX "^#define SS_DEVPROF +1")
 if(_devprof)
     target_compile_definitions(strix_tierstream INTERFACE STRIX_HAVE_TIERSTREAM_DEVPROF=1)

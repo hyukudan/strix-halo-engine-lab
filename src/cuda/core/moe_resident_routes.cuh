@@ -35,12 +35,28 @@ __device__ __forceinline__ std::int32_t route_slot(const View& v, std::uint32_t 
     return v.guard_slot;
 }
 
+// A second pass may exclude a frozen set of slots. Keep the per-row
+// ordering independent of this predicate: combine always sees the full row.
+template <class View>
+struct RemainingRoutes : View {
+    const std::int32_t* completed;
+};
+
+template <class View>
+__device__ __forceinline__ bool route_enabled(const View& v, std::uint32_t id) {
+    if (id >= v.experts) return false;
+    if constexpr (requires { v.completed; }) {
+        if (v.completed[id] >= 0) return false;
+    }
+    return v.abort || v.slot_of[id] >= 0;
+}
+
 template <class View>
 __device__ __forceinline__ void resident_routes_warp(const View& v) {
     constexpr unsigned kAll = 0xffffffffU;
     const std::uint32_t lane = threadIdx.x & 31U, slots = v.rows * v.top_k;
     const std::uint32_t id = lane < slots ? v.ids[lane] : 0xffffffffU;
-    const bool valid = lane < slots && id < v.experts && (v.abort || v.slot_of[id] >= 0);  // guarded: every routed id
+    const bool valid = lane < slots && route_enabled(v, id);  // guarded: every routed id
     const unsigned valid_mask = __ballot_sync(kAll, valid);
     std::uint32_t lt = 0, eqb = 0, mult = 0;
     for (std::uint32_t t = 0; t < slots; ++t) {
@@ -98,7 +114,7 @@ __global__ __launch_bounds__(1024) void resident_routes_kernel(View v) {
     __syncthreads();
     for (std::uint32_t s = t; s < slots; s += blockDim.x) {
         const std::uint32_t e = v.ids[s];
-        if (e < v.experts && (v.abort || v.slot_of[e] >= 0)) atomicAdd(&count[e], 1U);
+        if (route_enabled(v, e)) atomicAdd(&count[e], 1U);
     }
     __syncthreads();
     // one thread per expert id (experts <= 1024): union index and entry offset in ascending id

@@ -6,6 +6,9 @@
 #include "strix/ds41_rtx_schedule.hpp"
 
 #include "tierstream/ts.h"
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+#include "../../core/moe_resident_first.cuh"
+#endif
 
 #include "strix/bp_codec.hpp"
 #include "strix/serve/json.hpp"
@@ -38,6 +41,16 @@ struct Handle {
     }
     operator T() const noexcept { return value; }
 };
+
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+struct ReadySlot {
+    ss_dg_device_view view;
+    std::uint32_t layer;
+    __device__ std::int32_t operator()(std::uint32_t id) const {
+        return ss_dg_slot_if_ready(&view, layer, static_cast<std::int32_t>(id));
+    }
+};
+#endif
 
 constexpr std::uint32_t kMaxPred = 64;  // rows * predict
 
@@ -101,6 +114,8 @@ struct TierSite::Impl {
     std::vector<std::uint32_t> unit_base;  // host copy of the view's unit_base
     // the predictor runs on a forked branch of the step (captured with it)
     Stream side;
+    std::unique_ptr<Stream> early_capture;
+    DeviceBuffer<std::int32_t> frozen;
     using Event = Handle<cudaEvent_t, cudaEventDestroy>;
     std::deque<Event> ev_fork, ev_join;
     DeviceBuffer<std::uint32_t> d_pred;
@@ -115,8 +130,17 @@ struct TierSite::Impl {
 
     Impl(const GgufExpertReader& r, const TierSiteOptions& opt) : o(opt), s(r.shape()), L(opt.layers), K(r.shape().top_k ? r.shape().top_k : 6) {
         s.top_k = K;
-        if (o.max_rows == 0 || o.max_rows * K > SS_DG_MAX_IDS || o.max_rows * o.max_predict > kMaxPred) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
+        if (o.max_rows == 0 || o.max_rows > SS_DG_MAX_IDS / K || o.max_predict > kMaxPred / o.max_rows) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
         const std::uint32_t E = s.experts;
+        if (o.hits_first) {
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+            if (o.max_rows * K > 64) throw std::invalid_argument("hits-first supports at most 64 routed ids");
+            early_capture = std::make_unique<Stream>();
+            frozen.resize(E);
+#else
+            throw std::invalid_argument("hits-first requires tierstream ss_dg_slot_if_ready");
+#endif
+        }
         const std::uint64_t keys = std::uint64_t{L} * E;
         const std::uint32_t D = o.spare_slots;  // global, as the engine cache (dg_spare_slots)
         if (o.slots <= D || o.slots - D > keys || o.spare_target > D) throw std::invalid_argument("ds41 tier site: slots / spare target");
@@ -340,10 +364,6 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(ids), static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
     // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
     if (shared_expert && !shared_join) shared_expert(st);
-    ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
-    // every routed slot is in the library's arena now: the all-resident MoE with id -> slot routes, guarded like
-    // ts_dg_slot (abort -> the zeroed guard slot; an entry < 0 -> the view's absent_err + guard), so a refused or
-    // unauthorized step never reads a live slot; ts_end then fails the token.
     const MoeLayerScratch scratch = moe_layer_workspace_views(m.workspace.get(), m.o.max_rows, s);
     ExpertWeights w;
     w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
@@ -360,7 +380,6 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     rv.abort = m.v.abort;
     rv.guard_slot = static_cast<std::int32_t>(m.v.guard_slot);
     rv.absent_err = m.v.absent_err;
-    enqueue_resident_routes(rv, st);
     const std::uint32_t max_union = std::min(rows * m.K, s.experts);
     RoutedGateUpView gu;
     gu.shape = s;
@@ -372,8 +391,6 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     gu.act = scratch.act;
     // v1b gate/up from 2 rows (at 1 row v1 is 2 us faster on the PRO), v3 down always; same bits
     const bool v1b3 = m.o.moe_v1b3 && routed_v3_supported(s, rows);
-    if (v1b3 && rows > 1U) enqueue_routed_gate_up_v1b(gu, st);
-    else enqueue_routed_gate_up(gu, st);
     RoutedDownView d;
     d.shape = s;
     d.weights = w;
@@ -382,8 +399,33 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     d.max_rows = rows;
     d.act = scratch.act;
     d.raw = raw;
-    if (v1b3) enqueue_routed_down_v3(d, st);
-    else enqueue_routed_down(d, st);
+    // Both passes address act and raw by original contribution slot. Only
+    // the compact route arrays are reused after down has consumed them.
+    const auto routed = [&](cudaStream_t stream) {
+        if (v1b3 && rows > 1U) enqueue_routed_gate_up_v1b(gu, stream);
+        else enqueue_routed_gate_up(gu, stream);
+        if (v1b3) enqueue_routed_down_v3(d, stream);
+        else enqueue_routed_down(d, stream);
+    };
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+    if (m.o.hits_first) {
+        ::strix::cuda::core::enqueue_resident_first(rv, ReadySlot{m.v, l}, m.frozen.get(), st, m.early_capture->get(),
+            routed, [](cudaError_t status) { STRIX_CUDA_CHECK(status); });
+    }
+#endif
+    ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
+    // All remaining ids must now be present. Preserve the guard slot and
+    // absent_err protocol and the full row order, including early results.
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+    if (m.o.hits_first) {
+        const ::strix::cuda::core::RemainingRoutes<ResidentRoutesView> remaining{rv, m.frozen.get()};
+        STRIX_CUDA_CHECK(::strix::cuda::core::launch_resident_routes(remaining, false, st));
+    } else
+#endif
+    {
+        enqueue_resident_routes(rv, st);
+    }
+    routed(st);
     MoeCombineView c;
     c.raw = raw;
     c.shared = shared;
