@@ -878,9 +878,9 @@ void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float
     });
 }
 
-void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
+void Engine::Impl::head_decode(const float* rows_in, std::size_t n, ::strix::weight::hybrid_rot_lut::Pass pass) {
     const auto enqueue = [&](hipStream_t stream) {
-        enqueue_head_tiles(rows_in, n, logits, kMaxStepRows, stream);
+        enqueue_head_tiles(rows_in, n, logits, kMaxStepRows, stream, pass);
     };
     // One graph per head call of at most one step of rows; a wider call runs its slices eagerly.
     if (gemv && !profiling && !tracing() && !mom_on && n <= kMaxStepRows && ::strix::serve::forward_graphs_enabled()) {
@@ -889,7 +889,7 @@ void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
             catch (const std::runtime_error&) { (void)hipGetLastError(); }
         }
         if (head_capture_stream) {
-            const HeadBinding key{rows_in, lib.workspace_generation(), n, sp4_head_on};
+            const HeadBinding key{rows_in, lib.workspace_generation(), n, sp4_head_on, pass};
             const auto recording = head_capture_stream->get();
             if (head_graphs.try_launch_on(key, recording, nullptr, [&] { enqueue(recording); })) return;
         }
@@ -904,7 +904,7 @@ void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
 std::vector<std::uint32_t> Engine::Impl::head_argmax(const float* rows_in, std::size_t n) {
     namespace ha = strix::head_argmax;
     mark();
-    head_decode(rows_in, n);
+    head_decode(rows_in, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
     std::vector<float> lg(n * vn);
     hip_ok(hipMemcpy(lg.data(), logits, lg.size() * 4, hipMemcpyDeviceToHost), "logits");
     std::vector<ha::PairWord> mine(n), theirs(n);
@@ -934,7 +934,7 @@ std::vector<std::uint32_t> Engine::Impl::head_pick_rows(const float* rows_in, st
     if (xf == nullptr || !xfer_on) return head_argmax(rows_in, n);
     if (comm.device_exchange()) comm.release_transport(nullptr);
     mark();
-    head_decode(rows_in, n);
+    head_decode(rows_in, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
     mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                         opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     std::vector<std::uint32_t> ids(n);
@@ -1058,7 +1058,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
     auto enqueue_head = [&] {
         mark();
-        head_decode(hn, n);
+        head_decode(hn, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     };
