@@ -3,6 +3,8 @@
 // rot-lut325-h64-pair-v1. One 64-byte-aligned tile is 32 groups of 64
 // coefficients. All multibyte fields are little endian. There is no prefix,
 // padding, row scale or out-of-band table. See docs/engine/rot-lut325.md.
+#include "strix/core/rot_lut_pair.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,11 +21,14 @@
 namespace strix::core::rot_lut325 {
 
 inline constexpr std::string_view kIdentity = "rot-lut325-h64-pair-v1";
-inline constexpr unsigned kGroup = 64, kLanes = 32, kMaxInputs = 16;
+// The rotation, geometry and staged input of every H64 pair format (strix/core/rot_lut_pair.hpp).
+using rot_lut_pair::kAlignment, rot_lut_pair::kCodeMax, rot_lut_pair::kGroup, rot_lut_pair::kLanes;
+using rot_lut_pair::kMaxInputs, rot_lut_pair::kTileWeights, rot_lut_pair::kUnit;
+using rot_lut_pair::fwht64, rot_lut_pair::half_bits, rot_lut_pair::inverse, rot_lut_pair::negative;
+using rot_lut_pair::rotate, rot_lut_pair::stage_a8;
+using rot_lut_pair::Pairs;
 inline constexpr unsigned kCodes = 24, kScaleOffset = kLanes * kCodes;
 inline constexpr unsigned kTileBytes = kScaleOffset + 2 * kLanes;
-inline constexpr unsigned kTileWeights = kGroup * kLanes;
-inline constexpr unsigned kAlignment = 64;
 inline constexpr unsigned kMagic = 0x01353252U;  // R25, revision 1
 inline constexpr double kBitsPerWeight = 8.0 * kTileBytes / kTileWeights;
 struct alignas(kAlignment) Tile {
@@ -31,30 +36,8 @@ struct alignas(kAlignment) Tile {
 };
 static_assert(sizeof(Tile) == 832 && alignof(Tile) == kAlignment && kBitsPerWeight == 3.25);
 
-// The three dimensions describe a contiguous [experts, rows, columns] bank.
-// Dense matrices have one expert. No padded tails are implicit in the size.
-struct Shape {
-    std::uint32_t rows{}, columns{}, experts{1};
-    constexpr bool operator==(const Shape&) const = default;
-    [[nodiscard]] STRIX_R325_HD constexpr unsigned groups() const { return columns / kGroup; }
-    // A wave spans L adjacent groups of each of 32/L rows. L divides G.
-    [[nodiscard]] STRIX_R325_HD constexpr unsigned lanes() const {
-        const unsigned l = groups() & (0U - groups());
-        return l < kLanes ? l : kLanes;
-    }
-    [[nodiscard]] STRIX_R325_HD constexpr std::uint64_t tiles_per_expert() const {
-        return static_cast<std::uint64_t>(rows) * groups() / kLanes;
-    }
-    // Zero for an empty, unaligned or overflowing shape. All element counts
-    // and byte counts used by the host and device must fit size_t.
-    [[nodiscard]] constexpr std::size_t weights() const {
-        if (!rows || !columns || !experts || columns % kGroup || rows % (kLanes / lanes())) return 0;
-        const auto matrix = static_cast<std::uint64_t>(rows) * columns;
-        if (matrix > SIZE_MAX / experts) return 0;
-        return static_cast<std::size_t>(matrix * experts);
-    }
-    [[nodiscard]] constexpr std::size_t bytes() const { return weights() / kTileWeights * kTileBytes; }
-};
+// A contiguous [experts, rows, columns] bank; dense matrices have one expert.
+using Shape = rot_lut_pair::Shape<kTileBytes>;
 
 // Coordinate X is indexed by pair bits 0..3, Y by bits 2..5. Shared
 // bits 2..3 select a Cartesian subgrid, the other four select magnitudes
@@ -63,21 +46,16 @@ inline constexpr std::array<std::int8_t, 16> kX{
     11, 53, -11, -53, 29, 87, -29, -87, 12, 40, -12, -40, 72, 119, -72, -119};
 inline constexpr std::array<std::int8_t, 16> kY{
     34, 35, 12, 13, 89, 124, 60, 64, -34, -35, -12, -13, -89, -124, -60, -64};
-inline constexpr float kUnit = 1.0F / 64.0F;
-
-// The sign diagonal is the quadratic Boolean function ab xor cd xor ef
-// on the six column bits. Both a constant and a single spike spread evenly.
-STRIX_R325_HD constexpr bool negative(unsigned i) {
-    const unsigned p = i & (i >> 1U);
-    return ((p ^ (p >> 2U) ^ (p >> 4U)) & 1U) != 0;
-}
+// A pair code is the six bits themselves: 64 points, signs included.
+inline constexpr unsigned kPairCodes = 64;
+STRIX_R325_HD constexpr int level_x(unsigned code) { return kX[code & 15U]; }
+STRIX_R325_HD constexpr int level_y(unsigned code) { return kY[code >> 2U]; }
 
 // Four pairs in parallel. Each byte of a,b,c holds one six-bit pair and
 // two bits of a fourth. The result has four six-bit selectors in byte lanes.
 STRIX_R325_HD constexpr std::uint32_t fourth(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
     return ((a >> 6U) & 0x03030303U) | ((b >> 4U) & 0x0c0c0c0cU) | ((c >> 2U) & 0x30303030U);
 }
-STRIX_R325_HD constexpr unsigned half_bits(unsigned field) { return (field >> 1U) & 0x7ff8U; }
 
 // Independent one-group coder. words[0..2] and words[3..5] each encode
 // four strips of 8 values. In strip p, pair j gives positions j and j+4.
@@ -85,10 +63,12 @@ struct Group {
     std::array<std::uint32_t, 6> words{};
     std::uint16_t scale{};  // positive finite binary16, low three bits zero
 };
-void fwht64(std::span<float, kGroup> x);
-void rotate(std::span<float, kGroup> x);
-void inverse(std::span<float, kGroup> x);
 [[nodiscard]] Group quantize(std::span<const float, kGroup> source);
+// The same search on a group that is already rotated (the calibrated coder's start point).
+[[nodiscard]] Group quantize_rotated(std::span<const float, kGroup> rotated);
+// A group from and to its pair codes in group order. encode of a zero scale is the canonical zero group.
+[[nodiscard]] Group encode(const Pairs& pairs);
+[[nodiscard]] Pairs decode(const Group& group);
 void unpack_rotated(const Group& group, std::span<float, kGroup> out);
 void dequantize(const Group& group, std::span<float, kGroup> out);
 [[nodiscard]] bool valid_tile(Shape expected, std::span<const std::uint8_t> tile);
@@ -114,6 +94,8 @@ using Image = std::vector<Tile>;
     return {reinterpret_cast<const std::uint8_t*>(image.data()), image.size_bytes()};
 }
 [[nodiscard]] Image pack(Shape shape, std::span<const float> source);
+// The image of groups chosen by any coder, in [expert, row, group] order (shape.weights() / 64 of them).
+[[nodiscard]] Image pack_groups(Shape shape, std::span<const Group> groups);
 
 // The device reference uses the same FP32 endpoints as the wave:
 // signed H64 on x, ascending FMAs within each lane, XOR tree across L.
@@ -121,19 +103,15 @@ using Image = std::vector<Tile>;
 void gemv(View matrix, std::span<const float> x, unsigned inputs, std::span<float> out, unsigned expert = 0);
 
 // Integer evaluation, its own arithmetic identity over the same image.
-// A rotated input group is coded as 64 signed bytes with one FP32 step:
-//   peak = max |x| of the group (any nonfinite value makes the step NaN),
-//   step = peak / 127, code = rint(clamp(x * (127 / peak), -127, 127)).
-// A group contributes fma(float(sum level * code), weight scale * step,
-// lane sum), where the integer sum is exact and the weight scale is the
-// stored binary16 value times 1/64. Lanes and their XOR tree are those
-// of gemv. Every output depends on its own input row and expert only.
+// The input is staged by rot_lut_pair::stage_a8 (64 signed bytes and one
+// FP32 step per rotated group). A group contributes
+// fma(float(sum level * code), weight scale * step, lane sum), where the
+// integer sum is exact and the weight scale is the stored binary16 value
+// times 1/64. Lanes and their XOR tree are those of gemv. Every output
+// depends on its own input row and expert only.
 inline constexpr std::string_view kIntegerIdentity = "rot-lut325-h64-pair-a8g64-v1";
-inline constexpr float kCodeMax = 127.0F;
 // The 64 signed levels of one group in ascending local column order.
 void levels(const Group& group, std::span<std::int8_t, kGroup> out);
-// x [R,K] in the source basis. codes [R,K], steps [R,K/64].
-void stage_a8(std::span<const float> x, unsigned columns, std::span<std::int8_t> codes, std::span<float> steps);
 // Staged inputs [R,K] and [R,K/64], output [R,N]. R is not limited here.
 void gemv_a8(View matrix, std::span<const std::int8_t> codes, std::span<const float> steps, unsigned inputs,
              std::span<float> out, unsigned expert = 0);
