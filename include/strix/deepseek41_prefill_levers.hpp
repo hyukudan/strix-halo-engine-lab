@@ -90,6 +90,8 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_DENSE_TALL", PrefillLeverClass::cached},
     {"STRIX_DS41_DENSE_TALL_ROTATE", PrefillLeverClass::cached},
     {"STRIX_DS41_DSPARK_CALIB", PrefillLeverClass::reload},
+    {"STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", PrefillLeverClass::reload},
+    {"STRIX_DS41_DSPARK_SHORTLIST", PrefillLeverClass::reload},
     {"STRIX_DS41_ENGRAM_ASYNC", PrefillLeverClass::reload},
     {"STRIX_DS41_ENGRAM_DEVICE_READY", PrefillLeverClass::runtime},
     {"STRIX_DS41_ENGRAM_F16_PF", PrefillLeverClass::reload},
