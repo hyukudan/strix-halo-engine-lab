@@ -1050,13 +1050,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     // Governed candidates remain excluded until their MTP gates pass.
     if (result.options.mtp.enabled && ((!result.options.mtp_bundle_path.empty() && !result.options.mtp_native_bundle) ||
         (result.options.rotary.mode() == RotaryMode::yarn && !result.options.prefill_numerical_profile))) {
-        const auto excluded = prefill_option_bit(PrefillOption::hc_output_wmma) |
-            prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
-            prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
-            prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
-            prefill_option_bit(PrefillOption::prompt_packet) | prefill_option_bit(PrefillOption::qsa_threshold) |
-            prefill_option_bit(PrefillOption::qsa_kv_f16v) |
-            (result.prefill_option_mask & kPrefillGdnChunkRev3);
+        const auto excluded = governed_mtp_prefill_exclusion(result.prefill_option_mask);
         result.options.prefill_disabled |= excluded;
         result.prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);
         // all-on record: these FAST prefill options are not run on the MTP route
@@ -2104,11 +2098,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 try { validate_prefill_numerical_profile_cli(c); }
                 catch (const std::exception&) {
                     if (!governed_mtp(c)) throw;
-                    const auto excluded = prefill_option_bit(PrefillOption::hc_output_wmma) |
-                        prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
-                        prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
-                        prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
-                        (result.prefill_option_mask & kPrefillGdnChunkRev3);
+                    const auto excluded = governed_mtp_prefill_exclusion(result.prefill_option_mask);
                     auto governed = c;
                     governed.prefill_disabled |= excluded;
                     governed.resolved_prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);

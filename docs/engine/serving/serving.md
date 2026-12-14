@@ -502,8 +502,10 @@ own constraints. The server therefore resolves:
 - **the prefill arithmetic**: the automatic FP16 prefill profile of the single-request route
   whenever the decode profile is the dense-A8 profile and no prefill profile is explicit
   (`STRIX_PREFILL_F16=0` declines it). A server whose MTP owner is an explicit sidecar keeps this
-  arithmetic with `hc_output_wmma`, `index_proj_wmma`, `index_score_wmma` and `gdn_fp16_chunk` off, the
-  exclusion verified bundles already take (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
+  arithmetic with every governed prefill option off (`hc_output_wmma`, `index_proj_wmma`,
+  `index_score_wmma`, `gdn_fp16_chunk`, `qsa_attend_tr8`, `ple_rows_f16`, `gdn_gates_f16`,
+  `prompt_packet`, `qsa_threshold`, `qsa_kv_f16v`): the one exclusion list verified bundles take on
+  the single-request route (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
 - **the decode profile**: a server that sets no `--numerical-profile` and no low-level
   organization flag takes the single-request decode profile and organization. An explicit
   profile or organization is preserved as before.

@@ -5934,6 +5934,20 @@ int main(int argc, char** arguments) {
                 adopted.serve_prefill_notice.find("decode profile dense-a8 automatic")!=std::string::npos &&
                 adopted.serve_prefill_notice.find("governed MTP")!=std::string::npos,
                 "sidecar MTP server adopts dense-A8 decode with automatic fp16 and the governed exclusion mask");
+            {
+                // The serving exclusion is the single-request list (governed_mtp_prefill_exclusion): an option that
+                // joined the registry after the serving rule was written is excluded here as well.
+                auto packet=sidecar;
+                packet.environment["STRIX_PREFILL_PROMPT_PACKET"]="1";
+                packet.environment["STRIX_QWEN_PROFILE_ALLOW_PENDING"]="1";
+                const auto excluded=resolve(packet,memory);
+                const auto bit=prefill_option_bit(PrefillOption::prompt_packet);
+                expect(excluded.options.prefill_profile_automatic && excluded.options.resolved_prefill_option_mask &&
+                    !(*excluded.options.resolved_prefill_option_mask & governed_mtp_prefill_exclusion(0U)) &&
+                    (excluded.options.prefill_disabled & bit)==bit &&
+                    excluded.serve_prefill_notice.find("governed MTP")!=std::string::npos,
+                    "sidecar MTP server excludes the prompt packet as the single-request governed route does");
+            }
             sidecar.environment["STRIX_SERVE_FP16_MTP"]="0";
             const auto kept=resolve(sidecar,memory);
             expect(kept.options.numerical_profile==sidecar.options.numerical_profile && !kept.options.prefill_profile_automatic &&
