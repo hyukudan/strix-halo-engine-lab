@@ -161,8 +161,10 @@ binds it in `ds41_dspark.hpp` (`draft_block`, `ChainDraft`, `verify_greedy_chain
   contexts:
   - `ring`: the committed ring. Positions p..p+4 are a gap.
   - `tail`: block 1's own per-stage block kv entries at positions p..p+4. They sit as a scratch tail between the
-    ring and block 2. On the device, a scratch copy of each stage's ring gets those slots
-    (`DeviceDrafter::chain_scratch_bytes` = 202,752 B, allocated on first use). The attention kernel is unchanged.
+    ring and block 2. On the device, block 1 writes those entries straight into a per-stage buffer (its own
+    attention reads them there, so the capture copies nothing). Only when block 2 is drafted, a scratch copy of
+    each stage's ring gets them in those slots (`DeviceDrafter::chain_scratch_bytes` = 210,672 B, allocated on
+    first use). A window without a second block pays no copy. The attention kernel is unchanged.
 
   The attention window is 128 positions back from block 2's first position. Neither context writes a committed
   ring, and neither drafter state nor rings are rolled back. Both contexts are a separate draft identity: the
@@ -181,12 +183,35 @@ binds it in `ds41_dspark.hpp` (`draft_block`, `ChainDraft`, `verify_greedy_chain
   calibration.
 - `STRIX_DS41_DSPARK_CHAIN2_CTX=ring|tail` picks block 2's context (default `ring`).
 - cap = min(10, the verify route's rows - 1, rows left). `strix-deepseek41-dspark-rank` verifies through
-  `DeviceForward` (`max_window_rows = 8`), so it caps k at 7. An 11-row window needs the 16-row verify route; on
-  this route, raising `DeviceForward::max_window_rows` is a separate target change.
+  `DeviceForward`. With chaining on, it builds the forward for a 16-row verify window
+  (`DeviceForwardOptions::window_rows`, `verify_window_rows` in `ds41_dspark_driver.hpp`), so all ten drafts run in
+  one target pass (k = 10, 11 rows). With chaining off, the forward keeps the incumbent 8-row layout.
+  `--window-rows N` (8..16) names the width. `--bench-rows` or `--oracle-rows` sizes above 8 select 16 rows
+  automatically, so `--mode bench --bench-rows 1,...,11` measures V1..V11 on one forward.
 - The rank trace (`STRIX_DS41_DSPARK_TRACE`) records block 2's drafts and confidences (`d2`, `c2`).
-  `tools/bench/ds41_dspark_chain2_calib.py` scores all ten depths against the final greedy output. That measures
-  depths 6..10 without an 11-row route, and gives predicted rates for `CHAIN2=0/1/2` per content class.
-  Those rates are predictions, not timing receipts.
+  `tools/bench/ds41_dspark_chain2_calib.py` scores all ten depths against the final greedy output, and gives
+  predicted rates for `CHAIN2=0/1/2` per content class. Those rates are predictions, not timing receipts.
+
+### Verify windows above eight rows (`DeviceForwardOptions::window_rows`)
+
+`DeviceForward` takes windows of up to `window_rows()` rows: 8 by default (`max_window_rows`), up to 16
+(`max_verify_rows`) when built wider. No kernel changes. The limits came from three places:
+
+- The window ring holds `kWindow + window_rows` entries. A window of R rows writes the slots of its R positions
+  before its rows read, so the ring must hold 128 + R entries. The default ring of 136 entries loses a live key
+  from R = 10 on. `export_state` and `import_state` re-slot to the 136-entry state layout
+  (`reslot_window_ring`), so states stay interchangeable.
+- The window-fold attention takes at most `kMaxRows` = 8 rows per call. A wider window runs the attention in parts
+  of at most 8 consecutive rows. Each part is the call a narrower step makes for those rows, and later parts read
+  the earlier parts' keys from the ring.
+- The step scratch, the trellis staging and the head rows hold `window_rows` rows. The other sites already take 16
+  rows, the same launches as a sixteen-row step of the batch forward: the Q8_0 / FP8 x A8 sixteen-row products,
+  the F16 / F8 lanes kernels, the router (parts of 8) and the route builder (up to 16).
+
+The 8-row default is the incumbent byte for byte: same buffers, ring and launches. Every kernel of the forward
+and the drafter translation units has identical gfx1151 machine code. `strix-deepseek41-rank --window-check`
+takes sizes up to 16 (wider sizes build the 16-row forward) and is the device gate. It checks every row's argmax
+and vocabulary-slice FNVs against the R1 run, with rejected rows rolled back.
 
 ## Tests
 
