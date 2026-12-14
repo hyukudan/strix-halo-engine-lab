@@ -4,7 +4,7 @@
 //
 // The lookup of one input row is (1) the n-gram hash of the token and its history into one table row per
 // head, (2) a gather of those rows as BF16. On the device path both run in kernels over a table resident in
-// GPU-visible memory (strix/ple_table.hpp: BF16, Q8_0, Q5_1), with the n-gram history in a device buffer,
+// GPU-visible memory (strix/ple_table.hpp: BF16, Q8_0, Q5_1, IQ4_NL), with the n-gram history in a device buffer,
 // so the step needs no host scalar and no upload. This header holds what is not a kernel body:
 //
 //   - the hot row cache: a direct-mapped device cache of gathered BF16 rows keyed by table row id. A table

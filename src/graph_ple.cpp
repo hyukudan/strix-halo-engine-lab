@@ -20,7 +20,7 @@ void validate_graph_ple_bindings(const PleHistoryHashContract& h, std::uint32_t 
     const ExecutionMemoryBinding& next, std::uint32_t table_type, bool resident_history) {
     const auto table_row_bytes = ple_resident_row_bytes(table_type, h.head_dim);
     if (!table_row_bytes)
-        throw std::invalid_argument("graph PLE resident gather admits BF16, Q8_0 or Q5_1 tables only");
+        throw std::invalid_argument("graph PLE resident gather admits BF16, Q8_0, Q5_1 or IQ4_NL tables only");
     if (h.ngram_size < 2 || h.ngram_size > PleHistoryHashContract::maximum_ngram ||
         !h.heads_per_ngram || h.head_count != (h.ngram_size - 1) * h.heads_per_ngram ||
         h.head_count > PleHistoryHashContract::maximum_heads || !h.head_dim || h.head_dim > 256 ||

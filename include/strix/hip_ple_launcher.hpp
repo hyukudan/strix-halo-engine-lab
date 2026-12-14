@@ -126,7 +126,7 @@ struct HipPleLauncherConfig {
     static constexpr std::uint64_t owned_event_upload_maximum_bytes =
         PleHistoryHashContract::maximum_heads * 512;
     bool enable_owned_event_upload = false;
-    // Captured path uses a resident BF16 or Q8_0 table (ple_resident_row_bytes) and stable
+    // Captured path uses a resident BF16, Q8_0, Q5_1 or IQ4_NL table (ple_resident_row_bytes) and stable
     // device n-gram IO.
     // File-backed lookup and event-upload paths remain eager only.
     bool enable_resident_graph = false;

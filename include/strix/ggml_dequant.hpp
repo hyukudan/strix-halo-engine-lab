@@ -40,6 +40,13 @@ struct Geometry {
 // Dequantize one row: `row` holds row_bytes(type, out.size()) bytes.
 void dequantize_row(std::uint32_t ggml_type, std::span<const std::byte> row, std::span<float> out);
 
+// One row of 32-element Q5_1 or Q8_0 blocks straight to BF16 (round to nearest even): the bits of dequantize_row()
+// followed by the BF16 rounding, produced in one pass over the stored blocks. Returns false when a block scale or
+// minimum is not finite, which are exactly the rows where dequantize_row() yields a non-finite value (`out` is then
+// unspecified). `row` holds row_bytes(type, out.size()) bytes. Another type: std::invalid_argument.
+[[nodiscard]] bool dequantize_row_bf16(std::uint32_t ggml_type, std::span<const std::byte> row,
+                                       std::span<std::uint16_t> out);
+
 // Canonical FP16 -> FP32 (exact; what GGML_FP16_TO_FP32 computes).
 [[nodiscard]] float fp16(std::uint16_t bits) noexcept;
 [[nodiscard]] float bf16(std::uint16_t bits) noexcept;
