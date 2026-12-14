@@ -53,7 +53,8 @@ void test_settings() {
            "defaults are the model data");
     EXPECT(off.config.pressure.window == ds::policy::miss_window &&
                off.config.pressure.window_miss_trigger == ds::policy::miss_trigger, "miss window");
-    EXPECT(!ds::policy::default_on, "the model data keeps the lever off");
+    EXPECT(ds::policy::default_on && off.requested == ds::policy::default_on,
+           "the model data is the single source of truth for the default");
     const auto custom = ds::settings("1", "16384", "4096");
     EXPECT(custom.config.geometry.static_rows == 16384U && custom.config.geometry.dynamic_rows == 4096U, "overrides");
     for (const char* bad : {"2", "yes", "on"}) EXPECT(throws([&] { (void)ds::settings(bad, nullptr, nullptr); }), "switch '%s'", bad);

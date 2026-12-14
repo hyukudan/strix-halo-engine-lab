@@ -31,7 +31,7 @@ struct Settings {
 [[nodiscard]] inline Settings settings(const char* on, const char* rows, const char* slots) {
     namespace plan = ::strix::spec::dspark::markov_cand_plan;
     Settings s;
-    s.requested = ::strix::spec::dspark::markov_gate::parse_switch(on, "STRIX_DS41_DSPARK_SHORTLIST", true);
+    s.requested = ::strix::spec::dspark::markov_gate::parse_switch(on, "STRIX_DS41_DSPARK_SHORTLIST", policy::default_on);
     auto& g = s.config.geometry;
     g.vocab = kVocab;
     const auto control_begin = static_cast<std::uint32_t>(policy::control_begin);

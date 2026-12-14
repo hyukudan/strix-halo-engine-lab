@@ -6,12 +6,14 @@
 
 #include "strix/ds41_formats.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -47,7 +49,16 @@ std::uint64_t engram_payload_cache_budget() {
         char* end = nullptr;
         errno = 0;
         const auto mib = std::strtoull(v, &end, 10);
-        if (errno != 0 || end == v || *end != 0 || *v == '-' || mib > 256U) return 0;
+        const bool bad_parse = (errno != 0 || end == v || *end != 0 || *v == '-');
+        if (bad_parse || mib > 256U) {
+            const std::string reason = bad_parse
+                ? "invalid value (expected integer 0..256 MiB); payload cache disabled"
+                : "value exceeds maximum 256 MiB (expected 0..256 MiB); payload cache disabled";
+            profile::record_decline({"STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", v, "0",
+                                     profile::DeclineOrigin::load, "", reason},
+                                    std::cerr);
+            return 0;
+        }
         budget = std::min<std::uint64_t>(budget, mib << 20U);
     }
     return budget;

@@ -12,6 +12,7 @@
 #include "strix/engram/read_ahead.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
+#include "strix/profile/decline.hpp"
 #if defined(STRIX_ENGRAM_HY4)
 #include "strix/hy4/engram_spec.hpp"
 #endif
@@ -517,10 +518,49 @@ void test_read_ahead() {
     std::filesystem::remove(path);
 }
 
+void test_ds41_payload_cache_budget_diagnostic() {
+#if !defined(_WIN32)
+    auto set_env = [](const char* key, const char* value) {
+        if (value) ::setenv(key, value, 1);
+        else ::unsetenv(key);
+    };
+    const char* prev_mib = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB");
+    const std::string saved_mib = prev_mib ? prev_mib : "";
+    const bool had_mib = prev_mib != nullptr;
+    const char* prev_on = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE");
+    const std::string saved_on = prev_on ? prev_on : "";
+    const bool had_on = prev_on != nullptr;
+
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", "1");
+    strix::profile::process_declines().clear();
+
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "512");
+    expect(strix::ds41::engram_payload_cache_budget() == 0U, "MIB > 256 disables payload cache");
+    const auto declines_hi = strix::profile::process_declines().snapshot();
+    expect(declines_hi.size() == 1U && declines_hi[0].lever == "STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB" &&
+               declines_hi[0].requested == "512" && declines_hi[0].effective == "0" &&
+               declines_hi[0].reason.find("256") != std::string::npos,
+           "MIB > 256 records a clear strix-decline/v1 diagnostic");
+
+    strix::profile::process_declines().clear();
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "notanumber");
+    expect(strix::ds41::engram_payload_cache_budget() == 0U, "invalid MIB disables payload cache");
+    const auto declines_bad = strix::profile::process_declines().snapshot();
+    expect(declines_bad.size() == 1U && declines_bad[0].lever == "STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB" &&
+               declines_bad[0].effective == "0",
+           "invalid MIB records a strix-decline/v1 diagnostic");
+
+    strix::profile::process_declines().clear();
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", had_mib ? saved_mib.c_str() : nullptr);
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", had_on ? saved_on.c_str() : nullptr);
+#endif
+}
+
 } // namespace
 
 int main() {
     test_ds41_rebind();
+    test_ds41_payload_cache_budget_diagnostic();
 #if defined(STRIX_ENGRAM_HY4)
     test_hy4();
 #endif
