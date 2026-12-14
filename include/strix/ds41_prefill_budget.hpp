@@ -56,4 +56,65 @@ struct CandidateTable {
     return static_cast<std::uint64_t>(total / window_rows + 1U) * window_rows * ((positions + attn::kCandBlockSize) / attn::kCandBlockSize);
 }
 
+
+// ---- the buffers that grow with the conversation context (cache_positions), whatever the rows of a piece ----
+
+// Compressed KV / index-key caches: one pair per layer that owns its KV, positions / ratio + 1 entries each.
+inline constexpr std::size_t kCacheEntryBytes = attn::kKvEntryBytes + attn::kIdxEntryBytes;
+[[nodiscard]] constexpr std::size_t cache_entries(std::size_t positions, unsigned ratio) noexcept { return positions / ratio + 1U; }
+struct CacheOwners {
+    std::uint32_t ratio2 = 3, ratio1 = 1;  // the released plan's KV owners: layers 2, 8, 14 (ratio 2) and 20 (ratio 1)
+    constexpr bool operator==(const CacheOwners&) const = default;
+};
+[[nodiscard]] constexpr std::uint64_t cache_bytes(std::size_t positions, CacheOwners owners = {}) noexcept {
+    return (std::uint64_t{owners.ratio2} * cache_entries(positions, 2U) + std::uint64_t{owners.ratio1} * cache_entries(positions, 1U)) * kCacheEntryBytes;
+}
+// The longest index row (entries of the smallest ratio among the owners; 1 with no owner).
+[[nodiscard]] constexpr std::size_t max_count(std::size_t positions, CacheOwners owners = {}) noexcept {
+    return owners.ratio1 != 0U ? cache_entries(positions, 1U) : owners.ratio2 != 0U ? cache_entries(positions, 2U) : 1U;
+}
+// Index scores (f32) and select keys (u32) of one attention lane: window_rows rows of max_count entries.
+[[nodiscard]] constexpr std::uint64_t lane_bytes(std::size_t positions, std::size_t window_rows, std::size_t lanes, CacheOwners owners = {}) noexcept {
+    return std::uint64_t{lanes} * window_rows * max_count(positions, owners) * (sizeof(float) + sizeof(std::uint32_t));
+}
+
+// ---- one piece's budget: four different quantities, none standing in for another ----
+//   context:        the longest conversation the serve admits (--context): sizes the caches, the lanes and the
+//                   candidate rows' length. It is NOT a prompt length and does not bound the rows of a piece.
+//   capacity_rows:  the rows the prefill can hold in one run (PrefillOptions::max_rows): sizes every row buffer and
+//                   the candidate slots. A prompt of at most this many rows may run whole.
+//   prompt rows:    what a request brings; it selects whole / pieces inside the capacity and allocates nothing.
+//   piece rows:     the normal piece of a prompt cut in pieces (16,384 for exact pieces), at most the capacity.
+struct PieceShape {
+    std::uint32_t capacity_rows = 0;
+    std::uint32_t context = 0;
+    std::uint32_t window_rows = 8, lanes = 4, split_min = 9;  // PrefillOptions' defaults
+    bool row_split = true;                                    // the pair's default route (one rank's windows and rows)
+};
+// Measured coefficients of the row buffers (deepseek41 shapes, row split, default window rows, no slabs): 272 KiB per
+// row and 1,229 MiB of buffers that follow neither the rows nor the context (6.37 GiB at 16,384 rows and 11.69 GiB at
+// 32,768 rows, context 49,152, while the residual streams still held every row: 80 KiB per row more). The 1,229 MiB
+// were fitted with that context's caches and lanes inside (54 MiB); they stay, so the itemised terms only add.
+inline constexpr std::uint64_t kRowScratchBytes = std::uint64_t{272} << 10U;
+inline constexpr std::uint64_t kFixedScratchBytes = std::uint64_t{1229} << 20U;
+struct PieceBudget {
+    std::uint64_t rows = 0;        // capacity-scaled: (capacity + 4 windows) x kRowScratchBytes
+    std::uint64_t candidates = 0;  // capacity x context: candidate_table
+    std::uint64_t caches = 0;      // context-scaled: cache_bytes
+    std::uint64_t lanes = 0;       // context-scaled: lane_bytes
+    std::uint64_t fixed = 0;       // kFixedScratchBytes
+    [[nodiscard]] constexpr std::uint64_t context_scaled() const noexcept { return candidates + caches + lanes; }
+    [[nodiscard]] constexpr std::uint64_t total() const noexcept { return rows + candidates + caches + lanes + fixed; }
+};
+[[nodiscard]] constexpr PieceBudget piece_budget(const PieceShape& s) noexcept {
+    const std::size_t total = run_rows(s.capacity_rows, s.context, s.window_rows), positions = cache_positions(s.context, s.window_rows);
+    PieceBudget b;
+    b.rows = static_cast<std::uint64_t>(total) * kRowScratchBytes;
+    b.candidates = candidate_table(total, positions, s.window_rows, s.split_min, s.row_split).bytes();
+    b.caches = cache_bytes(positions);
+    b.lanes = lane_bytes(positions, s.window_rows, s.lanes);
+    b.fixed = kFixedScratchBytes;
+    return b;
+}
+
 }  // namespace strix::ds41::prefill_budget

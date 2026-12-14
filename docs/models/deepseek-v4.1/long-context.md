@@ -65,6 +65,22 @@ row-split rank) plus the candidate table (rows x positions / 64 bytes, a rank's 
 next to the weights, which does not fit, so long prompts run in pieces. The decode forward and the prefill are never
 resident together (the prefill's weights are freed before the decode loads).
 
+`--prefill-rows auto` admits a prefill capacity against an itemised budget (`strix/ds41_prefill_budget.hpp`, the
+statements the device prefill allocates from). Four quantities stay separate: the conversation context (`--context`)
+sizes the KV / index caches, the lanes' score and key rows and the length of a candidate row; the prefill capacity
+(rows of one run) sizes the row buffers and the candidate slots; a request's prompt length only selects whole or pieces
+inside that capacity; the normal piece of a cut prompt stays 16,384 rows. The context is a term of the budget and not a
+condition of it. Calculated budget (row split, default windows and lanes; not a device measurement):
+
+| context | 16,384-row capacity | 32,768-row capacity | context-scaled part (caches / lanes / candidates at 16,384) |
+|---|---|---|---|
+| 65,536 | 5.54 GiB | 9.79 GiB | 56 / 16 / 8 MiB |
+| 131,072 | 5.61 GiB | 9.88 GiB | 111 / 32 / 16 MiB |
+| 262,144 | 5.77 GiB | 10.05 GiB | 223 / 64 / 32 MiB |
+| 1,048,576 | 6.70 GiB | 11.08 GiB | 890 / 256 / 128 MiB |
+
+An explicit `--prefill-rows N` keeps a fixed capacity without this admission.
+
 ## Shared KV pool for the batch slots (`BatchForwardOptions::pool_positions`)
 
 Without a pool every slot owns caches for `max_positions`. With `pool_positions = N`, each KV source has one arena of

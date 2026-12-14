@@ -1591,12 +1591,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto R = storage.exchange;
     m.roles = attn::released_plan();
     std::uint32_t max_count = 1;
+    ds41::prefill_budget::CacheOwners cache_owners{0U, 0U};  // of the layers built (the budget states the full plan's)
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
         Impl::LayerState L;
         L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
         if (r.owns_kv) {
-            const std::size_t entries = P / r.ratio + 1U;
+            const std::size_t entries = ds41::prefill_budget::cache_entries(P, r.ratio);
+            ++(r.ratio == 2U ? cache_owners.ratio2 : cache_owners.ratio1);
             max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
@@ -1618,6 +1620,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.cand_window_words = table.window_words;
         m.cand_slots = table.slots;
         m.candidates = Dev<std::uint32_t>(table.words());
+        // the admission's context-scaled terms (serve sched's prefill_piece_bytes) are these allocations: the longest
+        // index row of the layers built is the budget's, and a full plan has the budget's cache owners
+        if (max_count != ds41::prefill_budget::max_count(P, cache_owners))
+            throw std::logic_error("deepseek41 prefill: the index row length left the budget's statement");
+        if (options.layers == m.roles.size() && !(cache_owners == ds41::prefill_budget::CacheOwners{}))
+            throw std::logic_error("deepseek41 prefill: the plan's KV owners left the budget's statement");
     }
     // a run's rows plus the window before it (restored from the layer's ring by extend) never share a slot
     m.prefill_capacity = static_cast<std::uint32_t>(T + W + attn::kWindow);

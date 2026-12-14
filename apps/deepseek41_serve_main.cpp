@@ -4551,7 +4551,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
         // the own weights, outside prefill_piece_bytes (one-sequence buffers only)
         room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o) + strix::deepseek41::DevicePrefill::group_state_bytes(o);
         // the drafter is already loaded (its host copy freed): device free and MemAvailable include it, no reservation
-        room.wide_pieces = sc::auto_wide_pieces(a.context, [](const char* k) {
+        room.wide_pieces = sc::auto_wide_pieces([](const char* k) {
             const char* v = std::getenv(k);
             return v ? std::string(v) : std::string();
         });
