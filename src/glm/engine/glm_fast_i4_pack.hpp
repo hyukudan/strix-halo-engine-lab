@@ -1,7 +1,7 @@
 #pragma once
 // STRIX_GLM_FAST_I4_PACK=<dir>: optional pre-converted INT4 routed-expert pack for STRIX_GLM_MODEL_FORMAT=fast_i4, so a
 // load reads the INT4 layers instead of converting them (and does not read their routed EXL3 trellis at all).
-//   <dir>/glm53-fast_i4-r<rank>of<world>/manifest.txt   header (format, model digest, rank slice, group, converter) +
+//   <dir>/glm53-fast_i4-r<rank>of<world>/manifest.txt   header (format 2, checkpoint content identity, rank slice, group, converter) +
 //                                                        one line per stored layer: "layer L bytes B checksum C"
 //   <dir>/glm53-fast_i4-r<rank>of<world>/L<layer>.i4    the layer's regions in order wq0 ws0 wq1 ws1 [wq2 ws2] (scope)
 // A layer is used only when the header matches exactly and its file has the recorded size; its checksum is verified
@@ -10,6 +10,7 @@
 // STRIX_GLM_FAST_I4_PACK_LAYERS=N new layers, and never with less than the layer + 8 GiB free on the file system.
 #include <sys/statvfs.h>
 #include "strix/levers.hpp"
+#include "strix/model_content_hash.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -65,28 +66,42 @@ inline std::string hex(std::uint64_t v) {
 }
 
 
-// Model digest: FNV over config.json + model.safetensors.index.json contents and every *.safetensors name and size.
-inline std::uint64_t model_digest(const std::string& dir) {
+// Checkpoint content identity: the shared STRIX-MODEL-CONTENT-V1 identity (SHA-256 over the full bytes of config.json,
+// model.safetensors.index.json when present, and every *.safetensors shard, each named by its file name and not by its
+// directory). It uses the shared persistent file-digest cache, so a warm start reads file metadata only. The identity
+// does not depend on where the model directory lives, and changes with any weight byte even when names and sizes are
+// kept. (The earlier manifest format 1 hashed only config / index text plus shard names and sizes.)
+inline std::string content_identity_hex(const std::string& dir) {
     namespace fs = std::filesystem;
-    std::uint64_t h = 0xcbf29ce484222325ULL;
-    auto mix = [&](const std::string& s) {
-        for (const char ch : s) h = (h ^ static_cast<unsigned char>(ch)) * 0x100000001b3ULL;
-    };
-    for (const char* f : {"config.json", "model.safetensors.index.json"}) {
-        std::ifstream in(dir + "/" + f, std::ios::binary);
-        mix(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-    }
-    std::vector<std::pair<std::string, std::uint64_t>> shards;
+    std::vector<::strix::ModelContentFile> files;
+    for (const char* f : {"config.json", "model.safetensors.index.json"})
+        if (fs::is_regular_file(fs::path(dir) / f)) files.push_back({f, fs::path(dir) / f});
+    if (!fs::is_regular_file(fs::path(dir) / "config.json")) throw std::runtime_error("glm fast_i4 pack: " + dir + " has no config.json");
+    const std::size_t head = files.size();
     for (const auto& e : fs::directory_iterator(dir))
-        if (e.is_regular_file() && e.path().extension() == ".safetensors") shards.emplace_back(e.path().filename().string(), e.file_size());
-    std::sort(shards.begin(), shards.end());
-    for (const auto& [n, s] : shards) mix(n + ":" + std::to_string(s) + ";");
-    return h;
+        if (e.is_regular_file() && e.path().extension() == ".safetensors") files.push_back({e.path().filename().string(), e.path()});
+    if (files.size() == head) throw std::runtime_error("glm fast_i4 pack: " + dir + " has no *.safetensors shard");
+    return ::strix::model_content_identity_hex(::strix::build_model_content_identity(files));
+}
+
+inline constexpr const char* kFormatLine = "format glm-fast-i4-pack 2\n";       // content-bound manifest
+inline constexpr const char* kLegacyFormatLine = "format glm-fast-i4-pack 1\n";  // metadata-only model digest: refused
+
+// The manifest header: everything that determines the packed bytes (checkpoint content, rank slice, group, scope,
+// smoothing, converter and scale rule).
+inline std::string header_text(const std::string& content_hex, unsigned rank, unsigned world, unsigned slice_i, unsigned matrices,
+                               const std::string& smooth, const std::string& scale) {
+    std::ostringstream h;
+    h << kFormatLine << "model-content " << content_hex << "\nrank " << rank << " world " << world << " routed-slice I " << slice_i
+      << " offset " << rank * slice_i << "\ngroup 64\nmatrices " << (matrices == 3U ? "gate,up,down" : "gate,up") << "\nsmooth " << smooth
+      << "\nconverter " << kConverter << (scale.empty() ? std::string() : ";scale=" + scale) << "\n";
+    return h.str();
 }
 
 struct Pack {
     std::string dir;     // the rank directory (empty: no pack)
     std::string header;  // expected header text
+    std::string content_hex;  // checkpoint content identity bound into the header (empty: no pack)
     std::map<unsigned, std::pair<std::uint64_t, std::uint64_t>> layers;  // layer -> (bytes, checksum) usable
     bool write = false, verify = true;
     unsigned write_left = ~0U;
@@ -94,7 +109,14 @@ struct Pack {
     unsigned read_layers = 0, written_layers = 0;
 
     static Pack open(const std::string& model_dir, unsigned rank, unsigned world, unsigned slice_i, unsigned matrices, const std::string& smooth,
-                     const std::string& scale = std::string()) {  // scale: empty = the legacy rule (headers unchanged)
+                     const std::string& scale = std::string()) {  // scale: empty = the legacy rule
+        const char* d = ::strix::levers::raw("STRIX_GLM_FAST_I4_PACK");
+        // The content identity is read only when a pack directory is configured (hashing the checkpoint is the cost).
+        return open_identity(d && *d ? content_identity_hex(model_dir) : std::string(), rank, world, slice_i, matrices, smooth, scale);
+    }
+    // As open(), with the checkpoint content identity supplied by the caller (tests; a caller that already holds it).
+    static Pack open_identity(const std::string& content_hex, unsigned rank, unsigned world, unsigned slice_i, unsigned matrices,
+                              const std::string& smooth, const std::string& scale = std::string()) {
         Pack p;
         const char* d = ::strix::levers::raw("STRIX_GLM_FAST_I4_PACK");
         auto flag = [](const char* name, bool dflt) {
@@ -112,12 +134,8 @@ struct Pack {
             return p;
         }
         p.dir = std::string(d) + "/glm53-fast_i4-r" + std::to_string(rank) + "of" + std::to_string(world);
-        std::ostringstream h;
-        h << "format glm-fast-i4-pack 1\nmodel " << hex(model_digest(model_dir)) << "\nrank " << rank << " world " << world
-          << " routed-slice I " << slice_i << " offset " << rank * slice_i << "\ngroup 64\nmatrices "
-          << (matrices == 3U ? "gate,up,down" : "gate,up") << "\nsmooth " << smooth << "\nconverter " << kConverter
-          << (scale.empty() ? std::string() : ";scale=" + scale) << "\n";
-        p.header = h.str();
+        p.content_hex = content_hex;
+        p.header = header_text(content_hex, rank, world, slice_i, matrices, smooth, scale);
         std::ifstream in(p.dir + "/manifest.txt");
         if (!in) {
             std::printf("glm fast_i4 pack: %s has no manifest (layers will be converted%s)\n", p.dir.c_str(), p.write ? " and written" : "");
@@ -125,8 +143,10 @@ struct Pack {
         }
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         if (text.compare(0, p.header.size(), p.header) != 0) {
-            std::printf("glm fast_i4 pack: %s manifest does not match this model / rank / converter: ignored%s\n", p.dir.c_str(),
-                        p.write ? " (not overwritten: write disabled for a mismatching pack)" : "");
+            const bool legacy = text.compare(0, std::strlen(kLegacyFormatLine), kLegacyFormatLine) == 0;
+            std::printf("glm fast_i4 pack: %s manifest %s: ignored%s\n", p.dir.c_str(),
+                        legacy ? "is format 1 (no checkpoint content identity)" : "does not match this checkpoint content / rank / converter",
+                        p.write ? " (not overwritten: write disabled for a mismatching pack; remove the directory to rebuild)" : "");
             p.write = false;
             return p;
         }
@@ -142,7 +162,7 @@ struct Pack {
             if (!ec && size == bytes) p.layers[l] = {bytes, std::stoull(sum, nullptr, 16)};
             else std::printf("glm fast_i4 pack: layer %u file missing or wrong size: converted instead\n", l);
         }
-        std::printf("glm fast_i4 pack: %s matches (%zu layers stored)\n", p.dir.c_str(), p.layers.size());
+        std::printf("glm fast_i4 pack: %s matches (%zu layers stored, content %s)\n", p.dir.c_str(), p.layers.size(), p.content_hex.c_str());
         return p;
     }
     bool has(unsigned layer) const { return layers.count(layer) != 0; }
