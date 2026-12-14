@@ -473,6 +473,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_BF16_ATTN_VARIANT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_CB4` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_CE_PACING` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_COHORT_SAMPLE_BATCH` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_COMPRESS_AHEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_COMPRESS_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_COMPRESS_RING` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -507,6 +508,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DSPARK_COOP` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DSPARK_FORCE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_DSPARK_GROUP_PREP` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_DSPARK_MARKOV` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_MEMLOG` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -530,6 +532,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ENGRAM_PIECE_READ` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ENGRAM_READY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_DS41_ENGRAM_RN` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_ENGRAM_ROWS_FUSED` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_ENGRAM_SPLIT_READ` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_ENGRAM_THREADS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ENGRAM_TP` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
@@ -561,7 +564,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_HC_SITE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_HC_SITE_FAST` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_HIP_ATTN_FP16_RESIDUAL` | flag | off | unclassified | `docs/optimizations.md` |
-| `STRIX_DS41_HIP_INDEX_BF16` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_DS41_HIP_INDEX_BF16` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_HOST_EXCHANGE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_HOST_PROMOTE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_DS41_IDX_CAND_FILTER` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
@@ -595,10 +598,12 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_FP16_WSPLIT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_HC_COLLAPSE` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_HC_FUSE` | text | site | unclassified | `docs/measured-gains.es.md` |
+| `STRIX_DS41_PREFILL_INDEX_SEGMENTS` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_JOINT_LAYER` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_JOINT_MAX_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_KV16_REUSE` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_LEASE_PERSIST` | text | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_DS41_PREFILL_MEM_GUARD_GIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_MOE_BAND` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
@@ -912,6 +917,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_BITCALC_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_BOUNDARY` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_BUF_ZERO` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_COHORT_LOOKUP` | flag | off | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_DECODE_SP4` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_DECODE_XCH` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_DRM_DEVICE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -928,6 +934,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_I4_CHAIN_GSAVE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_IDENTITY` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_IDX_RG` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_KDA_GATHER` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_KDA_LANES` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_KDA_TREE` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_KVSHARD_DUMP` | text | site | diagnostic | `docs/engine/kv-sharding.es.md` |

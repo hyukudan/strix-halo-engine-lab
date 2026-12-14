@@ -270,6 +270,8 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         return;
     }
     const D::KdaDev kd{Hh, up(kc.conv), up(kc.A_log), up(kc.dt), up(kc.onorm)};
+    // The shared-prep lanes (auto at 2..8 rows) use the caller-owned workspace, sized for the admitted maximum.
+    const F::KdaPrepWork prep{zalloc<float>(F::kda_prep_floats(Hh, F::kMaxRows)), F::kda_prep_floats(Hh, F::kMaxRows)};
     const H::KdaWeights hw{kc.conv.data(), kc.A_log.data(), kc.dt.data(), H::Vec{kc.onorm.data(), H::WType::BF16, kKdaDim}};
     const std::size_t SZ = static_cast<std::size_t>(Hh) * kKdaDim * kKdaDim, CZ = static_cast<std::size_t>(3) * C * 3;
     // (a) rows = independent slots, R = 1..8, 64 steps. Row 0 starts at zero and runs the 12 real steps first; rows
@@ -298,7 +300,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
             std::fill(ig.begin() + static_cast<std::size_t>(R) * C, ig.end(), std::nanf(""));
             std::fill(ib.begin() + R * Hh, ib.end(), std::nanf(""));
             float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
-            F::kda_step(kd, dq, df, dg, db, dS, dconv, dY, flag, R, nullptr);
+            F::kda_step(kd, dq, df, dg, db, dS, dconv, dY, flag, R, nullptr, prep);
             D::kda_step(kd, dq, df, dg, db, oS, oconv, dscr, dbeta, dO, oY, oflag, R, nullptr);
             const auto yd = down(dY, static_cast<std::size_t>(R + 1) * C), yo = down(oY, static_cast<std::size_t>(R) * C);
             old_ok &= same_n(yd.data(), yo.data(), static_cast<std::size_t>(R) * C);
@@ -325,6 +327,55 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         fr(flag);
         fr(oflag);
     }
+    // (a2) gapped distinct slots (G09c): kda_step_slots on R = 2..8 rows whose state lives at slots 2r+1 (descending row
+    //      order, so neither consecutive nor sorted) of 2R+2; even slots are NaN-poisoned and must stay untouched. Every
+    //      step, outputs and final S / conv are bitwise those of one batch-1 kda_step per row on its own copy.
+    for (unsigned R = 2; R <= 8; ++R) {
+        const unsigned NS = 2 * R + 2;
+        std::vector<float> S0(static_cast<std::size_t>(NS) * SZ, std::nanf("")), c0(static_cast<std::size_t>(NS) * CZ, std::nanf(""));
+        std::vector<std::uint32_t> slots(R);
+        for (unsigned r = 0; r < R; ++r) {
+            slots[r] = 2 * (R - 1 - r) + 1;
+            const auto s0 = rnd(SZ, g, 0.05F), cc = rnd(CZ, g, 0.5F);
+            std::copy(s0.begin(), s0.end(), S0.begin() + static_cast<std::size_t>(slots[r]) * SZ);
+            std::copy(cc.begin(), cc.end(), c0.begin() + static_cast<std::size_t>(slots[r]) * CZ);
+        }
+        float *gS = up(S0), *gconv = up(c0), *pS = up(S0), *pconv = up(c0);
+        std::uint32_t* dslots = up(slots);
+        float *gY = zalloc<float>(static_cast<std::size_t>(R) * C), *pY = zalloc<float>(static_cast<std::size_t>(R) * C);
+        unsigned *gflag = new_flag(), *pflag = new_flag();
+        bool same = true, launched = true;
+        for (unsigned t = 0; t < 64; ++t) {
+            std::vector<float> iq, ifv, ig, ib;
+            kda_inputs(kc, t, R, g, iq, ifv, ig, ib);
+            float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
+            if (t == 0U)  // no owner workspace: the gathered form declines before launching anything
+                check(!F::kda_step_slots(kd, dq, df, dg, db, gS, gconv, gY, gflag, R, dslots, nullptr),
+                      "G09c gathered KDA declines without the owner's prep workspace, R=" + std::to_string(R));
+            launched &= F::kda_step_slots(kd, dq, df, dg, db, gS, gconv, gY, gflag, R, dslots, nullptr, prep);
+            for (unsigned r = 0; r < R; ++r)
+                F::kda_step(kd, dq + static_cast<std::size_t>(r) * 3 * C, df + static_cast<std::size_t>(r) * C, dg + static_cast<std::size_t>(r) * C,
+                            db + r * Hh, pS + static_cast<std::size_t>(slots[r]) * SZ, pconv + static_cast<std::size_t>(slots[r]) * CZ,
+                            pY + static_cast<std::size_t>(r) * C, pflag, 1, nullptr);
+            same &= same_n(down(gY, static_cast<std::size_t>(R) * C).data(), down(pY, static_cast<std::size_t>(R) * C).data(),
+                           static_cast<std::size_t>(R) * C);
+            for (float* p : {dq, df, dg, db}) fr(p);
+        }
+        // Whole buffers: live slots equal the per-row path, poisoned even slots keep their NaN bytes in both.
+        same &= same_n(down(gS, NS * SZ).data(), down(pS, NS * SZ).data(), NS * SZ) &&
+                same_n(down(gconv, NS * CZ).data(), down(pconv, NS * CZ).data(), NS * CZ);
+        const auto Sg = down(gS, NS * SZ);
+        bool pad = true;
+        for (unsigned sl = 0; sl < NS; sl += 2) pad &= same_n(Sg.data() + static_cast<std::size_t>(sl) * SZ, S0.data() + static_cast<std::size_t>(sl) * SZ, SZ);
+        // A forced STRIX_GLM_KDA_LANES form without a gathered launch declines (nothing launched): nothing to compare.
+        check(!launched || (same && pad && read_flag(gflag) == read_flag(pflag)),
+              "G09c gathered KDA (gapped slots 2r+1, descending) == per-row kda_step, R=" + std::to_string(R) +
+                  ", 64 steps: outputs every step, S, conv bitwise; even slots untouched");
+        for (float* p : {gS, gconv, pS, pconv, gY, pY}) fr(p);
+        fr(dslots);
+        fr(gflag);
+        fr(pflag);
+    }
     // (b) sequential positions of one slot (speculative verify): npos = 1..8 from a non-zero state, with snapshots.
     //     Then rollback: restore the snapshot after position a (S + conv), re-advance one position with the rows kernel
     //     and compare with a host run that never speculated past a.
@@ -337,7 +388,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         std::vector<float> iq, ifv, ig, ib;
         kda_inputs(kc, 99, npos, g, iq, ifv, ig, ib);  // npos random positions (rows = positions)
         float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
-        F::kda_steps_seq(kd, dq, df, dg, db, dS, dconv, dY, snap, csnap, flag, npos, nullptr);
+        F::kda_steps_seq(kd, dq, df, dg, db, dS, dconv, dY, snap, csnap, flag, npos, nullptr, prep);
         const auto yd = down(dY, static_cast<std::size_t>(npos) * C), sn = down(snap, npos * SZ), cn = down(csnap, npos * CZ);
         std::vector<H::KdaState> after;
         for (unsigned p = 0; p < npos; ++p) {
@@ -357,7 +408,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         std::vector<float> jq, jf, jg, jb;
         kda_inputs(kc, 99, 1, g, jq, jf, jg, jb);
         float *eq = up(jq), *ef = up(jf), *eg = up(jg), *eb = up(jb);
-        F::kda_step(kd, eq, ef, eg, eb, dS, dconv, dY, flag, 1, nullptr);
+        F::kda_step(kd, eq, ef, eg, eb, dS, dconv, dY, flag, 1, nullptr, prep);
         H::KdaState ref = after[a];
         std::vector<float> yh(C);
         H::kda_step(ref, H::KdaInputs{{jq.data(), 3 * C}, {jf.data(), C}, {jg.data(), C}, {jb.data(), Hh}}, hw, yh);

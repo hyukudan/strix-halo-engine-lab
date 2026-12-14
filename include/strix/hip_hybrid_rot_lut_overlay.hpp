@@ -65,6 +65,12 @@ public:
                                            unsigned max_rows, std::ostream& log,
                                            weight::hybrid_rot_lut::RowWindow head_rows = {});
 
+    // The device bytes load() holds for these arguments (matrices, as stored or as a head window, and the input packs),
+    // from the admitted sites alone: no device, no payload read. A memory ledger counts this before the load runs; load()
+    // never holds more (a decline holds nothing). Zero for an off overlay or an overlay with no bound matrix.
+    [[nodiscard]] static std::uint64_t planned_bytes(const weight::hybrid_rot_lut::Overlay& overlay, unsigned max_rows,
+                                                     weight::hybrid_rot_lut::RowWindow head_rows = {});
+
     // What a head site launches: rows [first, first + count) of the resident head (a rank's vocabulary slice) and the
     // role it serves. Empty (rows == 0) when there is no resident head; a head whose shape is not `vocab` x `hidden`,
     // or a slice outside it, is one decline record and an empty window.

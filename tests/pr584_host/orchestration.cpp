@@ -1,4 +1,5 @@
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/ds41_kv16_mirror.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -159,6 +160,10 @@ void restore_test() {
         std::fill_n(m.prefill_ring.p, m.prefill_capacity, std::uint16_t{456});
         const auto seq_attn = [&](unsigned) { return source; };
         const auto seq_kv16 = [&](unsigned) { return compressed.p; };
+        // A01: the sequence's compressed-mirror record (strix/ds41_kv16_mirror.hpp); fresh, so the layer converts.
+        strix::ds41::Kv16Mirror held{};
+        const auto seq_kv16_held = [&](unsigned) -> strix::ds41::Kv16Mirror& { return held; };
+        const bool kv16_reuse = true;
         struct Group { unsigned seg_rows[1]; };
         const Group* grp = nullptr;
         const int st = m.stream;
@@ -168,6 +173,13 @@ void restore_test() {
             require(m.ring16.p[i] == (d1_resume && i >= first && i < P0 ? 456U : 0U), "stale or overrun imported ring");
         for (unsigned i = 0; i <= entries_total; ++i)
             require(compressed.p[i] == (d1_resume && i < entries_total ? 123U : 0U), "incomplete or overrun compressed prefix");
+        require(!d1_resume || (held.source == 0 && held.entries == entries_total), "the mirror record holds the converted source entries");
+        if (d1_resume) {  // a second layer reading the same source and entries reuses the held mirror: no conversion
+            std::fill_n(compressed.p, entries_total + 1U, std::uint16_t{0});
+#include "restore.inc"
+            for (unsigned i = 0; i <= entries_total; ++i)
+                require(compressed.p[i] == 0U, "a held mirror was converted again");
+        }
     }
 }
 void precision_test() {

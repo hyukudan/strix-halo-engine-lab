@@ -31,6 +31,8 @@ Sharding is off by default (`STRIX_GLM_KV_SHARD` unset or `0`). Set `STRIX_GLM_K
 
 Set `STRIX_GLM_KV_SHARD=1` to force sharding, or `STRIX_GLM_KV_SHARD=0` to force the replicated layout. Set the same value on both ranks. Forced sharding fails startup if its required resources do not fit; forced replication fails startup when that layout does not fit.
 
+The sharded layout is a FAST identity, so the numerical tier decides whether it can run. Under `--profile fast` and `--profile turbo` (baseline off) every value above applies. Under `--profile exact`, `--profile quality` (EXACT arithmetic base), no tier word in a code-built request, or `--baseline`, `STRIX_GLM_KV_SHARD=1` is refused before load, and `auto` chooses only among the replicated scratch and query-window layouts: when none of them passes admission, startup is refused instead of sharding. The effective configuration prints `kv-shard-policy=auto (replicated layouts only: ...)` in that case.
+
 The qualified configuration today is one request (`slots 1`), with `STRIX_GLM_PF_PIPELINE=1`, chunked prefill and no MTP or other speculation. Sharding is not selected for a speed gain; it trades lower per-node cache use for additional exchange and reduction work. The identity above applies to sharded FAST execution. The default replicated exact mode remains the bitwise default.
 
 ## Measured capacity and speed

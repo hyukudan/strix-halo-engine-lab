@@ -67,6 +67,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm_auto_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm_pair_hello.hpp"
@@ -507,7 +508,8 @@ struct EngineOps {
             unsigned first_flag = sp::kNoFlag;
             for (std::uint32_t j = 0; j < w.n; ++j)
                 if (v.flag.at(w.row0 + j) != 0 && first_flag == sp::kNoFlag) first_flag = j;
-            const auto acc = sp::accept_greedy(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
+            // the lead alone knows the request's stop ids: a flagged row after accepted drafts is held to the next window
+            const auto acc = sp::accept_greedy_held(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
             if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
             std::vector<std::uint32_t> emitted(drafts.begin(), drafts.begin() + acc.m);
             if (acc.has_bonus) emitted.push_back(acc.bonus);
@@ -517,7 +519,7 @@ struct EngineOps {
             std::vector<std::uint32_t> cu;
             if (!acc.stop) {
                 cu.assign(drafts.begin(), drafts.begin() + acc.m);
-                cu.push_back(acc.bonus);
+                if (acc.has_bonus) cu.push_back(acc.bonus);  // held: the committed rows' own pairs, no bonus
             }
             if (batch_mtp_catchup) keeps.push_back({w.slot, w.row0, rows[w.row0].pos, acc.rows, std::move(cu)});
             else spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
@@ -1122,7 +1124,10 @@ struct EngineOps {
             throw std::logic_error("mtp_run on another slot than the open decoder");
         }
         const std::size_t before = dec->result().tokens.size();
-        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) (void)dec->cycle();
+        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) {
+            (void)dec->cycle();
+            if (dec->held()) break;  // the lead may end the request at a stop id among the tokens returned now
+        }
         const auto& t = dec->result().tokens;
         return {t.begin() + static_cast<std::ptrdiff_t>(before), t.end()};
     }
@@ -1578,6 +1583,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (opt.prefill_hc_wmma)
             std::printf("rank %u configured prefill mHC projection %s\n", opt.rank, rd::kHcWmmaIdentity.data());
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
+        opt.prefill_wire_qualification = eff.wire_bf16_qualification;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         std::future<std::shared_ptr<const sv::BpeTokenizer>> pending_tokenizer;
@@ -1662,6 +1669,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         {
             // Shared route receipt: the same lever keys as the rank CLI. The fingerprint rides in the hello, so two
             // ranks on different numerical routes refuse to pair.
+            strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
             const std::uint64_t fp = strix::glm::record_route_levers("http", opt.rank, eff.prefill, prefill_mode,
                                                                      ge::identity_mode_name(eng.identity_mode()), opt.max_rows,
                                                                      {opt.mtp, eng.kv_shard_enabled()});
@@ -1903,6 +1911,16 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 sampler_options.acceptance == strix::SampledAcceptance::rejection;
             cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
                 !rejection_windows;
+            // Per-request lookup in the cohort (opt-in): the CLI arbiter's context arm, bound to the shared cohort lane
+            // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
+            const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
+            cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
+            if (lookup_asked && cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
+            else if (lookup_asked)
+                static_cast<void>(strix::profile::record_decline(
+                    {"STRIX_GLM_COHORT_LOOKUP", "1", "0", strix::profile::DeclineOrigin::conflict, {},
+                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0" : cc.kmax == 0U ? "no drafts" : "rejection-sampled windows"},
+                    std::cerr));
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,

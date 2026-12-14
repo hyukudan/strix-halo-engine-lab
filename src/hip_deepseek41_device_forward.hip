@@ -3,6 +3,8 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_pipeline_export.hpp"
+#include "strix/ds41_stage_state.hpp"
 #include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
@@ -17,6 +19,7 @@
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/ds41_packed.hpp"
 #include "strix/ds41_shexp_tp.hpp"
+#include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
 #include "strix/ds41_weight_overlay.hpp"
@@ -325,7 +328,7 @@ struct DeviceForward::Impl {
         Dev<float> ckv, cscore;  // compressor inputs of the last step's rows (the ratio-2 carry of a rolled-back window)
     };
     std::vector<LayerState> attn;
-    Dev<std::uint8_t> candidates;
+    Dev<std::uint32_t> candidates;  // candidate bits (strix/attn/candidate_bits.hpp): W rows of the longest row's words
     std::vector<hipEvent_t> op_events;  // op_timing: one per plan step + 1
     std::unique_ptr<ds41::StepTrace> trace;  // STRIX_DS41_STEP_TRACE (hip_ds41_step_trace.hpp), null when unset
     Dev<std::uint32_t> op_ids;           // op_timing: every layer's route ids of the step (copied on the stream)
@@ -335,6 +338,8 @@ struct DeviceForward::Impl {
     Dev<std::uint8_t> slot_gate, slot_up, slot_down;
     std::uint8_t* slot_pinned = nullptr;
     std::uint8_t* receive_pinned = nullptr;  // receive_buffer(): a pipeline TAIL's message payloads
+    std::uint8_t* export_pinned = nullptr;   // export_boundary(): a FRONT's packed step (ds41_pipeline_export.hpp), reused
+    std::size_t export_bytes = 0;
     std::size_t receive_bytes = 0;
     double stream_seconds = 0.0;  // last step: host time copying expert bytes (file -> pinned)
     Dev<std::uint8_t> index_qprep;       // index scores scratch: R x kIdxPrepBytes
@@ -408,6 +413,7 @@ struct DeviceForward::Impl {
     ds41::pipe::BoundaryGeometry geo;
     std::uint32_t last_position = 0;  // position of row 0 of the last step (export_boundary)
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
+    std::vector<std::uint32_t> boundary_cand;               // the same for its candidate rows (the wire bytes as bit rows)
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
     [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
@@ -869,20 +875,30 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         TallyOff& operator=(const TallyOff&) = delete;
         ~TallyOff() { dev_tally = nullptr; }
     } tally_off;
+    // A pipeline TAIL holds its own layers' state and, of the layers before first_layer, only the live-in state of its
+    // cut: the caches of the KV sources its layers read (mirrors) and the selections the boundary carries
+    // (strix/ds41_stage_state.hpp). The table keeps the absolute layer index; the rest stays unallocated (null).
+    const auto uses = ds41::pipe::layer_state_uses(m.roles, m.first, options.layers, m.cut);
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
+        const auto& use = uses[l];
         Impl::LayerState L;
-        L.ring = Dev<std::uint8_t>(std::size_t{m.ring_capacity} * attn::kWindowEntryBytes);
-        check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
-        if (r.owns_kv) {
-            const std::size_t entries = options.max_positions / r.ratio + 1U;
-            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
+        if (use.ring) {
+            L.ring = Dev<std::uint8_t>(std::size_t{m.ring_capacity} * attn::kWindowEntryBytes);
+            check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
+        }
+        if (r.owns_kv)  // the scratch below is sized by the longest source of the plan, held here or not (as before)
+            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(ds41::pipe::kv_cache_entries(options.max_positions, r.ratio)));
+        if (use.kv) {
+            const std::size_t entries = ds41::pipe::kv_cache_entries(options.max_positions, r.ratio);
             dev_tally = nullptr;
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
             dev_tally = &m.scratch_bytes;
             check(hipMemsetAsync(L.kv_cache.p, 0, L.kv_cache.n, m.stream), "kv cache");
             check(hipMemsetAsync(L.idx_cache.p, 0, L.idx_cache.n, m.stream), "index cache");
+        }
+        if (use.compressor) {
             L.ckv = Dev<float>(W * attn::kHeadDim);
             L.cscore = Dev<float>(W * attn::kHeadDim);
             for (int k = 0; k < 2; ++k) {
@@ -892,7 +908,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 check(hipMemsetAsync(L.carry_valid[k].p, 0, 4U, m.stream), "carry");
             }
         }
-        if (r.owns_index) {
+        if (use.topk) {
             L.idx = Dev<std::uint32_t>(W * attn::kTopK);
             L.idx_count = Dev<std::uint32_t>(W);
             check(hipMemsetAsync(L.idx.p, 0, W * attn::kTopK * 4U, m.stream), "top-k");
@@ -903,8 +919,8 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     const std::size_t cand_bytes = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
                                                       : (max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
-    m.candidates = Dev<std::uint8_t>(W * cand_bytes);
-    check(hipMemsetAsync(m.candidates.p, 0, W * cand_bytes, m.stream), "candidates");
+    m.candidates = Dev<std::uint32_t>(W * attn::hip::candidate_words(cand_bytes, 1U));  // cand_bytes: blocks of the longest row, one bit each
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "candidates");
     m.index_scores = Dev<float>(W * max_count);
     m.select_keys = Dev<std::uint32_t>(W * max_count);
     m.iq = Dev<float>(W * attn::kIdxHeads * attn::kIdxDim);
@@ -1088,6 +1104,7 @@ DeviceForward::~DeviceForward() {
     }
     if (impl_ && impl_->slot_pinned != nullptr) (void)strix::host_pin::release(impl_->slot_pinned);
     if (impl_ && impl_->receive_pinned != nullptr) (void)strix::host_pin::release(impl_->receive_pinned);
+    if (impl_ && impl_->export_pinned != nullptr) (void)strix::host_pin::release(impl_->export_pinned);
     if (impl_ && impl_->erows_pinned != nullptr) (void)strix::host_pin::release(impl_->erows_pinned);
     if (impl_)
         for (auto e : impl_->op_events) (void)hipEventDestroy(e);
@@ -1311,57 +1328,44 @@ const ds41::pipe::BoundaryPlan& DeviceForward::boundary_plan() const {
 }
 
 ds41::pipe::Boundary DeviceForward::export_boundary() const {
-    const auto& m = *impl_;
+    auto& m = *impl_;  // the packed staging buffer is the forward's scratch (one caller: the forward is not concurrent)
     namespace pipe = ds41::pipe;
     namespace attn = ds41::attn;
     if (m.first != 0U || m.options.head || m.cut.cut != m.options.layers) throw std::logic_error("deepseek41 device forward: export_boundary needs a FRONT (layers < the model's, head off)");
     const std::uint32_t R = m.rows, p = m.last_position;
     if (m.position != p + R || m.history.size() < m.position) throw std::logic_error("deepseek41 device forward: export_boundary before a step");
-    const std::uint32_t H = m.model.config.hidden_size, hc = m.model.config.hc_mult;
-    pipe::Boundary b;
-    b.position = p;
-    b.rows = R;
-    b.tokens.assign(m.history.end() - static_cast<std::ptrdiff_t>(R), m.history.end());
-    b.stream = download(m.streams[m.cur].p, std::size_t{R} * hc * H, m.stream);
-    const auto mixes = download(m.mix_ffn.p, R, m.stream);
-    pipe::Section mix{pipe::SectionKind::mix_ffn, m.cut.cut - 1U, 0U, R, {}};
-    mix.bytes.resize(std::size_t{R} * sizeof(ds41::HcMix));
-    std::memcpy(mix.bytes.data(), mixes.data(), mix.bytes.size());
-    b.sections.push_back(std::move(mix));
-    for (const auto& src : m.cut.kv_sources) {
-        const auto& L = m.attn[src.layer];
-        const std::uint32_t first = p / src.ratio, end = (p + R) / src.ratio, n = end - first;
-        pipe::Section k{pipe::SectionKind::kv_entries, src.layer, first, n, {}};
-        if (n != 0U) {
-            const auto kv = download(L.kv_cache.p + std::size_t{first} * attn::kKvEntryBytes, std::size_t{n} * attn::kKvEntryBytes, m.stream);
-            const auto ix = download(L.idx_cache.p + std::size_t{first} * attn::kIdxEntryBytes, std::size_t{n} * attn::kIdxEntryBytes, m.stream);
-            k.bytes = kv;
-            k.bytes.insert(k.bytes.end(), ix.begin(), ix.end());
+    if (m.geo.mix_floats() * 4U != sizeof(ds41::HcMix) || m.geo.kv_entry_bytes != attn::kKvEntryBytes || m.geo.idx_entry_bytes != attn::kIdxEntryBytes ||
+        m.geo.topk != attn::kTopK)
+        throw std::logic_error("deepseek41 device forward: the boundary geometry is not the device state's");
+    // Every piece of the cut into ONE reusable pinned buffer, one copy each on the model stream, and one wait for all
+    // of them (a wait per piece cost 2 to 7 round trips to the device per step). The boundary copies out of the
+    // buffer, so it owns its bytes and the buffer is free for the next step.
+    const auto layout = pipe::export_layout(m.cut, m.geo, p, R);
+    if (layout.bytes > m.export_bytes) {
+        if (m.export_pinned != nullptr) (void)strix::host_pin::release(m.export_pinned);  // no copy is queued into it
+        m.export_pinned = nullptr;
+        m.export_bytes = 0;
+        const std::size_t n = std::max<std::size_t>(static_cast<std::size_t>(layout.bytes), std::size_t{1} << 20U);
+        check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.export_pinned), n, hipHostMallocDefault), "export buffer");
+        m.export_bytes = n;
+    }
+    for (const auto& piece : layout.pieces) {
+        if (piece.bytes == 0U) continue;
+        const void* src = nullptr;
+        switch (piece.kind) {
+        case pipe::ExportKind::stream: src = m.streams[m.cur].p; break;
+        case pipe::ExportKind::mix: src = m.mix_ffn.p; break;
+        case pipe::ExportKind::kv: src = m.attn[piece.layer].kv_cache.p + std::size_t{piece.first} * attn::kKvEntryBytes; break;
+        case pipe::ExportKind::idx_keys: src = m.attn[piece.layer].idx_cache.p + std::size_t{piece.first} * attn::kIdxEntryBytes; break;
+        case pipe::ExportKind::topk_counts: src = m.attn[piece.layer].idx_count.p; break;
+        case pipe::ExportKind::topk_ids: src = m.attn[piece.layer].idx.p; break;
+        case pipe::ExportKind::candidates: src = m.candidates.p; break;
         }
-        b.sections.push_back(std::move(k));
+        check(hipMemcpyAsync(m.export_pinned + piece.offset, src, static_cast<std::size_t>(piece.bytes), hipMemcpyDeviceToHost, m.stream), "export boundary");
     }
-    for (const auto& src : m.cut.topk_sources) {
-        const auto& L = m.attn[src.layer];
-        const auto counts = download(L.idx_count.p, R, m.stream);
-        const auto ids = download(L.idx.p, std::size_t{R} * attn::kTopK, m.stream);
-        pipe::Section k{pipe::SectionKind::topk, src.layer, 0U, R, {}};
-        const auto put = [&](std::uint32_t v) {
-            for (int i = 0; i < 4; ++i) k.bytes.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
-        };
-        for (std::uint32_t r = 0; r < R; ++r) {
-            put(counts[r]);
-            for (std::uint32_t j = 0; j < counts[r]; ++j) put(ids[std::size_t{r} * attn::kTopK + j]);
-        }
-        b.sections.push_back(std::move(k));
-    }
-    if (m.cut.candidate_source >= 0) {
-        const std::uint32_t count = (p + R) / m.cut.candidate_ratio;
-        const std::uint32_t stride = (count + m.geo.candidate_block - 1U) / m.geo.candidate_block;
-        pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source), stride, R, {}};
-        if (stride != 0U) k.bytes = download(m.candidates.p, std::size_t{R} * stride, m.stream);
-        b.sections.push_back(std::move(k));
-    }
-    return b;
+    check(hipStreamSynchronize(m.stream), "export boundary");
+    const std::span<const std::uint32_t> tokens(m.history.data() + (m.history.size() - R), R);
+    return pipe::unpack_export(layout, m.cut, m.geo, tokens, {m.export_pinned, static_cast<std::size_t>(layout.bytes)});
 }
 
 void DeviceForward::exchange_host(std::span<const std::byte> out, std::span<std::byte> in) {
@@ -1419,6 +1423,7 @@ std::vector<float> DeviceForward::window_logits() {
     return all;
 }
 
+bool DeviceForward::expert_tp() const noexcept { return impl_->expert_tp; }
 std::uint64_t DeviceForward::weight_bytes() const noexcept {
     std::uint64_t n = 0;
     for (const auto& [name, d] : impl_->weights) n += d.n;
@@ -1455,7 +1460,7 @@ void DeviceForward::reset() {
         zero(L.idx.p, L.idx.n * 4U);
         zero(L.idx_count.p, L.idx_count.n * 4U);
     }
-    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n, m.stream), "reset");
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "reset");
     check(hipStreamSynchronize(m.stream), "reset");
     m.hasher->reset();
     m.history.clear();
@@ -1743,9 +1748,16 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
         if (m.cut.candidate_source >= 0) {
             const auto* k = b.find(pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source));
-            if (k->bytes.size() > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
-            if (!k->bytes.empty())
-                check(hipMemcpyAsync(m.candidates.p, k->bytes.data(), k->bytes.size(), hipMemcpyHostToDevice, st), "boundary candidates");
+            // the wire carries one byte per block (k->first per row); the pool holds the same membership as bit rows
+            namespace bits = ::strix::attn::candidate_bits;
+            const std::size_t row_words = static_cast<std::size_t>(bits::words(k->first));
+            if (std::size_t{R} * row_words > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
+            m.boundary_cand.assign(std::size_t{R} * row_words, 0U);  // alive until the sync below
+            if (!k->bytes.empty()) {
+                bits::pack_rows(k->bytes.data(), R, k->first, m.boundary_cand.data());
+                check(hipMemcpyAsync(m.candidates.p, m.boundary_cand.data(), m.boundary_cand.size() * sizeof(bits::Word), hipMemcpyHostToDevice, st),
+                      "boundary candidates");
+            }
         }
     }
     check(hipStreamSynchronize(st), "step inputs");  // the uploads above read host temporaries (and the pinned staging)
@@ -1938,8 +1950,18 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         return bv;
     };
     bool x_a8 = false;  // codes/deltas/sums hold the A8 of the current x
+    // A8 operands are written only for a reader that takes them (strix/ds41_a8_readers.hpp): a site this process runs
+    // from the trellis pack (trellis_site / trellis_attn hold exactly those, after the pack's class selection and
+    // preparation) reads the F32 rows. Same F32 outputs, same bits.
+    const auto a8_routes = [&](std::uint32_t l, const std::string& prefix) {
+        ds41::A8SiteRoutes r;
+        r.q_a_trellis = m.trellis_site(prefix + "attn_q_a.weight") != nullptr;
+        r.kv_trellis = m.trellis_site(prefix + "attn_kv.weight") != nullptr;
+        r.o_a_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_a.empty();
+        r.o_b_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_b.empty();
+        return r;
+    };
     bool kv_done = false;
-    bool o_a_trellis = false;  // this layer's o_a ran from the trellis pack (no A8 of o_low for a Q8 o_b)
     const auto stored_post = [&] {  // the pending expansion is in stream_now() (or enqueued before anything after it)
         post.on = false;
         if (capture_at >= 0) {
@@ -2176,11 +2198,13 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 const bool at = s.site == "attn";
                 const ds41::HcMix* collapse = at ? (m.identity_pre ? nullptr : m.mix_ffn.p) : m.mix_attn.p;
                 const bool late = at && site_mix && m.distributed() && m.options.tp_attention && late_hc_layer(layer);
-                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p, m.codes.p,
-                             m.deltas.p, m.sums.p);
+                // the ffn input's A8 always has a reader (the routed experts); the attention input's only a Q8 q_a / kv
+                const bool site_a8 = !at || ds41::a8_edges(a8_routes(layer, p)).attn_input;
+                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p,
+                             site_a8 ? m.codes.p : nullptr, site_a8 ? m.deltas.p : nullptr, site_a8 ? m.sums.p : nullptr);
                 if (late) late_mix = site_mix;
                 site_mix = nullptr;
-                x_a8 = true;
+                x_a8 = site_a8;
                 break;
             }
             float* v = s.site == "q" ? m.qr.p : s.site == "kv" ? m.kv.p : m.x.p;
@@ -2233,7 +2257,6 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         for (std::size_t g = 0; g < ta.o_a.size(); ++g)
                             ds41::enqueue_trellis_linear(*ta.o_a[g], m.o.p + g * o_width, m.o_low.p + g * c.o_lora_rank, R, in_width, out_width, false,
                                                          st);
-                    o_a_trellis = true;
                     break;
                 }
                 if (s.op == Op::o_b && !ta.o_b.empty()) {
@@ -2312,7 +2335,10 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 const std::uint32_t full = c.o_groups * c.o_lora_rank, half = full / 2U;
                 in = m.o_low.p;
                 in_width = tp ? half : full;
-                if (!attn_a8 || o_a_trellis) ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
+                // o_low's A8 for this Q8 o_b: from o_a's epilogue, else quantized here (THIS layer's o_a on the trellis
+                // pack, or the combine's A8 off)
+                if (ds41::o_b_quantizes(a8_routes(layer, p), attn_a8))
+                    ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 v.width = half;
                 v.row_width = full;
                 v.count = H;
@@ -2448,9 +2474,11 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             if (attn_a8 && s.op == Op::o_a) {  // its input's A8 from the attention combine; its output's A8 for o_b
                 v.codes = m.o_codes.p;
                 v.deltas = m.o_deltas.p;
-                v.a8_codes = m.site_codes.p;
-                v.a8_deltas = m.site_deltas.p;
-                v.a8_sums = m.site_sums.p;
+                if (ds41::a8_edges(a8_routes(layer, p)).o_low) {  // a trellis o_b reads the F32 o_low
+                    v.a8_codes = m.site_codes.p;
+                    v.a8_deltas = m.site_deltas.p;
+                    v.a8_sums = m.site_sums.p;
+                }
                 ds41::enqueue_q8_0_a8(v, st);
                 break;
             }
@@ -2622,7 +2650,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             v.partial = m.attn_partial.p;
             v.o = m.o.p;
             v.tickets = m.attn_tickets.p;
-            if (attn_a8) {
+            if (attn_a8 && ds41::a8_edges(a8_routes(layer, p)).attn_output) {  // a trellis o_a reads the F32 o
                 v.codes = m.o_codes.p;
                 v.deltas = m.o_deltas.p;
                 v.sums = m.o_sums.p;
@@ -3052,14 +3080,16 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
         case Op::head: {
             const bool hybrid_head = !m.hybrid_head.empty();
+            // the final norm's A8 only for the Q8 head (the overlay's and the trellis head read the F32 rows)
+            const bool head_a8 = ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
             if (fuse_hc) {
                 enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p,
-                             hybrid_head ? nullptr : m.site_codes.p, hybrid_head ? nullptr : m.site_deltas.p,
-                             hybrid_head ? nullptr : m.site_sums.p);
+                             head_a8 ? m.site_codes.p : nullptr, head_a8 ? m.site_deltas.p : nullptr,
+                             head_a8 ? m.site_sums.p : nullptr);
             } else {
                 ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
                 ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
-                if (!hybrid_head)
+                if (head_a8)
                     ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
             }
             if (hybrid_head) {  // the overlay's head: integer evaluation of the final-normed FP32 rows

@@ -21,18 +21,22 @@ struct DraftContextPolicy {
     std::uint32_t rows_per_slot = 0;
     const char* reason = "off";
 
+    // `sampled` is the pair's sampled-window capability, not a lane property. The tape defers only inside a greedy
+    // one-row decode pass (a round with no score reader: every lane in it commits the target's greedy pick), and a
+    // scored or verify pass settles each of its lanes' tapes before it runs, so a sampled lane never holds a deferred
+    // row. The capability therefore admits the tape for its greedy lanes ("admitted-greedy-lanes") instead of
+    // declining it for every lane.
     [[nodiscard]] static constexpr DraftContextPolicy resolve(
         std::uint32_t regime, bool pair, bool regime_drafts, bool sampled,
         std::uint32_t slots, std::uint64_t context, std::size_t row_bytes) noexcept {
         if (regime == 0U) return {};
         if (!pair) return {0U, 0U, "pair-required"};
         if (!regime_drafts) return {0U, 0U, "regime-drafter-required"};
-        if (sampled) return {0U, 0U, "sampled-context"};
         if (slots <= regime) return {0U, 0U, "slot-cap-within-draft-regime"};
         constexpr std::size_t budget = 32U * 1024U * 1024U;
         const auto rows = row_bytes == 0U ? 0U : std::min<std::uint64_t>(context, budget / row_bytes / slots);
         if (rows == 0U) return {0U, 0U, "draft-context-capacity"};
-        return {regime, static_cast<std::uint32_t>(rows), "admitted"};
+        return {regime, static_cast<std::uint32_t>(rows), sampled ? "admitted-greedy-lanes" : "admitted"};
     }
 
     [[nodiscard]] constexpr bool defers(std::size_t live) const noexcept {

@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "strix/attn/candidate_bits.hpp"
+
 namespace strix::attn_core::select::threshold::rule {
 
 constexpr std::uint32_t order_key(float x) {
@@ -88,6 +90,35 @@ constexpr void candidate_blocks(const float* scores, std::uint32_t n, std::uint3
     ordered_select(bkeys, nb, radix_threshold<WholeBinEnd>(bkeys, nb, cand_blocks), [&](std::uint32_t b, bool s, std::uint32_t) {
         cand[b] = s && bkeys[b] > ninf_key ? 1U : 0U;
     });
+}
+
+// The device's candidate pool (strix/attn/candidate_bits.hpp): the same decisions as one BIT per block, in the device's
+// passes. A taken block's key becomes the top key and any other block's 0 (below -inf's key), so "key above -inf's" is
+// the membership test of both cases; then `threads` threads publish the row's words, thread t the words t, t + threads,
+// ... whole (word ownership: `writes[w]`, when given, counts the stores of word w; every word must count exactly one).
+// The bits of the last word above the row's blocks are 0.
+template <bool WholeBinEnd>
+constexpr void candidate_block_words(const float* scores, std::uint32_t n, std::uint32_t block_size, std::uint32_t cand_blocks,
+                                     std::uint32_t threads, std::uint32_t* bkeys, std::uint32_t* words, std::uint32_t* writes = nullptr) {
+    if (n == 0U) return;
+    const std::uint32_t nb = (n + block_size - 1) / block_size, last = (n - 1) / block_size;
+    const float inf = std::numeric_limits<float>::infinity();
+    for (std::uint32_t b = 0; b < nb; ++b) {
+        float m = -inf;
+        for (std::uint32_t t = b * block_size; t < (b + 1) * block_size && t < n; ++t) m = scores[t] > m ? scores[t] : m;
+        bkeys[b] = order_key(b == last ? inf : m);
+    }
+    const std::uint32_t ninf_key = order_key(-inf);
+    if (nb > cand_blocks)
+        ordered_select(bkeys, nb, radix_threshold<WholeBinEnd>(bkeys, nb, cand_blocks), [&](std::uint32_t b, bool s, std::uint32_t) {
+            bkeys[b] = s && bkeys[b] > ninf_key ? 0xFFFFFFFFU : 0U;
+        });
+    const std::uint32_t nw = static_cast<std::uint32_t>(::strix::attn::candidate_bits::words(nb));
+    for (std::uint32_t thread = 0; thread < threads; ++thread)
+        for (std::uint32_t w = thread; w < nw; w += threads) {
+            words[w] = ::strix::attn::candidate_bits::pack_word(w, nb, [&](std::uint32_t b) { return bkeys[b] > ninf_key; });
+            if (writes != nullptr) ++writes[w];
+        }
 }
 
 // Two-level form: per slice of `slice` positions its top-k (keys, positions), padded with key 0 to k, then the top-k of

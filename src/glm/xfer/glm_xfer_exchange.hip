@@ -84,12 +84,12 @@ strix::xport::ChannelOptions<GlmSeqparTraits> seqpar_options(unsigned rank, unsi
 }
 
 SeqparExchange::SeqparExchange(dist::Transport& transport, unsigned rank, unsigned max_rows, hipStream_t stream,
-                             unsigned compute_streams)
+                             unsigned compute_streams, const std::string& qualification)
     : side_(max_rows, compute_streams), rank_(rank), max_rows_(max_rows), stream_(stream),
       channel_(transport, seqpar_options(rank, max_rows, side_.stream)) {
     if (side_.bf16)
         std::printf("rank %u: glm prefill wire=bf16 identity=glm-pf-wire-bf16-v1 (layer AG/RS; final hidden fp32) "
-                    "qualification=pending workspace=%zu\n", rank_, workspace_bytes(max_rows_));
+                    "qualification=%s workspace=%zu\n", rank_, qualification.c_str(), workspace_bytes(max_rows_));
 }
 
 SeqparExchange::~SeqparExchange() {

@@ -173,6 +173,10 @@ struct LoadPlan {
     std::uint64_t stage_max = 0;        // largest pinned staging request
     std::uint64_t whole_max = 0;        // largest pageable whole-tensor read (output slices of a non-full range)
     std::uint64_t bounce = 0;           // O_DIRECT bounce buffer
+    // Device bytes alive beside the whole plan while a hybrid head is staged: the overlay head and its input packs are
+    // resident next to the incumbent head until the pair agrees and the incumbent is released (the swap peak). Not in
+    // `device` (those are the planned allocations the real load must repeat), so a count of it is separate.
+    std::uint64_t swap_peak = 0;
     void add(std::uint64_t bytes) {
         device.push_back(bytes);
         logical += bytes;
@@ -183,6 +187,21 @@ struct LoadPlan {
     }
     std::uint64_t dominant_size() const;  // the most frequent allocation size (the expert linear on GLM)
     std::uint64_t physical(const AllocModel& m, std::size_t upto = std::numeric_limits<std::size_t>::max()) const;
+    // A pageable host buffer the load fills and then copies from (e.g. the rot-lut325 routed bank assembly vector): it is
+    // live beside the staging, so the largest one is part of the whole-tensor host term.
+    void note_host_buffer(std::uint64_t bytes) { whole_max = std::max(whole_max, bytes); }
+    void note_swap_peak(std::uint64_t bytes) { swap_peak = bytes; }
+    // The load admission terms from physical byte counts (the caller prices the plan and the swap peak with its calibrated
+    // AllocModel): one list for the row selector, the load admission and the tests.
+    std::vector<Term> load_terms(std::uint64_t plan_physical, std::uint64_t swap_physical, std::uint64_t first_forward_reserve) const {
+        std::vector<Term> terms{{"device plan (physical)", plan_physical, 0},
+                                {"first-forward reserve (strix workspace, runtime)", first_forward_reserve, 0},
+                                {"pinned staging", round_up(std::max<std::uint64_t>(stage_max, 1), 2 * kMiB), 0},
+                                {"pageable whole-tensor reads", 0, whole_max},
+                                {"O_DIRECT bounce", 0, bounce}};
+        if (swap_peak != 0) terms.push_back({"hybrid head swap peak (overlay head beside the incumbent)", swap_physical, 0});
+        return terms;
+    }
     std::uint64_t host_bytes(std::uint64_t pinned_stage) const { return pinned_stage + whole_max + bounce; }
     std::string summary(const AllocModel& m) const;
 };

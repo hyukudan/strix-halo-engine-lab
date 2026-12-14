@@ -366,7 +366,9 @@ void enqueue_argmax(const float* logits, std::uint32_t rows, std::uint32_t count
 // out[r] = combine_argmax(a[r], b[r]).
 void enqueue_combine_argmax(const ArgmaxCandidate* a, const ArgmaxCandidate* b, std::uint32_t rows, ArgmaxCandidate* out,
                             void* stream);
-// Engram: raw rows (row_count x 264 B) to bfloat16-rounded FP32 values (row_count x 256).
+// Engram: raw rows (row_count x 264 B) to bfloat16-rounded FP32 values (row_count x 256). One launch (the shared row
+// preparation's decode_bf16 form); STRIX_DS41_ENGRAM_ROWS_FUSED=0 (a cached lever) restores the decode launch followed
+// by the rounding launch over out, the same bits.
 void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count, float* out, void* stream);
 // Gated injection: stream rows x (hc * hidden) updated in place from kv rows x (hidden * (hc + 1)).
 // gate_off (device, rows bytes, may be null): nonzero = an image position: gate 0 on every copy (upstream's token_mask).

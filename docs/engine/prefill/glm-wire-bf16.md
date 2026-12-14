@@ -47,18 +47,27 @@ prefill identity line composes it with the arithmetic identity (for example
 The wire format is fixed when the exchange is built, so the tier default is decided once per process by
 a startup-scope ladder row (backend `hip`, device `gfx1151`, two ranks), never per request. The rank names the
 architecture it bound; inspection without a device resolves for the measured device. The resolver then checks the
-route: the unsharded TP2 sequence-parallel `gemv` prefill. Outside it the tier default declines to FP32 and the
-effective configuration says so:
+route: the unsharded TP2 sequence-parallel `gemv` prefill. The resolver, the `pf-seqpar` receipt and the engine share
+one eligibility rule (`rank_defaults::prefill_seqpar_decline`: TP2, the internal communicator, no KV-shard policy,
+chunked `gemv` prefill, at least two rows, `STRIX_GLM_PF_SEQPAR` not `0`), because the wire exists only inside the
+sequence-parallel exchange. Outside that route the tier default declines to FP32 with the route's reason recorded, an
+explicit `1` is refused before load, and the engine refuses the switch when it cannot install the exchange:
 
 | Launch | Wire |
 |---|---|
-| `--profile fast` / `turbo` (or no tier word), two ranks, sequence-parallel gemv prefill | BF16, `effective prefill-wire=glm-pf-wire-bf16-v1 ... (profile)` |
+| `--profile fast` / `turbo` (or no tier word), two ranks, sequence-parallel gemv prefill | BF16, `effective prefill-wire=glm-pf-wire-bf16-v1 (...; qualification fast-gate-v2-pass) (profile)` |
 | `--profile exact` / `quality` | FP32; an explicit `1` is refused |
 | `--baseline` (flag or environment form) | FP32 |
 | `STRIX_GLM_PF_WIRE_BF16=0` | FP32 |
 | one rank, reference prefill, `STRIX_GLM_PF_SEQPAR=0`, `STRIX_GLM_KV_SHARD=1` | FP32 (tier default declines; an explicit `1` is refused) |
-| `STRIX_GLM_KV_SHARD=auto` | FP32 (tier default declines; an explicit `1` runs it) |
-| two ranks on a device other than gfx1151 | FP32 (no startup receipt: the tier cell stays unmeasured; an explicit `1` runs it) |
+| `STRIX_GLM_KV_SHARD=auto` | FP32 (tier default declines, reason `kv-shard policy`; an explicit `1` is refused) |
+| `--max-rows 1` | FP32 (tier default declines, reason `max_rows < 2`; an explicit `1` is refused) |
+| `--xch xfer` (external exchange) | FP32 (tier default declines, reason `external exchange`; an explicit `1` is refused) |
+| two ranks on a device other than gfx1151 | FP32 (no startup receipt: the tier cell stays unmeasured; an explicit `1` runs it with `qualification unmeasured-device`) |
+
+The receipt's qualification is derived from the pair table, not written by hand: `fast-gate-v2-pass` on the measured
+gfx1151 pair (the gate below), `unmeasured-device` for an explicit `1` on another device, `none` with FP32 messages.
+The exchange's startup line (`glm prefill wire=bf16 ... qualification=...`) prints the same value.
 
 Both ranks must resolve the same value: the wire plan refuses an FP32 peer, and the pair identity vote carries the
 `prefill-wire` line. The switch is read at startup; restart both ranks to change it. The per-prompt selection of the

@@ -559,6 +559,8 @@ int main(int argc, char** argv) {
         opt.prefill_hc_wmma = eff.prefill_hc_wmma;
         opt.prefill_hc_bank = eff.prefill_hc_bank;
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
+        opt.prefill_wire_qualification = eff.wire_bf16_qualification;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
@@ -606,6 +608,8 @@ int main(int argc, char** argv) {
             return opt.max_rows;
         });
         eff.kv_shard = eng.kv_shard_enabled();
+        strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
+        if (!eng.hybrid_identity().empty()) std::printf("rank %u effective %s\n", opt.rank, eng.hybrid_identity().c_str());
         strix::glm::record_mtp_trim_lever(prefill_mode, {opt.mtp, eff.kv_shard});  // the admitted KV layout (auto)
         const auto admitted_layout = strix::glm::pf::capacity_layout();
         std::printf("rank %u effective capacity-layout=%s/%s/qwin=%u (capacity_layout_reason=%s)\n", opt.rank,

@@ -23,6 +23,8 @@ inline constexpr PfVariant kPfVariants[] = {
     {"STRIX_GLM_PF_MLA", "2|1", 2U},
     {"STRIX_GLM_PF_IDX", "3|2|1", 3U},
     {"STRIX_GLM_PF_SELECT", "2|1", 2U},
+    // Cross-window indexer merge (windowed prefill, more than 4096 pools): 2 = the wave-scan schedule, opt-in.
+    {"STRIX_GLM_PF_MERGE", "1|2", 1U},
     {"STRIX_GLM_PF_OBAR", "10|7|6|5|4|2", 10U},
     {"STRIX_GLM_PF_MLA_GEMM", "3|2|1", 3U},
     {"STRIX_GLM_PF_SCORES", "7|6|5|4|3|2", 7U},

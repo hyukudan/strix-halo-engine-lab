@@ -201,6 +201,7 @@ bool GreedyDecoder::cycle() {
     for (unsigned j = 0; j <= rec.k; ++j)
         if (v.flag.at(j) != 0 && first_flag == kNoFlag) first_flag = j;
     if (v.replay_flag) throw std::runtime_error("non-finite committed KDA row (replay)");
+    held_ = false;
     Accepted acc;
     const unsigned rows_needed = std::min({rec.k + 1U, first_flag, remaining});
     if (policy.pick_targets && rows_needed > 0) {  // sampled: the lead's sampler decides the rows plain decoding processes
@@ -209,7 +210,9 @@ bool GreedyDecoder::cycle() {
         const auto picked = policy.pick_targets(drafts, rows_needed, p + 1, std::span<std::uint32_t>(v.id));
         acc = accept_decided(drafts, v.id, picked.accepted, first_flag, Terminal{picked.stop, remaining});
     } else {
-        acc = accept_greedy(drafts, v.id, first_flag, Terminal{kNoFlag, remaining});
+        // Greedy has no stop ids here (the serve lead ends the request at its own): a flagged row after accepted drafts
+        // is held to the next cycle's anchor instead of aborting, so a stop among those drafts never fails the request.
+        acc = accept_greedy_held(drafts, v.id, first_flag, Terminal{kNoFlag, remaining});
     }
     if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
     const auto prefix = ss::prefix_acceptance(rec.k, acc.m, !acc.has_bonus);
@@ -242,21 +245,23 @@ bool GreedyDecoder::cycle() {
         rec.checksum = (rec.checksum ^ x) * 16777619U;
     // Include the lookup route in the replicated trace.
     if (selector_) rec.checksum = (rec.checksum ^ (lookup_cycle ? 1U : 0U)) * 16777619U;
+    held_ = acc.held;
     if (!acc.stop) {
-        if (!acc.has_bonus) throw std::logic_error("nonterminal acceptance without bonus");
+        if (!acc.has_bonus && !acc.held) throw std::logic_error("nonterminal acceptance without bonus");
         std::vector<std::uint32_t> cu(drafts.begin(), drafts.begin() + acc.m);
-        cu.push_back(acc.bonus);
+        if (acc.has_bonus) cu.push_back(acc.bonus);
+        const auto last_row = static_cast<unsigned>(cu.size() - 1U);  // acc.m, or acc.m - 1 when held
         auto c = control.next(2);
         const auto a = Clock::now();
         const auto m = e.mtp(slot, e.last_hidden(), cu, p, c);
         rec.catchup = ms(a, Clock::now());
         control.consume(c);
         control.observe(10, rec.catchup);
-        if (control.on_sample) control.on_sample({3, acc.m + 1, 0, rec.catchup});
+        if (control.on_sample) control.on_sample({3, static_cast<unsigned>(cu.size()), 0, rec.catchup});
         disabled = disabled || m.flagged;
         // the next cycle's first draft proposes the token after the new frontier p + acc.rows
-        set_seed(policy.pick_draft && !disabled ? policy.pick_draft(acc.m, p + acc.rows + 1, 0) : m.id.at(acc.m), m.confidence);
-        hp = e.mtp_hidden() + static_cast<std::size_t>(acc.m) * 4096;
+        set_seed(policy.pick_draft && !disabled ? policy.pick_draft(last_row, p + acc.rows + 1, 0) : m.id.at(last_row), m.confidence);
+        hp = e.mtp_hidden() + static_cast<std::size_t>(last_row) * 4096;
     }
     if (selector_) {
         const auto emitted = std::span<const std::uint32_t>(out.tokens).subspan(emitted_from);

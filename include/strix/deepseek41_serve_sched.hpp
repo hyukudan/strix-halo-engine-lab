@@ -1,10 +1,12 @@
 #pragma once
 
+#include "strix/ds41_prefill_budget.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/prompt_service.hpp"
 #include "strix/serve/short_first.hpp"
 #include "strix/session/cache_identity.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -147,20 +149,24 @@ inline Options options_from_env(bool device_prefill) {
 
 // --prefill-rows auto (serve): the device prefill's piece size. Each piece re-reads every routed expert and replays the
 // decoder cone, so fewer, larger pieces are faster (pieces are bitwise-exact for any size).
-// prefill_piece_bytes: the device prefill's row scratch for pieces of `rows` rows at `context` positions (DevicePrefill's
-// T-sized buffers, deepseek41 shapes, row split: 272 KiB per row + the context's candidate bits per row + 1.2 GiB of
-// row-independent buffers, rounded up; measured 6.37 GiB at 16384 rows and 11.69 GiB at 32768 rows, context 49152, while
-// the two residual streams held every row (80 KiB per row more; they hold one rank's rows since).
+// prefill_piece_bytes: the device prefill's scratch for a capacity of `rows` rows per run at a conversation context of
+// `context` positions, itemised by ds41::prefill_budget::piece_budget (the statements DevicePrefill allocates from):
+// the row buffers (272 KiB per row, measured), the candidate bit rows (rows x context), the KV / index caches and the
+// lanes' score and key rows (context alone) and 1.2 GiB that follow neither. The context is the longest conversation,
+// not a prompt length: at 1,048,576 positions the context-scaled part is 1.25 GiB whatever the piece.
+[[nodiscard]] constexpr ds41::prefill_budget::PieceBudget prefill_piece_budget(std::uint32_t rows, std::uint32_t context) noexcept {
+    return ds41::prefill_budget::piece_budget({.capacity_rows = rows, .context = context});
+}
 [[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context) noexcept {
-    return (std::uint64_t{rows} + 32U) * ((std::uint64_t{272} << 10U) + (std::uint64_t{context} + 8U) / 8U) + (std::uint64_t{1229} << 20U);
+    return prefill_piece_budget(rows, context).total();
 }
 struct AutoPrefillRoom {
     std::uint64_t device_free = 0, mem_available = 0;  // after the batch forward's weights (mem_available 0: unknown)
     std::uint64_t own_weights = 0;                     // DevicePrefill::owned_weight_bytes
     std::uint64_t drafter = 0;                         // a drafter still to load on this rank (its peak: device + host copy); the serve loads it first
     std::uint64_t margin = std::uint64_t{3} << 30U;
-    // candidates above 16384 rows (none in kAutoPrefillRows today): only where prefill_piece_bytes was measured (context
-    // <= 65536, the default attention window rows, no large slabs); elsewhere other row buffers can exceed the estimate
+    // capacities above 16384 rows (the whole-prompt band; none in kAutoPrefillRows): only with the prefill forms
+    // prefill_piece_bytes itemises (auto_wide_pieces); the context is inside the budget, not a condition of it
     bool wide_pieces = false;
     std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
 };
@@ -168,13 +174,14 @@ struct AutoPrefillRoom {
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
 inline constexpr std::uint32_t kAutoPrefillRows[] = {16384U, 8192U, 4096U};
 inline constexpr std::uint32_t kAutoPrefillFallback = 2048U;
-// AutoPrefillRoom::wide_pieces for a serve configuration: the context and prefill switches prefill_piece_bytes was
-// measured with (context <= 65536, the default attention window rows, no large slabs, and none of the opt-in prefill
-// forms that keep their own buffers outside the estimate: FP16 dense, BF16 attention, a prefill expert-TP override that
-// loads its own expert copies). env(name): the value or "".
+// AutoPrefillRoom::wide_pieces for a serve configuration: the prefill forms whose buffers prefill_piece_bytes states
+// (the default attention window rows, no large slabs, and none of the opt-in prefill forms that keep their own buffers
+// outside it: FP16 dense, BF16 attention, a prefill expert-TP override that loads its own expert copies). The
+// conversation context is not a condition: its buffers are itemised in the budget, and auto_prefill_rows decides a
+// capacity against the memory left, at 64K as at 1M positions. env(name): the value or "".
 template <class Env>
-[[nodiscard]] bool auto_wide_pieces(std::uint32_t context, Env env) {
-    return context <= 65536U && env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
+[[nodiscard]] bool auto_wide_pieces(Env env) {
+    return env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
            env("STRIX_DS41_PREFILL_FP16_DENSE") != "1" && env("STRIX_DS41_PREFILL_BF16_ATTN") != "1" && env("STRIX_DS41_PREFILL_EXPERT_TP").empty();
 }
 // The largest candidate (at most the context) whose scratch fits in min(device free, MemAvailable) less the prefill's
@@ -246,6 +253,42 @@ template <class Predict>
     std::string t = namespace_text + "dspark=";
     if (dspark_bytes == 0U) return t + "-;";
     return t + std::to_string(dspark_bytes) + ":ranks=" + std::to_string(dspark_ranks) + ":window=" + dspark_window + ":vocab=" + dspark_vocab + ";";
+}
+
+// The cooperative two-rank DSpark draft (STRIX_DS41_DSPARK_COOP, BatchSpecOptions::coop) as a launch executes it. Only
+// the native route's BatchSpeculator drafts cooperatively, and only with a drafter on each rank; the shared cohort
+// route drafts every slot on its owner rank alone (a one-rank drafter). The hello, the worker identity and the
+// capabilities state `effective`, never the bare switch: a route that cannot draft cooperatively does not advertise it
+// and says why an explicit request was declined.
+struct DsparkCoop {
+    bool requested = false;          // the switch: on unless STRIX_DS41_DSPARK_COOP=0
+    bool explicit_request = false;   // the environment names a value other than 0
+    bool effective = false;
+    const char* reason = "";         // why it is not effective (empty when it is)
+    [[nodiscard]] constexpr bool declined() const noexcept { return explicit_request && !effective; }
+};
+[[nodiscard]] constexpr DsparkCoop resolve_dspark_coop(const char* raw, bool cohort_route, bool drafter, std::uint32_t drafter_ranks) noexcept {
+    DsparkCoop out;
+    out.requested = raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
+    out.explicit_request = raw != nullptr && raw[0] != '\0' && out.requested;
+    if (!out.requested) out.reason = "STRIX_DS41_DSPARK_COOP=0";
+    else if (!drafter) out.reason = "no drafter is loaded";
+    else if (cohort_route) out.reason = "the cohort route drafts each slot on its owner rank alone; cooperative drafts run on the native route";
+    else if (drafter_ranks != 2U) out.reason = "cooperative drafts need a drafter on both ranks (--dspark-ranks 2)";
+    else out.effective = true;
+    return out;
+}
+
+// The drafter contexts (DeviceDrafter sequences and their kept-row staging, about 50 MiB each) a rank allocates. The
+// native route keeps one per slot on every drafting rank: a cooperative draft and the commits of the peer's slots
+// address any slot there. The cohort route drafts a slot only on its owner rank (spec::pair_round::slot_drafter_rank),
+// so a rank holds the contexts of the slots it owns, addressed by spec::pair_round::owned_slot_index; without lane
+// speculation that route loads no drafter at all.
+[[nodiscard]] constexpr std::uint32_t dspark_context_slots(bool cohort_route, bool cohort_lane_spec, bool drafter, std::uint32_t slots,
+                                                         std::uint32_t drafter_ranks, std::uint32_t rank) noexcept {
+    if (!drafter) return 0U;
+    if (!cohort_route) return rank == 0U || drafter_ranks == 2U ? slots : 0U;
+    return cohort_lane_spec ? ::strix::spec::pair_round::owned_slot_count(slots, drafter_ranks, rank) : 0U;
 }
 
 // The standard identity exposes the tier to the cluster policy. Hash the entire

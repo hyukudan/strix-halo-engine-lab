@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -833,7 +834,11 @@ struct DeviceDrafter::Impl {
         memlog("route tables + extra rows", gtt_mark, std::uint64_t{extra_capacity} * output.row_bytes);
     }
     std::uint64_t memlog_stages_expected = 0;
-    ~Impl() { (void)hipStreamDestroy(stream); }
+    ~Impl() {
+        if (group_open) (void)hipStreamSynchronize(stream);
+        if (group_event) (void)hipEventDestroy(group_event);
+        (void)hipStreamDestroy(stream);
+    }
 
     // The two Q8_0 row launchers of the single and the batched draft: wide-row launches of at most R rows (activations
     // read from memory), and one LDS-staged product launch of rows [r0, r0 + rows).
@@ -878,7 +883,29 @@ struct DeviceDrafter::Impl {
             std::copy(row.s.begin(), row.s.end(), t.begin() + static_cast<std::ptrdiff_t>(r) * rope_dim + rope_dim / 2U);
         }
     }
+    // Group preparation (DeviceDrafter::begin_group): appends and vocabulary additions of several contexts are
+    // enqueued without a host wait between them. The host memory their uploads read (RoPE rows, extra ids) is leased:
+    // one allocation per upload, kept until settle_group() has waited for the stream once. Outside a group every
+    // upload keeps its own wait and the shared staging vectors below.
+    bool group_open = false;
+    hipEvent_t group_event = nullptr;
+    std::deque<std::vector<float>> leased_rope;
+    std::deque<std::vector<std::uint32_t>> leased_ids;
+    void settle_group() {
+        if (!group_open) return;
+        group_open = false;
+        const auto status = hipStreamSynchronize(stream);  // the leases end only once nothing can read them
+        leased_rope.clear();
+        leased_ids.clear();
+        check(status, "group settle");
+    }
     void upload_rope(std::uint64_t first, std::uint32_t rows) {
+        if (group_open) {
+            auto& host = leased_rope.emplace_back(static_cast<std::size_t>(rows) * rope_dim);
+            fill_rope(first, rows, host);
+            rope_table.upload(host.data(), host.size(), stream);
+            return;
+        }
         check(hipStreamSynchronize(stream), "rope table reuse");
         rope_host.resize(static_cast<std::size_t>(rows) * rope_dim);
         fill_rope(first, rows, rope_host);
@@ -1001,6 +1028,14 @@ struct DeviceDrafter::Impl {
         const auto first = static_cast<std::uint32_t>(extra_host.size());
         extra_host.insert(extra_host.end(), fresh.begin(), fresh.end());
         for (const auto id : fresh) member[id] = 1U;
+        if (group_open) {  // leased ids, no wait: the gather is ordered behind the copy on the stream
+            const auto& leased = leased_ids.emplace_back(fresh);
+            check(hipMemcpyAsync(extra_ids.data + first, leased.data(), leased.size() * 4U, hipMemcpyHostToDevice, stream), "extra ids");
+            STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(leased.size())), dim3(256), 0, stream, output.bytes.data,
+                               static_cast<unsigned long long>(output.row_bytes), extra_ids.data, first, extra_rows.data);
+            check(hipGetLastError(), "gather launch");
+            return;
+        }
         extra_ids_host_stage = fresh;
         check(hipMemcpyAsync(extra_ids.data + first, extra_ids_host_stage.data(), fresh.size() * 4U, hipMemcpyHostToDevice, stream), "extra ids");
         STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(fresh.size())), dim3(256), 0, stream, output.bytes.data,
@@ -1588,6 +1623,7 @@ void DeviceDrafter::import_context(const ContextSnapshot& in) {
     m.chain_valid = false;
 }
 void DeviceDrafter::reset() {
+    impl_->settle_group();
     for (auto& s : impl_->stage) check(hipMemsetAsync(s.ring.data, 0, s.ring.count, impl_->stream), "clear ring");
     check(hipStreamSynchronize(impl_->stream), "reset");
     impl_->next = 0;
@@ -1606,6 +1642,7 @@ void DeviceDrafter::set_chain_capture(bool on) {
 }
 Draft DeviceDrafter::draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times) {
     auto& m = *impl_;
+    m.settle_group();
     const bool tail = context == ChainContext::tail;
     if (tail && !(m.chain_capture && m.chain_valid && m.chain_at == m.next && m.chain_seq == m.active))
         throw std::logic_error("ds41 dspark chain: the tail context needs block 1 drafted at next() with set_chain_capture(true)");
@@ -1712,9 +1749,35 @@ void DeviceDrafter::append_hidden(std::span<const float> main_hidden, std::uint3
     check(hipStreamSynchronize(m.stream), "append");
 }
 
+void DeviceDrafter::begin_group(void* producer) {
+    auto& m = *impl_;
+    if (m.group_open) throw std::logic_error("ds41 dspark: a preparation group is already open");
+    if (!producer) {
+        check(hipDeviceSynchronize(), "producer");
+    } else if (as_stream(producer) != m.stream) {
+        // The drafter's stream runs behind everything the producer has enqueued so far: a device-side dependency in
+        // place of a host wait on the producer for every context.
+        if (!m.group_event) check(hipEventCreateWithFlags(&m.group_event, hipEventDisableTiming), "group event");
+        check(hipEventRecord(m.group_event, as_stream(producer)), "group producer event");
+        check(hipStreamWaitEvent(m.stream, m.group_event, 0U), "group producer dependency");
+    }
+    m.group_open = true;
+}
+void DeviceDrafter::settle_group() { impl_->settle_group(); }
+bool DeviceDrafter::group_open() const noexcept { return impl_->group_open; }
+void DeviceDrafter::append_hidden_group(const float* main_hidden, std::uint32_t rows) {
+    auto& m = *impl_;
+    if (!m.group_open) throw std::logic_error("ds41 dspark: a grouped append outside a preparation group");
+    if (rows == 0U || rows > Impl::max_rows || !main_hidden) throw std::invalid_argument("ds41 dspark append geometry");
+    m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
+    enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
+    m.append_device(m.main_x.data, rows);  // RoPE rows from a lease; no wait
+}
+
 void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t rows, void* stream) {
     auto& m = *impl_;
     if (rows == 0U || rows > Impl::max_rows || !main_hidden) throw std::invalid_argument("ds41 dspark append geometry");
+    m.settle_group();
     if (stream) check(hipStreamSynchronize(as_stream(stream)), "producer");
     else check(hipDeviceSynchronize(), "producer");
     m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
@@ -1735,6 +1798,8 @@ void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> tap
                             std::uint32_t count, void* stream) {
     if (count > capacity) throw std::invalid_argument("ds41 dspark: at most 128 tap rows per stage");
     if (count == 0U) return;
+    // A group still reading the staged rows ends before any of them is rewritten.
+    if (drafter_.group_open()) drafter_.settle_group();
     auto& rows = rows_.at(slot);
     if (count > capacity - rows) flush(slot);
     const auto at = std::size_t{first} * row_elements_;
@@ -1752,7 +1817,21 @@ void DeviceTapStaging::flush(std::uint32_t slot) {
     rows = 0U;
 }
 
+void DeviceTapStaging::flush_group(std::span<const std::uint32_t> slots) {
+    if (!drafter_.group_open()) drafter_.begin_group(target_stream_);
+    const auto selected = drafter_.selected();
+    for (const auto slot : slots) {
+        auto& rows = rows_.at(slot);
+        if (rows == 0U) continue;
+        drafter_.select(slot);
+        drafter_.append_hidden_group(buffer_ + std::size_t{slot} * capacity * main_width, rows);
+        rows = 0U;  // enqueued: the context's position already counts them
+    }
+    drafter_.select(selected);
+}
+
 Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth) {
+    impl_->settle_group();
     auto& m = *impl_;
     std::uint32_t* counts = nullptr;
     if (m.device_gate()) {
@@ -1771,6 +1850,7 @@ DeviceDrafter::MarkovGateStats DeviceDrafter::markov_gate_stats() const noexcept
 std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requests) {
     if (requests.empty()) return {};
     auto& m = *impl_;
+    m.settle_group();
     if (m.world != 1U || requests.size() > sequences())
         throw std::invalid_argument("ds41 dspark independent draft batch geometry");
     const auto selected_before = selected();

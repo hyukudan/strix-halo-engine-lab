@@ -26,6 +26,12 @@ inline constexpr unsigned kIdxPools = kIdxTopk / kKpool;
 inline constexpr unsigned kExperts = dims_bind::u(dims_bind::toml::moe::experts), kTopE = dims_bind::u(dims_bind::toml::moe::top_k);
 inline constexpr unsigned kExpertI = dims_bind::u(dims_bind::toml::moe::intermediate), kDenseI = dims_bind::u(dims_bind::toml::dims::intermediate);
 static_assert(kHidden == 4096 && kHc == 4 && kHcMix == 24 && kHcIters == 20);
+// Layer-cut seam of the grouped / layer partitions (Engine::step_group, pair::check_tp_step): FP32 [kHc][kHidden] per
+// row. The planner prices the cut from multi_device.partition.seam_bytes_per_row, so both must state one geometry.
+inline constexpr std::uint64_t kSeamFloatsPerRow = std::uint64_t{kHc} * kHidden;
+static_assert(dims_bind::toml::multi_device::partition::seam_bytes_per_row ==
+              static_cast<std::int64_t>(kSeamFloatsPerRow * sizeof(float)),
+              "models/glm-5.3-flash.toml seam_bytes_per_row must equal the step_group seam [hc rank][hidden] FP32");
 static_assert(kLayers == 45 && kMtpLayer == 45 && kFirstMoe == 3 && kVocab == 154880);
 static_assert(kKdaHeads == 64 && kKdaDim == 128 && kKdaQkv == 8192 && kConvK == 4);
 static_assert(kQLora == 1536 && kKvLora == 512 && kMlaHeads == 64 && kMlaDim == 256);

@@ -89,7 +89,7 @@ bool Engine::Impl::bind_pair_forward_key(PairGraphBinding& key, unsigned phase, 
                            const SpecRows* spec) {
     const auto width = static_cast<unsigned>(rows.size());
     const bool narrow = width <= decode_rows;
-    key.shape = {.workspace = lib.workspace_generation(), .width = width,
+    key.shape = {.workspace = forward_workspace_generation(), .width = width,
                  .ring_phase = phase, .verify = spec != nullptr, .r1b = strix::glm::r1b::active(),
                  .producer = narrow && xb_publish_on(),
                  .split = narrow && width >= 2 && split_policy().on(width),
@@ -279,13 +279,13 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
     const float* const step_residual = X;
     const auto select_programs = [&] {
         return capture ? layer_graphs.programs(
-            {step_residual, xn, lib.workspace_generation(), R, r1b, sp != nullptr, producer_publish}) : nullptr;
+            {step_residual, xn, forward_workspace_generation(), R, r1b, sp != nullptr, producer_publish}) : nullptr;
     };
-    auto workspace = lib.workspace_generation();
+    auto workspace = forward_workspace_generation();
     auto* programs = select_programs();
     const auto refresh_programs = [&] {
-        if (workspace != lib.workspace_generation()) {
-            workspace = lib.workspace_generation();
+        if (workspace != forward_workspace_generation()) {
+            workspace = forward_workspace_generation();
             programs = select_programs();
         }
     };
@@ -427,7 +427,7 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                     moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
                 });
             } else {
-                if (boundary_fused && xb_publish_on() && moe->publishes()) {
+                if (boundary_fused && xb_publish_on() && moe->publishes(w.moew)) {  // per layer: a rot-lut325 layer does not publish
                     // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).
                     if (split_on && moe->publishes_split(w.moew)) {  // head + tail parts, down_kernel on the group halves
                         const auto split_slot = xch->producer_slot_split(R, kSplitHead, stream);
@@ -516,7 +516,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
     if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
     const auto R = static_cast<unsigned>(rows.size());
-    pair::check_tp_step(stage, resident, R, kHc * kHidden, seam.size());
+    pair::check_tp_step(stage, resident, R, kSeamFloatsPerRow, seam.size());  // == partition seam_bytes_per_row / 4
     if (stage) {
         if (units.paused || layer_dump || null_layer >= 0)
             throw std::invalid_argument("grouped step needs reference TP, plain decode and an idle engine");

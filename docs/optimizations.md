@@ -2800,10 +2800,10 @@ The prefill router's scores kernel takes 32 rows x 32 experts per block (a wave 
 
 The exact attention combine already forms the A8 operands of o (int8 codes, deltas and sums per 32 values, enqueue_quantize_a8's arithmetic) from the values it stores; the prefill passes its o operand buffers to the attention calls and skips the separate quantization pass before o_a.
 
-- **Preconditions:** Exact attention (not the BF16 or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
+- **Preconditions:** Exact attention or the BF16 flash attention (ds41-attn-bf16flash-v1, the same combine code; not the BF16 hi/lo or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
 - **Automatic selection:** On for every prefill chunk that meets the preconditions.
 - **Fallback notice:** None; other chunks keep the separate pass.
-- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both); two-node serve logits and generated ids identical with the switch on and off.
+- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both), and the flash combine's the same way (both head widths, row tails, zero and tiny o, NaN key and head; device fixture compiled, not yet run on a device); a host model of the two wave topologies on adversarial groups; two-node serve (exact attention) logits and generated ids identical with the switch on and off.
 - **Off switch:** STRIX_DS41_PREFILL_O_A8_FUSED=0
 - **Measured gain:** Two-node serve TTFT at 8,399 / 32,499 tokens (one binary, cache off, one load per arm, default first): 8.883 / 31.251 s with STRIX_DS41_PREFILL_O_A8_FUSED=0 vs 8.767 / 30.886 s default (-1.3 / -1.2 %); logits and generated ids identical.
 - **Public evidence:** [Prefill attention site](../src/hip_deepseek41_prefill.hip)
@@ -4719,6 +4719,8 @@ keys, and merges the FP32 attention partials in fixed rank order. Because this c
 order, its declared numerical identity differs from the default bitwise exact replicated profile.
 Sharding is off by default (`STRIX_GLM_KV_SHARD` unset = `0`). With `STRIX_GLM_KV_SHARD=auto` startup selects sharding only when replicated-state
 admission fails and sharded admission succeeds. `=1` forces sharding; `=0` forces replication.
+Only `--profile fast` or `turbo` admit the sharded (FAST) layout: under EXACT, QUALITY or `--baseline`, `=1` is
+refused and `auto` chooses among the replicated layouts only.
 The current scope requires `STRIX_GLM_PF_PIPELINE=1`, one request, chunked prefill and no MTP
 or speculation. See the [KV storage and GLM token sharding guide](engine/kv-sharding.md) for
 engine layout comparisons, measured capacity and timing, startup verification and limits.

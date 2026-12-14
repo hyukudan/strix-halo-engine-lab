@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -178,6 +179,7 @@ struct FakeGlm {
             for (std::size_t k = h; k <= r; ++k) c.push_back(rows[k].token);
             out.id.push_back(next_id(c));
             out.flag.push_back(0U);
+            if (tamper) tamper(r, out.id.back(), out.flag.back());
             s += " " + std::to_string(rows[r].slot) + ":" + std::to_string(rows[r].token);
         }
         staged.assign(rows.begin(), rows.end());
@@ -212,6 +214,8 @@ struct FakeGlm {
         if (keeps.size() > 1) ++keep_batches;
     }
     std::vector<std::uint32_t> pending_;
+    // Scripted verify output (flag tests): called per verify row, by its index in the call, to replace the id / flag.
+    std::function<void(std::size_t, std::uint32_t&, std::uint32_t&)> tamper;
 };
 
 // prefill_mtp's seed records the pending token for spec_draft's context
@@ -224,8 +228,12 @@ struct Engine : FakeGlm {
     }
 };
 
-struct DeferredEngine : Engine {
-    using Engine::Engine;
+template <class Base>
+struct DeferredContext : Base {
+    using Base::Base;
+    using Base::staged;
+    using Base::ctx;
+    using Base::pending_;
     struct Capture {
         gs::WireRow row;
         std::uint32_t successor;
@@ -235,11 +243,11 @@ struct DeferredEngine : Engine {
 
     void keep_deferred_draft_context(const gs::WireRow& row, std::uint32_t index, std::size_t destination) {
         if (staged.at(index) != row) throw std::logic_error("wrong verify row retained");
-        spec_keep(row.slot, index, row.pos, 1U, {});
+        this->spec_keep(row.slot, index, row.pos, 1U, {});
         if (destination >= saved.size()) saved.resize(destination + 1U);
         saved[destination] = {row, next_id(ctx.at(row.slot))};
         ++retained_rows;
-        note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
+        this->note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
     }
 
     void reseed_draft_context(std::uint32_t slot, std::size_t source, std::uint64_t pos,
@@ -253,11 +261,12 @@ struct DeferredEngine : Engine {
                 throw std::logic_error("reseed used the wrong retained row");
         }
         pending_.at(slot) = tokens.back();
-        seed(slot, tokens.back());
+        this->seed(slot, tokens.back());
         reseed_rows += tokens.size();
-        note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
+        this->note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
     }
 };
+using DeferredEngine = DeferredContext<Engine>;
 
 // The grouped prompt pass (EngineOps::prefill_mtp_group): one call for several whole prompts; each member's state and
 // seed are those of its prefill_mtp(slot, prompt, 0, last) (the engine contract), so ids must still equal solo runs.
@@ -410,8 +419,8 @@ std::array<float, 2U * kShard> sample_scores(std::uint32_t top) {
 }
 
 struct ScoredEngine : GroupEngine {
-    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead)
-        : GroupEngine(slots, 32U), link(wire), selecting(lead) {}
+    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead, std::uint32_t chunk = 32U)
+        : GroupEngine(slots, chunk), link(wire), selecting(lead) {}
 
     QueueTransport& link;
     bool selecting, device_candidate = true;
@@ -755,18 +764,152 @@ std::vector<std::string> run_deferred_context_pair(sv::DraftContextPolicy policy
     return lead.log;
 }
 
+// The pair's sampled capability admits the deferred draft context for its greedy lanes (G09b): sampled lanes run
+// scored rounds (their tapes are always settled), greedy lanes defer while the cohort is wider than the draft regime.
+// Greedy ids equal solo, coupled sampled ids equal serial sampling, both ranks make the same calls.
+void deferred_context_sampled_pair() {
+    using ScoredDeferred = DeferredContext<ScoredEngine>;
+    constexpr std::uint32_t slots = 8U;
+    const auto policy = sv::DraftContextPolicy::resolve(4U, true, true, true, slots, 64U, 16384U);
+    check(policy.rows_per_slot != 0U && std::string_view(policy.reason) == "admitted-greedy-lanes",
+          "sampled capability admits the tape for greedy lanes");
+    auto cc = config(3U, 64U);
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.lane_spec_regime = true;
+    cc.batch_mtp = true;
+    cc.sampled_windows = true;
+    cc.draft_context = policy;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    schedule.exact_schedule = true;
+    schedule.learn_cost = false;
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    ScoredDeferred lead(slots, t0, true, 64U), peer(slots, t1, false, 64U);
+    auto lead_backend = gs::make_glm_cohort(lead, cc);
+    auto peer_backend = gs::make_glm_cohort(peer, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    options.window_scores_on_lead = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*peer_backend, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+            t1.abort(follower_error);
+        }
+    });
+    auto reqs = requests(slots);
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        auto& r = reqs[i];
+        r.stop.clear();
+        if (i < 2U) {  // sampled, short: the cohort then runs six greedy lanes, wider than the four-lane regime
+            r.sampling = {0.6F, 2U, 1.0F, 0.0F, i + 41U};
+            r.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            r.max_tokens = 5U;
+        } else {
+            r.max_tokens = i < 4U ? 12U : 28U;  // then four greedy lanes draft again and replay their tapes
+        }
+    }
+    std::vector<sv::CohortResult> results;
+    try {
+        sv::ReplicatedCohort pair(*lead_backend, t0, options);
+        sv::CohortDecoder dec(pair, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        results = dec.take_finished();
+        pair.close();
+    } catch (const std::exception& e) {
+        check(false, std::string("sampled deferred context lead: ") + e.what());
+        t0.abort(e.what());
+    }
+    follower.join();
+    check(follower_error.empty(), "sampled deferred context peer: " + follower_error);
+    check(results.size() == reqs.size(), "sampled deferred context: every request finished");
+    for (const auto& result : results) {
+        const auto& r = reqs.at(static_cast<std::size_t>(result.id - 100U));
+        check(result.error.empty(), "sampled deferred context: request succeeded (" + result.error + ")");
+        if (r.sampling.temperature == 0.0F) check(result.ids == solo(r), "sampled deferred context: greedy ids match solo");
+        else check(result.ids == solo_sampled(r), "sampled deferred context: coupled sampled ids match serial sampling");
+    }
+    check(lead.log == peer.log && lead.ctx == peer.ctx, "sampled deferred context: identical pair calls and commits");
+    check(lead.retained_rows > 0U && lead.reseed_rows > 0U, "greedy lanes deferred and replayed beside sampled capability");
+}
+
+// Opt-in per-request lookup in the GLM cohort (G09a): the shared lane drafter continues or replaces the MTP chain's
+// proposal; ids stay the target's greedy picks, both ranks replay the same windows, each lane indexes only its own
+// request. Returns the drafted / accepted totals.
+std::pair<std::uint64_t, std::uint64_t> run_lookup_pair(bool lookup) {
+    const std::string name = std::string("lookup pair ") + (lookup ? "on" : "off");
+    auto cc = config(3U, 4U);
+    cc.context_lookup = lookup;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    check(schedule.context_draft == lookup, name + ": scheduling binds the lookup switch");
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    Engine e0(8U, 4U), e1(8U, 4U);
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    auto reqs = requests(6U);
+    std::vector<sv::CohortResult> res;
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        res = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check_results(res, reqs, name);
+    check(e0.log == e1.log && e0.ctx == e1.ctx, name + ": both ranks made the same calls and commits");
+    std::pair<std::uint64_t, std::uint64_t> totals{};
+    for (const auto& r : res) {
+        totals.first += r.drafted;
+        totals.second += r.accepted;
+    }
+    return totals;
+}
+
+void cohort_lookup() {
+    const auto off = run_lookup_pair(false);
+    const auto on = run_lookup_pair(true);
+    check(off != on, "the lookup drafter changes the proposed windows (and only them)");
+    std::cerr << "lookup pair drafted/accepted off " << off.first << "/" << off.second << " on " << on.first << "/"
+              << on.second << '\n';
+}
+
 void deferred_draft_context() {
     constexpr auto admitted = sv::DraftContextPolicy::resolve(4U, true, true, false, 8U, 4096U, 16384U);
     static_assert(admitted.rows_per_slot == 256U && admitted.defers(5U) && !admitted.defers(4U));
     static_assert(sv::DraftContextPolicy::resolve(0U, true, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, false, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, false, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
-    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    // The sampled capability admits the tape (greedy lanes defer; sampled lanes never do).
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 256U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, true, false, 4U, 4096U, 16384U).rows_per_slot == 0U);
     const auto incumbent = run_deferred_context_pair<Engine>({});
     check(run_deferred_context_pair<DeferredEngine>({}) == incumbent,
           "GLM draft-context OFF executes the incumbent call trace byte for byte");
     (void)run_deferred_context_pair<DeferredEngine>(admitted);
+    deferred_context_sampled_pair();
+    cohort_lookup();
 
     // Check bounded storage without making the engine fixture generate beyond the context.
     sv::DraftContextTape tape(2U, {1U, 1U, "admitted"});
@@ -995,6 +1138,113 @@ void wide_target() {
             check(native.verify_calls == rows / cap && pick == expected, "GLM C64x8 wide and split picks equal solo");
             for (const auto& ctx : native.ctx) check(ctx.size() == width + 1U, "GLM wide window commits the slot frontier");
         }
+    }
+}
+
+// A non-finite flag inside a verify window the decoder trims (stop id, cancel) before that row: the rows before the first
+// flag commit cleanly and the same on both ranks (flags are merged), a keep that reaches a flagged row is still the request
+// abort (as plain greedy), and nothing changes for a finite window. Both the legacy and the wide cohort.
+struct FlagLane {
+    std::vector<std::uint32_t> tokens, ids, flags;  // window inputs (x0, drafts), scripted verify ids and flags
+    std::uint32_t keep = 0;                         // the decoder's keep (the stop id / cancel trim)
+};
+enum class Flagged { clean, aborted, kept_past };
+struct FlagResult {
+    Flagged kind = Flagged::clean;
+    std::vector<std::size_t> frontier;  // per lane: committed context length of the engine
+    std::vector<std::uint64_t> position;
+    std::vector<std::string> log;
+};
+
+FlagResult flag_window(bool wide, const std::vector<FlagLane>& lanes) {
+    const auto n = static_cast<std::uint32_t>(lanes.size());
+    FakeGlm eng(8U, 0U);
+    gs::CohortDecoderConfig cfg;
+    cfg.slots = 8U;
+    cfg.capacity = 64U;
+    cfg.mtp = true;
+    cfg.kmax = 3U;
+    if (wide) {
+        cfg.batch_mtp = true;
+        cfg.lane_spec = sv::PairLaneSpec::speculate;
+        cfg.draft_lookahead = true;
+    }
+    gs::GlmCohortDecoder decoder(eng, cfg);
+    std::vector<strix::session::SlotRows> windows;
+    std::vector<std::uint32_t> tokens, keep, pick;
+    std::vector<std::uint32_t> scripted_id, scripted_flag;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::uint32_t prompt[] = {3U + i};
+        (void)decoder.prefill_slot_first(i, prompt, true);
+        windows.push_back({i, static_cast<std::uint32_t>(lanes[i].tokens.size())});
+        tokens.insert(tokens.end(), lanes[i].tokens.begin(), lanes[i].tokens.end());
+        scripted_id.insert(scripted_id.end(), lanes[i].ids.begin(), lanes[i].ids.end());
+        scripted_flag.insert(scripted_flag.end(), lanes[i].flags.begin(), lanes[i].flags.end());
+        keep.push_back(lanes[i].keep);
+    }
+    pick.resize(tokens.size());
+    eng.tamper = [&](std::size_t row, std::uint32_t& id, std::uint32_t& flag) {
+        id = scripted_id.at(row);
+        flag = scripted_flag.at(row);
+    };
+    FlagResult out;
+    decoder.stage_slot_rows(windows, tokens, pick);
+    try {
+        decoder.commit_slot_rows(windows, tokens, keep);
+    } catch (const std::runtime_error&) {
+        out.kind = Flagged::aborted;
+    } catch (const std::logic_error&) {
+        out.kind = Flagged::kept_past;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        out.frontier.push_back(eng.ctx.at(i).size());
+        out.position.push_back(decoder.position(i));
+    }
+    out.log = eng.log;
+    return out;
+}
+
+void flagged_prefix_after_stop() {
+    // x0 = 7 then drafts 42, 43; the target repeats them (ids 42, 43, then a bonus 99): a full greedy window of 3 rows
+    const std::vector<std::uint32_t> in3{7U, 42U, 43U}, id3{42U, 43U, 99U};
+    for (const bool wide : {false, true}) {
+        const std::string w = wide ? "wide: " : "legacy: ";
+        const auto same = [&](const std::string& name, const FlagResult& r, Flagged kind, std::size_t committed) {
+            check(r.kind == kind, w + name + ": outcome");
+            if (kind == Flagged::clean && !r.frontier.empty())
+                check(r.frontier[0] == 1U + committed && r.position[0] == 1U + committed, w + name + ": committed rows");
+        };
+        // the audit's case: inputs [7, 42], target [42, 17], flags [0, 1], stop id 42 at row 0 (keep 1)
+        same("stop before the flagged row 1", flag_window(wide, {{{7U, 42U}, {42U, 17U}, {0U, 1U}, 1U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 1 (keep 2)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("flag at row 2 after a stop at row 1", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("flag at row 2, keep 3 reaches it", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 1, keep 3 passes it", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 0, keep 1", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 1U}}), Flagged::aborted, 0U);
+        same("flag at row 0, cancel (keep 0)", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 0U}}), Flagged::clean, 0U);
+        same("flag at row 1, cancel (keep 0)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 0U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 0, three drafts", flag_window(wide,
+            {{{7U, 42U, 43U, 44U}, {42U, 43U, 44U, 99U}, {0U, 1U, 0U, 1U}, 1U}}), Flagged::clean, 1U);
+        // a rejected draft ends the greedy window at row 1 (ids 42, 43 vs the input 50): a flag beyond it is not needed
+        const std::vector<std::uint32_t> rej{7U, 42U, 50U};
+        same("rejected draft, flag beyond the window", flag_window(wide, {{rej, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("rejected draft, stop before the flagged row 1", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 1U}}), Flagged::clean, 1U);
+        same("rejected draft, keep reaches the flagged row", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("rejected draft, keep past the greedy window (finite)", flag_window(wide, {{rej, id3, {0U, 0U, 0U}, 3U}}),
+             Flagged::kept_past, 0U);
+        // finite windows are untouched: every keep up to the greedy window commits the greedy rows
+        for (std::uint32_t keep = 0; keep <= 3U; ++keep)
+            same("finite window keep " + std::to_string(keep), flag_window(wide, {{in3, id3, {0U, 0U, 0U}, keep}}), Flagged::clean, 3U);
+        // a second lane of the same pass is unaffected by the cut lane: it commits its full window and keeps drafting
+        const auto two = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 0U}, 3U}});
+        check(two.kind == Flagged::clean && two.frontier[0] == 2U && two.frontier[1] == 4U, w + "two lanes: the cut lane does not hold its neighbour");
+        check(std::ranges::none_of(two.log, [](const std::string& l) { return l == "spec_draft 0"; }),
+              w + "two lanes: a cut lane drafts nothing");
+        check(std::ranges::any_of(two.log, [](const std::string& l) { return l.starts_with("spec_draft 1") || l.starts_with("draft batch"); }),
+              w + "two lanes: the finite lane still drafts");
+        // an aborting neighbour still fails the pass
+        const auto bad = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 1U}, 3U}});
+        check(bad.kind == Flagged::aborted, w + "two lanes: a kept flagged row of one lane aborts the pass");
     }
 }
 
@@ -1469,6 +1719,7 @@ int main() {
         graph_binding();
         linear_workspace();
         wide_target();
+        flagged_prefix_after_stop();
         retained_target_catchup_uses_drafter_capacity();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);

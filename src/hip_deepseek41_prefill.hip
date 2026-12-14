@@ -7,8 +7,11 @@
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
+#include "strix/ds41_prefill_budget.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
 #include "strix/ds41_flash_runs.hpp"
+#include "strix/ds41_index_segments.hpp"
+#include "strix/ds41_kv16_mirror.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -453,6 +456,7 @@ __global__ void final_entries_kernel(FinalEntries f) {
     }
 }
 // STRIX_DS41_PREFILL_O_A8_FUSED (read per call; default on, =0 off): the attention combine writes o's A8 operands
+// (exact attention and ds41-attn-bf16flash-v1 layers)
 bool prefill_o_a8_fused() {
     return strix::ds41::prefill_o_a8_fused_default();
 }
@@ -526,6 +530,14 @@ std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uin
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
 unsigned prefill_window_drain() { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", 1U, 0U, 3U); }
+// STRIX_DS41_PREFILL_KV16_REUSE (read per call; default on, =0 off): a sequence's BF16 mirror of the compressed KV
+// entries is converted once per (KV source layer, entries) and reused by the layers that read that source, instead of
+// once per reading layer (strix/ds41_kv16_mirror.hpp; launches only, the same mirror bytes)
+bool prefill_kv16_reuse() { return strix::envcfg::flag("STRIX_DS41_PREFILL_KV16_REUSE", true, strix::EnvFlagMatch::exact); }
+// STRIX_DS41_PREFILL_INDEX_SEGMENTS (read per call; default off, =1 on): the indexer of a chunk's windows in segment
+// launches of up to four windows (strix/ds41_index_segments.hpp). The same index lists; the launches of a chunk overlap
+// differently, so it stays opt-in until a device comparison.
+bool prefill_index_segments() { return strix::envcfg::flag("STRIX_DS41_PREFILL_INDEX_SEGMENTS", false, strix::EnvFlagMatch::exact); }
 bool prefill_o_low_a8_fused() {
     const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
     return !(v && v[0] == '0');
@@ -828,14 +840,17 @@ struct DevicePrefill::Impl : LayerTemps {
         Dev<std::uint32_t> idx, idx_count;  // [rows][topk], [rows]
     };
     std::vector<LayerState> attn;
-    Dev<std::uint8_t> candidates;  // per window of the candidate source: window_rows x ceil(max_count / block) bytes
-    std::size_t cand_window_bytes = 0;
+    // Candidate pool (ds41_prefill_budget.hpp CandidateTable): one slot per window THIS RANK computes in a run (its local
+    // window number), each window_rows rows of candidate bits (one bit per block, strix/attn/candidate_bits.hpp)
+    Dev<std::uint32_t> candidates;
+    std::size_t cand_window_words = 0, cand_slots = 0;
     // The window ring of the layer being run, one slot per position (capacity max_positions + window_rows): every
     // window K/V of the layer is written before its attention windows, which then depend only on the layer's caches and
     // run on several lanes. Its live window goes to the layer's decode ring at the end.
     Dev<std::uint8_t> prefill_ring;
     // ds41-attn-bf16flash-v1: BF16 mirrors of the ring (per entry, as written) and of the layer's compressed cache
     Dev<std::uint16_t> ring16, kv16;
+    ds41::Kv16Mirror kv16_held;  // what kv16 holds (never the per-layer ring16)
     // ds41-attn-bf16flash-v1: the flash calls' partials, chunk_rows x kHeads x (2 + kHeadDim) (one slot per row and head;
     // a call covers a run of a chunk's windows, ds41_flash_runs.hpp)
     Dev<float> flash_partial;
@@ -879,6 +894,7 @@ struct DevicePrefill::Impl : LayerTemps {
         std::vector<LayerState> attn;
         Dev<std::uint8_t> prefill_ring;
         Dev<std::uint16_t> ring16, kv16;  // ds41-attn-bf16flash-v1: the member's BF16 mirrors (prepare_flash_mirrors)
+        ds41::Kv16Mirror kv16_held;       // what kv16 holds
         std::uint32_t prefill_capacity = 0;
         std::uint32_t rows_done = 0, local_rows_done = 0;
         bool last_row_local = true;
@@ -921,6 +937,7 @@ struct DevicePrefill::Impl : LayerTemps {
     };
     std::vector<Lane> lanes;
     hipEvent_t chunk_ready = nullptr;
+    hipEvent_t index_ready = nullptr;  // STRIX_DS41_PREFILL_INDEX_SEGMENTS: a chunk's index lists are written
     // world 2: the stream the MoE half sums are staged and received on, and the events ordering it with the main one
     hipStream_t comm_stream = nullptr;
     hipEvent_t half_ready[2] = {nullptr, nullptr}, half_received = nullptr;
@@ -1588,12 +1605,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto R = storage.exchange;
     m.roles = attn::released_plan();
     std::uint32_t max_count = 1;
+    ds41::prefill_budget::CacheOwners cache_owners{0U, 0U};  // of the layers built (the budget states the full plan's)
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
         Impl::LayerState L;
         L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
         if (r.owns_kv) {
-            const std::size_t entries = P / r.ratio + 1U;
+            const std::size_t entries = ds41::prefill_budget::cache_entries(P, r.ratio);
+            ++(r.ratio == 2U ? cache_owners.ratio2 : cache_owners.ratio1);
             max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
@@ -1608,14 +1627,27 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         }
         m.attn.push_back(std::move(L));
     }
-    m.cand_window_bytes = W * ((P + attn::kCandBlockSize) / attn::kCandBlockSize);
-    m.candidates = Dev<std::uint8_t>((T / W + 1U) * m.cand_window_bytes);
+    {
+        const bool row_split = options.world == 2U && options.row_split;  // prefill_row_storage's rule for local rows
+        const std::size_t group_rows_cap = std::min<std::size_t>(options.chunk_rows, options.max_rows != 0U ? options.max_rows : options.max_positions);
+        const auto table = ds41::prefill_budget::candidate_table(T, P, W, m.split_min_rows, row_split, group_rows_cap, options.group_members);
+        m.cand_window_words = table.window_words;
+        m.cand_slots = table.slots;
+        m.candidates = Dev<std::uint32_t>(table.words());
+        // the admission's context-scaled terms (serve sched's prefill_piece_bytes) are these allocations: the longest
+        // index row of the layers built is the budget's, and a full plan has the budget's cache owners
+        if (max_count != ds41::prefill_budget::max_count(P, cache_owners))
+            throw std::logic_error("deepseek41 prefill: the index row length left the budget's statement");
+        if (options.layers == m.roles.size() && !(cache_owners == ds41::prefill_budget::CacheOwners{}))
+            throw std::logic_error("deepseek41 prefill: the plan's KV owners left the budget's statement");
+    }
     // a run's rows plus the window before it (restored from the layer's ring by extend) never share a slot
     m.prefill_capacity = static_cast<std::uint32_t>(T + W + attn::kWindow);
     m.prefill_ring = Dev<std::uint8_t>(std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes);
     m.prefill_ring.zero(m.stream);
     if (m.options.fast_attention && m.options.fast_attention_flash) m.prepare_flash_mirrors();
     check(hipEventCreateWithFlags(&m.chunk_ready, hipEventDisableTiming), "event");
+    check(hipEventCreateWithFlags(&m.index_ready, hipEventDisableTiming), "event");
     check(hipStreamCreateWithFlags(&m.comm_stream, hipStreamNonBlocking), "comm stream");
     for (auto& e : m.half_ready) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.half_received, hipEventDisableTiming), "event");
@@ -1814,6 +1846,7 @@ DevicePrefill::~DevicePrefill() {
         if (ln.stream != nullptr) (void)hipStreamDestroy(ln.stream);
     }
     if (impl_->chunk_ready != nullptr) (void)hipEventDestroy(impl_->chunk_ready);
+    if (impl_->index_ready != nullptr) (void)hipEventDestroy(impl_->index_ready);
     for (auto& e : impl_->half_ready)
         if (e != nullptr) (void)hipEventDestroy(e);
     if (impl_->half_received != nullptr) (void)hipEventDestroy(impl_->half_received);
@@ -2480,6 +2513,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());  // rows of this run, at positions [P0, P0 + T)
     const std::uint32_t P0 = start;
     m.flash_run = P0 == 0U || d1_resume;
+    // every run (fresh, extend, group pass, a run started again) converts its compressed-KV mirrors itself: nothing a
+    // previous run, an imported state or an abandoned run left in kv16 is trusted
+    m.kv16_held.invalidate();
+    for (auto& sq : m.group) sq.kv16_held.invalidate();
     bool flash_reported = false;
     const std::uint32_t max_rows = m.options.max_rows != 0U ? m.options.max_rows : m.options.max_positions;
     if (T == 0U || T > max_rows || std::uint64_t{P0} + T > m.options.max_positions)
@@ -3001,6 +3038,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // BF16 mirrors of member sg's ring / compressed entries (ds41-attn-bf16flash-v1; solo: the full-size ones)
     const auto seq_ring16 = [&](std::uint32_t sg) -> std::uint16_t* { return grp != nullptr ? m.group[sg].ring16.p : m.ring16.p; };
     const auto seq_kv16 = [&](std::uint32_t sg) -> std::uint16_t* { return grp != nullptr ? m.group[sg].kv16.p : m.kv16.p; };
+    const auto seq_kv16_held = [&](std::uint32_t sg) -> ds41::Kv16Mirror& { return grp != nullptr ? m.group[sg].kv16_held : m.kv16_held; };
+    const bool kv16_reuse = prefill_kv16_reuse();
+    const bool index_segments_on = prefill_index_segments();
     // group pass: this rank's dense route of (layer, site) (PrefillGroupPlan::dense); solo: none (the selectors decide)
     const auto grp_route = [&](std::uint32_t layer, std::uint32_t site) {
         return grp != nullptr ? grp->dense.at(std::size_t{layer} * ds41::kDenseSites + site) : prefill_plan::DenseRoute::none;
@@ -3606,6 +3646,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     ds41::enqueue_f16_rows(v, st);
                 };
                 if (r.owns_kv) {
+                    // this step writes the layer's compressed entries (its compressor, the peer's final entries): a mirror
+                    // of them is stale from here
+                    for (std::uint32_t sg = 0; sg < nseg; ++sg) seq_kv16_held(sg).source_written(s.layer);
                     f16(p + "attn_compressor_kv.weight", m.x.p, H, D, m.ckv.p, L0.x0);
                     if (r.ratio == 2U) f16(p + "attn_compressor_gate.weight", m.x.p, H, D, m.cscore.p, L0.x0);
                 }
@@ -3883,10 +3926,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (r.owns_kv) compress(Lof(w.seg), (mine ? m.ckv.p : m.peer_ckv.p) + at, (mine ? m.cscore.p : m.peer_cscore.p) + at, w.row0, w.rows);
                 }
                 if (m.flash_attn_at(layer) && r.ratio != 0U) {   // the layer's compressed entries so far, as BF16 (per member: its own cache)
+                    // once per (KV source, entries): the layers that read one source share its mirror (the source's
+                    // step above invalidated it before writing; STRIX_DS41_PREFILL_KV16_REUSE=0: every layer converts)
                     const std::uint32_t src_ratio = m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         const std::uint32_t entries = (grp != nullptr ? grp->seg_rows[sg] : P0 + T) / src_ratio;  // include restored entries
-                        if (entries != 0U)
+                        if (entries != 0U && seq_kv16_held(sg).claim(r.kv_source, entries, kv16_reuse))
                             attn::hip::enqueue_attention_flash_mirror({seq_attn(sg)[static_cast<std::size_t>(r.kv_source)].kv_cache.p, seq_kv16(sg), nullptr,
                                                                        entries, 0U, false}, st);
                     }
@@ -3934,70 +3979,138 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     drain_windows(1U);
                     check(hipEventRecord(m.chunk_ready, st), "chunk ready");
                     for (auto& ln : m.lanes) check(hipStreamWaitEvent(ln.stream, m.chunk_ready, 0), "lane wait");
-                    // STRIX_DS41_PREFILL_O_A8_FUSED (default on, =0 off): the exact attention combine writes o's A8 codes,
-                    // deltas and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass
+                    // STRIX_DS41_PREFILL_O_A8_FUSED (default on, =0 off): the attention combine writes o's A8 codes, deltas
+                    // and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass.
+                    // The exact attention and the flash attention (ds41-attn-bf16flash-v1: the same combine code over its
+                    // one-slot partial, attention_flash_combine_kernel) take it; the f16wmma and BF16 hi/lo forms keep the
+                    // separate pass (their combines are not qualified against it here).
                     const bool fast_o_a = m.options.fp16_fast && m.fp16_at(8U, layer, n);
-                    const bool o_a8_fused = !fast_o_a && !m.bf16_at(layer) && !m.fast_attn_at(layer) && prefill_o_a8_fused();
+                    const bool o_a8_combine = !m.bf16_at(layer) && (!m.fast_attn_at(layer) || m.flash_attn_at(layer));
+                    const bool o_a8_fused = !fast_o_a && o_a8_combine && prefill_o_a8_fused();
                     // ds41-attn-bf16flash-v1: the chunk's flash calls, one per run of windows (ds41_flash_runs.hpp)
                     std::vector<ds41::flash_runs::Run> flash_runs;
                     std::vector<attn::hip::AttentionView> flash_views;
                     // this rank's windows of the chunk in local order (a chunk starts at a window; a group pass has one chunk): the
                     // window's rows, its window number in the run (candidate slot), and the member whose state it uses
-                    for (std::size_t jw = grp != nullptr ? 0U : r0 / W; jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; ++jw) {
+                    const std::size_t jw0 = grp != nullptr ? 0U : r0 / W;
+                    const auto in_chunk = [&](std::size_t jw) { return jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; };
+                    // The indexer views of chunk window jw (scratch: lane jw % lanes) and what its step launches.
+                    static const bool tensor_index = strix::env_flag_default_off("STRIX_DS41_HIP_INDEX_BF16");
+                    const bool tensor_scores = tensor_index && m.fast_attn_at(layer) && !r.candidate_user;
+                    const auto index_views = [&](std::size_t jw, attn::hip::IndexView& iv, attn::hip::SelectView& sv) {
                         const auto& win = wins[mine_wins[jw]];
-                        const std::uint32_t w0 = win.lrow0, Rw = win.rows, wi = mine_wins[jw];
+                        const std::uint32_t w0 = win.lrow0, Rw = win.rows;
+                        // the window's candidate slot: its number among this rank's windows (the source layer and the
+                        // user layers of a run walk the same windows, so they meet in the same slot)
+                        if (jw >= m.cand_slots) throw std::logic_error("deepseek41 prefill: a rank's windows exceed the candidate slots");
                         auto& L = Lof(win.seg);
+                        const std::uint32_t ibase = grp != nullptr ? seg_lbase[win.seg][me] : 0U;
+                        auto& ln = m.lanes[jw % m.lanes.size()];
+                        const std::uint64_t* pos = m.lpos64.p + w0;
+                        const std::uint32_t ratio = m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
+                        const std::uint32_t count = (win.pos0 + Rw) / ratio;  // the last row's (pos + 1) / ratio
+                        iv.rows = Rw;
+                        iv.ratio = ratio;
+                        iv.max_count = count;
+                        iv.q = m.iq.p + std::size_t{w0} * attn::kIdxHeads * attn::kIdxDim;
+                        iv.w = m.iw.p + std::size_t{w0} * attn::kIdxHeads;
+                        iv.rope = lrope_rows + w0;
+                        iv.pos = pos;
+                        iv.idx_cache = seq_attn(win.seg)[static_cast<std::size_t>(r.kv_source)].idx_cache.p;
+                        iv.scores = ln.index_scores.p;
+                        iv.qprep = ln.index_qprep.p;
+                        sv.rows = Rw;
+                        sv.ratio = ratio;
+                        sv.max_count = count;
+                        sv.topk = attn::kTopK;
+                        sv.cand_blocks = attn::kCandBlocks;
+                        sv.block_size = attn::kCandBlockSize;
+                        sv.pool = r.candidate_source ? attn::Pool::candidate_source
+                                  : r.candidate_user ? attn::Pool::candidate_user : attn::Pool::plain;
+                        sv.pos = pos;
+                        sv.scores = ln.index_scores.p;
+                        sv.candidates = m.candidates.p + jw * m.cand_window_words;
+                        sv.keys = ln.select_keys.p;
+                        sv.idx = L.idx.p + std::size_t{w0 - ibase} * attn::kTopK;
+                        sv.idx_count = L.idx_count.p + (w0 - ibase);
+                        if (count == 0U) return ds41::index_segments::Kind::empty;
+                        const auto kind = ds41::index_segments::kind_of(count, attn::kTopK, attn::hip::index_direct());
+                        if (kind == ds41::index_segments::Kind::scored) {
+                            if (sv.pool == attn::Pool::candidate_user && count > attn::kCandBlocks * attn::kCandBlockSize && attn::hip::index_candidate_filter()) {
+                                iv.candidates = sv.candidates;
+                                iv.block_size = sv.block_size;
+                                sv.compact = true;
+                            }
+                            iv.tensor_scores = tensor_scores;
+                        }
+                        return kind;
+                    };
+                    // STRIX_DS41_PREFILL_INDEX_SEGMENTS=1 (opt-in; ds41_index_segments.hpp): the chunk's windows in groups
+                    // of up to four with different lane scratches, one segment launch per kernel and group instead of one
+                    // per window. The groups run in window order on the first lane's stream (two groups share scratch)
+                    // and the other lanes wait for the last one before their attention reads the index lists. The views
+                    // and kernel bodies are those of the per-window calls: the same index lists. Not for a layer with
+                    // the BF16 tensor scores (the segment launcher has the scalar scores kernel only).
+                    const bool seg_index = r.owns_index &&
+                        ds41::index_segments::admitted(index_segments_on, static_cast<std::uint32_t>(m.lanes.size()), tensor_scores);
+                    if (seg_index) {
+                        using ds41::index_segments::Kind;
+                        const auto lane_count = static_cast<std::uint32_t>(m.lanes.size());
+                        hipStream_t is = m.lanes[0].stream;
+                        std::array<attn::hip::IndexView, ds41::index_segments::kMaxGroupWindows> ivs;
+                        std::array<attn::hip::SelectView, ds41::index_segments::kMaxGroupWindows> svs, dvs;
+                        std::size_t nv = 0, nd = 0, jend = jw0;
+                        while (in_chunk(jend)) ++jend;
+                        for (std::size_t jw = jw0; jw < jend; ++jw) {
+                            attn::hip::IndexView iv{};
+                            attn::hip::SelectView sv{};
+                            switch (index_views(jw, iv, sv)) {
+                            case Kind::empty:
+                                check(hipMemsetAsync(sv.idx_count, 0, std::size_t{sv.rows} * 4U, is), "empty top-k");
+                                break;
+                            case Kind::direct:
+                                dvs[nd++] = sv;
+                                break;
+                            case Kind::scored:
+                                ivs[nv] = iv;
+                                svs[nv++] = sv;
+                                break;
+                            }
+                            if (!ds41::index_segments::closes_group(jw, jw0, jend, lane_count)) continue;
+                            if (nd != 0U) attn::hip::enqueue_select_direct_segments(std::span(dvs.data(), nd), is);
+                            if (nv != 0U) {
+                                attn::hip::enqueue_index_scores_segments(std::span(ivs.data(), nv), is);
+                                attn::hip::enqueue_select_segments(std::span(svs.data(), nv), is);
+                            }
+                            nv = nd = 0;
+                        }
+                        check(hipEventRecord(m.index_ready, is), "index ready");
+                        for (std::size_t k = 1; k < m.lanes.size(); ++k)
+                            check(hipStreamWaitEvent(m.lanes[k].stream, m.index_ready, 0), "lane index wait");
+                    }
+                    for (std::size_t jw = jw0; in_chunk(jw); ++jw) {
+                        const auto& win = wins[mine_wins[jw]];
+                        const std::uint32_t w0 = win.lrow0, Rw = win.rows;
                         // the member's idx / idx_count rows are numbered from its first local row (solo: the run's)
                         const std::uint32_t ibase = grp != nullptr ? seg_lbase[win.seg][me] : 0U;
                         auto& ln = m.lanes[jw % m.lanes.size()];
                         hipStream_t ls = ln.stream;
                         const std::uint64_t* pos = m.lpos64.p + w0;
                         const attn::RopeRow* rope = lrope_rows + w0;
-                        if (r.owns_index) {
-                            const std::uint32_t ratio = m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
-                            const std::uint32_t count = (win.pos0 + Rw) / ratio;  // the last row's (pos + 1) / ratio
-                            if (count == 0U) {
-                                check(hipMemsetAsync(L.idx_count.p + (w0 - ibase), 0, std::size_t{Rw} * 4U, ls), "empty top-k");
-                            } else {
-                                attn::hip::IndexView iv{};
-                                iv.rows = Rw;
-                                iv.ratio = ratio;
-                                iv.max_count = count;
-                                iv.q = m.iq.p + std::size_t{w0} * attn::kIdxHeads * attn::kIdxDim;
-                                iv.w = m.iw.p + std::size_t{w0} * attn::kIdxHeads;
-                                iv.rope = rope;
-                                iv.pos = pos;
-                                iv.idx_cache = seq_attn(win.seg)[static_cast<std::size_t>(r.kv_source)].idx_cache.p;
-                                iv.scores = ln.index_scores.p;
-                                iv.qprep = ln.index_qprep.p;
-                                attn::hip::SelectView sv{};
-                                sv.rows = Rw;
-                                sv.ratio = ratio;
-                                sv.max_count = count;
-                                sv.topk = attn::kTopK;
-                                sv.cand_blocks = attn::kCandBlocks;
-                                sv.block_size = attn::kCandBlockSize;
-                                sv.pool = r.candidate_source ? attn::Pool::candidate_source
-                                          : r.candidate_user ? attn::Pool::candidate_user : attn::Pool::plain;
-                                sv.pos = pos;
-                                sv.scores = ln.index_scores.p;
-                                sv.candidates = m.candidates.p + std::size_t{wi} * m.cand_window_bytes;
-                                sv.keys = ln.select_keys.p;
-                                sv.idx = L.idx.p + std::size_t{w0 - ibase} * attn::kTopK;
-                                sv.idx_count = L.idx_count.p + (w0 - ibase);
-                                if (count <= attn::kTopK && attn::hip::index_direct()) {  // every position selected
-                                    attn::hip::enqueue_select_direct(sv, ls);
-                                } else {
-                                    if (sv.pool == attn::Pool::candidate_user && count > attn::kCandBlocks * attn::kCandBlockSize && attn::hip::index_candidate_filter()) {
-                                        iv.candidates = sv.candidates;
-                                        iv.block_size = sv.block_size;
-                                        sv.compact = true;
-                                    }
-                                    static const bool tensor_index = strix::env_flag_default_off("STRIX_DS41_HIP_INDEX_BF16");
-                                    iv.tensor_scores = tensor_index && m.fast_attn_at(layer) && !r.candidate_user;
-                                    attn::hip::enqueue_index_scores(iv, ls);
-                                    attn::hip::enqueue_select(sv, ls);
-                                }
+                        if (r.owns_index && !seg_index) {  // the window's indexer on its lane
+                            attn::hip::IndexView iv{};
+                            attn::hip::SelectView sv{};
+                            switch (index_views(jw, iv, sv)) {
+                            case ds41::index_segments::Kind::empty:
+                                check(hipMemsetAsync(sv.idx_count, 0, std::size_t{sv.rows} * 4U, ls), "empty top-k");
+                                break;
+                            case ds41::index_segments::Kind::direct:  // every position selected
+                                attn::hip::enqueue_select_direct(sv, ls);
+                                break;
+                            case ds41::index_segments::Kind::scored:
+                                attn::hip::enqueue_index_scores(iv, ls);
+                                attn::hip::enqueue_select(sv, ls);
+                                break;
                             }
                         }
                         attn::hip::AttentionView v{};
@@ -5000,6 +5113,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
         const auto& S = s.layers[l];
         check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
         if (r.owns_kv) {
+            m.kv16_held.source_written(static_cast<std::int32_t>(l));
             L.kv_cache.zero(st);
             L.idx_cache.zero(st);
             check(hipMemcpyAsync(L.kv_cache.p, S.kv.data(), S.kv.size(), hipMemcpyHostToDevice, st), "import kv");
@@ -5169,7 +5283,7 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.rows = std::min(o.chunk_rows, o.max_rows != 0U ? o.max_rows : o.max_positions);
     cap.member_rows = group_rows();
     cap.window_rows = o.window_rows;
-    if (m.cand_window_bytes != 0U) cap.windows = m.candidates.n / m.cand_window_bytes;
+    if (m.cand_window_words != 0U) cap.windows = m.cand_slots;
     cap.local_rows = m.streams[0].n / (std::size_t{m.model.config.hc_mult} * m.model.config.hidden_size);
     cap.split_class_mask = 1U;
     cap.rejected_class_mask = kSoloRouteClass;  // the dense route class of every member is represented (bit 2 of #591 retired)
@@ -5254,7 +5368,7 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
     }
     // one chunk of rows (the attention chunk loop, the MoE chunk and the row buffers hold the whole group), and a candidate slot per window
     if (total > std::min(o.chunk_rows, max_rows)) throw std::invalid_argument("deepseek41 prefill: the group's rows exceed chunk_rows / max_rows");
-    if (m.cand_window_bytes != 0U && std::size_t{windows} * m.cand_window_bytes > m.candidates.n)
+    if (m.cand_window_words != 0U && windows > m.cand_slots)  // a rank never has more local windows than the group has windows
         throw std::invalid_argument("deepseek41 prefill: the group's windows exceed the candidate slots");
     plan.split = (cls & 1U) != 0U;
     plan.joint = (cls & 2U) != 0U;

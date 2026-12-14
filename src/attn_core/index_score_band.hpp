@@ -65,6 +65,15 @@ STRIX_INDEX_BAND_HD constexpr float f16_dot_error(float qn, float kn) {  // qn =
     const float eq = kF16RoundRel * qn + kF16RoundAbs, ek = kF16RoundRel * kn + kF16RoundAbs;
     return eq * kn + (qn + eq) * ek + kF16AccumRel * (qn + eq) * (kn + ek);
 }
+// Streaming top-k that rescores only the band of each window: the retained candidates above the band keep their
+// approximate scores, whose errors are bounded by the key norms of the windows that scored them. The band theorem
+// above needs ONE delta valid for every candidate of a window, so the key-norm bound of window w is the running
+// maximum over windows 0 .. w (deltas grow with the bound): it may be reset only when the window has no retained
+// candidates or every retained value is exact (the rescore-above-threshold rule). A per-window bound applied to
+// retained approximate scores of a larger-norm window can keep a candidate whose exact score is below the cut-off.
+STRIX_INDEX_BAND_HD constexpr bool streaming_bound_resets(unsigned retained, bool retained_exact) {
+    return retained == 0 || retained_exact;
+}
 
 #if defined(__HIPCC__)
 // Work-group reduction of one value per thread (blockDim.x a multiple of 32, one slot per wave): wave shuffles, then one

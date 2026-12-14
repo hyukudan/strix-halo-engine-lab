@@ -22,8 +22,11 @@ void kda_prefill(const dev::KdaDev& k, const float* qkv, const float* f, const f
 void set_kda_profile(hipEvent_t* ev5);
 // Explicit KDA scan version for bitwise gates and paired timing (same bits): 1 = v1 (shuffle tree), 3 = v3 (quad-DPP
 // tree), 5 = v5 (v3 with the batch fill off the serial path), 6 = v6 (v5 with the prep kernel fused into the batch fill;
-// scratch and beta are not written); 0 = the default (v5; STRIX_GLM_PF_KDA_SCAN=6 / 3 / 1).
+// scratch and beta are not written); 0 = the default (v6; STRIX_GLM_PF_KDA_SCAN=5 / 3 / 1 select the others).
 void set_kda_scan_version(unsigned v);
+// The scan version the next kda_prefill call runs (the explicit selector, else STRIX_GLM_PF_KDA_SCAN). The prefill
+// path sizes its prep scratch from it (glm_pf_kda_scratch.hpp); with v6 it passes no scratch / beta.
+unsigned kda_scan_active_version();
 
 // ---- DSA indexer + MLA. The slot holds positions [0, t0) on entry.
 // Cache writes for rows t0 .. t0 + C - 1 (latent [C][512] normed, key / gate [C][128] = the R1 wk / gate outputs of
@@ -42,9 +45,11 @@ void indexer_select_rows(const dev::DsaSlot& slot, unsigned t0, const float* qI,
                          unsigned kpool_cap, std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s);
 // Capacity-independent workspace: keys [C][kIndexerKeyStride]. Same canonical
 // list, with stable top-512 carried across fixed pool windows; no submit allocation.
+// merge_v: cross-window merge schedule, 1 or 2 (same lists); 0 = STRIX_GLM_PF_MERGE (default 1).
 void indexer_select_rows_bounded(const dev::DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,
                                  std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s, unsigned score_v = 0,
-                                 const std::function<const float*(unsigned, unsigned)>& pool_window = {});
+                                 const std::function<const float*(unsigned, unsigned)>& pool_window = {},
+                                 unsigned merge_v = 0);
 // Explicit versions for bitwise gates and paired timing: scores 1/2/3 (same keys), select 1/2 (same lists). The default
 // entry point runs scores 3 + select 2; STRIX_GLM_PF_IDX=2 / STRIX_GLM_PF_SELECT=1 restore the previous ones.
 void indexer_select_rows_versions(const dev::DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,

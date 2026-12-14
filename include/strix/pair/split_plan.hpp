@@ -109,6 +109,17 @@ enum class Form : std::uint8_t { single, layers, tensor };
     return best;
 }
 
+// Live-in state a layer cut carries besides the residual rows: the per-row output of layer `producer` that the layers
+// up to `last_reader` read (a compressed K/V entry, a selection, a candidate row), so every cut K (first layer of the
+// later stage) with producer < K <= last_reader sends it with the rows of the pass.
+struct SeamState {
+    std::uint32_t producer = 0, last_reader = 0;
+    double bytes_per_row = 0.0;          // per row of the pass
+    double bytes_per_context_row = 0.0;  // per row of the pass and per row already in the sequence (state that grows)
+    double fixed_bytes = 0.0;            // per pass (the section's framing)
+    [[nodiscard]] constexpr bool crosses(std::uint32_t cut) const noexcept { return producer < cut && cut <= last_reader; }
+};
+
 struct Costs {
     std::vector<double> rates;         // read rate per rank, bytes/ms (measured); rank order = line order
     tp::TripCost link;                 // one exchange: latency + bytes / rate (measured on the pair transport)
@@ -119,6 +130,21 @@ struct Costs {
     std::vector<tp::TripCost> hops{};  // layers form: the link of line boundary i (rank i -> i + 1); empty: `link` for all
     std::uint32_t join_rounds = 0;     // tensor form: exchanges in series per join; 0: every pair of the mesh in turn
     bool join_relay = false;           // tensor form: shares reach far ranks through neighbours, round k carries k shares
+    // Layers forms, a cut that carries more than rows x hop_bytes_per_row (all empty / 0: that product, as before).
+    double hop_fixed_bytes = 0.0;      // per pass and cut (message framing)
+    double context_rows = 0.0;         // rows already in the sequence (SeamState::bytes_per_context_row)
+    std::vector<SeamState> seam_state{};
+    [[nodiscard]] bool cut_aware() const noexcept { return hop_fixed_bytes != 0.0 || !seam_state.empty(); }
+    // Bytes of one pass of `rows` rows over the cut before layer `cut`.
+    [[nodiscard]] double hop_bytes(std::uint32_t cut, std::uint32_t rows) const noexcept {
+        const double r = static_cast<double>(rows);
+        double bytes = hop_bytes_per_row * r;
+        if (!cut_aware()) return bytes;
+        bytes += hop_fixed_bytes;
+        for (const auto& s : seam_state)
+            if (s.crosses(cut)) bytes += (s.bytes_per_row + s.bytes_per_context_row * context_rows) * r + s.fixed_bytes;
+        return bytes;
+    }
 };
 
 struct Estimate {
@@ -147,6 +173,10 @@ inline void check(std::span<const Stage> stages, const Costs& c) {
     if (c.rates.empty()) throw std::invalid_argument("split: no rank");
     for (const double r : c.rates)
         if (!std::isfinite(r) || r <= 0.0) throw std::invalid_argument("split: every rank rate must be finite and > 0");
+    if (!(c.hop_fixed_bytes >= 0.0) || !(c.context_rows >= 0.0)) throw std::invalid_argument("split: negative seam cost");
+    for (const auto& s : c.seam_state)
+        if (s.last_reader < s.producer || !(s.bytes_per_row >= 0.0) || !(s.bytes_per_context_row >= 0.0) || !(s.fixed_bytes >= 0.0))
+            throw std::invalid_argument("split: a seam state needs producer <= last_reader and nonnegative bytes");
     for (std::size_t i = 0; i < stages.size(); ++i) {
         const auto& s = stages[i];
         if (s.axis != Axis::replicated && s.units == 0U) throw std::invalid_argument("split: a divided stage needs units");
@@ -332,7 +362,7 @@ struct Calibration {
                                               c.rates[s.layer < cut ? 0U : 1U]);
             (s.layer < cut ? a : b) += t;
         }
-        const double hop = c.link.ms(c.hop_bytes_per_row * static_cast<double>(p.rows));
+        const double hop = c.link.ms(c.hop_bytes(cut, p.rows));
         const double w = static_cast<double>(std::max(p.windows, 1U));
         const double ms = a + b + (w - 1.0) * std::max(a, b) + w * hop;
         if (std::max(a, b) < best) {
@@ -402,10 +432,9 @@ struct Calibration {
     const double w = static_cast<double>(std::max(p.windows, 1U));
     double sum = t[0], slowest = t[0];
     for (std::uint32_t s = 1; s < ranks; ++s) { sum += t[s]; slowest = std::max(slowest, t[s]); }
-    const double hop_bytes = c.hop_bytes_per_row * static_cast<double>(p.rows);
     double hop_sum = 0.0, hop_max = 0.0;
     for (std::uint32_t b = 0; b + 1U < ranks; ++b) {
-        const double hop = (c.hops.empty() ? c.link : c.hops[b]).ms(hop_bytes);
+        const double hop = (c.hops.empty() ? c.link : c.hops[b]).ms(c.hop_bytes(e.cuts[b], p.rows));
         hop_sum += hop;
         hop_max = std::max(hop_max, hop);
     }
@@ -468,11 +497,21 @@ struct Group {
         e.compute_ms = sum * w;
         e.link_ms = link * w;
     } else {
-        const double hop = c.link.ms(c.hop_bytes_per_row * static_cast<double>(p.rows));
-        const double seams = static_cast<double>(groups.size() - 1U);
         e.cut = e.cuts.front();
         e.compute_ms = sum + (w - 1.0) * slow_compute;
-        e.link_ms = link + (w - 1.0) * slow_link + w * hop + (seams - 1.0) * hop;
+        if (!c.cut_aware()) {
+            const double hop = c.link.ms(c.hop_bytes_per_row * static_cast<double>(p.rows));
+            const double seams = static_cast<double>(groups.size() - 1U);
+            e.link_ms = link + (w - 1.0) * slow_link + w * hop + (seams - 1.0) * hop;
+        } else {  // every seam once, then the slowest seam for each further window (the same sum when the hops are equal)
+            double hop_sum = 0.0, hop_max = 0.0;
+            for (const auto cut : e.cuts) {
+                const double hop = c.link.ms(c.hop_bytes(cut, p.rows));
+                hop_sum += hop;
+                hop_max = std::max(hop_max, hop);
+            }
+            e.link_ms = link + (w - 1.0) * slow_link + hop_sum + (w - 1.0) * hop_max;
+        }
         e.trips += static_cast<std::uint32_t>(groups.size() - 1U);
     }
     e.ms = e.compute_ms + e.link_ms;

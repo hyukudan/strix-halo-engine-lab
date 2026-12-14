@@ -241,12 +241,16 @@ struct CallCtx {
 class AttnPath {
 public:
     struct PairGraphShape {
-        std::uint64_t generation;
+        std::uint64_t generation;  // launch epoch
+        std::uint64_t scratch;     // graph_generation() of the seam's device scratch the recorded launches address
         unsigned index_route, index_tiles;
         bool query, staged;
         bool operator==(const PairGraphShape&) const = default;
     };
     virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+    // Generation of the seam's device scratch addressed by recorded launches: it changes (before the old scratch is freed) whenever
+    // such an address changes, so every graph key that carries it, enclosing graphs included, stops matching. Monotone.
+    virtual std::uint64_t graph_generation() const noexcept { return 0U; }
 
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;
@@ -274,8 +278,9 @@ public:
         return 0;
     }
     virtual void warm(const MoeLayerWeights& w) { (void)w; }
-    // True when forward() honours CallCtx::publish (the partial is published by the seam's last kernel).
-    virtual bool publishes() const { return false; }
+    // True when forward() of these weights honours CallCtx::publish (the partial is published by the seam's last
+    // kernel). Asked per layer: a wrapping seam may publish on some layers and not on others.
+    virtual bool publishes(const MoeLayerWeights&) const { return false; }
     // True when forward() of these weights honours CallCtx::split_cols (the down projection as two column-half launches).
     virtual bool publishes_split(const MoeLayerWeights&) const { return false; }
 };
@@ -426,6 +431,12 @@ struct Options {
     std::uint32_t decode_wire_format = 0;
     std::string decode_wire_identity;
     bool pair_run_ahead = false;
+    // The tier admits the FAST sharded KV layout (rank_defaults::Effective::kv_shard_fast: --profile fast or turbo,
+    // baseline off). false: STRIX_GLM_KV_SHARD=1 is refused and `auto` admits only the replicated layouts.
+    bool kv_shard_fast = false;
+    // Qualification of the BF16 prefill wire as the resolver derived it (rank_defaults::Effective::
+    // wire_bf16_qualification); printed by the sequence-parallel exchange when it runs the wire.
+    std::string prefill_wire_qualification = "unresolved";
     bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).
@@ -519,6 +530,9 @@ public:
     [[nodiscard]] bool decode_xfer_enabled() const;
     [[nodiscard]] bool model_fast_i4() const;  // STRIX_GLM_MODEL_FORMAT=fast_i4 (lossy glm-fast-i4 identity)
     [[nodiscard]] bool kv_shard_enabled() const;
+    // The hybrid head outcome both ranks agreed on at load (role, arithmetic, pack content digest, routed tag), or
+    // "hybrid-head declined-incumbent ..." when the pair kept the trellis head; empty when STRIX_HYBRID_ROT_LUT_PACK is off.
+    [[nodiscard]] const std::string& hybrid_identity() const;
     [[nodiscard]] unsigned prefill_pipeline() const;
     void set_prefill(std::shared_ptr<PrefillPath> p);
     // Bytes the installed MoE seam would still allocate lazily (sum of warm_bytes over the loaded MoE layers); 0 after

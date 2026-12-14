@@ -34,7 +34,7 @@ void test_common_default_rows() {
     static_assert(std::is_same_v<rd::EnvItem, profile::DefaultItem>);
     const Env absent;
     const auto empty = lookup(absent);
-    CHECK(rd::env_items().size() == 48);  // one item per environment selector (+ STRIX_SPEC_ARBITER)
+    CHECK(rd::env_items().size() == 49);  // one item per environment selector (+ STRIX_SPEC_ARBITER)
     const auto normal = rd::resolve(rd::scan({}), empty);
     const auto baseline_config = rd::resolve(rd::scan({"--baseline"}), empty);
     {
@@ -179,7 +179,7 @@ void test_glm_product_profiles() {
         // Besides the profile receipt, the inspection lines differ from the plain run only in the wire line.
         const std::string off_line = "effective prefill-wire=fp32 (default)\n";
         const std::string on_line =
-            "effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (profile)\n";
+            "effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (profile)\n";
         auto expected = rd::print(plain);
         const auto at = expected.find(off_line);
         CHECK(at != std::string::npos);
@@ -587,6 +587,7 @@ void test_kv_shard_draft() {
     request.mtp = false;
     request.mtp_spec = false;
     request.prefill = "gemv";
+    request.product.profile = profile::Name::fast;  // the sharded layout is a FAST identity (test_kv_shard_tier_matrix)
     const Env absent, off{{"STRIX_GLM_KV_SHARD", "0"}}, on{{"STRIX_GLM_KV_SHARD", "1"}};
     const auto original = rd::resolve(request, lookup(absent));
     const auto disabled = rd::resolve(request, lookup(off));
@@ -620,12 +621,55 @@ void test_kv_shard_draft() {
     CHECK(rejected);
 }
 
+// G06: STRIX_GLM_KV_SHARD x tier. The sharded layout is a FAST identity, so only FAST and TURBO (baseline off) admit
+// it: an explicit 1 is refused under EXACT and QUALITY, and auto there keeps the replicated layouts only. 0 is the
+// unchanged replicated run at every tier.
+void test_kv_shard_tier_matrix() {
+    struct Tier {
+        const char* word;
+        bool fast;
+    };
+    for (const Tier tier : {Tier{nullptr, false}, Tier{"exact", false}, Tier{"quality", false}, Tier{"fast", true},
+                            Tier{"turbo", true}}) {
+        for (const bool baseline : {false, true}) {
+            std::vector<std::string> args{"--decode", "1", "--mtp", "0", "--mtp-spec", "0", "--prefill", "gemv"};
+            if (tier.word != nullptr) args.insert(args.end(), {"--profile", tier.word});
+            if (baseline) args.emplace_back("--baseline");
+            const bool admits = tier.fast && !baseline;
+            for (const char* value : {"0", "1", "auto"}) {
+                const Env env{{"STRIX_GLM_KV_SHARD", value}};
+                const std::string_view v = value;
+                bool refused = false;
+                rd::Effective e;
+                try { e = rd::resolve(rd::scan(args), lookup(env)); }
+                catch (const std::invalid_argument& error) {
+                    refused = true;
+                    CHECK(std::string(error.what()).find(strix::glm::kvshard::numerical_identity) != std::string::npos);
+                }
+                CHECK(refused == (v == "1" && !admits));
+                if (refused) continue;
+                CHECK(e.kv_shard_fast == admits);
+                CHECK(e.kv_shard == (v == "1"));
+                CHECK(e.kv_shard_auto == (v == "auto"));
+                const auto text = rd::print(e);
+                if (v == "auto") {
+                    CHECK((text.find("replicated layouts only") != std::string::npos) == !admits);
+                    CHECK((text.find("pending calibrated load") != std::string::npos) == admits);
+                }
+                if (v == "0") CHECK(text.find("effective kv-shard") == std::string::npos);
+                CHECK((text.find(std::string("effective kv-shard=") + strix::glm::kvshard::numerical_identity) !=
+                       std::string::npos) == (v == "1"));
+            }
+        }
+    }
+}
+
 void test_kv_shard_speed_contract() {
     namespace k = strix::glm::kvshard;
     namespace mem = strix::glm::engine::mem;
     static_assert(k::prepare_bytes(0) == 65592);
-    static_assert(k::prepare_bytes(8192 / 4) == 73784);
-    CHECK(k::decode_capacity(65536) == 131128); // larger than eight TP rows
+    static_assert(k::prepare_bytes(8192 / 4) == 69688);  // wire v2: ceil(2048 / 2) owned key words (v1 73784)
+    CHECK(k::decode_capacity(65536) == 98360); // wire v2 owned keys (v1 131128)
     static_assert(k::partial_bytes == 65848);
     CHECK(k::decode_capacity(0) >= k::partial_bytes);
     const auto header = k::decode_header(9, 4, 65535, false, 16384);
@@ -653,6 +697,7 @@ void test_kv_shard_speed_contract() {
 
     rd::Request r;
     r.decode = true; r.mtp = false; r.mtp_spec = false; r.prefill = "gemv";
+    r.product.profile = profile::Name::fast;
     const Env automatic{{"STRIX_GLM_KV_SHARD", "auto"}};
     const auto e = rd::resolve(r, lookup(automatic));
     CHECK(e.kv_shard_auto && !e.kv_shard);
@@ -688,6 +733,60 @@ void test_weight_only_requests() {
     CHECK(!rd::resolve(rd::scan({}), lookup(empty)).product);
 }
 
+// G10: the BF16 wire rides on the sequence-parallel exchange only, so the resolver, the pf-seqpar receipt and the engine
+// share one eligibility rule (prefill_seqpar_decline). KV_SHARD=auto, max_rows 1 and an external exchange never install
+// that exchange: an explicit 1 is refused before load and the tier default declines with the actual route reason,
+// instead of advertising BF16 in the receipt while SeqparExchange never runs.
+void test_prefill_wire_seqpar_route() {
+    struct Case {
+        std::vector<std::string> args;
+        Env env;
+        const char* reason;
+    };
+    const std::vector<Case> cases{
+        {{"--decode", "1", "--mtp", "0", "--mtp-spec", "0", "--prefill", "gemv"}, {{"STRIX_GLM_KV_SHARD", "auto"}}, "kv-shard policy"},
+        {{"--prefill", "gemv", "--max-rows", "1"}, {}, "max_rows < 2"},
+        {{"--prefill", "gemv", "--xch", "xfer"}, {}, "external exchange"},
+    };
+    for (const char* tier : {"fast", "turbo"}) {
+        for (const auto& c : cases) {
+            auto args = c.args;
+            args.insert(args.end(), {"--profile", tier});
+            // Tier default: declined to FP32, with the route's reason recorded.
+            const auto declined = rd::resolve(rd::scan(args), lookup(c.env));
+            CHECK(!declined.wire_bf16_on && !declined.wire_bf16_profile && declined.wire_bf16_qualification == "none");
+            CHECK(declined.product && declined.product->find("pf_wire_bf16")->value == "0");
+            const auto text = rd::print(declined);
+            CHECK(text.find("effective prefill-wire=fp32 (route-declined)") != std::string::npos);
+            CHECK(text.find(std::string("effective pf-seqpar=declined (requested auto; ") + c.reason + ")") != std::string::npos);
+            bool recorded = false;
+            for (const auto& row : declined.product->declines())
+                recorded |= row.lever == "pf_wire_bf16" && row.reason.find(c.reason) != std::string::npos;
+            CHECK(recorded);
+            std::map<std::string, std::string> exported;
+            rd::apply_env(declined, [&](const char* key, const char* value) { exported[key] = value; });
+            CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));
+            // Explicit 1: refused before load, naming the reason.
+            auto env = c.env;
+            env["STRIX_GLM_PF_WIRE_BF16"] = "1";
+            bool refused = false;
+            try { (void)rd::resolve(rd::scan(args), lookup(env)); }
+            catch (const std::invalid_argument& error) {
+                refused = std::string(error.what()).find(c.reason) != std::string::npos;
+            }
+            CHECK(refused);
+        }
+    }
+    // The eligible route: the predicate and the receipt agree, and the qualification is derived from the pair table.
+    CHECK(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "auto") == nullptr);
+    CHECK(std::string_view(rd::prefill_seqpar_decline(2, "comm", false, "gemv", 8192, "0")).starts_with("disabled"));
+    CHECK(std::string_view(rd::prefill_seqpar_decline(1, "comm", false, "gemv", 8192, "auto")) == "requires TP2");
+    const auto on = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(Env{}));
+    CHECK(on.wire_bf16_on && on.wire_bf16_qualification == "fast-gate-v2-pass");
+    const auto exact = rd::resolve(rd::scan({"--profile", "exact", "--prefill", "gemv"}), lookup(Env{}));
+    CHECK(!exact.wire_bf16_on && exact.wire_bf16_qualification == "none");
+}
+
 void test_prefill_wire_admission() {
     const Env wire{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
     for (const auto& args : {std::vector<std::string>{"--profile", "exact"},
@@ -711,7 +810,7 @@ void test_prefill_wire_admission() {
         const auto on = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
         CHECK(on.wire_bf16_on && on.wire_bf16_profile && on.product);
         CHECK(on.product->find("pf_wire_bf16")->value == "1" && on.product->find("pf_wire_bf16")->status == Status::set);
-        CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (profile)") !=
+        CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (profile)") !=
               std::string::npos);
         // The tier's switch is what apply_env exports for the exchange.
         std::map<std::string, std::string> exported;
@@ -720,7 +819,7 @@ void test_prefill_wire_admission() {
         // An explicit 1 runs the same cell (same fingerprint); an explicit 0 restores the FP32 messages.
         const auto forced = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(wire));
         CHECK(forced.wire_bf16_on && !forced.wire_bf16_profile && forced.product->find("pf_wire_bf16")->value == "1");
-        CHECK(rd::print(forced).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (explicit)") !=
+        CHECK(rd::print(forced).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (explicit)") !=
               std::string::npos);
         CHECK(forced.product->fingerprint() == on.product->fingerprint());
         const auto incumbent = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(off));
@@ -771,7 +870,9 @@ void test_prefill_wire_admission() {
         exported.clear();
         rd::apply_env(other, [&](const char* key, const char* value) { exported[key] = value; });
         CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));
-        CHECK(rd::resolve(bound, lookup(wire)).wire_bf16_on);
+        const auto other_forced = rd::resolve(bound, lookup(wire));
+        CHECK(other_forced.wire_bf16_on && other_forced.wire_bf16_qualification == "unmeasured-device");
+        CHECK(rd::print(other_forced).find("qualification unmeasured-device") != std::string::npos);
         // Declined or switched off, the additive row leaves the pair fingerprint of the FP32 route.
         CHECK(reference.product->fingerprint() !=
               rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{})).product->fingerprint());
@@ -794,6 +895,8 @@ int main() {
     test_prefill_wire_admission();
     test_weight_only_requests();
     test_kv_shard_draft();
+    test_kv_shard_tier_matrix();
+    test_prefill_wire_seqpar_route();
     test_kv_shard_speed_contract();
     test_common_default_rows();
     test_glm_exports_and_precedence();

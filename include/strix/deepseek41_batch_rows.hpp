@@ -30,7 +30,19 @@
 #include <string_view>
 #include <vector>
 
+namespace strix {
+class TokenSampler;
+}
+
 namespace strix::deepseek41::batch_rows {
+
+// One row of the latest step whose token a sampler decides (BatchForward::sample_decode_rows): the row, the absolute
+// position of the decided token and the request's sampler on the deciding rank (null on the other rank).
+struct SampledRow {
+    std::uint32_t row = 0;
+    std::uint64_t position = 0;
+    TokenSampler* sampler = nullptr;
+};
 
 inline constexpr std::uint32_t segment_rows = 8;
 inline constexpr std::uint32_t qualified_rows = 16;

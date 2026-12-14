@@ -387,14 +387,53 @@ void auto_rows() {
     {
         std::map<std::string, std::string> env;
         const auto look = [&](const char* k) { const auto it = env.find(k); return it == env.end() ? std::string() : it->second; };
-        expect(sc::auto_wide_pieces(49152, look), "auto rows: the serve default is inside the envelope");
-        expect(!sc::auto_wide_pieces(131072, look), "auto rows: a larger context is outside");
+        expect(sc::auto_wide_pieces(look), "auto rows: the serve default is inside the envelope");
         for (const char* k : {"STRIX_DS41_PREFILL_WINDOW", "STRIX_DS41_PREFILL_SLABS", "STRIX_DS41_PREFILL_FP16_DENSE", "STRIX_DS41_PREFILL_BF16_ATTN", "STRIX_DS41_PREFILL_EXPERT_TP"}) {
             env = {{k, k == std::string("STRIX_DS41_PREFILL_WINDOW") ? "64" : "1"}};
-            expect(!sc::auto_wide_pieces(49152, look), std::string("auto rows: outside with ") + k);
+            expect(!sc::auto_wide_pieces(look), std::string("auto rows: outside with ") + k);
         }
         env = {{"STRIX_DS41_PREFILL_SLABS", "0"}};
-        expect(sc::auto_wide_pieces(49152, look), "auto rows: SLABS=0 stays inside");
+        expect(sc::auto_wide_pieces(look), "auto rows: SLABS=0 stays inside");
+    }
+    {   // the conversation context is a term of the budget, never a gate: 64K / 128K / 256K / 1M
+        namespace pb = strix::ds41::prefill_budget;
+        std::uint64_t before = 0;
+        for (const std::uint32_t ctx : {65536U, 131072U, 262144U, 1048576U}) {
+            const auto b16 = sc::prefill_piece_budget(16384U, ctx), b32 = sc::prefill_piece_budget(32768U, ctx);
+            expect(b16.total() == sc::prefill_piece_bytes(16384U, ctx), "budget: the estimate is the itemised sum");
+            expect(b16.caches == b32.caches && b16.lanes == b32.lanes, "budget: caches and lanes follow the context alone");
+            expect(b16.rows == sc::prefill_piece_budget(16384U, 65536U).rows, "budget: the row buffers follow the capacity alone");
+            expect(b32.candidates > b16.candidates && b16.context_scaled() > before, "budget: grows with the context and the capacity");
+            before = b16.context_scaled();
+            const std::size_t positions = pb::cache_positions(ctx, 8U);
+            expect(b16.caches == 5U * (positions / 2U) * 356U + 4U * 356U, "budget: three ratio-2 and one ratio-1 KV / index cache pair");
+            expect(b16.lanes == 4U * 8U * (positions + 1U) * 8U, "budget: four lanes of eight rows of scores and keys");
+            // the room that exactly holds a piece admits it, one byte less does not; the context never refuses by itself
+            sc::AutoPrefillRoom room;
+            room.wide_pieces = true;
+            room.margin = gib(3.0);
+            room.device_free = room.margin + b32.total();
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 32768U, "budget: a whole 32768-row prompt is admitted where its budget fits");
+            --room.device_free;
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U, "budget: one byte short keeps the normal 16384-row piece");
+            room.device_free = room.margin + b16.total();
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U && sc::auto_prefill_rows(ctx, room) == 16384U, "budget: the normal piece at its exact budget");
+            --room.device_free;
+            expect(sc::auto_prefill_rows(ctx, room) == 8192U, "budget: one byte short of the normal piece -> 8192");
+            room.wide_pieces = false;  // a prefill form outside the statement keeps the normal piece whatever the room
+            room.device_free = gib(200.0);
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U, "budget: unstated prefill forms keep the normal piece");
+            expect(sc::auto_piece_rows(32768U) == 16384U, "budget: the normal piece of a wider capacity stays 16384");
+            std::printf("prefill budget, context %7u: 16384 rows %.2f GiB, 32768 rows %.2f GiB (context-scaled %.0f / %.0f MiB: caches %.0f, lanes %.0f, candidates %.0f / %.0f)\n",
+                        ctx, static_cast<double>(b16.total()) / static_cast<double>(GiB), static_cast<double>(b32.total()) / static_cast<double>(GiB),
+                        static_cast<double>(b16.context_scaled()) / 1048576.0, static_cast<double>(b32.context_scaled()) / 1048576.0,
+                        static_cast<double>(b16.caches) / 1048576.0, static_cast<double>(b16.lanes) / 1048576.0,
+                        static_cast<double>(b16.candidates) / 1048576.0, static_cast<double>(b32.candidates) / 1048576.0);
+        }
+        // 1M positions: the context-scaled buffers are about 1.25 GiB at the normal piece (the byte table alone was 2.0 GiB)
+        const auto m = sc::prefill_piece_budget(16384U, 1048576U);
+        expect(m.context_scaled() > gib(1.2) && m.context_scaled() < gib(1.3), "budget: 1M context-scaled buffers");
+        expect(m.candidates < pb::legacy_candidate_bytes(16416U, 1048608U, 8U) / 15U, "budget: candidate bits of one rank's windows");
     }
     t = r;
     t.device_free = gib(20.0);
@@ -449,7 +488,67 @@ void paired_admission() {
     expect(PrefillAdmission::paired(1U, {}, wide, 32768U, normal).admitted == 0U, "zero peer capacity cannot be raised");
 }
 
+// STRIX_DS41_DSPARK_COOP as a launch executes it (sched::resolve_dspark_coop): only the native route with a drafter on
+// each rank drafts cooperatively; the cohort route drafts on the slot's owner rank and never advertises it.
+void dspark_coop() {
+    const auto native2 = sc::resolve_dspark_coop(nullptr, false, true, 2U);
+    expect(native2.requested && native2.effective && !native2.explicit_request && !native2.declined() &&
+           std::string(native2.reason).empty(), "native route, two drafters: cooperative by default");
+    const auto explicit2 = sc::resolve_dspark_coop("1", false, true, 2U);
+    expect(explicit2.effective && explicit2.explicit_request && !explicit2.declined(), "an explicit request the route executes");
+    const auto off = sc::resolve_dspark_coop("0", false, true, 2U);
+    expect(!off.requested && !off.effective && !off.declined() && std::string(off.reason) == "STRIX_DS41_DSPARK_COOP=0",
+           "the off switch is not a declined request");
+    for (const std::uint32_t ranks : {1U, 2U}) {
+        const auto cohort = sc::resolve_dspark_coop(nullptr, true, true, ranks);
+        expect(cohort.requested && !cohort.effective && !cohort.declined() &&
+               std::string(cohort.reason).find("owner rank") != std::string::npos,
+               "cohort route: the default is reported as not effective, with the reason");
+        const auto asked = sc::resolve_dspark_coop("1", true, true, ranks);
+        expect(!asked.effective && asked.declined(), "cohort route: an explicit request is declined, never advertised");
+        expect(!sc::resolve_dspark_coop("0", true, true, ranks).declined(), "cohort route: off stays off without a decline");
+    }
+    const auto one = sc::resolve_dspark_coop("1", false, true, 1U);
+    expect(!one.effective && one.declined() && std::string(one.reason).find("--dspark-ranks 2") != std::string::npos,
+           "native route, one drafter: no cooperative draft");
+    const auto none = sc::resolve_dspark_coop(nullptr, false, false, 2U);
+    expect(!none.effective && !none.declined() && std::string(none.reason) == "no drafter is loaded", "no drafter: nothing to cooperate on");
+    expect(!sc::resolve_dspark_coop("", false, true, 2U).explicit_request && sc::resolve_dspark_coop("", false, true, 2U).effective,
+           "an empty value is the default, as the switch always read it");
+    expect(sc::resolve_dspark_coop("00", false, true, 2U).effective, "only the exact value 0 turns it off");
+    // the hello / worker-identity bit follows `effective`: a cohort pair and a native pair never compare equal on it
+    expect(sc::resolve_dspark_coop(nullptr, true, true, 2U).effective != sc::resolve_dspark_coop(nullptr, false, true, 2U).effective,
+           "the advertised bit separates the routes");
+}
+
+// The drafter contexts a rank allocates (sched::dspark_context_slots): per slot on the native route (cooperative
+// drafts address any slot), per owned slot on the cohort route.
+void dspark_contexts() {
+    // native route: unchanged, one context per slot on every drafting rank
+    expect(sc::dspark_context_slots(false, false, true, 16U, 2U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 2U, 1U) == 16U,
+           "native route, two drafters: every slot on both ranks (cooperative drafts)");
+    expect(sc::dspark_context_slots(false, false, true, 16U, 1U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 1U, 1U) == 0U,
+           "native route, one drafter: rank 0 only");
+    // cohort route: the slots the rank owns
+    expect(sc::dspark_context_slots(true, true, true, 16U, 2U, 0U) == 8U && sc::dspark_context_slots(true, true, true, 16U, 2U, 1U) == 8U,
+           "cohort route, two drafters: half the slots on each rank");
+    expect(sc::dspark_context_slots(true, true, true, 5U, 2U, 0U) == 3U && sc::dspark_context_slots(true, true, true, 5U, 2U, 1U) == 2U,
+           "cohort route, odd slot count: rank 0 owns the extra slot");
+    expect(sc::dspark_context_slots(true, true, true, 16U, 1U, 0U) == 16U && sc::dspark_context_slots(true, true, true, 16U, 1U, 1U) == 0U,
+           "cohort route, one drafter: all slots on rank 0, none on rank 1");
+    expect(sc::dspark_context_slots(true, true, true, 1U, 2U, 0U) == 1U && sc::dspark_context_slots(true, true, true, 1U, 2U, 1U) == 0U,
+           "cohort route, one slot: the second drafter owns nothing and loads nothing");
+    for (std::uint32_t slots = 0; slots <= 40U; ++slots)
+        expect(sc::dspark_context_slots(true, true, true, slots, 2U, 0U) + sc::dspark_context_slots(true, true, true, slots, 2U, 1U) == slots,
+               "cohort route: the pair holds one context per slot");
+    expect(sc::dspark_context_slots(true, false, true, 16U, 2U, 0U) == 0U, "cohort route without lane speculation: no drafter is loaded");
+    expect(sc::dspark_context_slots(false, false, false, 16U, 2U, 0U) == 0U && sc::dspark_context_slots(true, true, false, 16U, 2U, 0U) == 0U,
+           "no drafter: no contexts");
+}
+
 int main() {
+    dspark_coop();
+    dspark_contexts();
     paired_admission();
     service_options();
     auto_rows();

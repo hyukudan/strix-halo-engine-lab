@@ -27,7 +27,8 @@ cual se publica). Ficheros y revisiones: [reproducir](../../reproduce.md#models-
 
 La división de GLM por tokens es un perfil FAST de memoria calificado. Está desactivada por defecto;
 `STRIX_GLM_KV_SHARD=auto` (con `STRIX_GLM_PF_PIPELINE=1`) selecciona la división solo después de que todos los candidatos replicados
-de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Exige una solicitud,
+de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Solo `--profile fast` o `turbo` admiten la organización dividida:
+con EXACT, QUALITY o `--baseline`, `=1` se rechaza y `auto` conserva las organizaciones replicadas. Exige una solicitud,
 `STRIX_GLM_PF_PIPELINE=1`, prefill por chunks y ausencia de MTP o especulación. FAST cambia el
 orden de suma, por lo que no es bit a bit igual al perfil exacto replicado predeterminado.
 Consulte la [guía de almacenamiento KV y división por tokens](../../engine/kv-sharding.es.md)
@@ -66,7 +67,7 @@ bit a bit) está activado de forma predeterminada (sin definir o `1`); `=0` rest
 interruptores solo aceptan `0` o `1`.
 
 Los selectores de variante de kernel del prefill (`STRIX_GLM_PF_HC`, `_MLA`, `_IDX`, `_SELECT`, `_OBAR`,
-`_MLA_GEMM`, `_SCORES`, `_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`) comparten una tabla que usan el motor y
+`_MLA_GEMM`, `_SCORES`, `_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`, `_MERGE`) comparten una tabla que usan el motor y
 `--print-effective-config`. Sin definir se elige el predeterminado; cualquier valor definido, incluido el vacío,
 debe ser una variante de la lista o el arranque se rechaza con
 `ENV='v' is not a known variant (allowed: ...; unset = D)`. La línea de configuración efectiva indica la variante
@@ -78,6 +79,7 @@ que se ejecuta.
 | `STRIX_GLM_PF_MLA` | 2, 1 |
 | `STRIX_GLM_PF_IDX` | 3, 2, 1 |
 | `STRIX_GLM_PF_SELECT` | 2, 1 |
+| `STRIX_GLM_PF_MERGE` | 1, 2 (2 = fusión entre ventanas del indexador acotado con escaneo por onda, opcional, mismas listas de tokens; puerta de dispositivo pendiente) |
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
@@ -184,6 +186,14 @@ decodifica por MTP, y el rank 0 decide cada fila de verificación con el muestre
 completo de la fila (el rank 1 envía su mitad), aceptando un borrador solo cuando coincide con ese token muestreado, de modo que una semilla da los tokens del muestreo simple. Desde temperatura 0.7 los borradores se extraen de las filas del borrador de la misma forma. `rejection` selecciona muestreo por rechazo (exacto en distribución, no los tokens del muestreo simple; solo con `--profile fast` o `turbo`). Los recuentos de borradores están en `strix.sampling_receipt`; los campos `strix.mtp_*` de la respuesta valen 0 en este servidor, voraz o muestreado.
 `--selftest N` en el rank 0 (sin HTTP) ejecuta N prompts integrados juntos
 y cada uno por separado e informa EXACT/FAIL con tok/s por nivel de concurrencia.
+
+Controles opcionales de la cohorte, desactivados por defecto y pendientes de sus puertas del par y de su medición en esta compilación:
+`STRIX_GLM_COHORT_LOOKUP=1` añade a los borradores MTP la búsqueda en el propio prompt de cada petición (requiere
+`STRIX_SPEC_ARBITER` activo; se rechaza con ventanas de muestreo por rechazo; stderr imprime `glm cohort lookup: on` o el
+motivo); el objetivo verifica cada ventana, así que los tokens no cambian. `STRIX_GLM_KDA_GATHER=N` (N = 2..8) ejecuta
+como un solo lanzamiento agrupado las filas de decode cuyos slots KDA son distintos pero no consecutivos cuando un
+bloque tiene N filas así (la misma aritmética que un lanzamiento por fila). Con MTP muestreado activo, las peticiones
+greedy conservan la cinta diferida del contexto del borrador (motivo `admitted-greedy-lanes`).
 
 `--prefix-cache-gib G` fija la LRU de snapshots de prompts en RAM en G GiB por rango
 (4 por defecto; `--prefix-cache-gib 0` la desactiva; ambos rangos deben usar el mismo presupuesto). Solo se guarda si ambos rangos

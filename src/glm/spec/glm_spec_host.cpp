@@ -54,6 +54,16 @@ Accepted accept_greedy(std::span<const std::uint32_t> drafts, std::span<const st
     }
 }
 
+Accepted accept_greedy_held(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target,
+                            unsigned first_flagged, Terminal term) {
+    Accepted r = accept_greedy(drafts, target, first_flagged, term);
+    if (r.abort && r.m != 0) {
+        r.abort = false;
+        r.held = true;
+    }
+    return r;
+}
+
 bool window_extend(const CostTable& t, float survival_k, unsigned k, unsigned kmax) {
     if (k >= kmax || k + 2 > 8) return false;
     return survival_k * t.plain_ms > (t.verify_ms[k + 2] - t.verify_ms[k + 1]) + t.step_ms;

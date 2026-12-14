@@ -493,10 +493,12 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
     const unsigned tid = threadIdx.x;
     const std::uint64_t t = static_cast<std::uint64_t>(bid.x) * 256U + tid;
     if (t >= v.max_count) return;
-    const std::uint8_t* cand = v.candidates;
-    const std::size_t cand_stride = cand != nullptr ? (v.max_count + v.block_size - 1U) / v.block_size : 0U;
+    namespace bits = ::strix::attn::candidate_bits;
+    const bits::Word* cand = v.candidates;
+    const std::size_t cand_stride = cand != nullptr ? static_cast<std::size_t>(bits::row_words(v.max_count, v.block_size)) : 0U;
     const auto wanted = [&](unsigned r) {
-        return t < (v.pos[r] + 1U) / v.ratio && (cand == nullptr || cand[r * cand_stride + t / v.block_size] != 0U);
+        return t < (v.pos[r] + 1U) / v.ratio &&
+               (cand == nullptr || bits::test(cand + r * cand_stride, static_cast<std::uint32_t>(t / v.block_size)));
     };
     if (cand != nullptr) {
         bool any = false;

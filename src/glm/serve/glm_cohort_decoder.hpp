@@ -31,7 +31,9 @@
 // Exactness: Engine::step and verify_multi are batch invariant per row (each lane's ids equal its run alone), the kept
 // rows are the greedy acceptance of the decoder (longest prefix where draft j + 1 equals the target's pick at row j),
 // the same rule as sp::accept_greedy. A non-finite row the plain run would process (inside the kept rows) fails the
-// request, as plain greedy does.
+// request, as plain greedy does. A rank settles eagerly only the rows before a window's first non-finite flag
+// (serve::finite_window_keep): a stop id or cancel the decoder applies before that row commits cleanly, and a keep that
+// reaches the flagged row is the abort above.
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_draft_context.hpp"
 #include "strix/serve/cohort_passes.hpp"
@@ -92,6 +94,11 @@ struct CohortDecoderConfig {
     bool price_seeded_drafts = false;  // G2 catch-up already produced the first draft
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
+    // Per-request prompt lookup in the shared cohort (CohortConfig::context_draft): each lane's own context index
+    // (reset at admission, never another request's tokens) continues or replaces the MTP chain's proposal; the window is
+    // verified by the target as any draft (greedy keep / coupled sampling). Opt-in: STRIX_GLM_COHORT_LOOKUP=1 with
+    // STRIX_SPEC_ARBITER on, declined for rejection-sampled windows (lookup drafts carry no proposal distribution).
+    bool context_lookup = false;
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
@@ -337,6 +344,9 @@ public:
     // ---- one row per lane
     void set_verify_live_lanes(std::uint32_t live) noexcept { verify_live_lanes_ = live; }
 
+    // A decode round reaches this pass only when none of its lanes reads final scores (a sampled lane's round takes
+    // the scored stage_slot_rows path, which settles every tape of its pass first): each row commits the target's
+    // greedy pick, so the deferred draft context below only ever holds greedy lanes' rows.
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, max_mixed_round_rows()});
@@ -451,6 +461,7 @@ public:
         ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(),
                                           {cfg_.slots, max_slot_window(), max_mixed_round_rows()});
         round_keep_.resize(lanes.size());
+        round_draft_.resize(lanes.size());
         round_flag_.resize(tokens.size());
         ::strix::serve::for_each_slot_pass(lanes, cfg_.step_rows, [&](std::size_t first, std::size_t count,
                                                                std::size_t offset, std::size_t rows) {
@@ -465,6 +476,7 @@ public:
             }
             for (std::size_t i = 0; i < count; ++i) {
                 round_keep_[first + i] = eager_keep_[i];
+                round_draft_[first + i] = eager_draft_[i];
                 for (std::uint32_t j = 0; j < pass[i].rows; ++j)
                     round_flag_[offset + lane_offset_[i] + j] = staged_out_.flag[staged_row0_[i] + j];
             }
@@ -474,7 +486,7 @@ public:
         if (wide_lookahead_) {
             std::array<std::uint32_t, ::strix::serve::kPairLaneSpecSlots> rooms{};
             for (std::size_t i = 0U; i < lanes.size(); ++i) {
-                if (round_keep_[i] == 0U) continue;
+                if (round_draft_[i] == 0U) continue;
                 const auto slot = lanes[i].slot;
                 rooms[slot] = ::strix::serve::round_mtp_room(pos_[slot], cfg_.capacity, lanes[i].rows, cfg_.kmax);
             }
@@ -546,22 +558,28 @@ public:
         if (!eager || !cfg_.eager_drafts) return;
         // Both ranks: keep each window's greedy rows now (commit + catch-up, slot order), then draft the next step.
         eager_keep_.assign(lanes.size(), 0U);
+        eager_draft_.assign(lanes.size(), 0U);
         pass_slots_.clear();
         for (const auto i : lane_order_) {
             const std::uint32_t row0 = staged_row0_[i];
             const auto win = tokens.subspan(lane_offset_[i], lanes[i].rows);
             const std::uint32_t k = ::strix::serve::greedy_window_keep(
                 win, std::span<const std::uint32_t>(staged_out_.id).subspan(row0, lanes[i].rows));
-            // a non-finite kept row aborts the request at commit: nothing settled for the lane (it ends there)
-            bool finite = true;
-            for (std::uint32_t j = 0; j < k; ++j) finite = finite && staged_out_.flag[row0 + j] == 0U;
-            if (!finite) continue;
-            catch_up_.assign(win.begin() + 1, win.begin() + k);
-            catch_up_.push_back(staged_out_.id[row0 + k - 1U]);
-            keep_now(lanes[i].slot, row0, pos_[lanes[i].slot], k, catch_up_);
-            pos_[lanes[i].slot] += k;
-            eager_keep_[i] = k;
-            pass_slots_.push_back(lanes[i].slot);
+            // Only the rows before the first non-finite flag are settled: a stop id (or cancel) the decoder applies
+            // before that row ends the lane inside them, and a keep that reaches the flagged row is the request abort
+            // at commit (as plain greedy). Rows from the flag on are never committed, and a cut lane drafts nothing.
+            const std::uint32_t kept = ::strix::serve::finite_window_keep(
+                k, std::span<const std::uint32_t>(staged_out_.flag).subspan(row0, lanes[i].rows));
+            if (kept == 0U) continue;
+            catch_up_.assign(win.begin() + 1, win.begin() + kept);
+            catch_up_.push_back(staged_out_.id[row0 + kept - 1U]);
+            keep_now(lanes[i].slot, row0, pos_[lanes[i].slot], kept, catch_up_);
+            pos_[lanes[i].slot] += kept;
+            eager_keep_[i] = kept;
+            if (kept == k) {
+                eager_draft_[i] = 1U;
+                pass_slots_.push_back(lanes[i].slot);
+            }
         }
         settle_keeps();
         if (!wide()) predraft();
@@ -824,18 +842,18 @@ private:
     std::vector<bool> regime_open_;                       // per slot: the next prefill call decides regime_
     std::vector<std::size_t> order_, lane_order_;
     std::vector<WireRow> rows_;
-    std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, pass_slots_;
+    std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, eager_draft_, pass_slots_;
     SpecStageOut staged_out_;
     bool staged_ = false;
     bool round_staged_ = false;
-    std::vector<std::uint32_t> round_flag_, round_keep_;
+    std::vector<std::uint32_t> round_flag_, round_keep_, round_draft_;
     ::strix::serve::ScoredRound scored_round_;
     ::strix::serve::CohortVerifyWork work_{};
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
 };
 
-// The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain only (no context drafts, as the
-// lead), at most kmax per window; the row-cost prior is the lead's G2 seed (30 + 11 * rows + 2.5 * windows ms) until
+// The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain (plus the opt-in per-request lookup,
+// CohortDecoderConfig::context_lookup), at most kmax per window; the row-cost prior is the lead's G2 seed (30 + 11 * rows + 2.5 * windows ms) until
 // the decoder's own fit of the observed steps replaces it; one prompt slice = one lead chunk between decode rounds.
 // Prompt pacing = the lead's PrefillInterleave base: a chunk owes the decoding requests ONE decode round
 // (PrefillDecodeDebt), so every step runs one prompt slice and one decode pass. That is prompt_share 0 (no time
@@ -845,7 +863,7 @@ private:
                                                                       bool short_first = true) {
     ::strix::serve::CohortConfig config;
     config.admission = short_first ? ::strix::serve::QueueSelection::short_first : ::strix::serve::QueueSelection::fifo;
-    config.context_draft = false;
+    config.context_draft = c.context_lookup;
     config.group_sampled_prompts = !c.sampled_windows;
     config.bind_verify_live_lanes = c.draft_context.rows_per_slot != 0U;
     config.max_draft = c.kmax;

@@ -2855,6 +2855,13 @@ void enqueue_combine_argmax(const ArgmaxCandidate* a, const ArgmaxCandidate* b, 
 }
 
 void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count, float* out, void* stream) {
+    // One launch: the decode kernel rounds its value before the store (the FP32 it rounds is the one the separate pass
+    // loaded back). STRIX_DS41_ENGRAM_ROWS_FUSED=0: the two launches, for a same-build comparison.
+    static strix::lever_cache<bool> fused_cache{[] { return strix::envcfg::flag("STRIX_DS41_ENGRAM_ROWS_FUSED", true); }};
+    if (fused_cache.get()) {
+        enqueue_decode_engram_rows_bf16(rows, row_count, out, stream);
+        return;
+    }
     enqueue_decode_engram_rows(rows, row_count, out, stream);
     const auto total = static_cast<unsigned long long>(row_count) * engram_row_elements;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, round_bf16_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), out, total);

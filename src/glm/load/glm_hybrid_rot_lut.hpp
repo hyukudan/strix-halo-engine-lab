@@ -16,6 +16,7 @@
 #include "strix/core/rot_lut325.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <optional>
@@ -88,6 +89,13 @@ struct RoutedGeometry {
     if (world == 0U || expert_width % world != 0U) return {};
     const unsigned slice = expert_width / world;
     return {{slice, hidden, experts}, {hidden, slice, experts}};
+}
+
+// The pageable host buffer one layer's bank assembly fills before each matrix upload (load_routed_rot_lut325 builds
+// the gate, up and down banks one after the other in one vector sized for the larger). The memory ledger counts it in
+// whole_max; the pack's tiles are file mappings and are not counted.
+[[nodiscard]] constexpr std::uint64_t routed_build_buffer_bytes(const RoutedGeometry& g) noexcept {
+    return std::max<std::uint64_t>(g.wide.bytes(), g.down.bytes());
 }
 
 // Which MoE layers the pack replaces. sites[layer][(expert * 3) + matrix] for a replaced layer; empty otherwise.

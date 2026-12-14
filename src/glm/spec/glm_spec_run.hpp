@@ -94,6 +94,9 @@ public:
     bool cycle();
     void finish();
     [[nodiscard]] bool done() const noexcept { return done_; }
+    // The last cycle ended before a flagged row (accept_greedy_held): the caller returns what it has so the request can
+    // end at a stop id among it; a request still alive runs the next cycle, which fails on that row as plain greedy.
+    [[nodiscard]] bool held() const noexcept { return held_; }
     [[nodiscard]] const RunResult& result() const noexcept { return out_; }
     [[nodiscard]] const CycleRecord& last() const noexcept { return last_; }
     // Next trunk position (the row of the last emitted token).
@@ -108,7 +111,7 @@ private:
     CycleRecord last_;
     std::vector<std::uint32_t> drafts_;
     std::vector<float> confidences_;
-    bool disabled_ = false, done_ = false, finished_ = false;
+    bool disabled_ = false, done_ = false, finished_ = false, held_ = false;
     const float* hp_ = nullptr;
     std::uint64_t p_ = 0;
     unsigned pending_ = 0;
