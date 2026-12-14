@@ -418,8 +418,8 @@ struct DevicePrefill::Impl {
         (linear ? stats.linear_ms : stats.other_ms) += elapsed;
         if (profile) { auto& p = stats.kernels[name]; ++p.calls; p.ms += elapsed; p.matrix_ms += linear ? elapsed : 0.0; p.flops += flops; }
     }
-    void prepare(LinearView matrix, bool ple = false) {
-        if (ple && packed_ple && packed_f16_supported(matrix)) {
+    void prepare(LinearView matrix, bool ple_matrix = false) {
+        if (ple_matrix && packed_ple && packed_f16_supported(matrix)) {
             ++stats.packed_ple_matrices;
             return;
         }
