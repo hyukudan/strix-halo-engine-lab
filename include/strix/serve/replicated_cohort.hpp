@@ -65,6 +65,10 @@ struct ReplicaOptions {
     // The verify call already gathered its score rows on rank 0.
     // Prompt sampling can still be collective.
     bool window_scores_on_lead = false;
+    // With collective_reads: CohortBackend::sample_window is a call (rank 1 makes the same call on its backend, with
+    // an equal sampler), for an engine that decides a window's rows in one collective gather, decision and publish.
+    // Both ranks set it alike. false (the default): sample_window is not offered and each row is a sample_row call.
+    bool collective_window_samples = false;
     bool local_slot_proposal_rounds = false;  // split-owner backends that can omit the peer when all drafts are local
     // Rank 0: the byte budget of the lane state home (the value its CohortLaneStore budgets rank 0's shares with).
     // Rank 0 announces it and rank 1 bounds the bytes of ITS shares with the same value, so one setting governs both
@@ -158,6 +162,10 @@ public:
     [[nodiscard]] bool samples_rejection_windows() const override;
     void sample_windows(std::span<CohortSampleWindow>) override;
     void sample_round(std::span<CohortSample> lanes) override;
+    // One native call for a sampled window's rows: offered only with collective_window_samples (see ReplicaOptions);
+    // otherwise false, and the rows are decided one sample_row each.
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position,
+                       std::span<std::uint32_t> picks) override;
     // Window rows (sampled drafts) follow read_final_logits / sample_final: reads_window_rows is a rank 0 query;
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.

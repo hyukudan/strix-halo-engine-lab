@@ -62,6 +62,14 @@ public:
         forward_.read_target_logits(row, {}, out);
     }
 
+    // The current pass left decode rows resident (a step), not prompt slices.
+    [[nodiscard]] bool resident() const noexcept { return prompts_.empty(); }
+    // The row of the current step that sample(member) and read(member) resolve.
+    [[nodiscard]] std::uint32_t row(std::uint32_t member) const {
+        if (!prompts_.empty()) throw std::logic_error("final logits: the current pass holds prompt slices");
+        return first_.at(member);
+    }
+
     template<class Sampler>
     std::uint32_t sample(std::uint32_t member, std::uint64_t position, Sampler* sampler) {
         if (prompts_.empty()) return forward_.sample_decode_token(first_.at(member), position, sampler);

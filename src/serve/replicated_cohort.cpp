@@ -73,7 +73,9 @@ enum Op : std::uint32_t {
     kOpPrefillRequest = 15,
     kOpHandoff = 16,  // arg = ClusterOwnership, followed by its control votes
     kOpDetachedPing = 17,
-    kOpLast = kOpDetachedPing,
+    // collective_window_samples: sample_window(arg, sampler, position, flag rows); body = sample_words()
+    kOpSampleWindow = 18,
+    kOpLast = kOpSampleWindow,
 };
 // Variable records: [kind, n, n words]. Commit: accept[]. Capture: lane, committed[]. Restore: lane, rows, prompt[0, rows]
 // (prompt[0, rows) when the whole prompt was restored).
@@ -333,6 +335,17 @@ std::uint32_t ReplicatedCohort::sample_row(std::uint32_t lane, std::uint32_t row
     if (options_.collective_reads && !local_only() && !(options_.window_scores_on_lead && selected_commit_pending()))
         send(kOpSampleRow, lane, row, sample_words(sampler, position));
     return local_.sample_row(lane, row, sampler, position);
+}
+// A window's rows in one native call. Without collective_reads the base contract stands (no window call: the rows are
+// decided one sample_row each). With collective_reads the call is offered only to a binding that asked for it
+// (collective_window_samples): rank 1 then makes the same call, as it does for sample_row, so both ranks enter the one
+// gather and the one publish of the window. A backend that declines returns false on both ranks and runs no engine work.
+bool ReplicatedCohort::sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position,
+                                     std::span<std::uint32_t> picks) {
+    if (!options_.collective_reads || !options_.collective_window_samples) return false;
+    if (!local_only() && !(options_.window_scores_on_lead && selected_commit_pending()))
+        send(kOpSampleWindow, lane, words_of(picks.size(), "window rows"), sample_words(sampler, position));
+    return local_.sample_window(lane, sampler, position, picks);
 }
 void ReplicatedCohort::sample_round(std::span<CohortSample> lanes) {
     if (options_.collective_reads && !local_only()) {
@@ -989,6 +1002,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
     std::vector<CohortProposal> proposals;
     std::vector<CohortSample> samples;
     std::vector<TokenSampler> samplers;
+    std::vector<std::uint32_t> window_picks;
     // Rank 1's shares of rank 0's captured lane states. Rank 0's home decides what is kept; with a budget announced
     // (kRecLaneBudget) rank 1 also bounds the bytes of its own shares, least recently used first, and reports the
     // handles it gave up so rank 0 declines their restore. Views are borrowed reads of a live lane and are not charged.
@@ -1063,8 +1077,11 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 ((op != kOpHandoff && op != kOpStop) || words))
                 throw pair::ProtocolError("cohort replica: work sent to a detached peer");
             if ((op == kOpLogits || op == kOpPropose || op == kOpSample || op == kOpProposeRound ||
-                 op == kOpSampleRound || op == kOpRowLogits || op == kOpSampleRow) && !options.collective_reads)
+                 op == kOpSampleRound || op == kOpRowLogits || op == kOpSampleRow || op == kOpSampleWindow) &&
+                !options.collective_reads)
                 throw pair::ProtocolError("cohort replica: collective read on a follower without collective_reads");
+            if (op == kOpSampleWindow && !options.collective_window_samples)
+                throw pair::ProtocolError("cohort replica: sampled window call on a follower that does not bind it");
             if (deferred > words) throw pair::ProtocolError("cohort replica: deferred section beyond the payload");
             payload.resize(words);
             const std::uint32_t inline_n = std::min(words, kInlineWords);
@@ -1172,9 +1189,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 std::uint64_t rows = 0;
                 for (std::uint64_t m = 0; m < n; ++m) rows += body[3U * m + 2U];
                 if (rows != body.size() - 3U * n) throw pair::ProtocolError("cohort replica: group rows and tokens disagree");
-            } else if (op == kOpSample || op == kOpSampleRow) {
+            } else if (op == kOpSample || op == kOpSampleRow || op == kOpSampleWindow) {
                 if (body.size() != kSampleWords || body[8] > static_cast<std::uint32_t>(SampledAcceptance::coupled))
                     throw pair::ProtocolError("cohort replica: bad sample call");
+                if (op == kOpSampleWindow && in[kWFlag] == 0U) throw pair::ProtocolError("cohort replica: empty sampled window");
             } else if (op == kOpPrefillScoped) {
                 if (body.size() < 2U) throw pair::ProtocolError("cohort replica: truncated scoped prefill");
             } else if (op == kOpPrefillRequest) {
@@ -1367,6 +1385,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             case kOpSampleRow: {
                 auto sampler = sampler_of(body);  // rank 1's share of the device decision; rank 0's id rules
                 (void)local.sample_row(in[kWArg], in[kWFlag], sampler, join(body[0], body[1]));
+                break;
+            }
+            case kOpSampleWindow: {
+                auto sampler = sampler_of(body);  // rank 1's share of the window's one decision call; rank 0's ids rule
+                window_picks.assign(in[kWFlag], 0U);
+                (void)local.sample_window(in[kWArg], sampler, join(body[0], body[1]), window_picks);
                 break;
             }
             case kOpProposeRound:
