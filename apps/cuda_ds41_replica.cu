@@ -786,7 +786,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "profile %s: %s pending, not used (%s)\n", rprof::name(prof.name), std::string(e.lever->name).c_str(),
                              std::string(e.lever->source).c_str());
         if (prof.qualification() != "qualified")
-            std::fprintf(stderr, "profile %s: %s (--allow-pending: benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
+            std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
     const bool auto_spec = !baseline_arena &&
@@ -965,6 +965,11 @@ int main(int argc, char** argv) {
                       ((phases_arg == "auto" || !drafter_off) && ph.rfind("schats", 0) == 0);
         max_rows = windows ? 6U : 1U;
     }
+    // The prompt tile is separate from TierSite's verify limit. The layer sweep
+    // uses the same attention/Engram state and a bounded pair of expert groups.
+    const bool wide_prefill = prof.on("prompt_layer_major");
+    if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
+    o.prompt_rows = wide_prefill ? 128U : 0U;
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
         const auto onoff = [](bool b) { return std::string(b ? "on" : "off"); };
@@ -996,7 +1001,7 @@ int main(int argc, char** argv) {
                 return warmup_graphs_auto ? (serve_dir.empty() ? "on (serve only)" : "on") : warmup_graphs.empty() ? "off" : "custom";
             if (lever == "engram_cache")
                 return o.engram_cache_mb == 512U ? "on" : o.engram_cache_mb == 0U ? "off" : std::to_string(o.engram_cache_mb);
-            if (lever == "prompt_layer_major") return "off";
+            if (lever == "prompt_layer_major") return onoff(wide_prefill);
             return "";
         });
     };
@@ -1043,6 +1048,7 @@ int main(int argc, char** argv) {
         field("controller_explore", controller_explore); field("controller_learn", controller_learn);
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
+        field("wide_prefill_rows", o.prompt_rows);
         field("max_rows", max_rows); str("window", window_arg); field("pressure_spares", pressure_spares);
         field("pressure_free", pressure_free); field("pressure_recent", pressure_recent);
         field("prefetch_layer", pf_layer); field("prefetch_token", pf_token);
@@ -1374,6 +1380,7 @@ int main(int argc, char** argv) {
         o.tiers.assign(40, ExpertTier::file);
         o.slots = 0;  // no expert bytes of its own (and no background expert loader): the MoE sites are TierSite's
         o.decode_rows = 8;
+        o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = true;
         o.timing = timing;
@@ -1437,7 +1444,6 @@ int main(int argc, char** argv) {
         auto shape = reader->shape();
         if (shape.top_k == 0) shape.top_k = 6;
         DeviceBuffer<float> hidden_dev, hidden_raw;
-        if (load_drafter || o.stream_hashes) hidden_dev.resize(std::size_t{8} * 3U * shape.hidden);
         // the drafter on another GPU: the step's capture writes the rows straight into portable mapped pinned memory
         // (stores from the kernel, no copy engine: a D2H copy would queue behind the stream cache's writebacks) and the
         // drafter's GPU reads them from there
@@ -1448,15 +1454,16 @@ int main(int argc, char** argv) {
         // STRIX_DS41_REPLICA_MAPPED_HIDDEN=1: the mapped capture also on one GPU (qualifies it in csmoke on a single GPU)
         const bool force_mapped = strix::envcfg::flag("STRIX_DS41_REPLICA_MAPPED_HIDDEN", false);
         if ((load_drafter && ddev != target_device) || (force_mapped && (load_drafter || o.stream_hashes)))
-            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{8} * 3U * shape.hidden * sizeof(float),
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{o.step_capacity()} * 3U * shape.hidden * sizeof(float),
                                            cudaHostAllocPortable | cudaHostAllocMapped));
+        if (!hidden_map.p && (load_drafter || o.stream_hashes)) hidden_dev.resize(std::size_t{o.step_capacity()} * 3U * shape.hidden);
         float* const hidden_cap = hidden_map.p ? hidden_map.p : hidden_dev.get();  // the speculative phases' capture
         if (o.stream_hashes) hidden_raw.resize(std::size_t{8} * 3U * 4U * shape.hidden);
         struct DecodeGraphReset {
             CudaPrefill& p;
             ~DecodeGraphReset() { p.clear_decode_graphs(); }
         };
-        if (arena_auto || meter) p.reserve_decode_buffers();  // (budgets: the fixed decode buffers land before the measurement)
+        p.reserve_decode_buffers(false);  // all steps use the complete target, never a sections_cut
         if (meter) {  // hidden rows, decode ABI / boundary buffers, router counters, Engram rows
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             meter->stage("workspaces");
@@ -1492,9 +1499,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
-        const std::uint64_t bank_reserve = (2ULL * shape.top_k * max_rows + 1U) * shape.expert_bytes();
-        const std::uint64_t site_reserve = 4ULL * (L + 1U) + 4ULL * L * 64U +
-            4ULL * max_rows * E + 4ULL * 64U + moe_layer_workspace_bytes(max_rows, shape);
+        const std::uint64_t bank_reserve = TierSite::bank_slots(max_rows, shape.top_k) * shape.expert_bytes();
+        // Predictor runs concurrently. Route scratch already landed in the step owner.
+        const std::uint64_t site_reserve = 4ULL * (L * 64U + max_rows * E + 64U);
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto) {
             std::size_t free_b = 0, total_b = 0;
@@ -1569,8 +1576,7 @@ int main(int argc, char** argv) {
             }
             const double need_dev = arena_auto ? double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve +
                 site_reserve + graph_reserve + headroom_bytes + capture_reserve) / 1073741824.0 :
-                ((static_cast<double>(slots) + 2.0 * shape.top_k * max_rows) * static_cast<double>(shape.expert_bytes()) +
-                 static_cast<double>(capture_reserve)) / 1073741824.0 + 1.5;
+                double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve + capture_reserve) / 1073741824.0 + 1.5;
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
@@ -1594,11 +1600,17 @@ int main(int argc, char** argv) {
             if (have_host < need_host) throw std::runtime_error("not enough available host memory for the pinned tier");
             if (pinned_peak > max_pinned_gib) throw std::runtime_error("the pinned peak exceeds --max-pinned-gib");
         }
+        // Separate uncapped accounting from the sampled, capped budget. The
+        // library bills its live arena, table and controls and releases them on close.
+        ss_budget_ledger* ledger = nullptr;
+        strix::ds41::rtx::budget_check(ss_budget_ledger_create(0, 0, &ledger));
+        std::unique_ptr<ss_budget_ledger, decltype(&ss_budget_ledger_free)> tier_ledger(ledger, ss_budget_ledger_free);
         std::unique_ptr<TierSite> tier;
         bool tier_test_hooks = false;
         const std::uint64_t commit_before_tiers = meter ? replica_budget::host_mem().commit : 0U;
         {
             TierSiteOptions to;
+            to.ledger = tier_ledger.get();
             to.model = model;
             to.weight_read = o.weight_read;
             to.source = admitted;
@@ -1671,6 +1683,29 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string("budget: ") + ss_last_error());
             budget_ledger.reset(l);
         }
+        ss_budget_stats charges{};
+        charges.struct_size = sizeof(charges);
+        strix::ds41::rtx::budget_check(ss_budget_ledger_stats(tier_ledger.get(), &charges));
+        const auto library = charges.kind[SS_BUDGET_DEVICE].current;
+        const auto inv = p.step_inventory();
+        const auto hidden_bytes = (hidden_dev.size() + hidden_raw.size()) * sizeof(float);
+        const auto draft_bytes = drafter ? drafter->device_bytes() : 0U;
+        const auto persistent = std::uint64_t{slots} * shape.expert_bytes();
+        if (library < tier->device_bytes() || tier->device_bytes() != persistent + bank_reserve ||
+            tier->predictor_bytes() != site_reserve)
+            throw std::runtime_error("replica device inventory differs from the admitted arena or predictor");
+        const auto target_bytes = inv.total() + hidden_bytes + library + tier->predictor_bytes() +
+            (ddev == target_device ? draft_bytes : 0U);
+        std::ostringstream inventory;
+        inventory << "{\"weights\":" << inv.weights << ",\"layer_scratch\":" << inv.core
+                  << ",\"attention\":" << inv.attention << ",\"driver\":" << inv.driver
+                  << ",\"sweep\":" << inv.sweep << ",\"batch\":" << inv.batch << ",\"provider\":" << inv.experts
+                  << ",\"hidden\":" << hidden_bytes << ",\"predictor\":" << tier->predictor_bytes()
+                  << ",\"resident\":" << persistent - spare_reserve * shape.expert_bytes()
+                  << ",\"spares\":" << spare_reserve * shape.expert_bytes()
+                  << ",\"banks_and_guard\":" << bank_reserve << ",\"tier_controls\":" << library - tier->device_bytes()
+                  << ",\"drafter\":" << draft_bytes << ",\"draft_device\":" << ddev
+                  << ",\"target_device\":" << target_device << ",\"target_total\":" << target_bytes << "}";
         bool pinned_in_commit = true;
         std::string budget_load_detail;    // the load event's breakdown (declared + measured)
         if (meter) {
@@ -1680,19 +1715,12 @@ int main(int argc, char** argv) {
             const std::uint64_t tier_pinned = tier->host_bytes();
             const std::uint64_t seen = hm.commit != replica_budget::kNone && hm.commit > commit_before_tiers ? hm.commit - commit_before_tiers : 0U;
             pinned_in_commit = static_cast<double>(seen) >= 0.9 * static_cast<double>(tier_pinned);
-            const std::string d = p.describe();
-            const auto gb = [&](const char* key) -> std::uint64_t {  // describe()'s GB (1e9) figures, as bytes
-                const std::string k = std::string("\"") + key + "\":";
-                const auto at = d.find(k);
-                if (at == std::string::npos) return 0U;
-                try { return static_cast<std::uint64_t>(std::stod(d.substr(at + k.size())) * 1e9); } catch (const std::exception&) { return 0U; }
-            };
             std::ostringstream os;
             os << ",\"measured_device\":{";
             for (std::size_t i = 0; i < meter->stages().size(); ++i)
                 os << (i ? "," : "") << rs::json_str(meter->stages()[i].first) << ":" << meter->stages()[i].second;
-            os << "},\"declared_device\":{\"dense\":" << gb("dense_gb") << ",\"attention_state\":" << gb("state_gb") << ",\"prefill_buffers\":" << gb("buffers_gb")
-               << ",\"batch\":" << gb("batch_gb") << ",\"drafter\":" << (drafter ? drafter->device_bytes() : 0U)
+            os << "},\"declared_device\":{\"dense\":" << (inv.weights + inv.core) << ",\"attention_state\":" << inv.attention << ",\"prefill_buffers\":" << (inv.driver + inv.sweep)
+               << ",\"batch\":" << inv.batch << ",\"drafter\":" << (drafter ? drafter->device_bytes() : 0U)
                << ",\"arena_library\":" << tier->device_bytes() << ",\"arena_slots\":" << std::uint64_t{slots} * shape.expert_bytes()
                << ",\"bank_reserve\":" << bank_reserve << ",\"site_reserve\":" << site_reserve << ",\"graph_reserve\":" << graph_reserve << "}"
                << ",\"max_positions\":" << o.max_positions << ",\"draft_device\":" << ddev << ",\"target_device\":" << target_device
@@ -1752,7 +1780,8 @@ int main(int argc, char** argv) {
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         {
             std::ostringstream os;
-            os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
+            os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
+               << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
                << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << tier->device_bytes() / shape.expert_bytes()
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
@@ -1896,7 +1925,7 @@ int main(int argc, char** argv) {
             io.logits = false;
         }
         io.moe_site = [&](const CudaMoeSite& s) {
-            tier->enqueue(s.layer, s.rows, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
+            tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
                           s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry);
         };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
@@ -2123,9 +2152,13 @@ int main(int argc, char** argv) {
         const auto prefetch_ref_row0 = [&]() {  // smokes: the next window feeds the reference's token at p.position()
             if (const auto it = ref.find(p.position()); it != ref.end()) prefetch_row0(it->second.fed);
         };
-        const auto append_committed = [&](std::uint32_t kept) {
-            if (!hidden_map.p) {
-                drafter->append_hidden_device(hidden_dev.get(), kept, nullptr);
+        const auto append_committed = [&](std::uint32_t kept, bool more_prompt = false) {
+            // Only the next target step can rewrite this allocation. The last
+            // append drains KV and reports errors before handing off to decode.
+            if (!hidden_map.p && more_prompt) {
+                drafter->enqueue_hidden_device(hidden_dev.get(), kept, p.step_stream());
+            } else if (!hidden_map.p) {
+                drafter->append_hidden_device(hidden_dev.get(), kept, p.step_stream());
             } else {
                 DeviceScope ds(ddev);
                 drafter->append_hidden_device(hidden_map.p, kept, nullptr);  // the step is complete: its stores are visible
@@ -2148,31 +2181,45 @@ int main(int argc, char** argv) {
             if (census && census_used) census_records[census_used - 1].counted = false;
             if (qual) emit("{\"event\":\"prompt_window\",\"phase\":\"" + name + "\",\"pos\":" + std::to_string(pos) + qual_rows(rows, s) + "}");
         };
-        // Session create/suffix/control follow the ordinary chat prompt producer.
-        // This replica is decode_only: max_rows is the widest admitted window
-        // (six with a drafter). The standalone prefill driver has different
-        // buffers/kernels and cannot promise byte-identical imported state.
+        // All prompt producers share the same commit, sampling and drafter handoff.
         const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
-                                       bool draft, const std::string& phase, auto&& progress) {
+                                       bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
             progress(0U, count, windows);
-            for (std::uint32_t at = 0; at < count;) {
-                const auto n = std::min(max_rows, count - at);
-                const std::vector<std::uint32_t> rows(tokens.begin()+at, tokens.begin()+at+n);
-                WindowTimes wt;
-                const auto pos = p.position();
-                const auto result = run_window(rows, wt);
-                qual_prompt(phase, pos, rows, result);
-                next = result.tokens.back();
-                p.commit_window(n, next);
-                if (census && census_used) census_records[census_used - 1].committed = n;
-                if (draft) append_committed(n);
-                at += n;
-                progress(at, count, ++windows);
-            }
+            const auto ingest = [&](std::span<const ExpertWeights> resident) {
+                const bool wide = !resident.empty();
+                CudaStepIo prompt = io;
+                prompt.moe_site = {};
+                prompt.moe_site_graphs = false;
+                prompt.prompt_experts = resident;
+                for (std::uint32_t at = 0; at < count;) {
+                    const auto n = std::min(wide ? o.prompt_rows : max_rows, count - at);
+                    const std::vector<std::uint32_t> rows(tokens.begin() + at, tokens.begin() + at + n);
+                    const auto pos = p.position();
+                    const bool sample = sampler && at + n == count;
+                    if (sampler) prompt.logits = io.logits = chat_logits || sample;
+                    WindowTimes wt;
+                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
+                    if (wide) {
+                        engram_gate(result);
+                        ordinary_rows(rows, result);
+                    }
+                    qual_prompt(phase, pos, rows, result);
+                    next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
+                    p.commit_window(n, next);
+                    if (census && census_used) census_records[census_used - 1].committed = n;
+                    if (draft) append_committed(n, at + n < count);
+                    at += n;
+                    progress(at, count, ++windows);
+                }
+            };
+            // The diagnostic census requires a TierSite transaction per window.
+            if (o.prompt_rows && !census && count > max_rows) tier->with_prompt_experts(ingest);
+            else ingest({});
             if (count) prefetch_row0(next);
             return next;
         };
+        const auto no_progress = [](std::uint32_t, std::uint32_t, std::uint32_t) {};
         const auto qual_chat_end = [&](const std::string& key, const std::string& name, const std::vector<std::uint32_t>& v) {
             if (!qual) return;
             const auto cs = p.export_state();  // the sequence's end state (qualification only: a download)
@@ -2511,7 +2558,7 @@ int main(int argc, char** argv) {
             }
             hinted_rows = 0;  // (no hint is left for a window that never runs: the bonus is hinted only if one follows)
             if (aborted) return next;  // a failed window is never credited (its gate fails)
-            if (drafter) {
+            if (drafter && ddev != target_device) {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));  // the last window's vocabulary gathers: inside its cycle
             }
@@ -2568,7 +2615,7 @@ int main(int argc, char** argv) {
         const auto drain_request_state = [&]() {
             p.wait_io();
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
-            if (drafter) {
+            if (drafter && ddev != target_device) {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));
             }
@@ -3084,21 +3131,7 @@ int main(int argc, char** argv) {
                             drafter->set_vocabulary(strix::ds41::dspark::Vocab{});
                         }
                     }
-                    std::uint32_t next = 0;
-                    for (std::uint32_t at = 0; at < P;) {
-                        const std::uint32_t R = std::min(max_rows, P - at);
-                        const std::vector<std::uint32_t> rows(sq.second.begin() + at, sq.second.begin() + at + R);
-                        WindowTimes wt;
-                        const std::uint32_t qpos = p.position();
-                        const auto s = run_window(rows, wt);
-                        qual_prompt(name, qpos, rows, s);
-                        next = s.tokens.back();
-                        p.commit_window(R, next);
-                        if (census && census_used) census_records[census_used - 1].committed = R;
-                        if (drafter) append_committed(R);
-                        at += R;
-                    }
-                    prefetch_row0(next);
+                    const auto next = ingest_prompt(sq.second, P, drafter != nullptr, name, no_progress);
                     if (controller_scope == "chat") {  // every chat from a fresh controller (an R6 -> R2 sweep each)
                         fresh_controller(!controller_prior_alt || occurrence % 4U == 1U || occurrence % 4U == 2U);  // --controller-prior-alt: A B B A
                         costs = seeded ? *seed_costs : strix::ds41::dspark::WindowController::Costs{};
@@ -3155,24 +3188,8 @@ int main(int argc, char** argv) {
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
                     std::uint32_t next = 0;
-                    if (max_rows > 1U) {
-                        // the prompt in windows of max_rows rows, as the speculative chats feed it (the same cache state
-                        // at the first decode step)
-                        for (std::uint32_t at = 0; at < P;) {
-                            const std::uint32_t R = std::min(max_rows, P - at);
-                            const std::vector<std::uint32_t> rows(sq.second.begin() + at, sq.second.begin() + at + R);
-                            WindowTimes wt;
-                            const std::uint32_t qpos = p.position();
-                            const bool sample_row = sampler && at + R == P;
-                            if (sampler) io.logits = chat_logits || sample_row;
-                            const auto s = run_window(rows, wt);
-                            qual_prompt(name, qpos, rows, s);
-                            next = sample_row ? rs::sample_final_row(*sampler, s.logits, R, std::uint64_t{qpos} + R) : s.tokens.back();
-                            p.commit_window(R, next);
-                            if (census && census_used) census_records[census_used - 1].committed = R;
-                            at += R;
-                        }
-                        prefetch_row0(next);  // as the speculative chats (the first decode step uses it)
+                    if (max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
+                        next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {
                             const bool sample_row = sampler && at + 1U == P;

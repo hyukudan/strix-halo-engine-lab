@@ -148,7 +148,7 @@ void enqueue_q8_0_a8_tiled(const Q8A8View& v, const DensePlan& plan) {
             "tiled Q8_0 x A8: two K-halves need one group, room for both halves, no accumulate");
     const std::uint32_t tiles = v.count / 16U;
     std::uint32_t split = v.split;
-    if (split == 0) split = tiles >= 256U || !plan.split_scratch ? 1U : tiles >= 96U ? 2U : 4U;
+    if (split == 0) split = plan.split_scratch ? q8_auto_split(v.count) : 1U;
     if (v.k_halves == 2U || v.hc_out) split = 1U;  // the second half / hc_expand run in the S = 1 epilogue
     require(split == 1U || (plan.split_scratch && plan.split_scratch_floats >= q8_0_a8_split_scratch_floats(v.count, v.x.rows, split)),
             "tiled Q8_0 x A8 split scratch");

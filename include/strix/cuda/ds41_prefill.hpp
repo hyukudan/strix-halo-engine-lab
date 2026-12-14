@@ -16,6 +16,7 @@
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_moe.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/ds41_host_pin_plan.hpp"
 #include "strix/ds41_host_pin_admission.hpp"
@@ -174,6 +175,10 @@ struct CudaPrefillOptions {
     int device = 0;
 
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
+    // Separate admission from verify. Both use the same physical step buffers and attention state.
+    bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
+    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128
+    std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph
     // segments (one launch per segment: [first, first Engram layer) and the rest + head), the positions, token ids
@@ -323,6 +328,7 @@ struct CudaMoeSite {
     const std::uint32_t* ids = nullptr;  // [rows][top_k] router order
     const float* weights = nullptr;      // [rows][top_k]
     float* shared = nullptr;           // [rows][hidden]: written by shared_expert(stream)
+    std::span<std::uint8_t> workspace;  // borrowed for this site only, stable across graph replays
     float* raw = nullptr;              // [rows * top_k][hidden] scratch for the raw expert vectors
     float* y = nullptr;                // [rows][hidden]: the site's output, y = (shared + low) + high
     std::function<void(cudaStream_t)> shared_expert;  // enqueues the shared expert into `shared`
@@ -343,6 +349,9 @@ struct CudaMoeSite {
 };
 
 struct CudaStepIo {
+    // Nonempty only for an eager prompt tile. [layer][expert], null gate = stream from file.
+    // The owner holds every non-null slot until step completes.
+    std::span<const ExpertWeights> prompt_experts;
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
     // on site.stream with the one-device combine's bits. Steps with a hook run eagerly (unless moe_site_graphs) and never read
@@ -485,7 +494,16 @@ public:
     // be known); step() / decode_residency() refuse such objects.
     void import_state(const deepseek41::AttentionState& state);
     void clear_decode_graphs() noexcept;  // drain before freeing external capture destinations
-    void reserve_decode_buffers();  // fixed ABI and boundary staging, before external arena planning
+    void reserve_decode_buffers(bool sections = true);
+    // Producer of draft_hidden. Only chain external dependencies between steps.
+    [[nodiscard]] cudaStream_t step_stream() const noexcept;
+    struct StepInventory {
+        std::size_t weights, core, attention, driver, sweep, batch, experts;
+        [[nodiscard]] std::size_t total() const noexcept {
+            return weights + core + attention + driver + sweep + batch + experts;
+        }
+    };
+    [[nodiscard]] StepInventory step_inventory() const noexcept;
     // A fresh sequence at position 0 without a prefill: every cache, carry and selection zeroed, no tokens; the next
     // step's rows start at position 0 (a pipeline FRONT that feeds the prompt as decode rows, as the pair's decode does).
     void reset_sequence();

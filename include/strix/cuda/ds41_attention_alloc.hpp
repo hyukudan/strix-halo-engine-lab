@@ -208,8 +208,9 @@ inline AllocationLedger decode_allocations(const DecodeAllocationOptions& o) {
     if (o.expert_tp) a.add("raw1", W, -1, std::size_t{o.rows} * o.top_k * o.hidden, 4);
     // DeviceBuffer's empty buffers do not allocate.
     if (o.moe_workspace) a.add("moe_ws", W, -1, o.moe_workspace);
-    a.add("pos", W, -1, 8, 8);
-    a.add("kvrows", W, -1, 8U * kHeadDim, 4);
+    const auto capacity = std::max(8U, o.rows);
+    a.add("pos", W, -1, capacity, 8);
+    a.add("kvrows", W, -1, capacity * kHeadDim, 4);
     a.add("router_counters", W, -1, 2, 4);
     a.add("sec_dev", W, -1, std::size_t{o.rows} * (4U * (kKvEntryBytes + kIdxEntryBytes) +
           40U * (4U + kTopK * 4U) + o.cand_stride) + 4096U);

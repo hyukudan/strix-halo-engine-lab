@@ -29,8 +29,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
+
+struct ss_budget_ledger;
 
 namespace strix::ds41::cuda {
 
@@ -65,6 +68,7 @@ struct TierSiteOptions {
     std::uint32_t max_predict = 8;         // predicted experts per row at most (set_predict)
     std::uint32_t prefetch_per_layer = 4;
     std::uint32_t prefetch_per_token = 48;
+    ss_budget_ledger* ledger = nullptr;  // outlives the context, records actual library allocations
     std::uint64_t device_bytes = 0;        // the library's device budget (the arena + its controls)
     std::uint64_t host_bytes = 0;          // the library's pinned budget
     bool diag = true;                      // keep the per-layer timeline (and the demand copies' dma_ms)
@@ -102,7 +106,7 @@ public:
     // Layer `layer`'s MoE site on `stream` (the step's first layer is layer 0; route_other launches another layer's
     // router on this layer's input). shared_join (CudaMoeSite::shared_join): the shared expert runs on the engine's side
     // branch, joined before the combine; hc_* (CudaMoeSite::hc_*): the FFN hc_expand folded into the combine.
-    void enqueue(std::uint32_t layer, std::uint32_t rows, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
+    void enqueue(std::uint32_t layer, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                  const std::function<void(cudaStream_t)>& shared_expert,
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,
                  cudaEvent_t shared_join = nullptr, const float* hc_residual = nullptr, const float* hc_mixes = nullptr, float* hc_out = nullptr,
@@ -151,7 +155,14 @@ public:
     // time, pinned drops, victim discards, clean copies kept / dropped, file-tier and clean-copy units now.
     [[nodiscard]] std::string tier3_json() const;
     static bool can_disk_tier() noexcept;  // the linked tierstream has SS_DG_DISK_TIER
+    [[nodiscard]] static constexpr std::uint64_t bank_slots(std::uint32_t rows, std::uint32_t k) noexcept {
+        return 2ULL * rows * k + 1U;  // two demand banks and the abort guard
+    }
+    [[nodiscard]] std::uint64_t predictor_bytes() const noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
+    // Between tokens. A synchronous callback may read the held slots, and must finish all
+    // consumers before it returns. Missing entries are supplied by the prompt streamer.
+    void with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume);
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
 
 private:

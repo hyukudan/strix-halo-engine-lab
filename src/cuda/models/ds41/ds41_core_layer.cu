@@ -2,6 +2,7 @@
 
 #include "strix/cuda/ds41_layer_core.hpp"
 #include "strix/head_argmax.hpp"
+#include "strix/cuda/core/dense.hpp"
 
 #include "ds41_cuda_common.cuh"
 
@@ -50,8 +51,21 @@ LayerCoreGeometry LayerCoreGeometry::from(const deepseek41::Config& c) {
     return g;
 }
 
+void LayerCoreBuffers::reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share) {
+    std::size_t split = 0;
+    for (const auto count : {g.q_lora + g.head_dim, g.q_out, g.o_groups * g.o_lora, g.hidden, 2U * g.inter}) {
+        const auto parts = ::strix::cuda::core::dense::q8_auto_split(count);
+        if (parts > 1U) split = std::max(split, q8_0_a8_split_scratch_floats(count, rows, parts));
+    }
+    const auto output = head ? std::size_t{rows} * g.vocab : 0U;
+    shared_storage = share && head;
+    const auto raw = std::size_t{rows} * g.top_k * g.hidden;
+    split_scratch.resize(shared_storage ? 0U : split);
+    logits.resize(shared_storage ? std::max({split, output, raw}) : output);
+}
+
 LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool embed, bool head, std::uint32_t max_rows,
-                     cudaStream_t s)
+                     cudaStream_t s, bool share_step_storage)
     : g_(LayerCoreGeometry::from(f.config())), first_(first), end_(end), rows_(max_rows), max_rows_(max_rows) {
     require(first < end && max_rows > 0, "layer core range");
     const auto cfg = f.config();
@@ -93,6 +107,7 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
         has_head_ = true;
     }
     // buffers
+    const auto before = device_buffer_bytes().load();
     const std::size_t R = max_rows, H = g_.hidden;
     b_.rows = max_rows;
     b_.stream.resize(R * 4U * H);
@@ -119,17 +134,14 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
     b_.qa.resize(max_rows, g_.q_lora);
     b_.oa.resize(max_rows, g_.q_out);
     b_.la.resize(max_rows, g_.o_groups * g_.o_lora);
-    std::size_t split = 0;
-    for (const std::uint32_t count : {b_.qkv_stride, g_.q_out, g_.o_groups * g_.o_lora, g_.hidden, 2U * g_.inter})
-        split = std::max(split, q8_0_a8_split_scratch_floats(count, max_rows, 4));
-    b_.split_scratch.resize(split);
+    b_.reserve_step_storage(g_, head, share_step_storage);
     b_.workspace.resize(std::max({hc_mix_workspace_bytes(max_rows, g_.hidden), shared_expert_workspace_bytes(max_rows, g_.inter),
                                   engram_workspace_bytes(max_rows, g_.engram_cols, g_.hidden)}));
     if (head) {
-        b_.logits.resize(R * g_.vocab);
         // [R] candidates, then the shared head pick's chunk workspace (12-byte words, the same size as a candidate)
         b_.candidates.resize(R + strix::head_argmax::workspace_bytes(static_cast<std::uint32_t>(R)) / sizeof(ArgmaxCandidate));
     }
+    b_.working_bytes = device_buffer_bytes() - before;
 }
 
 void LayerCore::set_rows(std::uint32_t rows) {
@@ -213,8 +225,8 @@ void LayerCore::attn_q(std::uint32_t layer, cudaStream_t s) {
     v.x = b_.xa.view();
     v.x.rows = rows_;
     v.out = b_.qkv.get();
-    v.split_scratch = b_.split_scratch.get();
-    v.split_scratch_floats = b_.split_scratch.size();
+    v.split_scratch = b_.split_storage().get();
+    v.split_scratch_floats = b_.split_storage().size();
     enqueue_q8_0_a8(v, s);
     tap(label("q_a", layer, "", "qr"), b_.qkv.get(), g_.q_lora, b_.qkv_stride);
     NormView n;
@@ -234,8 +246,8 @@ void LayerCore::attn_q(std::uint32_t layer, cudaStream_t s) {
     qb.x = b_.qa.view();
     qb.x.rows = rows_;
     qb.out = b_.q.get();
-    qb.split_scratch = b_.split_scratch.get();
-    qb.split_scratch_floats = b_.split_scratch.size();
+    qb.split_scratch = b_.split_storage().get();
+    qb.split_scratch_floats = b_.split_storage().size();
     enqueue_q8_0_a8(qb, s);
     tap(label("q_b", layer, "", "q"), b_.q.get(), g_.q_out);
     tap(label("kv", layer, "", "kvrow"), b_.qkv.get() + b_.kv_offset, g_.head_dim, b_.qkv_stride);
@@ -254,8 +266,8 @@ void LayerCore::attn_output(std::uint32_t layer, cudaStream_t s) {
     a.width = g_.q_out / g_.o_groups;
     a.x = oa;
     a.out = b_.o_low.get();
-    a.split_scratch = b_.split_scratch.get();
-    a.split_scratch_floats = b_.split_scratch.size();
+    a.split_scratch = b_.split_storage().get();
+    a.split_scratch_floats = b_.split_storage().size();
     enqueue_q8_0_a8(a, s);
     tap(label("o_a", layer, "", "o_low"), b_.o_low.get(), ol);
     auto la = b_.la.view();
@@ -270,8 +282,8 @@ void LayerCore::attn_output(std::uint32_t layer, cudaStream_t s) {
         v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, rows_, half, ol};
         v.out = b_.y.get();
         v.accumulate = h > 0;
-        v.split_scratch = b_.split_scratch.get();
-        v.split_scratch_floats = b_.split_scratch.size();
+        v.split_scratch = b_.split_storage().get();
+        v.split_scratch_floats = b_.split_storage().size();
         enqueue_q8_0_a8(v, s);
     }
     tap(label("o_b", layer, "", "y"), b_.y.get(), g_.hidden);

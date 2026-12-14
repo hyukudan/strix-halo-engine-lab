@@ -701,7 +701,7 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
     b.out = w.routes;
     bool order_built = false;
     for (std::uint32_t k = 0; k < r.range_count; ++k) {
-        const MoeRange& g = r.ranges[k];
+        const MoeRange g = r.acquire ? r.acquire(k) : r.ranges[k];
         if (g.first >= g.end) continue;
         if (g.ready) {
             if (g.wait_begin) STRIX_CUDA_CHECK(cudaEventRecord(g.wait_begin, stream));
@@ -738,7 +738,9 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
             enqueue_routed_gate_up(gu, stream);
             enqueue_routed_down(d, stream);
         }
+        if (g.consumed) STRIX_CUDA_CHECK(cudaEventRecord(g.consumed, stream));
     }
+    if (r.shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(stream, r.shared_join, 0));
     if (!order_built) {
         // routes of the original ids for the combine's order (one expert's entries: the cheapest restriction)
         b.ids = l.ids;

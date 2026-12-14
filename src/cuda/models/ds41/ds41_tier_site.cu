@@ -120,7 +120,6 @@ struct TierSite::Impl {
     std::deque<Event> ev_fork, ev_join;
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
-    DeviceBuffer<std::uint8_t> workspace;
     std::vector<ss_dg_unit> seed;  // the seed keys as (gated, unit), read by ts_open
     ss_dg_stats before{};
     TierTokenStats last{};
@@ -208,7 +207,7 @@ struct TierSite::Impl {
         b.margin_fraction = 0;
         b.tier_mode = TS_TIER_MODE_EXCLUSIVE;
         b.dynamic_slots_per_layer = 2;  // the plan's billing only: dg_spare_slots sets the arena's D
-        b.ring_slots = 2U * o.max_rows * K + 1U;
+        b.ring_slots = static_cast<std::uint32_t>(TierSite::bank_slots(o.max_rows, K));
         b.host_spare_units = o.host_spares;  // (+ the inclusive share: the replica adds it)
         ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan.value), "plan");
         ss_options so;
@@ -292,6 +291,7 @@ struct TierSite::Impl {
             so.dg_wb_layer_bytes = p.layer_bytes;
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
+        so.budget = o.ledger;
         (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_open(desc, &b, plan, &so, &c.value), "open");
         (void)weight::source_mtime_ns(*o.source);
@@ -319,7 +319,6 @@ struct TierSite::Impl {
         d_pred.zero();
         d_scores.resize(std::size_t{o.max_rows} * s.experts);
         d_pred_w.resize(kMaxPred);
-        workspace.resize(moe_layer_workspace_bytes(o.max_rows, s));
         ts_check(ts_stats_dg(c, &before), "stats");
     }
     void abort() noexcept {
@@ -342,13 +341,14 @@ TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& option
 
 TierSite::~TierSite() = default;
 
-void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
+void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry) {
     auto& m = *impl_;
     if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     const auto& s = m.s;
+    if (workspace.size() < moe_layer_workspace_bytes(m.o.max_rows, s)) throw std::invalid_argument("tier site MoE scratch");
     const int g = static_cast<int>(l);
     int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
     const bool fork = m.predict && l + 1U < m.L && route_other;
@@ -364,7 +364,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(ids), static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
     // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
     if (shared_expert && !shared_join) shared_expert(st);
-    const MoeLayerScratch scratch = moe_layer_workspace_views(m.workspace.get(), m.o.max_rows, s);
+    const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), m.o.max_rows, s);
     ExpertWeights w;
     w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
     w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
@@ -670,6 +670,59 @@ std::vector<std::uint32_t> TierSite::residency() const {
     return out;
 }
 
+void TierSite::with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume) {
+    auto& m = *impl_;
+    if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    const auto E = m.s.experts;
+    std::vector<ExpertWeights> weights(std::size_t{m.L} * E);
+#if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
+    // Only Device keys appear in residency(). Never request a promotion. The engine is
+    // single-owner between token boundaries. No eviction, export or prediction here.
+    std::vector<std::vector<std::int32_t>> ids(m.L);
+    for (auto k : residency()) ids.at(k / E).push_back(static_cast<std::int32_t>(k % E));
+    std::vector<int> held;
+    held.reserve(m.L);
+    try {
+        for (std::uint32_t l = 0; l < m.L; ++l) {
+            if (ids[l].empty()) continue;
+            const auto g = static_cast<int>(l);
+            const auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
+            if (status == TS_E_CAPACITY) continue;  // pinned spare target: serve this layer entirely from file
+            ts_check(status, "hold prompt hits");
+            held.push_back(g);
+        }
+        // Under the holds these entries are immutable. Refuse an aborted or absent
+        // view before issuing any D2D read, even when the prompt uses only a subset.
+        std::uint32_t aborted = 0;
+        std::vector<std::int32_t> slots(weights.size());
+        STRIX_CUDA_CHECK(cudaMemcpy(&aborted, m.v.abort, sizeof(aborted), cudaMemcpyDeviceToHost));
+        STRIX_CUDA_CHECK(cudaMemcpy(slots.data(), m.v.slot_of, slots.size() * sizeof(slots[0]), cudaMemcpyDeviceToHost));
+        if (aborted) throw std::runtime_error("aborted prompt expert view");
+        for (const int g : held) {
+            const auto l = static_cast<std::uint32_t>(g);
+            for (const auto id : ids[l]) {
+                const auto k = l * E + static_cast<std::uint32_t>(id);
+                const auto slot = static_cast<std::uint32_t>(slots[k]);
+                if (slot >= m.v.slots || slot == m.v.guard_slot) throw std::runtime_error("missing held prompt expert");
+                const auto part = [&](int i) {
+                    const auto& p = m.v.parts[i];
+                    return static_cast<const std::uint8_t*>(p.base) + slot * p.stride;
+                };
+                weights[k] = {part(0), part(1), part(2)};
+            }
+        }
+        consume(weights);
+    } catch (...) {
+        (void)cudaDeviceSynchronize();  // exceptional drain before releasing borrowed addresses
+        for (int g : held) (void)ts_dg_keep(m.c, g, nullptr, 0);
+        throw;
+    }
+    for (int g : held) ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release prompt hits");
+#else
+    consume(weights);
+#endif
+}
+
 bool TierSite::can_set_sched() noexcept {
 #ifdef SS_DG_SET_SCHED
     return true;
@@ -751,6 +804,10 @@ std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
 
 std::uint32_t TierSite::device_experts() const noexcept { return impl_->residents; }
 
+std::uint64_t TierSite::predictor_bytes() const noexcept {
+    const auto& m = *impl_;
+    return m.d_pred.size() * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
+}
 std::uint64_t TierSite::device_bytes() const noexcept { return std::uint64_t{impl_->v.slots} * impl_->s.expert_bytes(); }
 
 std::uint64_t TierSite::host_bytes() const noexcept { return impl_->before.blocks * impl_->s.expert_bytes(); }

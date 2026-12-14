@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <span>
 #include <stdexcept>
 
 namespace dc = strix::ds41::cuda;
@@ -89,8 +90,13 @@ struct Window {
     dc::A8Buffer input;
     dc::DeviceBuffer<std::uint32_t> ids;
     dc::DeviceBuffer<float> weights, shared, raw, combined;
+    dc::DeviceBuffer<std::uint8_t> scratch;  // the caller-owned MoE layer workspace TierSite::enqueue borrows
+    std::size_t scratch_bytes;
     unsigned hidden;
-    explicit Window(unsigned width) : hidden(width) {
+    explicit Window(const dc::MoeShape& shape)
+        : scratch_bytes(dc::moe_layer_workspace_bytes(max_rows, shape)), hidden(shape.hidden) {
+        const unsigned width = hidden;
+        scratch.resize(scratch_bytes);
         input.resize(max_rows, width);
         std::vector<std::int8_t> codes(max_rows * width);
         for (std::size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<std::int8_t>(int(i % 23) - 11);
@@ -121,7 +127,7 @@ struct Window {
             STRIX_CUDA_CHECK(cudaMemcpyAsync(pred, ids.get(), rows * k * sizeof(unsigned), cudaMemcpyDeviceToDevice, side));
         };
         for (unsigned l = 0; l < count; ++l)
-            site.enqueue(l, rows, input.view(), ids.get(), weights.get(), shared.get(), raw.get() + l * k * rows * hidden,
+            site.enqueue(l, rows, std::span<std::uint8_t>(scratch.get(), scratch_bytes), input.view(), ids.get(), weights.get(), shared.get(), raw.get() + l * k * rows * hidden,
                          combined.get() + l * rows * hidden, {}, predict, stream.get());
     }
 };
@@ -228,7 +234,7 @@ int main(int argc, char** argv) try {
     Fixture fixture;
     fixture.write();
     dc::GgufExpertReader reader(fixture.path.string());
-    Window w(reader.shape().hidden);
+    Window w(reader.shape());
     dc::TierSiteOptions o;
     o.model = fixture.path.string();
     o.layers = layers;

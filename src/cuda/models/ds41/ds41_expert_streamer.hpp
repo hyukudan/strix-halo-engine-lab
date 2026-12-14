@@ -83,6 +83,21 @@ private:
     std::size_t n_ = 0;
 };
 
+// A prompt borrows resident weights read-only. Only the routed union gets staged,
+// in two alternating groups, independent of the decode bank and its policy.
+class ExpertSweep {
+public:
+    ExpertSweep(const MoeShape& shape, std::uint32_t rows, std::uint32_t group);
+    ~ExpertSweep();
+    void enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
+                 std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream);
+    std::size_t pinned_bytes() const noexcept;
+    std::size_t device_bytes() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class ExpertStreamer {
 public:
     ExpertStreamer(FileReader& file, StreamerPlan plan);
@@ -139,6 +154,7 @@ public:
     [[nodiscard]] const StreamerPlan& plan() const noexcept { return p_; }
 
 private:
+    friend class ExpertSweep;
     struct Event;
     struct Slot {
         std::unique_ptr<DeviceBuffer<std::uint8_t>> buf;

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace strix::ds41::cuda {
 
@@ -176,6 +177,7 @@ struct MoeRange {
     // timing (optional, with ready): recorded on the stream just before / after the wait for ready, so their elapsed
     // time is the time the stream sat idle waiting for the range's copy (null: not recorded)
     cudaEvent_t wait_begin = nullptr, wait_end = nullptr;
+    cudaEvent_t consumed = nullptr;  // last down read, before reusing a bounded slot
 };
 struct MoeRangesView {
     MoeLayerView layer;                      // weights unused
@@ -183,6 +185,9 @@ struct MoeRangesView {
     std::uint32_t* mapped_ids = nullptr;     // [capacity][top_k] scratch (with perm)
     const MoeRange* ranges = nullptr;
     std::uint32_t range_count = 0;
+    // Eager streaming: acquire one group after the preceding down was submitted.
+    std::function<MoeRange(std::uint32_t)> acquire;
+    cudaEvent_t shared_join = nullptr;
 };
 void enqueue_moe_layer_ranges(const MoeRangesView& view, cudaStream_t stream);
 

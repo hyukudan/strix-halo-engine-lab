@@ -114,6 +114,23 @@ void test_real(const Files& f) {
     for (std::uint32_t s = 0; s < stages; ++s) ring_bad += mismatches(device.ring(s), host_ring(state, s));
     report("ring seeding, 130 positions over 128 slots, 3 stages", ring_bad);
 
+    // The target hands off the same three hidden layers in both prompt schedules.
+    for (const std::uint32_t width : {6U, 128U}) {
+        device.reset(0);
+        strix::ds41::cuda::DeviceBuffer<float> source(hidden_rows.size());
+        source.upload(hidden_rows);
+        strix::ds41::cuda::Stream producer;
+        for (std::uint32_t at = 0; at < seed_rows; at += width) {
+            const auto* src = source.get() + std::size_t{at} * main_width;
+            const auto n = std::min(width, seed_rows - at);
+            if (at + n < seed_rows) device.enqueue_hidden_device(src, n, producer.get());
+            else device.append_hidden_device(src, n, producer.get());
+        }
+        std::size_t bad = 0;
+        for (std::uint32_t s = 0; s < stages; ++s) bad += mismatches(device.ring(s), host_ring(state, s));
+        report("hidden append ring width " + std::to_string(width), bad);
+    }
+
     const auto host1 = draft(w, state, 1000U, true);
     CudaDraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);
@@ -235,6 +252,29 @@ void test_real(const Files& f) {
         std::size_t rb = 0;
         for (std::uint32_t s = 0; s < stages; ++s) rb += mismatches(device.ring(s), host_ring(sb, s));
         report("two appends from one device buffer rewritten in between", rb);
+
+        // A graph on a nonblocking producer immediately overwrites the same
+        // input after each enqueue. No host fence until the final append.
+        device.reset(0);
+        strix::ds41::cuda::Stream producer;
+        strix::ds41::cuda::DeviceBuffer<float> rewrite(b_rows.size());
+        rewrite.upload(b_rows);
+        src.upload(a_rows);
+        auto st = producer.get();
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        STRIX_CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(src.get(), rewrite.get(), b_rows.size() * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        STRIX_CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+        STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        device.enqueue_hidden_device(src.get(), 3, st);
+        STRIX_CUDA_CHECK(cudaGraphLaunch(exec, st));
+        device.append_hidden_device(src.get(), 3, st);
+        STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+        STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+        rb = 0;
+        for (std::uint32_t s = 0; s < stages; ++s) rb += mismatches(device.ring(s), host_ring(sb, s));
+        report("event-ordered producer graph overwrite", rb);
     }
     for (int i = 0; i < 3; ++i) {
         CudaDraftTimes t;

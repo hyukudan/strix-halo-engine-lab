@@ -176,6 +176,14 @@ void test_ds41_rebind() {
         }
         const auto all = sh.hash_sequence(tokens);
         const std::size_t per = static_cast<std::size_t>(sh.layers()) * sh.columns();
+        for (std::size_t width : {6U, 128U}) {
+            strix::ds41::EngramHasher stepped(ds41_contract());
+            std::vector<std::uint64_t> result(all.size());
+            for (std::size_t begin = 0; begin < tokens.size(); begin += width)
+                for (auto i = begin; i < std::min(begin + width, tokens.size()); ++i)
+                    stepped.push(tokens[i], std::span<std::uint64_t>(result).subspan(i * per, per));
+            expect(result == all, "six-row and wide prompt Engram history");
+        }
         std::vector<std::uint64_t> one(sh.columns());
         bool equal_rows = true;
         for (std::size_t t = 0; t < tokens.size(); ++t)
