@@ -17,6 +17,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${ROOT}/src/cuda/core/dense/dense_big.cu"
     "${ROOT}/src/cuda/core/dense/dense_mma.cu"
     "${ROOT}/src/cuda/core/dense/nvfp4.cu"
+    "${ROOT}/src/cuda/core/launch_context_table.hpp"
     "${ROOT}/src/cuda/core/lowprec/bound_fp8.cuh"
     "${ROOT}/src/qwen35/cuda/engine_decode.cu"
     "${ROOT}/src/qwen35/cuda/engine_impl.cuh"

@@ -72,6 +72,7 @@
 {"STRIX_CUDA_DECODE_KEY_BLOCK", "choice", "site", "unclassified", ""},
 {"STRIX_CUDA_DECODE_PLAN_RECEIPT", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_DECODE_ROWS_MAX", "text", "site", "unclassified", "docs/engine/cuda-backend.md"},
+{"STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE", "flag", "on", "unclassified", "docs/engine/cuda-backend.md"},
 {"STRIX_CUDA_DFLASH_LOCAL_GROUP", "flag", "off", "unclassified", ""},
 {"STRIX_CUDA_DFLASH_RADIX_TOP16", "flag", "on", "unclassified", ""},
 {"STRIX_CUDA_ENGRAM_BF16", "flag", "off", "unclassified", "docs/optimizations.md"},

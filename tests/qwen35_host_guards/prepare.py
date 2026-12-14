@@ -68,7 +68,8 @@ parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          body(big, "Scratch& scratch()"), body(big, "cudaError_t bind_device("),
          body(big, "cudaError_t get_table("), body(big, "void dense_big_release("),
          body(big, "BigCtx::~BigCtx()"), body(big, "BigCtx* dense_big_ctx_create()"),
-         body(big, "void dense_big_ctx_destroy("), body(big, "bool dense_big_fast8_supported()"),
+         body(big, "void dense_big_ctx_destroy("), body(big, "bool launch_cache_enabled()"),
+         body(big, "bool dense_big_fast8_supported()"),
          body(big, "bool dense_big_fast4_supported()"),
          body(big, "bool dense_big_supported(")]
 (out / "audit_big.inc").write_text("\n".join(parts))
@@ -109,9 +110,10 @@ last_prefill_check = text.index("        if (pf_slots < 1 || pf_slots > 2)", a)
 b = text.index(";", last_prefill_check) + 1
 (out / "audit_cli.inc").write_text("void cli(unsigned pf_repeat, unsigned pf_slots) {" + text[a:b] + "}")
 
-# Keep host attribute initialization verbatim, replacing only the kernel symbol/size.
+# Keep host attribute initialization verbatim, replacing only the kernel symbol/size. The ceiling goes through
+# reserve_smem (verbatim too) and the real per-context table; the fixture supplies the context id and the symbol.
 import re
-parts = []
+parts = ["template <class Kernel>\n" + body(big, "cudaError_t reserve_smem(")]
 big8 = "src/cuda/core/lowprec/bound_fp8.cuh"  # the e4m3 launcher moved to the shared low-precision home
 for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "    BigArgs b = a;", 1),
                                          ("big8", big8, "cudaError_t enqueue_bound_fp8(", "    BigArgs b = a;", 2)]:
@@ -119,7 +121,8 @@ for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "  
     text = text[text.index("{", text.index(marker)) + 1:text.index(stop)]
     text = re.sub(r"    using C = [^;]+;", "", text)
     text = re.sub(r"    if \(!epilogue_alias_ok\([^;]+;", "", text)  # argument contract, not attribute initialisation
-    text = re.sub(r"big_kernel(?:_f8)?<[^>]+>", str(kernel), text).replace("C::SMEM", "1")
+    text = re.sub(r"big_kernel(?:_f8)?<[^>]+>", f"audit_symbol({kernel})", text).replace("C::SMEM", "1")
+    assert "reserve_smem(audit_symbol(" in text, "the launcher reserves its shared memory through reserve_smem"
     parts.append("cudaError_t attr_" + name + "() {" + text + "return cudaSuccess; }")
 text = body("src/cuda/core/attn_flash.cu", "cudaError_t attention_prefill_flash(")
 flash_sms = text[text.index("\n", text.index("if (!can_launch_prefill_flash")):text.index("    const FlashPlan pl")]

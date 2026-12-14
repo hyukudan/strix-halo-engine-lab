@@ -192,8 +192,7 @@ template <int NT, int BKB, int STG>
 cudaError_t enqueue_bound_fp8(const BigArgs& a, std::uint32_t out, std::uint32_t rows, cudaStream_t s) {
     using C = Cfg8<NT, BKB, STG>;
     if (!epilogue_alias_ok(a, out, rows, true)) return cudaErrorInvalidValue;
-    // CUDA applies attributes to the current device; no process-global initialization flag.
-    if (auto e = cudaFuncSetAttribute(big_kernel_f8<NT, BKB, STG>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM); e != cudaSuccess) return e;
+    if (auto e = reserve_smem(big_kernel_f8<NT, BKB, STG>, C::SMEM); e != cudaSuccess) return e;
     BigArgs b = a;
     b.tiles_x = (out + C::Outputs - 1) / C::Outputs;
     b.tiles_y = (rows + C::BN - 1) / C::BN;
