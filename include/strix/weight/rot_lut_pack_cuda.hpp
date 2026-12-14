@@ -53,6 +53,9 @@ struct PairCalibOptions {
     // Device working set of one slab of rows besides the resident factor (2 k^2 + 2 k * 64 doubles). A row costs
     // about 36 k bytes, so the default holds 2304 x 5120 in one slab; rows are independent, slabs change no byte.
     std::size_t max_slab_bytes = std::size_t{2} << 30U;
+    // Fast mode (--cuda-fast): GPU FP64 Reverse-Cholesky factor + FP32 FFMA row coder (not bitwise identical to CPU
+    // FP64, ~50x-100x faster on workstation Blackwell). Default false keeps bit-exact FP64 parity with CPU.
+    bool fast = false;
 };
 
 // The calibrated codes of one matrix and pair_calib::MatrixResult (the per-row sums added in row order).
@@ -80,6 +83,18 @@ public:
     // failure.
     void code_rows(PairDeviceFormat format, std::span<const float> w, std::size_t rows, const std::shared_ptr<const calib::Factor>& factor,
                    bool feedback, bool refit, unsigned sweeps, PairCalibRows& out, unsigned threads = 1U);
+
+    // Fast-mode GPU factor builder (--cuda-fast): builds the FP64 Reverse-Cholesky factor directly on the GPU from
+    // source-basis moments (lower triangle filled, k x k), caches it by `factor_token` (0 = never reuse), and returns
+    // the 32-probe Rademacher identity_error. Requires PairCalibOptions::fast == true.
+    double bind_moments_gpu(std::uint64_t factor_token, std::span<const double> raw_moments_lower, std::size_t k, double damp,
+                            bool act_order, bool& rebuilt, double bound = 1.0e-5);
+
+    // Codes rows against the factor currently resident on the device (built by bind_moments_gpu). Requires fast == true.
+    void code_rows_resident(PairDeviceFormat format, std::span<const float> w, std::size_t rows, std::size_t columns, bool feedback,
+                            bool refit, unsigned sweeps, PairCalibRows& out);
+
+    [[nodiscard]] bool fast() const noexcept;
 
     struct Impl;
 

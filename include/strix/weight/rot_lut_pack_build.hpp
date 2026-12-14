@@ -63,6 +63,7 @@ struct Recipe {
     std::optional<double> iso_var{};     // output-variance correction of the row scales (the vocabulary head)
     unsigned threads = 1U;               // never changes the bytes
     bool act_order = true;               // pair formats: sort 64-col blocks by descending tr(H'_gg) before LDLQ
+    bool cuda_fast = false;              // pair formats: --cuda-fast (GPU FP64 factor + FP32 FFMA coder)
 };
 
 struct CodedMatrix {
@@ -218,6 +219,10 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
         constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@2";
         hash.update(pair_tag.data(), pair_tag.size());
         number(recipe.act_order ? 1U : 0U);
+        if (recipe.cuda_fast) {
+            constexpr std::string_view fast_tag = "cuda-fast-f32@1";
+            hash.update(fast_tag.data(), fast_tag.size());
+        }
     }
     number(cone ? 1U : 0U);
     if (cone) {
@@ -427,6 +432,41 @@ inline CodedMatrix code_pair_matrix(cuda_pack::PairCalibDevice& device, std::spa
     out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
     out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
     out.factor_identity_error = factor->identity_error;
+    return out;
+}
+
+// Fast CUDA calibrated coder (--cuda-fast): codes against a factor built and resident on the GPU via
+// PairCalibDevice::bind_moments_gpu().
+template <class P>
+inline CodedMatrix code_pair_matrix_resident(cuda_pack::PairCalibDevice& device, std::span<const float> w, std::size_t rows,
+                                             std::size_t columns, double factor_identity_error, const Recipe& recipe) {
+    namespace pair = core::rot_lut_pair;
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument(std::string(P::kName) + " pack: bad matrix size");
+    const typename P::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument(std::string(P::kName) + " pack: a matrix needs complete 64-column groups and tiles");
+    for (const float v : w)
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
+    cuda_pack::PairCalibRows coded;
+    device.code_rows_resident(P::kDevice, w, rows, columns, recipe.options.feedback, recipe.options.refit, recipe.options.cd_sweeps, coded);
+    std::vector<typename P::Group> groups(coded.scales.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        pair::Pairs pairs;
+        for (unsigned p = 0; p < pair::kPairs; ++p) pairs.code[p] = coded.codes[g * pair::kPairs + p];
+        pairs.scale = coded.scales[g];
+        groups[g] = P::encode(pairs);
+    }
+    CodedMatrix out;
+    out.bits = P::kBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.calibrated = true;
+    out.entry.payload = P::image(shape, groups);
+    out.relative_weight_error = coded.weight_energy > 0.0 ? coded.weight_error / coded.weight_energy : 0.0;
+    out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
+    out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
+    out.factor_identity_error = factor_identity_error;
     return out;
 }
 

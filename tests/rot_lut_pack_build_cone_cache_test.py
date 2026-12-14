@@ -96,8 +96,8 @@ def run_build(exe: Path, weights: Path, plan: Path, moments: Path, heldout: Path
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} /path/to/strix-rot-lut-pack-build", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print(f"usage: {sys.argv[0]} /path/to/strix-rot-lut-pack-build [--cuda]", file=sys.stderr)
         return 2
     exe = Path(sys.argv[1])
     width = 64
@@ -166,8 +166,38 @@ def main() -> int:
         if pack_cached.read_bytes() != pack_nocache.read_bytes():
             raise AssertionError("cached pack bytes differ from --no-factor-cache pack bytes")
         print("ok: FactorCache reuses cone= factors (w1/w3/275), distinguishes tau & pool, and is byte-identical to --no-factor-cache")
+
+        if "--cuda" in sys.argv[2:]:
+            cuda_plan = d / "cuda_plan.txt"
+            cuda_plan.write_text(
+                "e0.w1 275 expert-gate exp0 cone=pool\n"
+                "e0.w3 275 expert-up exp0 cone=pool\n"
+                "layers.0.mlp.experts.0.down_proj.weight 275 expert-down exp0_h cone=pool\n",
+                encoding="ascii",
+            )
+            pack_cpu2 = d / "cpu2.pack"
+            pack_cuda = d / "cuda.pack"
+            pack_fast = d / "fast.pack"
+            run_build(exe, weights, cuda_plan, moments, heldout, pack_cpu2, [])
+            recs_cuda = run_build(exe, weights, cuda_plan, moments, heldout, pack_cuda, ["--cuda"])
+            recs_fast = run_build(exe, weights, cuda_plan, moments, heldout, pack_fast, ["--cuda-fast"])
+            if pack_cpu2.read_bytes() != pack_cuda.read_bytes():
+                raise AssertionError("CLI CPU pack bytes differ from --cuda pack bytes")
+            by_c = {r["tensor"]: r for r in recs_cuda if "tensor" in r}
+            by_f = {r["tensor"]: r for r in recs_fast if "tensor" in r}
+            assert by_f["e0.w1"]["factor_reused"] is False and by_f["e0.w3"]["factor_reused"] is True
+            assert by_f["layers.0.mlp.experts.0.down_proj.weight"]["cone_target"] == "own-diagonal"
+            for t in by_c:
+                ec = by_c[t]["relative_output_error"]
+                ef = by_f[t]["relative_output_error"]
+                rel = abs(ef - ec) / max(ec, 1e-12)
+                assert rel < 0.01, f"--cuda-fast diverged on {t}: exact={ec} fast={ef}"
+            print("ok: CLI CPU == --cuda bitwise, --cuda-fast matches within <1% and reuses GPU factor across w1/w3")
     return 0
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(f"usage: {sys.argv[0]} /path/to/strix-rot-lut-pack-build [--cuda]", file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())

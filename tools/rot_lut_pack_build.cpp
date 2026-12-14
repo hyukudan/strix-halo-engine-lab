@@ -124,6 +124,7 @@ struct Args {
     bool factor_cache = true;
     unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
     bool cuda = false;
+    bool cuda_fast = false;
     int cuda_device = 0;
     bool hip = false;  // the HIP plain pair coder (strix/weight/rot_lut_pack_hip.hpp)
     int hip_device = 0;
@@ -145,8 +146,8 @@ struct Job {
 constexpr const char* kUsage =
     "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
-    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
-    "[--jobs N] [--cuda|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
+    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] "
+    "[--jobs N] [--cuda|--cuda-fast|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
@@ -180,6 +181,11 @@ Args parse(int argc, char** argv) {
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--cuda") a.cuda = true;
+        else if (key == "--cuda-fast") {
+            a.cuda = true;
+            a.cuda_fast = true;
+            a.recipe.cuda_fast = true;
+        }
         else if (key == "--cuda-device") {
             a.cuda = true;
             a.cuda_device = static_cast<int>(number(key, value(), 0.0, 1024.0));
@@ -476,9 +482,11 @@ struct Statistics {
 struct FactorCache {
     struct Slot {
         std::shared_ptr<const rl::calib::Factor> factor;
+        std::uint64_t gpu_token = 0;
         std::size_t uses = 0;  // plan lines still to code against this input
     };
     std::map<std::string, Slot> inputs;
+    std::uint64_t next_token = 1U;
 };
 
 Statistics read_statistics(const std::string& path, const wei::calib::Provenance& heldout) {
@@ -504,9 +512,9 @@ int build(const Args& a, const Job& job) {
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
     if (a.cuda)
-        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 / rot-lut275 matrices (plain and calibrated) use CUDA; "
+        std::fprintf(stderr, "cuda coder enabled (device %d%s): rot-lut325 / rot-lut275 matrices (plain and calibrated) use CUDA; "
                              "others stay on CPU\n",
-                     a.cuda_device);
+                     a.cuda_device, a.cuda_fast ? ", fast GPU FP64 factor + FP32 FFMA" : ", bit-exact FP64");
     if (a.hip)
         std::fprintf(stderr, "hip coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use HIP; others stay on CPU\n", a.hip_device);
     // The calibrated pair coder's device session, opened at the first calibrated pair matrix; it keeps the last factor
@@ -594,6 +602,8 @@ int build(const Args& a, const Job& job) {
         recipe.iso_var = line.iso_var;
         recipe.threads = threads;
         std::shared_ptr<const rl::calib::Factor> factor;
+        double gpu_factor_identity_error = 0.0;
+        bool use_gpu_factor = false;
         wei::Digest256& calibration = out.calibration;
         bool& factor_reused = out.factor_reused;
         double& tau = out.tau;
@@ -630,7 +640,47 @@ int build(const Args& a, const Job& job) {
             };
             const auto* input = full(line.input);
             const std::string key = factor_key(line, source.columns, recipe.damp, recipe.act_order);
-            if (!line.cone.empty()) {
+            if (pair && a.cuda_fast) {
+                if (!calib_device) {
+                    rl::cuda_pack::PairCalibOptions options;
+                    options.device = a.cuda_device;
+                    options.fast = true;
+                    calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
+                }
+                std::uint64_t token = 0U;
+                if (cache) {
+                    const auto slot = cache->inputs.find(key);
+                    if (slot != cache->inputs.end()) {
+                        if (slot->second.gpu_token == 0U) slot->second.gpu_token = cache->next_token++;
+                        token = slot->second.gpu_token;
+                        if (--slot->second.uses == 0U) cache->inputs.erase(slot);
+                    }
+                }
+                bool rebuilt = false;
+                if (!line.cone.empty()) {
+                    const auto target = cone_target_of(line);
+                    const wei::calib::InputMoments* pooled = nullptr;
+                    if (target == rl::calib::ConeTarget::pooled) {
+                        pooled = full(line.cone);
+                        wei::calib::require_rows(*pooled, "calibration");
+                    }
+                    tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
+                    static const std::vector<double> empty_moments;
+                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
+                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
+                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, moments, source.columns, 0.0, recipe.act_order, rebuilt);
+                    const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
+                                               tau, target};
+                    calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
+                } else {
+                    wei::calib::require_rows(*input, "calibration");
+                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, input->h, source.columns, recipe.damp, recipe.act_order,
+                                                                               rebuilt);
+                    calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
+                }
+                factor_reused = !rebuilt;
+                use_gpu_factor = true;
+            } else if (!line.cone.empty()) {
                 // A routed expert: gate/up shrink toward the bank's pooled input moments; down_proj/w2 (or explicit
                 // cone=self-diag) shrinks toward the expert's own diag(H_e) to avoid cross-expert hidden basis mixing.
                 const auto target = cone_target_of(line);
@@ -656,7 +706,13 @@ int build(const Args& a, const Job& job) {
             }
         }
         const auto code_started = Clock::now();
-        if (pair && a.cuda) {
+        if (pair && use_gpu_factor) {
+            out.coded = line.bits == rl::kPair275Bits
+                ? rl::build::code_pair_matrix_resident<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns,
+                                                                                 gpu_factor_identity_error, recipe)
+                : rl::build::code_pair_matrix_resident<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns,
+                                                                                 gpu_factor_identity_error, recipe);
+        } else if (pair && a.cuda) {
             // Bitwise the CPU calibrated coder's entry and numbers (rot_lut_pack_cuda.hpp).
             if (!calib_device) {
                 rl::cuda_pack::PairCalibOptions options;

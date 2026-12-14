@@ -496,14 +496,54 @@ void check_calibrated_cases() {
 }
 
 template <class P>
+void check_cuda_fast_cases() {
+    rl::cuda_pack::PairCalibOptions options;
+    options.device = g_device;
+    options.fast = true;
+    rl::cuda_pack::PairCalibDevice fast_dev(options);
+    const std::string name = std::string(P::kName);
+    for (const bool act_order : {true, false}) {
+        const std::size_t rows = 64, columns = 384;
+        const auto moments = sampled_moments(columns, 31U, 32U);
+        const auto w = weights(rows, columns, 32U);
+        const auto factor =
+            std::make_shared<const rl::calib::Factor>(rl::build::make_pair_factor(moments, columns, 0.005, 4U, act_order));
+        const auto exact = rl::build::code_pair_matrix<P>(w, rows, columns, *factor, recipe_of<P>(true, true, 3U, 4U));
+        bool rebuilt = false;
+        const double id_err = fast_dev.bind_moments_gpu(act_order ? 101U : 102U, moments, columns, 0.005, act_order, rebuilt);
+        if (!rebuilt || !(id_err < rl::calib::kIdentityBound)) fail(name + " cuda-fast: gpu factor build / identity check");
+        bool rebuilt_again = true;
+        (void)fast_dev.bind_moments_gpu(act_order ? 101U : 102U, moments, columns, 0.005, act_order, rebuilt_again);
+        if (rebuilt_again) fail(name + " cuda-fast: gpu factor token reuse");
+        auto recipe = recipe_of<P>(true, true, 3U, 1U);
+        recipe.act_order = act_order;
+        recipe.cuda_fast = true;
+        const auto fast = rl::build::code_pair_matrix_resident<P>(fast_dev, w, rows, columns, id_err, recipe);
+        if (fast.entry.payload.size() != exact.entry.payload.size()) fail(name + " cuda-fast: payload size mismatch");
+        const double rel_delta =
+            std::fabs(fast.relative_output_error - exact.relative_output_error) / std::max(exact.relative_output_error, 1e-12);
+        if (!(fast.relative_output_error <= fast.plain_output_error) || rel_delta > 0.02)
+            fail(name + " cuda-fast: output error diverged from exact FP64 (delta=" + std::to_string(rel_delta) + ")");
+        std::printf("ok   %s cuda-fast %zux%zu ao=%d id_err=%.2e exact=%.6e fast=%.6e (delta=%.3f%%)\n", name.c_str(), rows, columns,
+                    act_order ? 1 : 0, id_err, exact.relative_output_error, fast.relative_output_error, 100.0 * rel_delta);
+    }
+    // Singular moments refused by GPU cuSOLVER Cholesky.
+    std::vector<double> singular(64U * 64U, 1.0);
+    bool rebuilt = false;
+    check_throws<std::runtime_error>(name + " cuda-fast singular moments",
+                                     [&] { (void)fast_dev.bind_moments_gpu(0U, singular, 64U, 0.0, true, rebuilt); });
+}
+
+template <class P>
 void bench_calibrated(std::size_t rows, std::size_t columns) {
     std::printf("bench-calib %s %zux%zu: building moments and factor...\n", std::string(P::kName).c_str(), rows, columns);
     std::fflush(stdout);
     const auto moments = structured_moments(columns, 1214U);
     const unsigned threads = hardware_threads();
-    std::shared_ptr<const rl::calib::Factor> factor;
+    std::shared_ptr<const rl::calib::Factor> factor, factor_no_ao;
     const double factor_seconds = seconds(
-        [&] { factor = std::make_shared<const rl::calib::Factor>(rl::build::make_pair_factor(moments, columns, 0.005, threads)); });
+        [&] { factor = std::make_shared<const rl::calib::Factor>(rl::build::make_pair_factor(moments, columns, 0.005, threads, true)); });
+    factor_no_ao = std::make_shared<const rl::calib::Factor>(rl::build::make_pair_factor(moments, columns, 0.005, threads, false));
     const auto w = weights(rows, columns, 99U);
     const auto recipe = recipe_of<P>(true, true, 3U, threads);
     rl::build::CodedMatrix cpu;
@@ -512,7 +552,7 @@ void bench_calibrated(std::size_t rows, std::size_t columns) {
     rl::cuda_pack::PairCalibOptions options;
     options.device = g_device;
     rl::cuda_pack::PairCalibDevice device(options);
-    rl::build::CodedMatrix gpu;
+    rl::build::CodedMatrix gpu, gpu_no_ao;
     const double cold = seconds([&] { gpu = rl::build::code_pair_matrix<P>(device, w, rows, columns, factor, recipe); });
     const bool same = same_entry(cpu, gpu, "bench-calib");
     std::vector<double> runs;
@@ -522,20 +562,41 @@ void bench_calibrated(std::size_t rows, std::size_t columns) {
         if (again.entry.payload != gpu.entry.payload) fail("bench-calib: device repeat differs");
     }
     const double warm = median(runs);
-    // Stage costs on the device: feedback only, and plain + sweeps only.
-    const auto stage = [&](bool feedback, bool refit, unsigned sweeps) {
-        return seconds([&] {
-            (void)rl::build::code_pair_matrix<P>(device, w, rows, columns, factor, recipe_of<P>(feedback, refit, sweeps, threads));
-        });
-    };
-    const double none = stage(false, false, 0U), fb = stage(true, true, 0U), sw = stage(false, true, 3U);
+    gpu_no_ao = rl::build::code_pair_matrix<P>(device, w, rows, columns, factor_no_ao, recipe);
+    // --cuda-fast: GPU FP64 Reverse-Cholesky factor + GPU FP32 FFMA row coder.
+    rl::cuda_pack::PairCalibOptions fast_opts = options;
+    fast_opts.fast = true;
+    rl::cuda_pack::PairCalibDevice fast_dev(fast_opts);
+    bool rebuilt = false;
+    double gpu_id_err = 0.0;
+    // Warm up cuSOLVER/cuBLAS handles once before timing.
+    gpu_id_err = fast_dev.bind_moments_gpu(0U, moments, columns, 0.005, true, rebuilt);
+    auto fast_recipe = recipe;
+    fast_recipe.cuda_fast = true;
+    (void)rl::build::code_pair_matrix_resident<P>(fast_dev, w, rows, columns, gpu_id_err, fast_recipe);
+    std::vector<double> fast_factor_runs, fast_code_runs;
+    rl::build::CodedMatrix gpu_fast;
+    for (int i = 0; i < 3; ++i) {
+        fast_factor_runs.push_back(seconds([&] { gpu_id_err = fast_dev.bind_moments_gpu(0U, moments, columns, 0.005, true, rebuilt); }));
+        fast_code_runs.push_back(
+            seconds([&] { gpu_fast = rl::build::code_pair_matrix_resident<P>(fast_dev, w, rows, columns, gpu_id_err, fast_recipe); }));
+    }
+    const double fast_factor_s = median(fast_factor_runs), fast_code_s = median(fast_code_runs);
+    const double fast_delta_pct = 100.0 * (gpu_fast.relative_output_error - gpu.relative_output_error) / gpu.relative_output_error;
+    const double ao_gain_pct = 100.0 * (1.0 - gpu.relative_output_error / gpu_no_ao.relative_output_error);
     std::printf("bench-calib %s %zux%zu (feedback, refit, 3 sweeps): factor (host, %u threads) %.2f s | cpu coder %u threads %.2f s | "
-                "gpu cold (factor upload) %.3f s | gpu resident %.3f s (min %.3f) | speedup %.1fx | bytes+numbers %s\n",
-                std::string(P::kName).c_str(), rows, columns, threads, factor_seconds, threads, cpu_seconds, cold, warm, *std::min_element(runs.begin(), runs.end()),
-                cpu_seconds / warm, same ? "bitwise equal" : "DIFFERENT");
-    std::printf("bench-calib %s %zux%zu device stages: plain+energies %.3f s | +feedback+refit %.3f s | plain+refit+3 sweeps %.3f s | "
-                "rel_out_err %.6e (plain %.6e)\n",
-                std::string(P::kName).c_str(), rows, columns, none, fb, sw, gpu.relative_output_error, gpu.plain_output_error);
+                "gpu exact cold %.3f s | gpu exact resident %.3f s | speedup vs cpu %.1fx | bytes+numbers %s\n",
+                std::string(P::kName).c_str(), rows, columns, threads, factor_seconds, threads, cpu_seconds, cold, warm, cpu_seconds / warm,
+                same ? "bitwise equal" : "DIFFERENT");
+    std::printf("bench-calib %s %zux%zu --cuda-fast: gpu factor %.3f s (%.1fx vs host) | gpu fast coder %.3f s (%.1fx vs gpu exact, %.1fx vs cpu) | "
+                "total (factor+2*coder) %.3f s vs %.3f s exact (%.1fx)\n",
+                std::string(P::kName).c_str(), rows, columns, fast_factor_s, factor_seconds / fast_factor_s, fast_code_s, warm / fast_code_s,
+                cpu_seconds / fast_code_s, fast_factor_s + 2.0 * fast_code_s, factor_seconds + 2.0 * warm,
+                (factor_seconds + 2.0 * warm) / (fast_factor_s + 2.0 * fast_code_s));
+    std::printf("bench-calib %s %zux%zu quality: plain %.6e | no-act-order %.6e | exact+act-order %.6e (ao %+.2f%%) | "
+                "cuda-fast %.6e (delta %+.3f%%, id_err %.2e)\n",
+                std::string(P::kName).c_str(), rows, columns, gpu.plain_output_error, gpu_no_ao.relative_output_error,
+                gpu.relative_output_error, -ao_gain_pct, gpu_fast.relative_output_error, fast_delta_pct, gpu_id_err);
 }
 
 }  // namespace
@@ -582,6 +643,8 @@ int main(int argc, char** argv) {
         g_bits = rl::kPairBits;
         check_calibrated_cases<rl::build::PairFormat325>();
         check_calibrated_cases<rl::build::PairFormat275>();
+        check_cuda_fast_cases<rl::build::PairFormat325>();
+        check_cuda_fast_cases<rl::build::PairFormat275>();
         for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits}) {
             g_bits = bits;
             if (run_bench) {

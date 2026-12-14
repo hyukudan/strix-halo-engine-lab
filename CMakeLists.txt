@@ -661,9 +661,19 @@ else()
 endif()
 target_compile_options(strix_rot_lut_pack_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_strix_rlp_warn}>")
 if(STRIX_ENABLE_CUDA)
+    add_library(strix_rot_lut_pack_cuda_fast STATIC src/cuda/core/rot_lut_pair_coder_fast.cu)
+    target_include_directories(strix_rot_lut_pack_cuda_fast PRIVATE include src)
+    target_link_libraries(strix_rot_lut_pack_cuda_fast PRIVATE CUDA::cudart CUDA::cublas CUDA::cusolver)
+    target_compile_options(strix_rot_lut_pack_cuda_fast PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--expt-relaxed-constexpr>)
+    if(STRIX_WARNINGS_AS_ERRORS)
+        target_compile_options(strix_rot_lut_pack_cuda_fast PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--Werror=all-warnings>)
+    endif()
+    set_target_properties(strix_rot_lut_pack_cuda_fast PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+
     target_sources(strix_rot_lut_pack_cuda PRIVATE src/cuda/core/rot_lut_pair_coder.cu)
     target_compile_definitions(strix_rot_lut_pack_cuda PRIVATE STRIX_ROT_LUT_PACK_CUDA_ENABLED=1)
-    target_link_libraries(strix_rot_lut_pack_cuda PRIVATE CUDA::cudart)
+    target_link_libraries(strix_rot_lut_pack_cuda PRIVATE strix_rot_lut_pack_cuda_fast CUDA::cudart)
     # No contraction: the FP64 scale search must round exactly as the host coder does. The format's codebook is
     # constexpr std::array (strix/core/rot_lut325.hpp), read on the device as the shared CUDA core reads it.
     target_compile_options(strix_rot_lut_pack_cuda PRIVATE
