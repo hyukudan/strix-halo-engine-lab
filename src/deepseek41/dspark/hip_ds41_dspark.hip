@@ -32,6 +32,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strix::ds41::dspark {
 namespace {
@@ -597,6 +598,25 @@ struct DeviceDrafter::Impl {
     };
     std::vector<Context> parked;
     std::uint32_t active = 0;
+    // Chained windows (set_chain_capture): per-stage scratch rings = the committed ring plus block 1's entries at
+    // positions chain_at .. chain_at + 4 of context chain_seq; valid until the next reset / import / skip_to / capture.
+    bool chain_capture = false, chain_valid = false;
+    std::uint64_t chain_at = 0;
+    std::uint32_t chain_seq = 0;
+    Buffer<std::uint8_t> chain_ring[stages];
+    void chain_capture_stage(std::uint32_t si, std::uint64_t first) {
+        constexpr std::size_t ring_bytes = std::size_t{window} * entry_bytes;
+        if (chain_ring[si].count != ring_bytes) chain_ring[si] = Buffer<std::uint8_t>(ring_bytes);
+        check(hipMemcpyAsync(chain_ring[si].data, stage[si].ring.data, ring_bytes, hipMemcpyDeviceToDevice, stream), "chain ring copy");
+        // block 1's entries at slots first % 128 .., in at most two contiguous runs
+        const auto slot = static_cast<std::uint32_t>(first % window);
+        const std::uint32_t run = std::min(block_size, window - slot);
+        check(hipMemcpyAsync(chain_ring[si].data + std::size_t{slot} * entry_bytes, block_entries.data, std::size_t{run} * entry_bytes,
+                             hipMemcpyDeviceToDevice, stream), "chain tail copy");
+        if (run < block_size)
+            check(hipMemcpyAsync(chain_ring[si].data, block_entries.data + std::size_t{run} * entry_bytes, std::size_t{block_size - run} * entry_bytes,
+                                 hipMemcpyDeviceToDevice, stream), "chain tail copy");
+    }
     void swap_context(Context& other) {
         for (std::uint32_t si = 0; si < stages; ++si) std::swap(stage[si].ring, other.ring[si]);
         std::swap(next, other.next);
@@ -1353,17 +1373,31 @@ void DeviceDrafter::import_context(const ContextSnapshot& in) {
         m.stage[i].ring.upload(in.rings[i].data(), in.rings[i].size(), m.stream);
     check(hipStreamSynchronize(m.stream), "import rings");
     m.start = in.start; m.next = in.next;
+    m.chain_valid = false;
 }
 void DeviceDrafter::reset() {
     for (auto& s : impl_->stage) check(hipMemsetAsync(s.ring.data, 0, s.ring.count, impl_->stream), "clear ring");
     check(hipStreamSynchronize(impl_->stream), "reset");
     impl_->next = 0;
     impl_->start = 0;
+    impl_->chain_valid = false;
 }
 void DeviceDrafter::skip_to(std::uint64_t position) {
     if (impl_->next != 0U) throw std::logic_error("ds41 dspark: skip_to needs an empty context");
     impl_->next = position;
     impl_->start = position;
+    impl_->chain_valid = false;
+}
+void DeviceDrafter::set_chain_capture(bool on) {
+    impl_->chain_capture = on;
+    impl_->chain_valid = false;
+}
+Draft DeviceDrafter::draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times) {
+    auto& m = *impl_;
+    const bool tail = context == ChainContext::tail;
+    if (tail && !(m.chain_capture && m.chain_valid && m.chain_at == m.next && m.chain_seq == m.active))
+        throw std::logic_error("ds41 dspark chain: the tail context needs block 1 drafted at next() with set_chain_capture(true)");
+    return draft_impl(token, false, times, block_size, nullptr, nullptr, nullptr, block_size, tail);
 }
 std::vector<std::uint8_t> DeviceDrafter::ring(std::uint32_t s) const { return impl_->stage[s].ring.download(impl_->stream); }
 void DeviceDrafter::set_sequences(std::uint32_t count) {
@@ -1411,6 +1445,10 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
         e4 += 4U * u64{mk.H} + 2U * ((2U * u64{mk.C} + mk.H + 7U) / 8U);
     }
     f.scratch = 4U * e4 + e1;
+    // Impl::chain_ring: STRIX_DS41_DSPARK_CHAIN2 != 0 with STRIX_DS41_DSPARK_CHAIN2_CTX=tail (allocated on first capture)
+    if (const char* c = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2"), *x = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2_CTX");
+        c && *c && std::string_view(c) != "0" && x && std::string_view(x) == "tail")
+        f.scratch += chain_scratch_bytes;
     // Impl::reserve_batch: the batched forward's scratch, sized by set_sequences
     if (const auto bc = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
@@ -1585,16 +1623,22 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
 }
 
 Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
-                                const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply) {
+                                const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply, std::uint64_t offset,
+                                bool tail) {
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
     if (token >= vocab) throw std::invalid_argument("ds41 dspark draft token");
     if (depth == 0U || depth > rows || (keep_logits && depth != rows))
         throw std::invalid_argument("ds41 dspark draft depth");
+    if ((offset != 0U || tail) && (batch_reply || offset >= window)) throw std::invalid_argument("ds41 dspark chained block geometry");
     const auto start = clock::now();
-    const std::uint64_t first = m.next, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
-    const auto ring_keys = static_cast<std::uint32_t>(first - oldest);
+    // A chained block (offset > 0) reads the ring's positions [oldest, next) (ring) or, through the scratch rings,
+    // [oldest, first) (tail); offset 0 is the usual draft: first = next.
+    const std::uint64_t first = m.next + offset, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
+    const auto ring_keys = static_cast<std::uint32_t>(tail ? first - oldest : (m.next > oldest ? m.next - oldest : 0U));
+    const bool capture = m.chain_capture && offset == 0U && !batch_reply;
+    if (capture) m.chain_valid = false;
     std::uint32_t block_tokens[block_size + 1U] = {token, noise_token, noise_token, noise_token, noise_token, 0U};
     if (batch_reply) {
         check(hipMemcpyAsync(m.tokens.data, batch_tokens, sizeof(block_tokens), hipMemcpyDeviceToDevice, m.stream),
@@ -1620,8 +1664,9 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
         enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
         m.kv_entries(s, m.xn.data, rows, first, m.block_entries.data);
-        enqueue_block_attention(m.q.data, rows, s.ring.data, ring_keys, oldest, m.block_entries.data, s.sinks.data, m.key_scratch.data, m.o.data,
-                                m.stream);
+        if (capture) m.chain_capture_stage(si, first);
+        enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, m.block_entries.data, s.sinks.data,
+                                m.key_scratch.data, m.o.data, m.stream);
         enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
         m.output_projection(s, m.y.data);
         enqueue_hc_post(m.y.data, m.streams.data, rows, m.attn_mix.data, m.streams2.data, m.stream);
@@ -1687,6 +1732,11 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         const auto end = clock::now();
         times->head_ms = std::chrono::duration<double, std::milli>(end - head_start).count();
         times->total_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    }
+    if (capture) {
+        m.chain_valid = true;
+        m.chain_at = m.next;
+        m.chain_seq = m.active;
     }
     return out;
 }

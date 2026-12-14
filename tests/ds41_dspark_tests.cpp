@@ -696,6 +696,389 @@ void test_batch_controller() {
 // The host drafter on the real weights (STRIX_DS41_Q2_GGUF, STRIX_DS41_DSPARK_GGUF): the same inputs as
 // the device fixture; with STRIX_DS41_DSPARK_DUMP the inputs and outputs are written for the
 // independent float64 oracle.
+// ---- chained 2-block windows (STRIX_DS41_DSPARK_CHAIN2) ----
+
+namespace spec = ::strix::spec;
+
+// Double-precision block attention over explicit keys (softmax with sink), then the inverse RoPE at first + r.
+std::vector<double> attention_oracle(const std::vector<float>& q, std::uint32_t rows, const std::vector<const std::uint8_t*>& keys,
+                                     const std::vector<float>& sinks, std::uint64_t first) {
+    std::vector<double> ref(q.size());
+    for (std::uint32_t r = 0; r < rows; ++r)
+        for (std::uint32_t h = 0; h < heads; ++h) {
+            const float* qh = q.data() + (static_cast<std::size_t>(r) * heads + h) * head_dim;
+            std::vector<double> s(keys.size());
+            double mx = -1e300;
+            for (std::size_t j = 0; j < keys.size(); ++j) {
+                double dot = 0.0;
+                for (std::uint32_t d = 0; d < head_dim; ++d)
+                    dot += static_cast<double>(qh[d]) * entry_value(std::span<const std::uint8_t>(keys[j], entry_bytes), d);
+                s[j] = dot / std::sqrt(512.0);
+                mx = std::max(mx, s[j]);
+            }
+            double sum = std::exp(static_cast<double>(sinks[h]) - mx);
+            for (auto& x : s) sum += x = std::exp(x - mx);
+            for (std::uint32_t d = 0; d < head_dim; ++d) {
+                double acc = 0.0;
+                for (std::size_t j = 0; j < keys.size(); ++j) acc += s[j] * entry_value(std::span<const std::uint8_t>(keys[j], entry_bytes), d);
+                ref[(static_cast<std::size_t>(r) * heads + h) * head_dim + d] = acc / sum;
+            }
+        }
+    for (std::uint32_t r = 0; r < rows; ++r)
+        for (std::uint32_t h = 0; h < heads; ++h)
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                const double a = static_cast<double>(first + r) / std::pow(10000.0, 2.0 * i / 64.0);
+                double& x0 = ref[(static_cast<std::size_t>(r) * heads + h) * head_dim + 448U + 2U * i];
+                double& x1 = ref[(static_cast<std::size_t>(r) * heads + h) * head_dim + 449U + 2U * i];
+                const double p = x0, b = x1;
+                x0 = p * std::cos(a) + b * std::sin(a);
+                x1 = b * std::cos(a) - p * std::sin(a);
+            }
+    return ref;
+}
+
+// Block 2's attention: identity with block_attention at offset 0 (no tail), the ring-only gap and the scratch tail
+// against the double oracle, the committed ring never written, malformed tails refused.
+void test_chain_attention() {
+    std::mt19937 random(19);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (const std::uint64_t next : {3ULL, 60ULL, 140ULL}) {
+        Ring ring;
+        std::vector<float> v(head_dim);
+        for (std::uint64_t p = 0; p < next; ++p) {
+            for (auto& x : v) x = normal(random);
+            fp8_entry(v, std::span<std::uint8_t>(ring.entries).subspan((p % window) * entry_bytes, entry_bytes));
+        }
+        ring.next = next;
+        const auto committed = ring.entries;
+        const std::uint32_t rows = block_size;
+        const auto entries = [&](std::uint32_t n) {
+            std::vector<std::uint8_t> e(static_cast<std::size_t>(n) * entry_bytes);
+            for (std::uint32_t r = 0; r < n; ++r) {
+                for (auto& x : v) x = normal(random);
+                fp8_entry(v, std::span<std::uint8_t>(e).subspan(static_cast<std::size_t>(r) * entry_bytes, entry_bytes));
+            }
+            return e;
+        };
+        const auto block = entries(rows), tail = entries(block_size);
+        std::vector<float> q(static_cast<std::size_t>(rows) * q_width), sinks(heads);
+        for (auto& x : q) x = 3.0F * normal(random);
+        for (auto& x : sinks) x = normal(random);
+        // offset 0, no tail: bit for bit the incumbent block attention
+        const auto a = block_attention(q, rows, ring, block, sinks, next);
+        const auto b = block_attention_chained(q, rows, ring, {}, block, sinks, next);
+        expect(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+               "chained attention at offset 0 without tail is block_attention bit for bit (next " + std::to_string(next) + ")");
+        const std::uint64_t first = next + block_size;
+        const std::uint64_t oldest = first > window ? first - window : 0U;
+        for (const bool with_tail : {false, true}) {
+            const auto o = block_attention_chained(q, rows, ring, with_tail ? std::span<const std::uint8_t>(tail) : std::span<const std::uint8_t>{},
+                                                   block, sinks, first);
+            std::vector<const std::uint8_t*> keys;
+            for (std::uint64_t p = oldest; p < next; ++p) keys.push_back(ring.entries.data() + (p % window) * entry_bytes);
+            if (with_tail)
+                for (std::uint32_t r = 0; r < block_size; ++r) keys.push_back(tail.data() + static_cast<std::size_t>(r) * entry_bytes);
+            for (std::uint32_t r = 0; r < rows; ++r) keys.push_back(block.data() + static_cast<std::size_t>(r) * entry_bytes);
+            const auto ref = attention_oracle(q, rows, keys, sinks, first);
+            double worst = 0.0, scale = 0.0;
+            for (std::size_t i = 0; i < o.size(); ++i) {
+                worst = std::max(worst, std::fabs(o[i] - ref[i]));
+                scale = std::max(scale, std::fabs(ref[i]));
+            }
+            expect(worst <= 1e-5 * std::max(1.0, scale), std::string("chained block attention (") + (with_tail ? "tail" : "ring") + ", next " +
+                                                             std::to_string(next) + ") within 1e-5 of the double oracle");
+            expect(ring.entries == committed && ring.next == next, "chained block attention never writes the committed ring");
+        }
+        bool refused = false;
+        try { (void)block_attention_chained(q, rows, ring, std::span<const std::uint8_t>(tail).first(2U * entry_bytes), block, sinks, first); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "a tail that does not cover next .. first - 1 is refused");
+        refused = false;
+        if (next > 0U) {
+            try { (void)block_attention_chained(q, rows, ring, {}, block, sinks, next - 1U); }
+            catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "a block before the ring's next is refused");
+        }
+    }
+}
+
+// The chained verify protocol at every rejection depth a = 0..10, the chain merge, the survival gate and the window
+// choice with the default (prediction) costs: cost(11 rows) against cost(6 rows).
+void test_chain_verify_and_choice() {
+    std::vector<std::uint32_t> drafts(chain_drafts);
+    for (std::uint32_t j = 0; j < chain_drafts; ++j) drafts[j] = 100U + j;
+    for (std::uint32_t a = 0; a <= chain_drafts; ++a) {
+        std::vector<std::uint32_t> target(drafts.begin(), drafts.end());
+        target.push_back(999U);
+        if (a < chain_drafts) target[a] = 7U;  // the target disagrees at depth a + 1
+        const auto v = verify_greedy_chain(drafts, target);
+        expect(v.accepted == a && v.committed_rows == a + 1U && v.next_token == target[a],
+               "chained verify accepts exactly the matching prefix (a = " + std::to_string(a) + ")");
+        if (a <= block_size) {  // a window of block 1 alone: the same outcome as the incumbent verify
+            const std::span<const std::uint32_t> d5(drafts.data(), block_size);
+            std::vector<std::uint32_t> t5(target.begin(), target.begin() + block_size);
+            t5.push_back(a == block_size ? 555U : target[block_size]);
+            const auto c = verify_greedy_chain(d5, t5), i = verify_greedy(d5, t5);
+            expect(c.accepted == i.accepted && c.next_token == i.next_token, "chained verify of 5 drafts equals verify_greedy");
+        }
+    }
+    bool refused = false;
+    try { (void)verify_greedy_chain(std::vector<std::uint32_t>(11U, 1U), std::vector<std::uint32_t>(12U, 1U)); }
+    catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "more than ten drafts refused");
+
+    Draft d1, d2;
+    for (std::uint32_t j = 0; j <= block_size; ++j) d1.tokens[j] = 10U + j, d2.tokens[j] = 15U + j;
+    for (std::uint32_t j = 0; j < block_size; ++j) d1.confidence[j] = 3.0F, d2.confidence[j] = static_cast<float>(j);
+    const auto merged = chain_draft(d1, &d2);
+    expect(merged.drafted == chain_drafts && merged.tokens[0] == 10U && merged.tokens[5] == 15U && merged.tokens[6] == 16U && merged.tokens[10] == 20U &&
+               merged.confidence[5] == 0.0F && merged.confidence[9] == 4.0F,
+           "chain_draft: block 1 then block 2 (from d_5)");
+    expect(chain_draft(d1, nullptr).drafted == block_size, "chain_draft without block 2");
+    Draft bad = d2;
+    bad.tokens[0] = 1U;
+    refused = false;
+    try { (void)chain_draft(d1, &bad); }
+    catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "block 2 must start from block 1's last draft");
+
+    // survival gate (STRIX_DS41_DSPARK_CHAIN2=1): prod sigmoid(c_0..c_4)
+    const std::array<float, block_size> sure{6, 6, 6, 6, 6}, shaky{6, 6, 6, 6, -1};
+    const float s_sure = block_survival(sure), s_shaky = block_survival(shaky);
+    expect(s_sure > 0.98F && s_shaky < 0.27F, "block survival products");
+    const spec::chain::Policy gated{spec::chain::Mode::gated, 0.6};
+    expect(spec::chain::draft_second_block(gated, s_sure, 5, block_size) && !spec::chain::draft_second_block(gated, s_shaky, 5, block_size) &&
+               !spec::chain::draft_second_block(gated, s_sure, 4, block_size),
+           "gated: block 2 only after a confident, fully chosen block 1");
+
+    // window choice with the default costs: cost(11) = 2 drafts + R11 against cost(6) = 1 draft + R6
+    const auto cost = chain_costs(default_chain_curve());
+    expect(std::fabs(cost[5] - 63.1F) < 1e-3F && std::fabs(cost[10] - 81.0F) < 1e-3F, "default chain costs: K=5 63.1 ms, K=10 81.0 ms (prediction)");
+    ChainDraft c = merged;
+    for (auto& x : c.confidence) x = 6.0F;
+    expect(choose_chain_drafts(c, cost, 5, chain_drafts) == chain_drafts, "confident block 2: all ten drafts (11 rows)");
+    for (std::uint32_t j = block_size; j < chain_drafts; ++j) c.confidence[j] = -3.0F;
+    expect(choose_chain_drafts(c, cost, 5, chain_drafts) == block_size, "unconfident block 2: block 1 only (6 rows)");
+    expect(choose_chain_drafts(c, cost, 5, 7) <= 7U && choose_chain_drafts(chain_draft(d1, nullptr), cost, 0, chain_drafts) <= block_size,
+           "the cap and the drafted count bound the window");
+}
+
+// Toy chained drafter: block 1 = the toy target's continuation from the committed rows, with the window's first error
+// at chained depth err + 1 (err = chain_drafts: no error); block 2 continues it (from d_5). The committed rows are its
+// "ring" (position, token); drafting reads them and must never change them.
+struct ToyChainDrafter final : Drafter {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> ring;  // committed rows: (position, token)
+    std::uint32_t err = chain_drafts;
+    std::array<std::uint32_t, chain_drafts + 1U> pending{};
+    bool has_pending = false, ring_ok = true, mutate = false;  // mutate: the negative control (block 2 writes the ring)
+    std::uint32_t blocks2 = 0, chain_enabled = 0;
+    const std::vector<std::uint32_t>* target_seq = nullptr;
+    void append(std::span<const float> rows, std::uint32_t count) override {
+        for (std::uint32_t r = 0; r < count; ++r) {
+            const auto pos = static_cast<std::uint32_t>(rows[static_cast<std::size_t>(r) * main_width]);
+            ring_ok = ring_ok && pos == ring.size();
+            ring.emplace_back(pos, static_cast<std::uint32_t>(rows[static_cast<std::size_t>(r) * main_width + 1U]));
+        }
+    }
+    Draft draft(std::uint32_t token) override {
+        // the committed context at every draft: rows for exactly the tokens the target was fed, nothing else
+        if (target_seq) {
+            ring_ok = ring_ok && ring.size() == target_seq->size();
+            for (std::size_t i = 0; i < ring.size() && i < target_seq->size(); ++i) ring_ok = ring_ok && ring[i].second == (*target_seq)[i];
+        }
+        std::vector<std::uint32_t> guess;
+        for (const auto& [p, t] : ring) guess.push_back(t);
+        guess.push_back(token);
+        pending[0] = token;
+        for (std::uint32_t j = 1; j <= chain_drafts; ++j) {
+            std::uint32_t g = toy_target(guess, guess.size());
+            if (j == err + 1U) g = (g + 1U) % 61U;
+            guess.push_back(g);
+            pending[j] = g;
+        }
+        has_pending = true;
+        Draft d;
+        for (std::uint32_t j = 0; j <= block_size; ++j) d.tokens[j] = pending[j];
+        d.confidence.fill(5.0F);
+        return d;
+    }
+    bool enable_chain(ChainContext) override {
+        ++chain_enabled;
+        return true;
+    }
+    Draft draft_next_block(std::uint32_t token, ChainContext) override {
+        ring_ok = ring_ok && has_pending && token == pending[block_size];
+        const auto before = ring;
+        if (mutate) ring.emplace_back(static_cast<std::uint32_t>(ring.size()), token);  // a defect: a draft row in the ring
+        ++blocks2;
+        Draft d;
+        d.tokens[0] = token;
+        for (std::uint32_t j = 1; j <= block_size; ++j) d.tokens[j] = pending[block_size + j];
+        d.confidence.fill(5.0F);
+        ring_ok = ring_ok && (mutate || ring == before);
+        return d;
+    }
+};
+
+// The driver with chained windows at every rejection depth: tokens equal target-only greedy and the CHAIN2=0 run;
+// the drafter's committed rows equal the greedy rows (append of rows 0..a only, in order); CHAIN2=0 (null or mode 0)
+// is the incumbent run window for window; a drafter that writes a draft row into its ring is caught.
+void test_chain_driver() {
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5};
+    constexpr std::uint32_t count = 240;
+    ToyTarget plain;
+    const auto greedy = generate_greedy(plain, prompt, count);
+    std::vector<std::uint32_t> greedy_rows(prompt.begin(), prompt.end());  // the target's committed rows
+    greedy_rows.insert(greedy_rows.end(), greedy.begin(), greedy.end());
+    WindowPolicy fixed5;  // block 1: always all five drafts
+    for (std::uint32_t err = 0; err <= chain_drafts; ++err) {
+        // CHAIN2=0 reference run (null chain) and the explicit mode-0 policy: the same windows
+        ToyTarget t0, t0b;
+        ToyChainDrafter d0, d0b;
+        d0.err = d0b.err = err;
+        d0.target_seq = &t0.seq;
+        d0b.target_seq = &t0b.seq;
+        SpeculativeStats s0, s0b;
+        const auto off = generate_speculative(t0, d0, prompt, count, fixed5, &s0);
+        ChainPolicy zero;  // mode off
+        zero.cost = chain_costs(default_chain_curve());
+        const auto off2 = generate_speculative(t0b, d0b, prompt, count, fixed5, &s0b, &zero);
+        expect(off == greedy && off2 == greedy, "CHAIN2=0: tokens equal target-only greedy (err " + std::to_string(err) + ")");
+        expect(s0.windows == s0b.windows && s0.verified == s0b.verified && s0.accepted == s0b.accepted && s0.target_steps == s0b.target_steps &&
+                   s0b.chain_windows == 0U && d0b.blocks2 == 0U && d0b.chain_enabled == 0U && d0.ring == d0b.ring,
+               "CHAIN2=0: the incumbent windows, no block 2, no chain setup, identical rings");
+        for (const auto mode : {spec::chain::Mode::gated, spec::chain::Mode::forced})
+            for (const auto ctx : {ChainContext::ring, ChainContext::tail}) {
+                ChainPolicy chain;
+                chain.policy.mode = mode;
+                chain.context = ctx;
+                chain.cost = chain_costs(default_chain_curve());
+                ToyTarget t;
+                ToyChainDrafter d;
+                d.err = err;
+                d.target_seq = &t.seq;
+                SpeculativeStats s;
+                const auto tokens = generate_speculative(t, d, prompt, count, fixed5, &s, &chain);
+                const std::string tag = std::string(mode == spec::chain::Mode::forced ? "forced" : "gated") + (ctx == ChainContext::tail ? "/tail" : "/ring") +
+                                        ", rejection depth a = " + std::to_string(err);
+                expect(tokens == greedy && tokens == off, "CHAIN2 " + tag + ": tokens equal target-only greedy and CHAIN2=0");
+                expect(d.ring_ok && d.chain_enabled == 1U && s.chain_windows == d.blocks2 && s.chain_windows == s.windows,
+                       "CHAIN2 " + tag + ": committed context exact at every draft, block 2 on every window");
+                bool rows_greedy = d.ring.size() <= greedy_rows.size();
+                for (std::size_t i = 0; rows_greedy && i < d.ring.size(); ++i)
+                    rows_greedy = d.ring[i].first == i && d.ring[i].second == greedy_rows[i];
+                bool same_as_off = true;
+                for (std::size_t i = 0; i < std::min(d.ring.size(), d0.ring.size()); ++i) same_as_off = same_as_off && d.ring[i] == d0.ring[i];
+                expect(rows_greedy && same_as_off, "CHAIN2 " + tag + ": appended rows are exactly the committed greedy rows (= CHAIN2=0 rows)");
+                // every chained window (but a final censored one) accepts exactly `err` drafts: rejection at depth err + 1
+                const std::uint32_t full = s.chain_windows - 1U;
+                bool depth_ok = true;
+                for (std::uint32_t j = 0; j < chain_drafts && j < err; ++j) depth_ok = depth_ok && s.chain_hit[j] >= full;
+                if (err < chain_drafts) depth_ok = depth_ok && s.chain_hit[err] == 0U && s.chain_reached[err] >= full;
+                expect(depth_ok, "CHAIN2 " + tag + ": each window accepts exactly the drafts before the first wrong one");
+                if (mode == spec::chain::Mode::forced)
+                    expect(s.windows < s0.windows || err <= block_size, "CHAIN2 forced " + tag + ": fewer target windows than K <= 5 when block 2 is right");
+            }
+    }
+    // gated with an unconfident block 1: block 2 is never drafted, the run is the CHAIN2=0 run
+    {
+        struct Unsure final : Drafter {
+            ToyChainDrafter inner;
+            void append(std::span<const float> r, std::uint32_t n) override { inner.append(r, n); }
+            Draft draft(std::uint32_t token) override {
+                auto d = inner.draft(token);
+                d.confidence.fill(-2.0F);
+                return d;
+            }
+            bool enable_chain(ChainContext c) override { return inner.enable_chain(c); }
+            Draft draft_next_block(std::uint32_t token, ChainContext c) override { return inner.draft_next_block(token, c); }
+        };
+        ChainPolicy chain;
+        chain.policy.mode = spec::chain::Mode::gated;
+        chain.cost = chain_costs(default_chain_curve());
+        ToyTarget a, b;
+        Unsure ua, ub;
+        SpeculativeStats sa, sb;
+        const auto x = generate_speculative(a, ua, prompt, count, fixed5, &sa, &chain);
+        const auto y = generate_speculative(b, ub, prompt, count, fixed5, &sb);
+        expect(x == greedy && y == greedy && ua.inner.blocks2 == 0U && sa.windows == sb.windows && sa.accepted == sb.accepted &&
+                   ua.inner.ring == ub.inner.ring,
+               "gated CHAIN2=1 below the survival threshold: no block 2, the CHAIN2=0 windows and rings");
+    }
+    // negative control: a block 2 that writes a draft row into the committed ring is detected
+    {
+        ChainPolicy chain;
+        chain.policy.mode = spec::chain::Mode::forced;
+        chain.cost = chain_costs(default_chain_curve());
+        ToyTarget t;
+        ToyChainDrafter d;
+        d.err = 3;
+        d.mutate = true;
+        d.target_seq = &t.seq;
+        (void)generate_speculative(t, d, prompt, 60, fixed5, nullptr, &chain);
+        expect(!d.ring_ok, "negative control: a ring-mutating block 2 fails the ring check");
+    }
+    // a drafter without chained blocks is refused when chaining is asked for
+    {
+        ChainPolicy chain;
+        chain.policy.mode = spec::chain::Mode::gated;
+        ToyTarget t;
+        ToyDrafter d;
+        bool refused = false;
+        try { (void)generate_speculative(t, d, prompt, 20, fixed5, nullptr, &chain); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "CHAIN2 on a drafter without block 2 is refused");
+    }
+    std::cout << "chained driver: rejection depths 0..10, gated/forced x ring/tail, tokens and committed rows identical\n";
+}
+
+// A window runtime (all k + 1 rows enter the target state in one pass, commit_window keeps rows 0..a and rolls back the
+// rest) with chained windows of up to 11 rows: the state after every commit is the greedy prefix, and the drafter's
+// rows (appended from the kept window rows only) equal the CHAIN2=0 run's, at every rejection depth.
+void test_chain_window_rollback() {
+    std::vector<std::uint32_t> greedy{1, 2, 3};
+    while (greedy.size() < 340U) greedy.push_back(toy_target(greedy, greedy.size()));  // past the last window's rows
+    for (std::uint32_t err = 0; err <= chain_drafts; ++err)
+        for (const bool chained : {false, true}) {
+            std::vector<std::uint32_t> state{1, 2, 3};             // target state: committed rows
+            std::vector<std::uint32_t> ring{1, 2, 3};              // drafter rows (tokens of committed positions)
+            std::uint32_t t = toy_target(state, state.size());     // next token, position state.size()
+            std::vector<std::uint32_t> out(state);
+            out.push_back(t);
+            bool exact = true;
+            while (out.size() < 300U) {
+                // drafts: the continuation, wrong first at depth err + 1
+                std::vector<std::uint32_t> guess(out), drafts;
+                const std::uint32_t k = chained ? chain_drafts : block_size;
+                for (std::uint32_t j = 1; j <= k; ++j) {
+                    std::uint32_t g = toy_target(guess, guess.size());
+                    if (j == err + 1U) g = (g + 1U) % 61U;
+                    guess.push_back(g);
+                    drafts.push_back(g);
+                }
+                // one pass of k + 1 rows: every row enters the state (rejected ones too), target[j] after row j
+                const std::size_t base = state.size();
+                std::vector<std::uint32_t> target;
+                state.push_back(t);
+                for (std::uint32_t j = 0; j <= k; ++j) {
+                    target.push_back(toy_target(state, state.size()));
+                    if (j < k) state.push_back(drafts[j]);
+                }
+                const auto v = verify_greedy_chain(drafts, target);
+                state.resize(base + v.committed_rows);  // commit_window(a + 1): rows a + 1 .. k rolled back
+                for (std::uint32_t j = 0; j < v.committed_rows; ++j) ring.push_back(state[base + j]);
+                for (std::uint32_t j = 0; j < v.accepted; ++j) out.push_back(drafts[j]);
+                out.push_back(v.next_token);
+                t = v.next_token;
+                exact = exact && v.accepted == std::min(err, k);
+                exact = exact && std::equal(state.begin(), state.end(), greedy.begin()) && ring == state;
+            }
+            out.resize(300U);
+            expect(exact && std::equal(out.begin(), out.end(), greedy.begin()), std::string(chained ? "11-row" : "6-row") + " window runtime, rejection depth " + std::to_string(err) +
+                                               ": rollback leaves the greedy state and the drafter rows equal the committed rows");
+        }
+}
+
 void run_real_host(const std::string& q2, const std::string& dspark, const std::string& dir) {
     using namespace ds41_dspark_test;
     const auto t0 = std::chrono::steady_clock::now();
@@ -715,6 +1098,29 @@ void run_real_host(const std::string& q2, const std::string& dspark, const std::
     for (std::uint32_t s = 0; s < stages; ++s)
         dump(dir, "draft1_stage" + std::to_string(s) + ".f32", d1.stage_out[s].data(), d1.stage_out[s].size() * 4U);
     dump(dir, "draft1_confidence.f32", d1.confidence.data(), d1.confidence.size() * 4U);
+    // chained windows on the real weights: draft_block at the ring's next is draft() bit for bit; block 2 (ring and
+    // tail contexts) never writes a ring
+    {
+        BlockTail tail;
+        const auto d1b = draft_block(w, state, 1000U, state.rings[0].next, nullptr, &tail, true);
+        bool same = d1b.tokens == d1.tokens && std::memcmp(d1b.confidence.data(), d1.confidence.data(), sizeof(float) * block_size) == 0 &&
+                    d1b.logits == d1.logits && tail.valid && tail.first == state.rings[0].next;
+        for (std::uint32_t s = 0; s < stages; ++s) same = same && d1b.stage_out[s] == d1.stage_out[s] && tail.entries[s].size() == block_size * entry_bytes;
+        expect(same, "real weights: draft_block at the ring's next equals draft() bit for bit");
+        std::array<std::vector<std::uint8_t>, stages> before;
+        for (std::uint32_t s = 0; s < stages; ++s) before[s] = state.rings[s].entries;
+        const auto next = state.rings[0].next;
+        const auto ring2 = draft_block(w, state, d1.tokens[block_size], next + block_size, nullptr, nullptr, false);
+        const auto tail2 = draft_block(w, state, d1.tokens[block_size], next + block_size, &tail, nullptr, false);
+        bool clean = state.rings[0].next == next;
+        for (std::uint32_t s = 0; s < stages; ++s) clean = clean && state.rings[s].entries == before[s];
+        expect(clean, "real weights: block 2 (ring and tail) leaves every committed ring untouched");
+        std::cout << "chained block 2 from " << d1.tokens[block_size] << ": ring";
+        for (std::uint32_t j = 1; j <= block_size; ++j) std::cout << ' ' << ring2.tokens[j];
+        std::cout << ", tail";
+        for (std::uint32_t j = 1; j <= block_size; ++j) std::cout << ' ' << tail2.tokens[j];
+        std::cout << "\n";
+    }
     const auto accepted = normal_values(static_cast<std::size_t>(3) * main_width, 1.0F, 78);
     dump(dir, "main_hidden_accepted.f32", accepted.data(), accepted.size() * 4U);
     append(w, state, main_rows(w, accepted, 3), 3);
@@ -779,6 +1185,10 @@ int main() {
     test_driver();
     test_controller();
     test_batch_controller();
+    test_chain_attention();
+    test_chain_verify_and_choice();
+    test_chain_driver();
+    test_chain_window_rollback();
     const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
     const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
     const char* dir = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");

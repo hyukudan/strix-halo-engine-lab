@@ -83,6 +83,16 @@ public:
     // the verifier can buy. Full diagnostic results always score the whole block.
     [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr,
                               std::uint32_t depth = block_size);
+    // Chained windows (STRIX_DS41_DSPARK_CHAIN2, ds41_dspark.hpp ChainContext). set_chain_capture(true): every later
+    // single draft() at offset 0 also copies each stage's committed ring into a scratch ring and writes block 1's own
+    // kv entries into the scratch slots of positions next() .. next() + 4 (chain_scratch_bytes, allocated on first
+    // use; the committed rings are never written). draft_next_block(token, context): block 2 from `token` at positions
+    // next() + 5 .. next() + 9; ring = the committed rings with a gap at next() .. next() + 4, tail = the scratch rings
+    // (needs the capture of the last draft at this next() and context). Nothing is appended; host-reference bits
+    // (draft_block). Off (the default) adds no work to draft().
+    static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * window * entry_bytes;
+    void set_chain_capture(bool on);
+    [[nodiscard]] Draft draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times = nullptr);
     struct DraftRequest {
         std::uint32_t sequence, token, depth;
     };
@@ -152,7 +162,8 @@ public:
 
 private:
     [[nodiscard]] Draft draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
-                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply);
+                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply,
+                                   std::uint64_t offset = 0, bool tail = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -196,6 +207,11 @@ public:
     }
     Draft draft(std::uint32_t token) override { return drafter_.draft(token, false); }
     void add_context(std::span<const std::uint32_t> ids) override { (void)drafter_.add_vocabulary(ids); }
+    bool enable_chain(ChainContext context) override {
+        drafter_.set_chain_capture(context == ChainContext::tail);
+        return true;
+    }
+    Draft draft_next_block(std::uint32_t token, ChainContext context) override { return drafter_.draft_next_block(token, context); }
 
 private:
     DeviceDrafter& drafter_;

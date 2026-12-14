@@ -290,6 +290,14 @@ struct State { std::array<Ring, stages> rings; };
 [[nodiscard]] std::vector<float> block_attention(std::span<const float> q, std::uint32_t rows, const Ring& ring,
                                                  std::span<const std::uint8_t> block_entries, std::span<const float> sinks,
                                                  std::uint64_t first);
+// The same for a block at positions first .. first + rows - 1 with first >= ring.next (a chained block): the keys
+// are the ring's positions [max(first - 128, ring.start), ring.next) in ascending order, then the `tail` entries
+// (positions ring.next .. first - 1, exactly first - ring.next of them; empty = the positions are absent, a gap),
+// then the block. With first == ring.next and no tail it is block_attention, bit for bit. The ring is only read.
+[[nodiscard]] std::vector<float> block_attention_chained(std::span<const float> q, std::uint32_t rows, const Ring& ring,
+                                                         std::span<const std::uint8_t> tail_entries,
+                                                         std::span<const std::uint8_t> block_entries, std::span<const float> sinks,
+                                                         std::uint64_t first);
 // Grouped output: per row and group g, A8 of o[g * 4096 ..] times rows g * 1024 .. of out_a, then out_b.
 [[nodiscard]] std::vector<float> output_projection(const StageWeights& w, std::span<const float> o, std::uint32_t rows);
 // MoE of rows x (FP32, the ffn_norm output): router, shared expert, routed window, combine.
@@ -332,6 +340,39 @@ void draft_head(const Weights& w, std::span<const float> streams, std::span<cons
 // 16-byte load per lane), then the butterfly.
 [[nodiscard]] float markov_dot(const std::uint16_t* head_row, const float* e) noexcept;
 
+// ---- chained windows (STRIX_DS41_DSPARK_CHAIN2; policy: strix/spec/chain_window.hpp) ----
+//
+// A chained window verifies up to chain_drafts = 2 x 5 drafts in one target pass: block 1 is the usual draft from the
+// last committed token t at position p (rows p .. p + 4, drafts for p + 1 .. p + 5); block 2 is a draft from block 1's
+// last draft d_5 at position p + 5 (rows p + 5 .. p + 9, drafts d_6 .. d_10 for p + 6 .. p + 10). The rings hold
+// committed target rows only (positions < p), so block 2 has no target rows for p .. p + 4. Its context:
+//  - ring: the committed ring only; positions p .. p + 4 are a gap (RoPE keeps the true distances).
+//  - tail: positions p .. p + 4 read block 1's own per-stage block kv entries (the K/V block 1 attended to, already at
+//    RoPE positions p .. p + 4) as a scratch tail between the ring and block 2.
+// Neither writes a ring: rollback stays free and exact, the committed rows are appended after the verify as always.
+// Both contexts are a separate draft identity (the drafter was not trained on them); the tokens are the target's.
+inline constexpr std::uint32_t chain_blocks = 2;
+inline constexpr std::uint32_t chain_drafts = chain_blocks * block_size;  // 10
+enum class ChainContext : std::uint8_t { ring = 0, tail = 1 };
+// Block 1's per-stage block kv entries (block_size entries each) at positions first .. first + 4.
+struct BlockTail {
+    std::array<std::vector<std::uint8_t>, stages> entries;
+    std::uint64_t first = 0;
+    bool valid = false;
+};
+// One block at positions first .. first + 4 (first >= ring next); tail (ChainContext::tail) must hold the entries of
+// positions ring next .. first - 1; capture (optional) receives this block's own per-stage entries. With first = ring
+// next, no tail and no capture this is draft(), bit for bit.
+[[nodiscard]] Draft draft_block(const Weights& w, const State& state, std::uint32_t token, std::uint64_t first, const BlockTail* tail,
+                                BlockTail* capture, bool keep_logits, const Vocab& vocabulary = {});
+// A chained window's drafts and confidences: block 1, then block 2 (when drafted).
+struct ChainDraft {
+    std::array<std::uint32_t, chain_drafts + 1U> tokens{};  // tokens[0] = t, then d_1 .. d_10
+    std::array<float, chain_drafts> confidence{};
+    std::uint32_t drafted = block_size;                     // 5 or 10
+};
+[[nodiscard]] ChainDraft chain_draft(const Draft& first, const Draft* second);
+
 // ---- greedy verify protocol ----
 
 // A window verifies row 0 = the last committed token t at position p and rows 1..k = drafts
@@ -345,6 +386,8 @@ struct VerifyOutcome {
     std::uint32_t next_token = 0;
 };
 [[nodiscard]] VerifyOutcome verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target);
+// The same for a chained window of up to chain_drafts drafts (rows t, d_1 .. d_k, k <= 10).
+[[nodiscard]] VerifyOutcome verify_greedy_chain(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target);
 
 // Window choice from the confidence head (an input to the cost model, never the acceptor):
 // survival[j] = prod_{i <= j} sigmoid(confidence[i]); E[tokens | k drafts] = 1 + sum_{j < k} survival[j];
@@ -352,5 +395,12 @@ struct VerifyOutcome {
 // the draft step), the smaller k on ties.
 [[nodiscard]] std::uint32_t choose_drafts(std::span<const float, block_size> confidence, std::span<const float, block_size + 1U> cost,
                                           std::uint32_t min_drafts);
+// The chained window choice: k in [min_drafts, max_drafts] (max_drafts <= 10) maximising E / cost[k], survival from
+// the sigmoids of both blocks' confidences; cost[k] = blocks_for(k) draft calls + verify of k + 1 rows. Drafts beyond
+// chain.drafted are never chosen.
+[[nodiscard]] std::uint32_t choose_chain_drafts(const ChainDraft& chain, std::span<const float, chain_drafts + 1U> cost,
+                                                std::uint32_t min_drafts, std::uint32_t max_drafts);
+// prod_{i < 5} sigmoid(confidence[i]) of a block (the gate of STRIX_DS41_DSPARK_CHAIN2=1).
+[[nodiscard]] float block_survival(std::span<const float, block_size> confidence);
 
 } // namespace strix::ds41::dspark

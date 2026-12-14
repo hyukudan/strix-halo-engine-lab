@@ -16,6 +16,10 @@
 // result block each (a prompt set for stable acceptance numbers).
 // Draft placement: split = both ranks draft, the drafter's head split by vocabulary (8-byte candidate exchange per
 // Markov step, the rest replicated); rank0 = rank 0 drafts alone and sends the window (k and the drafts) to rank 1.
+// STRIX_DS41_DSPARK_CHAIN2=1|2 (spec, ds41_dspark_driver.hpp ChainPolicy): chained 2-block windows. Block 2 is drafted
+// from d_5 at p + 5 (both ranks with split, same decision from the replicated confidences); k <= min(10,
+// DeviceForward::max_window_rows - 1) = 7 on this route (an 11-row window needs a 16-row verify route). The trace
+// records all ten drafts, so the acceptance of depths 6..10 is measurable offline (tools/bench/ds41_dspark_chain2_calib.py).
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -89,6 +93,8 @@ struct Scratch {
 struct Stats {
     std::uint32_t windows = 0, verified = 0, accepted = 0, generated = 0, plain_steps = 0;
     std::array<std::uint32_t, ds::block_size> reached{}, hit{};  // per depth: verified with all earlier correct, and correct
+    std::uint32_t chain_windows = 0;                              // STRIX_DS41_DSPARK_CHAIN2: windows with a second block
+    std::array<std::uint32_t, ds::chain_drafts> chain_reached{}, chain_hit{};
     std::map<std::uint32_t, std::pair<std::uint32_t, double>> verify_by_rows;  // R -> (count, seconds)
     double draft = 0, packet = 0, verify = 0, verify_exchange = 0, append = 0, total = 0;
 };
@@ -290,6 +296,11 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         }
         if (print && set.size() > 1U) std::printf("==== prompt %zu of %zu (%zu tokens)\n", si, set.size(), prompt.size());
         const auto policy = ds::window_policy_from_env();
+        // chained windows: off by default (the incumbent windows, no second block, no capture)
+        auto chain = ds::chain_policy_from_env();
+        chain.max_drafts = strix::spec::chain::window_cap(ds::chain_blocks, ds::block_size, strix::deepseek41::DeviceForward::max_window_rows, 0U);
+        const bool chaining = spec && !oracle && chain.on();
+        if (chaining && drafter) drafter->set_chain_capture(chain.context == ds::ChainContext::tail);
 
         // ---- prompt: one row per step; the drafter gets every row's input ----
         const auto t_prompt = clock_type::now();
@@ -476,6 +487,8 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 ds::Draft d{};
                 std::uint32_t k = 0;
                 std::vector<std::uint32_t> drafts;
+                ds::ChainDraft cw{};  // the window's drafts (block 1, then block 2 when chained)
+                bool chained = false;
                 if (oracle) {  // the reference continuation, wrong from row `bad` on (none when bad == 0)
                     const std::uint32_t R = oracle_rows[S.windows % oracle_rows.size()];
                     k = R - 1U;
@@ -489,11 +502,21 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 } else if (drafter) {
                     d = drafter->draft(t, false);
                     k = policy.choose(d);
+                    cw = ds::chain_draft(d, nullptr);
+                    // block 2 (both ranks with split: the same decision from the replicated confidences and costs)
+                    if (chaining && strix::spec::chain::draft_second_block(chain.policy, ds::block_survival(d.confidence), k, ds::block_size)) {
+                        const auto d2 = drafter->draft_next_block(d.tokens[ds::block_size], chain.context);
+                        cw = ds::chain_draft(d, &d2);
+                        chained = true;
+                        k = chain.policy.mode == strix::spec::chain::Mode::forced
+                                ? chain.max_drafts
+                                : ds::choose_chain_drafts(cw, chain.cost, std::min(k, chain.max_drafts), chain.max_drafts);
+                    }
                 }
                 if (!forced.empty() && !oracle) k = forced[S.windows % forced.size()] - 1U;
                 const double draft_s = since(t0);
                 S.draft += draft_s;
-                if (!split && !oracle) {
+                if (!split && !oracle && !chaining) {
                     t0 = clock_type::now();
                     std::uint32_t packet[8] = {k, d.tokens[1], d.tokens[2], d.tokens[3], d.tokens[4], d.tokens[5], 0U, 0U};
                     check(hipMemcpyAsync(scratch.packet, packet, 32U, hipMemcpyHostToDevice, st), "packet");
@@ -505,9 +528,28 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                         k = packet[0];
                         for (std::uint32_t j = 0; j < ds::block_size; ++j) d.tokens[j + 1U] = packet[j + 1U];
                     }
+                    cw = ds::chain_draft(d, nullptr);
+                    S.packet += since(t0);
+                } else if (!split && !oracle) {  // chained: k and up to ten drafts (64 bytes)
+                    t0 = clock_type::now();
+                    std::uint32_t packet[16] = {k, chained ? 1U : 0U};
+                    for (std::uint32_t j = 1; j <= ds::chain_drafts; ++j) packet[1U + j] = cw.tokens[j];
+                    check(hipMemcpyAsync(scratch.packet, packet, 64U, hipMemcpyHostToDevice, st), "packet");
+                    comm.exchange(st, scratch.packet, scratch.packet + 16, 64U,
+                                  strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 1004U, S.windows});
+                    if (rank == 1U) {
+                        check(hipMemcpyAsync(packet, scratch.packet + 16, 64U, hipMemcpyDeviceToHost, st), "packet");
+                        check(hipStreamSynchronize(st), "packet");
+                        k = packet[0];
+                        chained = packet[1] != 0U;
+                        for (std::uint32_t j = 1; j <= ds::chain_drafts; ++j) cw.tokens[j] = packet[1U + j];
+                        cw.drafted = chained ? ds::chain_drafts : ds::block_size;
+                        for (std::uint32_t j = 0; j < ds::block_size; ++j) d.tokens[j + 1U] = cw.tokens[j + 1U];
+                    }
                     S.packet += since(t0);
                 }
-                if (!oracle) drafts.assign(d.tokens.begin() + 1, d.tokens.begin() + 1 + k);
+                if (!oracle && k > (chained ? chain.max_drafts : ds::block_size)) throw std::logic_error("DSpark window larger than its drafts");
+                if (!oracle) drafts.assign(cw.tokens.begin() + 1, cw.tokens.begin() + 1 + k);
                 k = std::min<std::uint32_t>(k, a.generate - static_cast<std::uint32_t>(out.size()) - 1U);  // no rows past the end
                 drafts.resize(k);
                 // verify window [t, d_1..d_k]
@@ -532,7 +574,15 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     ++S.reached[j];
                     if (j < accepted) ++S.hit[j];
                 }
-                if (!oracle) policy.observe(d, k, accepted);
+                if (chained) {
+                    ++S.chain_windows;
+                    for (std::uint32_t j = 0; j < k && j <= accepted; ++j) {
+                        ++S.chain_reached[j];
+                        if (j < accepted) ++S.chain_hit[j];
+                    }
+                }
+                // the window policy learns block 1 (depths 1..5) only
+                if (!oracle) policy.observe(d, std::min(k, ds::block_size), std::min(accepted, ds::block_size));
                 for (std::uint32_t j = 0; j <= accepted; ++j) out.push_back(g[j]);
                 t = g[accepted];
                 // commit the accepted prefix and append its rows to the drafter
@@ -550,22 +600,33 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                                  si, trace_pos, prompt.size() + trace_pos, w[0], k + 1U, d.tokens[1], d.tokens[2], d.tokens[3], d.tokens[4],
                                  d.tokens[5], d.confidence[0], d.confidence[1], d.confidence[2], d.confidence[3], d.confidence[4]);
                     for (std::uint32_t j = 0; j <= k; ++j) std::fprintf(trace, j ? ",%u" : "%u", g[j]);
-                    std::fprintf(trace, "],\"a\":%u,\"D\":%.3f,\"V\":%.3f,\"A\":%.3f}\n", accepted, draft_s * 1e3, vs * 1e3, since(t0) * 1e3);
+                    std::fprintf(trace, "],\"a\":%u,\"D\":%.3f,\"V\":%.3f,\"A\":%.3f", accepted, draft_s * 1e3, vs * 1e3, since(t0) * 1e3);
+                    if (chained)  // block 2: its five drafts (depths 6..10) and confidences, verified or not
+                        std::fprintf(trace, ",\"d2\":[%u,%u,%u,%u,%u],\"c2\":[%.4f,%.4f,%.4f,%.4f,%.4f]", cw.tokens[6], cw.tokens[7], cw.tokens[8],
+                                     cw.tokens[9], cw.tokens[10], cw.confidence[5], cw.confidence[6], cw.confidence[7], cw.confidence[8],
+                                     cw.confidence[9]);
+                    std::fprintf(trace, "}\n");
                 }
+                // the window tables cover 1..6 rows: a chained window (7+ rows, two draft calls) is not a sample of them
+                const bool tabled = !chained && k + 1U <= ds::block_size + 1U;
                 if (ctl) {
-                    auto c = ctl->costs();
-                    ++c.samples[k + 1U];
-                    ctl->set_costs(c);
-                    if (rank == 0U) {
+                    if (tabled) {
+                        auto c = ctl->costs();
+                        ++c.samples[k + 1U];
+                        ctl->set_costs(c);
+                    }
+                    if (rank == 0U && tabled) {
                         cost_sum[k + 1U] += vs, ++cost_n[k + 1U];
                         draft_sum += draft_s, extra_sum += since(t0), ++draft_n;  // append (+ the control below, next time)
                     }
                 } else if (gated && rank == 0U) {
-                    ema(draft_ema, draft_s);
-                    ema(verify_ema[k + 1U], vs);
+                    if (tabled) {
+                        ema(draft_ema, draft_s);
+                        ema(verify_ema[k + 1U], vs);
+                    }
                     ema(rate_spec, static_cast<double>(accepted + 1U) / since(t_window));
                     if (++since_switch >= 16U || (rate_plain != 0.0 && rate_plain > rate_spec)) { use_spec = false; since_switch = 0; }
-                } else if (policy.survival && rank == 0U) {
+                } else if (policy.survival && rank == 0U && tabled) {
                     ema(draft_ema, draft_s);
                     ema(verify_ema[k + 1U], vs);
                 }
@@ -608,6 +669,12 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                 std::printf(" %u/%u=%.3f", S.hit[j], S.reached[j], S.reached[j] ? static_cast<double>(S.hit[j]) / S.reached[j] : 0.0);
             std::printf("\n");
             std::printf("draft per window %.2f ms; single steps (gate) %u\n", S.draft * 1e3 / std::max(1U, S.windows), S.plain_steps);
+            if (S.chain_windows != 0U) {
+                std::printf("chained windows %u (STRIX_DS41_DSPARK_CHAIN2), P(d_j ok | d_<j ok):", S.chain_windows);
+                for (std::uint32_t j = 0; j < ds::chain_drafts; ++j)
+                    std::printf(" %u/%u", S.chain_hit[j], S.chain_reached[j]);
+                std::printf("\n");
+            }
         }
         std::printf("exchanges %llu, %.1f MB sent, %.3f s in exchange (stage %.3f, wire %.3f, check %.3f); wall %.1f s\n",
                     static_cast<unsigned long long>(cs.exchanges), static_cast<double>(cs.bytes_sent) / 1e6, cs.seconds, cs.stage, cs.wire, cs.check,
