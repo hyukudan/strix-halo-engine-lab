@@ -535,6 +535,20 @@ void shell_tests(const std::filesystem::path& root) {
             };
             check(strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).moe_route_bf16 ==
                       (tier != sp::Name::standard), "explicit compact MoE slot image is FAST/TURBO only");
+            // router-f16-wmma-v1: off unless named, and only FAST / TURBO run it (EXACT refuses or ignores it).
+            inputs.env = [](const char*) -> const char* { return nullptr; };
+            check(!strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).pf_router_wmma,
+                  "unqualified prompt router WMMA leaves the exact router selected");
+            inputs.env = [](const char* name) -> const char* {
+                return std::string_view(name) == "STRIX_HY4_PF_ROUTER_WMMA" ? "1" : nullptr;
+            };
+            const auto router = hp::resolve(regime, inputs);
+            if (tier == sp::Name::standard)
+                check(!router || !strix::hy4::forward_profile(router->resolution).pf_router_wmma,
+                      "EXACT never runs the prompt router WMMA");
+            else
+                check(router && strix::hy4::forward_profile(router->resolution).pf_router_wmma,
+                      "explicit prompt router WMMA runs under FAST/TURBO");
         }
         sp::Inputs dense;
         dense.profile = sp::Name::fast;

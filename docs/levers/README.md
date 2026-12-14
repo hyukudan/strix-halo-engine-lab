@@ -101,7 +101,6 @@ Removal candidates, not proven dead.
 - `STRIX_HY4_DFLY_DEVICE_CHAIN`
 - `STRIX_HY4_PROMPT_KV_WIDE`
 - `STRIX_HY4_Q8_ATTN_GROUP`
-- `STRIX_HY4_ROUTER_BF16`
 - `STRIX_HY4_VERIFY_COMBINE_FUSE`
 - `STRIX_HY4_VERIFY_Q8_GLU`
 - `STRIX_INDEX_GROUP_WINDOW`
@@ -692,6 +691,7 @@ Removal candidates, not proven dead.
 | `STRIX_F16_IU4_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/toggles.es.md` |
+| `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |
@@ -1197,13 +1197,14 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_A8_PRODUCER` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
+| `STRIX_HY4_PF_ROUTER_WMMA` | text | site | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_STORE_EPILOGUE` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HY4_PROMPT_KV_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_PROMPT_Q8_F16` | text | site | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_Q8_ATTN_GROUP` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_Q8_STORE_EPILOGUE` | flag | on | profile | **UNDOCUMENTED** |
-| `STRIX_HY4_ROUTER_BF16` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_HY4_ROUTER_BF16` | flag | off | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_ROWS_EXPERT_UNION` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_TP_DRAFT` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_TP_JOIN_BF16` | flag | on | unclassified | `models/hy4-flash.toml` |

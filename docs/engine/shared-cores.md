@@ -73,7 +73,11 @@ ascending k. Named policies sit on top of it. The policy `dense-q8a8-f16-v1`
 Q8_0 weights x A8 activations as one FP16 chain per output instead of the exact integer products; DeepSeek V4.1
 binds it (worked example below).
 Its stagers decode two weights per packed FP16 operation (`kWPacked`, `STRIX_F16_Q8A8_WPACK`, default on, same bits;
-the kit `ds41/dense-forms` times both forms and gates the bits). The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
+the kit `ds41/dense-forms` times both forms and gates the bits). The core's `kWaveRowTiles = 2` trait gives each wave
+two 16-row tiles and half of the CTA's column tiles, so one B fragment read from LDS feeds two WMMAs (half the
+`ds_load_b128` per WMMA; every (row tile, column tile) keeps its one chain from +0 in ascending k, so the bits do not
+change). The Q8_0 x A8 policy binds it as `kRows2` on its 16-tile CTA columns behind `STRIX_F16_Q8A8_ROWS2` (EXACT
+schedule switch, default off until its same-build device receipt; remainder launches keep their form). The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
 of one row block share x in L2 (same bits). MiniMax's FAST index projection `minimax-index-proj-wmma-v1`
 ([`src/minimax/attn/index_proj.hpp`](../../src/minimax/attn/index_proj.hpp)) binds the core with `stage()` reading its
 packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles. That x16 tile form is shared

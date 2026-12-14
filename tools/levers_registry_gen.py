@@ -58,6 +58,9 @@ SITE_TIERS = {
     "STRIX_H3_TE_UPLOAD_BATCH": "exact",
     # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
     "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/shared-cores.md: two row tiles per wave on the Q8_0 x A8 dense core's 16-tile CTA columns; every chain
+    # keeps its operands and ascending k order (per-kernel ISA identity of the one-row-tile kernels). Default off.
+    "STRIX_F16_Q8A8_ROWS2": "exact",
     # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
     # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
     "STRIX_GDN_Q8_GATES_GROUPED": "exact",

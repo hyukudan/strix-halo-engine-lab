@@ -936,6 +936,7 @@ int run(int argc, char** argv) {
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     if (!print_config) strix::hy4::require_unbound_levers(profile.profile, std::cerr);
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
+    o.pf_router_wmma = load_profile.pf_router_wmma;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
     o.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
