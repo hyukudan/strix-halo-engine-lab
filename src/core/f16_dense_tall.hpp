@@ -217,6 +217,15 @@ template <class C> requires requires { C::kStageA; } inline constexpr bool kStag
 // loads, same decodes, same chains: same bits.
 template <class C> inline constexpr bool kStageLate = false;
 template <class C> requires requires { C::kStageLate; } inline constexpr bool kStageLate<C> = C::kStageLate;
+// kStageHold = true (kStageA launches, not with kStageLate): the next stage's weight and A loads are issued on every
+// thread and stage with no branch around them; the last stage re-issues its own stage's loads (readable, cached, never
+// stored). With the loads under `stager && more` the raw words reach the decode through a merge with zero, and the
+// compiler moves the first decode step of the weight words (the code bias XOR, the scale's pair broadcast) into the load
+// branch: every stager then waits for its weight load right after issuing it, ahead of the stage's WMMAs (ISA of the
+// q8a8 forms: s_waitcnt vmcnt directly after the load clause). Without the merge the wait stands after the WMMAs, where
+// the decode is. Same loads for every stored value, same decodes, same chains: same bits.
+template <class C> inline constexpr bool kStageHold = false;
+template <class C> requires requires { C::kStageHold; } inline constexpr bool kStageHold<C> = C::kStageHold;
 
 // A store mode with the pair epilogue (see the Store policy notes at the top).
 template <class S> concept PairStoreMode = requires(S& s, const typename S::Tile& t) { s.put_pair(t, 0U, 0.0F, 0.0F); };
@@ -337,6 +346,7 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     constexpr bool Panel = Groups > 1U && RowTiles == 1U;
     // Two row tiles: each B fragment covers two WMMAs, so one fragment ahead keeps the same LDS lead (fewer VGPRs).
     constexpr bool LateLoads = kStageA<Cols> && StageK == 32U && kStageLate<Cols>;  // see kStageLate
+    constexpr bool HoldLoads = kStageA<Cols> && kStageHold<Cols> && !LateLoads;  // see kStageHold
     constexpr unsigned kAhead = LateLoads && RowTiles == 4U ? 0U : WaveTiles == 1U || RowTiles >= 2U ? 1U : 2U;
     // kStageA: the A stage in LDS (see kStageA). Thread tid stages row sa_row of the CTA, k units sa_unit and + 1.
     constexpr bool StageA = kStageA<Cols>;
@@ -479,7 +489,13 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                 __syncthreads();
                 [[maybe_unused]] typename std::conditional_t<HalfStage, StageHalfRaw<Cols>, StageRaw<Cols>>::type sraw{};
                 [[maybe_unused]] decltype(frag_load(0U)) sa_r0{}, sa_r1{};
-                if constexpr (!LateLoads) {
+                if constexpr (HoldLoads) {  // see kStageHold: no branch, the last stage re-issues its own loads
+                    const unsigned un = more ? u0 + kStageUnits : u0;
+                    if constexpr (HalfStage) sraw = cols.stage_half_load(stile, tid & 15U, un);
+                    else sraw = cols.stage_load(stile, tid & 15U, un);
+                    sa_r0 = cols.fragment_load(sa_xr, un + sa_unit);
+                    if constexpr (!HalfStage) sa_r1 = cols.fragment_load(sa_xr, un + sa_unit + 1U);
+                } else if constexpr (!LateLoads) {
                     if (stager && more) {
                         if constexpr (HalfStage) sraw = cols.stage_half_load(stile, tid & 15U, u0 + kStageUnits);
                         else if constexpr (ColsStageSplit<Cols>) sraw = cols.stage_load(stile, tid & 15U, u0 + kStageUnits);

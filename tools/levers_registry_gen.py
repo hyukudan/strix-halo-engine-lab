@@ -70,6 +70,9 @@ SITE_TIERS = {
     # the next stage's loads after the WMMAs) and the per-launch grid rule; the same loads, decodes and chains. Default off.
     "STRIX_F16_Q8A8_STAGE32": "exact",
     "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
+    # docs/engine/shared-cores.md: the 64-k kRows4 form with the next stage's loads issued with no branch around them
+    # (the core's kStageHold: no weight-load wait ahead of the WMMAs); the same loads, decodes and chains. Default off.
+    "STRIX_F16_Q8A8_STAGE_HOLD": "exact",
     # docs/engine/prefill/routed-moe-organizations.md: the pinned core2 down values run the same body without the
     # occupancy pin (one include, same bits; register allocation and residency only). Default off.
     "STRIX_QPF2K_MOE_UNPIN": "exact",

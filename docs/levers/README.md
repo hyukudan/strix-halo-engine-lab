@@ -697,6 +697,7 @@ Removal candidates, not proven dead.
 | `STRIX_F16_Q8A8_ROWS4` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_STAGE_HOLD` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |
 | `STRIX_FINAL_STATE_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |

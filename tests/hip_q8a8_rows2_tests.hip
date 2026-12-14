@@ -1,7 +1,8 @@
 // Schedule forms of the shared Q8_0 x A8 dense core (core/f16_dense_q8a8.hpp): kRows2 (core's kWaveRowTiles = 2),
 // kStageA (core's kStageA: the A fragments staged once per CTA stage in LDS), kStageA | kRows2, kRows4 (kWaveRowTiles = 4
 // on the A stage), their column-fast twins (kColFast), and the 32-k stage forms (kStage32: 30,720 bytes of LDS instead of
-// 55,296; kLate: the next stage's loads after the WMMAs). Every output of every form must have the bits of the one-row-
+// 55,296; kLate: the next stage's loads after the WMMAs; kHold: the 64-k kRows4 form with its loads issued with no branch,
+// as the 32-k forms without kLate issue theirs). Every output of every form must have the bits of the one-row-
 // tile form. Same binary, explicit forms (enqueue's `form` argument), synthetic Q8_0 weights and A8 rows on the Hy4
 // prompt-window shapes: full and partial row blocks (dead waves, a wave whose later row tiles are past the last row),
 // 16-tile CTA columns with remainder launches, 8- and 16-wave CTAs (kStageA forms run 8-wave CTAs), both stager forms
@@ -9,7 +10,7 @@
 // the operand-image store and the batched form. Negative controls: one changed weight byte and one changed A8 code
 // byte must be detected by every form. Prints per-shape ms of every form on the six Hy4 2048-row shapes and on 8192-row
 // shapes of a hidden-2048 contract (scheduling information for the device receipt, not a speed claim), with the grid
-// kColAuto would pick (col_fast_rule).
+// kColAuto would pick (col_fast_rule) and the staged forms' CTA grid (staged_ctas), plus three grid probes.
 // Device test: GPU required (no ctest registration).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -73,6 +74,8 @@ constexpr Schedule kSchedules[] = {
     {q8::kRows4 | q8::kStage32 | q8::kLate | q8::kColFast, "rows4_s32_late_colfast"},
     {q8::kStageA | q8::kRows2 | q8::kStage32 | q8::kLate, "stageA_rows2_s32_late"},
     {q8::kStageA | q8::kRows2 | q8::kStage32 | q8::kLate | q8::kColFast, "stageA_rows2_s32_late_colfast"},
+    {q8::kRows4 | q8::kHold, "rows4_hold"},
+    {q8::kRows4 | q8::kHold | q8::kColFast, "rows4_hold_colfast"},
 };
 
 std::uint32_t mix(std::uint64_t i) {
@@ -192,8 +195,10 @@ bool run(const Shape& sh, bool timing) {
         double ms[kForms] = {};
         for (unsigned i = 0; i < kForms; ++i) ms[i] += elapsed(form_of(i));            // forward pass
         for (unsigned i = kForms; i-- > 0U;) ms[i] += elapsed(form_of(i));             // reverse pass (ABBA over forms)
-        std::printf("time in=%u outputs=%u rows=%u waves=%u colauto=%s one_row_ms=%.4f", sh.in, sh.outputs, sh.rows, sh.waves,
-                    q8::col_fast_rule(v) ? "colfast" : "rowfast", ms[0] / 2.0);
+        // staged_ctas: the 16-tile grid of the staged forms (always 128-row CTAs, whatever `waves` gives the one-row form).
+        std::printf("time in=%u outputs=%u rows=%u waves=%u staged_ctas=%ux%u colauto=%s one_row_ms=%.4f", sh.in, sh.outputs,
+                    sh.rows, sh.waves, sh.outputs / 256U, (sh.rows + 127U) / 128U, q8::col_fast_rule(v) ? "colfast" : "rowfast",
+                    ms[0] / 2.0);
         for (unsigned i = 1; i < kForms; ++i)
             std::printf(" %s_ms=%.4f(%+.1f%%)", kSchedules[i - 1U].name, ms[i] / 2.0, 100.0 * (ms[i] / ms[0] - 1.0));
         std::printf(" (median of 9, forward+reverse mean)\n");
@@ -289,6 +294,14 @@ int main() {
         {2048U, 8192U, 8192U, 1U, 8U, true},
     };
     for (const auto& sh : tall) ok &= run(sh, true);
+    // Grid probes for the 2048 x 512 line above (2 x 64 = 128 staged CTAs, where the 32-k forms lost most on gfx1151):
+    // the same two column blocks with 80 and 256 CTAs, and 128 CTAs as four column blocks. They separate the CTA count
+    // of the launch (a last partial round of CTAs) from the two-column-block shape (each row block's A rows feed only
+    // two CTAs).
+    const Shape probes[] = {
+        {2048U, 512U, 5120U, 1U, 8U, true}, {2048U, 512U, 16384U, 1U, 8U, true}, {2048U, 1024U, 4096U, 1U, 8U, true},
+    };
+    for (const auto& sh : probes) ok &= run(sh, true);
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

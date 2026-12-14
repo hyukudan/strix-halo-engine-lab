@@ -63,10 +63,14 @@ struct View {
 //   kLate    : (with kStage32) the core's kStageLate: the next stage's loads are issued after the stage's WMMAs. Under 192
 //              VGPRs, so four CTAs per work group instead of three. kStage32 | kRows2 runs in this form only.
 //   kColAuto : (launch rule, not a kernel bit; with kStageA) picks kColFast per launch by col_fast_rule().
+//   kHold    : (with kRows4, 64-k stages) the core's kStageHold: the next stage's loads are issued with no branch around
+//              them, so no stager waits for its weight load ahead of the stage's WMMAs (the kRows4 form does: ISA,
+//              s_waitcnt vmcnt(4) directly after the weight load clause). The kStage32 forms without kLate always run
+//              this way (no bit, no second kernel). Same chains, same bits.
 inline constexpr unsigned kWPacked = 1U, kRows2 = 2U, kStageA = 4U, kColFast = 8U, kRows4 = 16U, kStage32 = 32U, kColAuto = 64U,
-                          kLate = 128U;
+                          kLate = 128U, kHold = 256U;
 // The schedule bits of the 16-tile launch (the remainder launches keep the one-row-tile form).
-inline constexpr unsigned kSchedule = kRows2 | kStageA | kColFast | kRows4 | kStage32 | kLate;
+inline constexpr unsigned kSchedule = kRows2 | kStageA | kColFast | kRows4 | kStage32 | kLate | kHold;
 
 // Compatibility names forward to the architecture's existing operand operations.
 namespace detail { using namespace ::strix::weight::hip::gfx1151; }
@@ -119,7 +123,8 @@ template <unsigned Waves, unsigned Form> struct Rows2Cols : Cols<Waves, Form> {
     static constexpr unsigned kWaveTiles = 8U, kWaveRowTiles = 2U;
 };
 template <class Base, unsigned Form> struct StagedCols : Base {
-    static constexpr bool kStageA = true, kColumnFast = (Form & kColFast) != 0U, kStageLate = (Form & kLate) != 0U;
+    static constexpr bool kStageA = true, kColumnFast = (Form & kColFast) != 0U, kStageLate = (Form & kLate) != 0U,
+                          kStageHold = (Form & (kStage32 | kHold)) != 0U;
 };
 // kRows4 form (with kStageA): Groups = 4 column quarters of 4 tiles, Waves / 4 row waves of 64 rows.
 template <unsigned Waves, unsigned Form> struct Rows4Cols : Cols<Waves, Form> {
@@ -326,6 +331,8 @@ inline unsigned waves_for(unsigned rows, unsigned in, unsigned waves = 0U) {
 //   kStage32: STRIX_F16_Q8A8_STAGE32 (default 0 = off; an EXACT schedule switch). 1 = the 32-k stages, 2 = the 32-k stages
 //   kLate     with the late loads (kLate). With kStageA and kRows2 or kRows4 only (dropped otherwise); kRows2 takes the
 //             late form at either value.
+//   kHold   : STRIX_F16_Q8A8_STAGE_HOLD (default off; an EXACT schedule switch). With kRows4 and the 64-k stages only
+//             (dropped otherwise; the 32-k stages without kLate hold their loads already).
 //   kColAuto: STRIX_F16_Q8A8_COLFAST_AUTO (default off; an EXACT schedule switch). With kStageA only; it then decides
 //             kColFast per launch (col_fast_rule) whatever STRIX_F16_Q8A8_COLFAST says.
 // An explicit form (a test, a bench) names its bits itself (the same admission applies).
@@ -338,6 +345,7 @@ inline unsigned form_for(unsigned form = kFormRule) {
                                  (envcfg::flag("STRIX_F16_Q8A8_COLFAST", false) ? kColFast : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_ROWS4", false) ? kRows4 : 0U) |
                                  (stage32 >= 1 ? kStage32 : 0U) | (stage32 >= 2 ? kLate : 0U) |
+                                 (envcfg::flag("STRIX_F16_Q8A8_STAGE_HOLD", false) ? kHold : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_COLFAST_AUTO", false) ? kColAuto : 0U);
     unsigned f = (form == kFormRule ? rule : form) & (kWPacked | kSchedule | kColAuto);
     if ((f & kRows4) != 0U) f = (f & ~kRows2) | kStageA;
@@ -346,14 +354,17 @@ inline unsigned form_for(unsigned form = kFormRule) {
     if ((f & (kRows2 | kRows4)) == 0U) f &= ~kStage32;
     if ((f & kStage32) == 0U) f &= ~kLate;
     else if ((f & kRows2) != 0U) f |= kLate;
+    if ((f & kRows4) == 0U || (f & kStage32) != 0U) f &= ~kHold;
     return f;
 }
-// kColAuto's rule: which operand a launch re-reads. A rows-fast grid runs the row blocks of one column block together:
-// the block's weights stay cached and the A rows are read once per column block. A column-fast grid runs the column
-// blocks of one row block together: its A rows stay cached and the weights are read once per row block. The rule
-// re-reads the smaller operand: column-fast when the weights (34 bytes per 32 k) are smaller than the A8 rows.
-// A prediction until the per-shape device receipt (strix-hip-q8a8-rows2-tests prints both grids and this choice).
-inline bool col_fast_rule(const View& v) { return std::uint64_t{v.count} * 34U < std::uint64_t{v.rows} * 32U; }
+// kColAuto's rule. A rows-fast grid runs the row blocks of one column block together (they share its weights, each reads
+// its own A rows); a column-fast grid runs the column blocks of one row block together (they share its A rows, each reads
+// its own weights). The first rule here re-read the smaller operand in total bytes (column-fast when count * 34 <
+// rows * 32). The gfx1151 receipt of strix-hip-q8a8-rows2-tests refuted it: column-fast was the faster grid of every
+// staged form on all 13 timed shapes (2 to 32 column blocks, 16 and 64 row blocks), the four the byte rule sent rows-fast
+// included. The rule is now the measured one: column-fast whenever the two orders differ (more than one column block and
+// more than one row block). The test prints both grids per shape; a shape that contradicts this belongs here.
+inline bool col_fast_rule(const View& v) { return v.count > 256U && v.rows > 128U; }
 inline unsigned resolve_grid(const View& v, unsigned sched) {
     if ((sched & kColAuto) == 0U) return sched;
     return col_fast_rule(v) ? sched | kColFast : sched & ~kColFast;
@@ -374,6 +385,8 @@ template <unsigned Waves, unsigned Form, class L> inline void with_schedule(unsi
         case kStageA | kRows2 | kColFast: l.template operator()<Form | kStageA | kRows2 | kColFast>(); return;
         case kStageA | kRows4: l.template operator()<Form | kStageA | kRows4>(); return;
         case kStageA | kRows4 | kColFast: l.template operator()<Form | kStageA | kRows4 | kColFast>(); return;
+        case kStageA | kRows4 | kHold: l.template operator()<Form | kStageA | kRows4 | kHold>(); return;
+        case kStageA | kRows4 | kHold | kColFast: l.template operator()<Form | kStageA | kRows4 | kHold | kColFast>(); return;
         case kStageA | kRows4 | kStage32: l.template operator()<Form | kStageA | kRows4 | kStage32>(); return;
         case kStageA | kRows4 | kStage32 | kColFast: l.template operator()<Form | kStageA | kRows4 | kStage32 | kColFast>(); return;
         case kStageA | kRows4 | kStage32 | kLate: l.template operator()<Form | kStageA | kRows4 | kStage32 | kLate>(); return;
