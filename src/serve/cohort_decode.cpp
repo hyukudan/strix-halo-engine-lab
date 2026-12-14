@@ -497,6 +497,7 @@ struct CohortDecoder::Lane {
     std::uint64_t position = 0;     // committed positions
     std::uint32_t pending = 0;      // next decode input
     unsigned overtakes = 0;
+    std::uint64_t overtaken_by = kNoOvertaker;  // order of the request that last charged `overtakes`
     double waited_ms = 0;
     double last_emit_ms = -1.0;  // no decode deadline before this lane publishes its first output
     std::uint64_t bytes = 0;
@@ -591,6 +592,34 @@ struct CohortDecoder::Lane {
         return !share_done && prompt_read < share_at;
     }
 };
+
+namespace {
+
+// The overtaker of the prompts a step passes over: the youngest request among the lanes it grants (their unique
+// arrival order), kNoOvertaker when it grants none. `id` maps an element of `grants` to its lane index.
+template <class LanePtrs, class Grants, class Id>
+std::uint64_t youngest_grant(const LanePtrs& lanes, const Grants& grants, Id id) {
+    std::uint64_t by = kNoOvertaker;
+    for (const auto& grant : grants) {
+        const auto& lane = lanes[static_cast<std::size_t>(id(grant))];
+        if (lane && (by == kNoOvertaker || lane->order > by)) by = lane->order;
+    }
+    return by;
+}
+
+// The younger of two overtakers (kNoOvertaker = none).
+constexpr std::uint64_t younger(std::uint64_t a, std::uint64_t b) noexcept {
+    return a == kNoOvertaker ? b : b == kNoOvertaker ? a : std::max(a, b);
+}
+
+// One overtake of `lane` by request `by` in the configured unit (short_first.hpp charge_overtake; `step` = the
+// incumbent charge per step).
+template <class Lane>
+void charge_lane_overtake(Lane& lane, OvertakeUnit unit, std::uint64_t by) {
+    (void)charge_overtake(lane.overtakes, lane.overtaken_by, unit == OvertakeUnit::request ? by : kNoOvertaker);
+}
+
+}  // namespace
 
 // One regime of CohortConfig::round_arms: the selector of rounds with the same decoding lane count.
 struct CohortDecoder::RoundRegime {
@@ -994,6 +1023,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
+    config_.overtake_unit = static_cast<OvertakeUnit>(envcfg::choice(
+        "STRIX_SERVE_OVERTAKE_UNIT", {"request", "step"}, static_cast<int>(config_.overtake_unit)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
     config_.kv_lookahead_rows = envcfg::number<std::uint32_t>("STRIX_SERVE_KV_LOOKAHEAD_ROWS",
@@ -3556,8 +3587,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             injected = true;
         }
     }
-    if (!rolling && !fill_after_verify && !decode_due)
-        for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
+    if (!rolling && !fill_after_verify && !decode_due) {
+        const auto by = youngest_grant(lanes_, plan.prompt, [](const auto& grant) { return grant.lane; });
+        for (const auto l : plan.overtaken) charge_lane_overtake(*lanes_[l], config_.overtake_unit, by);
+    }
     auto& riders = round.riders;
     auto& rider_run = round.rider_run;
     riders.clear();
@@ -3764,12 +3797,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             burst_pass = one_pass_burst && group.size() > 1U;
             if (policy.route_lookahead != 0U || rolling || one_pass_burst) {
                 // Charge a waiting prompt once per group that actually bypasses it.
+                const auto by = youngest_grant(lanes_, group, [](const auto member) { return member; });
                 std::size_t next_member = 1;
                 for (std::size_t i = 1; i < candidates.size() && next_member < group.size(); ++i) {
                     const auto id = candidates[i].id;
                     if (id == group[next_member]) ++next_member;
                     else if (!rolling || std::ranges::find(plan.overtaken, id) == plan.overtaken.end())
-                        ++lanes_[id]->overtakes;
+                        charge_lane_overtake(*lanes_[id], config_.overtake_unit, by);
                 }
             }
         } else if (capacity.members >= 2U && config_.prompt_group.requested_grouping() &&
@@ -3972,9 +4006,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             emit_first(plan.prompt.front().lane);
         }
     }
-    if (rolling && !fill_after_verify && !decode_due && (prompt_rows != 0U || chunked_step))
+    if (rolling && !fill_after_verify && !decode_due && (prompt_rows != 0U || chunked_step)) {
+        const auto by = younger(youngest_grant(lanes_, plan.prompt, [](const auto& grant) { return grant.lane; }),
+                                youngest_grant(lanes_, group, [](const auto member) { return member; }));
         for (const auto i : plan.overtaken)
-            if (std::ranges::find(group, i) == group.end()) ++lanes_[i]->overtakes;
+            if (std::ranges::find(group, i) == group.end()) charge_lane_overtake(*lanes_[i], config_.overtake_unit, by);
+    }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
     // Burst admission (CohortConfig::burst_admission): a prompt pass ran while every decoding lane still holds only its
     // first id, and either it completed a prompt (that lane joins the next round) or another whole prompt waits in a
@@ -5859,7 +5896,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         if (mixed_prompt_admission_ && tokens.size() > n && fwd.unified_verify_rows != 0U)
             limits.terminal_prompts = fwd.unified_verify_rows - std::min(fwd.unified_verify_rows, limits.decode_rows);
         planner_.plan(step_lanes, limits, plan);
-        for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
+        const auto by = youngest_grant(lanes_, plan.prompt, [](const auto& grant) { return grant.lane; });
+        for (const auto l : plan.overtaken) charge_lane_overtake(*lanes_[l], config_.overtake_unit, by);
         riders.clear();
         rider_run.clear();
         rider_rows = 0U;

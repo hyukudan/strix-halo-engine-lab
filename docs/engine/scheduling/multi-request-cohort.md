@@ -19,6 +19,16 @@ byte reservation, beyond its normal draft window. The owner rounds the complete
 reservation to the backing page geometry. The default adds zero rows. The
 existing queue and replay rules govern requests waiting for capacity.
 
+Prompt order inside the cohort is short-class first (`STRIX_SERVE_PROMPT_ORDER`) with an
+eight-overtake starvation bound. The bound counts overtaking requests
+(`STRIX_SERVE_OVERTAKE_UNIT=request`, default): a prompt served in several slices passes a
+waiting prompt once, not once per slice, the same unit the admission queue uses. A waiting
+prompt is aged at the first slice of the eighth request that passes it. `=step` restores the
+earlier charge per step, which aged a waiting long prompt after eight slices: three
+512-row prompts in 128-row slices then left the third one behind a 32K-row prefill. The
+choice changes the order of prompt work only, not any lane's token IDs
+(`tests/step_planner_tests.cpp`, `tests/cohort_decode_tests.cpp` `test_hetero_odd_cohorts`).
+
 | Route | Default and runtime controls | Integration status |
 | --- | --- | --- |
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |

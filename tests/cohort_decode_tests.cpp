@@ -1216,6 +1216,100 @@ void test_short_first() {
     check(first_short > 0 && first_short < first_long, "short-first: the short prompt's first token comes first");
 }
 
+// Odd and heterogeneous cohorts (C = 3, 4, 5, 7) served in prompt slices: one heavy prompt (scaled 32K: 400 rows)
+// arrives first, then light ones (scaled 512: 12 rows, three 4-row slices each). The recording backend lists the
+// lanes of every forward and every release, so finished lanes are seen leaving the very next forward.
+class HeteroTraceBackend : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        FakeBackend::verify(groups, tokens, top);
+        std::vector<std::uint32_t> riding;
+        for (const auto& g : groups) {
+            riding.push_back(g.lane);
+            check(!released.contains(g.lane), "hetero: a released lane rode a later forward (ghost row)");
+        }
+        forward_lanes.push_back(std::move(riding));
+    }
+    void release(std::uint32_t lane) override {
+        FakeBackend::release(lane);
+        released.insert(lane);
+        forwards_at_release.push_back(forward_lanes.size());
+    }
+    std::vector<std::vector<std::uint32_t>> forward_lanes;
+    std::vector<std::size_t> forwards_at_release;
+    std::set<std::uint32_t> released;
+};
+
+struct HeteroOutcome {
+    bool light_after_heavy = false;  // some light prompt's first id came after the heavy prompt's
+    std::vector<CohortResult> results;
+};
+
+HeteroOutcome run_hetero(unsigned lights, OvertakeUnit unit) {
+    const std::uint32_t vocab = 23;
+    const unsigned lanes = lights + 1U;
+    HeteroTraceBackend be(lanes, 16, vocab);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 4;
+    cfg.short_first_rows = 16;  // light prompts are in the short class, the heavy one is not
+    cfg.overtake_unit = unit;
+    CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1.0);
+    std::vector<CohortRequest> requests;
+    CohortRequest heavy;
+    heavy.id = 100;
+    for (std::uint32_t k = 0; k < 400; ++k) heavy.prompt.push_back(k % vocab);
+    heavy.max_tokens = 12;
+    requests.push_back(heavy);
+    for (unsigned i = 1; i <= lights; ++i) {
+        CohortRequest light;
+        light.id = i;
+        for (std::uint32_t k = 0; k < 12; ++k) light.prompt.push_back((k * 3U + i) % vocab);
+        light.max_tokens = 2;
+        requests.push_back(light);
+    }
+    for (const auto& r : requests) dec.submit(r);  // the heavy prompt is the oldest
+    dec.run();
+    HeteroOutcome out;
+    out.results = dec.take_finished();
+    const std::string tag = "hetero C=" + std::to_string(lanes) + ": ";
+    check(out.results.size() == requests.size(), tag + "every request finished");
+    double heavy_first = 0.0;
+    for (const auto& r : out.results) {
+        const auto it = std::ranges::find(requests, r.id, &CohortRequest::id);
+        check(it != requests.end() && r.error.empty() && r.ids == solo(*it, vocab), tag + "ids == solo");
+        if (r.id == heavy.id) heavy_first = r.first_ms;
+    }
+    for (const auto& r : out.results)
+        if (r.id != heavy.id && r.first_ms > heavy_first) out.light_after_heavy = true;
+    // Compaction: once the light lanes are released, every later forward carries the heavy lane alone (C -> 1).
+    check(be.forwards_at_release.size() == lanes, tag + "one release per lane");
+    if (be.forwards_at_release.size() == lanes) {
+        const auto after_lights = be.forwards_at_release[lights - 1U];
+        check(after_lights < be.forward_lanes.size(), tag + "the heavy lane decodes after the light lanes left");
+        for (std::size_t f = after_lights; f < be.forward_lanes.size(); ++f)
+            check(be.forward_lanes[f].size() == 1U, tag + "compacted to one lane after the light lanes finished");
+    }
+    for (const auto& lanes_of_forward : be.forward_lanes)
+        check(lanes_of_forward.size() <= lanes, tag + "no forward wider than the live lanes");
+    return out;
+}
+
+void test_hetero_odd_cohorts() {
+    for (const unsigned lights : {2U, 3U, 4U, 6U}) {  // C = 3, 4, 5, 7
+        const auto fixed = run_hetero(lights, OvertakeUnit::request);
+        check(!fixed.light_after_heavy, "hetero: every light prompt's first id precedes the heavy prompt's");
+        // Negative control: the incumbent step unit ages the heavy prompt after eight light slices. With more than
+        // eight (C >= 4) a light prompt then waits behind the heavy prefill; with six (C = 3) both units agree.
+        const auto incumbent = run_hetero(lights, OvertakeUnit::step);
+        check(incumbent.light_after_heavy == (lights * 3U > kMaxQueueOvertakes),
+              "hetero: the step unit parks a light prompt behind the heavy prefill exactly when slices pass the bound");
+    }
+}
+
 // Cost fit at a steady cohort size: 8 lanes for most steps (rows 8..12 from drafting, some jitter) and a short tail of
 // 7..1 lanes whose steps carry an overhead the linear model does not have. The three-term fit then gives a negative
 // lane cost; clamping it to 0 kept lanes * |lane_ms| (~2 ms here, ~20 ms on the RTX t1 receipt) in the fixed cost. At
@@ -4702,6 +4796,7 @@ int main(int argc, char** argv) {
     test_admission_bytes();
     test_zero_output_refusal();
     test_short_first();
+    test_hetero_odd_cohorts();
     test_prefill_drain();
     test_prompt_piece_rows();
     test_priced_piece_property();
