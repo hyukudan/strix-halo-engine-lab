@@ -116,11 +116,45 @@ void placement() {
            "no owned slice reads logits");
 }
 
+void accounting() {
+    constexpr std::uint64_t kTrellisBase = 123456789ULL;
+    for (const std::uint32_t world : {1U, 2U}) {
+        const std::uint32_t slices = world == 2U ? 1U : 2U;
+        const std::uint32_t slice_count = kVocab / 2U;
+        for (const std::uint32_t cap : {8U, 16U, 64U}) {
+            const std::uint64_t one_buf = std::uint64_t{slices} * cap * slice_count * sizeof(float);
+            for (const bool trellis_site : {false, true}) {
+                for (const bool headout_env : {false, true}) {
+                    const bool headout = trellis_site && headout_env;
+                    const std::uint64_t trellis_head_rows =
+                        ds41::head_rows_buffer_bytes(false, headout, slices, cap, slice_count);
+                    const std::uint64_t expected_trellis_total =
+                        (trellis_site ? kTrellisBase : 0ULL) + trellis_head_rows;
+                    for (const bool hybrid_bound : {false, true}) {
+                        const std::uint64_t physical =
+                            ds41::head_rows_buffer_bytes(hybrid_bound, headout, slices, cap, slice_count);
+                        const std::uint64_t extra =
+                            ds41::extra_hybrid_head_rows_bytes(hybrid_bound, headout, slices, cap, slice_count);
+                        const std::uint64_t trellis_device = (trellis_site ? kTrellisBase : 0ULL) + physical;
+                        expect(physical == ((hybrid_bound || headout) ? one_buf : 0ULL),
+                               "head_rows allocates one physical buffer whenever either hybrid or HEADOUT is active");
+                        expect(extra == (hybrid_bound && !headout ? one_buf : 0ULL),
+                               "extra_hybrid_head_rows_bytes is zero when HEADOUT already owns head_rows");
+                        expect(trellis_device - extra == expected_trellis_total,
+                               "BatchForward footprint invariant holds across HEADOUT x hybrid combinations");
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     form();
     placement();
+    accounting();
     if (failures == 0) {
         std::puts("deepseek41 head rows: PASS");
         return 0;

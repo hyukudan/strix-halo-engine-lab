@@ -194,8 +194,7 @@ struct BatchForward::Impl {
     std::string trellis_announced;          // identity of the prepared sites (TrellisContext::announced_identity)
     std::uint64_t trellis_device = 0;       // weights + staging + HEADOUT rows + o_a group staging (== footprint().trellis)
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
-    // The bound hybrid head's row buffer, inside trellis_device (known only once the pack binds, so not in
-    // footprint().trellis; the residency ledger reserves it for a requested pack).
+    // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)

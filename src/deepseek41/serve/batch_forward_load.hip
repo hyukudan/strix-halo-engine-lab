@@ -189,8 +189,8 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
                 if (distributed && r != options.rank) continue;
                 const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
                 add("head", {ds41::TrellisSlice::Kind::rows, sl.first, sl.count});
+                if (head_slices == 0U) head_count = sl.count;
                 ++head_slices;
-                head_count = sl.count;
             }
     }
     const std::uint32_t first_rank = tp ? options.rank : 0U, ranks = tp ? 1U : 2U;
@@ -219,8 +219,8 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     }
     if (seen.empty()) return out;
     out.staging = ds41::TrellisContext::staging_bytes_for(max_columns, max_rows);
-    if (head_slices != 0U && ds41::trellis_headout_enabled())
-        out.head_rows = std::uint64_t{head_slices} * BatchForward::configured_row_limit() * head_count * sizeof(float);
+    out.head_rows = ds41::head_rows_buffer_bytes(false, head_slices != 0U && ds41::trellis_headout_enabled(),
+                                                 head_slices, BatchForward::configured_row_limit(), head_count);
     if (oa_groups != 0U && ds41::trellis_oa_group_mode() != 0)
         out.oa_staging = ds41::TrellisGroupRunner::staging_bytes_for(oa_groups, oa_columns, oa_rows);
     return out;
@@ -726,13 +726,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                          m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
         }
     }
-    if (!m.hybrid_head.empty()) {
-        m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
-        m.hybrid_head_rows_bytes = std::uint64_t{m.head_rows.n} * sizeof(float);
-        m.trellis_device += m.hybrid_head_rows_bytes;
-    } else if (m.headout) {
-        m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);
-        m.trellis_device += std::uint64_t{m.head_rows.n} * sizeof(float);
+    // One physical `head_rows` buffer serves either a bound hybrid head or trellis HEADOUT (never both).
+    const bool hybrid_head_on = !m.hybrid_head.empty();
+    if (hybrid_head_on || m.headout) {
+        const std::size_t slices = hybrid_head_on ? m.hybrid_head.size() : m.trellis_head.size();
+        const std::uint32_t slice_count =
+            hybrid_head_on ? m.hybrid_head.front().first.count : m.trellis_head.front().first.count;
+        m.head_rows = Dev<float>(slices * W * slice_count);
+        const std::uint64_t head_rows_bytes = std::uint64_t{m.head_rows.n} * sizeof(float);
+        m.hybrid_head_rows_bytes = ds41::extra_hybrid_head_rows_bytes(
+            hybrid_head_on, m.headout, static_cast<std::uint32_t>(slices), static_cast<std::uint32_t>(W), slice_count);
+        m.trellis_device += head_rows_bytes;
     }
     const std::size_t cols = m.model.engram.rows_per_token();
     m.erows = m.track<std::uint8_t>(std::size_t{m.model.engram.layer_ids.size()} * W * cols * 264U);
