@@ -3,13 +3,17 @@
 // error |(W - Q) X|^2 than the plain entry of the same format, measured here on the decoded weights in the source
 // basis with the test's own sums (on the calibration moments and on fresh rows of the same distribution); its bytes
 // do not depend on the thread count; with every option off it is the plain entry; no stage raises the error.
+// The fixture comes from rot_lut_golden::SplitMix and exact IEEE operations only (no standard distribution, no pow:
+// their values differ between standard libraries), so every compiler and library codes the same matrices and prints
+// the same numbers. The coder reports its gain under the damped moments it codes against; the test measures that gain
+// independently under the same damped moments in the source basis.
+#include "rot_lut_coder_golden.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
-#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -27,32 +31,45 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr std::size_t kRows = 32, kColumns = 256, kSamples = 3072;
+constexpr double kDamp = 0.005;  // the factor's damping, relative to the mean diagonal
+
+// A unit normal-like sample from exact operations: SplitMix's Irwin-Hall bell (variance 1/3) times sqrt(3).
+float unit(rot_lut_golden::SplitMix& g) { return static_cast<float>(g.bell() * 1.7320508075688772); }
 
 // Input rows with a decaying spectrum mixed across the whole width: strong correlations inside and between the
 // 64-column groups, and per-column energies that differ by orders of magnitude.
-std::vector<float> inputs(std::uint32_t seed, std::size_t count) {
-    std::mt19937 rng(seed);
-    std::normal_distribution<float> normal(0.0F, 1.0F);
+std::vector<float> inputs(std::uint64_t seed, std::size_t count) {
+    rot_lut_golden::SplitMix g{seed};
     constexpr std::size_t kFactors = 24;
     static std::vector<float> mixing;
     if (mixing.empty()) {
-        std::mt19937 fixed(77U);
+        rot_lut_golden::SplitMix fixed{77U};
         mixing.resize(kFactors * kColumns);
-        for (std::size_t f = 0; f < kFactors; ++f)
-            for (std::size_t j = 0; j < kColumns; ++j)
-                mixing[f * kColumns + j] = normal(fixed) * std::pow(0.8F, static_cast<float>(f)) * 3.0F;
+        float decay = 3.0F;  // 3 * 0.8^f
+        for (std::size_t f = 0; f < kFactors; ++f, decay *= 0.8F)
+            for (std::size_t j = 0; j < kColumns; ++j) mixing[f * kColumns + j] = unit(fixed) * decay;
     }
     std::vector<float> x(count * kColumns);
     for (std::size_t r = 0; r < count; ++r) {
         float z[kFactors];
-        for (auto& v : z) v = normal(rng);
+        for (auto& v : z) v = unit(g);
         for (std::size_t j = 0; j < kColumns; ++j) {
-            float sum = normal(rng) * (j % 5U == 0U ? 0.5F : 0.05F);
+            float sum = unit(g) * (j % 5U == 0U ? 0.5F : 0.05F);
             for (std::size_t f = 0; f < kFactors; ++f) sum += z[f] * mixing[f * kColumns + j];
             x[r * kColumns + j] = sum;
         }
     }
     return x;
+}
+
+// H + damp * mean(diag H) * I: the moments the factor codes against (calib::verified_inverse_factor), in the source
+// basis (the H64 rotation is orthonormal and keeps the trace).
+std::vector<double> damped(std::vector<double> h) {
+    double trace = 0.0;
+    for (std::size_t i = 0; i < kColumns; ++i) trace += h[i * kColumns + i];
+    const double mean = trace / static_cast<double>(kColumns);
+    for (std::size_t i = 0; i < kColumns; ++i) h[i * kColumns + i] += kDamp * mean;
+    return h;
 }
 
 // H = sum x x^T / count, full and symmetric.
@@ -103,10 +120,9 @@ double sample_error(const std::vector<float>& w, const std::vector<float>& q, co
 
 template <class P, class View>
 void test_format(const std::string& name) {
-    std::mt19937 rng(1214U);
-    std::normal_distribution<float> normal(0.0F, 0.04F);
+    rot_lut_golden::SplitMix rng{1214U};
     std::vector<float> w(kRows * kColumns);
-    for (std::size_t i = 0; i < w.size(); ++i) w[i] = normal(rng) * (1.0F + static_cast<float>(i % 3U));
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.04F * unit(rng) * (1.0F + static_cast<float>(i % 3U));
     const auto calibration = inputs(1U, kSamples), heldout = inputs(2U, kSamples);
     const auto h = moments(calibration);
     const auto decoded = [](const std::vector<std::uint8_t>& payload) {
@@ -126,7 +142,7 @@ void test_format(const std::string& name) {
 
     const auto plain = build::code_plain_pair_matrix<P>(w, kRows, kColumns);
     const auto plain_q = decoded(plain.entry.payload);
-    const auto factor = build::make_pair_factor(h, kColumns, 0.005, 2U);
+    const auto factor = build::make_pair_factor(h, kColumns, kDamp, 2U);
     const auto full = code(factor, true, true, 3U, 1U);
     const auto full_q = decoded(full.entry.payload);
 
@@ -141,11 +157,14 @@ void test_format(const std::string& name) {
     check(full_x < 0.80 * plain_x, name + ": the gain holds on held-out rows of the same distribution");
     check(full.calibrated && full.relative_output_error <= full.plain_output_error,
           name + ": the reported output error is not above the plain control");
-    // The coder's own figures are under the damped moments: the damping term weighs the directions the inputs do not
-    // excite, which the calibrated entry spends error on, so the reported gain is the cautious one of the two.
-    const double reported = full.relative_output_error / full.plain_output_error, measured = full_h / plain_h;
-    check(measured <= reported * 1.05 && reported <= measured + 0.02,
-          name + ": the reported gain is the independently measured one up to the damping term");
+    // The coder's own figures are under the damped moments it codes against; measured here under the same damped
+    // moments in the source basis, from the decoded FP32 weights, they agree to the rounding of the two bases.
+    const auto hd = damped(h);
+    const double reported = full.relative_output_error / full.plain_output_error,
+                 measured = output_error(w, full_q, hd) / output_error(w, plain_q, hd);
+    std::printf("%s  gain under the damped moments: reported %.9e measured %.9e (relative difference %.2e)\n", name.c_str(),
+                reported, measured, std::fabs(reported - measured) / measured);
+    check(std::fabs(reported - measured) <= 1e-6 * measured, name + ": the reported gain is the independently measured one");
 
     check(code(factor, true, true, 3U, 4U).entry.payload == full.entry.payload, name + ": the bytes do not depend on the thread count");
     check(code(factor, false, false, 0U, 1U).entry.payload == plain.entry.payload,
