@@ -209,32 +209,27 @@ ERNIE (MXFP4, every A4 layer of the policy), GLM and MiniMax (EXL3:
 the trellis, the input and output scales and the 128-point transforms).
 All of them stream the codes at resident steps.
 
-A rank that holds part of the expert bank (expert parallel) calls
-`routed_iu4a4::enqueue_owned` with its `expert_rows::OwnerRange`: the
-image holds only that rank's experts, routes to the other rank's experts
-are left out of the plan (their slot rows are not written), and an id
-past the bank fails the plan (the planner's bank policy,
-`expert_rows::BankOwnedPolicy`, on the padded plan table). DS41 on two
-ranks (expert parallel, not expert TP) binds it: each rank's step table
-and code scratch cover its 192 experts, and `PrefillMoe::half_from_slots`
-sums the rank's slot rows in the half-sum order, so
-`y = (shared + low) + high` keeps its canonical form and only the
-products change.
+An expert-parallel rank calls `routed_iu4a4::enqueue_owned` with an
+`expert_rows::OwnerRange`. Each image holds the experts in that range.
+Routes outside it leave their slot rows untouched. An id past the bank
+fails the plan through `expert_rows::BankOwnedPolicy`. In a DS41 pair
+each rank covers its 192 experts in one or more disjoint ranges.
+`PrefillMoe::half_from_slots` then sums the slot rows in the original
+order, preserving `y = (shared + low) + high`.
 
-DS41 searches a layer's resident step table on the device
-(`enqueue_stream_gguf_steps`) on the layer's first pass, and encodes the
-layer's codes once per prompt on its first pass (the encoder is a pure
-function of the stored experts and the steps, so the bits equal an encode
-per pass); a layer with no rows on a rank builds and encodes nothing. It reads the W4A4
-status of every layer once, after the prompt and before the run's
-sequence state is published (a failed plan leaves the sequence abandoned).
+DS41 searches the weight steps on the device with
+`enqueue_stream_gguf_steps`. A layer uses the same steps and codes for
+all of its pieces, including the peer and local passes. A layer with no
+rows on the rank skips both searches and encodes. After the prompt DS41
+checks all layer status words before publishing sequence state. A failed
+plan abandons the sequence.
 
 A layer takes W4A4 only when its total prompt rows reach
 `STRIX_DS41_W4A4_MIN_ROWS` (default 8192; `0` admits every layer with
 rows). The count is the layer's rows in the run's row plan, so both ranks
 see the same number. Below the threshold the layer keeps the A8 route and
-gets no step table and no encode: an encode of the held bank costs the
-same at any row count, while the GEMM saving grows with the rows. With
+gets no step table and no encode. As more rows share an encoding,
+the cost of encoding a complete expert bank falls per row. With
 the cone, the decoder layers run only a short tail of the prompt, so a
 long prompt runs W4A4 on the encoder layers and A8 on the decoder layers.
 The layer set therefore depends on the prompt length, and a quality gate
@@ -281,59 +276,128 @@ read once per process, and two ranks vote it with the D1 fingerprint. The
 summary line names it (`weight=`). It changes bits and needs its own gate v2
 receipt.
 
-`STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
-every prompt) keeps the codes of the first W4A4 layers of a run resident
-between prompts. It acts only while W4A4 is active
-(`STRIX_MOE_EXPERT_GEMM=w4a4`, still opt-in); otherwise it allocates
-nothing. Each
-such layer gets a code buffer of its own, the size of the layer scratch;
-the remaining layers share the scratch as before. The first prompt
-encodes a cached layer into its buffer with the same encoder, and later
-prompts skip that encode while the layer's key (layer and expert tensor
-pointers) and its step table stand. Only the buffer the passes read
-changes, so outputs are bitwise those of `0`: on gfx1151 the complete
-logits digest of `auto` (2 cached layers, 2 hits) equals that of `0`.
-`N` caches at most N layers and `auto` every W4A4 layer, in both cases
-only as many as fit: a new buffer must fit the free device memory,
-clamped to the host's MemAvailable, after the step tables, the scratch,
-the plan and workspace, the MoE scratch of the widest window and a
-reserve of the largest of 6 GiB, one sixteenth of the device total and
-the shared host memory floor. A count that does not fit is lowered; it
-never narrows a MoE window. A later prompt whose W4A4 admission is short
-of memory frees every code buffer first (after a stream wait; the step
-tables stay) and checks again, so the cache never declines W4A4. A
-buffer's key counts for later prompts only after its prompt settled; a
-failed or aborted prompt leaves no key, and the next prompt encodes that
-layer again. Two ranks send their
-counts with the W4A4 vote and both cache the smaller one, so they hold
-the same layers. A declined vote releases the buffers with the rest of
-the W4A4 memory. In the summary, `cached_layers` counts the run's layers
-with resident codes and `cache_hits` those that needed no encode in
-this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
+### W4A4 memory admission
 
-Every admission, including a warm hit, checks the free device and host
-memory after model and drafter residency. It reserves the base MoE slots,
-the full replacement while the old slots remain live, joint inputs, pending
-shared projections, step tables, code scratch and the routed workspace
-before placing optional codes.
-If freeing resident codes leaves too little room for the widest window,
-the planner reduces the window in whole chunks. The pair takes the smaller
-window and resident count. A wider raw slot buffer is filled in bounded
-passes using the same slot offsets, even below the base A8 window. If one
-routed chunk cannot fit alongside the base scratch, both ranks keep A8. Under the D1 prefill composition
-both ranks vote the switch together with the D1 fingerprint (a pair that
-disagrees declines D1 on both ranks). Each rank checks its memory for the
-layers of the planned row counts before the vote, without allocating, and
-sends the result together with its row threshold and layer mask. If a rank
-lacks the memory or the two thresholds or masks differ, both ranks decline W4A4 and
-D1 still runs. Each rank allocates only after both ranks admitted W4A4. A
-second exchange confirms that both allocations succeeded. Otherwise both
-ranks release W4A4 memory. A declined request leaves no W4A4 memory
-allocated on either rank. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
-W4A4 on both ranks declines it, so the two halves never run different
-arithmetics. The vote admits only its own request: a later run or
-continuation outside the voted route declines W4A4 again (the memory and
-resident codes stay). One rank admits its memory at the start of each run.
+The server makes two decisions. At startup, after loading the drafter,
+`--prefill-rows auto` checks whether it can keep a whole prompt in one
+piece. For an explicit W4A4 request with two ranks, row splitting, no
+expert TP and no group storage, the prefill allocates local and peer
+scratch for one rank's alternating windows, with room for an unsplit
+short run and exchange padding. Global positions, candidate windows and
+persistent KV keep their full bounds. The startup log gives the base
+scratch estimate and a conservative credit for the smaller row buffers.
+Piece selection outside the whole-prompt band keeps its existing estimate.
+
+The shared `exec::Arena` planner assigns the temporary views for Engram,
+attention, routing, shared experts and half sums. The attention lanes
+join before MoE. Packed exchange buffers stay live across the shared
+expert until the input gather joins. The shared output stays live through
+the half sum and fused FFN expansion. The next layer starts after those
+reads. The startup credit excludes savings from these reused addresses.
+
+At request entry each rank takes the smaller of HIP free bytes and Linux
+`MemAvailable`. Both readings already reflect the resident model, drafter,
+KV and prefill allocations. Reclaimable pages already contribute to
+`MemAvailable`. On an integrated device with a valid host reading and
+total, the rank keeps the shared host floor of `max(4 GiB, MemTotal / 32)`.
+Otherwise it keeps the largest of 6 GiB, one sixteenth of device memory
+and the available host floor. Without host readings the device limit
+applies.
+
+The request budget covers Engram hashes, row requests and growth of the
+host staging buffer, pending FAST shared projections, status words, code
+storage, step tables and one MoE arena. Planning rounds each pending
+allocation up to a 2 MiB boundary to allow for backing pages. Rounding
+the sum once can miss a page on every step table and cause a decline
+during allocation. After allocation the live counters reflect the actual
+charge. Retained buffers need no additional rounding allowance.
+
+A8 and W4A4 use the same stream. Their shared scratch fits the larger
+of the A8 routing and activation storage and the W4A4 plan and workspace.
+The raw slots and packed joint inputs stay separate and live until the
+last consumer finishes. A cold request allocates the
+agreed window directly. An existing arena can serve a smaller window
+when both its workspace and its slots fit. A replacement must fit while
+the old allocation is still live.
+
+A longer prompt may need more staging than a warm plan leaves free.
+After evicting optional codes, prefill can return private step tables
+from the end and reuse the rest. The new last table and the layers that
+share it must rebuild their steps. If even one table and the current
+window prevent admission above the floor, prefill releases the layout
+and retries from cold. A retained A8 arena is released only if doing so
+could admit a minimum plan. Each release waits for the stream and
+admission reads both counters again.
+
+The planner first tries a full code image of the rank's experts. It
+tries whole chunks from the widest pass down to the base window,
+preferring to retain all eligible step tables. When necessary, the
+last physical table serves several layers. Each of those layers repeats
+the same search before encoding. A smaller window down to one chunk
+can still run when the base window cannot fit. Only layers in the
+effective mask get storage. A change to either the layer mask or the
+down-only mask releases the old set after a stream wait.
+
+A layer with A8 down uses only gate/up codes and steps. The shared
+scratch fits the largest selected image. Each extra resident image is
+sized for its own layer. Full step tables come first in storage, then
+gate/up tables, so the last physical table can hold any remaining layer.
+The model still executes layers in order.
+
+If a dedicated full image cannot fit at the base window, a split
+sequence can lend the inactive residual buffer to the first expert
+range. When a smaller allocation can hold the remaining experts and
+admit a wider pass, both parts stay encoded for every piece of the
+layer. At tighter budgets only the borrowed range fits. Each new
+piece then reuses the previous piece's last range and re-encodes the
+others. This trades more encodes for lower memory use.
+
+Each range uses its own step slice and writes only its owned raw slots.
+For A8 down the ranges write packed SwiGLU rows. After the last range
+the incumbent down reads them and writes the final slots. The ordinary
+half sum runs once after all ranges. The current residual remains intact. The following FFN expansion overwrites the borrowed
+storage on the same stream. A change to the range boundaries invalidates
+the step layout.
+
+`STRIX_DS41_W4A4_CACHE_LAYERS` bounds extra resident code images for
+the first eligible layers. The default `auto` uses surplus memory after
+the window, full image and all step tables fit. A number caps the count
+and `0` disables extra images. Each new image must fit a fresh reading.
+An optional allocation failure leaves the remaining layers on the shared
+scratch. Under pressure the rank evicts cached codes before reducing
+the window or declining. A resident code image becomes reusable only
+after its prompt settles, while its layer, tensor addresses and steps
+remain valid. `cached_layers` reports actual residency and `cache_hits`
+counts layers that skipped encoding. The earlier gfx1151 check of the
+resident encoder matched the complete logits digest with two hits
+against `0`.
+
+For D1 the ranks vote the switch with the D1 fingerprint, agree on the
+layer mask, down-only mask and threshold, and take the smaller window
+and cache cap.
+Each rank can use a different number of physical step tables and a
+different local image width. During allocation each rank checks both
+free counters before every buffer, including between shared gate and
+up projections and between the MoE arena and joint input. The budget
+includes pending host staging. The second vote coordinates fallback.
+A veto or required allocation failure releases W4A4 storage on both
+ranks and leaves D1 on the incumbent experts with
+a `strix-decline/v1` diagnostic. A successful vote admits `d1+w4a4` for
+this request only. A single rank checks its own budget at request entry.
+
+The `ds41 w4a4 memory` line reports both free readings, the reserve,
+minimum new bytes with and without a full image, host staging, eligible
+layers, physical tables and proposed rows before the vote.
+`stripe_experts=0` means a dedicated full image. A positive value gives
+the borrowed expert count and `keep_tail=1` means the remaining experts
+have their own buffer for this layer. The summary counts each range
+encode separately. The `ds41-w4a4-serve-*` host tests exercise startup
+sizing, concurrent views, allocation failures, expert ownership, reuse
+and D1 votes with simulated readings. Dropping available memory to the
+reserve after each mandatory allocation in the masked 12 GiB case
+stops the next allocation and vetoes the pair.
+Native timing, model fidelity and end-to-end memory pressure require
+separate device checks.
 
 The two-rank quality runner (`strix-deepseek41-prefill-quality`) scores
 this route with the arm `m16_sh_eng_fast3_w4a4`. That arm requests the

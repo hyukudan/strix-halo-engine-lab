@@ -4503,6 +4503,14 @@ std::uint32_t auto_prefill_rows(Args& a, BatchForward& fwd, strix::dist::Communi
         // the tier's whole-prompt band (FAST / TURBO: D1 up to 32,768 rows; TURBO R256 up to 8,192) asks for that capacity first
         const auto requested = strix::deepseek41::pair_defaults::whole_prompt_capacity(
             strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()), a.context);
+        if (room.wide_pieces && requested > sc::kAutoPrefillRows[0]) {
+            o.max_rows = requested / 8U * 8U;
+            room.whole_row_savings = strix::deepseek41::DevicePrefill::whole_prompt_row_savings(o);
+            if (room.whole_row_savings)
+                std::fprintf(stderr, "rank %u: W4A4 whole-prompt rows=%u base_scratch=%llu split_row_savings=%llu\n",
+                             rank, o.max_rows, static_cast<unsigned long long>(sc::prefill_piece_bytes(o.max_rows, a.context)),
+                             static_cast<unsigned long long>(room.whole_row_savings));
+        }
         rows = sc::auto_prefill_rows(a.context, room, requested);
         a.prefill_admission.requested = requested;
     }

@@ -160,6 +160,7 @@ struct AutoPrefillRoom {
     // candidates above 16384 rows (none in kAutoPrefillRows today): only where prefill_piece_bytes was measured (context
     // <= 65536, the default attention window rows, no large slabs); elsewhere other row buffers can exceed the estimate
     bool wide_pieces = false;
+    std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
 };
 // 32768-row pieces are no longer a candidate: with the deferred decoder cone of non-final pieces they measured slower
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
@@ -183,11 +184,14 @@ template <class Env>
 // The capacity it returns is not the default piece size: auto_piece_rows keeps the measured pieces for other requests.
 [[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r, std::uint32_t whole_rows = 0U) noexcept {
     std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
-    const std::uint64_t reserve = r.own_weights + r.drafter + r.margin;
-    room = room > reserve ? room - reserve : 0U;
-    if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces &&
-                                                           prefill_piece_bytes(whole, context) <= room)
-        return whole;
+    for (const auto hold : {r.own_weights, r.drafter, r.margin}) {
+        if (hold >= room) return 0U;
+        room -= hold;
+    }
+    if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces) {
+        const auto bytes = prefill_piece_bytes(whole, context);
+        if (r.whole_row_savings < bytes && bytes - r.whole_row_savings <= room) return whole;
+    }
     for (const auto rows : kAutoPrefillRows)
         if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context) <= room) return rows;
     const std::uint32_t fallback = std::max<std::uint32_t>(32U, std::min(kAutoPrefillFallback, context / 8U * 8U));

@@ -576,6 +576,8 @@ public:
     // The bytes of weights a prefill with these options would load itself (not found in options.shared_weights; streamed
     // experts: both layer slots), from the model's tensor inventory, before constructing it (memory admission).
     [[nodiscard]] static std::uint64_t owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& options);
+    // Conservative scratch reduction for the default-window whole-prompt serve candidate.
+    [[nodiscard]] static std::uint64_t whole_prompt_row_savings(const PrefillOptions& options);
     [[nodiscard]] double load_seconds() const noexcept;
 
     struct Impl;
