@@ -175,8 +175,13 @@ struct GroupKey<Storage, ScalePolicy::folded> {};
 template <class Storage, ScalePolicy Policy = ScalePolicy::group>
 struct LowBitF16Staging : GroupKey<Storage, Policy> {
     static constexpr unsigned kScaleWord = 16U;  // dwords 0..15 hold the stage's 32 FP16 values, 16..19 are pad
+    // scale is the superblock's scale word as loaded and sbit the bit offset of the group's FP16 scale in it. load()
+    // reads no loaded word: a shift there would be the first use of the scale load, and since the memory counter
+    // completes loads in issue order, the wait in front of it would also cover the A rows issued before it, ahead of
+    // the stage's WMMAs (ISA of the 128-row tile before this split: s_waitcnt vmcnt after the scale load, 0 WMMAs
+    // hiding 5 of the 6 loads of a stage). publish() takes the group's half: same bits.
     struct Raw {
-        std::uint32_t lo0, lo1, hi, scale, half;
+        std::uint32_t lo0, lo1, hi, scale, half, sbit;
     };
 
     __device__ __forceinline__ static Raw load(const std::uint8_t* row, unsigned k0, unsigned half) {
@@ -193,7 +198,8 @@ struct LowBitF16Staging : GroupKey<Storage, Policy> {
         raw.lo1 = *(WordsG*)(block + j / 2U + 4U);
         if constexpr (Storage::high_bytes != 0U) raw.hi = *(WordsG*)(block + Storage::low_bytes + j / 4U);
         // The two scales of a superblock are one aligned word: pick the group's half.
-        raw.scale = *(WordsG*)(block + Storage::scale_offset) >> (16U * (j / Storage::group));
+        raw.scale = *(WordsG*)(block + Storage::scale_offset);
+        raw.sbit = 16U * (j / Storage::group);
         raw.half = half;
         return raw;
     }
@@ -203,12 +209,13 @@ struct LowBitF16Staging : GroupKey<Storage, Policy> {
     __device__ __forceinline__ static void publish(const Raw& raw, unsigned, std::uint32_t* dst) {
         using U4 = weight::hip::gfx1151::U4;
         std::uint32_t words[8];
-        if constexpr (Policy == ScalePolicy::folded) folded_pairs<Storage>(raw.lo0, raw.lo1, raw.hi, raw.scale, words);
+        const std::uint32_t scale = raw.scale >> raw.sbit;
+        if constexpr (Policy == ScalePolicy::folded) folded_pairs<Storage>(raw.lo0, raw.lo1, raw.hi, scale, words);
         else integer_pairs<Storage>(raw.lo0, raw.lo1, raw.hi, words);
         *reinterpret_cast<U4*>(dst) = U4{words[0], words[1], words[2], words[3]};
         *reinterpret_cast<U4*>(dst + 4U) = U4{words[4], words[5], words[6], words[7]};
         if constexpr (Policy == ScalePolicy::group)
-            if (raw.half == 0U) dst[kScaleWord] = raw.scale & 0xFFFFU;
+            if (raw.half == 0U) dst[kScaleWord] = scale & 0xFFFFU;
     }
 
     // The scale of the current group of the column whose LDS row starts at `row`.

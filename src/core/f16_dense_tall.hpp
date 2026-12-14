@@ -454,6 +454,15 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     // Each stager decodes one 32-weight block. With 64 columns both
     // slices fit in LDS. The 128-column form streams the same two slices
     // through one LDS image. Each wave retains two output accumulators.
+    // The split schedule's raw words live across the stage loop, not inside one stage. Declared per stage, the words
+    // reach stage_decode through a merge of the load with a constant (the `stager && more` arm against zero), and the
+    // compiler moves the first decode step of a scalar word (the q8a8 code-bias XOR of the fifth dword) into the load
+    // arm: every stager then waits for the weight load it has just issued, ahead of the stage's WMMAs (ISA: s_waitcnt
+    // vmcnt directly after the load clause). Carried over the loop the other arm is the previous stage's words, so no
+    // decode step folds into the load arm and the wait stands where the decode is, after the WMMAs. The words are
+    // read only under the condition that loaded them in the same stage: same loads, same decodes, same chains.
+    // The half-stage (32-k) forms carry their own raw type; one declaration serves both.
+    [[maybe_unused]] typename std::conditional_t<HalfStage, StageHalfRaw<Cols>, StageRaw<Cols>>::type sraw{};
     for (unsigned base = 0; base < units; base += kPanelUnits) {
 #pragma unroll
         for (unsigned s = 0; s < kPanelUnits / kStageUnits; ++s) {
@@ -487,7 +496,6 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
                     dst[0] = h0.p[0], dst[1] = h0.p[1], dst[2] = h1.p[0], dst[3] = h1.p[1];
                 }
                 __syncthreads();
-                [[maybe_unused]] typename std::conditional_t<HalfStage, StageHalfRaw<Cols>, StageRaw<Cols>>::type sraw{};
                 [[maybe_unused]] decltype(frag_load(0U)) sa_r0{}, sa_r1{};
                 if constexpr (HoldLoads) {  // see kStageHold: no branch, the last stage re-issues its own loads
                     const unsigned un = more ? u0 + kStageUnits : u0;
