@@ -177,13 +177,15 @@ struct BasicWalkA8Launch {
 using WalkA8Launch = BasicWalkA8Launch<Shape>;
 
 // Ordered fold of a row's top_k pairs: out[r] = sum over k in slot order of
-// coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA. inverse
-// maps (r, k) to its pair (the expert-major lists); null means r * top_k + k.
+// coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA, plus optional
+// shared[r] when non-null. inverse maps (r, k) to its pair (the expert-major lists);
+// null means r * top_k + k.
 struct CombineLaunch {
     unsigned rows{}, top_k{}, width{};
     std::span<const float> projected, coefficients;
     const std::uint32_t* inverse{};
     std::span<float> out;
+    const float* shared{};
 
     [[nodiscard]] bool valid() const noexcept {
         if (!rows || rows > 65535U || !top_k || !width) return false;

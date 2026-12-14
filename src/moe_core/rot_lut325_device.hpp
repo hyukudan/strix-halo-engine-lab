@@ -18,17 +18,19 @@ __global__ void combine(const float* slots, const float* coefficients, float* ou
 }
 
 // The same fold over pairs that an expert-major walk wrote out of slot
-// order. inverse[r * top_k + k] names the pair of slot k of row r.
+// order. inverse[r * top_k + k] names the pair of slot k of row r. When
+// shared is non-null, adds shared[r * width + n] after the FMA fold.
 template <class Ops>
 __global__ void combine_pairs(const float* pairs, const float* coefficients, const unsigned* inverse, float* output,
-                              unsigned top_k, unsigned width) {
+                              unsigned top_k, unsigned width, const float* shared = nullptr) {
     const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= width) return;
     const unsigned first = blockIdx.y * top_k;
     float sum = 0;
     for (unsigned j = first; j < first + top_k; ++j)
         sum = fmaf(coefficients[j], pairs[std::size_t{inverse ? inverse[j] : j} * width + n], sum);
-    output[std::size_t{blockIdx.y} * width + n] = sum;
+    const std::size_t at = std::size_t{blockIdx.y} * width + n;
+    output[at] = shared ? sum + shared[at] : sum;
 }
 
 }  // namespace strix::moe_core::rot_lut325

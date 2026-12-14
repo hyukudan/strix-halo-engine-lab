@@ -534,9 +534,13 @@ struct Engine::Impl {
     void load_routed_rot_lut325(LayerW& w, const std::string& m);
     void report_routed_rot_lut325();
     // A layer on a rot-lut325 bank has no EXL3 routed image for a prefill path's own MoE: its chunk rows take the
-    // engine's MoE seam in blocks of 8 rows, as for a path that asks for the seam (moe_by_row).
+    // engine's MoE seam in grouped wide tiles (up to kRotLutPrefillRows rows per call: one shared-expert GEMM and
+    // expert-major grouped WMMA routed walks instead of B=8 ungrouped Chunk=1 slices).
+    static constexpr unsigned kRotLutPrefillRows = 512U;
     bool moe_rows_by_seam(const LayerW& w) const { return w.moew.r325.on() || pf->moe_by_row(); }
-    unsigned moe_seam_block(const LayerW& w) const { return w.moew.r325.on() ? 8U : std::clamp(pf->moe_row_block(), 1U, 8U); }
+    unsigned moe_seam_block(const LayerW& w) const {
+        return w.moew.r325.on() ? kRotLutPrefillRows : std::clamp(pf->moe_row_block(), 1U, 8U);
+    }
     // Head of `count` final-normed rows: [count][kHidden] FP32 -> out [count][vocab_n].
     void run_head(const float* in, float* out, unsigned count, hipStream_t s,
                   ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode) {

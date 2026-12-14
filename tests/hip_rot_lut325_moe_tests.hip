@@ -358,6 +358,16 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     const std::string what = "block inter=" + std::to_string(inter) + " hidden=" + std::to_string(hidden) + " R=" + std::to_string(rows) +
                              (grouped ? " grouped chunk=" : " direct chunk=") + std::to_string(chunk);
     same(actual, expected, what);
+    if (grouped && chunk == rl::kWmmaChunk) {
+        // Also verify combine_pairs with optional shared addition matches FMA-fold + shared bit for bit.
+        const auto shared_host = random_values(std::size_t{rows} * hidden, rows + 91U, 0.013F);
+        const Buffer<float> dshared(shared_host);
+        std::vector<float> expected_shared(expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) expected_shared[i] = expected[i] + shared_host[i];
+        ok(gpu::combine_pairs({rows, top, hidden, w.pair_out.span(), dc.span(), li.data(), w.out.span(), dshared.data()}, nullptr));
+        ok(hipDeviceSynchronize());
+        same(w.out.read(), expected_shared, what + " +shared");
+    }
     if (!negative) return;
     // Negative control: one staged input byte changed by one step must change the result, and the comparison must
     // report it. A comparison that cannot fail proves nothing.

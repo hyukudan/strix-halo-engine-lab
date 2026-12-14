@@ -361,7 +361,7 @@ typename Runtime::Error launch_combine_pairs(const CombineLaunch& a, typename Ru
     if (!a.valid()) return Runtime::invalid;
     moe_core::rot_lut325::combine_pairs<Ops><<<typename Runtime::Grid(1 + (a.width - 1) / kThreads, a.rows), kThreads, 0,
                                                stream>>>(a.projected.data(), a.coefficients.data(), a.inverse,
-                                                         a.out.data(), a.top_k, a.width);
+                                                         a.out.data(), a.top_k, a.width, a.shared);
     return Runtime::last_error();
 }
 

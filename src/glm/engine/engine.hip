@@ -932,7 +932,7 @@ void Engine::Impl::report_routed_rot_lut325() {
         }
     }
     std::printf("rank %u: rot-lut325 routed experts on %u MoE layers (%s, identity %s, %.3f GiB resident, EXL3 routed slices "
-                "never loaded, bank assembly %.1f s; prefill rows of these layers take the MoE seam in blocks of 8) "
+                "never loaded, bank assembly %.1f s; prefill rows of these layers take the grouped wide-tile MoE seam) "
                 "hybrid_rot_lut routed residency %s\n", opt.rank, routed325.loaded, routed325.overlay.summary().tag.c_str(),
                 std::string(glm::hybrid_rot_lut::kRoutedIdentity).c_str(),
                 static_cast<double>(routed325.residency.overlay_bytes) / 1073741824.0, routed325.seconds, routed325.residency.describe().c_str());
