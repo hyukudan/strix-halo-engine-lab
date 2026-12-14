@@ -33,6 +33,16 @@ struct MtpTrimRoute {
 // Prompt MTP trim (glm_mtp_trim.hpp): the same cached bits, but no all-reduce in the trimmed pass, so both ranks must
 // run the same schedule; the fingerprint carries what runs (request, MTP, chunked prefill, KV shard) and the detail
 // names the reason. A caller that learns the KV layout at load records it again (the entry is replaced by name).
+// The hybrid head the pair agreed on after the load (Engine::hybrid_identity): a receipt lever, and a numerical one so the
+// serving hello and the prefix identity (derived from its fingerprint) carry the effective head, not the request.
+// Empty (the pack is off): nothing is recorded and the legacy fingerprint is unchanged.
+inline void record_hybrid_head_lever(std::string_view identity) {
+    if (identity.empty()) return;
+    const bool declined = identity.rfind("hybrid-head declined", 0) == 0;
+    strix::route::lever("glm.hybrid_head", "on", identity, declined ? strix::route::Reason::no_match : strix::route::Reason::selected, true,
+                        "STRIX_HYBRID_ROT_LUT_PACK head: pack content, role, arithmetic and routed tag agreed by both ranks before the trellis head was released");
+}
+
 inline void record_mtp_trim_lever(std::string_view prefill_effective, MtpTrimRoute trim_route) {
     namespace rr = strix::route;
     const char* raw = strix::envcfg::text(mtp_trim::kEnv);

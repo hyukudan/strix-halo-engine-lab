@@ -606,6 +606,8 @@ int main(int argc, char** argv) {
             return opt.max_rows;
         });
         eff.kv_shard = eng.kv_shard_enabled();
+        strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
+        if (!eng.hybrid_identity().empty()) std::printf("rank %u effective %s\n", opt.rank, eng.hybrid_identity().c_str());
         strix::glm::record_mtp_trim_lever(prefill_mode, {opt.mtp, eff.kv_shard});  // the admitted KV layout (auto)
         const auto admitted_layout = strix::glm::pf::capacity_layout();
         std::printf("rank %u effective capacity-layout=%s/%s/qwin=%u (capacity_layout_reason=%s)\n", opt.rank,

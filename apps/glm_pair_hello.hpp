@@ -9,6 +9,7 @@
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/serve/cohort_pair_hello.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -39,6 +40,10 @@ inline bool agree_glm_pair(dist::Transport& transport, const engine::Options& op
         // Additive: nothing is appended at the defaults (f32, retirement before the result), so the hash is the old one.
         if (eff.decode_wire.packed()) route += '|' + eff.decode_wire.identity;
         if (eff.pair_run_ahead.on) route += "|glm-pair-run-ahead-v1";
+        // Additive: nothing is appended with the hybrid pack off. The request without its path (mount points may differ):
+        // two ranks that disagree on whether, or how, the hybrid head is asked for must not enter the post-load head vote
+        // (one rank would wait for a word the other never sends). The pack content is agreed after the load.
+        if (eff.hybrid_rot_lut.request.on()) route += '|' + strix::weight::hybrid_rot_lut::request_identity(eff.hybrid_rot_lut.request);
         hello.route = strix::glm::record_route_levers(serving ? "http" : "cli", opt.rank, eff.prefill_requested.value,
                                                      eff.prefill, eff.identity.value, opt.max_rows,
                                                      {opt.mtp, eff.kv_shard});

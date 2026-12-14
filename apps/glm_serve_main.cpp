@@ -1662,6 +1662,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         {
             // Shared route receipt: the same lever keys as the rank CLI. The fingerprint rides in the hello, so two
             // ranks on different numerical routes refuse to pair.
+            strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
             const std::uint64_t fp = strix::glm::record_route_levers("http", opt.rank, eff.prefill, prefill_mode,
                                                                      ge::identity_mode_name(eng.identity_mode()), opt.max_rows,
                                                                      {opt.mtp, eng.kv_shard_enabled()});

@@ -523,6 +523,9 @@ public:
     [[nodiscard]] bool decode_xfer_enabled() const;
     [[nodiscard]] bool model_fast_i4() const;  // STRIX_GLM_MODEL_FORMAT=fast_i4 (lossy glm-fast-i4 identity)
     [[nodiscard]] bool kv_shard_enabled() const;
+    // The hybrid head outcome both ranks agreed on at load (role, arithmetic, pack content digest, routed tag), or
+    // "hybrid-head declined-incumbent ..." when the pair kept the trellis head; empty when STRIX_HYBRID_ROT_LUT_PACK is off.
+    [[nodiscard]] const std::string& hybrid_identity() const;
     [[nodiscard]] unsigned prefill_pipeline() const;
     void set_prefill(std::shared_ptr<PrefillPath> p);
     // Bytes the installed MoE seam would still allocate lazily (sum of warm_bytes over the loaded MoE layers); 0 after

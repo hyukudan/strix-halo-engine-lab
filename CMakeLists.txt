@@ -3447,6 +3447,15 @@ if(BUILD_TESTING)
     target_compile_options(strix-hybrid-rot-lut-overlay-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-hybrid-rot-lut-overlay-tests COMMAND strix-hybrid-rot-lut-overlay-tests)
     set_tests_properties(strix-hybrid-rot-lut-overlay-tests PROPERTIES LABELS "cpu")
+    # GLM hybrid head: the staged head is agreed across the two ranks (content digest, role, arithmetic, effective admission)
+    # before the trellis head is released, and the memory ledger counts the swap peak and the routed325 bank assembly buffer.
+    add_executable(strix-glm-hybrid-head-agreement-host-tests tests/glm_hybrid_head_agreement_host_tests.cpp)
+    target_include_directories(strix-glm-hybrid-head-agreement-host-tests PRIVATE src include)
+    target_compile_features(strix-glm-hybrid-head-agreement-host-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-glm-hybrid-head-agreement-host-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-glm-hybrid-head-agreement-host-tests)
+    add_test(NAME strix-glm-hybrid-head-agreement-host-tests COMMAND strix-glm-hybrid-head-agreement-host-tests)
+    set_tests_properties(strix-glm-hybrid-head-agreement-host-tests PROPERTIES LABELS "cpu;glm")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
