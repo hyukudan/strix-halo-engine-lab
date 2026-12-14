@@ -270,6 +270,8 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         return;
     }
     const D::KdaDev kd{Hh, up(kc.conv), up(kc.A_log), up(kc.dt), up(kc.onorm)};
+    // The shared-prep lanes (auto at 2..8 rows) use the caller-owned workspace, sized for the admitted maximum.
+    const F::KdaPrepWork prep{zalloc<float>(F::kda_prep_floats(Hh, F::kMaxRows)), F::kda_prep_floats(Hh, F::kMaxRows)};
     const H::KdaWeights hw{kc.conv.data(), kc.A_log.data(), kc.dt.data(), H::Vec{kc.onorm.data(), H::WType::BF16, kKdaDim}};
     const std::size_t SZ = static_cast<std::size_t>(Hh) * kKdaDim * kKdaDim, CZ = static_cast<std::size_t>(3) * C * 3;
     // (a) rows = independent slots, R = 1..8, 64 steps. Row 0 starts at zero and runs the 12 real steps first; rows
@@ -298,7 +300,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
             std::fill(ig.begin() + static_cast<std::size_t>(R) * C, ig.end(), std::nanf(""));
             std::fill(ib.begin() + R * Hh, ib.end(), std::nanf(""));
             float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
-            F::kda_step(kd, dq, df, dg, db, dS, dconv, dY, flag, R, nullptr);
+            F::kda_step(kd, dq, df, dg, db, dS, dconv, dY, flag, R, nullptr, prep);
             D::kda_step(kd, dq, df, dg, db, oS, oconv, dscr, dbeta, dO, oY, oflag, R, nullptr);
             const auto yd = down(dY, static_cast<std::size_t>(R + 1) * C), yo = down(oY, static_cast<std::size_t>(R) * C);
             old_ok &= same_n(yd.data(), yo.data(), static_cast<std::size_t>(R) * C);
@@ -337,7 +339,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         std::vector<float> iq, ifv, ig, ib;
         kda_inputs(kc, 99, npos, g, iq, ifv, ig, ib);  // npos random positions (rows = positions)
         float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
-        F::kda_steps_seq(kd, dq, df, dg, db, dS, dconv, dY, snap, csnap, flag, npos, nullptr);
+        F::kda_steps_seq(kd, dq, df, dg, db, dS, dconv, dY, snap, csnap, flag, npos, nullptr, prep);
         const auto yd = down(dY, static_cast<std::size_t>(npos) * C), sn = down(snap, npos * SZ), cn = down(csnap, npos * CZ);
         std::vector<H::KdaState> after;
         for (unsigned p = 0; p < npos; ++p) {
@@ -357,7 +359,7 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         std::vector<float> jq, jf, jg, jb;
         kda_inputs(kc, 99, 1, g, jq, jf, jg, jb);
         float *eq = up(jq), *ef = up(jf), *eg = up(jg), *eb = up(jb);
-        F::kda_step(kd, eq, ef, eg, eb, dS, dconv, dY, flag, 1, nullptr);
+        F::kda_step(kd, eq, ef, eg, eb, dS, dconv, dY, flag, 1, nullptr, prep);
         H::KdaState ref = after[a];
         std::vector<float> yh(C);
         H::kda_step(ref, H::KdaInputs{{jq.data(), 3 * C}, {jf.data(), C}, {jg.data(), C}, {jb.data(), Hh}}, hw, yh);

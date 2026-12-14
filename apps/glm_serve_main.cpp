@@ -507,7 +507,8 @@ struct EngineOps {
             unsigned first_flag = sp::kNoFlag;
             for (std::uint32_t j = 0; j < w.n; ++j)
                 if (v.flag.at(w.row0 + j) != 0 && first_flag == sp::kNoFlag) first_flag = j;
-            const auto acc = sp::accept_greedy(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
+            // the lead alone knows the request's stop ids: a flagged row after accepted drafts is held to the next window
+            const auto acc = sp::accept_greedy_held(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
             if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
             std::vector<std::uint32_t> emitted(drafts.begin(), drafts.begin() + acc.m);
             if (acc.has_bonus) emitted.push_back(acc.bonus);
@@ -517,7 +518,7 @@ struct EngineOps {
             std::vector<std::uint32_t> cu;
             if (!acc.stop) {
                 cu.assign(drafts.begin(), drafts.begin() + acc.m);
-                cu.push_back(acc.bonus);
+                if (acc.has_bonus) cu.push_back(acc.bonus);  // held: the committed rows' own pairs, no bonus
             }
             if (batch_mtp_catchup) keeps.push_back({w.slot, w.row0, rows[w.row0].pos, acc.rows, std::move(cu)});
             else spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
@@ -1122,7 +1123,10 @@ struct EngineOps {
             throw std::logic_error("mtp_run on another slot than the open decoder");
         }
         const std::size_t before = dec->result().tokens.size();
-        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) (void)dec->cycle();
+        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) {
+            (void)dec->cycle();
+            if (dec->held()) break;  // the lead may end the request at a stop id among the tokens returned now
+        }
         const auto& t = dec->result().tokens;
         return {t.begin() + static_cast<std::ptrdiff_t>(before), t.end()};
     }
@@ -1662,6 +1666,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         {
             // Shared route receipt: the same lever keys as the rank CLI. The fingerprint rides in the hello, so two
             // ranks on different numerical routes refuse to pair.
+            strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
             const std::uint64_t fp = strix::glm::record_route_levers("http", opt.rank, eff.prefill, prefill_mode,
                                                                      ge::identity_mode_name(eng.identity_mode()), opt.max_rows,
                                                                      {opt.mtp, eng.kv_shard_enabled()});

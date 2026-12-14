@@ -13,6 +13,7 @@
 
 #include "glm_model_facts.hpp"
 #include "glm_hybrid_rot_lut.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 #include <iostream>
 #include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
@@ -990,7 +991,11 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
          (e.decode_wire.packed() ? "; identity " + e.decode_wire.identity : std::string()) + ")\n";
     s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
     if (e.hybrid_rot_lut.request.on() || e.hybrid_rot_lut.decline)  // unset: the effective text is unchanged
-        s += "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n";
+        // The pair identity (include_asset_receipt false) carries the request without its path: device peers may mount the
+        // same pack elsewhere, and the loaded pack's content is agreed by the post-load head vote and the hybrid lever.
+        s += include_asset_receipt || !e.hybrid_rot_lut.request.on()
+                 ? "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n"
+                 : "effective " + strix::weight::hybrid_rot_lut::request_identity(e.hybrid_rot_lut.request) + "\n";
     for (const auto& decline : e.unbound_levers.declines)  // unset: the effective text is unchanged
         s += "effective " + strix::profile::decline_line(decline) + "\n";
     line("max-rows", e.max_rows);

@@ -9,6 +9,7 @@
 #include "ops/glu/glu.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,11 +36,18 @@ struct R15 {
     }
 };
 
+// Owned device workspace: each buffer is released by its owner, so a constructor that throws after some allocations
+// (a later hipMalloc or the pair-row upload) frees the ones already made.
+struct HipFree {
+    void operator()(void* p) const noexcept { (void)hipFree(p); }
+};
+template <class T> using DeviceArray = std::unique_ptr<T, HipFree>;
+
 template <class T>
-T* device(std::size_t n) {
+DeviceArray<T> device(std::size_t n) {
     void* p = nullptr;
     ok(hipMalloc(&p, n * sizeof(T)), "workspace");
-    return static_cast<T*>(p);
+    return DeviceArray<T>(static_cast<T*>(p));
 }
 
 class RotLut325Moe final : public MoePath {
@@ -60,16 +68,8 @@ public:
         pair_rows_ = device<std::uint32_t>(kPairs);
         std::vector<std::uint32_t> rows(kPairs);
         for (unsigned p = 0; p < kPairs; ++p) rows[p] = p / kTopE;  // pair p of a call reads input row p / 8
-        ok(hipMemcpy(pair_rows_, rows.data(), rows.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "pair rows");
+        ok(hipMemcpy(pair_rows_.get(), rows.data(), rows.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "pair rows");
     }
-    ~RotLut325Moe() override {
-        for (void* p : {static_cast<void*>(x_codes_), static_cast<void*>(x_steps_), static_cast<void*>(act_),
-                        static_cast<void*>(a_codes_), static_cast<void*>(a_steps_), static_cast<void*>(pair_out_),
-                        static_cast<void*>(shared_gate_), static_cast<void*>(shared_up_), static_cast<void*>(shared_act_),
-                        static_cast<void*>(shared_out_), static_cast<void*>(pair_rows_)})
-            (void)hipFree(p);
-    }
-
     void forward(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts,
                  float* y) override {
         if (!w.r325.on()) {
@@ -86,22 +86,22 @@ public:
         const std::size_t x_codes = std::size_t{R} * kHidden, a_codes = std::size_t{P} * I;
         hipStream_t s = c.stream;
         // Routed: one input stage per row for its eight experts, gate / up / R15 per pair, then down per pair.
-        ok(gpu::stage_a8({R, kHidden, {x, x_codes}, {x_codes_, x_codes}, {x_steps_, x_codes / pair::kGroup}}, s), "input stage");
-        const pair::PairList wide_pairs{nullptr, ids, nullptr, R == 1 ? nullptr : pair_rows_, P, P, false};
+        ok(gpu::stage_a8({R, kHidden, {x, x_codes}, {x_codes_.get(), x_codes}, {x_steps_.get(), x_codes / pair::kGroup}}, s), "input stage");
+        const pair::PairList wide_pairs{nullptr, ids, nullptr, R == 1 ? nullptr : pair_rows_.get(), P, P, false};
         const pair::WalkA8Launch gate_up{wide, {{w.r325.gate, wide.bytes()}, {w.r325.up, wide.bytes()}}, R,
-                                         {x_codes_, x_codes}, {x_steps_, x_codes / pair::kGroup}, {act_, a_codes}, wide_pairs, 1U};
+                                         {x_codes_.get(), x_codes}, {x_steps_.get(), x_codes / pair::kGroup}, {act_.get(), a_codes}, wide_pairs, 1U};
         ok(pair::device::launch_walk_a8<gpu::Wave32, gpu::Runtime, pair::device::Gated<R15>>(gate_up, s), "gate / up walk");
-        ok(gpu::stage_a8({P, I, {act_, a_codes}, {a_codes_, a_codes}, {a_steps_, a_codes / pair::kGroup}}, s), "activation stage");
+        ok(gpu::stage_a8({P, I, {act_.get(), a_codes}, {a_codes_.get(), a_codes}, {a_steps_.get(), a_codes / pair::kGroup}}, s), "activation stage");
         const pair::PairList down_pairs{nullptr, ids, nullptr, nullptr, P, P, true};
-        ok(gpu::project_a8({down, {{w.r325.down, down.bytes()}, {}}, P, {a_codes_, a_codes}, {a_steps_, a_codes / pair::kGroup},
-                            {pair_out_, std::size_t{P} * kHidden}, down_pairs, 1U}, s), "down walk");
+        ok(gpu::project_a8({down, {{w.r325.down, down.bytes()}, {}}, P, {a_codes_.get(), a_codes}, {a_steps_.get(), a_codes / pair::kGroup},
+                            {pair_out_.get(), std::size_t{P} * kHidden}, down_pairs, 1U}, s), "down walk");
         // Shared expert: its EXL3 image, the same calls as the reference seam.
-        c.lin->run(w.shared.gate, x, shared_gate_, R, s);
-        c.lin->run(w.shared.up, x, shared_up_, R, s);
-        D::swiglu(shared_gate_, shared_up_, shared_act_, std::size_t{R} * I, s);
-        c.lin->run(w.shared.down, shared_act_, shared_out_, R, s);
+        c.lin->run(w.shared.gate, x, shared_gate_.get(), R, s);
+        c.lin->run(w.shared.up, x, shared_up_.get(), R, s);
+        D::swiglu(shared_gate_.get(), shared_up_.get(), shared_act_.get(), std::size_t{R} * I, s);
+        c.lin->run(w.shared.down, shared_act_.get(), shared_out_.get(), R, s);
         // R16 over the pairs in slot order (ids ascending per row), then + shared.
-        D::moe_combine(wts, pair_out_, shared_out_, y, R, s);
+        D::moe_combine(wts, pair_out_.get(), shared_out_.get(), y, R, s);
     }
 
     std::uint64_t warm_bytes(const MoeLayerWeights& w) const override { return w.r325.on() ? 0U : inner_->warm_bytes(w); }
@@ -114,10 +114,10 @@ public:
 
 private:
     std::shared_ptr<MoePath> inner_;
-    std::int8_t *x_codes_ = nullptr, *a_codes_ = nullptr;
-    float *x_steps_ = nullptr, *a_steps_ = nullptr, *act_ = nullptr, *pair_out_ = nullptr;
-    float *shared_gate_ = nullptr, *shared_up_ = nullptr, *shared_act_ = nullptr, *shared_out_ = nullptr;
-    std::uint32_t* pair_rows_ = nullptr;
+    DeviceArray<std::int8_t> x_codes_, a_codes_;
+    DeviceArray<float> x_steps_, a_steps_, act_, pair_out_;
+    DeviceArray<float> shared_gate_, shared_up_, shared_act_, shared_out_;
+    DeviceArray<std::uint32_t> pair_rows_;
 };
 
 }  // namespace

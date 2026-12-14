@@ -247,6 +247,8 @@ public:
     [[nodiscard]] const AdmittedSite* head() const noexcept;
     [[nodiscard]] const Request& request() const noexcept { return request_; }
     [[nodiscard]] std::string_view family() const noexcept { return family_; }
+    // The whole pack's content identity (what the pack tag shortens to 16 hex digits); all zero when the overlay is off.
+    [[nodiscard]] Digest256 content_identity() const { return pack_ ? pack_->identity() : Digest256{}; }
     [[nodiscard]] const std::string& regime() const noexcept { return regime_; }
     // Maps a bound site (the checked container verifies its payload digest on this first access).
     [[nodiscard]] Status bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const;

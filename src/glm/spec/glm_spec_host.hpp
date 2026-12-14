@@ -39,6 +39,7 @@ struct Accepted {
     bool has_bonus = false;
     bool abort = false;
     bool stop = false;           // the request terminates after this cycle's emission (EOS or budget)
+    bool held = false;           // accept_greedy_held: the window ended before a flagged row the plain run needs next
     unsigned rows = 0;           // committed verify rows (0 .. rows-1); the plain run processes exactly these
 };
 inline constexpr unsigned kNoFlag = 0xffffffffU;
@@ -48,6 +49,14 @@ struct Terminal {
 };
 Accepted accept_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target,
                        unsigned first_flagged = kNoFlag, Terminal term = {});
+// accept_greedy for a caller that does not know the request's stop ids (native greedy serving: the lead alone holds the
+// request's stop list, and the control channel carries none). A flagged row that plain greedy processes only if no stop
+// id comes first is then not fatal inside this window: after at least one accepted draft the cycle emits d1 .. dm,
+// commits those m rows and returns `held` (no abort, no bonus, rows = m). The row that follows is the next cycle's anchor
+// (its input is d_m, the last emitted token), so a request still alive there fails exactly when plain greedy does, and a
+// request the lead ended at a stop id among d1 .. dm never fails. A flagged first row (m = 0) still aborts.
+Accepted accept_greedy_held(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target,
+                            unsigned first_flagged = kNoFlag, Terminal term = {});
 // Sampled verify: the sampler decided target[0 .. n) and accepted the first `accepted` drafts. Commits exactly those
 // drafts and then row `accepted`'s token, as accept_greedy over drafts[0 .. accepted) would; a rejected row whose token
 // equals its draft (coupled acceptance keeps the plain sample) ends the window like any rejection. Throws when an

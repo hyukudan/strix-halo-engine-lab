@@ -241,12 +241,16 @@ struct CallCtx {
 class AttnPath {
 public:
     struct PairGraphShape {
-        std::uint64_t generation;
+        std::uint64_t generation;  // launch epoch
+        std::uint64_t scratch;     // graph_generation() of the seam's device scratch the recorded launches address
         unsigned index_route, index_tiles;
         bool query, staged;
         bool operator==(const PairGraphShape&) const = default;
     };
     virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+    // Generation of the seam's device scratch addressed by recorded launches: it changes (before the old scratch is freed) whenever
+    // such an address changes, so every graph key that carries it, enclosing graphs included, stops matching. Monotone.
+    virtual std::uint64_t graph_generation() const noexcept { return 0U; }
 
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;
@@ -519,6 +523,9 @@ public:
     [[nodiscard]] bool decode_xfer_enabled() const;
     [[nodiscard]] bool model_fast_i4() const;  // STRIX_GLM_MODEL_FORMAT=fast_i4 (lossy glm-fast-i4 identity)
     [[nodiscard]] bool kv_shard_enabled() const;
+    // The hybrid head outcome both ranks agreed on at load (role, arithmetic, pack content digest, routed tag), or
+    // "hybrid-head declined-incumbent ..." when the pair kept the trellis head; empty when STRIX_HYBRID_ROT_LUT_PACK is off.
+    [[nodiscard]] const std::string& hybrid_identity() const;
     [[nodiscard]] unsigned prefill_pipeline() const;
     void set_prefill(std::shared_ptr<PrefillPath> p);
     // Bytes the installed MoE seam would still allocate lazily (sum of warm_bytes over the loaded MoE layers); 0 after

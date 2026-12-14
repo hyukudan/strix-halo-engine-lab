@@ -866,7 +866,9 @@ __global__ __launch_bounds__(256) void idx_key_bound_kernel(const float* pooled,
 //   delta = kInvSqrt128 * sum_h |w_h| * f16_dot_error(|q_h|_2, max_p |k_p|_2)
 // and every candidate in [t_lo - 2 delta, t_hi + 2 delta] is rewritten with the dot and head chains of v3 (same keys
 // as idx_score_rows_v3_kernel): a superset of the band of index_score_band.hpp, so the selection that follows is the
-// exact one, in every window (a retained candidate keeps a value within delta of its exact score).
+// exact one, in every window. A retained candidate above the band keeps the WMMA value of the window that scored it,
+// so max_p runs over the pools of every window so far (bound[0] is not reset between the windows of one call, see
+// streaming_bound_resets): one delta then covers the retained and the new candidates.
 // ids == nullptr: the pools of the earlier windows are not addressable any more (pool windows staged per call). Then
 // a row that sees a later window rescores every window pool at or above t_lo - 2 delta, so the keys it retains are
 // exact values, and retained candidates are left alone.
@@ -2782,7 +2784,12 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
     ok(hipGetLastError(), "glm pf idx wmma");
     if (rescore) {
         std::uint32_t* b = idx_bound_scratch(s);
-        ok(hipMemsetAsync(b, 0, 4 * sizeof(std::uint32_t), s), "glm idx bound clear");
+        // Retained candidates with addressable pools (ids) are rescored only in the band, so the ones above it keep
+        // WMMA values of earlier windows: the bound word then carries the running maximum of every window of this
+        // call (window 0 has old == 0 and resets it). Without ids every retained key is exact and the window's own
+        // bound suffices. The statistics words are per launch.
+        if (aidx::streaming_bound_resets(old, ids == nullptr)) ok(hipMemsetAsync(b, 0, 4 * sizeof(std::uint32_t), s), "glm idx bound clear");
+        else ok(hipMemsetAsync(b + 2, 0, 2 * sizeof(std::uint32_t), s), "glm idx stats clear");
         STRIX_HIP_LAUNCH(Rdna3Layout, idx_key_bound_kernel<<<(pools + 255) / 256, 256, 0, s>>>(pooled + static_cast<std::size_t>(pool_begin - pool_base) * kIdxDim, pools, b));
         STRIX_HIP_LAUNCH(Rdna3Layout, idx_refine_rows_kernel<<<C, kIrThreads, 0, s>>>(pooled, t0, qI, wh, keys, cap, old, ids, pool_begin, pool_end, pool_base, b,
                                                         audit_on ? b + 2 : nullptr));

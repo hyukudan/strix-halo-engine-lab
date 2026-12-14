@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -178,6 +179,7 @@ struct FakeGlm {
             for (std::size_t k = h; k <= r; ++k) c.push_back(rows[k].token);
             out.id.push_back(next_id(c));
             out.flag.push_back(0U);
+            if (tamper) tamper(r, out.id.back(), out.flag.back());
             s += " " + std::to_string(rows[r].slot) + ":" + std::to_string(rows[r].token);
         }
         staged.assign(rows.begin(), rows.end());
@@ -212,6 +214,8 @@ struct FakeGlm {
         if (keeps.size() > 1) ++keep_batches;
     }
     std::vector<std::uint32_t> pending_;
+    // Scripted verify output (flag tests): called per verify row, by its index in the call, to replace the id / flag.
+    std::function<void(std::size_t, std::uint32_t&, std::uint32_t&)> tamper;
 };
 
 // prefill_mtp's seed records the pending token for spec_draft's context
@@ -998,6 +1002,113 @@ void wide_target() {
     }
 }
 
+// A non-finite flag inside a verify window the decoder trims (stop id, cancel) before that row: the rows before the first
+// flag commit cleanly and the same on both ranks (flags are merged), a keep that reaches a flagged row is still the request
+// abort (as plain greedy), and nothing changes for a finite window. Both the legacy and the wide cohort.
+struct FlagLane {
+    std::vector<std::uint32_t> tokens, ids, flags;  // window inputs (x0, drafts), scripted verify ids and flags
+    std::uint32_t keep = 0;                         // the decoder's keep (the stop id / cancel trim)
+};
+enum class Flagged { clean, aborted, kept_past };
+struct FlagResult {
+    Flagged kind = Flagged::clean;
+    std::vector<std::size_t> frontier;  // per lane: committed context length of the engine
+    std::vector<std::uint64_t> position;
+    std::vector<std::string> log;
+};
+
+FlagResult flag_window(bool wide, const std::vector<FlagLane>& lanes) {
+    const auto n = static_cast<std::uint32_t>(lanes.size());
+    FakeGlm eng(8U, 0U);
+    gs::CohortDecoderConfig cfg;
+    cfg.slots = 8U;
+    cfg.capacity = 64U;
+    cfg.mtp = true;
+    cfg.kmax = 3U;
+    if (wide) {
+        cfg.batch_mtp = true;
+        cfg.lane_spec = sv::PairLaneSpec::speculate;
+        cfg.draft_lookahead = true;
+    }
+    gs::GlmCohortDecoder decoder(eng, cfg);
+    std::vector<strix::session::SlotRows> windows;
+    std::vector<std::uint32_t> tokens, keep, pick;
+    std::vector<std::uint32_t> scripted_id, scripted_flag;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::uint32_t prompt[] = {3U + i};
+        (void)decoder.prefill_slot_first(i, prompt, true);
+        windows.push_back({i, static_cast<std::uint32_t>(lanes[i].tokens.size())});
+        tokens.insert(tokens.end(), lanes[i].tokens.begin(), lanes[i].tokens.end());
+        scripted_id.insert(scripted_id.end(), lanes[i].ids.begin(), lanes[i].ids.end());
+        scripted_flag.insert(scripted_flag.end(), lanes[i].flags.begin(), lanes[i].flags.end());
+        keep.push_back(lanes[i].keep);
+    }
+    pick.resize(tokens.size());
+    eng.tamper = [&](std::size_t row, std::uint32_t& id, std::uint32_t& flag) {
+        id = scripted_id.at(row);
+        flag = scripted_flag.at(row);
+    };
+    FlagResult out;
+    decoder.stage_slot_rows(windows, tokens, pick);
+    try {
+        decoder.commit_slot_rows(windows, tokens, keep);
+    } catch (const std::runtime_error&) {
+        out.kind = Flagged::aborted;
+    } catch (const std::logic_error&) {
+        out.kind = Flagged::kept_past;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        out.frontier.push_back(eng.ctx.at(i).size());
+        out.position.push_back(decoder.position(i));
+    }
+    out.log = eng.log;
+    return out;
+}
+
+void flagged_prefix_after_stop() {
+    // x0 = 7 then drafts 42, 43; the target repeats them (ids 42, 43, then a bonus 99): a full greedy window of 3 rows
+    const std::vector<std::uint32_t> in3{7U, 42U, 43U}, id3{42U, 43U, 99U};
+    for (const bool wide : {false, true}) {
+        const std::string w = wide ? "wide: " : "legacy: ";
+        const auto same = [&](const std::string& name, const FlagResult& r, Flagged kind, std::size_t committed) {
+            check(r.kind == kind, w + name + ": outcome");
+            if (kind == Flagged::clean && !r.frontier.empty())
+                check(r.frontier[0] == 1U + committed && r.position[0] == 1U + committed, w + name + ": committed rows");
+        };
+        // the audit's case: inputs [7, 42], target [42, 17], flags [0, 1], stop id 42 at row 0 (keep 1)
+        same("stop before the flagged row 1", flag_window(wide, {{{7U, 42U}, {42U, 17U}, {0U, 1U}, 1U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 1 (keep 2)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("flag at row 2 after a stop at row 1", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("flag at row 2, keep 3 reaches it", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 1, keep 3 passes it", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 0, keep 1", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 1U}}), Flagged::aborted, 0U);
+        same("flag at row 0, cancel (keep 0)", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 0U}}), Flagged::clean, 0U);
+        same("flag at row 1, cancel (keep 0)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 0U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 0, three drafts", flag_window(wide,
+            {{{7U, 42U, 43U, 44U}, {42U, 43U, 44U, 99U}, {0U, 1U, 0U, 1U}, 1U}}), Flagged::clean, 1U);
+        // a rejected draft ends the greedy window at row 1 (ids 42, 43 vs the input 50): a flag beyond it is not needed
+        const std::vector<std::uint32_t> rej{7U, 42U, 50U};
+        same("rejected draft, flag beyond the window", flag_window(wide, {{rej, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("rejected draft, stop before the flagged row 1", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 1U}}), Flagged::clean, 1U);
+        same("rejected draft, keep reaches the flagged row", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("rejected draft, keep past the greedy window (finite)", flag_window(wide, {{rej, id3, {0U, 0U, 0U}, 3U}}),
+             Flagged::kept_past, 0U);
+        // finite windows are untouched: every keep up to the greedy window commits the greedy rows
+        for (std::uint32_t keep = 0; keep <= 3U; ++keep)
+            same("finite window keep " + std::to_string(keep), flag_window(wide, {{in3, id3, {0U, 0U, 0U}, keep}}), Flagged::clean, 3U);
+        // a second lane of the same pass is unaffected by the cut lane: it commits its full window and keeps drafting
+        const auto two = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 0U}, 3U}});
+        check(two.kind == Flagged::clean && two.frontier[0] == 2U && two.frontier[1] == 4U, w + "two lanes: the cut lane does not hold its neighbour");
+        check(std::ranges::none_of(two.log, [](const std::string& l) { return l == "spec_draft 0"; }),
+              w + "two lanes: a cut lane drafts nothing");
+        check(std::ranges::any_of(two.log, [](const std::string& l) { return l.starts_with("spec_draft 1") || l.starts_with("draft batch"); }),
+              w + "two lanes: the finite lane still drafts");
+        // an aborting neighbour still fails the pass
+        const auto bad = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 1U}, 3U}});
+        check(bad.kind == Flagged::aborted, w + "two lanes: a kept flagged row of one lane aborts the pass");
+    }
+}
+
 static void graph_binding() {
     struct Row { unsigned slot; std::uint64_t pos; };
     struct Segment { unsigned slot, n_rep, cur, row0, n; };
@@ -1469,6 +1580,7 @@ int main() {
         graph_binding();
         linear_workspace();
         wide_target();
+        flagged_prefix_after_stop();
         retained_target_catchup_uses_drafter_capacity();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);

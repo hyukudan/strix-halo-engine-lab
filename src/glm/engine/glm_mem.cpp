@@ -221,10 +221,12 @@ std::uint64_t LoadPlan::physical(const AllocModel& m, std::size_t upto) const {
 std::string LoadPlan::summary(const AllocModel& m) const {
     const std::uint64_t dom = dominant_size();
     const auto ndom = static_cast<std::size_t>(std::count(device.begin(), device.end(), dom));
-    return fmt("plan: %zu device allocations, %.3f GiB logical, %.3f GiB physical (%s); dominant size %llu B x %zu; "
+    std::string text = fmt("plan: %zu device allocations, %.3f GiB logical, %.3f GiB physical (%s); dominant size %llu B x %zu; "
                "read %.1f GB; host: stage %.3f GiB, whole %.3f GiB, bounce %.3f GiB",
                device.size(), gib(logical), gib(physical(m)), m.str().c_str(), static_cast<unsigned long long>(dom), ndom,
                static_cast<double>(bytes_read) / 1e9, gib(stage_max), gib(whole_max), gib(bounce));
+    if (swap_peak != 0) text += fmt("; hybrid head swap peak %.3f GiB logical, %.3f GiB physical", gib(swap_peak), gib(m.physical(swap_peak)));
+    return text;
 }
 
 Watchdog Watchdog::from_env(std::uint64_t host_budget) {

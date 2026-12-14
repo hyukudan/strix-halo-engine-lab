@@ -1308,16 +1308,10 @@ unsigned kda_lanes() {
     }
     return v;
 }
-// Per-process workspace on the current device, retained until process exit. Like the
-// existing callers, shared-prep launches require serialized host calls on one stream
-// (and one device); concurrent streams / devices must not share this buffer.
-// hipMalloc on growth synchronizes; reuse at the same or smaller size does not allocate.
-static float* g_kda_prep_work = nullptr;
-static std::size_t g_kda_prep_capacity = 0;  // floats
-
+static_assert(kKdaPrepHeadDim == kKdaDim, "kda_prep_floats sizes W[row][head] = {qs, ks, ds, vs}[kKdaDim] + beta");
 template <bool kSeq>
 void kda_launch(dim3 grid, hipStream_t s, const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b,
-                float* S, float* conv_state, float* y, float* snap, float* conv_snap, unsigned* flag, unsigned npos) {
+                float* S, float* conv_state, float* y, float* snap, float* conv_snap, unsigned* flag, unsigned npos, KdaPrepWork prep) {
     unsigned lanes = kda_lanes();
     // Auto (1): measurement (node 1, 23:21, gate 235/235 bitwise) kda.step us q2 vs 4s: R1 36.2-37.1 vs 39.4-39.9 (4s slower),
     // R2 74.1-74.7 vs 66.8-67.2 (-10 %), R4 124.4-124.9 vs 115.1-115.2 (-7.6 %), R8 218.7-220.2 vs 209.5-209.6 (-4.4 %);
@@ -1329,40 +1323,35 @@ void kda_launch(dim3 grid, hipStream_t s, const dev::KdaDev& k, const float* qkv
     // -0.5..-1.8 %); STRIX_GLM_KDA_TREE=0 keeps 2c / cqs
     if (lanes == 1U) lanes = kSeq ? 2U : (grid.y < 2 ? (kda_tree() ? 160U : 128U) : (kda_tree() ? 232U : 200U));
     if (lanes == 194U || lanes == 196U || lanes == 200U || lanes == 232U) {
-        const std::size_t needed = static_cast<std::size_t>(std::max(grid.y, npos)) * k.heads * (4 * kKdaDim + 1);
-        if (needed > g_kda_prep_capacity) {
-            float* work = nullptr;
-            ok(hipMalloc(reinterpret_cast<void**>(&work), needed * sizeof(float)), "glm fast kda prep workspace");
-            if (g_kda_prep_work != nullptr) ok(hipFree(g_kda_prep_work), "glm fast kda prep workspace free");
-            g_kda_prep_work = work;
-            g_kda_prep_capacity = needed;
-        }
+        // The workspace belongs to the execution owner (a captured graph keeps this address): no allocation here.
+        if (prep.data == nullptr || prep.floats < kda_prep_floats(k.heads, std::max(grid.y, npos)))
+            throw std::invalid_argument("glm attn: shared-prep KDA lanes need the owner's prep workspace (kda_prep_floats)");
         if (lanes == 232U)
-            kda_prep_kernel<kSeq, true><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, conv_snap, g_kda_prep_work, npos);
+            kda_prep_kernel<kSeq, true><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, conv_snap, prep.data, npos);
         else
-            kda_prep_kernel<kSeq, false><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, conv_snap, g_kda_prep_work, npos);
+            kda_prep_kernel<kSeq, false><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, conv_snap, prep.data, npos);
         ok(hipGetLastError(), "glm fast kda shared prep");
     }
     switch (lanes) {
     case 200:
-        kda_fused_kernel<kSeq, 2, false, false, true, true, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, g_kda_prep_work);
+        kda_fused_kernel<kSeq, 2, false, false, true, true, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep.data);
         ok(hipGetLastError(), "glm fast kda shared-prep column-quad split producer");
         kda_r10_finalize_kernel<kSeq, true><<<dim3(k.heads, kSeq ? npos : grid.y), 128, 0, s>>>(k, qkv, gate, conv_state, y, npos, false);
         break;
     case 194:
-        kda_fused_kernel<kSeq, 2, false, false, true, false, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, g_kda_prep_work);
+        kda_fused_kernel<kSeq, 2, false, false, true, false, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep.data);
         ok(hipGetLastError(), "glm fast kda shared-prep split producer");
         kda_r10_finalize_kernel<kSeq, true><<<dim3(k.heads, kSeq ? npos : grid.y), 128, 0, s>>>(k, qkv, gate, conv_state, y, npos, false);
         break;
     case 196:
-        kda_fused_kernel<kSeq, 4, false, false, true, false, true><<<dim3(k.heads * 4U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, g_kda_prep_work);
+        kda_fused_kernel<kSeq, 4, false, false, true, false, true><<<dim3(k.heads * 4U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep.data);
         ok(hipGetLastError(), "glm fast kda shared-prep split producer");
         kda_r10_finalize_kernel<kSeq, true><<<dim3(k.heads, kSeq ? npos : grid.y), 128, 0, s>>>(k, qkv, gate, conv_state, y, npos, false);
         break;
     case 128: kda_fused_kernel<kSeq, 2, false, false, false, true><<<grid, 256, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos); break;
     case 160: kda_fused_kernel<kSeq, 2, false, true, false, true><<<grid, 256, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos); break;
     case 232:  // cqs with the 2-barrier trees (prep norms + R10 finalizer)
-        kda_fused_kernel<kSeq, 2, false, true, true, true, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, g_kda_prep_work);
+        kda_fused_kernel<kSeq, 2, false, true, true, true, true><<<dim3(k.heads * 2U, grid.y), 128, 0, s>>>(k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep.data);
         ok(hipGetLastError(), "glm fast kda shared-prep column-quad split producer (t)");
         kda_r10_finalize_kernel<kSeq, true><<<dim3(k.heads, kSeq ? npos : grid.y), 128, 0, s>>>(k, qkv, gate, conv_state, y, npos, true);
         break;
@@ -1416,15 +1405,15 @@ void kda_launch(dim3 grid, hipStream_t s, const dev::KdaDev& k, const float* qkv
     }
 }
 void kda_step(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
-              float* conv_state, float* y, unsigned* flag, unsigned rows, hipStream_t s) {
+              float* conv_state, float* y, unsigned* flag, unsigned rows, hipStream_t s, KdaPrepWork prep) {
     check_rows(rows);
-    kda_launch<false>(dim3(k.heads, rows), s, k, qkv, f, gate, b, S, conv_state, y, nullptr, nullptr, flag, 1);
+    kda_launch<false>(dim3(k.heads, rows), s, k, qkv, f, gate, b, S, conv_state, y, nullptr, nullptr, flag, 1, prep);
     ok(hipGetLastError(), "glm fast kda_step");
 }
 void kda_steps_seq(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
-                   float* conv_state, float* y, float* snap, float* conv_snap, unsigned* flag, unsigned npos, hipStream_t s) {
+                   float* conv_state, float* y, float* snap, float* conv_snap, unsigned* flag, unsigned npos, hipStream_t s, KdaPrepWork prep) {
     if (npos == 0 || npos > kMaxRows) throw std::invalid_argument("glm attn: npos must be 1..8");
-    kda_launch<true>(dim3(k.heads, 1), s, k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos);
+    kda_launch<true>(dim3(k.heads, 1), s, k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep);
     ok(hipGetLastError(), "glm fast kda_steps_seq");
 }
 void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s) {

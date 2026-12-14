@@ -333,6 +333,39 @@ void test_accept() {
     check(a.m == 2 && a.abort && a.rows == 2, "accept_greedy: same with no terminal: abort at row 2");
 }
 
+// G04: a caller without the request's stop ids (native greedy serving) holds a flagged row after accepted drafts
+// instead of aborting; the lead ends the request at its own stop id among the emitted tokens, or the next cycle's anchor
+// (input = the last emitted token) is the flagged row and fails as plain greedy.
+void test_accept_held() {
+    const std::uint32_t d[] = {7, 42}, t2[] = {42, 17};
+    // inputs [x0 = 7, d1 = 42], target [42, 17], flags [0, 1]: valid rows = {0}
+    auto a = accept_greedy_held(std::span<const std::uint32_t>(d).subspan(1), std::span<const std::uint32_t>(t2).first(1), 1);
+    check(a.held && !a.abort && !a.stop && !a.has_bonus && a.m == 1 && a.rows == 1,
+          "accept_greedy_held: flag [0,1], d1 accepted: emits d1, commits 1 row, held (a stop at d1 ends the request cleanly)");
+    // the same window with the stop known: terminal at the accepted draft, never held
+    a = accept_greedy_held(std::span<const std::uint32_t>(d).subspan(1), std::span<const std::uint32_t>(t2).first(1), 1, Terminal{42, kNoFlag});
+    check(a.stop && !a.held && !a.abort && a.m == 1 && a.rows == 1, "accept_greedy_held: a known stop at d1 stops, no hold");
+    // a flagged first row is the plain run's own failure: abort, nothing held
+    a = accept_greedy_held(std::span<const std::uint32_t>(d).subspan(1), std::span<const std::uint32_t>(t2).first(0), 0);
+    check(a.abort && !a.held && a.m == 0 && a.rows == 0, "accept_greedy_held: flagged row 0 aborts");
+    // flag at row 2 after two accepted drafts: held with 2 rows, d1 d2 emitted, no bonus
+    const std::uint32_t d3[] = {5, 6}, t3[] = {5, 6};
+    a = accept_greedy_held(d3, t3, 2);
+    check(a.held && !a.abort && a.m == 2 && a.rows == 2 && !a.has_bonus, "accept_greedy_held: flag at row 2, two drafts accepted: hold after both");
+    // flag after a rejection is beyond the frontier: the ordinary bonus window, no hold and no abort
+    const std::uint32_t tr[] = {5, 9};
+    a = accept_greedy_held(d3, tr, 2);
+    check(!a.held && !a.abort && a.m == 1 && a.has_bonus && a.bonus == 9 && a.rows == 2, "accept_greedy_held: rejected draft before the flag: bonus, no hold");
+    // budget reached by the accepted draft before the flagged row: stop, not held
+    a = accept_greedy_held(d3, t3, 1, Terminal{kNoFlag, 1});
+    check(a.stop && !a.held && !a.abort && a.m == 1, "accept_greedy_held: budget ends the window before the flagged row");
+    // no flag: identical to accept_greedy
+    const std::uint32_t t4[] = {5, 6, 8};
+    const auto g = accept_greedy(d3, t4), h = accept_greedy_held(d3, t4);
+    check(g.m == h.m && g.bonus == h.bonus && g.has_bonus == h.has_bonus && g.stop == h.stop && g.rows == h.rows && !h.held,
+          "accept_greedy_held: finite window equals accept_greedy");
+}
+
 void test_equivalence(unsigned total, std::uint64_t seed) {
     const Toy m(seed);
     Rng r(seed * 31 + 1);
@@ -1002,6 +1035,7 @@ int main(int argc, char** argv) {
         test_adaptive();
         test_arbiter_replica();
         test_accept();
+        test_accept_held();
         test_equivalence(total, seed);
         test_mtp(seed + 1);
         if (g_mutant == 0 || g_mutant == 4) {
