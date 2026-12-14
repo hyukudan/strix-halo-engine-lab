@@ -313,7 +313,8 @@ void selector_r8_hidden_drift() {
     struct Stamp { unsigned x, y, z, w; };
     constexpr unsigned tile = mtp_draft_selector_threads, depth = 7U, count = 31751U, sequence = 0x5A17U;
     const auto a = MtpSelectorSplit::make(count, 0), b = MtpSelectorSplit::make(count, 1);
-    require(a.blocks == (count + tile - 1U) / tile && a.left_blocks * 2U >= a.blocks);
+    require(a.blocks == (count + tile - 1U) / tile && a.left_blocks * 2U >= a.blocks &&
+            b.blocks == a.blocks && b.left_blocks == a.left_blocks);
     // Score of compact row i from rank r's trunk row at depth k. Rank 1's row differs from depth 4 on (one ULP of a
     // logit), the drift a replicated trunk can show; rank 0's half is scored by rank 0 only, rank 1's by rank 1 only.
     const auto score = [&](unsigned rank, unsigned k, unsigned i) {
