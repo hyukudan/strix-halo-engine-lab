@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.24)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixHipArchs.cmake")
 
 project(strix_packed_projection_lab LANGUAGES CXX HIP)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixHipCcache.cmake")
+strix_guard_hip_ccache()
 
 add_library(projection_arithmetic STATIC ../../src/projection_reduction.cpp)
 target_include_directories(projection_arithmetic PUBLIC ../../include)

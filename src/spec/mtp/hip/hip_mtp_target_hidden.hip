@@ -8,7 +8,7 @@
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/spec/verify/mtp_target_window_policy.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/serial_host_state_shadow.hpp"
 #include "strix/hip_setup_quiescence.hpp"

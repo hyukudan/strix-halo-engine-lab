@@ -76,7 +76,7 @@ strix_session_add_contract_tests()
 function(strix_session_add_minimax_continuation)
     add_executable(minimax_continuation_tests
         "${_strix_session_root}/tests/minimax_session_shared/continuation_tests.cpp"
-        "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_continuation_tests PRIVATE minimax_replay_family minimax_owner_cache)
     add_test(NAME minimax-continuation COMMAND minimax_continuation_tests)
     set_tests_properties(minimax-continuation PROPERTIES TIMEOUT 90 LABELS "cpu;session;minimax")
@@ -86,7 +86,7 @@ endfunction()
 function(strix_session_add_minimax_prefix_reuse)
     add_executable(minimax_prefix_reuse_tests
         "${_strix_session_root}/tests/minimax_session_shared/prefix_reuse_tests.cpp"
-        "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_prefix_reuse_tests PRIVATE minimax_replay_family minimax_owner_cache)
     add_test(NAME minimax-prefix-reuse COMMAND minimax_prefix_reuse_tests)
     set_tests_properties(minimax-prefix-reuse PROPERTIES TIMEOUT 90 LABELS "cpu;session;minimax")
@@ -139,12 +139,18 @@ $<JOIN:$<TARGET_PROPERTY:strix_session_shell,STRIX_SERVE_ENGINES>,${_strix_serve
             set_tests_properties(session_${test} PROPERTIES LABELS "cpu;session" TIMEOUT 30)
         endforeach()
     endif()
-    if(BUILD_TESTING AND NOT TARGET qwen_session_owner_tests)
-        add_subdirectory("${_strix_session_root}/tests/qwen_session_owner" "${CMAKE_BINARY_DIR}/qwen-session-owner")
-    endif()
-    if(BUILD_TESTING AND NOT TARGET serial_session_owner_tests)
-        add_subdirectory("${_strix_session_root}/tests/serial_session_owner" "${CMAKE_BINARY_DIR}/serial-session-owner")
-    endif()
+    foreach(owner IN ITEMS qwen serial)
+        if(BUILD_TESTING AND NOT TARGET ${owner}_session_owner_tests)
+            set(owner_dir "${_strix_session_root}/tests/${owner}_session_owner")
+            if(CMAKE_SOURCE_DIR STREQUAL owner_dir)
+                # This owner bootstrapped session_runtime. Adding its source
+                # directory a second time cycles the host FP directory walk.
+                include("${owner_dir}/CMakeLists.txt")
+            else()
+                add_subdirectory("${owner_dir}" "${CMAKE_BINARY_DIR}/${owner}-session-owner")
+            endif()
+        endif()
+    endforeach()
     if(BUILD_TESTING AND STRIX_FAMILY_MINIMAX)
         add_subdirectory("${_strix_session_root}/tests/minimax_session_shared"
             "${CMAKE_BINARY_DIR}/minimax-session-shared")
@@ -186,7 +192,7 @@ function(strix_session_link_services)
        AND NOT TARGET minimax_shared_api_tests)
         add_executable(minimax_shared_api_tests
             "${_strix_session_root}/tests/minimax_session_shared/shared_api_tests.cpp"
-            "${CMAKE_BINARY_DIR}/minimax-session-shared/capture_noop.cpp")
+            $<TARGET_OBJECTS:minimax_capture_noop>)
         target_link_libraries(minimax_shared_api_tests PRIVATE minimax_replay_family minimax_owner_cache)
         add_test(NAME minimax-shared-api COMMAND minimax_shared_api_tests)
         set_tests_properties(minimax-shared-api PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax;api")

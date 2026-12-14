@@ -27,6 +27,42 @@ NON_HIP_PREFIXES = ('docs/', 'tools/', 'scripts/', 'recipes/', 'release/', 'pack
                     '.github/')
 NON_HIP_SUFFIXES = DOC_SUFFIXES | {'.py', '.cu', '.cuh'}
 HIP_WORKFLOW = '.github/workflows/ci.yml'
+# The HIP trees also configure host probes. Their extractors read some CUDA
+# sources, and the shared weight library builds host references from src/cuda.
+HIP_BUILD_INPUTS = {
+    'apps/cuda_qwen35_decode_main.cu',
+    'data/profile/all_on.json',
+    'packaging/StrixPackaging.cmake',
+    'packaging/StrixSupportMatrix.cmake',
+    'packaging/linux/strix.service.in',
+    'src/cuda/core/attn_flash.cu',
+    'src/cuda/core/dense/dense.cu',
+    'src/cuda/core/dense/dense_big.cu',
+    'src/cuda/core/dense/dense_mma.cu',
+    'src/cuda/core/dense/nvfp4.cu',
+    'src/cuda/core/lowprec/bound_fp8.cuh',
+    'src/cuda/core/nvfp4_reference.cpp',
+    'src/cuda/models/ds41/ds41_prefill_driver.cu',
+    'src/cuda/weight/runtime.cpp',
+    'src/qwen35/cuda/engine_decode.cu',
+    'src/qwen35/cuda/engine_impl.cuh',
+    'src/qwen35/cuda/engine_prefill.cu',
+    'src/qwen35/cuda/engine_verify.cu',
+    'tests/cuda_core/cuda_core_test.cu',
+    'tests/ds41_host_pin_driver_host/extract_driver.py',
+    'tests/minimax_ab_qualify_host/extract.py',
+    'tests/pr584_host/extract.py',
+    'tests/pr605_host/extract.py',
+    'tests/qwen35_host_guards/prepare.py',
+    'tests/router_wmma_host/extract.py',
+    'tools/bench/cooperative_decode/CMakeLists.txt',
+    'tools/bench/hip/hip_sparse_key_selection_diagnostic.hip',
+    'tools/bench/prompt_terminal_diagnostics.cpp',
+    'tools/build/hip_ccache.py',
+    'tools/ci/ccache_report.sh',
+    'tools/ci/ci_changes.py',
+    'tools/hip_dense_iu4_cols_probe.hip',
+}
 HIP_TOOL_INPUTS = {'tools/ci/check_generated_asm.py', 'tools/gen_ds41_qk_asm.py',
                    'tools/check_kernel_scratch.py', 'tools/kernel_scratch_allowance.txt',
                    'tools/kernel_scratch_known.txt', 'tools/kernel_scratch_known_models.txt',
@@ -39,7 +75,8 @@ def is_doc(path):
 
 
 def needs_hip(path):
-    if (path == HIP_WORKFLOW or path in HIP_TOOL_INPUTS or path.startswith('data/devices/')
+    if (path == HIP_WORKFLOW or path in HIP_TOOL_INPUTS or path in HIP_BUILD_INPUTS
+            or path.startswith('data/devices/')
             or (path.startswith('tools/gen_') and path.endswith('_vopd.py'))):
         return True
     if path.startswith('lab/'):
