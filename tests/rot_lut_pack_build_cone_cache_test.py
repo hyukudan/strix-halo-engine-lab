@@ -113,6 +113,8 @@ def main() -> int:
                 "e0.w1_tau": ([rows, width], bf16_matrix(rows, width, 33)),
                 "e0.w1_pool2": ([rows, width], bf16_matrix(rows, width, 44)),
                 "e0.w3_275": ([rows, width], bf16_matrix(rows, width, 55)),
+                "layers.0.mlp.experts.0.down_proj.weight": ([rows, width], bf16_matrix(rows, width, 66)),
+                "e0.w2_self": ([rows, width], bf16_matrix(rows, width, 77)),
             },
         )
         moments = d / "moments.v4"
@@ -121,6 +123,7 @@ def main() -> int:
             width,
             [
                 ("exp0", 16, make_spd_lower(width, 2.0, 0.2), ["e0.w1", "e0.w3"]),
+                ("exp0_h", 16, make_spd_lower(width, 2.5, 0.25), ["layers.0.mlp.experts.0.down_proj.weight"]),
                 ("pool", 64, make_spd_lower(width, 3.0, 0.15), ["e0.w1", "e0.w3"]),
                 ("pool2", 64, make_spd_lower(width, 5.0, 0.05), ["e0.w1_pool2"]),
             ],
@@ -133,12 +136,15 @@ def main() -> int:
         # e0.w1 (325), e0.w3 (325), e0.w3_275 (275) share (pair, exp0, cone=pool, default tau=128).
         # e0.w1_tau has a distinct tau=64 -> must NOT reuse.
         # e0.w1_pool2 has a distinct cone=pool2 -> must NOT reuse.
+        # down_proj with cone=pool auto-selects own-diagonal shrinkage and shares factor with explicit cone=self-diag!
         plan.write_text(
             "e0.w1 325 expert-gate exp0 cone=pool\n"
             "e0.w3 325 expert-up exp0 cone=pool:128\n"
             "e0.w1_tau 325 expert-gate exp0 cone=pool:64\n"
             "e0.w1_pool2 325 expert-gate exp0 cone=pool2\n"
-            "e0.w3_275 275 expert-up exp0 cone=pool\n",
+            "e0.w3_275 275 expert-up exp0 cone=pool\n"
+            "layers.0.mlp.experts.0.down_proj.weight 275 expert-down exp0_h cone=pool\n"
+            "e0.w2_self 275 expert-down exp0_h cone=self-diag\n",
             encoding="ascii",
         )
         pack_cached = d / "cached.pack"
@@ -148,10 +154,14 @@ def main() -> int:
 
         by_tensor = {r["tensor"]: r for r in recs_cached if "tensor" in r}
         assert by_tensor["e0.w1"]["factor_reused"] is False, f"expected e0.w1 cold: {by_tensor['e0.w1']}"
+        assert by_tensor["e0.w1"]["cone_target"] == "pooled", f"expected pooled: {by_tensor['e0.w1']}"
         assert by_tensor["e0.w3"]["factor_reused"] is True, f"expected e0.w3 reused: {by_tensor['e0.w3']}"
         assert by_tensor["e0.w3_275"]["factor_reused"] is True, f"expected e0.w3_275 reused: {by_tensor['e0.w3_275']}"
         assert by_tensor["e0.w1_tau"]["factor_reused"] is False, f"expected distinct tau not reused: {by_tensor['e0.w1_tau']}"
         assert by_tensor["e0.w1_pool2"]["factor_reused"] is False, f"expected distinct pool not reused: {by_tensor['e0.w1_pool2']}"
+        assert by_tensor["layers.0.mlp.experts.0.down_proj.weight"]["cone_target"] == "own-diagonal"
+        assert by_tensor["e0.w2_self"]["cone_target"] == "own-diagonal"
+        assert by_tensor["e0.w2_self"]["factor_reused"] is True, f"expected own-diagonal cache hit: {by_tensor['e0.w2_self']}"
 
         if pack_cached.read_bytes() != pack_nocache.read_bytes():
             raise AssertionError("cached pack bytes differ from --no-factor-cache pack bytes")

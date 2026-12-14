@@ -432,17 +432,34 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     return 0;
 }
 
+// Routed down_proj / w2 experts have per-expert SwiGLU hidden coordinates that are unrelated across experts, so
+// shrinking toward a cross-expert pooled matrix mixes incompatible bases; shrink toward each expert's own diag(H_e).
+bool is_routed_down_proj(std::string_view tensor, std::string_view role) noexcept {
+    if (role == "expert-down" || role == "down") return true;
+    return tensor.find("ffn_down") != std::string_view::npos || tensor.find("down_proj") != std::string_view::npos ||
+           tensor.find(".w2.") != std::string_view::npos || tensor.ends_with(".w2");
+}
+
+rl::calib::ConeTarget cone_target_of(const PlanLine& line) noexcept {
+    if (line.cone == "self-diag" || line.cone == "diag" || is_routed_down_proj(line.tensor, line.role))
+        return rl::calib::ConeTarget::own_diagonal;
+    return rl::calib::ConeTarget::pooled;
+}
+
 // The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks),
-// cone pool, tau and damp.
+// cone target, cone pool, tau and damp.
 std::string factor_key(const PlanLine& line, std::size_t columns, double damp) {
     const auto hex64 = [](double v) {
         char buf[17];
         std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(v)));
         return std::string(buf);
     };
+    const auto target = line.cone.empty() ? rl::calib::ConeTarget::pooled : cone_target_of(line);
+    const std::string_view pool = target == rl::calib::ConeTarget::own_diagonal ? std::string_view{} : std::string_view(line.cone);
     std::string key = rl::pair_width(line.bits) ? "pair|" : "g32|";
     key += std::to_string(line.input.size()) + ":" + line.input + "|";
-    key += std::to_string(line.cone.size()) + ":" + line.cone + "|";
+    key += std::to_string(static_cast<unsigned>(target)) + "|";
+    key += std::to_string(pool.size()) + ":" + std::string(pool) + "|";
     const double tau = line.cone.empty() ? 0.0 : line.tau.value_or(rl::calib::cone_tau(columns));
     key += hex64(tau) + "|" + hex64(damp);
     return key;
@@ -613,16 +630,23 @@ int build(const Args& a, const Job& job) {
             const auto* input = full(line.input);
             const std::string key = factor_key(line, source.columns, recipe.damp);
             if (!line.cone.empty()) {
-                // A routed expert: its own moments (none when no row was routed to it) shrunk towards the bank's.
-                const auto* pooled = full(line.cone);
-                wei::calib::require_rows(*pooled, "calibration");
+                // A routed expert: gate/up shrink toward the bank's pooled input moments; down_proj/w2 (or explicit
+                // cone=self-diag) shrinks toward the expert's own diag(H_e) to avoid cross-expert hidden basis mixing.
+                const auto target = cone_target_of(line);
+                const wei::calib::InputMoments* pooled = nullptr;
+                if (target == rl::calib::ConeTarget::pooled) {
+                    pooled = full(line.cone);
+                    wei::calib::require_rows(*pooled, "calibration");
+                }
                 tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
                 cached_factor(key, [&] {
-                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
-                                                           source.columns, tau, recipe.damp);
+                    static const std::vector<double> empty_moments;
+                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
+                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
                     return make_factor(std::move(moments), 0.0);
                 });
-                const rl::build::Cone cone{line.cone, tau};
+                const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
+                                           tau, target};
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
             } else {
                 wei::calib::require_rows(*input, "calibration");
@@ -671,7 +695,9 @@ int build(const Args& a, const Job& job) {
                         recipe.damp, coded.factor_identity_error, factor_reused ? "true" : "false", coded.relative_output_error);
         if (coded.calibrated && std::isfinite(coded.plain_output_error))
             std::printf(",\"plain_relative_output_error\":%.6e", coded.plain_output_error);
-        if (!line.cone.empty()) std::printf(",\"cone\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(), tau);
+        if (!line.cone.empty())
+            std::printf(",\"cone\":\"%s\",\"cone_target\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(),
+                        cone_target_of(line) == rl::calib::ConeTarget::own_diagonal ? "own-diagonal" : "pooled", tau);
         if (recipe.iso_var) std::printf(",\"iso_var_alpha\":%g,\"iso_var_mean_factor\":%.6f", *recipe.iso_var, coded.iso_var_mean_factor);
         std::printf("}\n");
         std::fflush(stdout);

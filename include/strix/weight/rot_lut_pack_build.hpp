@@ -141,8 +141,9 @@ inline calib::Factor make_factor(std::vector<double> moments, std::size_t column
 // (empty: an expert that received none takes the pool) shrunk towards the pooled moments of the bank's input with
 // strength tau, unit mean diagonal plus damp. Both full, lower triangle filled, source basis.
 inline std::vector<double> cone_moments(const std::vector<double>& own, std::uint64_t own_rows, const std::vector<double>& pooled,
-                                        std::size_t columns, double tau, double damp) {
-    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp);
+                                        std::size_t columns, double tau, double damp,
+                                        calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp, target);
 }
 
 // w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
@@ -173,10 +174,12 @@ inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::siz
     return code_matrix(w, rows, columns, &factor, recipe);
 }
 
-// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards, and the strength.
+// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards (or empty/self-diag for
+// own-diagonal shrinkage on down_proj/w2), the strength and the target.
 struct Cone {
     std::string_view pooled_input;
     double tau = 0.0;
+    calib::ConeTarget target = calib::ConeTarget::pooled;
 };
 
 // Calibration digest of an entry coded with statistics: `statistics` is the SHA-256 of the statistics file, `input` the
@@ -218,6 +221,7 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
         number(cone->pooled_input.size());
         hash.update(cone->pooled_input.data(), cone->pooled_input.size());
         number(std::bit_cast<std::uint64_t>(cone->tau));
+        if (cone->target != calib::ConeTarget::pooled) number(static_cast<std::uint64_t>(cone->target));
     }
     return {hash.finish()};
 }

@@ -486,12 +486,19 @@ inline Factor verified_inverse_factor_reverse(std::vector<double> h, std::size_t
     return f;
 }
 
+// Shrinkage target for a routed expert's moments:
+//   pooled        shrink toward the bank's pooled input moments (w1/gate and w3/up, which share the residual basis);
+//   own_diagonal  Ledoit-Wolf shrinkage toward the expert's own diagonal diag(H_e) with isotropic fallback for dead
+//                 neurons and unseen experts (w2/down_proj, whose SwiGLU hidden coordinates are unrelated across experts).
+enum class ConeTarget : unsigned { pooled = 0, own_diagonal = 1 };
+
 namespace detail {
 // The shrunk, damped moments of one expert: own(i, j) and pool(i, j) read the lower triangles (j <= i) of the expert's
-// raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; rows = the expert's row
-// count. Full, symmetric, unit mean diagonal before the damp term. One statement for every layout of the two inputs.
+// raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; effective_rows is the
+// Kish effective sample size n_eff = (sum g^2)^2 / (sum g^4) (or raw row count when gates are unavailable). Full,
+// symmetric, unit mean diagonal before the damp term. One statement for every layout of the two inputs.
 template <class Own, class Pool>
-inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_t rows, const Own& own, const Pool& pool,
+inline std::vector<double> shrink_cone(std::size_t k, bool has_own, double effective_rows, const Own& own, const Pool& pool,
                                        double tau, double damp) {
     if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
     double pool_sum = 0.0, own_sum = 0.0;
@@ -501,7 +508,7 @@ inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_
     if (has_own)
         for (std::size_t i = 0; i < k; ++i) own_sum += own(i, i);
     const double raw_mean = has_own ? own_sum / static_cast<double>(k) : 0.0;
-    const double n = raw_mean > 0.0 ? static_cast<double>(rows) : 0.0;
+    const double n = (raw_mean > 0.0 && effective_rows > 0.0) ? effective_rows : 0.0;
     const double share = n + tau > 0.0 ? n / (n + tau) : 0.0;
     const double a = raw_mean > 0.0 ? share / raw_mean : 0.0, b = (1.0 - share) / pool_mean;
     std::vector<double> h(k * k);
@@ -513,19 +520,68 @@ inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_
     for (std::size_t i = 0; i < k; ++i) h[i * k + i] += damp;
     return h;
 }
+
+// Ledoit-Wolf shrinkage of an expert's own moments toward its own diagonal diag(H_e):
+//   H~_e = alpha * (H_e / live_mean) + (1 - alpha) * (diag(H_e) / live_mean) + damp * I,  alpha = n_eff / (n_eff + tau)
+// Dead neurons (zero diagonal) receive 1.0 + damp with zero off-diagonals; an unseen expert receives (1.0 + damp) * I.
+template <class Own>
+inline std::vector<double> shrink_cone_own_diagonal(std::size_t k, bool has_own, double effective_rows, const Own& own,
+                                                    double tau, double damp) {
+    if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
+    std::vector<double> h(k * k, 0.0);
+    double live_sum = 0.0;
+    std::size_t live = 0;
+    if (has_own) {
+        for (std::size_t i = 0; i < k; ++i) {
+            const double d = own(i, i);
+            if (d > 0.0) {
+                live_sum += d;
+                ++live;
+            }
+        }
+    }
+    if (live == 0U) {
+        for (std::size_t i = 0; i < k; ++i) h[i * k + i] = 1.0 + damp;
+        return h;
+    }
+    const double live_mean = live_sum / static_cast<double>(live);
+    const double n = effective_rows > 0.0 ? effective_rows : 0.0;
+    const double alpha = n + tau > 0.0 ? n / (n + tau) : 0.0;
+    const double off_scale = alpha / live_mean;
+    for (std::size_t i = 0; i < k; ++i) {
+        const double di = own(i, i);
+        h[i * k + i] = (di > 0.0 ? di / live_mean : 1.0) + damp;
+        if (off_scale != 0.0 && di > 0.0) {
+            for (std::size_t j = 0; j < i; ++j) {
+                const double v = own(j, j) > 0.0 ? off_scale * own(i, j) : 0.0;
+                h[i * k + j] = h[j * k + i] = v;
+            }
+        }
+    }
+    return h;
+}
 }  // namespace detail
 
-// The same shrinkage from moments already accumulated as full k x k matrices with the lower triangle filled (the layout
-// of a calibration statistics file): `own` the expert's squared-gate moments over `rows` rows (empty: an expert that
-// got none), `pooled` the moments of every input row of the bank. Pass the result to verified_inverse_factor with
-// damp = 0.
-inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
-                                               std::size_t k, double tau, double damp = kDefaultDamp) {
-    if (k == 0U || pooled.size() != k * k || (!own.empty() && own.size() != k * k))
+// Shrinkage from full k x k moments with an explicit Kish effective sample size `effective_rows` (for ConeTarget::own_diagonal,
+// `pooled` is ignored and may be empty). Pass the result to verified_inverse_factor with damp = 0.
+inline std::vector<double> shrink_cone_moments_effective(const std::vector<double>& own, double effective_rows,
+                                                         const std::vector<double>& pooled, std::size_t k, double tau,
+                                                         double damp = kDefaultDamp, ConeTarget target = ConeTarget::pooled) {
+    if (k == 0U || (!own.empty() && own.size() != k * k) || (target == ConeTarget::pooled && pooled.size() != k * k))
         throw std::invalid_argument("rot-lut calib: cone moments must be K x K");
+    if (target == ConeTarget::own_diagonal)
+        return detail::shrink_cone_own_diagonal(
+            k, !own.empty(), effective_rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; }, tau, damp);
     return detail::shrink_cone(
-        k, !own.empty(), rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; },
+        k, !own.empty(), effective_rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; },
         [&pooled, k](std::size_t i, std::size_t j) { return pooled[i * k + j]; }, tau, damp);
+}
+
+// The same shrinkage from moments accumulated as full k x k matrices (the layout of a statistics file) using raw `rows`.
+inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
+                                               std::size_t k, double tau, double damp = kDefaultDamp,
+                                               ConeTarget target = ConeTarget::pooled) {
+    return shrink_cone_moments_effective(own, static_cast<double>(rows), pooled, k, tau, damp, target);
 }
 
 // Per-expert squared-gate moments of one routed bank with shrinkage towards the bank's pooled moments. Raw and pooled
@@ -547,6 +603,14 @@ public:
         if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
         return in_window(expert) ? count_[expert - first_] : 0U;
     }
+    // Kish effective sample size n_eff = (sum g^2)^2 / (sum g^4) <= rows for `expert` inside the current window.
+    [[nodiscard]] double effective_rows(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        if (!in_window(expert)) return 0.0;
+        const std::size_t slot = expert - first_;
+        const double s1 = sum_w_[slot], s2 = sum_w2_[slot];
+        return s2 > 0.0 ? (s1 * s1) / s2 : 0.0;
+    }
     [[nodiscard]] std::uint64_t pooled_rows() const noexcept { return pooled_rows_; }
     [[nodiscard]] bool pooled_sealed() const noexcept { return sealed_; }
 
@@ -558,6 +622,8 @@ public:
         first_ = first;
         raw_.assign(count, {});
         count_.assign(count, 0U);
+        sum_w_.assign(count, 0.0);
+        sum_w2_.assign(count, 0.0);
         released_.assign(count, 0U);
     }
     // One input row of the bank, whoever it was routed to (the pool every expert borrows from). Ignored once sealed.
@@ -573,8 +639,11 @@ public:
         if (!in_window(expert)) return;
         const std::size_t slot = expert - first_;
         if (released_[slot]) throw std::logic_error("rot-lut calib: expert already released");
-        accumulate_weighted_packed(x, k_, gate * gate, raw_[slot]);
+        const double w = gate * gate;
+        accumulate_weighted_packed(x, k_, w, raw_[slot]);
         ++count_[slot];
+        sum_w_[slot] += w;
+        sum_w2_[slot] += w * w;
     }
     // Frees the raw moments of a coded expert; shrunk(expert) throws afterwards.
     void release(std::size_t expert) {
@@ -582,14 +651,20 @@ public:
         std::vector<double>().swap(raw_[expert - first_]);
         released_[expert - first_] = 1U;
     }
-    // Shrunk, damped moments of one expert in the window: full, symmetric, unit mean diagonal before the damp term.
-    [[nodiscard]] std::vector<double> shrunk(std::size_t expert, double tau, double damp = kDefaultDamp) const {
+    // Shrunk, damped moments of one expert in the window using Kish n_eff: full, symmetric, unit mean diagonal before
+    // the damp term. Use ConeTarget::own_diagonal for down_proj/w2 banks whose hidden coordinates are per-expert.
+    [[nodiscard]] std::vector<double> shrunk(std::size_t expert, double tau, double damp = kDefaultDamp,
+                                             ConeTarget target = ConeTarget::pooled) const {
         require_window(expert);
         if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
-        if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
         const auto& raw = raw_[expert - first_];
+        const double neff = effective_rows(expert);
+        if (target == ConeTarget::own_diagonal)
+            return detail::shrink_cone_own_diagonal(
+                k_, !raw.empty(), neff, [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; }, tau, damp);
+        if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
         return detail::shrink_cone(
-            k_, !raw.empty(), count_[expert - first_], [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; },
+            k_, !raw.empty(), neff, [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; },
             [this](std::size_t i, std::size_t j) { return pooled_[detail::tri(i) + j]; }, tau, damp);
     }
 
@@ -602,6 +677,7 @@ private:
     std::size_t k_, experts_, first_ = 0;
     std::vector<std::vector<double>> raw_;  // packed lower triangles of the window, empty until a row arrives
     std::vector<std::uint64_t> count_;
+    std::vector<double> sum_w_, sum_w2_;  // sum(g^2) and sum(g^4) for Kish n_eff
     std::vector<std::uint8_t> released_;
     std::vector<double> pooled_;  // packed
     std::uint64_t pooled_rows_ = 0;
@@ -696,7 +772,8 @@ private:
 // of that pass).
 template <class Replay, class Consume>
 inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, std::uint64_t budget_bytes, Replay&& replay,
-                                          Consume&& consume, double tau, double damp = kDefaultDamp, unsigned factor_threads = 1U) {
+                                          Consume&& consume, double tau, double damp = kDefaultDamp, unsigned factor_threads = 1U,
+                                          ConeTarget target = ConeTarget::pooled) {
     if (experts == 0U || k == 0U) throw std::invalid_argument("rot-lut calib: empty routed bank");
     const BankWindowPlan plan = plan_bank_window(experts, k, budget_bytes, factor_threads);
     if (plan.window == 0U)
@@ -720,7 +797,7 @@ inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, st
                                      " in the first pass; replay must repeat the same stream");
         }
         for (std::size_t e = first; e < first + count; ++e) {
-            consume(e, bank.shrunk(e, tau, damp));
+            consume(e, bank.shrunk(e, tau, damp, target));
             bank.release(e);
         }
     }
