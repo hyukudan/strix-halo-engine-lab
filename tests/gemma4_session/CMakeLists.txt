@@ -55,6 +55,7 @@ if(NOT GEMMA4_SESSION_BASELINE)
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
         "${REPO_ROOT}/src/spec/eagle/host.cpp" "${REPO_ROOT}/src/spec/mtp/assistant/host.cpp")
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/spec/lookup/index.cpp"
+        "${REPO_ROOT}/src/spec/lookup/suffix_automaton.cpp"
         "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp"
         "${REPO_ROOT}/src/gemma4/engine/deployment.cpp")
     include("${REPO_ROOT}/cmake/StrixDeploy.cmake")

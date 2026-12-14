@@ -173,8 +173,12 @@ void ArmSelector::retire(std::size_t arm) {
 }
 
 void ArmSelector::commit(std::span<const std::uint32_t> tokens) {
-    for (auto& a : arms_)
-        if (a.drafter && !(cfg_.quiesce_retired && a.retired)) a.drafter->commit(tokens);
+    SamPromptPtr prompt;
+    for (auto& a : arms_) {
+        if (!a.drafter || (cfg_.quiesce_retired && a.retired)) continue;
+        a.drafter->commit(tokens, prompt);
+        if (!prompt) prompt = a.drafter->sam_prompt();
+    }
 }
 
 double ArmSelector::now_ms() const { return cfg_.clock_ms(); }
