@@ -51,6 +51,7 @@
 
 #include "strix/dist/transport.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "dist_rdma_protocol.hpp"
 
 #include <sys/socket.h>
@@ -80,6 +81,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -683,12 +685,16 @@ public:
                 std::fprintf(stderr, "rdma: zero-copy %s registration failed: %s (tx %p + %zu: %s, rx %p + %zu: %s)\n",
                              failed_call, std::strerror(failed_errno), static_cast<const void*>(tx.data()), tx.size(),
                              r.tx_mr ? "ok" : "failed", static_cast<void*>(rx.data()), rx.size(), r.rx_mr ? "ok" : "failed");
+            const char* const reason =
+                !direct_enabled_ ? "STRIX_RDMA_DIRECT=0" : slot < 0 ? "no free region" :
+                inline_limit_ < 8 ? "no inline grant" : tx.empty() || rx.empty() ? "the caller declined" :
+                !ok ? "registration failed" :
+                peer.ok != 1U ? "the peer declined" : "the peer's regions differ";
+            strix::profile::record_decline(
+                {"STRIX_RDMA_DIRECT", "1", "0", strix::profile::DeclineOrigin::backend, "rdma-zero-copy", reason},
+                std::cerr);
             std::fprintf(stderr, "rdma: zero-copy region declined (%s; this rank %s, peer %s)\n",
-                         !direct_enabled_ ? "STRIX_RDMA_DIRECT=0" : slot < 0 ? "no free region" :
-                         inline_limit_ < 8 ? "no inline grant" : tx.empty() || rx.empty() ? "the caller declined" :
-                         !ok ? "registration failed" :
-                         peer.ok != 1U ? "the peer declined" : "the peer's regions differ",
-                         ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
+                         reason, ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
             return -1;
         }
         r.active = true;
