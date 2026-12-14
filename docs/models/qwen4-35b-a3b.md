@@ -99,6 +99,8 @@ to inspect the selected route. See [launcher and native profile rules](../toggle
 | Q8_0 | Existing Q8_0 pack and its declared PLE storage | Supply the model file for the incumbent EXACT route. |
 | G5 (`qwen4-udplus-g5-q5ple-v1`) | Q5_K routed gate/up, copied Q5_K or Q6_K routed down, and a Q5_1 PLE n-gram table | The HIP TURBO launcher preset selects the adjacent `qwen4fix4-g5.gguf` when present. |
 | UD+5 (`qwen4-udplus-q5ple-v1`) | Q4_K routed gate/up in blocks 0–23. Later gate/up are Q5_K. | Supply the asset explicitly. TURBO qualification remains pending. |
+| G5 with a Q8_0 table (`qwen4-udplus-g5-q8ple-v1`) | The G5 pack with the PLE n-gram table in Q8_0 (136 bytes per row instead of 96) | Supply the asset explicitly. Build it from a G5 file with `--repack-ple`. Qualification is pending. |
+| UD+5 with a Q8_0 table (`qwen4-udplus-q8ple-v1`) | The UD+5 pack with the PLE n-gram table in Q8_0 | Supply the asset explicitly. Qualification is pending. |
 | Q8HC (`qwen4-strix-q8hc-v1`) | Q8_0 experts, dense weights, indexer and PLE. Block and output HC mixers are BF16. Norms, routing and other declared auxiliaries keep FP32. | Build with the recipe-capable converter and supply the asset explicitly. FAST qualification is pending. |
 | H32 (`qwen4-h32-iq4-nl-v1`) | Rotated IQ4_NL for all routed expert roles with a shared signed Hadamard basis | Explicit HIP TURBO candidate when the H32 pack binding is available. |
 
@@ -151,6 +153,25 @@ and use the matching UD+5 file for reuse.
 python3 tools/qwen4/convert.py HF_DIR qwen4fix4-g5.gguf --pack q4_k --ple-type q5_1 \
   --take-from EXPERTS-1.gguf,EXPERTS-2.gguf --reuse UDPLUS.gguf --expert-raise gate_up:q5_k@0-23
 ```
+
+### Change only the PLE table
+
+`--repack-ple` writes a pack with another storage type for the PLE n-gram table and copies every
+other byte. The table is stored from BF16 values: those of the pack itself when its table is BF16,
+or those of `--ple-source`, a file of the same checkpoint with a BF16 table. Before writing, the
+converter stores sampled source rows in the pack's current table type and compares them with the
+pack's rows, so a table of another checkpoint is refused. `--ple-stats` records the storage error
+of the written table against BF16, for the whole table and for each n-gram head. `--jobs N` sets
+the worker threads. The bytes do not depend on it.
+
+```sh
+python3 tools/qwen4/convert.py --repack-ple qwen4fix4-g5.gguf qwen4fix4-g5-q8ple.gguf   --ple-type q8_0 --ple-source QWEN4_BF16.gguf --ple-stats --jobs 16 --receipt g5-q8ple.json
+```
+
+The result equals the bytes of the [g5-q8ple recipe](../../tools/qwen4/recipes/README.md) and
+admits as `qwen4-udplus-g5-q8ple-v1`. Stored table sizes for the 160,003,086-row table of
+128 elements: BF16 40.96 GB, Q8_0 21.76 GB, Q5_1 15.36 GB, IQ4_NL 11.52 GB (256, 136, 96 and
+72 bytes per row; a token reads 16 rows).
 
 The recipe chooses the formats for the whole target. Its optional
 `--mtp-out` emits the standard Q8_0 sidecar. The HIP Q8HC candidate uses the file-backed
