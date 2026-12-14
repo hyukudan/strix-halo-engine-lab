@@ -2321,7 +2321,8 @@
     "gain": "EXACT, gfx1151 pair prefill of 2 x 32.5K tokens: -581 ms. Resolver item pf_lds_input (default 1, baseline 0).",
     "preconditions": "v4 prefill core with PIPE and the device plan; unpaired MT8 CTAs of dq_pipe_pair_kernel and dq_pipe_kernel, and dense_pipe_fused_kernel<8>; values 0 or 1; a staged kernel that needs scratch is declined at its first launch.",
     "off_switch": "STRIX_MMX_PF_LDS_INPUT=0",
-    "doc_anchor": "docs/optimizations.md#mm-pf-lds-input"
+    "doc_anchor": "docs/optimizations.md#mm-pf-lds-input",
+    "record_rows": ["minimax-m3.1/pair/exact/cli/prefill-32k"]
   },
   {
     "engine": "minimax",
