@@ -1112,6 +1112,19 @@
   },
   {
     "engine": "qwen",
+    "name": "Qwen 27B HIP looped decode: grouped LoRA A projections",
+    "flag_or_env": "STRIX_LOOP_LORA_GROUP",
+    "default": "1",
+    "exact": "Same weights and the same per-output sums: the host test strix-loop-lora-group-tests compares the stacked projection with the per-site projections bit for bit in the dense family's summation order. Device identity (ids, logits, per-pass state against STRIX_LOOP_LORA_GROUP=0) is pending.",
+    "gain": "Two launches fewer per adapter layer visit of a one-row window (prediction from the launch count; no device timing).",
+    "preconditions": "Qwen 27B dense HIP engine at a changed loop depth with a depth adapter; one-row windows; a layer with at least two adapter sites on its input norm. Wider windows run site by site.",
+    "off_switch": "STRIX_LOOP_LORA_GROUP=0",
+    "shared_home": "include/strix/core/loop_lora_group.hpp",
+    "doc_anchor": "docs/optimizations.md#qwen27-hip-loop-lora-group",
+    "record_exclusion": "No device measurement exists for this lever; it makes no whole-workload speed claim."
+  },
+  {
+    "engine": "qwen",
     "name": "Qwen 27B HIP one IU4 weight sweep for 9..16-row windows",
     "flag_or_env": "STRIX_IU4_ONE_SWEEP",
     "default": "1",

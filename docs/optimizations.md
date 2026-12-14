@@ -1779,6 +1779,31 @@ the decode app keeps 16-row windows unless `--wide-exact N`, the pair app keeps 
 - **Implementation / evidence:** [engine](../src/qwen35/hip/engine.hip), [IU4 dense core](../src/core/dense_linear_iu4.hpp),
   [row-block grid](../src/core/dense_iu4_rows.hpp), [options](../include/strix/qwen35/hip_engine.hpp)
 
+<a id="qwen27-hip-loop-lora-group"></a>
+
+### Qwen 27B HIP looped decode: grouped LoRA A projections
+
+**Engine:** `qwen` (27B dense, HIP, `--loop N` with a depth adapter). **Control:** `STRIX_LOOP_LORA_GROUP`.
+**Default:** 1.
+
+Three adapter sites of a layer read the same rows, the layer's input norm: the GDN projections qkv, b and a, or the
+attention projections q, k and v. Each site adds `B (A x)` to its own output. A one-row window (a decode step) runs the
+three A matrices as one stacked projection of that input and each B on its slice of the result, so the layer visit
+issues one A launch instead of three. The plan, the stacked matrix and the admission rule are shared host code
+(`include/strix/core/loop_lora_group.hpp`); the engine uploads the stacked rows once and binds its dense family.
+
+- **Preconditions:** A changed loop depth with a depth adapter; a one-row window; a layer with at least two adapter sites
+  on its input norm whose A matrices share the input width. Windows of more rows (prompt, verify) run site by site.
+- **Fallback notice:** None. The site-by-site form computes the same values.
+- **Exactness evidence:** The dense family computes each output row from that row's weights and the shared input, so a
+  stacked row holds the value of the single projection. `strix-loop-lora-group-tests` compares both forms bit for bit
+  in the family's summation order on the host. Device identity against `STRIX_LOOP_LORA_GROUP=0` (ids, logits and
+  per-pass state) is pending.
+- **Off switch:** STRIX_LOOP_LORA_GROUP=0 (one allocation and one A launch per site, as before).
+- **Measured gain:** None measured. The launch count drops by two per adapter layer visit.
+- **Implementation / evidence:** [plan](../include/strix/core/loop_lora_group.hpp),
+  [engine](../src/qwen35/hip/engine_decode.hip), [test](../tests/loop_lora_group_tests.cpp)
+
 <a id="qwen27-hip-fast-window"></a>
 
 ### Qwen 27B HIP: FAST and TURBO prefill with the 512-row window inside the gated bands

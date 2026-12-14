@@ -120,6 +120,13 @@ function(strix_add_cli)
             strix_target_warnings(strix-loop-adapter-real-check)
         endif()
         set_tests_properties(strix-loop-adapter-tests PROPERTIES LABELS "cpu;profile")
+        # Grouped LoRA A projections of the loop adapter: plan, stacked matrix, window admission, bit identity.
+        add_executable(strix-loop-lora-group-tests "${root}/tests/loop_lora_group_tests.cpp")
+        target_include_directories(strix-loop-lora-group-tests PRIVATE "${root}/include")
+        target_compile_features(strix-loop-lora-group-tests PRIVATE cxx_std_20)
+        strix_target_warnings(strix-loop-lora-group-tests)
+        add_test(NAME strix-loop-lora-group-tests COMMAND strix-loop-lora-group-tests)
+        set_tests_properties(strix-loop-lora-group-tests PROPERTIES LABELS "cpu;profile")
         # Selective exit of the LoopPlan: exit schedule, logit threshold, exit sidecar roles, head/bridge references.
         add_executable(strix-loop-exit-tests "${root}/tests/loop_exit_tests.cpp")
         target_include_directories(strix-loop-exit-tests PRIVATE "${root}/include")

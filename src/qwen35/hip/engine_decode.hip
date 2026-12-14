@@ -216,11 +216,7 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         tp_cols_x(y.tz, xn, pre, 0U, tp.gv, z, tp.gv, n);
         linear(y.beta, xn, tp.bfull, n, stream, wide, iu4);
         linear(y.alpha, xn, tp.afull, n, stream, wide, iu4);
-        if (ad) {
-            loop_lora(ad, S::gdn_qkv, fold, xn, operands.qkv, n);
-            loop_lora(ad, S::gdn_b, fold, xn, tp.bfull, n);
-            loop_lora(ad, S::gdn_a, fold, xn, tp.afull, n);
-        }
+        loop_lora_inputs(ad, true, fold, xn, {operands.qkv, tp.bfull, tp.afull}, n);
         STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, operands.beta));
         STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, operands.gate));
         auto g = gdn_step(y, n);
@@ -235,11 +231,7 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         tp_cols_x(y.q, xn, pre, 2U * D * tp.hq0, 2U * D * tp.nq, q_in, 2U * D * tp.nq, n);
         tp_cols_x(y.k, xn, pre, D * tp.kv0, D * tp.nkv, kk, D * tp.nkv, n);
         tp_cols_x(y.v, xn, pre, D * tp.kv0, D * tp.nkv, vv, D * tp.nkv, n);
-        if (ad) {
-            loop_lora(ad, S::attn_q, fold, xn, q_in, n);
-            loop_lora(ad, S::attn_k, fold, xn, kk, n);
-            loop_lora(ad, S::attn_v, fold, xn, vv, n);
-        }
+        loop_lora_inputs(ad, false, fold, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, tp.nq, tp.nkv, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
         attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
@@ -595,6 +587,32 @@ void HipEngine::Impl::loop_lora(const LoopLayer* ad, core::AdapterSite s, unsign
     linear_add(b, lp.t, out, n, stream);
 }
 
+// Whether this window runs the grouped form of the input-norm sites of `ad` (one row, a grouped layer, the switch on).
+bool HipEngine::Impl::loop_lora_grouped(const LoopLayer* ad, unsigned n) const {
+    return ad != nullptr && core::lora_input_group_runs(ad->group, n, lp.t_floats, loop_lora_group());
+}
+
+// The LoRA terms of the sites that read the layer's input norm `in` (strix/core/loop_lora_group.hpp); outs[p] is the
+// output of site lora_input_sites()[p]. Grouped: ONE launch of the stacked A into lp.t, then each B on its slice of
+// that row. Otherwise the sites one after another, as loop_lora. The same operands per output, the same bits.
+void HipEngine::Impl::loop_lora_inputs(const LoopLayer* ad, bool gdn, unsigned slot, const float* in,
+                                       const std::array<float*, core::kLoraInputSites>& outs, unsigned n) {
+    if (!ad) return;
+    if (!loop_lora_grouped(ad, n)) {
+        const auto& sites = core::lora_input_sites(gdn);
+        for (unsigned i = 0; i < core::kLoraInputSites; ++i) loop_lora(ad, sites[i], slot, in, outs[i], n);
+        return;
+    }
+    linear(ad->a_in, in, lp.t, 1U, stream, wide, iu4);
+    for (unsigned i = 0; i < ad->group.count; ++i) {
+        const auto& member = ad->group.members[i];
+        const LoopLora* q = ad->find(member.site);
+        const auto& folds = tp.on ? q->tp_b : q->b;
+        const Tensor& b = folds[std::min<std::size_t>(slot, folds.size() - 1U)];
+        linear_add(b, lp.t + member.first, outs[member.position], 1U, stream);
+    }
+}
+
 void HipEngine::Impl::loop_add(float* acc, const float* rhs, std::size_t count) {
     const auto blocks = unsigned(std::min<std::size_t>((count + 255U) / 256U, 4096U));
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<true><<<blocks, 256, 0, stream>>>(count, core::pointwise::Add{acc, rhs, acc}));
@@ -619,11 +637,17 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
     if (gi != ~0U) {
         const auto operands = gdn_projections(gi, window.defer);
         group_ready({{&y.qkv, operands.qkv}, {&y.z, z}}, xn, pre, n, stream, wide, iu4);
-        loop_lora(ad, S::gdn_qkv, slot, xn, operands.qkv, n);
-        linear(y.beta, xn, operands.beta, n, stream, wide, iu4);
-        loop_lora(ad, S::gdn_b, slot, xn, operands.beta, n);
-        linear(y.alpha, xn, operands.gate, n, stream, wide, iu4);
-        loop_lora(ad, S::gdn_a, slot, xn, operands.gate, n);
+        if (loop_lora_grouped(ad, n)) {  // each output still takes its projection, then its LoRA term
+            linear(y.beta, xn, operands.beta, n, stream, wide, iu4);
+            linear(y.alpha, xn, operands.gate, n, stream, wide, iu4);
+            loop_lora_inputs(ad, true, slot, xn, {operands.qkv, operands.beta, operands.gate}, n);
+        } else {
+            loop_lora(ad, S::gdn_qkv, slot, xn, operands.qkv, n);
+            linear(y.beta, xn, operands.beta, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_b, slot, xn, operands.beta, n);
+            linear(y.alpha, xn, operands.gate, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_a, slot, xn, operands.gate, n);
+        }
         auto g = gdn_step(y, n);
         g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate;
         if (window.defer) bind_gdn_row_span(g, gi);
@@ -632,9 +656,7 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
         loop_lora(ad, S::gdn_out, slot, core, proj, n);
     } else {
         group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
-        loop_lora(ad, S::attn_q, slot, xn, q_in, n);
-        loop_lora(ad, S::attn_k, slot, xn, kk, n);
-        loop_lora(ad, S::attn_v, slot, xn, vv, n);
+        loop_lora_inputs(ad, false, slot, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
         attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),

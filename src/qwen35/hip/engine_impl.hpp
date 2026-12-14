@@ -34,6 +34,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/core/loop_adapter.hpp"
+#include "strix/core/loop_lora_group.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/session/kv_block_pool.hpp"
@@ -105,6 +106,7 @@ const core::NullSite* dense_null_site(unsigned layers, unsigned width);
 strix::attn::KvBf16Window kv_shadow_window();
 void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s);
+bool loop_lora_group();
 void linear_ready(const Tensor& w, const float* x, bool ready, float* out, unsigned rows, hipStream_t s,
                   const WideScratch& wide, const Iu4Scratch& iu4);
 void group_ready(std::initializer_list<std::pair<const Tensor*, float*>> members, const float* x, bool ready, unsigned rows,
@@ -303,6 +305,10 @@ struct HipEngine::Impl {
     };
     struct LoopLayer {
         std::vector<LoopLora> lora;
+        // The sites that read the layer's input norm (strix/core/loop_lora_group.hpp): their A rows live in one
+        // allocation, a_in is the stacked projection and each member's LoopLora::a a view of its rows.
+        core::LoraInputGroup group{};
+        Tensor a_in;
         Tensor norm, mix_a, mix_b;               // core steps: the mixer
         std::vector<float*> gamma, kappa;        // pass 1..T-1, [H]
         const LoopLora* find(core::AdapterSite s) const {
@@ -321,6 +327,7 @@ struct HipEngine::Impl {
         std::vector<LoopLayer> layers;                // by physical layer (empty lora / no mixer: none)
         std::vector<Layer> pass_layers;  // extra visits in trunk_first_slot order, weights alias L
         std::uint64_t pending_think_mask = 0;
+        std::size_t t_floats = 0;  // capacity of one window of t (rank_max x scratch rows)
         float *anchor = nullptr, *m_prev = nullptr, *ns = nullptr, *na = nullptr, *ta = nullptr, *t = nullptr,
               *delta = nullptr, *g = nullptr, *u = nullptr;
         std::uint8_t* think_dev = nullptr;
@@ -718,6 +725,9 @@ struct HipEngine::Impl {
     std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think);
 
     void loop_lora(const LoopLayer* ad, core::AdapterSite s, unsigned slot, const float* in, float* out, unsigned n);
+    bool loop_lora_grouped(const LoopLayer* ad, unsigned n) const;
+    void loop_lora_inputs(const LoopLayer* ad, bool gdn, unsigned slot, const float* in,
+                          const std::array<float*, core::kLoraInputSites>& outs, unsigned n);
     void loop_add(float* acc, const float* rhs, std::size_t count);
 
     void loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window);
