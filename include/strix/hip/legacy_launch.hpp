@@ -12,7 +12,8 @@ struct DeviceCaps {
     std::string arch;
     std::string_view wave32_refusal;
     std::string_view rdna3_refusal;
-    unsigned compute_units = 0U;
+    // multiProcessorCount in named units (arch.hpp): WGPs and CUs are separate fields, never one raw count.
+    ProcessorUnits processors{};
 };
 
 inline const DeviceCaps& current_device_caps() {
@@ -27,7 +28,8 @@ inline const DeviceCaps& current_device_caps() {
         const std::string_view name(properties.gcnArchName);
         current = {device, std::string(name), launch_refusal(name, wave_size, LaunchRequirement::Wave32),
                    launch_refusal(name, wave_size, LaunchRequirement::Rdna3Layout),
-                   static_cast<unsigned>(properties.multiProcessorCount)};
+                   processor_units_from(name, properties.multiProcessorCount > 0
+                                                  ? static_cast<unsigned>(properties.multiProcessorCount) : 0U)};
     }
     return current;
 }

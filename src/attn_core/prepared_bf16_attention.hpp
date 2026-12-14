@@ -71,7 +71,7 @@ inline unsigned prepared_lane_split_fill(const attn::HipDecodeWmma& wmma, unsign
         static bool reported = false;
         if (!reported) {
             reported = true;
-            std::fprintf(stderr, "strix-hip-decode-split-fill/v1 enabled=0 refused=fixed-identity\n");
+            std::fprintf(stderr, "strix-hip-decode-split-fill/v2 enabled=0 refused=fixed-identity\n");
         }
         return 0U;
     }

@@ -1,6 +1,7 @@
 #include "core/q4_texture_layout.hpp"
 #include "core/weight_decode.hpp"
 #include "core/work_submission.hpp"
+#include "strix/hip/arch.hpp"
 
 #include <array>
 #include <bit>
@@ -70,6 +71,12 @@ static bool submission() {
     static_assert(bounded_tile_grid(100, 64, 2, 96) == 1U);
     static_assert(bounded_tile_grid(2, 16, 1, 96) == 2U);
     static_assert(bounded_tile_grid(100, 16, 1, 0) == 100U);
+    // Bounded grid budget: four CTAs per WGP, two per CU. gfx1151 (20 WGPs = 40 CUs) keeps its 80 resident blocks.
+    constexpr auto strix_halo = strix::hip::arch::processor_units_from("gfx1151", 20U);
+    static_assert(bounded_grid_resident_blocks(strix_halo.workgroup_processors) == 80U);
+    static_assert(bounded_grid_resident_blocks(strix_halo.workgroup_processors) == 2U * strix_halo.compute_units);
+    static_assert(bounded_grid_resident_blocks(0U) == 0U && bounded_tile_grid(100, 16, 2, bounded_grid_resident_blocks(0U)) == 100U);
+    static_assert(bounded_tile_grid(100, 16, 2, bounded_grid_resident_blocks(strix_halo.workgroup_processors)) == 3U);
     for (unsigned live : {0U, 1U, 6U, 7U, 16U, 31U, 33U}) {
         constexpr unsigned bound = 31U;
         const auto grid = bounded_tile_grid(bound, 16, 2, 190);

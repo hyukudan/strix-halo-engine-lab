@@ -59,6 +59,42 @@ void test_scaling() {
     require(F::select_form(4096U, 1024U, 4U, 1U, 304U) == F::Form::Pipe64, "304 CUs: 32 groups do not");
 }
 
+// One reported count, two named units: RDNA reports WGPs (two CUs each), GCN/CDNA report CUs.
+void test_processor_units() {
+    namespace arch = strix::hip::arch;
+    using Units = arch::ProcessorUnits;
+    // The bridge every per-CU planner on the measured part depends on: gfx1151 reports 20 WGPs = 40 CUs.
+    static_assert(arch::processor_units_from("gfx1151", 20U) == Units{20U, 20U, 40U});
+    static_assert(arch::processor_units_from("gfx1151", 20U).compute_units == arch::caps(arch::Target::Gfx1151).compute_units);
+    // The feature suffix of gcnArchName does not change the unit.
+    static_assert(arch::processor_units_from("gfx1151:sramecc-:xnack-", 20U) == Units{20U, 20U, 40U});
+    static_assert(arch::processor_units_from("gfx1100", 48U) == Units{48U, 48U, 96U});
+    static_assert(arch::processor_units_from("gfx1201", 32U) == Units{32U, 32U, 64U});
+    static_assert(arch::processor_units_from("gfx1030", 40U) == Units{40U, 40U, 80U});
+    // CDNA: the report is CUs and there is no WGP.
+    static_assert(arch::processor_units_from("gfx942", 304U) == Units{304U, 0U, 304U});
+    static_assert(arch::processor_units_from("gfx90a", 104U) == Units{104U, 0U, 104U});
+    // No report, or not a HIP architecture name: neither unit is known; the raw count is kept.
+    static_assert(arch::processor_units_from("gfx1151", 0U) == Units{0U, 0U, 0U});
+    static_assert(arch::processor_units_from("sm_120", 188U) == Units{188U, 0U, 0U});
+    static_assert(arch::processor_units_from("", 20U) == Units{20U, 0U, 0U});
+    static_assert(arch::reported_unit_name(arch::processor_units_from("gfx1151", 20U)) == "wgp");
+    static_assert(arch::reported_unit_name(arch::processor_units_from("gfx942", 304U)) == "cu");
+    static_assert(arch::reported_unit_name(arch::processor_units_from("sm_120", 188U)) == "unknown");
+    static_assert(arch::reported_unit_name(arch::processor_units_from("gfx1151", 0U)) == "unknown");
+    // Every architecture: compute_units is compute_units_from, and a WGP is never reported together with CUs == WGPs.
+    for (const char* name : {"gfx1151", "gfx1150", "gfx1100", "gfx1200", "gfx1201", "gfx1030", "gfx942", "gfx950",
+                             "gfx90a", "sm_120", "gfx", ""})
+        for (const unsigned reported : {0U, 1U, 20U, 40U, 304U}) {
+            const auto units = arch::processor_units_from(name, reported);
+            require(units.reported == reported, "the raw report is kept");
+            require(units.compute_units == arch::compute_units_from(name, reported), "CUs follow compute_units_from");
+            require(units.workgroup_processors == 0U || units.compute_units == 2U * units.workgroup_processors,
+                    "a WGP is two CUs");
+            require(units.workgroup_processors == 0U || units.workgroup_processors == reported, "RDNA reports WGPs");
+        }
+}
+
 void test_compute_units_from() {
     require(F::compute_units_from("gfx1151", 20U) == 40U, "gfx1151: 20 WGPs = 40 CUs");
     require(F::compute_units_from("gfx1100", 48U) == 96U, "gfx1100: WGPs");
@@ -78,6 +114,7 @@ int main() {
     test_measured_part_unchanged();
     test_scaling();
     test_compute_units_from();
+    test_processor_units();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return EXIT_FAILURE;

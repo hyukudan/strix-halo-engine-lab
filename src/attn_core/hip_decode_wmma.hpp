@@ -16,21 +16,35 @@ namespace strix::attn_core::dense::packed_decode {
 // STRIX_HIP_DECODE_SPLIT_FILL (default off): the lane decode launches take the batch split planner
 // (strix/attn/decode_split_fill.hpp). It changes the split count, hence the merge order, so only FAST and TURBO
 // bind it; EXACT keeps the incumbent rule whatever the variable says. One receipt line when the variable is set.
+// Budget unit: the planner (fill_splits) multiplies kProgramsPerCu by the count this binding returns, and this
+// binding has always returned HIP's reported processor count (split_fill_budget_units). On RDNA that counts WGPs, so
+// the launch holds kProgramsPerCu programs per WGP, half that per CU (gfx1151: 20 units, C1 fill 5 over 8 KV heads;
+// the planner's own table at 40 CUs gives 10). The receipt states the unit and the CU count.
+inline unsigned split_fill_budget_units(const hip::arch::ProcessorUnits& processors) noexcept {
+    // Incumbent unit, kept until the FAST gate and a device A/B qualify processors.compute_units: the split count
+    // sets the merge order, so the unit is part of the lever's numerical identity.
+    return processors.reported;
+}
 inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
     const bool requested = envcfg::flag("STRIX_HIP_DECODE_SPLIT_FILL", false, EnvFlagMatch::exact);
     const bool lossy = tier == profile::Name::fast || tier == profile::Name::turbo;
-    unsigned cus = 0U;
+    hip::arch::ProcessorUnits processors{};
     int device = 0;
     hipDeviceProp_t properties{};
     if (requested && hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&properties, device) == hipSuccess &&
         properties.multiProcessorCount > 0)
-        cus = static_cast<unsigned>(properties.multiProcessorCount);
-    const unsigned bound = requested && lossy ? cus : 0U;
+        processors = hip::arch::processor_units_from(properties.gcnArchName,
+                                                     static_cast<unsigned>(properties.multiProcessorCount));
+    const unsigned units = split_fill_budget_units(processors);
+    const unsigned bound = requested && lossy ? units : 0U;
     static bool reported = false;
     if (requested && !reported) {
         reported = true;
-        std::fprintf(stderr, "strix-hip-decode-split-fill/v1 enabled=%u programs_per_cu=%u cus=%u tier=%s%s\n",
-                     bound != 0U ? 1U : 0U, attn::split_fill::kProgramsPerCu, cus, lossy ? "fast-class" : "exact-class",
+        const auto unit = hip::arch::reported_unit_name(processors);
+        std::fprintf(stderr, "strix-hip-decode-split-fill/v2 enabled=%u programs_per_unit=%u units=%u unit=%.*s "
+                     "compute_units=%u tier=%s%s\n",
+                     bound != 0U ? 1U : 0U, attn::split_fill::kProgramsPerCu, units, static_cast<int>(unit.size()),
+                     unit.data(), processors.compute_units, lossy ? "fast-class" : "exact-class",
                      lossy ? "" : " refused=exact-profile");
     }
     return bound;

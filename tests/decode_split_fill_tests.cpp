@@ -4,6 +4,7 @@
 #include "attn_core/cohort_decode_tiles.hpp"
 #include "attn_core/prepared_bf16_lanes_plan.hpp"
 #include "strix/attn/decode_split_fill.hpp"
+#include "strix/hip/arch.hpp"
 
 #include <cstdio>
 
@@ -53,6 +54,14 @@ int main() {
     check(fill::fill_splits(0U, 8U, 40U) == 10U, "no live request counts as one");
     check(fill::fill_splits(1U, 8U, 0U) == 0U, "no compute units: off");
     check(fill::fill_splits(1U, 8U, 40U, 3U) == 15U, "three programs per CU: 15");
+    // gfx1151 reports 20 WGPs (40 CUs). The HIP binding budgets in the reported count (split_fill_budget_units), so
+    // the device launch holds 2 programs per WGP: C1 fill 5. The table above is the per-CU reading of the same part.
+    constexpr auto strix_halo = strix::hip::arch::processor_units_from("gfx1151", 20U);
+    check(strix_halo.reported == 20U && strix_halo.workgroup_processors == 20U && strix_halo.compute_units == 40U,
+          "gfx1151: 20 WGPs = 40 CUs");
+    check(fill::fill_splits(1U, 8U, strix_halo.reported) == 5U, "HIP binding C1 fill 5 (per WGP)");
+    check(fill::fill_splits(2U, 8U, strix_halo.reported) == 2U, "HIP binding C2 fill 2 (per WGP)");
+    check(fill::fill_splits(1U, 8U, strix_halo.compute_units) == 10U, "per-CU reading C1 fill 10");
     // C1 full layer: the fill at long context, short prefixes capped by their tiles.
     check(dense::lane_key_splits(4095U, 0U, 10U) == 10U, "C1 full 4096 keys: 10");
     check(dense::lane_key_splits(100U, 0U, 10U) == 7U, "C1 full 101 keys: 7 tiles");

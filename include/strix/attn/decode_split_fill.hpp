@@ -23,7 +23,9 @@ inline constexpr unsigned kKeyTileRows = 16U;
 inline constexpr unsigned kMaxSplits = 16U;  // == attn_core::dense::kKeySplitMaxChunks (workspace cap)
 
 // Splits of one launch: programs_per_cu x compute_units programs over (live requests x KV heads) work items,
-// clamped to [1, kMaxSplits]. Zero compute units means the planner is off (returns 0).
+// clamped to [1, kMaxSplits]. Zero compute units means the planner is off (returns 0). The count is whatever the
+// device binding budgets in: the HIP binding passes its reported processor count, which on RDNA is the WGP count,
+// half the CUs (attn_core/hip_decode_wmma.hpp, split_fill_budget_units).
 STRIX_SPLIT_FILL_HD constexpr unsigned fill_splits(unsigned live_requests, unsigned kv_heads, unsigned compute_units,
                                                    unsigned programs_per_cu = kProgramsPerCu) {
     if (compute_units == 0U) return 0U;

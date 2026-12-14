@@ -547,7 +547,7 @@ inline bool sp4_single_wave(unsigned rows, unsigned panels) {
     if (!enabled || rows != 1U || !sp4_stage_live_rows(rows)) return false;
     namespace arch = ::strix::hip::arch;
     const auto& device = arch::detail::current_device_caps();
-    const auto units = arch::compute_units_from(device.arch, device.compute_units);
+    const auto units = device.processors.compute_units;
     // Narrow grids have few independent workgroups. Keep the four-wave schedule on wide projections.
     return arch::target_from_name(device.arch) == arch::Target::Gfx1151 && panels != 0U &&
            std::uint64_t{panels} <= 2U * std::uint64_t{units};

@@ -118,6 +118,29 @@ constexpr unsigned compute_units_from(std::string_view arch, unsigned multiproce
     return 0U;
 }
 
+// hipDeviceProp_t::multiProcessorCount in named units. RDNA reports workgroup processors (WGPs, two CUs each);
+// GCN/CDNA report CUs and have no WGP. A planner states which unit it budgets in: `compute_units` for a per-CU
+// contract, `workgroup_processors` for a per-WGP one. `reported` is the raw count; a binding that budgets in it says
+// so next to the use, because on RDNA it is half the CUs (gfx1151: 20 reported = 20 WGPs = 40 CUs).
+struct ProcessorUnits {
+    unsigned reported = 0U;              // multiProcessorCount as HIP returned it
+    unsigned workgroup_processors = 0U;  // RDNA: reported; 0 on GCN/CDNA and for an unknown architecture
+    unsigned compute_units = 0U;         // RDNA: 2 x reported; GCN/CDNA: reported; 0 for an unknown architecture
+
+    constexpr bool operator==(const ProcessorUnits&) const = default;
+};
+
+constexpr ProcessorUnits processor_units_from(std::string_view arch, unsigned multiprocessors) {
+    const unsigned units = compute_units_from(arch, multiprocessors);
+    const bool wgp_report = units != 0U && units != multiprocessors;
+    return {multiprocessors, wgp_report ? multiprocessors : 0U, units};
+}
+
+// The unit `reported` counts on this device: "wgp", "cu", or "unknown" (no report or not a HIP architecture name).
+constexpr std::string_view reported_unit_name(const ProcessorUnits& units) {
+    return units.workgroup_processors != 0U ? "wgp" : units.compute_units != 0U ? "cu" : "unknown";
+}
+
 enum class LaunchRequirement : std::uint8_t { Wave32, Rdna3Layout };
 
 // An empty reason admits the instruction and layout contract only.
