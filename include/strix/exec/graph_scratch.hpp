@@ -39,13 +39,17 @@ public:
         if (recording_) throw std::runtime_error("graph scratch cannot grow while a graph is recording");
         void* fresh = allocator_.allocate(bytes);
         void* stale = data_;
+        bool bumped = false;
         try {
             quiesce();
             ++generation_;
+            bumped = true;
             invalidate(generation_);
         } catch (...) {
             try { allocator_.release(fresh); } catch (...) {}
-            --generation_;  // nothing was published: keys keep their meaning
+            // Nothing was published: keys keep their meaning. Only a bump that happened is undone (a throwing quiesce
+            // never bumped, and undoing it anyway would move the generation backwards onto a retired key).
+            if (bumped) --generation_;
             throw;
         }
         data_ = fresh;

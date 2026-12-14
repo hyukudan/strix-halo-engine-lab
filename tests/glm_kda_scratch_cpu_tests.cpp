@@ -204,6 +204,23 @@ void refused_and_failed_growth() {
     }
     check(threw && o.scratch.data() == keep && o.scratch.generation() == gen && o.log.live.size() == 1U,
           "failed invalidation publishes nothing and frees the replacement");
+    // A throwing quiesce (a failed drain) happens before the bump: the generation stays, it never moves backwards.
+    bool drain_threw = false;
+    try {
+        o.scratch.reserve(kda_prep_floats(o.heads, 8) * sizeof(float), [] { throw std::runtime_error("drain"); }, [](std::uint64_t) {});
+    } catch (const std::runtime_error&) {
+        drain_threw = true;
+    }
+    check(drain_threw && o.scratch.data() == keep && o.scratch.generation() == gen && o.log.live.size() == 1U,
+          "failed quiesce keeps the generation (no rollback below the current value) and frees the replacement");
+    Owner fresh;  // a young scratch (generation 1): a throwing quiesce must not roll it back to 0
+    fresh.scratch.reserve(64);
+    const auto gen1 = fresh.scratch.generation();
+    try {
+        fresh.scratch.reserve(128, [] { throw std::runtime_error("drain"); }, [](std::uint64_t) {});
+    } catch (const std::runtime_error&) {
+    }
+    check(fresh.scratch.generation() == gen1 && fresh.scratch.capacity() == 64U, "failed quiesce on a young scratch keeps its generation");
     o.prep(8);  // the eager retry after a refused capture grows normally
     check(o.scratch.generation() == gen + 1U && o.log.live.size() == 1U, "eager retry grows once the recording ended");
 }
