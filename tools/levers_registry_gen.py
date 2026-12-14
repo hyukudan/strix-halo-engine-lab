@@ -172,6 +172,7 @@ SITE_TIERS = {
     "STRIX_DS41_W4A4_A8_LAYERS": "fast",
     # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
     "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
+    "STRIX_DS41_W4A4_STEPS_AT_LOAD": "fast",
     # Same document: the weight image rule of that body (mse_s16 = contract dense-iu4a4-rot-v3; FAST MoE only).
     "STRIX_DS41_W4A4_WEIGHT": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).

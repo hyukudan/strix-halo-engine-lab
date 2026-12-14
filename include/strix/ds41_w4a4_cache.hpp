@@ -117,6 +117,29 @@ inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
     return bits;
 }
 
+// Step tables (STRIX_DS41_W4A4_STEPS_AT_LOAD): one FP32 weight step per output and 128 inputs of each held expert, gate /
+// up (2 inter outputs of `hidden` inputs) then down (`hidden` outputs of `inter` inputs); the order of
+// grouped_iu4a4_csr::step_table_floats. DS41 (hidden 5120, inter 2304): 276,480 floats = 1,105,920 bytes per expert,
+// 212,336,640 bytes per layer on an expert-parallel rank (192 experts), 424,673,280 bytes at world 1 (384); one sixteenth
+// of the layer's 4-bit codes.
+[[nodiscard]] constexpr std::uint64_t step_table_bytes(std::uint32_t experts, std::uint32_t hidden, std::uint32_t inter) noexcept {
+    return std::uint64_t{experts} * (std::uint64_t{2U * inter} * (hidden / 128U) + std::uint64_t{hidden} * (inter / 128U)) * 4U;
+}
+// The layers whose step tables are built at load: every route the model policy and the A8 override give a layer with
+// rows, whatever the prompt length (a run's layer_mask is a subset of this one at any row threshold).
+[[nodiscard]] inline std::vector<std::uint8_t> load_mask(std::uint32_t layers, const A8Override& a8) {
+    return layer_mask(std::vector<std::uint32_t>(layers, 1U), 0U, a8);
+}
+// The admission's decline reasons. Only the two memory reasons free the step tables (Routed::release, keep_steps =
+// false); any other decline (no layer reaches the row threshold, a bad override, a pair outside the vote) keeps them, so a
+// short prompt between two long ones does not make the next long one search them again (the same bits either way).
+inline constexpr const char* kNoLayers = "no eligible layers at this row threshold and A8 policy";
+inline constexpr const char* kMemoryQuery = "device memory query failed";
+inline constexpr const char* kShortMemory = "insufficient device/host memory for the minimum W4A4 and MoE window plus reserve";
+[[nodiscard]] inline bool memory_short(std::string_view why) noexcept {
+    return why == kMemoryQuery || why == kShortMemory || why.starts_with("allocation failed");
+}
+
 // Kept free for the run's other allocations after the buffers: max(6 GiB, device total / 16) and, when /proc/meminfo is
 // readable, at least the host floor (on a unified-memory node the buffers are host RAM).
 [[nodiscard]] inline std::uint64_t reserve_bytes(std::uint64_t device_total, const host_memory::Reading& host) noexcept {

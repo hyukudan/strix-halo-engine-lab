@@ -170,6 +170,69 @@ int main() {
            !cache::agree(fast, tight_rank, 0U, 0U).word(), "one refusal or a different numerical policy vetoes both");
     expect(cache::Vote{0U, 65535U, 0U}.word() != 0U && !cache::Vote{0U, 65536U, 0U}.word(),
            "threshold and resident count can be zero but CSR rows must fit");
+
+    // STRIX_DS41_W4A4_STEPS_AT_LOAD: the table bytes, the load mask and which declines keep the tables.
+    static_assert(cache::step_table_bytes(1U, 5120U, 2304U) == 276480U * 4U, "one FP32 per output and 128 inputs");
+    static_assert(cache::step_table_bytes(192U, 5120U, 2304U) == 212336640U, "202.5 MiB per expert-parallel layer");
+    static_assert(cache::step_table_bytes(384U, 5120U, 2304U) == 424673280U, "405 MiB per world-1 layer");
+    {
+        const std::uint64_t codes_per_expert = (2U * 2304U * 5120U + 5120U * 2304U) / 2U;  // 4-bit gate / up and down
+        expect(codes_per_expert == 16U * cache::step_table_bytes(1U, 5120U, 2304U), "tables are 1/16 of the codes");
+        expect(16U * cache::step_table_bytes(192U, 5120U, 2304U) == 3397386240ULL, "16 measured layers: 3.16 GiB per rank");
+        expect(cache::step_table_bytes(192U, 5120U, 2304U) != cache::step_table_bytes(192U, 5120U, 2304U + 128U),
+               "negative control: another inter changes the bytes");
+    }
+    {
+        const auto measured_a8 = cache::a8_layers("0-3,20-39").value();
+        const auto at_load = cache::load_mask(40U, measured_a8);
+        expect(cache::layer_bits(at_load) == 0xFFFF0U, "load mask = the measured run's w4a4_mask ffff0");
+        expect(cache::layer_bits(cache::load_mask(40U, {})) == normal, "load mask without override = every policy A4 layer");
+        expect(cache::layer_bits(cache::load_mask(40U, {})) != 0xFFFF0U, "negative control: the override narrows the load mask");
+        // Every run's layer set (any threshold, any cone) is inside the load mask: the tables a run reads were built at load.
+        bool subset = true;
+        for (const auto& a8 : {A8Override{}, measured_a8, cache::a8_layers("4-35:down").value(), cache::a8_layers("1-3,36-38").value()})
+            for (const auto min : {0U, 1U, 4096U, 8192U, 16384U, 40000U})
+                for (const auto& rows : {full, cone, std::vector<std::uint32_t>(40U, 512U)}) {
+                    const auto run = cache::layer_bits(cache::layer_mask(rows, min, a8));
+                    subset = subset && (run & ~cache::layer_bits(cache::load_mask(40U, a8))) == 0U;
+                }
+        expect(subset, "a run's layer mask is a subset of the load mask");
+        expect((cache::layer_bits(cache::layer_mask(full, 8192U, {})) & ~cache::layer_bits(at_load)) != 0U,
+               "negative control: a run without the override needs tables the narrowed load mask lacks");
+    }
+    {
+        expect(cache::memory_short(cache::kShortMemory) && cache::memory_short(cache::kMemoryQuery) &&
+                   cache::memory_short("allocation failed: hipMalloc out of memory"),
+               "memory declines free the tables");
+        expect(!cache::memory_short(cache::kNoLayers) && !cache::memory_short("") && !cache::memory_short("invalid STRIX_DS41_W4A4_A8_LAYERS"),
+               "other declines keep the tables");
+        // The measured sequence: load, a 512-row warm-up (no layer reaches 8192 rows), then a 32.5K prompt. Model of Routed's
+        // built flags: a table is searched (steps_ms > 0) only when its flag is clear at the layer's first pass.
+        const auto searches = [&](bool at_load, const char* warmup_reason) {
+            const auto a8 = cache::a8_layers("0-3,20-39").value();
+            std::vector<std::uint8_t> built(40U, 0U);
+            if (at_load) built = cache::load_mask(40U, a8);
+            const auto warm = cache::layer_mask(std::vector<std::uint32_t>(40U, 512U), 8192U, a8);
+            expect(cache::layer_bits(warm) == 0U, "the warm-up admits no layer");
+            if (cache::memory_short(warmup_reason)) std::fill(built.begin(), built.end(), std::uint8_t{0});  // release(st, keep_steps = false)
+            unsigned n = 0;
+            const auto run = cache::layer_mask(full, 8192U, a8);
+            for (std::size_t l = 0; l < run.size(); ++l)
+                if (run[l] != 0U && built[l] == 0U) ++n;
+            return n;
+        };
+        expect(searches(true, cache::kNoLayers) == 0U, "at load + warm-up keeps them: the first long prompt searches none");
+        expect(searches(false, cache::kNoLayers) == 16U, "STRIX_DS41_W4A4_STEPS_AT_LOAD=0: the first long prompt searches 16");
+        expect(searches(true, cache::kShortMemory) == 16U, "negative control: a memory decline frees them, the next prompt searches again");
+    }
+    {  // The load-time admission: tables + scratch + widest window, all or nothing (Impl::prebuild_w4a4_steps).
+        const std::uint64_t tables = 16U * (cache::step_table_bytes(192U, 5120U, 2304U) + 256U);
+        const auto need = [&](unsigned rows) { return tables + missing(rows); };
+        const auto at = [&](std::uint64_t room) { return cache::plan_window(base, 1024U, cap, room, need, pending); };
+        expect(at(need(cap) + pending(cap)).rows == cap, "room for tables and the widest window: built at load");
+        expect(at(need(cap) + pending(cap) - 1U).rows != cap, "negative control: one byte short: not the widest, nothing built at load");
+    }
+
     if (failures != 0) return 1;
     std::puts("ds41 w4a4 cache checks pass");
     return 0;

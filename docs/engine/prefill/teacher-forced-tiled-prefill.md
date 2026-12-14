@@ -311,6 +311,22 @@ the W4A4 memory. In the summary, `cached_layers` counts the run's layers
 with resident codes and `cache_hits` those that needed no encode in
 this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
 
+`STRIX_DS41_W4A4_STEPS_AT_LOAD` (default on; `0` restores the
+first-pass search) builds the step tables of every layer the policy and
+`STRIX_DS41_W4A4_A8_LAYERS` give a W4A4 route at load, before the
+warm-up run, with the same kernel and inputs as a layer's first W4A4
+pass. The bytes are the same, so the first long prompt reports
+`steps_ms=0.0` with the same logits. One FP32 step per output and 128
+inputs: 1,105,920 bytes per expert, 202.5 MiB per layer on an
+expert-parallel rank (192 experts) and 405 MiB at world 1; 16 layers take
+3.16 GiB per rank (6.33 GiB at world 1), 38 layers 7.5 GiB (15.0 GiB).
+The tables are built only when they fit together with the code scratch,
+the plan and workspace and the MoE scratch of the widest window of a
+`max_positions` prompt, after the reserve; otherwise (and with streamed
+experts) nothing is built at load and each layer's first W4A4 pass
+searches its table as before. Only a decline for memory (or a failed
+allocation) frees the tables.
+
 Every admission, including a warm hit, checks the free device and host
 memory after model and drafter residency. It reserves the base MoE slots,
 the full replacement while the old slots remain live, joint inputs, pending
@@ -328,8 +344,10 @@ sends the result together with its row threshold and layer mask. If a rank
 lacks the memory or the two thresholds or masks differ, both ranks decline W4A4 and
 D1 still runs. Each rank allocates only after both ranks admitted W4A4. A
 second exchange confirms that both allocations succeeded. Otherwise both
-ranks release W4A4 memory. A declined request leaves no W4A4 memory
-allocated on either rank. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
+ranks release W4A4 memory. A request declined for memory leaves no W4A4
+memory allocated on that rank; any other decline (for example a prompt
+whose layers all stay below `STRIX_DS41_W4A4_MIN_ROWS`) keeps the step
+tables and frees the rest. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
 W4A4 on both ranks declines it, so the two halves never run different
 arithmetics. The vote admits only its own request: a later run or
 continuation outside the voted route declines W4A4 again (the memory and

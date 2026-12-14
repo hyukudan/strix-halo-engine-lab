@@ -4,7 +4,8 @@
 // DS41's storage (IQ2_XXS gate / up, Q2_K down: hip_ggml block_element), its clamped SwiGLU and its A8 rows. The resident
 // step table of a layer is searched on the device from the stored experts (grouped_iu4a4_csr::hip::enqueue_stream_gguf_steps
 // under the policy's weight rule per projection: bitwise the host build_matrix steps of the same decoded values; no host
-// copy of the experts, no wait). The routed pass writes the raw slot rows into PrefillMoe's own raw buffer (same layout as
+// copy of the experts, no wait), at load for every layer of the load mask (STRIX_DS41_W4A4_STEPS_AT_LOAD, default on:
+// Routed::prebuild; resident experts only) or else on the layer's first W4A4 pass. The routed pass writes the raw slot rows into PrefillMoe's own raw buffer (same layout as
 // its down products); the existing combine (shared expert + low / high halves, route weights, order) then runs unchanged.
 // Rows: a layer runs W4A4 only when its total prompt rows (the run's row plan, the same number on both ranks) reach
 // STRIX_DS41_W4A4_MIN_ROWS (default 8192); below that it keeps the A8 route and gets no step table and no encode (the
@@ -12,7 +13,8 @@
 // the W4A4 GEMM saves). The layer set therefore depends on the prompt length.
 // Memory: the tables of the admitted layers, the layer scratch and the passes' plan / workspace are counted first
 // (missing_bytes, against the device's free memory; two ranks: before the vote) and allocated only once admitted
-// (allocate; two ranks: after both ranks voted W4A4). A declined pair releases everything (release). A layer with no rows
+// (allocate; two ranks: after both ranks voted W4A4). A decline for memory releases everything; any other decline keeps the
+// step tables (release, keep_steps), so a short prompt does not cost the next long one its tables. A layer with no rows
 // on this rank builds and encodes nothing.
 // Two ranks (expert parallel, not expert TP): each rank holds experts [first, end) of the bank (192 of 384); its step table,
 // codes and passes cover those experts only (routed_iu4a4::enqueue_owned), and its slot rows feed PrefillMoe::half_from_slots,
@@ -181,11 +183,17 @@ public:
         window_ = capacity;
         place_cache(mask, cache_layers, std::max(cache_layers, cache_limit), st);
     }
-    // Frees every allocation (a declined pair or a failed allocation): the next admission starts from nothing and searches
-    // the step tables again (the same bits). Waits for the stream first.
-    void release(hipStream_t st) {
+    // Frees the W4A4 allocations of a declined admission. keep_steps = false (memory short: a memory decline or a failed
+    // allocation, ds41::w4a4_cache::memory_short): everything; the next admission starts from nothing and searches the
+    // step tables again (the same bits). keep_steps = true (any other decline, e.g. a prompt whose layers stay below the
+    // row threshold): the step tables (and their built flags) stay, the codes, scratch, plan and workspace go. Waits for
+    // the stream first.
+    void release(hipStream_t st, bool keep_steps = false) {
         check(hipStreamSynchronize(st), "w4a4 release");
-        for (auto& t : layers_) t = Dev<float>();
+        if (!keep_steps) {
+            for (auto& t : layers_) t = Dev<float>();
+            std::fill(built_.begin(), built_.end(), std::uint8_t{0});
+        }
         for (auto& codes : cache_) codes = Dev<std::uint8_t>();
         std::fill(cache_key_.begin(), cache_key_.end(), Prepared{});
         std::fill(cache_on_.begin(), cache_on_.end(), std::uint8_t{0});
@@ -194,10 +202,40 @@ public:
         workspace_ = Dev<std::uint8_t>();
         plan_ = Dev<unsigned>();
         status_ = Dev<unsigned>();
-        std::fill(built_.begin(), built_.end(), std::uint8_t{0});
         std::fill(used_.begin(), used_.end(), std::uint8_t{0});
         prepared_ = {};
         capacity_ = window_ = 0;
+    }
+    // STRIX_DS41_W4A4_STEPS_AT_LOAD: the step tables of the layers of `mask` (Impl::prebuild_w4a4_steps, after check_w4a4
+    // counted them), searched now with the call and inputs of prepare's first-use search (the held experts' resident
+    // tensors, tensor(layer, "gate" / "up" / "down"); full table, the run's weight rules): the same bytes, and the layer's
+    // first pass finds built_ set. A layer that already holds its table is skipped. Waits for the stream once and prints
+    // the layer count, the bytes and the device time. Throws on a failed allocation (the caller releases).
+    template <class Tensor>
+    void prebuild(const std::vector<std::uint8_t>& mask, const Tensor& tensor, hipStream_t st) {
+        std::array<hipEvent_t, 2> e{};
+        for (auto& x : e) check(hipEventCreate(&x), "w4a4 step tables at load");
+        check(hipEventRecord(e[0], st), "w4a4 step tables at load");
+        unsigned built = 0;
+        for (std::size_t l = 0; l < std::min(mask.size(), layers_.size()); ++l) {
+            if (mask[l] == 0U || built_[l] != 0U) continue;
+            const auto layer = static_cast<std::uint32_t>(l);
+            if (layers_[l].n == 0U) layers_[l] = Dev<float>(table_floats());
+            const csr::hip::StoredExperts w = stored(tensor(layer, "gate"), tensor(layer, "up"), tensor(layer, "down"));
+            check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, kInter, true, weight_rule(::strix::lowprec::a4::Projection::gate_up),
+                                                      weight_rule(::strix::lowprec::a4::Projection::down), layers_[l].p, st),
+                  "w4a4 step table at load");
+            built_[l] = 1U;
+            ++built;
+        }
+        check(hipEventRecord(e[1], st), "w4a4 step tables at load");
+        check(hipStreamSynchronize(st), "w4a4 step tables at load");
+        float ms = 0.0F;
+        if (hipEventElapsedTime(&ms, e[0], e[1]) != hipSuccess) ms = 0.0F;
+        for (auto* x : e) (void)hipEventDestroy(x);
+        const double bytes = static_cast<double>(table_floats() * 4U);
+        std::fprintf(stderr, "ds41 prefill: W4A4 step tables of %u layer(s) built at load (experts [%u, %u), %.0f MiB each, %.2f GiB, %.1f ms)\n",
+                     built, owned_.first, owned_.end, bytes / 1048576.0, bytes * built / 1073741824.0, static_cast<double>(ms));
     }
     [[nodiscard]] unsigned window() const noexcept { return window_; }
     // The layer's step table is allocated (admitted): a run takes W4A4 at a layer only then, so nothing is allocated
@@ -308,6 +346,8 @@ private:
         bool operator==(const Prepared&) const = default;
     };
     [[nodiscard]] std::size_t table_floats() const { return csr::step_table_floats(owned_.count(), kHidden, kInter, true); }
+    static_assert(::strix::ds41::w4a4_cache::step_table_bytes(1U, kHidden, kInter) == csr::step_table_floats(1U, kHidden, kInter, true) * 4U,
+                  "the admission's step-table bytes are the table's");
     [[nodiscard]] std::size_t scratch_bytes() const { return csr::stream_layout(owned_.count(), kHidden, kInter, true).bytes; }
     static csr::hip::StoredExperts stored(const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down) {
         const std::size_t gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) * (kHidden / ds41::super_block_elements);
