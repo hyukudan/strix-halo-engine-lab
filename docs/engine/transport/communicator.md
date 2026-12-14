@@ -131,6 +131,8 @@ way as the other backends.
   - `start`: a message of at least `STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES` is sent straight from the caller's buffer
     (its allocation registered once through dma-buf, keyed by the HIP buffer id); a smaller one is copied on the
     device into the TX slot, once the slot's previous send has completed. Either way an event marks the data ready.
+    At most 64 caller allocations stay registered: the least recently used one whose sends have completed is
+    deregistered to make room, and while every one of them has a send in flight a new allocation takes the slot copy.
   - The progress thread waits for that event and for the peer's grant (its RX slot is free), writes a 64-byte
     identity header inline into the peer's header ring, then the payload. A message of at least 32 KiB moves as
     even parts (`STRIX_RDMA_GPU_PART_KIB`), each a write whose immediate carries the sequence, the part index and a
@@ -147,6 +149,9 @@ way as the other backends.
     ranks use the same depth, slot size and part size: if either rank cannot set it up (no dma-buf export or
     registration), both decline, and with `STRIX_RDMA_GPU_DIRECT` unset the pair keeps the host path with a
     receipt line. `STRIX_RDMA_INJECT=gpu-decline` makes one rank's setup fail (test fault).
+  - Cancellation has two phases, as for the USB4 exchange: `signal_cancel` poisons the exchange from any thread and
+    frees nothing; `retire_cancelled` joins the progress thread. The arenas, registrations and queue pair stay until
+    the exchange is destroyed. `Communicator::cancel_retired()` is true only when the device exchange retired.
 
   Measured 2026-12-13, 25G pair (`strix-dist-gpu-probe`, `STRIX_PROBE_PATH=rdma-gpu`, pair-maximum p50, 3 rounds,
   every exchange verified word by word): 64 B 20.7 us, 20 KB 33.5, 87 KiB 61.2, 160 KB 93.0, 1 MB 389.6, 21 MB
@@ -304,7 +309,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_USB4_FAST_CABLE_FIRST` | 1 | See "Order and plan". `0`: rank 0's stream index order. |
 | `STRIX_DIST_USB4_CALIBRATE` | per-cable weights | `joint`: see "Per-cable capacity". |
 | `STRIX_DIST_USB4_CABLE_CEILING` | 0 (none) | `N` per mille of the cable's link rate. |
-| `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. |
+| `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. A calibrated host band ends at the host capacity: when the host path wins the largest grid size the table ends in `<capacity>:host,inf:gpu`, as `STRIX_DIST_ROUTE=host` does. |
 | `STRIX_DIST_GPU_WEIGHTED` | 1 mixed, 0 all-Direct | `1` weights each ring by its link rate. Explicit `0` forces equal parts and disables cable shares. |
 | `STRIX_DIST_GPU_SPREAD_CABLES` | 0 | `1` spreads the ring order across controllers and cables before applying the stream limit. |
 | `STRIX_DIST_GPU_CABLE_SHARES` | 0 | `1` divides each cable's weight among its active rings. Enables weighting unless explicitly disabled. |

@@ -7,13 +7,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace strix::dist::rdma_protocol {
 
@@ -189,6 +194,74 @@ constexpr bool gpu_imm_expected(std::uint32_t imm, std::uint64_t sequence, std::
     return f.sequence24 == static_cast<std::uint32_t>(sequence & 0xffffffU) && f.part == part;
 }
 
+// A page and its registration, held as a pair or not at all. A page whose registration fails is freed again, so the
+// next attempt allocates and registers anew; a page found without a registration is registered before it is used.
+// True: both exist. `registration_of(page)` returns null on failure, `free_page(page)` releases a page.
+template <class Page, class Registration, class Allocate, class Register, class Free>
+[[nodiscard]] bool acquire_registered(Page*& page, Registration*& registration, Allocate&& allocate, Register&& registration_of,
+                                      Free&& free_page) {
+    if (page != nullptr && registration != nullptr) return true;
+    if (page == nullptr) page = allocate();
+    registration = page != nullptr ? registration_of(page) : nullptr;
+    if (registration != nullptr) return true;
+    if (page != nullptr) free_page(page);
+    page = nullptr;
+    return false;
+}
+
+// Undoes what an attempt acquired unless the attempt commits: a return or an exception on the way (a peer that
+// declines, a transport that fails during the agreement) runs `undo` once.
+template <class Undo> class Rollback {
+public:
+    explicit Rollback(Undo undo) : undo_(std::move(undo)) {}
+    ~Rollback() {
+        if (armed_) undo_();
+    }
+    Rollback(const Rollback&) = delete;
+    Rollback& operator=(const Rollback&) = delete;
+    void commit() noexcept { armed_ = false; }
+
+private:
+    Undo undo_;
+    bool armed_ = true;
+};
+
+// The progress words a device stream waits on (rx_flag, tx_done, the published parts) only rise, and a failure
+// raises them to the top value so every wait ends. A cancellation is signalled from another thread while the progress
+// thread may be publishing: raise_flag keeps whichever is larger, so a word that was poisoned stays poisoned.
+inline constexpr std::uint64_t kGpuFlagPoison = ~std::uint64_t{0};
+inline void raise_flag(std::uint64_t& word, std::uint64_t value) noexcept {
+    std::atomic_ref<std::uint64_t> shared(word);
+    std::uint64_t seen = shared.load(std::memory_order_acquire);
+    while (seen < value && !shared.compare_exchange_weak(seen, value, std::memory_order_release, std::memory_order_acquire)) {}
+}
+
+// A progress thread that is joined exactly once, whoever asks first: the retirement of a cancelled exchange or the
+// owner's destructor, possibly on different threads. `wake` makes the thread's body return; it runs before the join
+// under the same lock, so every caller returns only after the thread has ended.
+class JoinOnce {
+public:
+    JoinOnce() = default;
+    JoinOnce(const JoinOnce&) = delete;
+    JoinOnce& operator=(const JoinOnce&) = delete;
+    template <class Body> void start(Body&& body) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        thread_ = std::thread(std::forward<Body>(body));
+    }
+    // True: this call ended the thread. False: it had already ended, or never started.
+    template <class Wake> bool join(Wake&& wake) noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!thread_.joinable()) return false;
+        wake();
+        thread_.join();
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::thread thread_;
+};
+
 // The receiver's published part count: finish() copies part k of the stream of parts out once the count reaches
 // k. A message's last part is held back until its header has been checked, so work that waits for the last part
 // (all later work on the stream) runs only after the check.
@@ -211,6 +284,76 @@ public:
 private:
     std::uint64_t arrived_ = 0;
     std::deque<std::uint64_t> unchecked_ends_;  // cumulative part counts at the end of each unchecked message
+};
+
+// Caller buffers kept registered for sends straight from them (RdmaGpuDirect), bounded to `capacity` entries. An
+// entry is one allocation: its range and buffer id, its registration (`Handle`), and the last exchange sent from it.
+// A registration may be released only once the NIC has finished reading the buffer, which the host can tell: the
+// progress thread publishes the last exchange whose send completed (`sent_through`). At capacity the least recently
+// used entry with no send in flight makes room; when every entry still has one, nothing is admitted and the caller
+// takes the copy path for that exchange. An allocation that could not be registered is remembered as `failed` (it has
+// no registration to release) so it is not tried again on every send. One thread only (the exchange's caller).
+template <class Handle> class SendRegionCache {
+public:
+    struct Entry {
+        std::uintptr_t base = 0;
+        std::size_t size = 0;
+        unsigned long long id = 0;
+        Handle handle{};
+        bool failed = false;
+        std::uint64_t last_send = 0;  // the last exchange sent from this buffer (0: none yet)
+        std::uint64_t used = 0;       // recency
+    };
+    explicit SendRegionCache(std::size_t capacity) : capacity_(std::max<std::size_t>(capacity, 1U)) {}
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::uint64_t evictions() const noexcept { return evictions_; }
+
+    // The entry of exactly this allocation, or null. The pointer is valid until the next call that changes the cache.
+    [[nodiscard]] Entry* find(std::uintptr_t base, std::size_t size, unsigned long long id) noexcept {
+        for (auto& entry : entries_)
+            if (entry.base == base && entry.size == size && entry.id == id) {
+                entry.used = ++tick_;
+                return &entry;
+            }
+        return nullptr;
+    }
+    // A new allocation at [base, base + size): every entry overlapping it belongs to a buffer that was freed.
+    template <class Release> void drop_overlapping(std::uintptr_t base, std::size_t size, Release&& release) {
+        std::erase_if(entries_, [&](Entry& entry) {
+            if (entry.base >= base + size || base >= entry.base + entry.size) return false;
+            if (!entry.failed) release(entry.handle);
+            return true;
+        });
+    }
+    // A new entry for this allocation, marked failed until the caller stores its registration. Null: the cache is
+    // full and every entry has a send in flight (last_send > sent_through); nothing was released.
+    template <class Release>
+    [[nodiscard]] Entry* admit(std::uintptr_t base, std::size_t size, unsigned long long id, std::uint64_t sent_through,
+                               Release&& release) {
+        if (entries_.size() >= capacity_) {
+            auto victim = entries_.end();
+            for (auto it = entries_.begin(); it != entries_.end(); ++it)
+                if ((it->failed || it->last_send <= sent_through) && (victim == entries_.end() || it->used < victim->used))
+                    victim = it;
+            if (victim == entries_.end()) return nullptr;
+            if (!victim->failed) release(victim->handle);
+            entries_.erase(victim);
+            ++evictions_;
+        }
+        entries_.push_back(Entry{base, size, id, Handle{}, true, 0U, ++tick_});
+        return &entries_.back();
+    }
+    template <class Release> void clear(Release&& release) {
+        for (auto& entry : entries_)
+            if (!entry.failed) release(entry.handle);
+        entries_.clear();
+    }
+
+private:
+    std::size_t capacity_;
+    std::vector<Entry> entries_;
+    std::uint64_t tick_ = 0, evictions_ = 0;
 };
 
 // The 64-byte identity header written inline ahead of each message; the receiver compares the peer's with its own

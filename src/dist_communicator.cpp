@@ -2576,19 +2576,20 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // transports keep exactly the old allocation.
     direct_staging_ = transport_ && transport_->direct_capable();
     const auto staging_alloc = direct_staging_ ? &strix::host_pin::allocate_io : &strix::host_pin::allocate;
+    // From here on this constructor owns raw buffers. Any later step that throws (the second buffer, the staged
+    // readiness pools, a bad STRIX_DIST_HOST_CHUNK_BYTES, the pipeline, the trace file) releases all of them.
+    struct Rollback {
+        Communicator* owner;
+        ~Rollback() {
+            if (owner) owner->release_construction();
+        }
+    } rollback{this};
     check(staging_alloc(reinterpret_cast<void**>(&send_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned send buffer");
     check(staging_alloc(reinterpret_cast<void**>(&receive_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned receive buffer");
-    if (d2h_kernel_bytes_) {
-        const auto status = hipHostGetDevicePointer(&send_device_alias_, send_host_, 0);
-        if (status != hipSuccess) {
-            (void)strix::host_pin::release(receive_host_);
-            (void)strix::host_pin::release(send_host_);
-            receive_host_ = send_host_ = nullptr;
-            check(status, "mapped pinned send buffer for copy kernel");
-        }
-    }
+    if (d2h_kernel_bytes_)
+        check(hipHostGetDevicePointer(&send_device_alias_, send_host_, 0), "mapped pinned send buffer for copy kernel");
     if (staged_ready_bytes_) {
-        try {
+        {
             int device = 0, native_atomics = 0;
             check(hipGetDevice(&device), "staged ready device");
             check(hipDeviceGetAttribute(&native_atomics, hipDeviceAttributeHostNativeAtomicSupported, device), "host atomics");
@@ -2612,15 +2613,6 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
             check(hipHostGetDevicePointer(&staged_receive_device_, staged_receive_host_, 0), "staged receive alias");
             check(hipHostGetDevicePointer(reinterpret_cast<void**>(&producer_flag_device_), producer_flag_, 0), "producer readiness alias");
             check(hipHostGetDevicePointer(reinterpret_cast<void**>(&consumer_flag_device_), consumer_flag_, 0), "consumer readiness alias");
-        } catch (...) {
-            if (staged_counters_) (void)hipFree(staged_counters_);
-            if (consumer_flag_) (void)hipHostFree(consumer_flag_);
-            if (producer_flag_) (void)hipHostFree(producer_flag_);
-            if (staged_receive_host_) (void)strix::host_pin::release(staged_receive_host_);
-            if (staged_send_host_) (void)strix::host_pin::release(staged_send_host_);
-            (void)strix::host_pin::release(receive_host_);
-            (void)strix::host_pin::release(send_host_);
-            throw;
         }
     }
     // default on (ds41/xfer t1: R6 -0.7 %, R1/N8 equal or better, exact); =0: inline CRCs
@@ -2646,6 +2638,22 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
                              "# wall-clock ns; produced: the CPU saw the producer done; consumer: the received bytes are in device\n"
                              "# memory for the next kernel (host: H2D copy end, GPU-direct: gather end, both from GPU events)\n");
     }
+    rollback.owner = nullptr;  // constructed: the destructor owns them from here
+}
+void Communicator::release_construction() noexcept {
+    pipeline_.reset();  // its own streams, events and slabs, before the buffers below
+    if (trace_) std::fclose(trace_);
+    trace_ = nullptr;
+    if (staged_counters_) (void)hipFree(staged_counters_);
+    if (consumer_flag_) (void)hipHostFree(consumer_flag_);
+    if (producer_flag_) (void)hipHostFree(producer_flag_);
+    if (staged_receive_host_) (void)strix::host_pin::release(staged_receive_host_);
+    if (staged_send_host_) (void)strix::host_pin::release(staged_send_host_);
+    if (receive_host_) (void)strix::host_pin::release(receive_host_);
+    if (send_host_) (void)strix::host_pin::release(send_host_);
+    staged_counters_ = nullptr;
+    consumer_flag_ = producer_flag_ = nullptr;
+    staged_receive_host_ = staged_send_host_ = receive_host_ = send_host_ = nullptr;
 }
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes)
     : Communicator(group, std::move(transport), std::move(direct), max_bytes, DeviceRouting::configured) {}
@@ -2758,7 +2766,7 @@ void Communicator::configure_routes() {
     if (mode == "gpu") { routes_ = {Route{SIZE_MAX, true, 0}}; return; }
     if (mode == "host") {
         if (!host_allowed) throw std::invalid_argument("STRIX_DIST_ROUTE=host: the transport is only a control channel here");
-        routes_ = {Route{max_bytes_, false, 0}, Route{SIZE_MAX, true, 0}};
+        routes_ = parse_routes(rules::host_capped_tail(max_bytes_));
         return;
     }
     // auto_loaded (opt-in): the same measurement as auto, taken in the regime the routes are used in. A memory-read
@@ -2844,7 +2852,7 @@ void Communicator::configure_routes() {
     struct Candidate { bool direct; unsigned rings; };
     std::vector<Candidate> candidates;
     for (unsigned r = 1; r <= direct_->rings(); ++r) candidates.push_back({true, r});
-    std::ostringstream table;
+    std::vector<rules::RoutePick> picks;
     std::uint32_t round = 0;
     for (std::size_t i = 0; i < grid.size(); ++i) {
         const auto g = grid[i];
@@ -2881,10 +2889,10 @@ void Communicator::configure_routes() {
             const double p50 = t[t.size() / 2U];
             if (p50 < best) { best = p50; pick = c; }
         }
-        table << (i + 1U == grid.size() ? std::string("inf") : std::to_string(g)) << ':' << (pick.direct ? "gpu" : "host");
-        if (pick.direct) table << ':' << pick.rings;
-        if (i + 1U < grid.size()) table << ',';
+        picks.push_back({g, pick.direct, pick.rings});
     }
+    // A host band ends at the host capacity (the validation below): the builder never emits `inf:host` above it.
+    const std::string table = rules::calibrated_route_table(picks, max_bytes_);
     check(hipStreamSynchronize(s), "route calibration");
     (void)hipFree(local);
     (void)hipFree(remote);
@@ -2892,7 +2900,7 @@ void Communicator::configure_routes() {
     // The lower endpoint's table, as a fixed-size message (both endpoints send the same size).
     std::vector<std::byte> out(1024), in(1024);
     // A plain `auto` calibration sends its table alone (the incumbent bytes); a loaded one states its mode and regime.
-    const auto mine = rules::route_table_message(calibration, table.str());
+    const auto mine = rules::route_table_message(calibration, table);
     if (mine.size() >= out.size()) throw std::logic_error("route table too long");
     std::memcpy(out.data(), mine.data(), mine.size());
     transport_->exchange(out, in);
@@ -2901,7 +2909,7 @@ void Communicator::configure_routes() {
     if (peer.mode != calibration)
         throw std::runtime_error("dist routes: the ranks calibrated differently (this rank: " + calibration + "; peer: " + peer.mode +
                                  "): STRIX_DIST_ROUTE and STRIX_DIST_ROUTE_LOAD must match on both ranks");
-    routes_ = parse_routes(group_.link_rank() == 0U ? table.str() : peer.table);
+    routes_ = parse_routes(group_.link_rank() == 0U ? table : peer.table);
     for (const auto& r : routes_)
         if (!r.direct && r.up_to > max_bytes_) throw std::runtime_error("route table sends " + std::to_string(r.up_to) + " B over the host path (max " +
                                                                          std::to_string(max_bytes_) + ")");
@@ -2959,7 +2967,9 @@ void Communicator::retire_cancelled() noexcept {
     // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
     // wakes with the cancellation; a later post() refuses. The communicator releases it.
     if (progress_) progress_->worker.retire_cancelled();
-    if (direct_) direct_->retire_cancelled();
+    // An engine without DeviceCancellation joined nothing: its worker may still submit device work, so this
+    // communicator does not report the retirement.
+    const bool direct_retired = !direct_ || direct_->retire_cancelled();
     // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
     // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {
@@ -2967,7 +2977,7 @@ void Communicator::retire_cancelled() noexcept {
         if (pipeline_->crc_receive) pipeline_->crc_receive->retire_cancelled();
     }
     started_ = pipeline_started_ = false;
-    retired_.store(true, std::memory_order_release);
+    if (direct_retired) retired_.store(true, std::memory_order_release);
 }
 
 void Communicator::cancel_pending(const std::string& reason) noexcept {

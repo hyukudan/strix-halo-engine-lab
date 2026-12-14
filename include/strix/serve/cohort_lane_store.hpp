@@ -21,6 +21,7 @@
 #include "strix/session/prefix_cache.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -88,6 +89,13 @@ private:
     std::uint32_t regime_ = 0;
 };
 
+// A named byte string saved with a turn and returned by its load (the command line's token history). The name is
+// 1..64 characters of [A-Za-z0-9_-].
+struct CohortTurnAttachment {
+    std::string name;
+    std::vector<std::byte> bytes;
+};
+
 struct CohortLaneStoreStats {
     std::uint64_t entries = 0, bytes = 0;
     std::uint64_t hits = 0, misses = 0, restored_rows = 0, turn_hits = 0;
@@ -125,14 +133,24 @@ public:
     // The retained complete turn a prompt of this named session would restore (null = none). Read only.
     [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> named(std::span<const std::uint32_t> prompt,
                                                                        const CohortTurn& turn) const;
-    // Disk tier (the session command line's save / load, one body for every engine): save_turn writes the newest kept
-    // turn of this conversation to `directory` (directory/turn: identity, turn metadata and token history as a
-    // strix-state-image with checksums; directory/lane: the backend's share(s), CohortBackend::save_lane_state).
-    // false = no such turn or the backend writes no lane files. load_turn reads them back, checks the identity and
-    // metadata against this home's and admits the turn as if it had just ended here (false = refused by the budget).
-    // A wrong identity / metadata, a corrupt or short file throws std::runtime_error and admits nothing.
-    bool save_turn(const CohortTurn& turn, const std::string& directory);
-    bool load_turn(const CohortTurn& turn, const std::string& directory);
+    // Disk tier (the session command line's save / load, one body for every engine). A saved turn is one generation:
+    //   directory/gen-<token>/turn          identity, turn metadata, the generation token and the token history
+    //   directory/gen-<token>/lane[.r<N>]   the backend's share(s), CohortBackend::save_lane_state
+    //   directory/gen-<token>/attachment.<name>
+    //   directory/manifest                  the generation token and the size and fnv-64 of every file this rank wrote
+    // save_turn writes a new generation beside the published one, then publishes the manifest atomically: that
+    // replacement is the only step that changes what load_turn sees, so a save that fails or is interrupted leaves
+    // the previous turn, its lane state and its attachments intact. Older generations are removed after the
+    // publication. false = no such turn or the backend writes no lane files.
+    // load_turn reads the manifest, checks the identity and metadata against this home's, checks every file of the
+    // named generation against its recorded size and digest, and admits the turn as if it had just ended here
+    // (false = refused by the budget). A wrong identity / metadata, a file of another generation, a corrupt or short
+    // file, or a directory saved without a manifest throws std::runtime_error and admits nothing. A pair's rank 1
+    // share lives on rank 1's disk under the same generation path; rank 0 publishes only after rank 1 wrote it.
+    bool save_turn(const CohortTurn& turn, const std::string& directory,
+                   std::span<const CohortTurnAttachment> attachments = {});
+    bool load_turn(const CohortTurn& turn, const std::string& directory,
+                   std::vector<CohortTurnAttachment>* attachments = nullptr);
     // Removes the protection of a kept name (the entry stays until evicted). False = no such name.
     bool unpin(const std::string& keep);
     [[nodiscard]] CohortLaneStoreStats stats() const noexcept;

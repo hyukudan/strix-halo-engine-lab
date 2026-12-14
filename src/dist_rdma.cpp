@@ -652,15 +652,33 @@ public:
             if (!direct_[static_cast<std::size_t>(i)].active) { slot = i; break; }
         DirectRegion r;
         bool ok = direct_enabled_ && slot >= 0 && !tx.empty() && !rx.empty() && inline_limit_ >= 8;
-        if (ok && grant_page_ == nullptr) {
-            grant_page_ = static_cast<std::uint64_t*>(allocate(4096));
-            std::memset(grant_page_, 0, 4096);
-            grant_mr_ = ibv_reg_mr(pd_, grant_page_, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-            ok = grant_mr_ != nullptr;
-        }
         const char* failed_call = "";
         int failed_errno = 0;
-        if (!ok && grant_page_ != nullptr && grant_mr_ == nullptr) { failed_call = "grant"; failed_errno = errno; }
+        // The grant page and its registration are a pair (rp::acquire_registered): a registration that fails frees the
+        // page too, so a later attempt registers again instead of finding a page and assuming its registration.
+        if (ok && !rp::acquire_registered(
+                      grant_page_, grant_mr_,
+                      [] {
+                          auto* page = static_cast<std::uint64_t*>(allocate(4096));
+                          std::memset(page, 0, 4096);
+                          return page;
+                      },
+                      [&](std::uint64_t* page) {
+                          ibv_mr* mr = ibv_reg_mr(pd_, page, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+                          if (mr == nullptr) failed_errno = errno;
+                          return mr;
+                      },
+                      [](std::uint64_t* page) { std::free(page); })) {
+            ok = false;
+            failed_call = "grant";
+        }
+        // Until both ranks agreed, the two registrations below belong to this attempt: a pair that declines, and an
+        // agreement exchange that throws (a failed transport), release them.
+        rp::Rollback attempt([&r] {
+            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
+            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+            r.tx_mr = r.rx_mr = nullptr;
+        });
         if (ok) {
             // LOCAL_WRITE on the send region too: some providers refuse a zero-access user MR.
             r.tx_mr = ibv_reg_mr(pd_, const_cast<std::byte*>(tx.data()), tx.size(), IBV_ACCESS_LOCAL_WRITE);
@@ -678,9 +696,7 @@ public:
         exchange(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&peer, 1)));
         const bool agreed = ok && peer.magic == kDirectMagic && peer.ok == 1U && peer.slot == mine.slot &&
                             peer.rx_bytes == rx.size() && peer.tx_bytes == tx.size();
-        if (!agreed) {
-            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
-            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+        if (!agreed) {  // `attempt` releases the registrations on the way out
             if (*failed_call)
                 std::fprintf(stderr, "rdma: zero-copy %s registration failed: %s (tx %p + %zu: %s, rx %p + %zu: %s)\n",
                              failed_call, std::strerror(failed_errno), static_cast<const void*>(tx.data()), tx.size(),
@@ -697,6 +713,7 @@ public:
                          reason, ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
             return -1;
         }
+        attempt.commit();
         r.active = true;
         r.tx = tx.data();
         r.tx_bytes = tx.size();
@@ -1468,7 +1485,10 @@ private:
 // CRC. Failure: an error status or a deadline (no progress within the timeout) poisons the exchange: rx_flag and
 // tx_done jump to ~0 so every stream wait ends, the host transport is aborted so the peer's waits end, and failure()
 // names the cause; start() and finish() throw from then on.
-class RdmaGpuDirect final : public DeviceExchange {
+// Cancellation (DeviceCancellation): signal_cancel poisons the exchange the same way from any thread and frees
+// nothing; retire_cancelled joins the progress thread. The arenas, the registrations and the queue pair stay until
+// the destructor, so a caller still inside start() or finish() reads live storage.
+class RdmaGpuDirect final : public DeviceExchange, public DeviceCancellation {
 public:
     using Header = rp::GpuHeader;
     static constexpr std::uint32_t kInfoMagic = 0x44475244U;               // "DRGD"
@@ -1496,20 +1516,37 @@ public:
             release();
             throw;
         }
-        thread_ = std::thread([this] { run(); });
+        try {
+            thread_.start([this] { run(); });
+        } catch (...) {
+            release();
+            throw;
+        }
     }
     ~RdmaGpuDirect() override {
         if (tx_direct_count_ != 0 || tx_copy_count_ != 0)
-            std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions)\n",
+            std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions, %llu evicted)\n",
                          static_cast<unsigned long long>(tx_direct_count_), static_cast<unsigned long long>(tx_copy_count_),
-                         tx_regions_.size());
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
+                         tx_regions_.size(), static_cast<unsigned long long>(tx_regions_.evictions()));
+        stop_and_join();  // a no-op after retire_cancelled()
         release();
+    }
+
+    // Phase 1, any thread: no new exchange starts (start() and finish() throw), every stream wait and wait_retired()
+    // ends, the host transport is aborted so the peer's waits end, and the progress thread leaves its loop. Nothing
+    // is freed.
+    void signal_cancel(const char* reason) noexcept override {
+        try {
+            fail(std::string("cancelled: ") + (reason != nullptr && *reason != '\0' ? reason : "no reason given"));
+        } catch (...) {
+            fail_flags();  // no memory for the text: the waits still end
+        }
+    }
+    // Phase 2: the progress thread has ended when this returns, so it posts nothing more and queries no caller event.
+    // Storage stays until the destructor. Nothing to retire unless the exchange was cancelled or has failed.
+    void retire_cancelled() noexcept override {
+        if (!failed_.load(std::memory_order_acquire)) return;
+        stop_and_join();
     }
 
     [[nodiscard]] std::size_t capacity() const noexcept override { return setup_.slot_bytes; }
@@ -1545,9 +1582,9 @@ public:
         // until the send completed. Otherwise the copy into TX slot (s - 1) % depth, as before.
         // Below STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES the slot copy is cheaper than the buffer lookup and the wait for the
         // send completion that a send from the caller's buffer costs (measured: 64 B / 20 KB +4% when sent directly).
-        if (const TxRegion* region = tx_direct_ && bytes >= tx_direct_min_ ? tx_region(local, bytes) : nullptr) {
+        if (const TxRegion* region = tx_direct_ && bytes >= tx_direct_min_ ? tx_region(local, bytes, s) : nullptr) {
             job.tx_addr = static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(local));
-            job.tx_lkey = region->mr->lkey;
+            job.tx_lkey = region->handle->lkey;
             tx_from_caller_[(s - 1) % kEvents] = 1;
             ++tx_direct_count_;
         } else {
@@ -1620,15 +1657,13 @@ private:
     [[nodiscard]] std::size_t part_size(std::size_t bytes) const noexcept { return rp::gpu_part_size(bytes, setup_.part_bytes); }
     [[nodiscard]] std::uint32_t part_count(std::size_t bytes) const noexcept { return rp::gpu_part_count(bytes, setup_.part_bytes); }
     // A caller allocation registered for direct sends, keyed by its range and HIP buffer id (a freed and reallocated
-    // range gets a new id, so a stale registration is never used). Caller thread only.
-    struct TxRegion {
-        std::uintptr_t base = 0;
-        std::size_t size = 0;
-        unsigned long long id = 0;
-        ibv_mr* mr = nullptr;
-        bool failed = false;  // not exportable or not registrable: the copy path, without retrying
-    };
-    const TxRegion* tx_region(const void* local, std::size_t bytes) {
+    // range gets a new id, so a stale registration is never used). Caller thread only. The cache is bounded
+    // (rp::SendRegionCache): at kTxRegions entries the least recently used one whose sends have completed is
+    // deregistered, so a caller that sends from ever new allocations does not keep an ever growing set of them pinned.
+    // `failed`: not exportable or not registrable, the copy path without retrying.
+    static constexpr std::size_t kTxRegions = 64;
+    using TxRegion = rp::SendRegionCache<ibv_mr*>::Entry;
+    const TxRegion* tx_region(const void* local, std::size_t bytes, std::uint64_t sequence) {
         hipDeviceptr_t base = nullptr;
         std::size_t size = 0;
         unsigned long long id = 0;
@@ -1637,23 +1672,28 @@ private:
         if (hipPointerGetAttribute(&id, HIP_POINTER_ATTRIBUTE_BUFFER_ID, ptr) != hipSuccess) return nullptr;
         const auto b = reinterpret_cast<std::uintptr_t>(base);
         if (reinterpret_cast<std::uintptr_t>(local) + bytes > b + size) return nullptr;
-        for (auto& r : tx_regions_)
-            if (r.base == b && r.size == size && r.id == id) return r.failed ? nullptr : &r;
+        const auto release = [](ibv_mr* mr) { (void)ibv_dereg_mr(mr); };
+        if (TxRegion* hit = tx_regions_.find(b, size, id)) {
+            if (hit->failed) return nullptr;
+            hit->last_send = sequence;
+            return hit;
+        }
         // A new allocation: any registration overlapping it belongs to a freed buffer (its sends are done: finish()
-        // kept its stream behind them). Release it, so the freed pages are not kept pinned and the cache stays bounded.
-        std::erase_if(tx_regions_, [&](TxRegion& r) {
-            if (r.base >= b + size || b >= r.base + r.size) return false;
-            if (r.mr != nullptr) (void)ibv_dereg_mr(r.mr);
-            return true;
-        });
-        TxRegion* found = &tx_regions_.emplace_back();
-        *found = TxRegion{b, size, id, nullptr, true};
+        // kept its stream behind them). Release it, so the freed pages are not kept pinned.
+        tx_regions_.drop_overlapping(b, size, release);
+        // Room for it: a region may go once the NIC has read its last send, which tx_done states (the progress thread
+        // publishes it as it reaps send completions; a failed exchange publishes the top value: nothing is in flight).
+        const std::uint64_t sent_through = std::atomic_ref<std::uint64_t>(flags_host_[kTxDone]).load(std::memory_order_acquire);
+        TxRegion* found = tx_regions_.admit(b, size, id, sent_through, release);
+        if (found == nullptr) return nullptr;  // every cached region has a send in flight: this exchange takes the slot copy
         int fd = -1;
         if (hipMemGetHandleForAddressRange(&fd, base, size, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess) return nullptr;
-        found->mr = ibv_reg_dmabuf_mr(host_.pd_, 0, size, static_cast<std::uint64_t>(b), fd, IBV_ACCESS_LOCAL_WRITE);
+        ibv_mr* const mr = ibv_reg_dmabuf_mr(host_.pd_, 0, size, static_cast<std::uint64_t>(b), fd, IBV_ACCESS_LOCAL_WRITE);
         ::close(fd);
-        if (found->mr == nullptr) return nullptr;
+        if (mr == nullptr) return nullptr;
+        found->handle = mr;
         found->failed = false;
+        found->last_send = sequence;
         return found;
     }
     struct Info {
@@ -1868,17 +1908,34 @@ private:
             std::lock_guard lock(failure_mutex_);
             if (failure_.empty()) { failure_ = why; first = true; }
         }
-        failed_.store(true, std::memory_order_release);
-        if (flags_host_ != nullptr) {
-            __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            __atomic_store_n(&flags_host_[kTxDone], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            __atomic_store_n(&flags_host_[kRxParts], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-        }
+        fail_flags();
         if (first) {
             std::fprintf(stderr, "rdma gpu-direct: %s\n", why.c_str());
             try { host_.abort("rdma gpu-direct: " + why); } catch (...) {}
         }
         cv_.notify_all();
+    }
+
+    // Poisons the exchange without a cause text: failed_, then the stream-visible words at their top value. The
+    // progress thread publishes with raise_flag as well, so a word poisoned here is never lowered again.
+    void fail_flags() noexcept {
+        failed_.store(true, std::memory_order_release);
+        if (flags_host_ != nullptr) {
+            rp::raise_flag(flags_host_[kRxFlag], rp::kGpuFlagPoison);
+            rp::raise_flag(flags_host_[kTxDone], rp::kGpuFlagPoison);
+            rp::raise_flag(flags_host_[kRxParts], rp::kGpuFlagPoison);
+        }
+        cv_.notify_all();
+    }
+    // Ends the progress thread and joins it, once (rp::JoinOnce): the destructor and retire_cancelled() share it.
+    void stop_and_join() noexcept {
+        (void)thread_.join([this] {
+            {
+                const std::lock_guard lock(mutex_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+        });
     }
 
     // The progress thread: one exchange at a time in sequence order, with receive and send completions, consumer
@@ -1890,6 +1947,8 @@ private:
         std::chrono::steady_clock::time_point popped{}, submitted{};
         try {
             for (;;) {
+                // Cancelled or failed from another thread (signal_cancel): post and query nothing more.
+                if (failed_.load(std::memory_order_acquire)) break;
                 bool did = false;
                 ibv_wc wcs[16];
                 // Arrivals: the peer's payload writes, in order (RC); each consumed one receive.
@@ -1921,7 +1980,7 @@ private:
                     if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("send completion: ") + ibv_wc_status_str(wcs[i].status));
                     if (wcs[i].wr_id > tx_done_) {
                         tx_done_ = wcs[i].wr_id;
-                        __atomic_store_n(&flags_host_[kTxDone], tx_done_, __ATOMIC_RELEASE);
+                        rp::raise_flag(flags_host_[kTxDone], tx_done_);
                     }
                     did = true;
                 }
@@ -1977,7 +2036,7 @@ private:
                                                      ", layer " + std::to_string(cur.header.layer) + ")");
                         if (!parts_.checked()) throw std::runtime_error("internal: a header check without an arrived message");
                         publish_parts();  // header checked: its last part may be published
-                        __atomic_store_n(&flags_host_[kRxFlag], s, __ATOMIC_RELEASE);
+                        rp::raise_flag(flags_host_[kRxFlag], s);
                         const auto now = std::chrono::steady_clock::now();
                         {
                             std::lock_guard lock(stats_mutex_);
@@ -2019,8 +2078,7 @@ private:
 
     void release() noexcept {
         if (qp_) (void)ibv_destroy_qp(qp_);
-        for (auto& r : tx_regions_) if (r.mr) (void)ibv_dereg_mr(r.mr);
-        tx_regions_.clear();
+        tx_regions_.clear([](ibv_mr* mr) { (void)ibv_dereg_mr(mr); });
         if (send_cq_) (void)ibv_destroy_cq(send_cq_);
         if (recv_cq_) (void)ibv_destroy_cq(recv_cq_);
         if (tx_mr_) (void)ibv_dereg_mr(tx_mr_);
@@ -2057,7 +2115,7 @@ private:
     std::array<unsigned char, kEvents> tx_from_caller_{};
     std::array<std::uint64_t, kEvents> parts_base_{};  // per sequence: parts of all earlier exchanges (caller thread)
     std::uint64_t parts_started_ = 0;  // per sequence: sent from the caller's buffer (finish waits tx_done)
-    std::vector<TxRegion> tx_regions_;
+    rp::SendRegionCache<ibv_mr*> tx_regions_{kTxRegions};
     bool tx_direct_ = envcfg::flag("STRIX_RDMA_GPU_TX_DIRECT", true);
     std::size_t tx_direct_min_ = envcfg::number<std::size_t>("STRIX_RDMA_GPU_TX_DIRECT_MIN_BYTES", 131072, 0, std::size_t{1} << 30);
     std::uint64_t tx_direct_count_ = 0, tx_copy_count_ = 0;  // caller thread
@@ -2077,12 +2135,12 @@ private:
         const std::uint64_t cap = parts_.published();
         if (cap > parts_published_) {
             parts_published_ = cap;
-            __atomic_store_n(&flags_host_[kRxParts], cap, __ATOMIC_RELEASE);
+            rp::raise_flag(flags_host_[kRxParts], cap);
         }
     }
     std::atomic<std::uint64_t> published_{0};
     std::atomic<std::uint64_t> retired_{0};  // the last exchange whose copy-out completed (its ring entry is free)
-    std::thread thread_;
+    rp::JoinOnce thread_;  // the progress thread: joined by retire_cancelled() or the destructor, whichever is first
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;

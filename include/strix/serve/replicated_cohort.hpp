@@ -240,11 +240,14 @@ public:
     [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override { return local_.lane_reuse_limit(lane); }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
-    // its share of the same handle at file + ".r1" (on its own disk) before the next call. A rank 1 file that cannot be
-    // read is a ProtocolError on rank 1 (the pair stops: rank 0 has already installed its share's handle).
+    // its share of the same handle at file + ".r1" (on its own disk). save_lane_state returns only after rank 1 wrote
+    // its share (two control messages), so the home never publishes a turn whose rank 1 share is missing; a load is
+    // applied before the next call. A rank 1 file that cannot be written or read stops the pair (rank 0 has already
+    // installed its share's handle on a load).
     [[nodiscard]] bool lane_state_files() const override;
     void save_lane_state(const session::RankState& state, const std::string& file) override;
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
+    [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;

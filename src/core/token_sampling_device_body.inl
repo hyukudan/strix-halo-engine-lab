@@ -1604,16 +1604,31 @@ struct STRIX_SAMPLE_DRAFT::Impl {
     Impl(std::uint32_t c, std::uint32_t steps)
         : capacity(c), max_steps(steps), engine(c, 1U), results(std::max<std::uint32_t>(steps, 1U)), positions(steps) {
         require(steps > 0U, "device draft sampler needs a step");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&order), 4ULL * c), "device draft order");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&sorted_ids), 4ULL * c), "device draft ids");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&q), 8ULL * c * steps), "device draft distributions");
-        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&staging), 8ULL * c, host_alloc_flags), "device draft staging");
+        // A constructor that throws runs no destructor: an allocation that fails releases the ones before it here.
+        try {
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&order), 4ULL * c), "device draft order");
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&sorted_ids), 4ULL * c), "device draft ids");
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&q), 8ULL * c * steps), "device draft distributions");
+            check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&staging), 8ULL * c, host_alloc_flags), "device draft staging");
+        } catch (...) {
+            release();
+            throw;
+        }
     }
-    ~Impl() {
+    ~Impl() { release(); }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    // Every buffer and event this owns, once: the destructor and the constructor's rollback.
+    void release() noexcept {
         if (staging) (void)STRIX_SAMPLE_HOST_FREE(staging);
+        staging = nullptr;
         for (auto* e : starts) (void)STRIX_SAMPLE_RT(EventDestroy)(e);
         for (auto* e : stops) (void)STRIX_SAMPLE_RT(EventDestroy)(e);
+        starts.clear();
+        stops.clear();
         for (void* p : {static_cast<void*>(order), static_cast<void*>(sorted_ids), static_cast<void*>(q)}) if (p) (void)STRIX_SAMPLE_RT(Free)(p);
+        order = sorted_ids = nullptr;
+        q = nullptr;
     }
     void set_vocabulary(std::span<const std::uint32_t> ids, std::uint32_t n, Stream stream) {
         require(n > 0U && n <= capacity && (ids.empty() || ids.size() == n), "device draft vocabulary is invalid");

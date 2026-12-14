@@ -19,12 +19,16 @@
 #include "strix/dist/transport.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -299,6 +303,230 @@ void test_direct_calls() {
 
 } // namespace
 
+// The zero-copy registration's resources (RdmaTransport::register_direct), over a counting stand-in for the
+// allocator and the NIC. The grant page and its registration exist as a pair or not at all: a registration that
+// fails rolls the page back and the next attempt succeeds from scratch. The per-attempt registrations are released
+// when the agreement with the peer declines or throws, and kept when it commits.
+void test_direct_registration_rollback() {
+    struct Nic {
+        int pages = 0, registrations = 0, allocations = 0, attempts = 0;
+        int fail_registrations = 0;  // the next n registrations fail
+    } nic;
+    struct Page {};
+    struct Mr { Page* page; };
+    Page* page = nullptr;
+    Mr* mr = nullptr;
+    const auto acquire = [&] {
+        return rp::acquire_registered(
+            page, mr,
+            [&] {
+                ++nic.pages;
+                ++nic.allocations;
+                return new Page;
+            },
+            [&](Page* p) -> Mr* {
+                ++nic.attempts;
+                if (nic.fail_registrations > 0) {
+                    --nic.fail_registrations;
+                    return nullptr;
+                }
+                ++nic.registrations;
+                return new Mr{p};
+            },
+            [&](Page* p) {
+                --nic.pages;
+                delete p;
+            });
+    };
+    nic.fail_registrations = 1;
+    expect(!acquire(), "a failed registration fails the acquisition");
+    expect(page == nullptr && mr == nullptr && nic.pages == 0, "the page of a failed registration is rolled back");
+    expect(acquire() && page != nullptr && mr != nullptr && mr->page == page, "the retry allocates and registers again");
+    expect(nic.allocations == 2 && nic.attempts == 2 && nic.pages == 1 && nic.registrations == 1, "one page, one registration live");
+    Page* const kept_page = page;
+    Mr* const kept_mr = mr;
+    expect(acquire() && page == kept_page && mr == kept_mr && nic.allocations == 2 && nic.attempts == 2,
+           "a held pair is reused without touching the allocator or the NIC");
+    // The state the old code could be left in, a page without a registration: it is registered before it is used ...
+    delete mr;
+    mr = nullptr;
+    --nic.registrations;
+    expect(acquire() && page == kept_page && mr != nullptr && nic.allocations == 2 && nic.attempts == 3,
+           "a page found without a registration is registered, not assumed registered");
+    // ... and released when that registration fails as well.
+    delete mr;
+    mr = nullptr;
+    --nic.registrations;
+    nic.fail_registrations = 1;
+    expect(!acquire() && page == nullptr && mr == nullptr && nic.pages == 0 && nic.registrations == 0,
+           "a page whose registration fails again is released");
+    expect(acquire() && nic.pages == 1 && nic.registrations == 1, "and the next attempt holds a full pair");
+    delete mr;
+    delete page;
+
+    // The attempt's own registrations (the caller's TX and RX regions).
+    int live = 0;
+    const auto attempt = [&](bool agree, bool exchange_throws) {
+        int tx = 0, rx = 0;
+        rp::Rollback rollback([&] {
+            live -= tx + rx;
+            tx = rx = 0;
+        });
+        tx = rx = 1;
+        live += 2;
+        if (exchange_throws) throw std::runtime_error("transport failed during the agreement");
+        if (!agree) return false;
+        rollback.commit();
+        return true;
+    };
+    expect(!attempt(false, false) && live == 0, "a declined agreement releases the attempt's registrations");
+    bool threw = false;
+    try {
+        (void)attempt(true, true);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    expect(threw && live == 0, "an agreement exchange that throws releases them as well");
+    expect(attempt(true, false) && live == 2, "an agreed registration keeps them");
+}
+
+// The bounded cache of caller buffers registered for direct sends (rp::SendRegionCache, RdmaGpuDirect::tx_region):
+// never more than its capacity, the least recently used idle entry makes room, and a region whose send the NIC has
+// not completed is never released.
+void test_send_region_cache() {
+    std::vector<int> released;
+    const auto release = [&](int handle) { released.push_back(handle); };
+    rp::SendRegionCache<int> cache(3U);
+    const auto add = [&](std::uintptr_t base, int handle, std::uint64_t sequence, std::uint64_t sent_through) {
+        auto* entry = cache.admit(base, 0x1000U, base, sent_through, release);
+        if (entry == nullptr) return false;
+        entry->handle = handle;
+        entry->failed = false;
+        entry->last_send = sequence;
+        return true;
+    };
+    expect(add(0x10000U, 1, 1U, 0U) && add(0x20000U, 2, 2U, 0U) && add(0x30000U, 3, 3U, 0U) && cache.size() == 3U,
+           "regions are admitted up to the capacity");
+    // Full, and the sends of all three are still in flight (tx_done = 0): nothing may be released.
+    expect(!add(0x40000U, 4, 4U, 0U) && cache.size() == 3U && released.empty() && cache.evictions() == 0U,
+           "a full cache of busy regions admits nothing and releases nothing");
+    // Sends 1 and 2 completed. Region 1 is then used again (exchange 5), so region 2 is the least recently used idle one.
+    auto* first = cache.find(0x10000U, 0x1000U, 0x10000U);
+    expect(first != nullptr && first->handle == 1, "an admitted region is found again by range and buffer id");
+    if (first != nullptr) first->last_send = 5U;
+    expect(add(0x40000U, 4, 6U, 2U) && released == std::vector<int>{2} && cache.size() == 3U && cache.evictions() == 1U,
+           "the least recently used region whose send completed makes room");
+    expect(cache.find(0x20000U, 0x1000U, 0x20000U) == nullptr && cache.find(0x10000U, 0x1000U, 0x10000U) != nullptr,
+           "the evicted region is gone, the busy one stays");
+    // tx_done = 3: region 3 is idle, regions 1 (send 5) and 4 (send 6) are not, whatever their recency.
+    expect(add(0x50000U, 5, 7U, 3U) && released == std::vector<int>{2, 3}, "only an idle region is evicted");
+    expect(!add(0x60000U, 6, 8U, 4U) && released.size() == 2U, "regions with sends past tx_done are kept");
+    // A poisoned tx_done (a failed exchange) means nothing is in flight.
+    expect(add(0x60000U, 6, 8U, rp::kGpuFlagPoison) && released.size() == 3U && cache.size() == 3U, "after a failure every region is idle");
+    // A long run of new allocations stays within the capacity and releases every registration it replaces.
+    released.clear();
+    for (std::uint64_t s = 9U; s < 209U; ++s) {
+        const auto base = static_cast<std::uintptr_t>(0x100000U + s * 0x10000U);
+        expect(add(base, static_cast<int>(s), s, s - 1U), "a new allocation is admitted once the earlier sends completed");
+        if (cache.size() > cache.capacity()) {
+            expect(false, "the cache grew past its capacity");
+            break;
+        }
+    }
+    expect(cache.size() == 3U && released.size() == 200U, "200 new allocations: 3 kept, 200 registrations released");
+
+    // An allocation that could not be registered is remembered without a registration: evicting it releases nothing.
+    rp::SendRegionCache<int> mixed(2U);
+    released.clear();
+    auto* failed = mixed.admit(0x1000U, 0x100U, 1U, 0U, release);
+    expect(failed != nullptr && failed->failed, "a new entry is failed until its registration is stored");
+    auto* good = mixed.admit(0x2000U, 0x100U, 2U, 0U, release);
+    if (good != nullptr) {
+        good->handle = 7;
+        good->failed = false;
+        good->last_send = 9U;
+    }
+    expect(mixed.admit(0x3000U, 0x100U, 3U, 0U, release) != nullptr && released.empty() && mixed.size() == 2U,
+           "a failed entry makes room and has nothing to release");
+    expect(mixed.find(0x2000U, 0x100U, 2U) != nullptr, "the registered, busy entry was kept");
+    // A reallocated range: every overlapping entry belongs to a freed buffer.
+    mixed.drop_overlapping(0x2080U, 0x1000U, release);
+    expect(released == std::vector<int>{7} && mixed.size() == 0U, "entries overlapping a new allocation are released");
+    rp::SendRegionCache<int> last(0U);
+    expect(last.capacity() == 1U, "a cache holds at least one region");
+    auto* only = last.admit(0x1000U, 0x100U, 1U, 0U, release);
+    if (only != nullptr) {
+        only->handle = 11;
+        only->failed = false;
+    }
+    released.clear();
+    last.clear(release);
+    expect(released == std::vector<int>{11} && last.size() == 0U, "clearing releases every registration");
+}
+
+// The two-phase cancellation of the GPU-direct exchange (RdmaGpuDirect: signal_cancel / retire_cancelled), on the
+// pieces it is built from. A progress word poisoned by a cancellation from another thread stays poisoned whatever
+// the progress thread publishes around it, and the progress thread is joined once, by whoever asks first, with every
+// caller returning only after it ended.
+void test_gpu_cancellation() {
+    std::uint64_t word = 0;
+    rp::raise_flag(word, 7U);
+    rp::raise_flag(word, 5U);
+    expect(word == 7U, "a progress word only rises");
+    rp::raise_flag(word, rp::kGpuFlagPoison);
+    rp::raise_flag(word, 9U);
+    expect(word == rp::kGpuFlagPoison, "a poisoned word stays poisoned under a later publication");
+    for (unsigned round = 0; round < 200U; ++round) {  // the same against a publisher that is running
+        alignas(8) std::uint64_t shared = 0;
+        std::atomic<bool> go{false};
+        std::thread publisher([&] {
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (std::uint64_t s = 1; s <= 2000U; ++s) rp::raise_flag(shared, s);
+        });
+        go.store(true, std::memory_order_release);
+        rp::raise_flag(shared, rp::kGpuFlagPoison);  // signal_cancel on another thread
+        const bool poisoned_at_once = std::atomic_ref<std::uint64_t>(shared).load() == rp::kGpuFlagPoison;
+        publisher.join();
+        if (!poisoned_at_once || shared != rp::kGpuFlagPoison) {
+            expect(false, "a cancellation raced by the publisher left the word at " + std::to_string(shared));
+            break;
+        }
+    }
+
+    {   // retirement: the worker leaves only when woken, and is joined when join() returns
+        rp::JoinOnce worker;
+        std::atomic<bool> stop{false}, ended{false};
+        std::atomic<unsigned> wakes{0};
+        const auto wake = [&] {
+            ++wakes;
+            stop.store(true, std::memory_order_release);
+        };
+        expect(!worker.join(wake) && wakes.load() == 0U, "nothing to join before the worker started");
+        worker.start([&] {
+            while (!stop.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));  // work still in hand when it is asked to stop
+            ended.store(true, std::memory_order_release);
+        });
+        // retire_cancelled() and the destructor at the same time: one of them joins, both return after the end.
+        std::atomic<unsigned> joined{0}, returned_early{0};
+        const auto retire = [&] {
+            if (worker.join(wake)) ++joined;
+            if (!ended.load(std::memory_order_acquire)) ++returned_early;
+        };
+        std::thread first(retire), second(retire);
+        first.join();
+        second.join();
+        expect(joined.load() == 1U && wakes.load() == 1U, "the worker is woken and joined exactly once");
+        expect(returned_early.load() == 0U, "every retirement returns only after the worker ended");
+        expect(!worker.join(wake) && wakes.load() == 1U, "a later retirement (the destructor's) is a no-op");
+    }
+    {   // an owner that never started its worker (a declined setup) retires without one
+        rp::JoinOnce idle;
+        bool woke = false;
+        expect(!idle.join([&] { woke = true; }) && !woke, "no worker: nothing woken, nothing joined");
+    }
+}
+
 int main() try {
     test_gid();
     test_host_immediate();
@@ -308,6 +536,9 @@ int main() try {
     test_gpu_header_and_setup();
     test_channel_grant();
     test_direct_calls();
+    test_gpu_cancellation();
+    test_direct_registration_rollback();
+    test_send_region_cache();
     if (failures != 0) {
         std::cerr << failures << " RDMA protocol check(s) failed\n";
         return 1;
