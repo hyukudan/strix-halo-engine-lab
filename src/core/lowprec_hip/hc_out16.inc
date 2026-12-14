@@ -70,7 +70,9 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
     static_assert(!Form::preload || (Recompute && !Vec8 && Form::packed_up), "the input preload is a form of the "
                   "packed 64-row recompute epilogue");
     using H = HcwShape<G>;
-    static_assert(!Form::preload || Form::admits_rank_blocks(H::rank_blocks), "one input vector per thread and stage");
+    if constexpr (Form::preload) {
+        static_assert(Form::admits_rank_blocks(H::rank_blocks), "one input vector per thread and stage");
+    }
     constexpr unsigned Pitch = G::stage_pitch, Band = Form::band, RT = Form::row_tiles, Rows = Form::rows;
     // Two B buffers, or one for the preload form (Form::b_buffers; its two barriers per stage order every reuse).
     __shared__ __align__(16) _Float16 bs[Form::b_buffers][128U * Pitch];
