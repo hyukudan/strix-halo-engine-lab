@@ -19,6 +19,8 @@ strix_lab_warnings(strix-uma-host)
 
 if(STRIX_UMA_ENABLE_HIP)
     enable_language(HIP)
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixHipCcache.cmake")
+    strix_guard_hip_ccache()
     add_executable(strix-uma-hip hip_residency.hip)
     set_target_properties(strix-uma-hip PROPERTIES
         HIP_STANDARD 20

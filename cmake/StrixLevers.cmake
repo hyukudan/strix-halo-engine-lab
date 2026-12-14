@@ -30,7 +30,7 @@ if(COMMAND strix_target_warnings)
 endif()
 add_test(NAME strix-levers-tests COMMAND strix-levers-tests)
 set_tests_properties(strix-levers-tests PROPERTIES LABELS "cpu" TIMEOUT 30)
-find_package(Python3 COMPONENTS Interpreter QUIET)
+strix_find_python_interpreter(QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME strix-env-switch-census COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_LIST_DIR}/../tools/env_switch_census.py" --check --root "${CMAKE_CURRENT_LIST_DIR}/..")

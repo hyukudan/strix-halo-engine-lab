@@ -4,7 +4,8 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/head_argmax.hpp"
 #if defined(__HIPCC__)
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
+#include "strix/core/hip_greedy_top2.hpp"
 #include "core/pointwise.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"

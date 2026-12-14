@@ -1,7 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_runtime_allocator.hpp"
