@@ -55,7 +55,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_launch_context.hpp"
 #include <functional>
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"
@@ -683,7 +683,9 @@ struct HipKnownPrefixWindow::Impl {
             namespace ro = prefill_router_overlap;
             const bool shared = step.op == SerialOp::shared_expert && !rows.empty();
             bool beside = false;
+            // A shared step the observer reads keeps the serial order too (its copies follow it on the owner's stream).
             if (shared && step.layer && *step.layer == route_ledger.layer() && !(prefill_schedule() & 65U) &&
+                !route_step_observed(i) &&
                 rows.front().reads_state == PersistentState::none && rows.front().writes_state == PersistentState::none) {
                 step_extents(rows, shared_extents);
                 beside = ro::independent(route_extents, shared_extents);
@@ -753,7 +755,7 @@ struct HipKnownPrefixWindow::Impl {
         if (step.op != SerialOp::moe_experts) join_all_shared();
         if (step.op == SerialOp::moe_route && !rows.empty() &&
             prefill->tile8.r2_variant[i] == KnownWindowR2Variant::moe_route_rows_v1)
-            return fork_route(layer, rows);
+            return fork_route(i, layer, rows);
         return false;
     }
     // STRIX_QPF2K_ROUTER_OVERLAP=1 (default 0; tiled prefill only, EXACT schedule): a layer's full-row router step is
@@ -763,6 +765,10 @@ struct HipKnownPrefixWindow::Impl {
     // buffer independence proof and the join order are host policy (strix/prefill_router_overlap.hpp); a step that
     // is not admitted or not proven independent runs in the serial order. With STRIX_QPF2K_SCHED bits 1 / 64 the
     // shared expert is itself detached after the router's join (no overlap with the router).
+    // Admission is per step: the block's step observer keeps the serial order only for a step it reads (the MTP tap
+    // observer of the default route names the tap step alone; a step dump reads every step), and a handoff slot only
+    // once a router published into it (tiled prefill rows carry none; the prefill router writes routes only, which
+    // the check after its launch enforces).
     static bool router_overlap_enabled() {
         static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_ROUTER_OVERLAP", false, strix::EnvFlagMatch::exact);
         return on && !qpf2k::baseline;
@@ -789,15 +795,25 @@ struct HipKnownPrefixWindow::Impl {
         family(&resolve_dispatch_write, rows.front().writes.size(), out.writes);
         family(&resolve_dispatch_temporary, rows.front().temporaries.size(), out.writes);
     }
-    bool fork_route(std::uint32_t layer, std::span<const ExecutionDispatchContext> rows) {
+    // The block's step observer reads step i's output (prefill_router_overlap::step_observed).
+    bool route_step_observed(std::size_t i) const {
+        return prefill_router_overlap::step_observed(prefill_observed, static_cast<bool>(route_observes),
+            route_observes && route_observes(i));
+    }
+    static bool route_handoff_live(std::span<const ExecutionDispatchContext> rows) {
+        for (const auto& row : rows)
+            if (prefill_router_overlap::live_handoff(row.shared_gate, row.route_validation)) return true;
+        return false;
+    }
+    bool fork_route(std::size_t i, std::uint32_t layer, std::span<const ExecutionDispatchContext> rows) {
         namespace ro = prefill_router_overlap;
         if (!router_overlap_enabled()) return false;
         const auto& head = rows.front();
         const auto* saved = active_hip_launch_context;
-        const auto decline = ro::admit({true, prefill_observed || !saved, strix::moe::RouteTap::instance().active(),
-            head.shared_gate != nullptr || head.route_validation != nullptr,
+        const auto decline = ro::admit({true, route_step_observed(i) || !saved, strix::moe::RouteTap::instance().active(),
+            route_handoff_live(rows),
             head.reads_state != PersistentState::none || head.writes_state != PersistentState::none, rows.size()});
-        if (decline != ro::Decline::none) { ++route_declined; return false; }
+        if (decline != ro::Decline::none) { ++route_declined; ++route_decline_reason[static_cast<std::size_t>(decline)]; return false; }
         step_extents(rows, route_extents);
         auto& d = detach_state();
         const auto e = route_event_next;
@@ -813,6 +829,9 @@ struct HipKnownPrefixWindow::Impl {
         hip_check(hipEventRecord(d.route_joined[e], d.side), "record known prefill router join");
         route_event = e;
         route_ledger.fork(layer);
+        // The prefill router publishes no handoff (route_prefill writes routes only). A record tagged with the side
+        // stream would silently change what the shared expert or the routed experts consume: fail closed instead.
+        if (route_handoff_live(rows)) throw std::logic_error("router overlap: the prefill router published a handoff record");
         return true;
     }
     void join_route() {
@@ -828,6 +847,8 @@ struct HipKnownPrefixWindow::Impl {
     prefill_router_overlap::StepExtents route_extents, shared_extents;
     std::size_t route_event = 0, route_event_next = 0;
     std::uint64_t route_declined = 0;
+    std::array<std::uint64_t, prefill_router_overlap::kDeclines> route_decline_reason{};  // by Decline, this owner
+    std::function<bool(std::size_t)> route_observes;  // the block's step predicate (empty: its observer reads every step)
     // STRIX_QPF2K_SCHED bit 64 (tiled prefill only; the bit-1 side stream, detached launch, workspace and join): the
     // full-T shared expert is enqueued on the side stream from inside the layer's routed enqueue, right after its stage
     // STRIX_QPF2K_SIDE_FORK (1 = CSR, 2 = gate/up [default], 3 = before the merge), so it runs beside the memory-bound
@@ -3558,8 +3579,10 @@ struct HipKnownPrefixWindow::Impl {
                 // runs on the side stream before that step's join is recorded (prefill_observe).
                 if(prefill_schedule()||router_overlap_enabled()) {
                     prefill_observed=static_cast<bool>(hooks.after_step);prefill_join_due=0U;reset_late_shared();reset_route_overlap();
+                    route_observes=hooks.after_step_observes;
                     const auto route_forks_before=route_ledger.forks(),route_overlapped_before=route_ledger.overlapped(),
                         route_serial_before=route_ledger.serial_joins(),route_declined_before=route_declined;
+                    const auto route_reason_before=route_decline_reason;
                     const auto detached_before=prefill_detached_shared;
                     const auto late_before=prefill_late_launched,fallback_before=prefill_late_fallback;
                     const auto deferred_before=deferred_blocks,checked_before=deferred_checked;
@@ -3572,7 +3595,7 @@ struct HipKnownPrefixWindow::Impl {
                         hooks.after_step=[this,inner=hooks.after_step](std::size_t i,const std::function<ExecutionDispatchContext(std::uint32_t)>& row){
                             prefill_observe(i,row,inner);};
                     hooks.complete=[&,inner=hooks.complete,detached_before,deferred_before,checked_before,late_before,fallback_before,
-                            route_forks_before,route_overlapped_before,route_serial_before,route_declined_before]{
+                            route_forks_before,route_overlapped_before,route_serial_before,route_declined_before,route_reason_before]{
                         if(prefill_join_due) throw std::logic_error("known prefill detached step left without its join");
                         settle_late_shared();
                         if(late_shared_due){launch_late_shared(scope.stream);++prefill_late_fallback;}
@@ -3580,12 +3603,18 @@ struct HipKnownPrefixWindow::Impl {
                         join_all_shared();inner();
                         // Execution witness (STRIX_QPF2K_ROUTER_OVERLAP): routers of this block on the side stream, those
                         // with their shared expert beside them, those joined in the serial order, and declined steps.
-                        if(router_overlap_enabled())
-                            std::fprintf(stderr,"qpf2k router overlap block rows=%u forked=%llu overlapped=%llu serial=%llu declined=%llu\n",block_rows,
+                        if(router_overlap_enabled()) {
+                            // Declines by reason (prefill_router_overlap::name), e.g. " step-observer=40"; empty when none.
+                            std::string route_reasons;
+                            for(std::size_t reason=0;reason<route_decline_reason.size();++reason)
+                                if(const auto reason_count=route_decline_reason[reason]-route_reason_before[reason])
+                                    route_reasons+=std::string(" ")+prefill_router_overlap::name(static_cast<prefill_router_overlap::Decline>(reason))+"="+std::to_string(reason_count);
+                            std::fprintf(stderr,"qpf2k router overlap block rows=%u forked=%llu overlapped=%llu serial=%llu declined=%llu%s\n",block_rows,
                                 static_cast<unsigned long long>(route_ledger.forks()-route_forks_before),
                                 static_cast<unsigned long long>(route_ledger.overlapped()-route_overlapped_before),
                                 static_cast<unsigned long long>(route_ledger.serial_joins()-route_serial_before),
-                                static_cast<unsigned long long>(route_declined-route_declined_before));
+                                static_cast<unsigned long long>(route_declined-route_declined_before),route_reasons.c_str());
+                        }
                         // Execution witness (STRIX_QPF2K_SCHED): detached shared-expert steps of this block.
                         // S2: whether this block was deferred, deferred blocks checked in its completion, still pending.
                         std::fprintf(stderr,"qpf2k sched block rows %u detached_shared %llu late %llu fallback %llu deferred %llu checked %llu pending %d\n",block_rows,

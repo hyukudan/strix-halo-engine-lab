@@ -58,7 +58,7 @@ if(BUILD_TESTING)
     add_test(NAME gemma4-integration-host COMMAND strix-gemma4-integration-tests)
     add_test(NAME gemma4-integration-off COMMAND strix-gemma4-integration-tests --off)
     set_tests_properties(gemma4-integration-host gemma4-integration-off PROPERTIES TIMEOUT 60)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         set(deployment_tokenizer "${CMAKE_CURRENT_BINARY_DIR}/gemma4-deployment-tokenizer.json")
         add_test(NAME gemma4-deployment-fixture COMMAND ${Python3_EXECUTABLE}

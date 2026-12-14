@@ -48,6 +48,31 @@ STRIX_GDN_TILE_HD constexpr std::uint64_t edge_index(std::uint32_t total, std::u
         (local < carry ? local : carry + local - tail_start(tile_rows));
 }
 
+// Rows [begin, end) of a projection tile whose convolution the tile epilogue computes in wave `wave` of `waves`
+// (GdnInputConvTileSite::finish): each wave owns rows / waves consecutive rows and reads its three halo rows from the
+// tile's own LDS image; the tile's first `carry` rows are left to chunk preparation, which reads the preceding tile's
+// tail from the edges (or the saved history). begin >= end: the wave has no row.
+struct WaveRows {
+    unsigned begin, end;
+};
+STRIX_GDN_TILE_HD constexpr WaveRows wave_rows(unsigned tile_rows, unsigned wave, unsigned waves) {
+    const unsigned span = rows / waves, first = wave * span, last = first + span;
+    return {first > carry ? first : carry, last < tile_rows ? last : tile_rows};
+}
+
+// Rows [0, prep_conv_rows) of a chunk of m valid rows starting at call row `first` that chunk preparation convolves
+// itself when the projection ran the convolution: the first `carry` rows of a projection tile (chunks divide a tile,
+// so only a chunk at a tile start has any).
+STRIX_GDN_TILE_HD constexpr unsigned prep_conv_rows(std::uint32_t first, unsigned m) {
+    return first % rows == 0U ? (m < carry ? m : carry) : 0U;
+}
+
+// A V segment [r0, r0 + segment) of such a chunk that preparation skips: every row of it is valid and was convolved and
+// stored by the projection. A segment holding a padded row (>= m) still runs, so its padded rows are stored as zero.
+STRIX_GDN_TILE_HD constexpr bool prep_skips_segment(unsigned r0, unsigned segment, unsigned conv_rows, unsigned m) {
+    return r0 >= conv_rows && r0 + segment <= m;
+}
+
 #undef STRIX_GDN_TILE_HD
 
 }  // namespace strix::ops::recur::gdn_projection_tile

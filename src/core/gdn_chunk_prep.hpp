@@ -31,14 +31,14 @@ __global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uin
     const std::uint64_t rows_p = static_cast<std::uint64_t>(n) * C;
     // Chunks divide a projection tile. The first chunk supplies the three
     // rows that depend on the preceding tile (or on the saved history).
-    const unsigned conv_rows = Projected ? (first % projection_tile::rows == 0U ? min(m, projection_tile::carry) : 0U) : m;
+    const unsigned conv_rows = Projected ? projection_tile::prep_conv_rows(first, m) : m;
     // Conv jobs (block, ConvRows-row segment): block 0 = q, 1 = k, 2 + j = v of value head kh + j * key_heads. A wave walks
     // its rows with a sliding window (each input row loaded once), lane channels p * 32 + lane.
     for (unsigned job = wave; job < (2U + group) * ConvJobs; job += 8U) {
         const unsigned block = job / ConvJobs, r0 = ConvRows * (job % ConvJobs);
         const bool is_v = block >= 2U;
         if constexpr (Projected) {
-            if (is_v && r0 >= conv_rows && r0 + ConvRows <= m) continue;
+            if (is_v && projection_tile::prep_skips_segment(r0, ConvRows, conv_rows, m)) continue;
         }
         const unsigned h = kh + (block - 2U) * key_heads;
         const std::uint64_t base = (block == 0U ? static_cast<std::uint64_t>(kh)

@@ -9,8 +9,10 @@
 // router's launches differs, so routes, logits and state are the serial bytes.
 //
 // This header owns what makes that ordering safe and is host-testable:
-//   - admit(): the cases that keep the serial order (lever off, a step observer or route tap reads the router's
-//     output on the owner's stream, the router writes the shared expert's gate, persistent state, short blocks);
+//   - admit(): the cases that keep the serial order (lever off, a step observer that reads THIS router step or the
+//     route tap reads the router's output on the owner's stream, a live router -> later-step handoff record,
+//     persistent state, short blocks). An observer with a step predicate that does not name the router step (the
+//     MTP tap: it reads the tap step only) and an empty handoff slot are not dependencies;
 //   - Comb / independent(): the two steps' buffers as strided row families, and the proof that no byte one step
 //     writes is read or written by the other (the arena may give a later step a buffer an earlier one released,
 //     which the serial order allowed);
@@ -101,6 +103,23 @@ struct StepExtents {
 }
 
 enum class Decline : unsigned { none, off, observed, tap, gate, state, shape };
+inline constexpr std::size_t kDeclines = 7U;
+
+// Whether the block's step observer reads the output of step `i`: an observer without a step predicate reads every
+// step (step dumps); one with a predicate reads only the steps it names (the MTP tap observer names the tap step,
+// and the runtime already relies on that predicate to fold the steps it does not name).
+[[nodiscard]] constexpr bool step_observed(bool observer, bool has_predicate, bool predicate_names_step) noexcept {
+    return observer && (!has_predicate || predicate_names_step);
+}
+
+// A handoff slot (the router's shared-gate record, its validated-routes record) is only a place a router launch MAY
+// publish into; serial and verify-window contexts always carry one and tiled prefill contexts carry none. It is a
+// router -> later-step dependency only once something was published: a gate address, or validated route indices.
+// Duck-typed (ExecutionSharedGate::gate, ExecutionRouteValidation::indices) so this header stays host-only.
+template <typename Gate, typename Validation>
+[[nodiscard]] constexpr bool live_handoff(const Gate* gate, const Validation* validation) noexcept {
+    return (gate != nullptr && gate->gate != 0U) || (validation != nullptr && validation->indices != 0U);
+}
 
 [[nodiscard]] constexpr const char* name(Decline d) noexcept {
     switch (d) {
@@ -108,7 +127,7 @@ enum class Decline : unsigned { none, off, observed, tap, gate, state, shape };
     case Decline::off: return "off";
     case Decline::observed: return "step-observer";
     case Decline::tap: return "route-tap";
-    case Decline::gate: return "shared-gate";
+    case Decline::gate: return "handoff";
     case Decline::state: return "persistent-state";
     case Decline::shape: return "rows";
     }
@@ -117,9 +136,9 @@ enum class Decline : unsigned { none, off, observed, tap, gate, state, shape };
 
 struct RouterFacts {
     bool enabled = false;       // the lever
-    bool observed = false;      // a step observer reads step outputs on the owner's stream
+    bool observed = false;      // the step observer reads this router step's output on the owner's stream (step_observed)
     bool tap = false;           // the route tap copies the routes after the launch
-    bool shared_gate = false;   // the router may write the shared expert's gate (a router -> shared dependency)
+    bool handoff = false;       // a live shared-gate / validated-routes record (live_handoff): a router -> later-step dependency
     bool touches_state = false; // the step reads or writes persistent session state
     std::uint64_t rows = 0;     // rows of the full-row launch
 };
@@ -129,7 +148,7 @@ struct RouterFacts {
     if (!f.enabled) return Decline::off;
     if (f.observed) return Decline::observed;
     if (f.tap) return Decline::tap;
-    if (f.shared_gate) return Decline::gate;
+    if (f.handoff) return Decline::gate;
     if (f.touches_state) return Decline::state;
     if (f.rows < 16U || f.rows % 8U != 0U) return Decline::shape;
     return Decline::none;

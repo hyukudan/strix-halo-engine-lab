@@ -22,7 +22,7 @@
 #include "core/screened_head_plan.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 
 #include <hip/hip_runtime.h>
 

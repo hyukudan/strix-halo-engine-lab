@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_defaults.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace strix::qpf2k {
 

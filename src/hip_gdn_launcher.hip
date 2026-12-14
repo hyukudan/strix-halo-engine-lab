@@ -2178,51 +2178,8 @@ struct GdnInputConvTileSite : GdnInputTiled16Site {
 
     template <unsigned Cols, unsigned Threads>
     __device__ __forceinline__ void finish(const std::uint16_t* image, unsigned first, unsigned col0, unsigned count) const {
-        using namespace gdn_fp16_chunk;
-        static_assert(Cols == kD && projection_tile::rows % (Threads / 32U) == 0U);
-        constexpr unsigned span = projection_tile::rows / (Threads / 32U);
-        const unsigned tile_rows = projection_tile::size(count, first);
-        for (unsigned i = threadIdx.x; i < projection_tile::slots * Cols; i += Threads) {
-            const unsigned row = projection_tile::edge_row(tile_rows, i / Cols), col = i % Cols;
-            if (row < tile_rows)
-                edges[projection_tile::edge_index(count, first + row) * z_offset + col0 + col] = image[row * Cols + col];
-        }
-
-        const unsigned wave_first = threadIdx.x / 32U * span, lane = threadIdx.x % 32U;
-        const unsigned begin = max(wave_first, projection_tile::carry), end = min(wave_first + span, tile_rows);
-        if (begin >= end) return;
-        const unsigned head = col0 / kD;
-        const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
-        const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
-        const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
-        const auto row_base = (head_index * rows_p + first) * kD;
-        float w4[4][kGdnRowSpanKernel], x[3][4];
-#pragma unroll
-        for (unsigned p = 0; p < 4U; ++p) {
-            const unsigned col = p * 32U + lane;
-#pragma unroll
-            for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
-                w4[p][j] = load_small(weights, kind, static_cast<std::uint64_t>(col0 + col) * kGdnRowSpanKernel + j);
-#pragma unroll
-            for (unsigned j = 0; j < projection_tile::carry; ++j)
-                x[j][p] = bf16_to_float(image[(begin - projection_tile::carry + j) * Cols + col]);
-        }
-        for (unsigned row = begin; row < end; ++row) {
-            float v[4];
-#pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) {
-                const float now = bf16_to_float(image[row * Cols + p * 32U + lane]);
-                v[p] = conv_channel(x[0][p], x[1][p], x[2][p], now, w4[p]);
-                x[0][p] = x[1][p]; x[1][p] = x[2][p]; x[2][p] = now;
-            }
-            if (!is_v) normalize_qk(v, epsilon, is_q);
-            const auto o = row_base + row * kD + lane;
-#pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) {
-                if (is_v) scratch.v16[o + p * 32U] = float_to_bf16(v[p]);
-                else (is_q ? scratch.q16 : scratch.k16)[o + p * 32U] = static_cast<_Float16>(v[p]);
-            }
-        }
+        gdn_fp16_chunk::projection_conv_tile<Cols, Threads>(image, first, col0, count, scratch, edges, z_offset, weights, kind,
+            key_heads, epsilon);
     }
 };
 // qwen-gdn-fp16-chunk row epilogue: gdn_prefill_norm_rows_kernel's gated RMSNorm expression (and dense A8) for one row
@@ -5410,8 +5367,10 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.width = first.hidden; in16.outputs = first.conv_width + first.value_width;
             in16.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].input.address); in16.input_stride = si;
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
-            // The LDS-convolution form publishes per-tile edges of every row: it keeps whole calls only.
-            if (rows_t != count && gdn_fp16_chunk::projection_conv_requested()) return false;
+            // The LDS-convolution form publishes per-tile edges of every row, so it takes whole calls only (conv_tile_shape
+            // below). A call whose tiled prefix stops short of its count keeps the plain BF16-row form here, whose tail rows
+            // are copied in after the ladder; that form computes the same BF16 rows (and preparation the same conv values)
+            // as the incumbent ladder walk, so the request no longer sends the whole call back to the per-width launches.
             if (q8_rows::tiled::supports_prefill_operand(in16, rows_t, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;

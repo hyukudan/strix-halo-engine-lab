@@ -1,8 +1,9 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>

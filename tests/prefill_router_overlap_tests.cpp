@@ -130,13 +130,42 @@ swept:
         auto f = on; f.enabled = false; expect(ro::admit(f) == Decline::off, "the lever is off by default");
         f = on; f.observed = true; expect(ro::admit(f) == Decline::observed, "a step observer keeps the serial order");
         f = on; f.tap = true; expect(ro::admit(f) == Decline::tap, "the route tap keeps the serial order");
-        f = on; f.shared_gate = true; expect(ro::admit(f) == Decline::gate, "a router that writes the shared gate keeps the serial order");
+        f = on; f.handoff = true; expect(ro::admit(f) == Decline::gate, "a live router handoff keeps the serial order");
         f = on; f.touches_state = true; expect(ro::admit(f) == Decline::state, "persistent state keeps the serial order");
         f = on; f.rows = 8U; expect(ro::admit(f) == Decline::shape, "one tile keeps the serial order");
         f = on; f.rows = 20U; expect(ro::admit(f) == Decline::shape, "a partial tile keeps the serial order");
         f = on; f.rows = 16U; expect(ro::admit(f) == Decline::none, "two tiles are admitted");
     }
-    expect(std::string_view(ro::name(Decline::gate)) == "shared-gate" && std::string_view(ro::name(Decline::none)) == "none",
+    // The step observer: only a step it reads. The MTP tap observer of the default route carries a predicate that
+    // names the tap step alone, so a router step is not observed; a step dump (no predicate) reads every step.
+    static_assert(!ro::step_observed(false, false, false) && !ro::step_observed(false, true, true));
+    static_assert(ro::step_observed(true, false, false), "no predicate: every step is read");
+    static_assert(!ro::step_observed(true, true, false), "a predicate that does not name the step");
+    static_assert(ro::step_observed(true, true, true), "a predicate that names the step");
+    {
+        auto f = on; f.observed = ro::step_observed(true, true, false);
+        expect(ro::admit(f) == Decline::none, "the MTP tap observer does not decline a router step");
+        f.observed = ro::step_observed(true, false, false);
+        expect(ro::admit(f) == Decline::observed, "an observer of every step declines");
+    }
+    // Handoff slots: absent (tiled prefill rows) or attached but empty (a fresh serial record) is not a dependency;
+    // a published gate or validated-routes record is.
+    {
+        struct Gate { std::uintptr_t hidden = 0, gate = 0; const void* stream = nullptr; std::uint32_t route_step = 0; };
+        struct Validation { std::uintptr_t indices = 0, weights = 0; const void* stream = nullptr; std::uint32_t layer = 0; };
+        const Gate empty_gate{}, live_gate{0x1000U, 0x2000U, nullptr, 3U};
+        const Validation empty_validation{}, live_validation{0x3000U, 0x4000U, nullptr, 7U};
+        expect(!ro::live_handoff<Gate, Validation>(nullptr, nullptr), "no slots: no handoff");
+        expect(!ro::live_handoff(&empty_gate, &empty_validation), "empty slots: no handoff");
+        expect(ro::live_handoff(&live_gate, &empty_validation), "a published gate is a handoff");
+        expect(ro::live_handoff(&empty_gate, &live_validation), "validated routes are a handoff");
+        expect(ro::live_handoff<Gate, Validation>(nullptr, &live_validation) && ro::live_handoff<Gate, Validation>(&live_gate, nullptr),
+            "either slot alone");
+        auto f = on; f.handoff = ro::live_handoff(&empty_gate, &empty_validation);
+        expect(ro::admit(f) == Decline::none, "attached empty slots are admitted");
+    }
+    static_assert(ro::kDeclines == static_cast<std::size_t>(Decline::shape) + 1U);
+    expect(std::string_view(ro::name(Decline::gate)) == "handoff" && std::string_view(ro::name(Decline::none)) == "none",
         "declines are named");
     expect(std::string_view(ro::kEnvironment) == "STRIX_QPF2K_ROUTER_OVERLAP", "the lever's key");
 

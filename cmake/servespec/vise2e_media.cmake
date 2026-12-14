@@ -19,7 +19,8 @@ if(TARGET vision-api-media)
 endif()
 
 strix_servespec_host_test(NAME pair-embed-frame
-    SOURCES tests/pair_embed_frame_tests.cpp src/session/embed_rows.cpp)
+    SOURCES tests/pair_embed_frame_tests.cpp
+    LIBS strix_test_embed_rows)
 if(TARGET pair-embed-frame)
     set_tests_properties(pair-embed-frame PROPERTIES LABELS "cpu;session")
 endif()
