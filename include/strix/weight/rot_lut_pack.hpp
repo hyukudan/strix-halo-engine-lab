@@ -47,6 +47,8 @@
 namespace strix::weight::rot_lut {
 
 inline constexpr unsigned kPairBits = 325U;  // the width word of a rot-lut325 entry (3.25 bit per weight)
+// Whether a width word names an H64 pair format (strix/core/rot_lut_pair.hpp).
+[[nodiscard]] constexpr bool pair_width(unsigned bits) noexcept { return bits == kPairBits; }
 [[nodiscard]] constexpr FormatId storage_of(unsigned bits) noexcept {
     return bits == 4U ? kRotLut4G32WeightStorage : bits == 6U ? kRotLut6G32WeightStorage
          : bits == kPairBits ? kRotLut325WeightStorage : FormatId{{}, 0};

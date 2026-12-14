@@ -27,8 +27,11 @@
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
-//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one plain line per expert
-//   matrix, TENSOR 325 routed-expert, no INPUT and no options; such lines code side by side under --jobs); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
+//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one line per expert
+//   matrix; without INPUT it is the plain fixed-table coder and such lines code side by side under --jobs, with INPUT
+//   and optionally cone= it is the calibrated pair coder of strix/weight/host_rot_lut_pair_calib.hpp: block feedback,
+//   scale refit and --sweeps descent sweeps under the input's moments, never above the plain coder's output error;
+//   iso-var does not apply); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
 //   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head),
 //   within the coder's bounds.
@@ -242,15 +245,13 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         line.tensor = f[0];
         if (f[1] != "4" && f[1] != "6" && f[1] != "325") bad("BITS must be 4, 6 or 325 (rot-lut325, 3.25 bit per weight)");
         line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : rl::kPairBits;
-        // The 3.25-bit coder is a fixed-table function of the matrix: it reads no statistics and takes no options.
-        if (line.bits == rl::kPairBits && f.size() > 3U && !(f.size() == 4U && f[3] == "-"))
-            bad("a 325 line is plain: TENSOR 325 ROLE");
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
             constexpr std::string_view iso = "iso-var=", cone = "cone=";
             if (f[i].starts_with(iso)) {
                 if (line.iso_var) bad("iso-var given twice");
+                if (rl::pair_width(line.bits)) bad("iso-var corrects row scales: a pair line has none");
                 line.iso_var = number("iso-var", f[i].substr(iso.size()), 0.0, 1.0);
             } else if (f[i].starts_with(cone)) {
                 if (!line.cone.empty()) bad("cone given twice");
@@ -409,6 +410,9 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     return 0;
 }
 
+// The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks).
+std::string factor_key(const PlanLine& line) { return (rl::pair_width(line.bits) ? "pair:" : "g32:") + line.input; }
+
 struct Statistics {
     wei::calib::MomentSet set;
     wei::Digest256 digest{};
@@ -499,7 +503,8 @@ int build(const Args& a, const Job& job) {
         std::vector<float> w;
         Coded out;
         if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
-        if (line.bits == rl::kPairBits) {
+        const bool pair = rl::pair_width(line.bits);
+        if (pair && !statistics) {
             const auto pair_started = Clock::now();
             if (a.cuda) {
                 // Bitwise the CPU coder's payload (rot_lut_pack_cuda.hpp); the rows stream through the device.
@@ -522,6 +527,11 @@ int build(const Args& a, const Job& job) {
         wei::Digest256& calibration = out.calibration;
         bool& factor_reused = out.factor_reused;
         double& tau = out.tau;
+        // A pair entry reads its moments in the H64 basis of its format, the others in the H256 one.
+        const auto make_factor = [&](std::vector<double> moments, double damp) {
+            return pair ? rl::build::make_pair_factor(std::move(moments), source.columns, damp, recipe.threads)
+                        : rl::build::make_factor(std::move(moments), source.columns, damp, recipe.threads);
+        };
         if (statistics) {
             const auto full = [&](const std::string& name) {
                 const auto* input = statistics->set.find(name);
@@ -539,35 +549,31 @@ int build(const Args& a, const Job& job) {
                 tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
                 auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
                                                        source.columns, tau, recipe.damp);
-                factor = std::make_shared<const rl::calib::Factor>(
-                    rl::build::make_factor(std::move(moments), source.columns, 0.0, recipe.threads));
+                factor = std::make_shared<const rl::calib::Factor>(make_factor(std::move(moments), 0.0));
                 const rl::build::Cone cone{line.cone, tau};
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
             } else {
                 wei::calib::require_rows(*input, "calibration");
                 if (cache) {
-                    const auto slot = cache->inputs.find(line.input);
+                    const auto slot = cache->inputs.find(factor_key(line));
                     if (slot != cache->inputs.end()) {
                         if (slot->second.factor) {
                             factor = slot->second.factor;
                             factor_reused = true;
                         } else {
-                            factor = std::make_shared<const rl::calib::Factor>(
-                                rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
+                            factor = std::make_shared<const rl::calib::Factor>(make_factor(input->h, recipe.damp));
                             slot->second.factor = factor;
                         }
                         if (--slot->second.uses == 0U) cache->inputs.erase(slot);
                     }
                 }
-                if (!factor) {
-                    factor = std::make_shared<const rl::calib::Factor>(
-                        rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
-                }
+                if (!factor) factor = std::make_shared<const rl::calib::Factor>(make_factor(input->h, recipe.damp));
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
             }
         }
         const auto code_started = Clock::now();
-        out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        if (pair) out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
+        else out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
         out.seconds = seconds_since(code_started);
         return out;
     };
@@ -591,6 +597,8 @@ int build(const Args& a, const Job& job) {
         if (coded.calibrated)
             std::printf(",\"damp\":%g,\"factor_identity_error\":%.3e,\"factor_reused\":%s,\"relative_output_error\":%.6e",
                         recipe.damp, coded.factor_identity_error, factor_reused ? "true" : "false", coded.relative_output_error);
+        if (coded.calibrated && std::isfinite(coded.plain_output_error))
+            std::printf(",\"plain_relative_output_error\":%.6e", coded.plain_output_error);
         if (!line.cone.empty()) std::printf(",\"cone\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(), tau);
         if (recipe.iso_var) std::printf(",\"iso_var_alpha\":%g,\"iso_var_mean_factor\":%.6f", *recipe.iso_var, coded.iso_var_mean_factor);
         std::printf("}\n");
@@ -620,7 +628,7 @@ int build(const Args& a, const Job& job) {
             if (a.factor_cache) {
                 for (const auto& line : plan)
                     if (!line.done && !line.input.empty() && line.cone.empty() && statistics.set.find(line.input))
-                        ++cache.inputs[line.input].uses;
+                        ++cache.inputs[factor_key(line)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
             for (auto& line : plan)

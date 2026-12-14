@@ -3371,6 +3371,14 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-pack-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-pack-host-tests COMMAND strix-rot-lut-pack-host-tests)
     set_tests_properties(strix-rot-lut-pack-host-tests PROPERTIES LABELS "cpu")
+    # Calibrated coding of the H64 pair formats: lower output error than the plain entry under correlated inputs.
+    add_executable(strix-rot-lut-pair-calib-host-tests tests/rot_lut_pair_calib_host_tests.cpp)
+    target_include_directories(strix-rot-lut-pair-calib-host-tests PRIVATE src include)
+    target_link_libraries(strix-rot-lut-pair-calib-host-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-rot-lut-pair-calib-host-tests)
+    target_compile_options(strix-rot-lut-pair-calib-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-pair-calib-host-tests COMMAND strix-rot-lut-pair-calib-host-tests)
+    set_tests_properties(strix-rot-lut-pair-calib-host-tests PROPERTIES LABELS "cpu")
     # rot-lut pack binding: tier admission, entry-to-matrix plan (banks, routed groups, refusals), receipt, the
     # manifest plan of a GGUF family (Qwen sites) on a pack written here, and the switch spellings.
     add_executable(strix-rot-lut-binding-host-tests tests/rot_lut_binding_host_tests.cpp)
