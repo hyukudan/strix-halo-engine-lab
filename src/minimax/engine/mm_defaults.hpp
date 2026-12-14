@@ -227,6 +227,12 @@ struct SessionConfig {
     std::uint64_t ram_bytes = 0, disk_bytes = 0, max_parked = 8;
     std::string directory, reason, disk_reason, route;
 };
+// Cohort state is per-rank and shares the session RAM control. The caller
+// binds these producer fields to the verified loader snapshot and executable.
+std::map<std::string, std::string> cohort_cache_fields(const Cli&, const Lookup&, std::string pack_digest,
+                                                       std::uint64_t route, std::uint64_t alignment, std::uint32_t step_rows);
+std::uint64_t cohort_state_budget(const Lookup&, std::uint64_t cli_budget, std::uint64_t available = UINT64_MAX);
+
 // Resolve the startup vote without measuring resources or touching storage.
 // Runtime callers must set Cli::transport from the negotiated device exchange.
 SessionConfig session_policy(const Cli&, const Lookup&, bool explicit_cli = false);

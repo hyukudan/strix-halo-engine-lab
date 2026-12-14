@@ -1537,20 +1537,16 @@ struct Engine::Impl {
 
     // Prompt-state hand-off blob (engine.hpp export_rows / import_rows): per layer K, V, index key rows.
     void state_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, std::uint8_t* host, bool to_host, unsigned l0 = 0,
-                    unsigned l1 = kLayers) {
+                    unsigned l1 = kLayers, std::uint64_t captured = 0) {
         no_task("state rows");
         if (slot >= opt.slots || pos0 > opt.capacity || n > opt.capacity - pos0 || l1 > kLayers) throw std::invalid_argument("state rows: bad slot / range");
         const hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
-        for (unsigned L = l0; L < l1; ++L) {
-            auto* bytes_host = host + static_cast<std::size_t>(L - l0) * n * kv::layer_row_bytes;
-            for (unsigned plane = 0; plane < cache.size(); ++plane) {
-                auto* dev = cache_rows(plane, slot, L, pos0);
-                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], pos0, pos0 + n);
-                if (to_host) hip_ok(hipMemcpy(bytes_host, dev, bytes, kind), "export rows");
-                else hip_ok(hipMemcpy(dev, bytes_host, bytes, kind), "import rows");
-                bytes_host += bytes;
-            }
-        }
+        pair::state::for_each_dense_plane(kv::pieces, l0, l1, captured ? captured : n, n,
+            [&](unsigned layer, unsigned plane, std::size_t offset, std::size_t bytes) {
+                auto* dev = cache_rows(plane, slot, layer, pos0);
+                if (to_host) hip_ok(hipMemcpy(host + offset, dev, bytes, kind), "export rows");
+                else hip_ok(hipMemcpy(dev, host + offset, bytes, kind), "import rows");
+            });
     }
 
     void set_taps(bool on) {

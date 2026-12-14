@@ -2,6 +2,7 @@
 // (wave4 next1113, Tarea 1) and checks the planner's owner, relay, prefix and recompute rules and the shared resolver.
 #include "strix/glm/pair_state.hpp"
 #include "strix/minimax/pair_state.hpp"
+#include "strix/pair/replicated_state.hpp"
 #include "strix/pair/state_decls.hpp"
 #include "strix/pair/state_relay.hpp"
 
@@ -33,6 +34,83 @@ st::Plan full(const st::Family& f, std::uint64_t rows, bool once, std::vector<st
     o.shared_once = once;
     o.stage_first = std::move(stages);
     return st::plan(f, rows, o, st::Links{});
+}
+
+void paired_retention() {
+    std::array<std::uint8_t, 32> a{1}, b{2};
+    const auto agree = [&](std::uint64_t limit) {
+        strix::pair::StateRetention follower;
+        const auto lead = strix::pair::agree_state_retention(0, a, 5ULL << 30U, [&](auto send, auto recv) {
+            follower = strix::pair::agree_state_retention(1, b, limit, [&](auto theirs, auto mine) {
+                std::copy(send.begin(), send.end(), mine.begin());
+                std::copy(theirs.begin(), theirs.end(), recv.begin());
+            });
+        });
+        CHECK(lead.producers == follower.producers && lead.budget == follower.budget);
+        CHECK(std::equal(a.begin(), a.end(), lead.producers.begin()));
+        CHECK(std::equal(b.begin(), b.end(), lead.producers.begin() + 32));
+        return lead;
+    };
+    const auto first = agree(4ULL << 30U);
+    CHECK(first.budget == (4ULL << 30U));
+    CHECK(agree(UINT64_MAX).budget == (5ULL << 30U));
+    const auto disabled = agree(0);
+    CHECK(!disabled.budget && disabled.producers == first.producers);
+    ++b.back();
+    CHECK(agree(0).producers != first.producers);
+    --b.back();
+    ++a.front();
+    CHECK(agree(0).producers != first.producers);
+    bool refused = false;
+    try {
+        (void)strix::pair::agree_state_retention(0, a, 1, [](auto send, auto recv) {
+            std::copy(send.begin(), send.end(), recv.begin());
+        });
+    } catch (const std::runtime_error&) { refused = true; }
+    CHECK(refused);
+}
+
+void dense_prefix_planes() {
+    // Unequal plane widths and nonzero layer origin expose both stride errors.
+    constexpr auto& pieces = dc::minimax_pieces;
+    constexpr std::size_t captured = 7, height = 60, width = 1280;
+    std::vector<unsigned char> image(height * captured * width);
+    for (std::size_t i = 0; i < image.size(); ++i) image[i] = static_cast<unsigned char>(i % 251U);
+    for (std::size_t rows : {0U, 1U, 3U, 7U}) {
+        std::size_t copied = 0, calls = 0;
+        st::for_each_dense_plane(pieces, 0, height, captured, rows,
+            [&](auto layer, auto plane, std::size_t offset, std::size_t bytes) {
+                const auto ref = (layer * width + plane * 512U) * captured;
+                CHECK(offset == ref);
+                CHECK(bytes == (plane == 2 ? 256U : 512U) * rows);
+                CHECK(offset + bytes <= image.size());
+                CHECK(std::memcmp(image.data() + offset, image.data() + ref, bytes) == 0);
+                copied += bytes;
+                ++calls;
+            });
+        CHECK(copied == rows * width * height);
+        CHECK(calls == (rows ? 180U : 0U));
+    }
+    unsigned calls = 0;
+    st::for_each_dense_plane(pieces, 11, 13, 8192, 4096,
+        [&](auto layer, auto plane, auto offset, auto bytes) {
+            CHECK(layer == 11U + calls / 3U && plane == calls % 3U);
+            CHECK(offset == ((layer - 11U) * width + plane * 512U) * 8192U);
+            CHECK(bytes == pieces[plane].bytes * 4096U);
+            ++calls;
+        });
+    CHECK(calls == 6);
+    auto bad = pieces;
+    bad.back().row_div = 2;
+    const auto invalid = [&](const auto& decl, std::uint64_t stored, std::uint64_t n) {
+        try {
+            st::for_each_dense_plane(decl, 0, 60, stored, n, [&](auto...) { ++calls; });
+        } catch (const std::invalid_argument&) { return true; }
+          catch (const std::overflow_error&) { return true; }
+        return false;
+    };
+    CHECK(invalid(pieces, 7, 8) && invalid(bad, 7, 3) && invalid(pieces, UINT64_MAX, 1));
+    CHECK(calls == 6);
 }
 
 void minimax_tables() {
@@ -296,6 +374,8 @@ void relay() {
 }  // namespace
 
 int main() {
+    paired_retention();
+    dense_prefix_planes();
     minimax_tables();
     glm_tables();
     ds41_tables();

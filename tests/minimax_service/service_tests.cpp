@@ -8,6 +8,13 @@
 using namespace session_fixture;
 namespace ms = strix::minimax::serve;
 namespace {
+void sampling_setting(const char* key, const char* value) {
+#ifdef _WIN32
+    CHECK(_putenv_s(key, value) == 0);
+#else
+    CHECK((*value ? setenv(key, value, 1) : unsetenv(key)) == 0);
+#endif
+}
 struct Counts {unsigned loaded=0,destroyed=0,runtime=0,followed=0,closed=0,failed=0;};
 struct Assets final : ms::ServiceAssets {
     Counts& counts;
@@ -132,7 +139,9 @@ int main(int argc,char** argv) {
         const std::string root = argv[1];
         Counts c;bool setup_fail=false,follow_fail=false,owner_fail=false,invalid_assets=false;
         sv::ServiceFactories factories;
+        strix::TokenSamplerOptions admitted;
         ms::install_session_service(factories,[&](const ms::ServePreparation& p)->std::unique_ptr<ms::ServiceAssets>{
+            admitted = p.sampler_options;
             if(setup_fail)throw std::runtime_error("setup failed");
             auto a=std::make_unique<Assets>(c,p,follow_fail,owner_fail);
             if(invalid_assets)a->tokenizer={};
@@ -173,6 +182,16 @@ int main(int argc,char** argv) {
             auto a=base(root);a.insert(a.end(),bad.begin(),bad.end());CHECK(invoke(a,factories).code==2);
         }
         CHECK(c.loaded==0);
+        CHECK(factories.find("minimax")->sampling_default == strix::SampledAcceptance::coupled);
+        sampling_setting("STRIX_MTP_SAMPLED_ACCEPT", "rejection");
+        const auto incompatible = invoke(base(root), factories);
+        CHECK(incompatible.code == 2 && incompatible.error.find("STRIX_MTP_SAMPLED_ACCEPT") != std::string::npos);
+        sampling_setting("STRIX_MTP_SAMPLED_ACCEPT", "");
+        sampling_setting("STRIX_MTP_SAMPLED_FORCE_REJECT", "rotate");
+        const auto unsupported = invoke(base(root), factories);
+        CHECK(unsupported.code == 2 && unsupported.error.find("STRIX_MTP_SAMPLED_FORCE_REJECT") != std::string::npos);
+        sampling_setting("STRIX_MTP_SAMPLED_FORCE_REJECT", "");
+        CHECK(c.loaded == 0);
         const auto working_dir=std::filesystem::current_path();
         const auto fixture=working_dir/"service-model";
         std::filesystem::create_directories(fixture);
@@ -219,7 +238,11 @@ int main(int argc,char** argv) {
             } catch(...) {owner.shutdown();t.join();throw;}
             owner.shutdown();t.join();if(failure)std::rethrow_exception(failure);
         };
+        sampling_setting("STRIX_MTP_SAMPLED_ARGMAX_BELOW", "0.125");
         const auto leader_result = invoke(with(base(root),{"--port","0","--model-id","family-id","--admin"}),factories,shell);
+        sampling_setting("STRIX_MTP_SAMPLED_ARGMAX_BELOW", "");
+        CHECK(admitted.acceptance == strix::SampledAcceptance::coupled && admitted.request_identity == 1U &&
+              admitted.argmax_draft_below == 0.125F && admitted.force_reject_row == strix::TokenSamplerOptions::forced_rejection_off);
         if (leader_result.code != 0) throw std::runtime_error("MiniMax leader service: " + leader_result.error);
         CHECK(c.loaded==1 && c.destroyed==1 && c.runtime==1);
         auto follower=base(root);follower.back()="1";

@@ -1751,6 +1751,11 @@ public:
         if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
         else return CohortBackend::load_lane_state(file);
     }
+    [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override {
+        if constexpr (requires(const Decoder& d) { { d.slot_prefill_rows(state) } -> std::same_as<std::uint64_t>; })
+            return std::as_const(*decoder_).slot_prefill_rows(state);
+        else return CohortBackend::lane_prefill_rows(state);
+    }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override {
         if constexpr (requires(const Decoder& d) { { d.restore_alignment() } -> std::convertible_to<std::uint64_t>; })
             return decoder_->restore_alignment();

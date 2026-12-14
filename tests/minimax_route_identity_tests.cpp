@@ -14,6 +14,8 @@
 #include "strix/session/prefill_session.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/launch_bounds.hpp"
+#include <numeric>
 
 #include <array>
 #include <filesystem>
@@ -92,13 +94,17 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/co_forward_policy.hpp",
     "include/strix/serve/decode_route.hpp",
     "include/strix/pair/control_channel.hpp",
+    "include/strix/pair/prefill_group.hpp",
     "include/strix/pair/replicated_state.hpp",
+    "include/strix/pair/state_owners.hpp",
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/forward_graphs.hpp",
     "include/strix/serve/logit_transform_selection.hpp",
     "include/strix/serve/thinking_budget.hpp",
     "include/strix/token_penalties.hpp",
+    "include/strix/msvc_math_builtins.hpp",
     "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/pair_sampling.hpp",
     "include/strix/serve/prefill_group.hpp",
     "include/strix/serve/proposal_depth.hpp",
     "include/strix/serve/tail_round_depth.hpp",
@@ -199,6 +205,52 @@ void compare_tuple(std::string_view id, const Tuple& alone, const Tuple& togethe
             "UNCOVERED route tuple difference");
 }
 struct Row { std::uint32_t slot; std::uint64_t pos; };
+void tight_moe_grids() {
+    namespace mc = strix::moe_core;
+    require(route::moe_grid_mode(nullptr) == 1U && route::moe_grid_mode("1") == 1U &&
+            route::moe_grid_mode("0") == 0U && route::moe_grid_mode("2") == 2U, "grid selector");
+    for (unsigned n = 1; n <= 8U; ++n) {
+        const auto old = mc::decode_grid_rows(n, 4, 32, true, false);
+        const auto skip = mc::decode_grid_rows(n, 4, 32, true, true);
+        require(old.slots == skip.slots && skip.standalone_gate_up == 4U * n, "standalone slot cut");
+        compare_tuple("decode-moe-standalone-grid", {old.standalone_gate_up,old.slots,0,0},
+                      {skip.standalone_gate_up,skip.slots,0,0});
+    }
+    using Planner = mc::GroupedQueueGrids<128, 5, 24, 48>;
+    Planner planner;
+    // Replay the incumbent single-chunk envelope from the actual route policies.
+    const auto adaptive = [](unsigned rows, unsigned, unsigned) {
+        Planner::Grids grid{};
+        for (unsigned n = 1; n <= rows; ++n) {
+            const auto fit = route::mtfit(n);
+            if (!fit.remainder) continue;
+            const auto c = fit.tail_class;
+            for (unsigned bits : {3U,4U,5U,6U,8U}) {
+                grid[c] = std::max(grid[c], 129U * 24U * route::gemm_splits(6144,1536,bits,n));
+                grid[c+8U] = std::max(grid[c+8U], 129U * 48U * route::gemm_splits(1536,6144,bits,n));
+            }
+        }
+        grid[7] += 24U * (5U * rows / 113U);
+        grid[15] += 48U * (5U * rows / 113U);
+        return grid;
+    };
+    constexpr unsigned rows = 4096;
+    const auto plan = [&](auto order, bool trim) { return planner.plan(rows, 1, 1, order, trim, adaptive); };
+    const auto old = plan(mc::kGroupedSingleChainContract, false);
+    const auto tight = plan(mc::kGroupedSingleChainContract, true);
+    require(plan(mc::kGroupedAdaptiveContract, true) == old && plan(mc::kGroupedSingleChainContract, true) == tight,
+            "a load-time decline or rebind at the same shape must rebuild the grids");
+    const auto totals = [](const Planner::Grids& g) -> Tuple {
+        return {std::accumulate(g.begin(), g.begin()+8, 0U), std::accumulate(g.begin()+8, g.end(), 0U), 0U, 0U};
+    };
+    require(totals(old) == Tuple{103416,76800,0,0} && totals(tight) == Tuple{26016,52032,0,0}, "T4096 grids");
+    compare_tuple("prefill-moe-single-chain-grid", totals(old), totals(tight));
+    for (unsigned n = 1U; n <= (1U << 20U); ++n) {
+        const auto fit = route::mtfit(n);
+        require(113U * (fit.main + unsigned(fit.remainder && fit.tail_class == 7U)) <= n &&
+                (!fit.remainder || 16U * fit.tail_class < fit.remainder), "queue class lower bound");
+    }
+}
 void decode_moe_selectors() {
     for (unsigned n : {7U, 8U})
         for (unsigned u : {24U, 25U, 26U, 32U})
@@ -775,6 +827,7 @@ int main(int argc, char** argv) {
         }
         require(resolve_core_version(0, "3") == 3 && resolve_core_version(31, "3") == 31,
                 "FP32 env rollback and explicit override");
+        tight_moe_grids();
         decode_and_verify();
         prefill_cuts();
         config_receipts();

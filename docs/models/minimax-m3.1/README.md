@@ -97,6 +97,43 @@ stderr. Unset or any value other than `1` leaves timed host-wait reporting off; 
 The prefill exchange counter formerly named `exposed_wait` is now `reuse_dependencies`: it counts
 buffer-reuse event edges, not elapsed time.
 
+### Launch bounds and serving state
+
+`STRIX_MMX_MOE_TIGHT_GRID=1` remains the default. Set it to `0` for the
+full decode grid. The experimental value `2` also skips the final standalone
+gate/up slot when its shared contribution is complete. It bounds EXL3
+prefill queues only when the admitted gate, up and down projections each
+use one K chain. Adaptive order, the combined decode pipeline and down
+launches keep their previous bounds. A single-slot engine omits the
+multi-slot workspace while retaining scratch for long prompts.
+
+The cohort reuses whole prefill chunks and leaves at least one prompt token
+to process. Grouped prompts record a separate prefill frontier for each
+slot. A matching reply cannot extend that frontier. Both ranks check the
+original prompt's precision regime. The v2 state identity includes both
+producers, loaded weights, executable, tokenizer, numerical policy and
+layout. Older images require a cold prefill. Use matching builds on both
+ranks and set `STRIX_MM_SERVE_PREFIX=0` to disable reuse.
+
+The default snapshot limit is 4 GiB per rank. `STRIX_SESSION_RAM_BYTES`
+sets the requested byte limit, with zero disabling host snapshots. When
+both it and the session CLI budget are set, the smaller limit applies.
+Each rank caps retention at one quarter
+of available host memory and half the memory above the host floor. The
+pair takes the smaller limit. Named turns reserve their actual row
+payload plus metadata before capture.
+
+Both serving routes use coupled sampling when the pair agrees to sample.
+The private lead admits temperature, top-p, top-k, minimum probability and
+a seed under this agreement. Named sessions remain greedy. Startup refuses explicit rejection
+sampling and forced rejection. A sampled draft window publishes only the
+rows committed by the verifier. Both ranks finish that decision before
+the next forward reuses the tap buffer.
+
+Host tests cover launch geometry, cache admission, paired replay and
+seeded token equality on synthetic rows. Native logits, KV and drafter
+state comparisons and workload timings remain pending.
+
 <a id="how-fast"></a>
 
 ## Measured results

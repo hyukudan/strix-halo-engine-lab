@@ -121,9 +121,11 @@ public:
     bool lane_state_supported() const override { return true; }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
         check(window_.empty(), "lane capture with an open window");
-        check(rows == ctx_.at(lane).size(), "lane capture rows == the lane's committed rows");
+        check(rows == ctx_.at(lane).size() || (alignment > 1U && rows < ctx_[lane].size()),
+              "capture covers committed rows or a certified positional prefix");
         ++captures[static_cast<std::uint32_t>(purpose)];
-        auto copy = std::make_shared<const Rows>(ctx_[lane]);
+        auto copy = std::make_shared<const Rows>(ctx_[lane].begin(),
+                                                  ctx_[lane].begin() + static_cast<std::ptrdiff_t>(rows));
         return {copy, copy->size() * sizeof(std::uint32_t)};
     }
     bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
@@ -137,6 +139,9 @@ public:
         return true;
     }
     bool decode_rows_reusable() const override { return reusable; }
+    std::uint64_t alignment = 1U, prefilled = 0U;
+    std::uint64_t lane_restore_alignment() const override { return alignment; }
+    std::uint64_t lane_prefill_rows(const session::RankState&) const override { return prefilled; }
     // lane state files: the rows as little-endian words in the shared file body
     bool lane_state_files() const override { return true; }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
@@ -202,6 +207,70 @@ CohortConfig config(CohortLaneHome* home) {
     cfg.context_draft = false;
     cfg.lane_home = home;
     return cfg;
+}
+
+void test_positional_prefix() {
+    CohortPrefillPrefix prefix;
+    Rows tokens(8193U, 17U);
+    prefix.reset(8192U, 3U);
+    prefix.capture(tokens, 4096U);
+    for (unsigned n : {1U, 4095U, 4096U, 4097U, 8192U, 8193U}) {
+        const auto prompt = std::span(tokens).first(n);
+        check(prefix.match(prompt, 4096U, 3U, false) == (n - 1U) / 4096U * 4096U, "leave a prompt anchor");
+    }
+    check(!prefix.match(tokens, 4096U, 4U, false) && !prefix.match(tokens, 4096U, 3U, true) &&
+          !prefix.match(tokens, 0U, 3U, false), "different regime, required taps and disabled reuse all miss");
+    tokens[5120] = 4U;
+    check(prefix.match(tokens, 4096U, 3U, false) == 4096U, "divergent suffix cuts at the last complete chunk");
+    prefix.reset(4095U, 3U);
+    check(!prefix.match(tokens, 4096U, 3U, false), "new occupant invalidates resident ids");
+    prefix.capture(tokens, 4096U);
+    check(!prefix.match(tokens, 4096U, 3U, false), "decode cannot finish an aligned prefill chunk");
+}
+
+void test_fixed_prefill_budget() {
+    const auto p = prompt_of(11U, 3U);
+    // Eight aligned rows, four bytes of state and four of token index per row.
+    for (const auto budget : {63U, 64U}) {
+        LaneBackend be(1);
+        be.alignment = 8U;
+        auto ret = retention(false);
+        ret.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+        ret.policy.max_bytes = budget;
+        CohortLaneStore home(be, ret);
+        auto first = request(1U, p, 2U);
+        check(home.admit(0U, first) == 0U, "fresh positional lane");
+        be.prefill(0U, p, true);
+        home.prompt_read(0U, first, std::span(p).first(7U));
+        check(be.captures.empty(), "no host export below the restore alignment");
+        home.prompt_read(0U, first, p);
+        home.retire(0U, first, p, true);
+        be.release(0U);
+        check(be.captures.empty() == (budget < 64U), "oversize prompt refused before exporting any state");
+        check(home.stats().bytes == (budget == 64U ? 64U : 0U), "charge only the aligned prefix and its ids");
+        check(home.admit(0U, request(2U, p, 2U)) == (budget == 64U ? 8U : 0U), "aligned prefix replay");
+    }
+    // A turn with a very large declared capacity and a small actual payload.
+    // Even a full token match may include rows written by decode.
+    LaneBackend be(1);
+    be.alignment = 4U;
+    be.prefilled = 7U;
+    auto ret = retention(true);
+    ret.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+    CohortLaneStore home(be, ret);
+    auto turn = std::make_shared<CohortTurn>();
+    turn->metadata = {"bounded", "chat", "one-node", ""};
+    turn->max_state_bytes = 1ULL << 32U;
+    auto first = request(1U, Rows(p.begin(), p.begin() + 7), 2U);
+    first.turn = turn;
+    check(!home.admit(0U, first), "first named request is cold");
+    be.prefill(0U, std::span(p).first(8U), true);
+    home.retire(0U, first, std::span(p).first(8U), true);
+    be.release(0U);
+    check(home.stats().turn_admitted == 1U, "named turn charged for occupied rows");
+    auto next = request(2U, p, 2U);
+    next.turn = turn;
+    check(home.admit(0U, next) == 4U, "matching decoded tail cannot hide an earlier legal prefill");
 }
 
 void test_prompt_leaf_replay() {
@@ -286,7 +355,6 @@ void test_prompt_leaf_replay() {
               (result.id == other.id ? expected.ids.front() : cold.ids.front()),
               "whole: independent rows over slot turnover");
 }
-
 void test_no_home_is_round_one() {
     LaneBackend be(2);
     CohortDecoder dec(be, config(nullptr));
@@ -704,6 +772,8 @@ void test_session_cli() {
 
 int main() {
     try {
+        test_positional_prefix();
+        test_fixed_prefill_budget();
         test_prompt_leaf_replay();
         test_no_home_is_round_one();
         test_prompt_checkpoint(false);

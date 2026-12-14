@@ -21,6 +21,7 @@
 #include "moe_core/device_plan.hpp"
 #include "moe_core/pair_gather.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/launch_bounds.hpp"
 #include "core/linear_plan.hpp"  // fixed_linear_contract: rows-free dense K chain (invariant order)
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
@@ -1721,10 +1722,7 @@ void launch_dq_class(const Queue& q, unsigned cls, unsigned grid, hipStream_t st
 // gx x matrices x the largest split count of a group size whose remainder falls in class c.
 // Group-wide plan (classes > 1, `segs` chunks): a group (expert, class k) holds at most segs x (the class's largest
 // chunk count) rows and runs with the class's splits; class 0 and the shared expert keep the bound above.
-std::array<unsigned, 16> class_grids(unsigned T, unsigned classes = 1, unsigned segs = 1) {
-    static unsigned cached_t = 0, cached_classes = 0, cached_segs = 0;
-    static std::array<unsigned, 16> cached{};
-    if (cached_t == T && cached_classes == classes && cached_segs == segs) return cached;
+std::array<unsigned, 16> adaptive_class_grids(unsigned T, unsigned classes, unsigned segs) {
     std::array<unsigned, 16> g{};
     const unsigned tiles = std::max(1U, 5U * T / 113U);
     if (classes == 1) {
@@ -1760,11 +1758,21 @@ std::array<unsigned, 16> class_grids(unsigned T, unsigned classes = 1, unsigned 
         }
     }
     for (auto& v : g) v = std::max(v, 1U);
-    cached = g;
-    cached_t = T;
-    cached_classes = classes;
-    cached_segs = segs;
-    return cached;
+    return g;
+}
+
+// Bind the launch and the device planner to the same admitted order. A load
+// can decline invariant order even when the requested setting is unchanged.
+std::array<unsigned, 16> class_grids(DevOut& out, unsigned rows, unsigned classes = 1, unsigned segments = 1) {
+    static thread_local ::strix::moe_core::GroupedQueueGrids<kExperts, kTopE + 1U, 2U * (kInter / 128U),
+                                                             kHidden / 128U> cache;
+    const auto& order = prefill_moe_order();
+    out.bound_gu = order.gate.splits;
+    out.bound_dn = order.down.splits;
+    const auto mode = route::moe_grid_mode(::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID"));
+    const auto grids = cache.plan(rows, classes, segments, order, mode == 2U && !out.i4, adaptive_class_grids);
+    std::copy(grids.begin(), grids.end(), out.grid);
+    return grids;
 }
 
 #if STRIX_MMX_IU4_LIB
@@ -1843,10 +1851,7 @@ void enqueue_device_moe(const PrefillMoeDeviceView& v, void* workspace, std::siz
     a.out.at = reinterpret_cast<_Float16*>(ws + l.at);
     a.out.part = reinterpret_cast<float*>(ws + l.part);
     a.out.tpairs = l.tpairs;
-    a.out.bound_gu = prefill_moe_order().gate.splits;
-    a.out.bound_dn = prefill_moe_order().down.splits;
-    const auto grids = class_grids(T);
-    for (unsigned c = 0; c < 16; ++c) a.out.grid[c] = grids[c];
+    const auto grids = class_grids(a.out, T);
     mark("start", stream);
     ok(dp::enqueue(a, stream), "device plan");
     Tables t{};
@@ -1906,14 +1911,11 @@ void enqueue_group_moe(const PrefillMoeGroupView& v, void* workspace, std::size_
     a.out.at = reinterpret_cast<_Float16*>(ws + l.at);
     a.out.part = reinterpret_cast<float*>(ws + l.part);
     a.out.tpairs = l.tpairs;
-    a.out.bound_gu = prefill_moe_order().gate.splits;
-    a.out.bound_dn = prefill_moe_order().down.splits;
     a.out.seg_count = reinterpret_cast<unsigned*>(ws + l.seg_count);
     a.out.segments = S;
     for (unsigned c = 0; c <= S; ++c) a.out.seg_row0[c] = v.row0[c];
     for (unsigned c = 0; c < S; ++c) a.out.seg_routes[c] = v.routes[c];
-    const auto grids = class_grids(T, kGwClasses, S);
-    for (unsigned c = 0; c < 16; ++c) a.out.grid[c] = grids[c];
+    const auto grids = class_grids(a.out, T, kGwClasses, S);
     mark("start", stream);
     ok(hipMemsetAsync(a.out.seg_count, 0, std::size_t{kPrefillMoeSegments} * kExperts * sizeof(unsigned), stream), "group counts");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, seg_count_kernel, dim3((T + 255U) / 256U), dim3(256), 0, stream, a);

@@ -677,6 +677,14 @@ session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
 }
 bool ReplicatedCohort::decode_rows_reusable() const { return local_.decode_rows_reusable(); }
 
+std::uint64_t ReplicatedCohort::lane_prefill_rows(const session::RankState& state) const {
+    // Rank 0 bounds the candidate. The existing restore protocol still requires
+    // rank 1 to accept its own share before either rank can reuse it.
+    const auto* share = static_cast<const LaneShare*>(state.owner.get());
+    if (options_.handoff || share == nullptr || share->drops != lane_drops_) return 0U;
+    return local_.lane_prefill_rows(share->local);
+}
+
 session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) {
     check_open();
     if (options_.handoff) return {};

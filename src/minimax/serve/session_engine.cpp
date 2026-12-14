@@ -6,14 +6,15 @@ namespace strix::minimax::serve {
 namespace ss = strix::session;
 SessionEngine::SessionEngine(ss::Backend& b, std::uint32_t slots, std::uint64_t capacity,
                              std::function<void(ss::KvHandle)> release,
-                             std::function<engine::PfProgress()> progress, bool paired_state, paired::InputProfile input_profile)
+                             std::function<engine::PfProgress()> progress, bool paired_state, paired::InputProfile input_profile,
+                             bool owner_sampling)
     : backend_(b), bindings_(input_profile!=paired::InputProfile::off && slots>8 ?
         throw std::invalid_argument("MiniMax input slot limit") : slots), capacity_(capacity), release_(std::move(release)), progress_(std::move(progress)),
-      paired_state_(paired_state), input_profile_(input_profile) {
+      paired_state_(paired_state), input_profile_(input_profile), owner_sampling_(owner_sampling) {
     if (!slots || !capacity || capacity == UINT64_MAX || !release_ || !progress_)
         throw std::invalid_argument("invalid MiniMax session limits/hooks");
     if(input_profile_!=paired::InputProfile::off) {
-        if(!paired_state_ || slots>8 || input_profile_!=paired::InputProfile::plain_greedy_r1)
+        if(owner_sampling_ || !paired_state_ || slots>8 || input_profile_!=paired::InputProfile::plain_greedy_r1)
             throw std::invalid_argument("MiniMax input requires paired plain greedy R1 profile");
         require_input(); // a typed declaration alone cannot establish support
     }
@@ -415,6 +416,9 @@ ss::Capabilities SessionEngine::caps() const {
     ss::Capabilities c; c.max_context = capacity_ + 1; c.max_slots = static_cast<std::uint32_t>(bindings_.size());
     c.max_batch = std::min(c.max_slots, 8U); c.pair = true;
     c.owner_control = input_profile_==paired::InputProfile::off;
+    // The native lead owns selection. SessionRuntime validates the request
+    // against these same negotiated fields before acquiring a slot.
+    c.temperature = c.top_p = c.top_k = c.min_p = c.seed = owner_sampling_;
     if(!c.owner_control) {
         c.batch_prefill=true;c.batch_decode=true;c.mixed_advance=true;c.row_hints=true;
         c.external_append=true;c.lane_cancellation=true;c.lane_resume=true;c.request_lane_batch=true;
