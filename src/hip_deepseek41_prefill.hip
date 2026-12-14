@@ -454,6 +454,7 @@ __global__ void final_entries_kernel(FinalEntries f) {
     }
 }
 // STRIX_DS41_PREFILL_O_A8_FUSED (read per call; default on, =0 off): the attention combine writes o's A8 operands
+// (exact attention and ds41-attn-bf16flash-v1 layers)
 bool prefill_o_a8_fused() {
     return strix::ds41::prefill_o_a8_fused_default();
 }
@@ -3952,10 +3953,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     drain_windows(1U);
                     check(hipEventRecord(m.chunk_ready, st), "chunk ready");
                     for (auto& ln : m.lanes) check(hipStreamWaitEvent(ln.stream, m.chunk_ready, 0), "lane wait");
-                    // STRIX_DS41_PREFILL_O_A8_FUSED (default on, =0 off): the exact attention combine writes o's A8 codes,
-                    // deltas and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass
+                    // STRIX_DS41_PREFILL_O_A8_FUSED (default on, =0 off): the attention combine writes o's A8 codes, deltas
+                    // and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass.
+                    // The exact attention and the flash attention (ds41-attn-bf16flash-v1: the same combine code over its
+                    // one-slot partial, attention_flash_combine_kernel) take it; the f16wmma and BF16 hi/lo forms keep the
+                    // separate pass (their combines are not qualified against it here).
                     const bool fast_o_a = m.options.fp16_fast && m.fp16_at(8U, layer, n);
-                    const bool o_a8_fused = !fast_o_a && !m.bf16_at(layer) && !m.fast_attn_at(layer) && prefill_o_a8_fused();
+                    const bool o_a8_combine = !m.bf16_at(layer) && (!m.fast_attn_at(layer) || m.flash_attn_at(layer));
+                    const bool o_a8_fused = !fast_o_a && o_a8_combine && prefill_o_a8_fused();
                     // ds41-attn-bf16flash-v1: the chunk's flash calls, one per run of windows (ds41_flash_runs.hpp)
                     std::vector<ds41::flash_runs::Run> flash_runs;
                     std::vector<attn::hip::AttentionView> flash_views;

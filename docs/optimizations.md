@@ -2775,10 +2775,10 @@ The prefill router's scores kernel takes 32 rows x 32 experts per block (a wave 
 
 The exact attention combine already forms the A8 operands of o (int8 codes, deltas and sums per 32 values, enqueue_quantize_a8's arithmetic) from the values it stores; the prefill passes its o operand buffers to the attention calls and skips the separate quantization pass before o_a.
 
-- **Preconditions:** Exact attention (not the BF16 or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
+- **Preconditions:** Exact attention or the BF16 flash attention (ds41-attn-bf16flash-v1, the same combine code; not the BF16 hi/lo or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
 - **Automatic selection:** On for every prefill chunk that meets the preconditions.
 - **Fallback notice:** None; other chunks keep the separate pass.
-- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both); two-node serve logits and generated ids identical with the switch on and off.
+- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both), and the flash combine's the same way (both head widths, row tails, zero and tiny o, NaN key and head; device fixture compiled, not yet run on a device); a host model of the two wave topologies on adversarial groups; two-node serve (exact attention) logits and generated ids identical with the switch on and off.
 - **Off switch:** STRIX_DS41_PREFILL_O_A8_FUSED=0
 - **Measured gain:** Two-node serve TTFT at 8,399 / 32,499 tokens (one binary, cache off, one load per arm, default first): 8.883 / 31.251 s with STRIX_DS41_PREFILL_O_A8_FUSED=0 vs 8.767 / 30.886 s default (-1.3 / -1.2 %); logits and generated ids identical.
 - **Public evidence:** [Prefill attention site](../src/hip_deepseek41_prefill.hip)
