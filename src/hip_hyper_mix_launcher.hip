@@ -6936,14 +6936,20 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
             // epilogue stage through the incumbent's 32-row buffers and keep it.
             const void* packed_up = (weight_bank && !q8_bf16) ? ::strix::core::hc::find_weight_entry(
                 weight_bank->up16_entries, reinterpret_cast<std::uintptr_t>(up), up_generation) : nullptr;
+            // Forms 4 and 5 preload the recompute stream rows as 16-byte vectors: a recompute call whose rows admit them.
+            const bool preload_admitted = Recompute && wide.recompute_input &&
+                ::strix::core::hc::Out16Vec8Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(wide.recompute_input),
+                    wide.recompute_stride, config.hidden_size);
             const auto form = ::strix::core::hc::out16_selection(qpf2k_hc_out16_form(), packed_up != nullptr,
-                inverse_reuse || (Recompute && vec8));
+                inverse_reuse || (Recompute && vec8), preload_admitted);
             if (!form.incumbent()) {
                 static std::atomic<unsigned> form_witnessed{0U};
-                const unsigned form_bit = 1U << ((form.row_tiles == 4U ? 2U : 0U) + (form.packed_up ? 1U : 0U));
+                const unsigned form_bit = 1U << ((form.row_tiles == 4U ? 2U : 0U) + (form.packed_up ? 1U : 0U) +
+                    (form.preload ? 4U : 0U) + (form.one_barrier ? 4U : 0U));
                 if (!(form_witnessed.fetch_or(form_bit) & form_bit))
-                    std::fprintf(stderr, "qpf2k HC out16 form: rows=%u up=%s barrier=lds (rows %u)\n", 16U * form.row_tiles,
-                        form.packed_up ? "packed-fp16" : "q8", wide.count);
+                    std::fprintf(stderr, "qpf2k HC out16 form: rows=%u up=%s barrier=lds%s input=%s (rows %u)\n",
+                        16U * form.row_tiles, form.packed_up ? "packed-fp16" : "q8", form.one_barrier ? "-once" : "",
+                        form.preload ? "lds-preload" : "epilogue", wide.count);
                 const auto launch_form = [&]<typename Storage, class Form>() {
                     const dim3 form_grid(Form::row_groups(wide.count), config.hidden_size / Form::features);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<Storage, Recompute, G, false, Form>),
@@ -6955,6 +6961,15 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     else launch_form.template operator()<float, Form>();
                 };
                 namespace hcf = ::strix::core::hc;
+                if constexpr (Recompute) {
+                    // Admission puts the preload forms on the packed 64-row form only.
+                    if (form.preload) {
+                        if (form.one_barrier) form_by_storage.template operator()<hcf::Out16PreloadForm<4U, true, true>>();
+                        else form_by_storage.template operator()<hcf::Out16PreloadForm<4U, true, false>>();
+                        check_hip(hipGetLastError(), "qpf2k HC out16 form launch");
+                        return;
+                    }
+                }
                 if (form.row_tiles == 4U) {
                     if (form.packed_up) form_by_storage.template operator()<hcf::Out16Form<4U, true, true>>();
                     else form_by_storage.template operator()<hcf::Out16Form<4U, false, true>>();

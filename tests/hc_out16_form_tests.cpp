@@ -145,6 +145,11 @@ static_assert(hc::out16_selection(1U, true, false) == hc::Out16Selection{2U, fal
               hc::out16_selection(2U, false, false) == hc::Out16Selection{2U, false, true} &&
               hc::out16_selection(3U, true, false) == hc::Out16Selection{4U, true, true} &&
               hc::out16_selection(3U, false, false) == hc::Out16Selection{4U, false, true});
+// Forms 4 and 5 (input preload; tests/hc_out16_preload_tests.cpp holds their contracts): form 3 unless admitted.
+static_assert(hc::out16_selection(4U, true, false, true) == hc::Out16Selection{4U, true, true, true, false} &&
+              hc::out16_selection(5U, true, false, true) == hc::Out16Selection{4U, true, true, true, true} &&
+              hc::out16_selection(5U, true, false) == hc::out16_selection(3U, true, false) &&
+              (hc::Out16PreloadForm<4U, true, true>::lds_bytes(Q4::stage_pitch) == 47104U));
 
 // One Q8_0 block per (stream, feature, rank block): a scale and 32 signed codes, as the checkpoint stores them.
 struct Q8Up {
@@ -339,6 +344,10 @@ void out16_form_tests() {
             "form 3 (64-row tile, Q8): same operands and K16 order as the incumbent");
         form_equals_incumbent<hc::Out16Form<4U, true, true>>(up, packed, low16, count, reference,
             "form 3 (64-row tile, packed): same operands and K16 order as the incumbent");
+        form_equals_incumbent<hc::Out16PreloadForm<4U, true, false>>(up, packed, low16, count, reference,
+            "form 4 (form 3 + input preload): same operands and K16 order as the incumbent");
+        form_equals_incumbent<hc::Out16PreloadForm<4U, true, true>>(up, packed, low16, count, reference,
+            "form 5 (form 4 + one barrier per stage): same operands and K16 order as the incumbent");
     }
     // The 64-row tile halves the CTAs (and so the up-weight reads) of a call and doubles the WMMAs per staged B.
     expect(hc::Out16Form<4U, true, true>::row_groups(8192U) * 2U == Incumbent::row_groups(8192U) &&

@@ -134,10 +134,10 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
                                               "STRIX_QPF2K_HC_OUT16_VEC8=", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX=",
                                               "STRIX_QPF2K_GDN_CORE_PAIRWISE="})
             if (value.starts_with(opt_in) && !value.substr(opt_in.size()).starts_with('1')) return;
-        // The HC out16 schedule form is the same kind of opt-in with a numbered value: 1..3 request a form.
+        // The HC out16 schedule form is the same kind of opt-in with a numbered value: 1..5 request a form.
         if (constexpr std::string_view out16_form = "STRIX_QPF2K_HC_OUT16_FORM="; value.starts_with(out16_form)) {
             const auto form = value.substr(out16_form.size());
-            if (form != "1" && form != "2" && form != "3") return;
+            if (form != "1" && form != "2" && form != "3" && form != "4" && form != "5") return;
         }
         if (constexpr std::string_view single_pass = "STRIX_QPF2K_T16K_SINGLE_PASS=";
             value.starts_with(single_pass) && value.substr(single_pass.size()) != "1") return;
