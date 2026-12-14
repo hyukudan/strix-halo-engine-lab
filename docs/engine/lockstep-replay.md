@@ -166,6 +166,16 @@ loaded weights.
   compare complete greedy IDs and logit witnesses with the same-build
   local EXACT control. Check matching `mtp_head_graphs` and `draft_joins`
   across peers and require `divergence_traps=0`.
+* Each selector packet carries a stamp: rows, depth, exchange and
+  vocabulary hash (protocol), plus a digest of the rank's draft head input
+  row. A protocol mismatch fails the step ("MTP draft selector packets
+  differ between ranks") and counts in `divergence_traps`. A digest-only
+  mismatch means the replicated draft trunks disagree in some bit. Both
+  ranks still fold the same exchanged partials, so the proposal is
+  identical on both and the target verifies it. Such steps are counted in
+  `mtp_head_hidden_drift` and do not fail. A nonzero count with the
+  replicated trunk locates a trunk divergence worth tracing; it never
+  changes emitted tokens.
 * `--lockstep-tp` partitions recurrent and indexed attention heads within
   the all-visible indexer budget. The native output projection consumes
   reassembled heads. [The head plan](../../include/strix/dist/lockstep_head_tp.hpp)

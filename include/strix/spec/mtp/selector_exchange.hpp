@@ -47,10 +47,33 @@ template<class Partial> struct MtpOrderedParts {
     }
 };
 
+// Stamp words (stamp_selector): x = digest of the rank's BF16 draft head
+// input row, y = compact selector rows, z = chain depth, w = exchange
+// sequence ^ admitted-vocabulary hash.
 template<class Stamp>
-STRIX_MTP_SELECTOR_HD bool mtp_selector_drift(const Stamp& a, const Stamp& b) {
+STRIX_MTP_SELECTOR_HD constexpr bool mtp_selector_drift(const Stamp& a, const Stamp& b) {
     return a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w;
 }
+// Protocol drift: the two packets do not describe the same rows, depth,
+// exchange or vocabulary order. Folding them would mix unrelated partials,
+// so every partial of the step is marked bad (the chain read fails).
+template<class Stamp>
+STRIX_MTP_SELECTOR_HD constexpr bool mtp_selector_protocol_drift(const Stamp& a, const Stamp& b) {
+    return a.y != b.y || a.z != b.z || a.w != b.w;
+}
+// Hidden drift alone: each rank scored its own vocabulary half from its own
+// replicated draft trunk row, and the rows differ in some bit. Both ranks
+// still fold the same exchanged partials in the same order, so the selected
+// token and probability are identical on both ranks and the target verifies
+// every proposal. This changes acceptance only, never emitted tokens, so it
+// is counted, not failed.
+template<class Stamp>
+STRIX_MTP_SELECTOR_HD constexpr bool mtp_selector_hidden_drift(const Stamp& a, const Stamp& b) {
+    return a.x != b.x && !mtp_selector_protocol_drift(a, b);
+}
+// Counter words behind Views::traps.
+inline constexpr unsigned mtp_selector_protocol_trap = 0U, mtp_selector_hidden_trap = 1U,
+                          mtp_selector_trap_words = 2U;
 
 // A routed slot keeps its gate and up dots together. Both ranks also run
 // the shared slot (including its scalar). Only routed activations cross.
@@ -68,7 +91,7 @@ public:
     struct Views {
         void* local;
         const void* remote;
-        unsigned* traps;
+        unsigned* traps; // mtp_selector_trap_words device counters
     };
     virtual ~MtpSelectorExchange() = default;
     [[nodiscard]] virtual unsigned rank() const noexcept = 0;

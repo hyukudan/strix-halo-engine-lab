@@ -299,6 +299,100 @@ void native_draft() {
     }
 }
 
+// Qwen4 2x, --lockstep-tp --lockstep-output-sum --lockstep-mtp-head, prompt1k R8: a depth-7 chain at ~100 %
+// acceptance read "MTP draft head selected a non-finite row". Each rank scores its own vocabulary half from its own
+// replicated draft trunk row, and the stamp carried that row's digest. A single differing bit in the two ranks' rows
+// marked every partial bad, so the step failed although both ranks fold the very same exchanged partials. Host mirror
+// of draft_selector_finish + draft_argmax_finish_body + HipMtpDraftHead::read over a compact vocabulary of the size a
+// 1031-token prompt admits: rank 1's trunk row differs from step 4 on. The proposals must stay finite, rank-identical
+// and equal to the serial fold of the exchanged scores; a rows/depth/exchange/vocabulary mismatch must still fail.
+void selector_r8_hidden_drift() {
+    using namespace strix::spec;
+    namespace head = strix::head_argmax;
+    struct Part { head::Pick2 pick; unsigned bad = 0U, valid = 0U; };
+    struct Stamp { unsigned x, y, z, w; };
+    constexpr unsigned tile = mtp_draft_selector_threads, depth = 7U, count = 31751U, sequence = 0x5A17U;
+    const auto a = MtpSelectorSplit::make(count, 0), b = MtpSelectorSplit::make(count, 1);
+    require(a.blocks == (count + tile - 1U) / tile && a.left_blocks * 2U >= a.blocks);
+    // Score of compact row i from rank r's trunk row at depth k. Rank 1's row differs from depth 4 on (one ULP of a
+    // logit), the drift a replicated trunk can show; rank 0's half is scored by rank 0 only, rank 1's by rank 1 only.
+    const auto score = [&](unsigned rank, unsigned k, unsigned i) {
+        float v = static_cast<float>(static_cast<int>((i * 2654435761U + k * 40503U) % 20011U) - 10005) / 1024.0F;
+        if (i % 977U == k) v = 12.0F; // a clear winner per depth
+        if (rank == 1U && k >= 4U) v = std::nextafter(v, 64.0F);
+        return v;
+    };
+    const auto token = [&](unsigned i) { return count - 1U - i; }; // compact rows hold descending global ids
+    const auto read_mask = [](unsigned status, unsigned steps) { return status & ((1U << (2U * steps)) - 1U); };
+    for (const bool protocol : {false, true}) {
+        unsigned status[2]{}, hidden[2]{}, traps[2]{};
+        std::uint32_t chosen[2][depth]{};
+        for (unsigned k = 0; k < depth; ++k) {
+            // Each rank's packet: its own selector blocks, stamped with its own trunk digest.
+            std::vector<Part> packet[2];
+            Stamp stamp[2]{};
+            head::Pick2 serial;
+            for (unsigned rank : {0U, 1U}) {
+                const auto slice = MtpSelectorSplit::make(count, rank);
+                for (unsigned first = slice.first; first < slice.first + slice.rows; first += tile) {
+                    Part p;
+                    for (unsigned i = first; i < std::min(first + tile, count); ++i) {
+                        head::push2(p.pick, score(rank, k, i), token(i), head::KeyOrder{});
+                        head::push2(serial, score(rank, k, i), token(i), head::KeyOrder{});
+                    }
+                    p.valid = 1U;
+                    packet[rank].push_back(p);
+                }
+                stamp[rank] = {0x1000U + (rank && k >= 4U ? 1U : 0U), count, k, sequence + k};
+            }
+            if (protocol && k == 5U) stamp[1].y = count + 1U; // rank 1 admitted one more context row
+            for (unsigned rank : {0U, 1U}) {
+                const auto& local = stamp[rank];
+                const auto& peer = stamp[1U - rank];
+                // draft_selector_finish: left is rank 0's packet on both ranks.
+                const auto& mine = packet[rank];
+                const auto& theirs = packet[1U - rank];
+                const MtpOrderedParts<Part> parts{rank ? theirs.data() : mine.data(), rank ? mine.data() : theirs.data(),
+                    a.left_blocks, mtp_selector_protocol_drift(rank ? peer : local, rank ? local : peer)};
+                traps[rank] += parts.drift;
+                hidden[rank] += mtp_selector_hidden_drift(local, peer);
+                head::Pick2 merged;
+                unsigned bad = 0U, valid = 0U;
+                for (unsigned i = 0; i < a.blocks; ++i) {
+                    const auto p = parts[i];
+                    bad |= p.bad;
+                    valid |= p.valid;
+                    merged = head::merge2(merged, p.pick, head::KeyOrder{});
+                }
+                // strix::argmax::status: bit0 a non-finite (or poisoned) partial, bit1 no valid row.
+                status[rank] |= (bad | (valid ? 0U : 2U)) << (2U * k);
+                chosen[rank][k] = merged.first.index;
+                if (!parts.drift) require(merged.first.index == serial.first.index && merged.index2 == serial.index2);
+            }
+        }
+        // Both ranks fold the same packets: identical proposals at every depth, drift or not.
+        for (unsigned k = 0; k < depth; ++k) require(chosen[0][k] == chosen[1][k]);
+        require(hidden[0] == (protocol ? 2U : 3U) && hidden[1] == hidden[0]);
+        if (!protocol) {
+            // HipMtpDraftHead::read(7) at R8: no step may report a failed row.
+            require(!read_mask(status[0], depth) && !read_mask(status[1], depth) && !traps[0] && !traps[1]);
+        } else {
+            // A rows mismatch at depth 5 still poisons that step on both ranks (and only that step).
+            require(read_mask(status[0], depth) == (1U << 10U) && read_mask(status[1], depth) == (1U << 10U));
+            require(traps[0] == 1U && traps[1] == 1U);
+        }
+    }
+    // The classification itself: the digest word alone is hidden drift; any other word is protocol drift.
+    constexpr Stamp s{7U, count, 3U, sequence};
+    static_assert(!mtp_selector_protocol_drift(s, Stamp{8U, count, 3U, sequence}) &&
+                  mtp_selector_hidden_drift(s, Stamp{8U, count, 3U, sequence}));
+    static_assert(mtp_selector_protocol_drift(s, Stamp{7U, count + 1U, 3U, sequence}) &&
+                  mtp_selector_protocol_drift(s, Stamp{7U, count, 4U, sequence}) &&
+                  mtp_selector_protocol_drift(s, Stamp{7U, count, 3U, sequence ^ 1U}));
+    static_assert(!mtp_selector_hidden_drift(s, Stamp{8U, count, 4U, sequence}) && !mtp_selector_hidden_drift(s, s));
+    static_assert(mtp_selector_trap_words == 2U && mtp_selector_protocol_trap != mtp_selector_hidden_trap);
+}
+
 // The Qwen4 target splits whole QSA heads with their KV group and whole GDN
 // key heads with the value bands that read them. The two ranks cover every
 // head once, and no head reads a KV or key head of the other rank.
@@ -563,7 +657,7 @@ void tp_r8_long_prompt() {
     require(D::prompt >= 1024U && D::prompt + D::generated + D::rows <= D::context);
     // Wire geometry at R8: the BF16 reduce carries 2 B per hidden value.
     require(wire_bytes(WireMode::fast_bf16_reduce, D::rows, D::hidden, 8) == std::size_t{D::rows} * D::hidden * 2U);
-    float in[4]{};
+    alignas(16) float in[4]{}; // valid() requires 16-byte aligned inputs (MSVC aligns a plain float[4] to 4)
     std::uint16_t out[1]{};
     OutputProjection projection{in, D::rows, 1U, D::attention, D::hidden};
     for (unsigned r = 0; r < D::rows; ++r) projection.input[r] = in, projection.output[r] = out;
@@ -667,6 +761,7 @@ int main() {
     split_head();
     qwen4_wire();
     native_draft();
+    selector_r8_hidden_drift();
     head_tp();
     commands();
     options();

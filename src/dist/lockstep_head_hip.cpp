@@ -310,7 +310,7 @@ void LockstepDraft::merge(const spec::DraftCandidates& p) {
 struct LockstepSelector::State {
     LockstepLink& link;
     Buffer<std::byte> tx, rx;
-    Buffer<unsigned> traps{1U};
+    Buffer<unsigned> traps{spec::mtp_selector_trap_words};
     LockstepGraph graph;
     spec::DraftTrunk trunk;
     std::unique_ptr<HybridJoin> columns;
@@ -338,7 +338,12 @@ struct LockstepSelector::State {
         }
         if (tx.span().size() > link.capacity()) throw std::invalid_argument("selector exceeds lockstep capacity");
         hip_check(hipMemset(tx.data(), 0, tx.span().size()));
-        hip_check(hipMemset(traps.data(), 0, sizeof(unsigned)));
+        hip_check(hipMemset(traps.data(), 0, traps.span().size_bytes()));
+    }
+    [[nodiscard]] unsigned trap(unsigned word) {
+        unsigned result = 0;
+        hip_check(hipMemcpy(&result, traps.data() + word, sizeof(result), hipMemcpyDeviceToHost));
+        return result;
     }
 };
 
@@ -347,11 +352,8 @@ LockstepSelector::LockstepSelector(LockstepLink& link, unsigned vocabulary, spec
 LockstepSelector::~LockstepSelector() = default;
 unsigned LockstepSelector::rank() const noexcept { return state_->link.rank(); }
 std::uint64_t LockstepSelector::launches() const noexcept { return state_->graph.launches(); }
-unsigned LockstepSelector::divergence_traps() const {
-    unsigned result = 0;
-    hip_check(hipMemcpy(&result, state_->traps.data(), sizeof(result), hipMemcpyDeviceToHost));
-    return result;
-}
+unsigned LockstepSelector::divergence_traps() const { return state_->trap(spec::mtp_selector_protocol_trap); }
+unsigned LockstepSelector::hidden_drifts() const { return state_->trap(spec::mtp_selector_hidden_trap); }
 spec::DraftTrunk LockstepSelector::trunk() const noexcept { return state_->trunk; }
 void LockstepSelector::agree(std::span<const std::byte> contract) {
     state_->link.agree(contract, "MTP draft vocabulary and arithmetic");
