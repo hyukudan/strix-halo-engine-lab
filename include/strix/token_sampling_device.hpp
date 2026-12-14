@@ -5,10 +5,13 @@
 #include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strix {
@@ -215,5 +218,58 @@ struct DeviceSamplePlan {
 };
 [[nodiscard]] DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> groups,
     std::uint32_t max_rows, std::uint32_t max_call_rows = device_sample_max_rows);
+
+// Token order of a draft head's entries (the device draft sampler scans a row in token id order): order[i] is the
+// head entry with the i-th smallest id and sorted[i] that id, for the first `rows` entries of `ids` (`ids` empty:
+// entry r is token r). Both arrays hold at least `rows` values.
+//
+// The id list of a draft head is append-only. When order / sorted already hold this function's result for the first
+// `previous` entries of the same list (0 < previous < rows), only the new entries are sorted and merged into the
+// arrays in place. Ids are distinct, so there is one ascending order and the merge writes exactly what a sort of all
+// `rows` entries writes, value for value. A first part that no longer matches the arrays is detected and everything
+// is rebuilt, as is every other case (previous == 0, fewer rows, no ids).
+//
+// Returns the first index whose values changed (`rows` when none did): [first, rows) is what a device copy needs.
+// Throws std::invalid_argument when two entries share an id; the arrays are then unspecified and the next call
+// must pass previous == 0. `scratch` is the caller's, so a warm call does not allocate.
+[[nodiscard]] inline std::uint32_t update_draft_vocabulary_order(std::span<const std::uint32_t> ids,
+    std::uint32_t previous, std::uint32_t rows, std::uint32_t* order, std::uint32_t* sorted,
+    std::vector<std::uint32_t>& scratch) {
+    if (!ids.empty() && ids.size() < rows) throw std::invalid_argument("device draft vocabulary is invalid");
+    const auto distinct_from = [&](std::uint32_t first) {
+        for (std::uint32_t i = first > 1U ? first : 1U; i < rows; ++i)
+            if (sorted[i - 1U] == sorted[i]) throw std::invalid_argument("token distribution ids must be distinct");
+    };
+    bool append = !ids.empty() && previous != 0U && previous < rows;
+    // The arrays describe the first `previous` entries of this list: sorted is strictly ascending by construction,
+    // so order is a permutation of them exactly when every pair still matches.
+    for (std::uint32_t i = 0; append && i < previous; ++i)
+        append = order[i] < previous && sorted[i] == ids[order[i]];
+    if (!append) {
+        std::iota(order, order + rows, 0U);
+        if (!ids.empty())
+            std::sort(order, order + rows, [&](std::uint32_t x, std::uint32_t y) { return ids[x] < ids[y]; });
+        for (std::uint32_t i = 0; i < rows; ++i) sorted[i] = ids.empty() ? order[i] : ids[order[i]];
+        distinct_from(0U);
+        return 0U;
+    }
+    scratch.resize(rows - previous);
+    std::iota(scratch.begin(), scratch.end(), previous);
+    std::sort(scratch.begin(), scratch.end(), [&](std::uint32_t x, std::uint32_t y) { return ids[x] < ids[y]; });
+    // Merge from the top: old values move up only past new ones, so nothing is overwritten before it is read.
+    std::uint32_t old = previous, out = rows;
+    for (std::size_t fresh = scratch.size(); fresh != 0U;) {
+        if (old != 0U && sorted[old - 1U] > ids[scratch[fresh - 1U]]) {
+            --old; --out;
+            order[out] = order[old]; sorted[out] = sorted[old];
+        } else {
+            --fresh; --out;
+            order[out] = scratch[fresh]; sorted[out] = ids[scratch[fresh]];
+        }
+    }
+    // out == old: the values below the smallest new id kept their places.
+    distinct_from(out);
+    return out;
+}
 
 } // namespace strix
