@@ -8,6 +8,7 @@
 #include "glm/common/glm_hc.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "attn_core/select.hpp"
+#include "attn_core/select_merge.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_workspace.hpp"
@@ -1140,6 +1141,13 @@ __global__ __launch_bounds__(kSel2Threads) void idx_select_rows_v2_kernel(const 
         keys, P, t, kIdxPools, l, tokens, n_all + row,
         strix::attn_core::select::QuadStorage{hist, ws, sh_digit, sh_rem});
 }
+
+// Merge v2 (STRIX_GLM_PF_MERGE=2, opt-in): the shared windowed merge (attn_core/select_merge.hpp) on the GLM indexer
+// shape: the list of idx_merge_window_kernel with the select v2 schedule.
+struct GlmMergeShape {
+    static constexpr unsigned kPool = kKpool, kRetained = kIdxPools, kWindow = kIndexerPoolWindow, kTokenStride = kMaxTokens;
+    static constexpr unsigned kThreads = kSel2Threads, kWaves = kSel2Waves;
+};
 
 // ---------------------------------------------------------------- MLA (R13), split in four row-parallel stages
 // (a) q-tilde = mla_absorb_kernel per row.
@@ -2631,6 +2639,12 @@ unsigned idx_version() {  // default v3 (bitwise == v2, -35..-44 % at t0 4096..2
     }();
     return v;
 }
+unsigned merge_version() {  // default v1; STRIX_GLM_PF_MERGE=2: wave-scan cross-window merge (same lists; opt-in pending device A/B)
+    static const unsigned v = [] {
+        return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_MERGE"));
+    }();
+    return v;
+}
 unsigned select_version() {  // default v2 (same lists as v1, -60..-85 % at t0 4096..28672); STRIX_GLM_PF_SELECT=1: v1
     static const unsigned v = [] {
         return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_SELECT"));
@@ -2838,12 +2852,14 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
 
 void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,
                                  std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s, unsigned score_v,
-                                 const std::function<const float*(unsigned, unsigned)>& pool_window) {
+                                 const std::function<const float*(unsigned, unsigned)>& pool_window, unsigned merge_v) {
     static_assert(kIdxPools == kIndexerRetainedPools);
     if (C == 0) return;
     const unsigned Pmax = (t0 + C) / kKpool;
     if (score_v == 0) score_v = idx_version();
     if (score_v < 1 || score_v > 3) throw std::invalid_argument("glm pf bounded scores: unsupported version");
+    if (merge_v == 0) merge_v = merge_version();
+    if (merge_v != 1 && merge_v != 2) throw std::invalid_argument("glm pf bounded merge: unsupported version");
     if (Pmax <= kIndexerPoolWindow) {
         // Keep the existing single-window kernels and selector controls; the
         // fixed arena is already large enough for every score of these rows.
@@ -2880,7 +2896,10 @@ void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* 
                     pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             ok(hipGetLastError(), "glm pf bounded scores");
         }
-        STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        if (merge_v == 2)
+            STRIX_HIP_LAUNCH(Rdna3Layout, strix::attn_core::select::merge_window_kernel<GlmMergeShape><<<C, kSel2Threads, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        else
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
         ok(hipGetLastError(), "glm pf bounded merge");
     }
     idx_mark(1, s);

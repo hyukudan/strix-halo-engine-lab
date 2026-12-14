@@ -1910,6 +1910,14 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 sampler_options.acceptance == strix::SampledAcceptance::rejection;
             cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
                 !rejection_windows;
+            // Per-request lookup in the cohort (opt-in): the CLI arbiter's context arm, bound to the shared cohort lane
+            // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
+            const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
+            cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
+            if (lookup_asked)
+                std::fprintf(stderr, "glm cohort lookup: %s\n", cc.context_lookup ? "on" :
+                             !eff.spec_arbiter ? "declined (STRIX_SPEC_ARBITER=0)" :
+                             cc.kmax == 0U ? "declined (no drafts)" : "declined (rejection-sampled windows)");
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,

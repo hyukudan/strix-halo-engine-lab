@@ -84,6 +84,15 @@ void set_scores_auto();  // back to the attention auto schedule (default)
 // reference it if it changes (exec::GraphScratch). A missing or short workspace refuses those lanes.
 void kda_step(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
               float* conv_state, float* y, unsigned* flag, unsigned rows, hipStream_t s, KdaPrepWork prep = {});
+// rows distinct, non-consecutive slots (glm_kda_gather.hpp): kda_step on S / conv_state bases with row y's state at
+// slots[y] (device [rows]). Returns false, launching nothing, when the resolved lane form has no gathered launch (only
+// the automatic shared-prep column-quad split forms, 2..8 rows, do) or when prep is missing or short for `rows` rows
+// (kda_prep_floats); the caller then runs one kda_step per row.
+bool kda_step_slots(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
+                    float* conv_state, float* y, unsigned* flag, unsigned rows, const std::uint32_t* slots, hipStream_t s,
+                    KdaPrepWork prep = {});
+// STRIX_GLM_KDA_GATHER: minimum gapped rows for kda_step_slots (0 = off, the default).
+unsigned kda_gather_min_rows();
 // Benchmark hook: copy state through registers with the default Q2 ownership.
 void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s);
 // npos consecutive positions of ONE slot (speculative verify): equal to npos sequential kda_step calls with rows = 1.

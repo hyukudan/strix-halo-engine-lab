@@ -35,7 +35,7 @@ __global__ void owned_scores_kernel(F::DsaRows rows, const float* query, const f
                                     std::uint32_t* keys, unsigned rank, unsigned pools) {
     const unsigned pool = blockIdx.x * blockDim.x + threadIdx.x;
     if (pool >= pools) return;
-    if (pool % 2 != rank) { keys[pool] = 0; return; }
+    if (pool % 2 != rank) return;  // peer pools arrive packed (prepare_consume_kernel)
     const float* cache = rows.slots[0].pooled + static_cast<std::size_t>(pool / 2) * kIdxDim;
     float score = 0.0F;
     for (unsigned head = 0; head < kIdxHeads; ++head) {
@@ -174,13 +174,17 @@ private:
     bool failed_ = false;
     PlanEvent bulk_ready_;
 };
-// Pack bits only; the attention kernels and rank0/rank1 merge stay unchanged.
+// Pack bits only; the attention kernels and rank0/rank1 merge stay unchanged. Keys: the sender's owned pools only,
+// word i = keys[2 * i + rank], zero padding past `pools` (wire v2, glm_kvshard_exchange.hpp).
 __global__ void frame_kernel(K::DecodeHeader header, const std::uint32_t* payload, unsigned words,
-        const std::uint32_t* keys, unsigned pools, std::uint32_t* frame) {
+        const std::uint32_t* keys, unsigned pools, unsigned rank, std::uint32_t* frame) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < K::header_words) frame[i] = reinterpret_cast<const std::uint32_t*>(&header)[i];
     else if (i < K::header_words + words) frame[i] = payload[i - K::header_words];
-    else if (i < K::header_words + words + pools) frame[i] = keys[i - K::header_words - words];
+    else if (i < K::header_words + words + K::packed_key_words(pools)) {
+        const std::size_t pool = K::packed_key_pool(i - K::header_words - words, rank);
+        frame[i] = pool < pools ? keys[pool] : 0U;
+    }
 }
 __device__ bool valid_frame(const std::uint32_t* frame, K::DecodeHeader expected, unsigned* flag) {
     const auto* peer = reinterpret_cast<const std::uint32_t*>(frame);
@@ -195,7 +199,10 @@ __global__ void prepare_consume_kernel(const std::uint32_t* frame, K::DecodeHead
     if (!valid_frame(frame, expected, flag)) return;
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < K::query_u32) reinterpret_cast<std::uint32_t*>(peer_query)[i] = frame[K::header_words + i];
-    if (i < pools && i % 2 != rank) keys[i] = frame[K::header_words + K::query_u32 + i];
+    if (i < K::packed_key_words(pools)) {
+        const std::size_t pool = K::packed_key_pool(i, 1U - rank);
+        if (pool < pools) keys[pool] = frame[K::header_words + K::query_u32 + i];
+    }
 }
 __global__ void validate_kernel(const std::uint32_t* frame, K::DecodeHeader expected, unsigned* flag) {
     (void)valid_frame(frame, expected, flag);
@@ -269,14 +276,14 @@ void KvShard::prepare(const DsaState& state, const CallCtx& call, const F::DsaRo
     }
     auto& channel = impl_->channel(call.stream);
     const auto header = K::decode_header(impl_->epoch, state.shard_layer, call.rows[0].pos, false, pools);
-    const std::size_t words = K::header_words + K::query_u32 + pools;
+    const std::size_t words = K::header_words + K::query_u32 + K::packed_key_words(pools);
     frame_kernel<<<static_cast<unsigned>((words + 255) / 256), 256, 0, call.stream>>>(header,
-        reinterpret_cast<const std::uint32_t*>(work.qt), static_cast<unsigned>(K::query_u32), keys, pools,
+        reinterpret_cast<const std::uint32_t*>(work.qt), static_cast<unsigned>(K::query_u32), keys, pools, impl_->rank,
         static_cast<std::uint32_t*>(channel.tx()));
     hip_ok(hipGetLastError(), "kvshard prepare frame");
     channel.send(K::prepare_bytes(pools), {xfer::Kind::shard_prepare, state.shard_layer, call.rows[0].pos}, xfer::Publish::kernel);
     const auto* peer = static_cast<const std::uint32_t*>(channel.recv());
-    const std::size_t consume_words = std::max(K::query_u32, static_cast<std::size_t>(pools));
+    const std::size_t consume_words = std::max(K::query_u32, K::packed_key_words(pools));
     prepare_consume_kernel<<<static_cast<unsigned>((consume_words + 255) / 256), 256, 0, call.stream>>>(
         peer, header, impl_->peer_query, keys, pools, impl_->rank, call.flag);
     hip_ok(hipGetLastError(), "kvshard prepare consume");
@@ -303,7 +310,7 @@ void KvShard::attention(const DsaState& state, const CallCtx& call, const F::Dsa
     constexpr std::size_t words = K::header_words + K::partial_u32;
     frame_kernel<<<static_cast<unsigned>((words + 255) / 256), 256, 0, call.stream>>>(header,
         reinterpret_cast<const std::uint32_t*>(impl_->peer_partial), static_cast<unsigned>(K::partial_u32), nullptr, 0,
-        static_cast<std::uint32_t*>(channel.tx()));
+        impl_->rank, static_cast<std::uint32_t*>(channel.tx()));
     hip_ok(hipGetLastError(), "kvshard partial frame");
     channel.send(K::partial_bytes, {xfer::Kind::shard_partial, state.shard_layer, call.rows[0].pos}, xfer::Publish::kernel);
     F::mla_partial(rows, tokens, count, work.qt, heads, work, impl_->own_partial, impl_->rank, call.flag, call.stream, max_tokens);
@@ -347,19 +354,23 @@ struct PlanDrain {
     hipStream_t compute, copy;
     ~PlanDrain() { (void)hipStreamSynchronize(copy); (void)hipStreamSynchronize(compute); }
 };
-// Pack only the owned half of a global pool window. Unowned entries are zero
-// and never read an uninitialised compact cache address.
+// Pack only the owned half of a global pool window (bulk kind 9, glm_kvshard_exchange.hpp): owned entry j at packed
+// row j / 2, ceil(count / 2) rows on both ranks; a padding row is zero and never reads an uninitialised compact address.
 __global__ void pool_window_kernel(const float* compact, float* packed, unsigned begin, unsigned count, unsigned rank) {
     const unsigned element = blockIdx.x * blockDim.x + threadIdx.x;
-    if (element >= count * kIdxDim) return;
-    const unsigned pool = begin + element / kIdxDim, dim = element % kIdxDim;
-    packed[element] = pool % 2 == rank ? compact[static_cast<std::size_t>(pool / 2) * kIdxDim + dim] : 0.0F;
+    const unsigned rows = (count + 1U) / 2U;
+    if (element >= rows * kIdxDim) return;
+    const unsigned first = (begin + rank) % 2U;  // the first owned entry of the window (0 or 1)
+    const unsigned entry = first + 2U * (element / kIdxDim), dim = element % kIdxDim;
+    const unsigned pool = begin + entry;
+    packed[element] = entry < count ? compact[static_cast<std::size_t>(pool / 2) * kIdxDim + dim] : 0.0F;
 }
 __global__ void merge_pool_window_kernel(const float* local, const float* peer, float* merged,
                                         unsigned begin, unsigned count, unsigned rank) {
     const unsigned element = blockIdx.x * blockDim.x + threadIdx.x;
     if (element >= count * kIdxDim) return;
-    merged[element] = (begin + element / kIdxDim) % 2 == rank ? local[element] : peer[element];
+    const unsigned entry = element / kIdxDim, packed = (entry / 2U) * kIdxDim + element % kIdxDim;
+    merged[element] = (begin + entry) % 2 == rank ? local[packed] : peer[packed];
 }
 __global__ void selected_latent_kernel(const std::uint16_t* compact, const std::uint32_t* tokens,
                                       unsigned count, std::uint16_t* packed, unsigned rank) {
@@ -406,13 +417,16 @@ void KvShard::prefill_rows(const DsaLayerWeights& weights, const DsaState& state
     impl_->wire.trim();
     { // Pool scratch is gone before allocating the selected-latent images.
         constexpr unsigned pool_elements = pf::kIndexerPoolWindow * kIdxDim;
-        Buffer<float> pool_local(pool_elements), pool_peer(pool_elements), pool_full(pool_elements);
+        constexpr unsigned packed_elements = static_cast<unsigned>(K::packed_key_words(pf::kIndexerPoolWindow)) * kIdxDim;
+        Buffer<float> pool_local(packed_elements), pool_peer(packed_elements), pool_full(pool_elements);
         auto pool_window = [&](unsigned begin, unsigned pools) -> const float* {
-            pool_window_kernel<<<(pools * kIdxDim + 255) / 256, 256, 0, call.stream>>>(
+            const unsigned packed = static_cast<unsigned>(K::packed_key_words(pools)) * kIdxDim;
+            pool_window_kernel<<<(packed + 255) / 256, 256, 0, call.stream>>>(
                 state.pooled, pool_local.data, begin, pools, impl_->rank);
             hip_ok(hipGetLastError(), "kvshard prefill pool pack");
-            const std::size_t bytes = static_cast<std::size_t>(pools) * kIdxDim * sizeof(float);
-            auto remote = impl_->wire.bulk({K::layout_id, impl_->epoch, state.shard_layer, start, 6, bytes, begin}, pool_local.data, bytes);
+            const std::size_t bytes = static_cast<std::size_t>(packed) * sizeof(float);
+            auto remote = impl_->wire.bulk({K::layout_id, impl_->epoch, state.shard_layer, start, K::pool_window_kind, bytes, begin},
+                                           pool_local.data, bytes);
             hip_ok(hipMemcpyAsync(pool_peer.data, remote.data(), bytes, hipMemcpyHostToDevice, call.stream), "kvshard prefill pool peer");
             merge_pool_window_kernel<<<(pools * kIdxDim + 255) / 256, 256, 0, call.stream>>>(
                 pool_local.data, pool_peer.data, pool_full.data, begin, pools, impl_->rank);

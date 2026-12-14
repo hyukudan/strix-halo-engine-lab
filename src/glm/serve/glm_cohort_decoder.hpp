@@ -94,6 +94,11 @@ struct CohortDecoderConfig {
     bool price_seeded_drafts = false;  // G2 catch-up already produced the first draft
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
+    // Per-request prompt lookup in the shared cohort (CohortConfig::context_draft): each lane's own context index
+    // (reset at admission, never another request's tokens) continues or replaces the MTP chain's proposal; the window is
+    // verified by the target as any draft (greedy keep / coupled sampling). Opt-in: STRIX_GLM_COHORT_LOOKUP=1 with
+    // STRIX_SPEC_ARBITER on, declined for rejection-sampled windows (lookup drafts carry no proposal distribution).
+    bool context_lookup = false;
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
@@ -339,6 +344,9 @@ public:
     // ---- one row per lane
     void set_verify_live_lanes(std::uint32_t live) noexcept { verify_live_lanes_ = live; }
 
+    // A decode round reaches this pass only when none of its lanes reads final scores (a sampled lane's round takes
+    // the scored stage_slot_rows path, which settles every tape of its pass first): each row commits the target's
+    // greedy pick, so the deferred draft context below only ever holds greedy lanes' rows.
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, max_mixed_round_rows()});
@@ -844,8 +852,8 @@ private:
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
 };
 
-// The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain only (no context drafts, as the
-// lead), at most kmax per window; the row-cost prior is the lead's G2 seed (30 + 11 * rows + 2.5 * windows ms) until
+// The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain (plus the opt-in per-request lookup,
+// CohortDecoderConfig::context_lookup), at most kmax per window; the row-cost prior is the lead's G2 seed (30 + 11 * rows + 2.5 * windows ms) until
 // the decoder's own fit of the observed steps replaces it; one prompt slice = one lead chunk between decode rounds.
 // Prompt pacing = the lead's PrefillInterleave base: a chunk owes the decoding requests ONE decode round
 // (PrefillDecodeDebt), so every step runs one prompt slice and one decode pass. That is prompt_share 0 (no time
@@ -855,7 +863,7 @@ private:
                                                                       bool short_first = true) {
     ::strix::serve::CohortConfig config;
     config.admission = short_first ? ::strix::serve::QueueSelection::short_first : ::strix::serve::QueueSelection::fifo;
-    config.context_draft = false;
+    config.context_draft = c.context_lookup;
     config.group_sampled_prompts = !c.sampled_windows;
     config.bind_verify_live_lanes = c.draft_context.rows_per_slot != 0U;
     config.max_draft = c.kmax;

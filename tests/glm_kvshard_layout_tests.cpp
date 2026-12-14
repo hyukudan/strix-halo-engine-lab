@@ -1,5 +1,6 @@
 #include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/engine/glm_kvshard_dump.hpp"
+#include "glm/engine/glm_kvshard_exchange.hpp"
 #include <chrono>
 #include <cstdlib>
 #include "xport/kvshard_oracle.hpp"
@@ -63,6 +64,104 @@ void selection(std::uint64_t tokens) {
             global.push_back({static_cast<std::uint64_t>(pool), static_cast<std::uint64_t>(pool * 4 + 3), static_cast<float>(merged[pool])});
         require(O::select_global(global, tokens - 1, 512) == expected, "global top-k/ties changed");
     }
+}
+
+// Decode wire v2: each rank sends ceil(P / 2) owned key words; the receiver scatters them back to the global pools.
+// The reconstructed array is the v1 merge (zero peer entries replaced by the peer's words), so the selector input,
+// its top-k list and its ties are unchanged. Peer entries of the local array are poisoned: v2 no longer zeroes them.
+std::vector<unsigned char> prepare_frame(const K::DecodeHeader& header, const std::vector<std::uint32_t>& words) {
+    std::vector<unsigned char> frame(sizeof(header) + K::query_words * sizeof(float) + words.size() * sizeof(std::uint32_t));
+    std::memcpy(frame.data(), &header, sizeof(header));
+    for (std::size_t i = 0; i < K::query_words * sizeof(float); ++i)
+        frame[sizeof(header) + i] = static_cast<unsigned char>(i * 7U);
+    if (!words.empty())
+        std::memcpy(frame.data() + sizeof(header) + K::query_words * sizeof(float), words.data(), words.size() * sizeof(std::uint32_t));
+    return frame;
+}
+std::vector<std::uint32_t> consume_frame(const std::vector<unsigned char>& frame, const K::DecodeHeader& expected,
+                                         std::size_t pools) {
+    if (frame.size() != K::prepare_bytes(pools) || std::memcmp(frame.data(), &expected, sizeof(expected)) != 0)
+        throw std::invalid_argument("prepare frame header / length mismatch");
+    std::vector<std::uint32_t> words(K::packed_key_words(pools));
+    if (!words.empty())
+        std::memcpy(words.data(), frame.data() + sizeof(expected) + K::query_words * sizeof(float), words.size() * sizeof(std::uint32_t));
+    return words;
+}
+void packed_keys(std::size_t pools) {
+    std::vector<std::uint32_t> full(pools);
+    std::array<std::vector<std::uint32_t>, 2> local{std::vector<std::uint32_t>(pools, 0xdeadbeefU),
+                                                     std::vector<std::uint32_t>(pools, 0xdeadbeefU)};
+    std::array<std::vector<std::uint32_t>, 2> v1{std::vector<std::uint32_t>(pools, 0U), std::vector<std::uint32_t>(pools, 0U)};
+    for (std::size_t pool = 0; pool < pools; ++pool) {
+        full[pool] = static_cast<std::uint32_t>((pool * 31) % 17);  // heavy ties across both owners
+        local[pool % 2][pool] = v1[pool % 2][pool] = full[pool];
+    }
+    require(K::packed_key_words(pools) == (pools + 1) / 2, "ceil(P / 2) words per rank");
+    require(K::prepare_bytes(pools) == sizeof(K::DecodeHeader) + K::query_words * 4 + ((pools + 1) / 2) * 4,
+            "prepare frame carries the owned half");
+    const auto header = K::decode_header(5, 3, pools * 4 + 3, false, pools);
+    require(header.layout == K::decode_wire_id && K::decode_wire_id != K::layout_id, "decode wire identity");
+    std::array<std::vector<unsigned char>, 2> frames;
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto words = K::pack_owned_keys(local[rank], rank);
+        require(words.size() == K::packed_key_words(pools), "both directions have one length");
+        if (rank == 1 && pools % 2 == 1) require(words.back() == 0U, "odd pool count pads rank 1 with zero");
+        frames[rank] = prepare_frame(header, words);
+    }
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        // The channel may deliver a frame in fragments; reassembly is byte concatenation.
+        const auto& sent = frames[1 - rank];
+        std::vector<unsigned char> received;
+        for (std::size_t at = 0, piece = 1; at < sent.size(); at += piece, piece = piece * 3 + 5)
+            received.insert(received.end(), sent.begin() + static_cast<std::ptrdiff_t>(at),
+                            sent.begin() + static_cast<std::ptrdiff_t>(std::min(sent.size(), at + piece)));
+        auto keys = local[rank];
+        K::scatter_peer_keys(consume_frame(received, header, pools), keys, rank);
+        require(keys == full, "packed exchange reconstructs the global keys");
+        require(keys == K::merge_score_keys(v1[rank], v1[1 - rank], rank), "packed exchange == v1 zero-padded merge");
+        if (pools > 512) {
+            std::vector<O::Candidate> a, b;
+            for (std::size_t pool = 0; pool < pools; ++pool) {
+                a.push_back({pool, pool * 4 + 3, static_cast<float>(keys[pool])});
+                b.push_back({pool, pool * 4 + 3, static_cast<float>(full[pool])});
+            }
+            require(O::select_global(a, pools * 4 + 3, 512) == O::select_global(b, pools * 4 + 3, 512),
+                    "packed exchange keeps top-k and ties");
+        }
+    }
+    // A v1 peer: layout_id header word and the whole zero-padded key array.
+    auto old_header = header;
+    old_header.layout = K::layout_id;
+    const auto old_frame = prepare_frame(old_header, v1[1]);
+    bool rejected = false;
+    try { (void)consume_frame(old_frame, header, pools); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "a v1 prepare frame is rejected");
+    auto stale = frames[1];
+    stale[0] ^= 1U;
+    rejected = false;
+    try { (void)consume_frame(stale, header, pools); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "a mismatched wire identity is rejected");
+}
+// Prefill pool windows (bulk kind 9): owned rows packed at j / 2, the merge equals the v1 zero-padded window merge.
+void packed_pool_windows() {
+    constexpr std::size_t dim = 3;
+    for (const std::uint64_t begin : {0ULL, 1ULL, 4096ULL, 4097ULL}) {
+        for (const std::size_t count : {std::size_t{1}, std::size_t{2}, std::size_t{5}, std::size_t{8}}) {
+            std::vector<float> full(count * dim);
+            for (std::size_t i = 0; i < full.size(); ++i) full[i] = static_cast<float>(begin * 10 + i) * 0.5F;
+            std::array<std::vector<float>, 2> v1{std::vector<float>(full.size(), 0.0F), std::vector<float>(full.size(), 0.0F)};
+            for (std::size_t j = 0; j < count; ++j)
+                for (std::size_t d = 0; d < dim; ++d) v1[(begin + j) % 2][j * dim + d] = full[j * dim + d];
+            std::array<std::vector<float>, 2> packed{K::pack_window_rows(v1[0], dim, begin, 0), K::pack_window_rows(v1[1], dim, begin, 1)};
+            require(packed[0].size() == packed[1].size() && packed[0].size() == ((count + 1) / 2) * dim,
+                    "pool window rows: ceil(count / 2) on both ranks");
+            for (unsigned rank = 0; rank < 2; ++rank) {
+                const auto merged = K::merge_window_rows(packed[rank], packed[1 - rank], count, dim, begin, rank);
+                require(merged == full, "packed pool window merge == the global window");
+            }
+        }
+    }
+    require(K::pool_window_kind != 6, "pool window bulk kind changed with the format");
 }
 
 void snapshots() {
@@ -173,6 +272,8 @@ int main() {
         for (const auto capacity : {4ULL, 8ULL, 12ULL, 8192ULL, 8444ULL, 8448ULL, 65536ULL, 65540ULL}) mapping(capacity);
         selection(8192); selection(65536); selection(65539);
         snapshots(); partials(); dump_format();
+        for (const std::size_t pools : {0U, 1U, 2U, 3U, 4U, 5U, 511U, 512U, 513U, 1024U, 1025U, 2049U}) packed_keys(pools);
+        packed_pool_windows();
         rejects([] { (void)K::storage_tokens(0); });
         rejects([] { (void)K::storage_tokens(7); });
         rejects([] { (void)K::storage_tokens(std::uint64_t{1} << 32); });

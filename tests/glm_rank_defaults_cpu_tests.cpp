@@ -118,7 +118,7 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 48);  // one item per environment selector
+    CHECK(rd::env_items().size() == 49);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
     for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
@@ -1154,6 +1154,14 @@ void test_pf_variants() {
     CHECK(s7.find("effective env STRIX_GLM_PF_OBAR=4 (explicit, item pf-obar-v10; resolved v4)\n") != std::string::npos);
     const auto sb = rd::print(resolve(cat(cat(kDeploy, kDecodeWork), {"--baseline"}), {}));
     CHECK(sb.find("STRIX_GLM_PF_OBAR=2 (baseline, item pf-obar-v10; resolved v2)\n") != std::string::npos);
+    // Cross-window merge: v1 by default and in the baseline, v2 only when asked, unknown values refused at startup.
+    CHECK(s10.find("STRIX_GLM_PF_MERGE=1 (default, item pf-merge-v2; resolved v1)\n") != std::string::npos);
+    CHECK(sb.find("STRIX_GLM_PF_MERGE=1 (") != std::string::npos);
+    CHECK(rd::print(resolve(cat(kDeploy, kDecodeWork), {{"STRIX_GLM_PF_MERGE", "2"}}))
+              .find("STRIX_GLM_PF_MERGE=2 (explicit, item pf-merge-v2; resolved v2)\n") != std::string::npos);
+    threw = false;
+    try { (void)resolve(cat(kDeploy, kDecodeWork), {{"STRIX_GLM_PF_MERGE", "3"}}); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
 }
 
 // Every value --all-on exports for a GLM lever (data/profile/all_on.json, the rows whose engines name glm) must be a

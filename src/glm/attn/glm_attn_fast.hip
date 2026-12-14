@@ -268,14 +268,17 @@ template <bool kTr> __device__ __forceinline__ float tree128_sel(float* s, unsig
 }
 // Shared R8 preparation: one 128-thread CTA per head/slot; thread i owns channel i.
 // This is the sole conv_state / conv_snap owner for shared-prep split modes.
-template <bool kSeq, bool kTr>
+// kGather (rows mode only): row y's conv_state is slot slots[y], the slot table passed in conv_snap's place (conv_snap
+// is read by kSeq only).
+template <bool kSeq, bool kTr, bool kGather = false>
 __global__ __launch_bounds__(128) void kda_prep_kernel(dev::KdaDev k, const float* qkv, const float* f,
                                                      const float* b, float* conv_state, float* conv_snap,
                                                      float* W, unsigned npos) {
+    static_assert(!kGather || !kSeq, "gathered slots are a rows-mode form");
     __shared__ float s[kTr ? 129 : 128];
     const unsigned i = threadIdx.x, h = blockIdx.x, H = k.heads, C = H * kKdaDim;
     const bool prep = true;
-    const unsigned slot = kSeq ? 0U : blockIdx.y;
+    const unsigned slot = kSeq ? 0U : (kGather ? reinterpret_cast<const std::uint32_t*>(conv_snap)[blockIdx.y] : blockIdx.y);
     float* cs = conv_state + static_cast<std::size_t>(slot) * 3 * C * 3;
     float st[3][3];
 #pragma unroll
@@ -343,11 +346,14 @@ __global__ __launch_bounds__(128) void kda_prep_kernel(dev::KdaDev k, const floa
 // Split column-quad CTAs own 64 columns each, base = (blockIdx.x % 2) * 64.
 // Split CTAs own disjoint columns; R10 is deferred to the finalizer.
 // kSp consumes shared prep from W; otherwise conv_state writes are also deferred to the finalizer.
-template <bool kSeq, unsigned Q, bool kIl, bool kTr, bool kSplit, bool kCq = false, bool kSp = false>
+// kGather (rows mode, shared prep only): row y's S is slot slots[y], the slot table passed in snap's place (snap is read
+// by kSeq only; with shared prep the producer never touches conv_state).
+template <bool kSeq, unsigned Q, bool kIl, bool kTr, bool kSplit, bool kCq = false, bool kSp = false, bool kGather = false>
 __global__ __launch_bounds__(kSplit ? 128 : (kCq ? 256 : 128 * Q)) void kda_fused_kernel(dev::KdaDev k, const float* qkv, const float* f, const float* gate,
                                                             const float* b, float* S, float* conv_state, float* y,
                                                             float* snap, float* conv_snap, unsigned* flag, unsigned npos, const float* W = nullptr) {
     static_assert(!kSp || kSplit, "shared prep requires split producers");
+    static_assert(!kGather || (kSp && !kSeq), "gathered slots need the rows-mode shared-prep producer");
     static_assert(Q == 2 || Q == 4 || Q == 8, "lanes per column");
     static_assert(!kCq || (!kIl && Q == 2 && (!kSplit || kSp)), "column quad requires Q2, non-interleaved, and shared prep when split");
     constexpr unsigned A = 32 / Q, CW = 32 / Q;  // k-values (a) per lane and per 32-block; columns per wave
@@ -365,7 +371,7 @@ __global__ __launch_bounds__(kSplit ? 128 : (kCq ? 256 : 128 * Q)) void kda_fuse
     }
     const bool prep = tau < kKdaDim;
     const unsigned i = prep ? tau : 0U;  // prep channel
-    const unsigned slot = kSeq ? 0U : blockIdx.y;
+    const unsigned slot = kSeq ? 0U : (kGather ? reinterpret_cast<const std::uint32_t*>(snap)[blockIdx.y] : blockIdx.y);
     float* Sh = S + (static_cast<std::size_t>(slot) * H + h) * kKdaDim * kKdaDim;
     float* cs = kSp ? nullptr : conv_state + static_cast<std::size_t>(slot) * 3 * C * 3;
     float st[3][3];
@@ -1415,6 +1421,48 @@ void kda_steps_seq(const dev::KdaDev& k, const float* qkv, const float* f, const
     if (npos == 0 || npos > kMaxRows) throw std::invalid_argument("glm attn: npos must be 1..8");
     kda_launch<true>(dim3(k.heads, 1), s, k, qkv, f, gate, b, S, conv_state, y, snap, conv_snap, flag, npos, prep);
     ok(hipGetLastError(), "glm fast kda_steps_seq");
+}
+bool kda_step_slots(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
+                    float* conv_state, float* y, unsigned* flag, unsigned rows, const std::uint32_t* slots, hipStream_t s,
+                    KdaPrepWork prep) {
+    check_rows(rows);
+    if (rows < 2 || slots == nullptr) return false;
+    // The form kda_launch<false> resolves for rows >= 2 (auto: cqst / cqs), and only that shared-prep form.
+    unsigned lanes = kda_lanes();
+    if (lanes == 1U) lanes = kda_tree() ? 232U : 200U;
+    if (lanes != 232U && lanes != 200U) return false;
+    // The workspace belongs to the execution owner (a captured graph keeps this address): no allocation here.
+    if (prep.data == nullptr || prep.floats < kda_prep_floats(k.heads, rows)) return false;
+    auto* table = reinterpret_cast<float*>(const_cast<std::uint32_t*>(slots));  // the snapshot operand slot carries the table
+    const dim3 grid(k.heads, rows);
+    if (lanes == 232U) {
+        kda_prep_kernel<false, true, true><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, table, prep.data, 1);
+        ok(hipGetLastError(), "glm fast kda gathered shared prep");
+        kda_fused_kernel<false, 2, false, true, true, true, true, true><<<dim3(k.heads * 2U, rows), 128, 0, s>>>(
+            k, qkv, f, gate, b, S, conv_state, y, table, nullptr, flag, 1, prep.data);
+        ok(hipGetLastError(), "glm fast kda gathered column-quad split producer (t)");
+        kda_r10_finalize_kernel<false, true><<<dim3(k.heads, rows), 128, 0, s>>>(k, qkv, gate, conv_state, y, 1, true);
+    } else {
+        kda_prep_kernel<false, false, true><<<grid, 128, 0, s>>>(k, qkv, f, b, conv_state, table, prep.data, 1);
+        ok(hipGetLastError(), "glm fast kda gathered shared prep");
+        kda_fused_kernel<false, 2, false, false, true, true, true, true><<<dim3(k.heads * 2U, rows), 128, 0, s>>>(
+            k, qkv, f, gate, b, S, conv_state, y, table, nullptr, flag, 1, prep.data);
+        ok(hipGetLastError(), "glm fast kda gathered column-quad split producer");
+        kda_r10_finalize_kernel<false, true><<<dim3(k.heads, rows), 128, 0, s>>>(k, qkv, gate, conv_state, y, 1, false);
+    }
+    ok(hipGetLastError(), "glm fast kda_step_slots");
+    return true;
+}
+unsigned kda_gather_min_rows() {
+    static const unsigned rows = [] {
+        const char* e = ::strix::levers::raw("STRIX_GLM_KDA_GATHER");
+        if (e == nullptr || *e == '\0') return 0U;
+        const std::string es(e);
+        for (unsigned v = 0; v <= kMaxRows; ++v)
+            if (v != 1U && es == std::to_string(v)) return v;
+        throw std::invalid_argument("STRIX_GLM_KDA_GATHER must be 0 (off) or a minimum row count 2..8");
+    }();
+    return rows;
 }
 void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s) {
     check_rows(rows);

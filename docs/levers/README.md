@@ -917,6 +917,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_BITCALC_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_BOUNDARY` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_BUF_ZERO` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_COHORT_LOOKUP` | flag | off | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_DECODE_SP4` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_DECODE_XCH` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_DRM_DEVICE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -933,6 +934,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_I4_CHAIN_GSAVE` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_IDENTITY` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_IDX_RG` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_KDA_GATHER` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_KDA_LANES` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_KDA_TREE` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_KVSHARD_DUMP` | text | site | diagnostic | `docs/engine/kv-sharding.es.md` |

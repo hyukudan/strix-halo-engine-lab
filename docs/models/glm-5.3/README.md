@@ -106,7 +106,7 @@ mismatch. `0` restores the legacy path. Restart both ranks after a change.
 `0` or `1`.
 
 Prefill kernel variant selectors (`STRIX_GLM_PF_HC`, `_MLA`, `_IDX`, `_SELECT`, `_OBAR`, `_MLA_GEMM`, `_SCORES`,
-`_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`) share one table used by the engine and by `--print-effective-config`. Unset selects
+`_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`, `_MERGE`) share one table used by the engine and by `--print-effective-config`. Unset selects
 the default; any set value, empty included, must be a listed variant or startup is refused with
 `ENV='v' is not a known variant (allowed: ...; unset = D)`. The effective-config line reports the variant that
 runs.
@@ -117,6 +117,7 @@ runs.
 | `STRIX_GLM_PF_MLA` | 2, 1 |
 | `STRIX_GLM_PF_IDX` | 3, 2, 1 |
 | `STRIX_GLM_PF_SELECT` | 2, 1 |
+| `STRIX_GLM_PF_MERGE` | 1, 2 (2 = opt-in wave-scan cross-window merge of the bounded indexer, same token lists; device gate pending) |
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
@@ -215,6 +216,13 @@ values `0` = off, `coupled`, `rejection`; resolved by the same profile resolutio
 `effective serve-sampled-mtp=...`). With `coupled` one sampled request in flight decodes through MTP, and rank 0 decides every verify row with the request's sampler over the
 row's full vocabulary (rank 1 sends its half), accepting a draft only when it equals that sampled token, so a seed gives the tokens of plain sampling. From temperature 0.7 the drafts are drawn from the drafter's rows the same way. `rejection` selects rejection sampling (exact in distribution, not the tokens of plain sampling; `--profile fast` or `turbo` only). Draft counts are in `strix.sampling_receipt`; the response's `strix.mtp_*` fields read 0 on this server, greedy or sampled. `--selftest N` on rank 0 (no HTTP) runs N built-in
 prompts together and each alone and reports EXACT/FAIL with tok/s per concurrency level.
+
+Opt-in cohort controls, off by default and pending their pair gates and timing on this build:
+`STRIX_GLM_COHORT_LOOKUP=1` adds each request's own prompt lookup to the MTP drafts (needs `STRIX_SPEC_ARBITER` on;
+declined with rejection-sampled windows; stderr prints `glm cohort lookup: on` or the reason); the target verifies
+every window, so tokens are unchanged. `STRIX_GLM_KDA_GATHER=N` (N = 2..8) runs decode rows whose KDA slots are
+distinct but not consecutive as one gathered launch once a chunk has N such rows (same arithmetic as one launch per
+row). With sampled MTP on, greedy requests keep the deferred draft-context tape (reason `admitted-greedy-lanes`).
 
 `--prefix-cache-gib G` sets the host-RAM prompt snapshot LRU to G GiB per rank (default 4;
 `--prefix-cache-gib 0` turns it off; set the same budget on both ranks). Stores require both ranks to snapshot successfully and each rank to have
