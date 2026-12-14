@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/step_planner.hpp"
+#include "strix/serve/slot_windows.hpp"
 
 // Rank-0 scheduling arithmetic. All times are milliseconds; no device or wall-clock reads.
 #include <algorithm>
@@ -106,6 +107,52 @@ inline bool reorder_prompts(Sched sched, bool enabled, bool head_protected) {
 enum class Command : std::uint32_t { heartbeat = 1, prefill = 2, step = 3, shutdown = 4, unit = 5, cancel = 6, draft = 7, taps = 8, park = 9, nest = 10, resume_parked = 11, check = 12, retire = 13, session = 14, state = 15, input = 16 };
 inline constexpr std::uint32_t kSampleOutput = 1U << 31; // unit requests sampling, step also carries a sampled-row mask
 
+// A private step has at most eight rows. Only a sampled multi-row window
+// with a live drafter can disagree with the runner's greedy tap prefix.
+// Its final counts travel in window order, before either rank can reuse taps.
+struct SampledStepTaps {
+    std::uint32_t deferred = 0;
+    std::array<strix::session::SlotRows, 8> lanes{};
+    std::size_t count = 0;
+    std::array<std::uint32_t, 8> keep{};
+
+    template<class Control>
+    SampledStepTaps(const Control& c, std::uint32_t sampled) {
+        if (!sampled || !c.append) return;
+        if (c.rows > lanes.size() || c.rows > std::size(c.row) || (sampled >> c.rows))
+            throw std::runtime_error("control channel: sampled tap geometry");
+        for (std::uint32_t first = 0; first < c.rows;) {
+            const auto slot = c.row[first].slot;
+            if (slot >= lanes.size()) throw std::runtime_error("control channel: sampled tap slot");
+            auto end = first + 1U;
+            while (end < c.rows && c.row[end].slot == slot) ++end;
+            const auto width = end - first;
+            lanes[count++] = {slot, width};
+            if (width > 1U && ((sampled >> first) & ((1U << width) - 1U)))
+                deferred |= c.append & (1U << slot);
+            first = end;
+        }
+    }
+
+    template<class Engine, class Runner, class Control>
+    void commit(Engine& eng, Runner& run, const Control& c, bool lead) {
+        if (!deferred) return;
+        const auto groups = std::span(lanes).first(count);
+        const auto kept = std::span(keep).first(count);
+        const auto rows = std::span(c.row, c.rows);
+        if constexpr (requires { run.commit_taps(rows, deferred, groups, kept); }) {
+            std::array<std::uint8_t, 8> local{}, peer{};
+            if (lead) {
+                strix::serve::check_slot_keeps("minimax sampled step", groups, kept);
+                for (std::size_t i = 0; i < count; ++i) local[i] = static_cast<std::uint8_t>(kept[i]);
+            }
+            eng.exchange_bytes(local.data(), peer.data(), local.size());
+            if (!lead) std::copy_n(peer.begin(), count, kept.begin());
+            if (run.commit_taps(rows, deferred, groups, kept) && lead) run.synchronize();
+        } else throw std::runtime_error("control channel: sampled tap commit unavailable");
+    }
+};
+
 // A follower only replays the lead's payload. No policy, cancellation ticket or clock is consulted.
 template<class Control, class Engine, class Runner, class Receive>
 bool replay_command(const Control& c, Engine& eng, Runner& run, Receive receive) try {
@@ -175,10 +222,12 @@ bool replay_command(const Control& c, Engine& eng, Runner& run, Receive receive)
         if (c.rows > std::size(c.row)) throw std::runtime_error("control channel: step count");
         const auto mask = (c.pflags & kSampleOutput) != 0U ? c.pflags & ~kSampleOutput : 0U;
         if (mask >> c.rows) throw std::runtime_error("control channel: sampling row mask");
-        (void)run.step(std::span(c.row, c.rows), c.append);
+        SampledStepTaps taps(c, mask);
+        (void)run.step(std::span(c.row, c.rows), c.append & ~taps.deferred);
         if (mask) {
             if constexpr (requires { run.sample_outputs(c.rows, mask); }) run.sample_outputs(c.rows, mask);
             else throw std::runtime_error("control channel: sampling unavailable");
+            taps.commit(eng, run, c, false);
         }
         break;
     }

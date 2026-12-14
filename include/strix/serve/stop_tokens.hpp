@@ -1,14 +1,14 @@
 #pragma once
 
+#include "strix/core/parse_number.hpp"
+
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace strix::serve {
@@ -67,14 +67,35 @@ inline void read_stop_token_list(std::string_view text, std::string_view option,
     for (std::size_t begin = 0;;) {
         const auto comma = text.find(',', begin);
         const auto item = text.substr(begin, comma == std::string_view::npos ? comma : comma - begin);
-        std::uint32_t id = 0;
-        const auto parsed = std::from_chars(item.data(), item.data() + item.size(), id);
-        if (item.empty() || parsed.ec != std::errc{} || parsed.ptr != item.data() + item.size()) refuse();
-        add_stop_token(stops, id);
+        const auto id = core::parse_number<std::uint32_t>(item);
+        if (!id) refuse();
+        add_stop_token(stops, *id);
         if (comma == std::string_view::npos) return;
         begin = comma + 1U;
     }
 }
+
+// Explicit IDs replace tokenizer stops in either option order. Token-ID
+// commands defer all tokenizer I/O until this choice is final.
+class StopTokenCli {
+public:
+    template<class Next>
+    bool read(std::string_view flag, Next&& next) {
+        if (flag == "--stop-on-eos") tokenizer_ = true;
+        else if (flag == "--stop-token") read_stop_token_list(next(), flag, ids_);
+        else return false;
+        return true;
+    }
+
+    template<class Discover>
+    [[nodiscard]] std::vector<std::uint32_t> resolve(Discover&& discover) const {
+        return tokenizer_ && ids_.empty() ? discover() : ids_;
+    }
+
+private:
+    bool tokenizer_ = false;
+    std::vector<std::uint32_t> ids_;
+};
 
 [[nodiscard]] inline bool is_stop_token(std::span<const std::uint32_t> sorted_stops, std::uint32_t id) noexcept {
     return std::binary_search(sorted_stops.begin(), sorted_stops.end(), id);

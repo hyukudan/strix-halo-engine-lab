@@ -30,6 +30,25 @@ void reject_quant(std::span<const float> values) {
     expect(a && b,"production and independent quantizer reject invalid group");
 }
 void tests(bool exhaustive) {
+    for (const unsigned down : {12U, 13U, 14U})
+        expect(raw_slot_clear_words(1536U, 12U, 12U, down, 3, false) == 0U &&
+               raw_slot_clear_words(1536U, 13U, 13U, down, 3, false) == 0U,
+               "plain FP16 K-quant raw slots need no accumulator clear");
+    expect(raw_slot_clear_words(1536U, 12U, 12U, 14U, 3, true) == 1536U &&
+           raw_slot_clear_words(1536U, 12U, 12U, 12U, kquant_gate_a8_form, false) == 1536U &&
+           raw_slot_clear_words(1536U, 12U, 12U, 7U, 3, false) == 1536U &&
+           raw_slot_clear_words(1536U, 12U, 13U, 14U, 3, false) == 1536U,
+           "other projection forms retain their complete clear");
+    std::array<std::uint32_t, 4096> status{};
+    status[4095] = 8U;
+    status[231] = 0x80000009U;
+    const auto fault = first_prefill_fault(status);
+    expect(fault.row == 231U && fault.mask == 0x80000009U, "preserve first failing row and all error bits");
+    status[0] = 1U;
+    expect(first_prefill_fault(status).row == 0U, "first row error");
+    status[0] = status[231] = 0U;
+    expect(first_prefill_fault(status).row == 4095U &&
+           first_prefill_fault(std::span(status).first(16)).mask == 0U, "short retry excludes stale status tail");
     expect(wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 7U) &&
            wmma_window_supported(2560U, max_rows, 128U, 13U, 13U, 8U) &&
            wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 0U),

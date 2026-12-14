@@ -31,6 +31,7 @@
 #include "moe_core/grouped_row_image.hpp"
 #include "moe_core/grouped_row_iu4.hpp"
 #include "moe_core/route_tap_hip.hpp"
+#include "ernie/hip/ffn_geometry.hpp"
 #include "moe_core/expert_rows_plan.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_wave_split.hpp"
@@ -68,12 +69,8 @@ struct RouteMath {
 // The checkpoint's router as a policy object (the reference shape binds the same fields: checked at construction).
 inline constexpr moe::RoutePolicy kFfnRoute{
     .score = moe::RouteScore::sigmoid, .selection_bias = true, .key = moe::RouteKey::float_serial,
-    .order = moe::RouteOrder::selection, .experts = 512U, .top_k = 10U, .n_group = 1U, .topk_group = 1U,
+    .order = moe::RouteOrder::selection, .experts = kFfnExperts, .top_k = kFfnTopK, .n_group = 1U, .topk_group = 1U,
     .renormalize = true, .renorm_single = true, .renorm_eps = 1e-20F, .scale = 1.0F};
-
-// Shape of the MoE branch (the checkpoint's: 512 experts, top-10, 2048-wide latent and experts, 4096 hidden).
-inline constexpr unsigned kFfnTopK = 10U, kFfnExperts = 512U, kFfnLatent = 2048U, kFfnHidden = 4096U, kFfnExpertWidth = 2048U;
-inline constexpr unsigned kFfnTileMin = 4U;  // smallest expert tile of the planner (sizes the plan tables)
 
 // Transient device buffers of FfnLayer::rows for up to rows() rows per chunk. One object serves every FfnLayer of an owner:
 // the layers run one at a time on one stream and nothing in here survives a call (the route of the last chunk stays readable
@@ -98,6 +95,7 @@ public:
     // MoE buffers: latent, router logits, route, plan, expert rows, combine, fc2, shared expert.
     void need_moe() {
         if (latent != nullptr) return;
+        const auto before = bytes();
         const std::size_t R = rows_;
         latent = take<float>(R * kFfnLatent);
         logits_sel = take<float>(R * kFfnExperts);
@@ -115,7 +113,10 @@ public:
         sd = take<float>(R * kFfnHidden);
         weights = take<float>(R * kFfnTopK);
         ids = take<std::uint32_t>(R * kFfnTopK);
-        plan = take<unsigned>(moe_core::expert_rows::words<kFfnExperts, kFfnTopK>(rows_, kFfnTileMin));
+        const auto words = moe_core::expert_rows::words<kFfnExperts, kFfnTopK>(rows_, kFfnTileMin);
+        plan = take<unsigned>(words);
+        if (bytes() - before != ffn_moe_bytes(rows_) + words * sizeof(unsigned))
+            throw std::logic_error("ERNIE ffn: inconsistent MoE scratch layout");
     }
     // BF16 images of the latent rows and of the activated expert rows (grouped expert tile, FAST).
     void need_images() {
@@ -324,6 +325,12 @@ public:
     void set_clock(StepClock* clock) { clock_ = clock; }  // nullptr = no step marks
 
     hipError_t rows(const float* x, unsigned rows, float* out, hipStream_t stream) {
+        return rows_observed(x, rows, out, stream, [](unsigned) { return hipSuccess; });
+    }
+
+    // The observer can consume the complete route before scratch is reused.
+    template<class Observer>
+    hipError_t rows_observed(const float* x, unsigned rows, float* out, hipStream_t stream, Observer observe) {
         try {
             // Chunk rows: the grouped expert tile takes the whole step (its rows per expert set its speed); the row sweep
             // keeps the 128-row chunks it is measured fastest at (8K EXACT: 2.6 ms per row over the rank's MoE layers at
@@ -331,11 +338,12 @@ public:
             // the chunk, so EXACT is unchanged by either size.
             const bool grouped = grouped_route(rows) != moe_core::grouped_row_iu4::Route::sweep;
             iu4_encoded_ = false;  // the shared codes scratch holds another layer's codes since this layer last ran
-            const unsigned step = tp_ || grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
+            const unsigned step = ffn_chunk_rows(sc_->rows(), tp_ != nullptr, grouped);
             for (unsigned first = 0; first < rows; first += step) {
                 const unsigned n = std::min(step, rows - first);
                 const auto status = chunk(x + std::size_t{first} * kHidden, n, out + std::size_t{first} * kHidden, stream);
                 if (status != hipSuccess) return status;
+                if (const auto seen = observe(n); seen != hipSuccess) return seen;
             }
         } catch (const std::exception&) {
             return hipErrorUnknown;
@@ -348,7 +356,6 @@ private:
         const Matrix *w1 = nullptr, *w3 = nullptr, *w2 = nullptr;
     };
     static constexpr unsigned kTileMin = kFfnTileMin, kGroupedCap = 256U;  // kGroupedCap: rows per grouped expert tile
-    static constexpr unsigned kSweepChunk = 128U;                           // rows per chunk of the row-sweep expert path
     bool grouped_images() const { return grouped_experts_ && expert_format_ == wd::Format::mxfp4_b32; }
     moe_core::grouped_row_iu4::Route grouped_route(unsigned rows) const {
         return moe_core::grouped_row_iu4::select(iu4_gate_up_, grouped_images(), expert_tile_ != 0U,
@@ -629,9 +636,9 @@ private:
         if (route != hipSuccess) return route;
         if (layer_ && moe_core::route_tap_active()) {
             // Emit the same route record boundaries on the sweep and the grouped arm.
-            for (unsigned first = 0; first < n; first += kSweepChunk) {
+            for (unsigned first = 0; first < n; first += kFfnSweepRows) {
                 const auto at = std::size_t{first} * kTopK;
-                moe_core::route_tap(*layer_, std::min(kSweepChunk, n - first), kTopK, kExperts, sc.ids + at, sc.weights + at, s);
+                moe_core::route_tap(*layer_, std::min(kFfnSweepRows, n - first), kTopK, kExperts, sc.ids + at, sc.weights + at, s);
             }
         }
         last_n_ = n;

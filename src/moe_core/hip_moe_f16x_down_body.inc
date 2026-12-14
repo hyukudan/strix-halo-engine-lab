@@ -283,10 +283,10 @@
         const float unscale=ldexpf(1.0F,-exp_of(a));
 #ifdef STRIX_F16X_DOWN_COMPACT
         if constexpr(STRIX_F16X_DOWN_COMPACT) {
+            // One packed word per lane (moe_route_bf16_store_pair): a depends only on the half-wave, so lane i ^ 1 is here.
             auto* const dots=reinterpret_cast<std::uint16_t*>(at(view.rawdots,row_of(a)));
-            const auto column=std::uint64_t{slot_of(a)}*hidden+tile*Columns+32U*cg+i;
-            ::strix::moe_route_bf16_store(dots,column,acc[mi][0][e]*unscale);
-            ::strix::moe_route_bf16_store(dots,column+16U,acc[mi][1][e]*unscale);
+            const auto group=std::uint64_t{slot_of(a)}*hidden+tile*Columns+32U*cg;
+            ::strix::moe_route_bf16_store_pair(dots,group,i,acc[mi][0][e]*unscale,acc[mi][1][e]*unscale);
             continue;
         }
 #endif

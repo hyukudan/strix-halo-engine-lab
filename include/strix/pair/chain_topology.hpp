@@ -41,7 +41,9 @@ inline std::vector<RankDecl> ranks(const device::Topology& topology, double refe
     for (const auto& n : topology.nodes) {
         RankDecl r;
         r.name = n.id;
-        r.capacity_bytes = double(n.memory_bytes);
+        r.capacity_bytes = static_cast<double>(n.placement_bytes());
+        if (n.observation.free_bytes && r.capacity_bytes == 0)
+            throw std::invalid_argument("no available memory on rank " + std::to_string(n.rank));
         r.prefill_rows_per_s = max_tflops > 0.0 && n.fp16_tflops > 0.0 ? reference_rows_per_s * n.fp16_tflops / max_tflops
                                                                         : reference_rows_per_s;
         r.read_bytes_per_ms = n.memory_gbytes_ps * 1e6;
@@ -54,15 +56,15 @@ inline bool memory_declared(const device::Topology& topology) {
     return std::all_of(topology.nodes.begin(), topology.nodes.end(), [](const auto& n) { return n.memory_bytes > 0U; });
 }
 // Line hops rank r <-> r + 1: the declared rate of the link(s) between them (measured over class nominal, parallel
-// links summed: Topology::direct_gbytes_ps) and the declared round trip as latency.
+// links summed) and the slowest participating round trip as latency.
 inline std::vector<HopDecl> line_hops(const device::Topology& topology) {
     std::vector<HopDecl> hops;
     for (std::uint32_t r = 0; r + 1U < topology.size(); ++r) {
-        const auto ls = topology.links_between(r, r + 1U);
-        if (ls.empty())
+        const auto cost = topology.direct_cost(r, r + 1U);
+        if (!cost.rails)
             throw std::invalid_argument("ranks must be declared on a line: no link between " + topology.nodes[r].id + " and " +
                                         topology.nodes[r + 1U].id);
-        hops.push_back({topology.direct_gbytes_ps(r, r + 1U) * 1e6, ls.front()->rtt_us / 1000.0});
+        hops.push_back({cost.bytes_per_ms(), cost.latency_ms()});
     }
     return hops;
 }

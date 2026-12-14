@@ -318,9 +318,16 @@ EncoderForms EncoderForms::from_env() {
         f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", false);
         f.key_range = envcfg::flag("STRIX_VISION_KEY_RANGE", false);
         f.packed_project = envcfg::flag("STRIX_VISION_PROJECT_PACKED", false);
+        f.pack_tiled = envcfg::flag("STRIX_VISION_PACK_TILED", false);
+        f.stage_f16 = envcfg::flag("STRIX_VISION_STAGE_F16", false);
         return f;
     }();
     return forms;
+}
+
+bool layout::fused_epilogue() {
+    static const bool on = envcfg::flag("STRIX_VISION_GEMM_EPILOGUE", true);
+    return on;
 }
 
 bool resident_from_env() {

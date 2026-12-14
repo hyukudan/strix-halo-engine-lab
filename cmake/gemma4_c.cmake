@@ -26,7 +26,7 @@ if(TARGET strix_gemma4_device)
     strix_target_warnings(strix-gemma4-dflash-device-probe)
     if(BUILD_TESTING)
         add_executable(strix-gemma4-dflash-device-tests tests/gemma4_dflash/device_tests.cpp tests/gemma4_dflash/device_cycle_tests.cpp)
-        target_link_libraries(strix-gemma4-dflash-device-tests PRIVATE strix_gemma4_dflash_device)
+        target_link_libraries(strix-gemma4-dflash-device-tests PRIVATE strix_gemma4_dflash_device strix_gemma4_prefill)
         strix_target_warnings(strix-gemma4-dflash-device-tests)
         add_test(NAME strix-gemma4-dflash-device-tests COMMAND strix-gemma4-dflash-device-tests
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/gemma4_dflash/fixtures")
@@ -35,7 +35,7 @@ if(TARGET strix_gemma4_device)
         set_tests_properties(strix-gemma4-dflash-device-tests strix-gemma4-dflash-device-off-tests
             PROPERTIES TIMEOUT 60 LABELS "gpu;gemma4")
         set_tests_properties(strix-gemma4-dflash-device-off-tests PROPERTIES
-            ENVIRONMENT "STRIX_G4_SHARED_WEIGHTS=0;STRIX_G4_NORM_GROUP=0;STRIX_G4_NORM_SEARCH=0;STRIX_G4_NORM_PREFETCH=0")
+            ENVIRONMENT "STRIX_G4_SHARED_WEIGHTS=0;STRIX_G4_NORM_GROUP=0;STRIX_G4_NORM_SEARCH=0;STRIX_G4_NORM_PREFETCH=0;STRIX_G4_PREFILL_DEVICE_FINITE=0")
     endif()
 elseif(TARGET strix_gemma4_ref)
     add_library(strix_gemma4_dflash_device_host_compile OBJECT EXCLUDE_FROM_ALL

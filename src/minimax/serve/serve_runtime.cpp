@@ -18,6 +18,8 @@
 #include "minimax/xfer/minimax_xfer.hpp"
 #include "minimax/pfx/pf_startup.hpp"
 #include "strix/minimax/session_startup.hpp"
+#include "strix/minimax/asset_input.hpp"
+#include "strix/pair/replicated_state.hpp"
 #include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/co_forward_policy.hpp"
@@ -52,13 +54,13 @@ using Borrowed = strix::xport::BorrowedTransport<
 // prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
 // context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
 // generations count the calls, the same on both ranks.
-// Drafter contexts for prompts beyond one engine chunk (default on; STRIX_MM_SERVE_DSPARK_LONG=0 or baseline mode keeps
-// the one-chunk limit). The runner's prefill tap sink receives every chunk's taps in order (Engine::prefill_resume calls
-// it per chunk, as strix-minimax-rank's session does), so the drafter context covers the whole prompt; a prompt with a
-// context runs chunk-serial (the grouped unit carries no taps), the same bits.
+// Drafter contexts beyond one chunk are opt-in with one slot. Engine::prefill_resume streams each
+// chunk's taps in order. A prompt with a context runs chunk-serial because grouped units carry no taps.
 struct CohortNative {
-    explicit CohortNative(Runner& runner, bool by_slot) : run(runner), slot_draft(by_slot) {}
+    CohortNative(Runner& runner, bool by_slot, std::string producer)
+        : run(runner), state_producer(std::move(producer)), slot_draft(by_slot) {}
     Runner& run;
+    std::string state_producer;
     bool slot_draft;
     const bool append_sync = ms::serve_append_sync(strix::envcfg::text("STRIX_MM_SERVE_APPEND_SYNC"),
                                                    ms::serve_baseline(strix::envcfg::text));
@@ -127,6 +129,10 @@ struct CohortNative {
         if (append != 0U && append_sync) Runner::synchronize();
         return next;
     }
+    void commit_taps(std::span<const mm::Row> rows, std::uint64_t append,
+                     std::span<const strix::session::SlotRows> lanes, std::span<const std::uint32_t> keep) {
+        if (run.commit_taps(rows, append, lanes, keep) && append_sync) Runner::synchronize();
+    }
     void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
                std::vector<double>& probability) {
         const auto d = run.draft(slot, anchor, pos);
@@ -149,8 +155,9 @@ struct CohortNative {
     // Lane state (the shared KV home): this rank's K / V / index rows of the slot, rank-local, no exchange.
     std::size_t state_row_bytes() const { return mm::Engine::kStateRowBytes; }
     std::string state_layout() const {  // a share is this rank's half of the pair at this capacity and row size
-        return "minimax-kv-rows-v1 rank " + std::to_string(run.eng.rank()) + " capacity " +
-               std::to_string(run.eng.capacity()) + " row " + std::to_string(mm::Engine::kStateRowBytes);
+        return "minimax-kv-rows-v2 rank " + std::to_string(run.eng.rank()) + " capacity " +
+               std::to_string(run.eng.capacity()) + " row " + std::to_string(mm::Engine::kStateRowBytes) +
+               " producer " + state_producer;
     }
     std::vector<std::uint8_t> export_state(std::uint32_t slot, std::uint64_t rows) {
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
@@ -160,8 +167,7 @@ struct CohortNative {
     void import_state(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, std::span<const std::uint8_t> bytes) {
         if (rows > captured || bytes.size() != static_cast<std::size_t>(captured) * mm::Engine::kStateRowBytes)
             throw std::invalid_argument("MiniMax cohort route: slot state size");
-        // every captured row (export layout); the frontier is `rows`, rows past it are rewritten before any read
-        run.eng.import_rows(slot, 0, captured, bytes.data());
+        run.eng.import_prefix(slot, rows, captured, bytes.data());
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
     }
 };
@@ -221,6 +227,7 @@ class NativeAssets final : public ServiceAssets {
     }
 public:
     explicit NativeAssets(const ServePreparation& p) : settings(p) {
+        shared.sampler_options = p.sampler_options;
         try {
         sv::StartupPhases phases;
         mm::Options opt{p.opt.model_dir,p.opt.rank,p.opt.slots,p.opt.capacity,p.opt.max_rows};
@@ -295,12 +302,9 @@ public:
         }
         // The prefill exchange module is decided before model loading. Pair hello checks
         // the same route, chunk size and CRC settings before either rank serves work.
-        // Unset: loaded and enabled on USB4 outside baseline mode, as strix-minimax-rank does; STRIX_MM_SERVE_PFX=0
-        // keeps the communicator prefill exchange and =1 enables the module on any transport.
-        // STRIX_MM_PFX=on|load|off applies as on the rank CLI.
-        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", std::string_view(transport_spec).starts_with("usb4"),
-                                                   strix::EnvFlagMatch::exact) &&
-                               !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
+        const bool serve_pfx = md::serve_pfx_default(cli);
+        const bool long_contexts = ms::serve_long_prompt_contexts(
+            strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup), opt.slots);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
         comm_owner = std::make_unique<strix::dist::Communicator>(group, std::make_unique<Borrowed>(*transport),
                                                                  std::move(gpu_direct), max_bytes);
@@ -418,10 +422,8 @@ public:
         // Agreed on both ranks: a prefix vote cast only for the cohort route does not turn reuse on in the private lead.
         if (!cohort_route && prefix_agreed && !lead::prefix_cache_requested()) prefix_agreed = false;
         cohort_options.reuse_rows = cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U;
-        // Named sessions on the shared route (both ranks voted sessions and prefix reuse): their complete turns are kept
-        // (decode rows included) and restored cut to the prefill reuse alignment, so ids equal the cold run.
-        const bool cohort_turns = cohort_route && prefix_agreed && session_vote && session_config.enabled;
-        cohort_options.keep_turns = cohort_route && prefix_agreed && (conversation_agreed || cohort_turns);
+        // A named turn keeps the whole history, with prefill provenance recorded separately.
+        bool cohort_turns = cohort_route && prefix_agreed && session_vote && session_config.enabled;
         if (cohort_route)
             std::printf("minimax serve: cohort route prefix reuse %s\n", prefix_agreed ? "on (slot prefixes, aligned)" : "off");
         if (prefix_requested && !prefix_agreed)
@@ -434,7 +436,33 @@ public:
         run.conversation = conversation_agreed;
         shared.conversation = conversation_agreed;
         eng.set_unaligned_resume(conversation_agreed);
-        if (prefix_agreed) {
+        strix::LoaderSnapshot tokenizer_snapshot;
+        if (cohort_options.reuse_rows) {
+            // Include the actual loaded files and executable (including the chat template).
+            // Only rank 0 reads the tokenizer. Recheck that same file after parsing.
+            auto snapshot = eng.loader_snapshot();
+            if (opt.rank == 0U && !check_only) {
+                const assets::Input tokenizer_input(opt.model_dir + "/tokenizer.json", &tokenizer_snapshot);
+                snapshot.insert(snapshot.end(), tokenizer_snapshot.begin(), tokenizer_snapshot.end());
+            }
+            cli.rank = opt.rank;
+            const auto model = strix::model_content_identity_hex(pair_model_identity);
+            auto fields = defaults::cohort_cache_fields(cli, lookup, model, strix::route::fingerprint(),
+                                                        cohort_options.reuse_rows, eng.max_step_rows());
+            fields["gpu-runtime"] = ds::DeviceDrafter::runtime_identity();
+            const auto record = session::compatibility(std::move(fields), snapshot, "/proc/self/exe");
+            const auto producer = strix::sha256_bytes(std::as_bytes(std::span(record)));
+            const auto limit = defaults::cohort_state_budget(lookup, session_options.budget);
+            const auto pair = strix::pair::agree_state_retention(opt.rank, producer.bytes, limit, [&](auto send, auto recv) {
+                eng.exchange_bytes(send.data(), recv.data(), send.size_bytes());
+            });
+            cohort_options.state_budget = pair.budget;
+            cohort_turns = cohort_turns && pair.budget != 0U;
+            shared.prefix_identity = {model, session::sha(pair.producers), "minimax-kv-rows-tp2-v2", 1};
+            std::printf("rank %u: MiniMax cohort snapshot bytes=%llu local-limit=%llu policy=%s\n", opt.rank,
+                        static_cast<unsigned long long>(pair.budget), static_cast<unsigned long long>(limit),
+                        !pair.budget ? "off-no-budget" : pair.budget < limit ? "peer-limited" : "local-limit");
+        } else if (prefix_agreed) {
             const auto snapshot = eng.loader_snapshot();
             strix::verify_loader_snapshot(snapshot);
             const auto record = strix::minimax::session::compatibility(
@@ -550,8 +578,7 @@ public:
             shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
-            shared.policy.context_rows = ms::serve_long_prompt_contexts(
-                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : 0U;
+            shared.policy.context_rows = long_contexts ? eng.capacity() : 0U;
             shared.policy.draft_slots = static_cast<std::uint32_t>(std::clamp(env_num("STRIX_MM_SERVE_DRAFT_SLOTS", 8), 1.0, 8.0));
         }
         auto& session_service = sessions;
@@ -600,10 +627,11 @@ public:
                 strix::profile::name(resolution.profile), levers);
         }
         const auto tok=MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json");
+        strix::verify_loader_snapshot(tokenizer_snapshot);
         run.sampling_vocab = tok->vocab_size();
         tokenizer=api_tokenizer(tok);
         if (cohort_route) {
-            cohort_native = std::make_unique<CohortNative>(run, slot_draft);
+            cohort_native = std::make_unique<CohortNative>(run, slot_draft, shared.prefix_identity.profile);
             cohort_lead = cohort::make_lead(*cohort_native, eng, eng.slots(), cohort_options);
             {  // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
                 const auto phase = strix::serve::co_forward_phase_program(strix::minimax::defaults::profile_resolution(lookup, settings.opt.rank).profile, {});
@@ -617,8 +645,7 @@ public:
             drafter_policy.inflight = cohort_options.drafter_inflight;
             drafter_policy.live_gate = lane_spec == sv::PairLaneSpec::speculate;
             drafter_policy.chunk_rows = opt.max_rows;
-            drafter_policy.max_rows = ms::serve_long_prompt_contexts(
-                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : opt.max_rows;
+            drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows;
             drafter_policy.prompt_text = [tok](const std::vector<std::uint32_t>& ids) { return tok->decode(ids, true); };
             auto hooks = cohort::session_hooks(eng.capacity(), cohort_options.sampling, shared.sampler_options,
                                                std::move(drafter_policy), [this] {
@@ -629,16 +656,17 @@ public:
             if (cohort_options.reuse_rows != 0U) {
                 // The shared KV home (CohortLaneStore): prompt checkpoints of the slots' reuse-aligned prefill rows, each
                 // rank holding its own share (one logical payload per lane), under the session layer's RAM budget.
-                hooks.retention.identity = {opt.model_dir.substr(opt.model_dir.find_last_of('/') + 1), "default",
-                                            "minimax-kv-rows-v1-c" + std::to_string(eng.capacity()), 1};
+                hooks.retention.identity = shared.prefix_identity;
+                hooks.retention.fixed_prefill_row_bytes = mm::Engine::kStateRowBytes;
                 hooks.retention.policy.max_entries = 64;
-                hooks.retention.policy.max_bytes = session_config.ram_bytes != 0U ? session_config.ram_bytes : 4ULL << 30U;
-                if (cohort_turns || conversation_agreed) {
+                hooks.retention.policy.max_bytes = cohort_options.state_budget;
+                if (cohort_turns || conversation_agreed)
+                    hooks.retention.resident = sv::CohortRetention::Resident::prompt;
+                if (cohort_turns) {
                     // conversation mode: named sessions keep their complete turns (session / session_id), at most
                     // max_parked of them, each bounded by the whole context's rows
                     hooks.retention.policy.completed_turns = true;
                     hooks.retention.policy.max_entries = std::max<std::uint64_t>(session_config.max_parked, 1U);
-                    hooks.retention.resident = sv::CohortRetention::Resident::conversation;
                     const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
                     session_enabled = true;  // the API passes `session` to the job (the shared home keeps the turns)
                     hooks.turn = [turn_bytes](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
@@ -767,7 +795,7 @@ public:
     }
     int follow() override {
         if(cohort_route) {
-            cohort_native=std::make_unique<CohortNative>(*runner_owner, slot_draft);
+            cohort_native=std::make_unique<CohortNative>(*runner_owner, slot_draft, shared.prefix_identity.profile);
             // after rank 0's idle keepalive both ranks are at an idle boundary: the private follower's heartbeat quiesce
             const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->slots(),cohort_options,
                                                [this]{ runner_owner->quiesce(); });

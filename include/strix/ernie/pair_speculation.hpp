@@ -32,16 +32,39 @@ public:
 
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("ernie pair: prompt must use the layer pipeline as one call");
-        device_.reset();
-        position_ = static_cast<std::uint32_t>(prompt.size());
+        return open_prompt(prompt, 0U);
+    }
+    // Prefix reuse of a cohort lane (CohortOp::resume, negotiated in agree_cohort): both ranks still hold the first
+    // `retained` rows of this lane from its previous request (the same tokens, ResidentSlots certifies them); the lead
+    // rewinds its lane there, the follower checks the rows against its own record and rewinds, and only `suffix` (the
+    // prompt rows from `retained` on) runs through the prompt pipeline, at position `retained`.
+    std::uint32_t resume_slot_first(std::span<const std::uint32_t> suffix, std::uint32_t retained) {
+        if (!cohort_lane_ || retained == 0U || retained % kPoolRows != 0U || suffix.empty())
+            throw std::logic_error("ernie pair: invalid prefix resume");
+        return open_prompt(suffix, retained);
+    }
+    // KV rows this lane holds on both ranks (the prompt, then every committed decode row).
+    [[nodiscard]] std::uint32_t committed_rows() const noexcept { return opened_ ? position_ : 0U; }
+
+private:
+    std::uint32_t open_prompt(std::span<const std::uint32_t> prompt, std::uint32_t base) {
+        final_.clear();
+        if (base != 0U) device_.rewind(base);
+        else device_.reset();
+        position_ = base + static_cast<std::uint32_t>(prompt.size());
         const auto limit = std::min(request_.max_tokens, request_.context - position_);
         end_ = position_ + limit;
         const auto flags = kSpeculate | (model_requested_ ? kModel : 0U) | (scores_ ? kSample : 0U);
         started_ = true;
-        if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        if (base != 0U) {
+            send_value(link_, CohortCommand{CohortOp::resume, *cohort_lane_});
+            send_value(link_, ResumeHeader{base});
+        } else if (cohort_lane_) {
+            send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        }
         send_value(link_, RequestHeader{kRequestProtocol, position_, limit, request_.chat, flags, request_.window});
         link_.send(std::as_bytes(prompt));
-        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat);
+        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat, base);
         std::uint32_t id = 0;
         receive_value(link_, id);
         if (model_requested_) {
@@ -58,6 +81,7 @@ public:
         return id;
     }
 
+public:
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
                            bool read_scores = false) {
         if (ids.size() != top.size()) throw std::logic_error("ernie pair: verify ids and top differ");
@@ -91,6 +115,7 @@ public:
         return position_;
     }
     void receive_group_scores() {
+        final_.clear();
         if (scores_) receive_scores(link_, final_);
     }
     void finish_group_decode() {
@@ -98,7 +123,10 @@ public:
         ++position_;
     }
     void commit_group_window(std::uint32_t rows, std::uint32_t keep) {
-        if (keep < rows) device_.rewind(position_ + keep);
+        if (keep < rows) {
+            final_.clear();
+            device_.rewind(position_ + keep);
+        }
         position_ += keep;
     }
 
@@ -107,11 +135,12 @@ private:
         if (ids.empty() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
         if (read_scores && !scores_) throw std::logic_error("ernie pair: verify scores were not enabled");
+        final_.clear();
         send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size()), read_scores ? 1U : 0U});
         // The window in ONE forward of k rows (shared verify window): the rank's rows are batch invariant (bits of every
         // row = the serial one-row step, decode-timing identity of fd5cd0e0f9); one contiguous seam send.
         const auto rows = static_cast<unsigned>(ids.size());
-        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, false});
+        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, exec::Phase::verify});
         if (seam.size() != std::size_t{rows} * kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
         link_.send(std::as_bytes(seam));
     }
@@ -125,12 +154,13 @@ public:
     [[nodiscard]] bool final_logits_supported() const { return scores_; }
     [[nodiscard]] std::uint32_t logit_width() const { return vocab_; }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
-        if (row != 0U || out.size() != final_.size()) throw std::logic_error("ernie pair: final logits row");
+        if (!opened_ || !scores_ || row != 0U || out.empty() || out.size() != vocab_ || out.size() != final_.size())
+            throw std::logic_error("ernie pair: final logits row");
         std::copy(final_.begin(), final_.end(), out.begin());
     }
     void read_slot_window_logits(std::uint32_t, std::uint32_t row, std::span<float> out) const {
         const auto vocab = logit_width();
-        if (out.size() != vocab || std::size_t(row + 1U) * vocab > final_.size())
+        if (!opened_ || !scores_ || !vocab || out.size() != vocab || row >= final_.size() / vocab)
             throw std::logic_error("ernie pair: missing verify logits row");
         std::ranges::copy(std::span(final_).subspan(std::size_t(row) * vocab, vocab), out.begin());
     }
@@ -141,7 +171,10 @@ public:
         live_ = false;
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {
-        if (keep < ids.size()) device_.rewind(position_ + keep);
+        if (keep < ids.size()) {
+            final_.clear();
+            device_.rewind(position_ + keep);
+        }
         send_window(WindowCommand{WindowOp::commit, keep});
         position_ += keep;
     }
@@ -153,6 +186,7 @@ public:
         if (!opened_) return;
         send_window(WindowCommand{WindowOp::end, 0U});
         opened_ = started_ = false;
+        final_.clear();
     }
     void abort() {
         if constexpr (requires { link_.abort(std::string{}); }) {

@@ -298,6 +298,37 @@ int failures = 0;
 void expect_true(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::printf("FAIL %s\n", what.c_str()); }
 }
+
+// Compare the raw span specialization with a single ordinary raw scan of the
+// same revision. Reuse one pitched buffer across spans, including a short tail.
+void case_raw_spans(const Problem& p) {
+    Device full(p), split(p);
+    full.make_x16(p);
+    split.make_x16(p);
+    full.run(p, 0U, p.count, false);
+    const auto span = 2U * gdn_fp16_chunk::chunk_rows();
+    const auto pitch = p.g.vw + 16U;
+    auto* raw = static_cast<float*>(gdn_fp16_chunk::persistent_scratch(nullptr, span * pitch * sizeof(float), 2U));
+    const auto copy = [&](std::uint32_t first, std::uint32_t count) {
+        ck(hipMemcpy2DAsync(split.view.core + first * p.g.stride, p.g.stride * sizeof(float), raw, pitch * sizeof(float),
+            p.g.vw * sizeof(float), count, hipMemcpyDeviceToDevice, nullptr), "read raw span");
+    };
+    const auto run = [&]<GdnRecurrentStorage Storage>() {
+        launch_gdn_fp16_chunk_conv_spans<Storage, strix::RecurrentStateType::f32>(split.view, p.count, split.state,
+            split.history, split.weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps, nullptr, split.x16,
+            p.g.conv + p.g.vw, p.g.conv, nullptr, raw, pitch, span, copy);
+    };
+    if (p.vk) run.template operator()<GdnRecurrentStorage::value_key>();
+    else run.template operator()<GdnRecurrentStorage::key_value>();
+    ck(hipDeviceSynchronize(), "raw spans");
+    const auto saved = Device::digest;
+    const auto a = full.read(p), b = split.read(p);
+    Device::digest = saved;
+    expect_true(std::memcmp(a.rows.data(), b.rows.data(), a.rows.size() * sizeof(float)) == 0 &&
+        std::memcmp(a.state.data(), b.state.data(), a.state.size() * sizeof(float)) == 0 && a.history == b.history,
+        "raw span rows, FP32 state and convolution history match monolithic scan bitwise");
+}
+
 void case_bf16_state(const Problem& p) {
     using strix::attn_core::rstate::bf16_from_f32;
     constexpr auto state_type = strix::RecurrentStateType::bf16;
@@ -642,6 +673,9 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--time") return time_main();
         if (argc > 1 && std::string(argv[1]) == "--c64" && gdn_fp16_chunk::revision() != 4U)
             throw std::runtime_error("C64 fixture requires STRIX_QPF2K_GDN_FP16_CHUNK=4");
+        if (!gdn_fp16_chunk::scan_history_requested())
+            for (const bool vk : {false, true})
+                case_raw_spans(make_problem(257U, 2U, 4U, vk, 42U, {31U, 63U, 128U}, {5U, 90U, 129U}));
         if (gdn_fp16_chunk::revision() == 4U) {
             for (const bool vk : {false, true}) {
                 for (std::uint32_t t = 1U; t <= 64U; ++t)

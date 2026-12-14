@@ -42,8 +42,44 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
+    "STRIX_VISION_PACK_TILED": "exact",
+    "STRIX_VISION_STAGE_F16": "exact",
+    # docs/models/minimax-h3/decoder-schedules.md: schedules within a fixed
+    # image, video or conditioning identity, pending native qualification.
+    "STRIX_H3_VAE_GROUP_ROWS": "exact",
+    "STRIX_H3_VAE_WORKERS": "exact",
+    "STRIX_H3_VAE_UPLOAD_BATCH": "exact",
+    "STRIX_H3_VAE_ALIAS": "exact",
+    "STRIX_H3_VAE_DEVICE_FINALIZE": "exact",
+    "STRIX_H3_TE_EXPAND_TILED": "exact",
+    "STRIX_H3_TE_GEMM_PIPE": "exact",
+    "STRIX_H3_TE_VISION_GROUP": "exact",
+    "STRIX_H3_TE_UPLOAD_BATCH": "exact",
+    # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
+    "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
+    # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
+    "STRIX_GDN_Q8_GATES_GROUPED": "exact",
+    # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
+    # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
+    "STRIX_QPF2K_HC_PROJ_TILE": "exact",
+    # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # Only a scheduling choice inside the existing BF16 rowgroup identity.
+    "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
+    "STRIX_INTEL_REFERENCE_BATCH": "exact",
+    "STRIX_INTEL_REFERENCE_REUSE": "exact",
+    "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
+    # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
+    "STRIX_QPF2K_MOE_H_FP16": "fast",
+    # docs/engine/prefill/router-bf16-wmma.md: the capability prompt route's router logits on BF16 WMMA (own identity
+    # router-bf16-wmma-v1, FAST/TURBO explicit opt-in, EXACT declines). Default off.
+    "STRIX_QPF2K_ROUTER_WMMA": "fast",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
@@ -114,6 +150,8 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
+    # Opt-in earlier chat events, identical final parser and target token selection.
+    "STRIX_SERVE_TOOL_DELTAS": "operational",
     # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
     "STRIX_GLM_MTP_PINNED_REPLY": "operational",
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
@@ -133,6 +171,8 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_WEIGHTED": "exact",
     "STRIX_DIST_GPU_SPREAD_CABLES": "exact",
     "STRIX_DIST_GPU_CABLE_SHARES": "exact",
+    # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
+    "STRIX_DIST_GPU_FUSED_PAIR": "exact",
     "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
@@ -151,6 +191,9 @@ SITE_TIERS = {
     "STRIX_DS41_W4A4_A8_LAYERS": "fast",
     # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
     "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
+    "STRIX_DS41_W4A4_STEPS_AT_LOAD": "fast",
+    # Same document: the weight image rule of that body (mse_s16 = contract dense-iu4a4-rot-v3; FAST MoE only).
+    "STRIX_DS41_W4A4_WEIGHT": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
     # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
     # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.
@@ -161,6 +204,8 @@ SITE_TIERS = {
     # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
     # receipt covers its verify windows (the rule of the suffix-copy family it owns).
     "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
+    # Opt-in host proposals on a serial-equivalent target. Every selection is the target's.
+    "STRIX_SPEC_DUAL_SAM": "exact",
     # docs/engine/speculative/burst-depth-and-block-drafter-contract.md. Opt-in draft schedule and checkpoint check of
     # the greedy verify-window route (default off / unset): drafts only, FAST and TURBO admit them, EXACT declines.
     "STRIX_MTP_BURST_DEPTH": "fast",
@@ -170,6 +215,10 @@ SITE_TIERS = {
     # Same document: opt-in pass carry of an external block drafter (default off). A pass wider than the route's
     # widest verify window keeps its remaining ids for the next cycle. Scheduling only, as above.
     "STRIX_DFLASH_PASS_CARRY": "exact",
+    # Optional checkpoint selection inside an existing intermediate budget. Off at zero or without a budget.
+    "STRIX_PREFIX_CACHE_REPLAY_TAIL": "exact",
+    # Opt-in bound on automatic owner trials. Existing arithmetic and capacity admission still apply.
+    "STRIX_PROMPT_TILE_MAX": "exact",
     # docs/engine/speculative/block-drafter-levers.md: default-off A/B switch of the post-mix drafter's tap order
     # (=1: a device-wide completion before every commit and a failure-word readback on every health check, the
     # earlier order). Order and waits only: every tap and every proposal has the same value under either setting.

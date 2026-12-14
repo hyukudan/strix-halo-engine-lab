@@ -65,6 +65,7 @@
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/spec/mtp/mtp_draft_activation.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/linux_uma_observation.hpp"
@@ -241,6 +242,7 @@ inline void bind_mtp_history_copy(const Options& o, HipMtpGreedyRuntime& greedy,
 struct MtpDraftSources {
     std::shared_ptr<lookup::paged_engine::PagedLookupDraft> paged;  // null: not admitted
     std::optional<spec::dflash::BurstDepthPolicy> burst;            // nullopt: not admitted
+    bool burst_feedback=false;
     spec::dflash::BlockDrafterRoute block=spec::dflash::BlockDrafterRoute::off;
 };
 // `slots`: requests the route decodes at once (1: the CLI and the single HTTP runner).
@@ -284,8 +286,12 @@ inline MtpDraftSources resolve_mtp_draft_sources(const Options& o,const ModelCon
                 policy->max_block,o.mtp.window_rows,policy->burst.b8_to_b16_promote,policy->burst.b16_hold_min,
                 policy->burst.b4_recover_min);
             out.burst=std::move(policy);
+            out.burst_feedback=o.mtp.burst_feedback.eligible;
         }
     }
+    if(o.mtp.burst_feedback.requested && !out.burst_feedback)
+        profile::record_decline({std::string(profile::drafter::kMtpFeedbackEnv),"1","0",profile::DeclineOrigin::resolver,
+            regime,"MTP survival feedback requires an admitted chained burst policy in FAST or TURBO"},std::cerr);
     if(!o.mtp.block_drafter.empty()) {
         using spec::dflash::BlockDrafterRoute;
         const auto decline=[&](BlockDrafterRoute route,std::string reason) {
@@ -318,9 +324,13 @@ inline MtpDraftSources resolve_mtp_draft_sources(const Options& o,const ModelCon
 // Per request, after the incumbent sources (the same selection rule as the history copy).
 inline void bind_mtp_draft_sources(const MtpDraftSources& sources,HipMtpGreedyRuntime& greedy,
     std::span<const std::uint32_t> prompt,bool selection_admitted) {
-    if(!selection_admitted) return;
-    if(sources.paged) (void)greedy.enable_paged_lookup(sources.paged,prompt);
-    if(sources.burst) (void)greedy.enable_burst_depth(*sources.burst);
+    if(selection_admitted && sources.paged) (void)greedy.enable_paged_lookup(sources.paged,prompt);
+    if(sources.burst) {
+        const bool bound=selection_admitted && greedy.enable_burst_depth(*sources.burst,sources.burst_feedback);
+        if(sources.burst_feedback && !bound)
+            profile::record_decline({std::string(profile::drafter::kMtpFeedbackEnv),"1","0",profile::DeclineOrigin::backend,
+                {},"the request did not bind an adaptive greedy MTP burst window"},std::cerr);
+    }
 }
 inline void note_mtp_draft_sources(const HipMtpGreedyRuntime& greedy,MtpServeResult& result) {
     if(const auto* owner=greedy.paged_lookup()) result.paged_lookup=owner->receipt();
@@ -342,7 +352,15 @@ inline std::string batch_service_receipt(const BatchServiceStats& s) {
 using MtpServeRunner = std::function<MtpServeResult(const MtpServeRequest&)>;
 using MtpDecodeServe = std::function<void(const MtpServeRunner&,bool selection_mtp_available)>;
 class MtpBatchRunner;
-struct MtpBatchSlotSetup;
+// Complete the slot type before instantiating the target owner's vector.
+struct MtpDecodeTargetParents;
+using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
+struct MtpBatchSlotSetup {
+    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
+    SerialSessionContext* session = nullptr;
+    DirectLaunchDispatcher* dispatcher = nullptr;
+    MtpDecodeWindowFactory make_window;
+};
 // Batched decoding (--http-batch, cohort requests on the tiled prompt): after the calibration replay the
 // bridge builds one slot per request it can hold and hands the runner to this hook.
 using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
@@ -421,6 +439,11 @@ struct MtpDecodeTargetParents final {
         bool width_adapt = false;
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
+        std::function<void(std::uint64_t)> prompt_rows;
+        void begin_prompt(std::uint64_t rows) const {
+            if (proposer) proposer->begin_sequence();
+            if (prompt_rows) prompt_rows(rows);
+        }
     } block_draft;
     spec::MtpSelectorExchange* draft_selector = nullptr;
     // Set: serve requests after the calibration replay instead of the command-line request.
@@ -516,7 +539,6 @@ inline std::string mtp_sampling_receipt(const MtpCliOptions& m,const TokenSample
     out<<"}";
     return out.str();
 }
-using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
 struct MtpDecodeQualificationContext {
     const Options& options;
     std::shared_ptr<MtpDecodeTargetParents> parents;
@@ -1717,12 +1739,6 @@ struct MtpCacheConversation {
     std::string id;
     serve::CacheRetention retention=serve::CacheRetention::server_policy;
 };
-struct MtpBatchSlotSetup {
-    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
-    SerialSessionContext* session = nullptr;
-    DirectLaunchDispatcher* dispatcher = nullptr;
-    MtpDecodeWindowFactory make_window;
-};
 // One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
 // decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served
 // lone lane (HipMtpCohortBackend::native_cycle) all decode through this one body, so a lever bound to the greedy
@@ -2332,7 +2348,7 @@ private:
         s.parents->tiled.reset_state();
         *s.session = s.parents->tiled.fresh;
         if (s.window) s.window->begin_session();
-        if (s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
+        s.parents->block_draft.begin_prompt(s.request.prompt.size());
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
@@ -3661,8 +3677,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         return model.attention_kv_storage==AttentionKvStorage::bf16 ? identity :
             (identity^0x4b564938544f4b31ULL)*0x100000001b3ULL+static_cast<std::uint32_t>(model.attention_kv_storage);
     };
-    const auto prefill_profile_identity=kv_bound(numerical_profile_identity(pair.prefill));
-    const auto decode_profile_identity=kv_bound(numerical_profile_identity(pair.decode));
+    const auto expansion=options.product_profile.moe_expansion.plan;
+    const auto prefill_profile_identity=kv_bound(mtp_target_profile_identity(pair.prefill,expansion));
+    const auto decode_profile_identity=kv_bound(mtp_target_profile_identity(pair.decode,expansion));
     const bool split=pair.split();
     const bool tiled_prompt=parents && parents->tiled.blocks;
     // Under a split pair the serial MTP prompt runs every prompt row on the sibling prompt execution and
@@ -3702,12 +3719,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     validate_mtp_forward_golden_rotary(golden,model.rotary_identity(),options.context_tokens,
         prefill_profile_identity,golden_prefill_identity,decode_profile_identity);
     // A golden records the target prefill/decode pair whose prefill produced its prompt rows. A
-    // version-1 golden records none and is admitted only for a single-profile run, as before.
+    // version-1 golden records none and cannot identify an expanded target.
     if(golden.target_decode_profile_identity ?
            golden.target_prefill_profile_identity!=golden_prefill_identity || golden.target_decode_profile_identity!=decode_profile_identity :
-           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16)
+           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16 || expansion.active())
         throw std::invalid_argument("MTP golden was dumped under another target prefill/decode numerical profile pair "
-            "or KV identity (a version-1 golden records none and requires one profile for both and the BF16 KV); dump a golden with this pair");
+            "or KV or MoE identity (a version-1 golden requires one profile, BF16 KV and native width); dump a golden with this pair");
     if(tiled_prompt ? golden.rows.size()!=calibration_rows :
        golden.rows.size()+1U!=options.tokens.size())
         throw std::invalid_argument(tiled_prompt ? "MTP golden of a tiled prompt must cover exactly its calibration rows" :
@@ -3971,9 +3988,18 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
-            if (parents->draft_selector && draft_sampler)
-                throw std::invalid_argument("the split MTP selector requires greedy generation");
-            draft.selector=parents->draft_selector;
+            if (auto* exchange = parents->draft_selector) {
+                if (draft_sampler) throw std::invalid_argument("the split MTP selector requires greedy generation");
+                const auto* top2 = ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2");
+                const bool copies = top2 && top2[0] != '0';
+                const std::uint32_t contract[]{draft.full, draft.q4, unsigned(draft.iu4), unsigned(draft.projections),
+                    draft.context_capacity, draft.runner_up, copies};
+                exchange->agree(std::as_bytes(std::span(contract)));
+                const auto ids = sha256_bytes(std::as_bytes(std::span(draft.base_tokens)));
+                exchange->agree(std::as_bytes(std::span(ids.bytes)));
+                if (copies) throw std::invalid_argument("the split MTP selector excludes runner-up logit copies");
+                draft.selector = exchange;
+            }
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };
@@ -4126,7 +4152,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
-                        if(parents->block_draft.proposer)parents->block_draft.proposer->begin_sequence();
+                        parents->block_draft.begin_prompt(q.prompt.size());
                         target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(

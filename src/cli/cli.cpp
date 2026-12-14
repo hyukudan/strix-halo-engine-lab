@@ -1,4 +1,5 @@
 #include "strix/cli/cli.hpp"
+#include "strix/core/parse_number.hpp"
 #include "strix/build_info.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/mode.hpp"
@@ -10,10 +11,27 @@
 #include "detail.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+
+namespace strix::model {
+
+std::span<const ModelBinding> bindings() noexcept {
+    static constexpr ModelBinding catalog[] = {
+#include "strix/model_bindings.inc"
+    };
+    return catalog;
+}
+
+std::span<const LaunchRoute> launch_routes() noexcept {
+    static constexpr LaunchRoute routes[] = {
+#include "strix/model_routes.inc"
+    };
+    return routes;
+}
+
+} // namespace strix::model
 
 namespace strix::cli {
 namespace {
@@ -23,6 +41,8 @@ constexpr std::string_view usage =
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
+    "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
+    "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
@@ -36,44 +56,7 @@ constexpr std::string_view usage =
     "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
     "       strix update | rollback\n";
 
-struct Route {
-    std::string_view family, source, binary, backend, function;
-    bool serving;
-    std::string_view model_flag = "", serve_flag = "", host_flag = "", port_flag = "";
-    enum Pair { none, ranked, positional, world } pair = none;
-    bool rtx_assets = false;
-};
-// Use a route only when its source entry occurs in the selected registry row.
-constexpr Route routes[] = {
-    {"qwen", "apps/hip_decode_token_main.cpp", "strix-hip-decode-token", "hip", "cli-generate", false},
-    {"qwen", "apps/hip_decode_token_main.cpp", "strix-hip-decode-token", "hip", "serve", true,
-        "", "--http-serve", "--http-bind", "--http-port"},
-    {"qwen", "apps/cuda_qwen_serve_main.cu", "strix-cuda-qwen-serve", "cuda", "serve", true,
-        "--model", "", "--bind", "--port"},
-    {"deepseek41", "apps/deepseek41_serve_main.cpp", "strix-deepseek41-serve", "hip", "cli-generate", false,
-        "", "", "", "", Route::ranked},
-    {"deepseek41", "apps/deepseek41_serve_main.cpp", "strix-deepseek41-serve", "hip", "serve", true,
-        "", "", "--http-bind", "--http-port", Route::ranked},
-    {"deepseek41", "apps/cuda_ds41_replica.cu", "strix-cuda-ds41-replica", "cuda", "decode", false,
-        "", "", "", "", Route::none, true},
-    {"minimax", "apps/minimax_rank_main.cpp", "strix-minimax-rank", "hip", "pair/multi-node", false,
-        "", "", "", "", Route::positional},
-    {"minimax", "apps/minimax_serve_main.cpp", "strix-minimax-serve", "hip", "serve", true,
-        "", "", "--bind", "--port", Route::ranked},
-    {"glm5", "apps/glm_rank_main.cpp", "strix-glm5-rank", "hip", "pair/multi-node", false,
-        "", "", "", "", Route::world},
-    {"glm5", "apps/glm_serve_main.cpp", "strix-glm5-serve", "hip", "serve", true,
-        "", "", "--host", "--port", Route::world},
-    {"gemma4", "apps/gemma4_decode_main.cpp", "strix-gemma4-decode", "hip", "cli-generate", false},
-    {"gemma4", "apps/gemma4_serve_main.cpp", "strix-gemma4-serve", "hip", "serve", true, "", "", "--bind", "--port"},
-    {"qwen35", "apps/hip_qwen35_decode_main.hip", "strix-hip-qwen35-decode", "hip", "cli-generate", false, "--model"},
-    {"qwen35", "apps/cuda_qwen35_decode_main.cu", "strix-cuda-qwen35-decode", "cuda", "cli-generate", false, "--model"},
-    {"hy4_flash", "apps/hy4_rank_main.cpp", "strix-hy4-rank", "hip", "cli-generate", false},
-    {"hy4_flash", "apps/strix_serve_main.cpp", "strix-serve", "hip", "serve", true, "--asset", "", "--bind", "--port"},
-    // Inkling Mini native CLI (support/matrix.toml inkling2 cli-generate rows): MODEL.safetensors first; presets project --profile.
-    {"inkling2", "apps/inkling2_mini_hip.hip", "strix-inkling2-mini-hip", "hip", "cli-generate", false},
-    {"inkling2", "apps/inkling2_mini_cuda.cu", "strix-inkling2-mini-cuda", "cuda", "cli-generate", false},
-};
+using Route = model::LaunchRoute;
 
 [[noreturn]] void invalid(std::string reason) { throw std::invalid_argument(std::move(reason)); }
 
@@ -93,11 +76,10 @@ profile::multi_device::Query placement_query(const Request& req) {
 }
 
 std::uint32_t number(std::string_view value, std::string_view name, std::uint32_t lo, std::uint32_t hi) {
-    std::uint32_t result = 0;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || result < lo || result > hi)
+    const auto result = core::parse_number<std::uint32_t>(value);
+    if (!result || *result < lo || *result > hi)
         invalid(std::string(name) + " requires an integer in " + std::to_string(lo) + ".." + std::to_string(hi));
-    return result;
+    return *result;
 }
 
 bool alias(const model_registry::Entry& entry, std::string_view name) {
@@ -220,6 +202,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && arg == "--native-profile" && !r.native_profile) r.native_profile = true;
         else if (launch && arg == "--all-on" && !r.all_on) r.all_on = true;
         else if (launch && arg == "--all-on-band" && r.all_on_band.empty()) r.all_on_band = value();
+        else if (launch && r.moe_expansion.take(arg, value)) continue;
         else if (launch && arg == "--loop" && r.loop.empty()) {
             r.loop = value();
             (void)profile::loop::parse_value_text(r.loop);
@@ -279,6 +262,7 @@ Request parse(const std::vector<std::string>& args) {
             r.context = number(value(), "--context", 1, UINT32_MAX);
         else invalid("unexpected argument '" + arg + "'; see strix --help");
     }
+    if (launch) r.moe_expansion.extract(r.args);
     if (r.verb == Verb::plan && (!r.context || !r.json)) invalid("plan requires --context N and --json");
     return r;
 }
@@ -293,10 +277,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
     bool supported = false, installed_refusal = false, refusal_has_row = false;
     std::string refusal;
     const auto os = platform_name(probes.platform());
-    for (const auto& route : routes) {
-        if (route.family != entry.family || route.serving != serving ||
-            (!req.backend.empty() && req.backend != route.backend) ||
-            std::ranges::find(entry.apps, route.source) == entry.apps.end()) continue;
+    for (const auto& route : model::launch_routes()) {
+        if (!route.matches(entry, serving, req.backend)) continue;
         registered = true;
         // A packaged binary alone does not qualify a GPU architecture.
         // Unknown architecture must fail closed, just as doctor() does.
@@ -329,6 +311,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         }
         supported = true;
         if (!installed) continue;
+        const auto width = profile::moe_expansion::launch(req.moe_expansion, description, route.backend);
         auto rest = req.args;
         auto asset = req.asset.empty() ? req.model : req.asset;
         if (req.asset.empty() && alias(entry, asset)) {
@@ -343,12 +326,11 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             rest.emplace_back(session::kv_precision::kOption);
             rest.emplace_back(req.kv.native ? "native" : session::kv_precision::word(*req.kv.value));
         }
-        const bool hy4_rank = route.binary == "strix-hy4-rank";
-        const bool hy4_shell = route.binary == "strix-serve";
+        const bool shell = route.kind == model::LaunchKind::service_shell;
         // --vision FILE: the engine's own option, once. strix-serve takes it as its shell option (below).
         if (!req.vision.empty()) {
             if (std::ranges::find(rest, "--vision") != rest.end()) invalid("duplicate --vision");
-            if (!hy4_shell) rest.insert(rest.end(), {"--vision", req.vision});
+            if (!shell) rest.insert(rest.end(), {"--vision", req.vision});
         }
         // --pair-mode through the resolver strix-serve uses (strix/profile/pair_mode.hpp), so both launchers give
         // one outcome for every family: forwarded to an engine that reads the option, resolved from the model's
@@ -386,15 +368,16 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         query.asset = asset;
         // The rank's own pair launch is asked for with --device-count / --placement; a form --pair-mode wrote into
         // the query goes to the planner's admission like on strix-serve.
-        const bool native_pair = !pair_query && hy4_rank && query.devices == 2 &&
+        const bool native_pair = !pair_query && route.kind == model::LaunchKind::pair_rank && query.devices == 2 &&
             (!query.placement || query.placement == profile::multi_device::Form::layers ||
              query.placement == profile::multi_device::Form::tensor);
         Command cmd{executable, {}};
         cmd.backend = std::string(route.backend);
+        cmd.launch_kind = route.kind;
         // strix-serve resolves the option itself (same resolver) and writes the receipt; every other worker binary
         // starts unchanged and the launcher writes it.
-        if (!hy4_shell) cmd.pair_mode = std::move(pair_receipt);
-        if (hy4_shell) cmd.args.insert(cmd.args.end(), {"--model", entry.id});
+        if (!shell) cmd.pair_mode = std::move(pair_receipt);
+        if (shell) cmd.args.insert(cmd.args.end(), {"--model", entry.id});
         if (!route.model_flag.empty()) cmd.args.emplace_back(route.model_flag);
         cmd.args.push_back(std::move(asset));
         if (!route.serve_flag.empty()) cmd.args.emplace_back(route.serve_flag);
@@ -405,19 +388,21 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         if (!req.port.empty()) {
             cmd.args.emplace_back(route.port_flag);
             cmd.args.push_back(req.port);
-        } else if (serving && entry.family == "deepseek41" && !req.print_effective_config && option(rest, "--rank") == "0" &&
-                   std::ranges::find(rest, "--http-port") == rest.end()) {
-            cmd.args.insert(cmd.args.end(), {"--http-port", "8080"});
+        } else if (!route.leader_port.empty() && !req.print_effective_config && option(rest, "--rank") == "0" &&
+                   std::ranges::find(rest, route.port_flag) == rest.end()) {
+            cmd.args.emplace_back(route.port_flag);
+            cmd.args.emplace_back(route.leader_port);
         }
         if (!req.topology.empty()) cmd.args.insert(cmd.args.end(), {"--topology", req.topology});
-        if (!hy4_shell) cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
+        if (!shell) cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
+        width.forward(cmd.args);
         if (native_pair) {
             cmd.args.emplace_back("--pair-expected");
             if (query.placement) cmd.args.insert(cmd.args.end(), {"--pair-placement", req.placement});
             // Request facts become available in the rank; no shell decision can grant this form.
             query.placement.reset();
         }
-        if (hy4_shell) {
+        if (shell) {
             if (req.profile) cmd.args.insert(cmd.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
             if (req.native_profile) cmd.args.emplace_back("--native-profile");
             if (req.device_count) cmd.args.insert(cmd.args.end(), {"--device-count", std::to_string(req.device_count)});
@@ -449,7 +434,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 } else if (migrated) query.tier = profile::model_default_tier(*description);
                 cmd.placement = profile::multi_device::resolve(*description, query);
             } else {
-                cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query);
+                cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query, width);
                 const bool dense_cuda = entry.family == "qwen35" && route.backend == "cuda";
                 cmd.preset->append_options(cmd.args, dense_cuda ? "--preset-kv" : "--kv");
                 cmd.placement = cmd.preset->placement;
@@ -475,7 +460,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
         if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
-            !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
+            !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
             (!req.placement.empty() && req.placement != "replica") || req.prefix_intermediate_limit || !req.vision.empty())
             invalid("--pair routes to running workers. Specify engine options when launching the workers");
@@ -511,11 +496,17 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         auto local = profile::load_model_launch(".", entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);
         req.args = std::move(local.args);
+        req.moe_expansion.inherit(req.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
     }
     if (!req.pair_mode.empty() && req.asset.empty() && req.args.empty() && alias(entry, req.model))
         invalid("--pair-mode requires an engine asset");
+    const auto width = profile::moe_expansion::launch(req.moe_expansion, description,
+        req.backend.empty() ? "hip" : req.backend);
     auto query = placement_query(req);
+    if (width.active() && (query.devices != 1U || !req.pair_mode.empty() ||
+        !req.rank.empty() || (query.placement && *query.placement != profile::multi_device::Form::single)))
+        invalid("--moe-topk expansion requires a single local target");
     if (query.topology && query.asset.empty()) {
         if (!alias(entry, req.model)) query.asset = req.model;
         else if (!req.args.empty() && value_token(req.args.front())) query.asset = req.args.front();
@@ -526,7 +517,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
         if (req.kv.given()) invalid("--kv inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
-                                                    query).config;
+                                                    query, width).config;
         profile::loop::launch(description, req.profile, req.loop, req.loop_exit).report(config);
         out << config.dump() << '\n';
         return 0;
@@ -540,10 +531,10 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     // effective configuration this launcher prints, else a `pair-mode {...}` line in front of what follows.
     const bool pair_member = command.pair_mode && command.preset && req.print_effective_config;
     if (pair_member) command.preset->config.set("pair_mode", *command.pair_mode);
-    if (entry.family == "hy4_flash") {
-        if (req.verb == Verb::serve) command.args.insert(command.args.begin(), {"--registry-root", data.string()});
-        else command.args.insert(command.args.end(), {"--pair-model", (data / entry.description).string()});
-    }
+    if (command.launch_kind == model::LaunchKind::service_shell)
+        command.args.insert(command.args.begin(), {"--registry-root", data.string()});
+    else if (command.launch_kind == model::LaunchKind::pair_rank)
+        command.args.insert(command.args.end(), {"--pair-model", (data / entry.description).string()});
     // --all-on / STRIX_ALL_ON=1: the shared resolver prints one line per lever and, on a real launch, exports the levers.
     std::optional<profile::all_on::Scope> all_on;
     if (req.all_on || profile::all_on::env_requested())

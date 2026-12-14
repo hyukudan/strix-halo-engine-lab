@@ -14,11 +14,58 @@ double number_or_nan(const Json& value) {
     if (!value.is_number()) return std::numeric_limits<double>::quiet_NaN();
     try { return value.as_double(); } catch (const JsonError&) { return std::numeric_limits<double>::quiet_NaN(); }
 }
+
+// Treat CLI, snake-case and camel-case spellings alike, including aliases in
+// SDK option envelopes. Leave messages, user JSON and tool schemas alone.
+std::string option_name(std::string_view key) {
+    std::string name;
+    for (char c : key) {
+        if (c == '-' || c == '_' || c == '.') continue;
+        name.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c);
+    }
+    return name;
+}
+void check_moe_options(const Json& options, std::string_view path, bool in_moe) {
+    if (!path.empty() && options.is_array()) {
+        std::size_t i = 0;
+        for (const auto& entry : options.as_array())
+            check_moe_options(entry, std::string(path) + "[" + std::to_string(i++) + "]", in_moe);
+        return;
+    }
+    if (!options.is_object()) return;
+    for (const auto& [key, value] : options.as_object()) {
+        const auto name = option_name(key);
+        const auto qualified = [&] { return path.empty() ? key : std::string(path) + "." + key; };
+        if (name == "moetopk" || name == "moenormscale" || name == "moeexpansion" ||
+            name == "strixmoetopk" || name == "strixmoenormscale" || name == "strixmoeexpansion" ||
+            (in_moe && (name == "topk" || name == "normscale"))) {
+            const auto param = qualified();
+            throw RequestFieldError(param, param + " is a server startup setting. Restart the server to change MoE routing.");
+        }
+        if (!value.is_object() && !value.is_array()) continue;
+        // Descend through SDK-specific nesting only inside a settings
+        // envelope. User content and output schemas may use arbitrary keys.
+        if (name == "messages" || name == "input" || name == "prompt" || name == "tools" ||
+            name == "responseformat" || name == "schema" || name == "metadata") continue;
+        const bool moe = name == "moe" || name == "moeconfig" || name == "moeoptions";
+        if (!path.empty() || moe || name == "strix" || name == "extra" || name == "extras" ||
+            name == "extrabody" || name == "extraargs" || name == "extraoptions" || name == "extraparams" ||
+            name == "options" || name == "params" || name == "parameters" || name == "modelkwargs" ||
+            name == "generationconfig" || name == "generationkwargs" || name == "chattemplatekwargs" ||
+            name == "sampling" || name == "samplingparams" || name == "engineoptions")
+            check_moe_options(value, qualified(), in_moe || moe);
+    }
+}
 }  // namespace
+
+void refuse_moe_overrides(const Json& body) {
+    check_moe_options(body, {}, false);
+}
 
 // Generation-affecting fields this server does not execute yet: a non-neutral value is refused (400 naming the
 // field), never ignored. Neutral values (0 penalties, empty bias, logprobs false, text format, auto/none choice) pass.
 void refuse_unexecuted(const Json& body, bool allow_constraints, bool allow_selection) {
+    refuse_moe_overrides(body);
     const auto refuse = [](const std::string& param, const std::string& what) {
         throw RequestFieldError(param, what + " is not supported by this server yet (see /v1/capabilities)");
     };
@@ -143,7 +190,8 @@ bool is_route_field(std::string_view path, std::string_view key) noexcept {
         return false;
     };
     if (any({"model", "messages", "tools", "tool_choice", "stream", "stream_options", "max_tokens", "max_completion_tokens",
-             "temperature", "top_p", "top_k", "min_p", "seed", "n", "stop", "state_cache"}))
+             "temperature", "top_p", "top_k", "min_p", "seed", "n", "stop", "state_cache",
+             "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "logprobs", "top_logprobs"}))
         return true;
     if (path == "/v1/completions") return any({"prompt", "echo", "best_of", "suffix"});
     if (path == "/v1/messages") return any({"system", "thinking", "stop_sequences", "output_config"});

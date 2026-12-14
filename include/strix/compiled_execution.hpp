@@ -39,6 +39,7 @@ struct CompiledSerialExecution {
     std::uint32_t request_concurrency = 1;
     std::uint64_t vocab_size = 0;
     std::uint64_t max_position_embeddings = 0;
+    moe::Expansion moe_expansion{};
 };
 
 [[nodiscard]] CompiledSerialExecution compile_serial_execution(

@@ -149,7 +149,7 @@ delegates to the engine. Supply an explicit profile to compare runs under the sa
 
 | Model | TOML preset | Omitted profile in the entry point |
 | --- | --- | --- |
-| Qwen4-35B-A3B | EXACT | Native HIP decode and HIP `strix run` / `strix-serve` resolve FAST. |
+| Qwen4-35B-A3B | EXACT | HIP `strix run` and `strix-serve` select EXACT. Native HIP selects EXACT for a recognized target and falls back to FAST for unidentified assets. |
 | Qwen3.8-Flash-Next | FAST | Native HIP decode and HIP `strix run` / `strix-serve` resolve FAST. |
 | Inkling 2 Mini, ERNIE 5.5 Flash Preview | FAST | FAST in the admitted launcher routes. ERNIE HIP delegates to the native resolver. |
 | DeepSeek V4.1 Flash, MiniMax M3.1 Flash, GLM-5.3 Flash, Qwen3.8-27B, Hy4-flash | FAST | FAST when resolved through their launcher presets. |

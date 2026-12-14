@@ -3,6 +3,7 @@
 // the MODEL_B geometries (MLA 576-wide rows in a full cache and in the SWA ring, 128-wide token keys in the indexer ring).
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/core/a8g32.hpp"
 
 #include <algorithm>
 #include <array>
@@ -169,6 +170,61 @@ void checkpoint_ranges() {
     }
 }
 
+// A new owner (or a restored forward) has just the live cache rows. Poison
+// everything else, including the rotary tail, and compare the operand with
+// the original BF16-valued FP32 rows, including signed zeros and wraparound.
+void window_prefix() {
+    constexpr unsigned cols = 512U, pitch = 576U, window = 512U;
+    for (const unsigned p0 : {0U, 8U, 504U, 512U, 520U, 1024U, 4096U, 8192U, 8200U, 12288U}) {
+        for (const unsigned n : {16U, 24U, 4096U}) {
+            const unsigned live = p0 > 511U ? p0 - 511U : 0U;
+            const auto view = cr::aligned_window<16U>(live, p0 + n);
+            CHECK(view.begin == live / 16U * 16U && view.rows() == n + p0 - view.begin);
+            if (p0 == 520U) CHECK(view.rows() == n + 520U && view.live - view.begin == 9U);
+            const cr::Rows layout{pitch, cr::window_ring(window, n)};
+            std::vector<std::uint16_t> image(std::size_t{layout.ring} * pitch, 0x7fc0U);
+            const auto original = [](unsigned p, unsigned c) {
+                if (c == 0U) return -0.0F;
+                return static_cast<float>(static_cast<int>((p * 173U + c) % 509U) - 254);
+            };
+            for (unsigned p = live; p < p0 + n; ++p)
+                for (unsigned c = 0; c < cols; ++c)
+                    image[std::size_t{p % layout.ring} * pitch + c] = cr::encode(original(p, c));
+            const cr::WindowPrefix<cols> read{image.data(), layout, view};
+            CHECK(read.valid());
+            for (unsigned p = view.begin; p < p0 + n + 15U; ++p) {
+                const auto safe = view.readable(p);
+                CHECK(safe >= live && safe < p0 + n);
+                if (p >= live && p < p0 + n) CHECK(safe == p);
+            }
+            bool exact = true;
+            for (unsigned r = 0; r < view.rows(); ++r) {
+                std::array<float, cols> want{}, got{};
+                for (unsigned c = 0; c < cols; ++c) {
+                    if (view.begin + r >= live) want[c] = original(view.begin + r, c);
+                    got[c] = read(std::size_t{r} * cols + c);
+                }
+                exact = exact && std::memcmp(want.data(), got.data(), sizeof(want)) == 0;
+                // Compare both the codes and group metadata at the seams.
+                if (r != 0U && r + 1U != view.rows() && r + view.begin != live && r + view.begin + 1U != p0) continue;
+                std::array<std::int8_t, cols> a{}, b{};
+                std::array<float, cols / 32U> da{}, db{};
+                std::array<std::int32_t, cols / 32U> sa{}, sb{};
+                strix::core::a8g32::quantize_row(want, a.data(), da.data(), sa.data());
+                strix::core::a8g32::quantize_row(got, b.data(), db.data(), sb.data());
+                CHECK(a == b && std::memcmp(da.data(), db.data(), sizeof(da)) == 0 && sa == sb);
+            }
+            CHECK(exact);
+        }
+    }
+    const std::uint16_t full[] = {0U, 0U, 0x3f80U, 0x8000U};
+    const cr::WindowPrefix<1U> linear{full, {2U, 0U}, cr::aligned_window<1U>(1U, 2U)};
+    CHECK(linear.valid() && linear(0U) == 1.0F);
+    CHECK((!cr::WindowPrefix<2U>{full, {1U, 0U}, linear.window}.valid()));
+    CHECK((!cr::WindowPrefix<1U>{full, {2U, 1U}, {0U, 0U, 2U}}.valid()));
+    CHECK((!cr::WindowPrefix<1U>{full, {2U, 3U}, linear.window}.valid()));
+}
+
 void store_epilogue_image() {
     // (1) operand rounding == encode on every non-NaN input; a NaN input raises the flag on both paths
     bool same = true, nan_flags = true;
@@ -236,6 +292,7 @@ int main() {
     slots_and_rings();
     store_reference();
     checkpoint_ranges();
+    window_prefix();
     store_epilogue_image();
     if (failures != 0) {
         std::fprintf(stderr, "cache_rows: %d failures\n", failures);

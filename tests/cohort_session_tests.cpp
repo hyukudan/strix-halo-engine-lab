@@ -7,6 +7,7 @@
 #include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "../apps/cohort_bench.hpp"
 
 #include <algorithm>
 #include <array>
@@ -557,7 +558,18 @@ void exercise_logit_transforms() {
     sv::CohortConfig config;
     config.prompt_share = 0.0;
     config.context_draft = false;
-    sv::CohortSession session(queue, backend, config);
+    std::vector<bool> demand;
+    sv::CohortSessionHooks hooks;
+    hooks.prepare = [&](const sv::GenerationJob& job, sv::CohortRequest& request) {
+        check(!request.selection && request.prompt == job.prompt && request.stop == job.stop_tokens &&
+              request.max_tokens == job.max_tokens, "generation fields unavailable before wire setup");
+        demand.push_back(request.selection_reads_logits);
+        request.traits = {31U};
+    };
+    hooks.finalize_scores = [](sv::CohortOutput output, auto& traits) {
+        traits.push_back(static_cast<std::uint32_t>(output));
+    };
+    sv::CohortSession session(queue, backend, config, hooks);
     session.set_fake_clock(1.0);
     auto& runtime = session.runtime();
     sv::ApiConfig api;
@@ -584,8 +596,14 @@ void exercise_logit_transforms() {
         return request;
     };
     const auto run = [&](const sv::GenerationJob& request) {
+        const auto before = backend.bound.size();
         const auto ticket = queue.submit(request);
         drain_owner(runtime, queue);
+        const auto expected = request.constraint ? sv::CohortOutput::scores :
+                              request.sampling.temperature > 0 ? sv::CohortOutput::sampled : sv::CohortOutput::greedy;
+        check(backend.bound.size() == before + 1U &&
+                  backend.bound.back() == std::vector<std::uint32_t>{31U, static_cast<std::uint32_t>(expected)},
+              "finalize the effective consumer after prepare and before binding");
         return ticket;
     };
 
@@ -594,6 +612,7 @@ void exercise_logit_transforms() {
     check(drain(run(plain)) == solo(plain), "the unpenalized greedy route changed");
 
     const auto presence = run(transformed({0, 2}, 5, penalty(1.5, 0.0, 1.0)));
+    check(demand == std::vector<bool>{false, true}, "shared score demand must precede owner preparation");
     check(drain(presence) == std::vector<std::uint32_t>{1, 2, 1, 1, 1}, "presence 1.5 did not move greedy off the repeated id");
     const auto verdict = presence->stats().constraint;
     check(verdict && verdict->status == "incomplete" && verdict->reason == "max_output_tokens" &&
@@ -1540,6 +1559,56 @@ private:
     std::vector<std::uint32_t> first_picks_;
 };
 
+void exercise_cohort_workload() {
+    namespace cb = strix::apps::cohort_bench;
+    const auto parse = [](std::vector<std::string> args, cb::CapacityArgs caps) {
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(s.data());
+        return cb::parse(static_cast<int>(argv.size()), argv.data(),
+                         [](const auto&, const auto&) { return false; }, caps);
+    };
+    const auto args = parse({"bench", "--workload", "mixed", "--conc", "1,,2", "--max-tokens", "3",
+                             "--draft", "off,pinned-lane", "--lanes", "1", "--prefill-rows", "32",
+                             "--seed", "0", "--top-k", "5"}, cb::CapacityArgs::lanes);
+    const auto requests = cb::requests(args);
+    check(args.lanes == 1 && args.prefill_rows == 32 && args.max_concurrency() == 2 &&
+          args.drafts == std::vector<std::string>{"off", "pinned-lane"} && requests.size() == 2,
+          "packed cohort argument projection");
+    const auto digest = [](const auto& ids) {
+        std::uint64_t value = 14695981039346656037ULL;
+        for (const auto id : ids) value = (value ^ id) * 1099511628211ULL;
+        return value;
+    };
+    check(requests[0].prompt.size() == 177 && requests[0].prompt[160] == 198 &&
+          digest(requests[0].prompt) == 0x0dd2e10d480521a8ULL &&
+          digest(requests[1].prompt) == 0x002e4212007c6875ULL && cb::longest_prompt(requests) == 203 &&
+          requests[1].sampling.top_k == 5 && requests[1].sampling.seed == 0,
+          "cohort mixed prompts and sampling");
+    for (const auto* option : {"--lanes", "--prefill-rows"}) {
+        try { (void)parse({"bench", option, "1"}, cb::CapacityArgs::automatic); }
+        catch (const std::invalid_argument& e) {
+            check(std::string("unknown argument ") + option == e.what(), "wrong capacity diagnostic");
+            continue;
+        }
+        throw std::runtime_error("automatic capacity accepted a packed-only flag");
+    }
+
+    struct Binding {
+        BenchmarkBackend backend{1};
+        bool draft = true, rounds = false;
+        sv::CohortBackend& cohort() { return backend; }
+        Binding& drafts() { return *this; }
+        void set_drafting(bool value) { draft = value; }
+        void set_round_drafts(bool value) { rounds = value; }
+    } backend;
+    unsigned configurations = 0;
+    const cb::ArmPolicy policy{[&] { ++configurations; return sv::CohortConfig{}; }, true};
+    const auto result = cb::run_arm(backend, requests, 1, false, args.prior, policy);
+    check(!backend.draft && backend.rounds && configurations == 1 && result.tokens == 3 &&
+          result.ids.at(0).size() == 3 && result.ids.at(0).front() == (5U * requests[0].prompt.back() + 7U) % 251U,
+          "cohort solo reference uses the configured backend");
+}
+
 void benchmark_steps() {
     using Clock = std::chrono::steady_clock;
     constexpr unsigned steps = 768;
@@ -1695,6 +1764,7 @@ int main(int argc, char** argv) {
             benchmark_steps();
             return 0;
         }
+        exercise_cohort_workload();
         exercise_staged_ticket();
         exercise_output_callback();
         exercise_session();

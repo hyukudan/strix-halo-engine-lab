@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/model_registry.hpp"
+#include "strix/model_binding.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/support/matrix.hpp"
@@ -47,6 +47,7 @@ struct Request {
     // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
+    profile::moe_expansion::Request moe_expansion{};
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };
@@ -76,6 +77,7 @@ struct Command {
     // --pair-mode the launcher resolved for a family whose engine does not read the option (strix-pair-mode/v1,
     // the receipt strix-serve writes for the same request). Unset when the engine or strix-serve resolves it.
     std::optional<serve::Json> pair_mode = {};
+    model::LaunchKind launch_kind = model::LaunchKind::native;
 };
 using ExecutableExists = std::function<bool(const std::filesystem::path&)>;
 

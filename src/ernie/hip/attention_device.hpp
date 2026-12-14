@@ -141,9 +141,9 @@ public:
     enum class History { pooled, window_only };
     AttentionLayer(Weights& w, unsigned layer, unsigned max_positions, const std::string& tensor_prefix = {},
                    double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled,
-                   unsigned slots = 1U)
+                   unsigned slots = 1U, bool hca_group_sweep = false)
         : w_(w), layer_(layer), mla_(layer_is_mla(layer)), shared_(shared), rows_cap_(shared != nullptr ? shared->rows() : kMaxRows),
-          fast_attend_(w.decoded_tile()), index_bf16_(w.index_bf16()),
+          fast_attend_(w.decoded_tile()), index_bf16_(w.index_bf16()), hca_group_sweep_(hca_group_sweep),
           ratio_(history == History::pooled ? kRatio : kNoPool) {
         if (slots == 0U) throw std::invalid_argument("ERNIE AttentionLayer: zero slots");
         if (history == History::window_only && layer_is_mla(layer))
@@ -329,8 +329,6 @@ public:
         select_slot(selected);
         return status;
     }
-    // MLA indexer head-weight form: true = prefill (the 8 heads of largest gate), false = decode (all 64 heads).
-    void set_index_prefill(bool prefill) { index_prefill_ = prefill; }
     // Fixture diagnostics (MLA): the dequantised index key rows [position][128], the last call's selected lists and counts.
     [[nodiscard]] const float* debug_index_keys() const { return idx_keys_; }
     [[nodiscard]] const std::uint32_t* debug_index_ids() const { return idx_ids_; }  // [row][idx::kListMax]
@@ -357,7 +355,7 @@ public:
 
     // x: FP32 rows [rows][4096]; out: FP32 rows [rows][4096]; positions [position, position + rows) consecutive and
     // position == the next unwritten cache row (the object appends the rows to its own cache).
-    hipError_t rows(const float* x, unsigned rows, unsigned position, float* out, hipStream_t stream) {
+    hipError_t rows(const float* x, unsigned rows, unsigned position, exec::Phase phase, float* out, hipStream_t stream) {
         if (rows == 0U || position != position_) return hipErrorInvalidValue;
         if (rows > rows_cap_ || position + rows > max_positions_) return hipErrorNotSupported;
         step_begin(clock_, mla_ ? Step::mla_qkv : Step::hca_qkv, stream);
@@ -365,11 +363,12 @@ public:
         if (mla_ && position < idx::kDenseRows && position + rows > idx::kDenseRows) {
             // a launch never straddles the dense-list bound: the rows below it keep the causal prefix walk
             const unsigned head = idx::kDenseRows - position;
-            status = mla(x, head, position, out, stream);
+            status = mla(x, head, position, phase, out, stream);
             if (status == hipSuccess)
-                status = mla(x + std::size_t{head} * kRowWidth, rows - head, idx::kDenseRows, out + std::size_t{head} * kRowWidth, stream);
+                status = mla(x + std::size_t{head} * kRowWidth, rows - head, idx::kDenseRows, phase,
+                             out + std::size_t{head} * kRowWidth, stream);
         } else {
-            status = mla_ ? mla(x, rows, position, out, stream) : hca(x, rows, position, out, stream);
+            status = mla_ ? mla(x, rows, position, phase, out, stream) : hca(x, rows, position, out, stream);
         }
         step_end(clock_, stream);
         if (status == hipSuccess) position_ += rows;
@@ -579,6 +578,26 @@ private:
         return hipSuccess;
     }
 
+    // Each group owns disjoint rows. Group full and tail sweeps only for
+    // the same E4M3 row-sweep arithmetic as linear<true>.
+    template <unsigned Groups>
+    hipError_t project_output_groups(unsigned rows, unsigned inputs, unsigned outputs, hipStream_t stream) {
+        const dl::TightGroupSweep plan{Groups, rows, inputs, outputs};
+        if (hca_group_sweep_ && o_group_->format == wd::Format::e4m3_b128 &&
+            !core::decoded_f16::use_decoded_tile(o_group_->tile, rows) &&
+            plan.eligible(dl::kLongDecode<wd::Format::e4m3_b128>, reinterpret_cast<std::uintptr_t>(hg_),
+                          reinterpret_cast<std::uintptr_t>(og_)))
+            return dl::enqueue_tight_group_sweep<wd::Format::e4m3_b128, true>(o_group_->view, hg_, og_, plan, stream);
+
+        std::array<Matrix, Groups> groups;
+        std::array<Projection, Groups> projections;
+        for (unsigned g = 0; g < Groups; ++g) {
+            groups[g] = slice(*o_group_, g * outputs, outputs);
+            projections[g] = {&groups[g], hg_ + plan.offset(g, 0U) * inputs, og_ + plan.offset(g, 0U) * outputs};
+        }
+        return project(projections, rows, stream);
+    }
+
     static hipError_t project_heads(const std::vector<Matrix>& weights, const float* input, float* output,
                                     unsigned in_width, unsigned out_width, unsigned rows, const unsigned* padding,
                                     hipStream_t stream) {
@@ -689,13 +708,7 @@ private:
             STRIX_ERNIE_ATT(copy(mix_ + std::size_t{r} * kGroupsH * kGroupIn, hg_, kGroupIn, kGroupsH, n, kQ,
                                  kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
         }
-        std::array<Matrix, kGroupsH> groups;
-        std::array<Projection, kGroupsH> projections;
-        for (unsigned g = 0; g < kGroupsH; ++g) {
-            groups[g] = slice(*o_group_, g * kGroupOut, kGroupOut);
-            projections[g] = {&groups[g], hg_ + std::size_t{g} * n * kGroupIn, og_ + std::size_t{g} * n * kGroupOut};
-        }
-        STRIX_ERNIE_ATT(project(projections, n, stream));
+        STRIX_ERNIE_ATT(project_output_groups<kGroupsH>(n, kGroupIn, kGroupOut, stream));
         float* grouped = ctx_;  // [n][4096] this rank's groups, ctx_ is free again
         STRIX_ERNIE_ATT(copy(og_, grouped, kGroupOut, kGroupsH, n, kGroupOut, std::size_t{n} * kGroupOut, kGroupsH * kGroupOut,
                              kGroupOut, stream));
@@ -780,13 +793,7 @@ private:
         STRIX_ERNIE_ATT(snap("in:o_group", mix_, std::size_t{n} * kQ, stream));
         // grouped O: 8 groups of 8 heads (4096 columns each) -> 1024 each
         STRIX_ERNIE_ATT(copy(mix_, hg_, kGroupIn, kGroups, n, kQ, kGroupIn, kGroupIn, std::size_t{n} * kGroupIn, stream));
-        std::array<Matrix, kGroups> groups;
-        std::array<Projection, kGroups> projections;
-        for (unsigned g = 0; g < kGroups; ++g) {
-            groups[g] = slice(*o_group_, g * kGroupOut, kGroupOut);
-            projections[g] = {&groups[g], hg_ + std::size_t{g} * n * kGroupIn, og_ + std::size_t{g} * n * kGroupOut};
-        }
-        STRIX_ERNIE_ATT(project(projections, n, stream));
+        STRIX_ERNIE_ATT(project_output_groups<kGroups>(n, kGroupIn, kGroupOut, stream));
         float* grouped = ctx_;  // [n][8192], ctx_ is free again
         STRIX_ERNIE_ATT(copy(og_, grouped, kGroupOut, kGroups, n, kGroupOut, std::size_t{n} * kGroupOut, kGroups * kGroupOut,
                              kGroupOut, stream));
@@ -826,26 +833,28 @@ private:
 
     // Index keys of the rows (always: later rows select among them), and, once a row can see more than the dense list,
     // the queries, the head weights, the scan and the selected lists of the rows.
-    hipError_t index_rows(const float* x, unsigned n, unsigned pos, hipStream_t stream) {
+    hipError_t index_rows(const float* x, unsigned n, unsigned pos, exec::Phase phase, hipStream_t stream) {
         namespace i = idx;
         STRIX_ERNIE_ATT(linear<true>(*idx_wk_, x, idx_raw_k_, n, stream));
         i::key_kernel<i::Shape><<<n, 32, 0, stream>>>(idx_raw_k_, idx_gain_, idx_bias_, eps_, cos_, sin_, pos, idx_keys_);
         STRIX_ERNIE_ATT(hipGetLastError());
-        if (pos + n <= i::kDenseRows) return hipSuccess;
+        const auto heads = i::scoring_heads(pos, phase);  // rows() splits at kDenseRows
+        if (!heads) return hipSuccess;
+        const bool prefill = heads == i::kPrefillHeads;
         STRIX_ERNIE_ATT(linear<true>(*idx_wq_, qlora_, idx_raw_q_, n, stream));
         i::query_kernel<i::Shape><<<dim3(n, i::kHeads), 32, 0, stream>>>(idx_raw_q_, cos_, sin_, pos, idx_q_);
         STRIX_ERNIE_ATT(hipGetLastError());
         STRIX_ERNIE_ATT(linear<true>(*idx_wp_, x, idx_wraw_, n, stream));
         const float scale = 1.0F / std::sqrt(static_cast<float>(i::kDim * i::kHeads));
-        i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, index_prefill_, idx_w_);
+        i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, prefill, idx_w_);
         STRIX_ERNIE_ATT(hipGetLastError());
         // index_bf16 (FAST / TURBO, strix/profiles/ernie.hpp; EXACT never sets it): BF16 tensor scores on the prefill
         // launches that take the flash attend. Decode rows and every exact launch keep the FP32 scan.
         return i::select_rows(idx_keys_, idx_q_, idx_w_, pos, n, max_positions_, idx_scores_, idx_hist_, idx_ids_, idx_counts_,
-                              stream, index_bf16_ && index_prefill_ && flash(n));
+                              stream, index_bf16_ && prefill && flash(n));
     }
 
-    hipError_t mla(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {
+    hipError_t mla(const float* x, unsigned n, unsigned pos, exec::Phase phase, float* out, hipStream_t stream) {
         constexpr unsigned kQk = 256U, kQAll = 64U * 256U, kLatent = 512U, kRotary = 64U, kComb = kMlaCacheWidth;
         namespace dd = attn_core::dense_decode;
         STRIX_ERNIE_ATT(project(std::array{Projection{q_down_, x, qlora_}, Projection{kv_, x, kv_buf_}}, n, stream));
@@ -858,7 +867,7 @@ private:
                                 {kv_buf_, 1U, kComb, kLatent, kv_norm_, kLatent, false},
                                 "kv_a_proj_with_mqa.weight", stream));
         step_next(clock_, Step::mla_index, stream);
-        STRIX_ERNIE_ATT(index_rows(x, n, pos, stream));
+        STRIX_ERNIE_ATT(index_rows(x, n, pos, phase, stream));
         step_next(clock_, Step::mla_qkv, stream);
         // absorbed query: head-major gather, one sweep per head on the shifted input window, then the shared layout
         STRIX_ERNIE_ATT(copy(q_, qt_, kQk, 64U, n, kQAll, kQk, kQk, std::size_t{n} * kQk, stream));
@@ -927,6 +936,7 @@ private:
     std::size_t carve_ = 0;  // bump offset into shared_ (this layer's carve)
     bool fast_attend_ = false;  // FAST profile: the flash attend of >= kFlashRows rows (see flash())
     bool index_bf16_ = false;   // FAST profile: BF16 tensor index scores on flash prefill launches (Weights::index_bf16)
+    bool hca_group_sweep_ = false;
     unsigned ratio_ = kRatio;   // pooled history: rows per compressed row; window_only: kNoPool
     const Matrix *q_down_ = nullptr, *q_up_ = nullptr, *kv_ = nullptr, *gate_proj_ = nullptr, *o_proj_ = nullptr,
                  *o_group_ = nullptr;
@@ -954,7 +964,6 @@ private:
     std::vector<Matrix> absorb_, value_;
     std::vector<unsigned> absorb_pad_;
     // MLA indexer (index_device.hpp)
-    bool index_prefill_ = true;
     const Matrix *idx_wk_ = nullptr, *idx_wq_ = nullptr, *idx_wp_ = nullptr;
     const float *idx_gain_ = nullptr, *idx_bias_ = nullptr, *idx_gate_bias_ = nullptr, *idx_gate_t_ = nullptr;
     float *idx_keys_ = nullptr, *idx_raw_k_ = nullptr, *idx_raw_q_ = nullptr, *idx_q_ = nullptr, *idx_wraw_ = nullptr,

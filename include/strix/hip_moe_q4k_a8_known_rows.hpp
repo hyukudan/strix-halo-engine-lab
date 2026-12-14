@@ -14,12 +14,12 @@ namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
 // (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16). The kernels take these
 // per-row tables by value.
-inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * 10U;
+inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * max_top_k;
 // Wide cohort unions (33..128 rows): the same kernels and batches (the expert weights still stream once
 // for every row of the union), the per-row tables as pointer columns in the union workspace
 // (q51_known_rows::ScratchLayout::tables, `rows` entries per column).
 inline constexpr unsigned max_cohort_union_rows = q51_known_rows::decode_max_rows,
-    max_cohort_assignments = max_cohort_union_rows * 10U;
+    max_cohort_assignments = max_cohort_union_rows * max_top_k;
 // Workspace table columns: the window prologue and gate/up/down rows [0, 16), the routed rows launcher [16, 32).
 enum RowTableColumn : unsigned {
     column_input = 0U, column_routes, column_route_weights, column_codes, column_deltas, column_sums, column_status,
@@ -49,7 +49,7 @@ inline constexpr std::string_view organization_identity =
 void preflight(const Request&, std::span<const Bindings>,
     const q51_known_rows::Workspace&, hipStream_t);
 // One bounded device CSR admission, then packed gate/up loads shared across
-// each <=R assignment tile. Both output chains retain the incumbent FP order.
+// each assignment tile (at most eight rows). Both output chains retain the incumbent FP order.
 // No quantization, clear, allocation, synchronization, SiLU or publication.
 // Every owner/descriptor and the explicit eager stream remain retained and
 // exclusively leased until quiescence, including after any enqueue exception.
@@ -126,6 +126,10 @@ struct PrefillRows {
     // FP32 store followed by a separate bf16 epilogue pass over rawdots (the rounding is idempotent); saves that pass.
     bool rawdots_bf16 = false;
     bool code_activation_bf16 = false;  // The K-quant BF16 code down reads [slot][intermediate] BF16 from output.
+    // With route_bf16, on the K-quant prompt envelope's Q5_1 down triplet only: the mi DA16 down stores the packed BF16
+    // slot image without the certificate sidecar (strix/moe_q51_prompt_plan.hpp route_bf16_refusal); the envelope's
+    // ordered merge reads it. Every other caller leaves it false and keeps the certificate requirement.
+    bool route_bf16_plain = false;
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
 void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,
@@ -196,6 +200,9 @@ void set_prefill_da16(int on);
 void set_prefill_da16_issue(int on);
 // MoE header reuse test hook: overrides STRIX_QPF2K_MOE_HDR (1 = gate/up header reuse kernel; -1 = environment).
 void set_prefill_hdr(int on);
+// Test hook for a same-header comparison. Suppression cannot enable the option.
+void suppress_prefill_scale_reuse(bool suppress);
+bool prefill_scale_reuse_ran(); // Last prefill on this host thread used the Q4_K DA16 scale cache.
 // Test hooks: STRIX_QPF2K_MOE_TIERS / STRIX_QPF2K_MOE_DOWN_LDS_EPI, default OFF;
 // -1 restores the environment. Enable tiers before reserve_prefill_pools so setup
 // reserves the lists; execution never allocates. Tune 82 splits; 80/88 are already narrow.
@@ -303,6 +310,11 @@ struct KQuantPromptRows {
     const RotLutPromptBanks* rot_lut = nullptr;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
+// The compact BF16 slot image (compact_rawdots) on the Q5_1 down triplet: nullptr when the mi DA16 down of this call
+// writes it (strix/moe_q51_prompt_plan.hpp route_bf16_refusal on the call's schedule, plus a one-time resource check of
+// the BF16 down against the FP32 one), else the reason. A caller that gets a reason clears compact_rawdots (FP32 slots).
+// Always nullptr for other triplets (their own writers decide).
+[[nodiscard]] const char* kquant_prompt_q51_route_bf16_refusal(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
 [[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
 // Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.

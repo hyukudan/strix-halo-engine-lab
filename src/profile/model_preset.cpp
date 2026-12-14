@@ -97,11 +97,16 @@ std::optional<std::string_view> native_profile_option(const std::vector<std::str
 }
 
 ModelPreset resolve_model_preset(const model_description::ModelDescription& description, std::optional<Name> request,
-                                 std::string_view backend, const multi_device::Query& placement) {
+                                 std::string_view backend, const multi_device::Query& placement,
+                                 const moe_expansion::Decision& width) {
     const auto* presets = description.find("presets");
     const auto requested = request.value_or(model_default_tier(description));
-    const std::string path = "presets." + std::string(tier_word(requested));
-    auto column = requested;
+    // Resolve the expanded arm and its explicit native-width control on
+    // the same base. A bare quality request still needs a declared preset.
+    const bool width_only = requested == Name::quality && width.bound && width.request.numeric() &&
+                            !description.find("presets.quality");
+    auto column = width_only ? Name::standard : requested;
+    const std::string path = "presets." + std::string(tier_word(column));
     std::string kv = "resolver";
     std::string weights_pack;  // a calibrated pack resident beside the model (TURBO only)
     std::string weights_groups, weights_keep_layers;  // the qualified selection inside that pack
@@ -109,7 +114,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     std::string loop;          // presets.quality.loop: the depth cell of the quality profile
     if (requested == Name::quality && (!presets || !description.find(path)))
         throw std::invalid_argument("the model declares no quality profile (" + path + ")");
-    if (requested == Name::quality && !description.find("loop"))
+    if (requested == Name::quality && !width_only && !description.find("loop"))
         throw std::invalid_argument("the quality profile requires a [loop] section");
     if (presets) {
         const auto* selected = description.find(path);
@@ -169,10 +174,10 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     Json config = Json::Object{{"profile", tier_word(requested)}, {"backend", backend},
         {"levers", Json::Object{{"column", tier_word(column)}, {"admission", "qualified-by-engine"}}},
         {"kv", std::move(storage_policy)}};
-    const ProfileContract contract{requested, column, ProfileContract::Depth::native};
+    const ProfileContract contract{requested, column, ProfileContract::Depth::native, width.active()};
     config.set("profile_requested", contract.requested_word());
     config.set("arithmetic_base", contract.base_word());
-    if (requested == Name::quality) config.set("quality", serve::parse_json(contract.quality_json()));
+    if (requested == Name::quality || width.active()) config.set("quality", serve::parse_json(contract.quality_json()));
     if (const auto* name = description.find("name")) config.set("model", description_json(*name));
     if (const auto* reference = description.find("presets.reference"))
         config.set("reference", setting(*reference, "presets.reference"));
@@ -189,7 +194,8 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     if (!weights_groups.empty()) config.set("weights_groups", weights_groups);
     if (!model_file.empty()) config.set("model_file", Json::Object{{"file", model_file}, {"pack", model_pack}});
     if (!weights_keep_layers.empty()) config.set("weights_keep_layers", weights_keep_layers);
-    if (requested == Name::quality) config.set("loop", loop.empty() ? "auto" : loop);
+    if (requested == Name::quality && !width_only) config.set("loop", loop.empty() ? "auto" : loop);
+    width.report(config);
     return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack),
             std::move(loop), std::move(weights_groups), std::move(weights_keep_layers), std::move(model_file),
             std::move(model_pack)};

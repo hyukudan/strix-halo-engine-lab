@@ -5,6 +5,7 @@
 // receipt (argv + env, tests/fixtures/minimax_production_receipt.txt), serve's routed default is checked separately, every off switch restores its item's former
 // value, STRIX_MM_BASELINE=1 restores all of them, and apply() exports what --print-effective-config prints.
 #include "minimax/engine/mm_defaults.hpp"
+#include "minimax/engine/mm_fast_i4.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/transport_spec.hpp"
 #include "strix/minimax/model_assets.hpp"
@@ -408,6 +409,21 @@ void test_baseline() {
         check(x.item == &first ? x.value == first.on : x.value == x.item->off, std::string("baseline + explicit ") + x.item->env);
 }
 
+void test_tight_grid_modes() {
+    for (const char* value : {"0", "1", "2"}) {
+        const EnvMap env{{"STRIX_MMX_MOE_TIGHT_GRID", value}};
+        const auto config = lines(md::effective_config(md::Cli{}, lookup(env)));
+        check(config.count(std::string("STRIX_MMX_MOE_TIGHT_GRID=") + value) == 1, "grid mode visible in inspection");
+    }
+    for (const char* value : {"", "-1", "3", "2x"}) {
+        const EnvMap env{{"STRIX_MMX_MOE_TIGHT_GRID", value}};
+        bool rejected = false;
+        try { (void)md::effective_config(md::Cli{}, lookup(env)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "invalid grid mode refused before execution");
+    }
+}
+
 void test_async_group() {
     const auto minimum = md::pf_async_min_rows(nullptr);
     check(minimum == 2048, "async minimum defaults to 2048");
@@ -468,6 +484,34 @@ void test_session_inspection() {
         }
     }
 }
+void test_cohort_retention() {
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    const EnvMap none, explicit_limit{{"STRIX_SESSION_RAM_BYTES", "987654321"}};
+    check(md::cohort_state_budget(lookup(none), 0, 32 * gib) == 4 * gib, "preserve ordinary cohort budget");
+    check(md::cohort_state_budget(lookup(explicit_limit), 0, 32 * gib) == 987654321U, "explicit cohort budget");
+    check(md::cohort_state_budget(lookup(explicit_limit), 76800, 32 * gib) == 76800U, "honor the tighter cap");
+    check(md::cohort_state_budget(lookup(none), 0, 5 * gib) == gib / 2 &&
+          md::cohort_state_budget(lookup(none), 0, 4 * gib) == 0, "capture headroom protects the host floor");
+    for (const char* value : {"-1", "5G", "18446744073709551616"}) {
+        const EnvMap env{{"STRIX_SESSION_RAM_BYTES", value}};
+        bool refused = false;
+        try { (void)md::cohort_state_budget(lookup(env), 0, 32 * gib); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "invalid retention limit");
+    }
+    md::Cli cli;
+    cli.model_dir = "packs/model";
+    const EnvMap exact{{md::kProductProfileEnv, "exact"}}, fast{{md::kProductProfileEnv, "fast"}};
+    const auto fields = [&](const EnvMap& env, const char* digest, std::uint64_t route = 5U) {
+        return md::cohort_cache_fields(cli, lookup(env), digest, route, 1024U, 8U);
+    };
+    const auto base = fields(exact, "pack-a");
+    check(base != fields(exact, "pack-b") && base != fields(fast, "pack-a") && base != fields(exact, "pack-a", 6),
+          "same path and capacity require the same pack, profile and effective route");
+    ++cli.capacity;
+    check(base != fields(exact, "pack-a"), "cohort state layout includes capacity");
+}
+
 void test_session_defaults() {
     // Exercise the same shared negotiated-name helper as the serving app.
     for (const bool direct_live : {false, true}) {
@@ -641,6 +685,51 @@ void test_cli() {
         check(md::effective_config(timed, lookup(none)) == md::effective_config(md::Cli{}, lookup(none)),
               std::string("legacy timed-session --profile left to app: ") + session);
     }
+}
+
+void test_single_slot_prefill() {
+    const auto one = md::parse_cli("serve", {"M", "--transport", "usb4-auto", "--slots", "1", "--capacity", "36864"});
+    for (const char* tier : {"exact", "fast", "turbo"}) {
+        EnvMap env{{md::kProductProfileEnv, tier}};
+        const auto cfg = lines(md::effective_config(one, lookup(env)));
+        const auto before = md::prefill_identity(lookup(env));
+        const auto policy = md::prefill_policy(lookup(env));
+        check(cfg.count("serve.pfx_default=0") && cfg.count("serve.dspark_long=0") &&
+                  policy.exchange_fmt == strix::xport::ExchangeFormat::f32 && !policy.idx_wmma &&
+                  cfg.count(std::string("prefill.fast_profile=") + (std::string_view(tier) == "exact" ? "off" : "mm-fast-pf-v2")),
+              "one-slot prefill keeps communicator overlap and the tier's arithmetic");
+        env["STRIX_MM_SERVE_PFX"] = "1";
+        const auto module = lines(md::effective_config(one, lookup(env)));
+        check(module.count("serve.pfx_default=1") && module.count("serve.dspark_long=0"), "PFX opt-in alone");
+        env["STRIX_MM_SERVE_DSPARK_LONG"] = "1";
+        const auto streamed = lines(md::effective_config(one, lookup(env)));
+        check(streamed.count("serve.dspark_long=1") && md::prefill_identity(lookup(env)) == before,
+              "streaming and exchange scheduling leave the numerical profile intact");
+    }
+    const EnvMap fast{{md::kProductProfileEnv, "fast"}};
+    auto multi = one;
+    multi.slots = 2;
+    const auto cfg = lines(md::effective_config(multi, lookup(fast)));
+    check(cfg.count("serve.pfx_default=1") && cfg.count("serve.dspark_long=1"), "multi-slot USB4 defaults");
+    check(!md::serve_pfx_default(multi, lookup({{"STRIX_MM_SERVE_PFX", "0"}})) &&
+              !md::serve_pfx_default(multi, lookup({{"STRIX_BASELINE", "1"}})) &&
+              !md::serve_pfx_default(multi, lookup({{md::kBaselineEnv, "1"}})), "PFX opt-out and baselines");
+    multi.transport = "tcp-listen:1234";
+    check(!md::serve_pfx_default(multi, lookup(fast)), "TCP keeps the communicator default");
+    for (const char* key : {"STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_EXCHANGE_FMT"}) {
+        auto packed = fast;
+        packed[key] = "bf16";
+        check(md::serve_pfx_default(one, lookup(packed)), "explicit BF16 retains the required PFX route");
+        packed[key] = "f32";
+        check(!md::serve_pfx_default(one, lookup(packed)), "explicit FP32 is equivalent to unset");
+    }
+    for (const char* key : {"STRIX_MM_SERVE_PFX", "STRIX_MINIMAX_XPORT_FMT", "STRIX_TP2_EXCHANGE_FMT",
+                            "STRIX_BASELINE", "STRIX_MM_BASELINE"})
+        (void)::unsetenv(key);
+    check(!md::serve_pfx_default(one), "startup agrees with single-slot inspection");
+    (void)::setenv("STRIX_MM_SERVE_PFX", "1", 1);
+    check(md::serve_pfx_default(one), "startup honors the serving module override");
+    (void)::unsetenv("STRIX_MM_SERVE_PFX");
 }
 
 void test_serve_preflight() {
@@ -1590,6 +1679,141 @@ void test_unbound_levers() {
     check(threw, "unbound levers: the effective config refuses as the launch does");
 }
 
+static void test_rotated_w4a4() {
+    using strix::minimax::engine::fast_i4::RotatedW4a4;
+    for (const auto* tier : {"fast", "turbo"}) {
+        EnvMap off{{md::kProductProfileEnv, tier}, {"STRIX_MM_FAST_PREFILL", "0"}};
+        auto on = off;
+        on["STRIX_MOE_EXPERT_GEMM"] = "w4a4";
+        const auto p = md::prefill_policy(lookup(on));
+        const RotatedW4a4 arm{p.rotated_w4a4};
+        check(!p.fast_i4 && !md::prefill_policy(lookup(off)).rotated_w4a4, "rotated W4A4 is explicit and separate from fast_i4");
+        for (unsigned l = 0; l < 60; ++l) {
+            const bool a4 = l >= 4 && l <= 58;
+            check(arm.layer(l) == a4 && arm.runs(l, 4096) == a4 && arm.runs(l, 9) == a4 && !arm.runs(l, 8),
+                  "rotated W4A4 model mask and row boundary");
+        }
+        const auto r = md::profile_resolution(lookup(on));
+        check(r.find("moe_expert_gemm") && r.find("moe_expert_gemm")->value == "w4a4" &&
+                  r.fingerprint() != md::profile_resolution(lookup(off)).fingerprint(), "rotated W4A4 rank agreement");
+        check(md::prefill_identity(lookup(on)).find("minimax-rot-w4a4-g32-v1") != std::string::npos &&
+                  md::session_cache_identity_fields(lookup(on)) != md::session_cache_identity_fields(lookup(off)),
+              "rotated W4A4 cache isolation");
+        on["STRIX_MOE_EXPERT_GEMM"] = "table";
+        check(md::profile_resolution(lookup(on)).fingerprint() == md::profile_resolution(lookup(off)).fingerprint(),
+              "rotated W4A4 off restores the incumbent");
+    }
+    EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"}};
+    const auto p = md::prefill_policy(lookup(fast));
+    check(!p.msa_flash && !p.router_wmma, "rotated W4A4 excludes the EXL3-only FAST bundle");
+    for (const auto& [key, value] : EnvMap{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_BASELINE", "1"},
+            {"STRIX_MM_MOE", "off"}, {"STRIX_MM_PREFILL_IDENTITY", "fp32"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"},
+            {"STRIX_MMX_FAKEQ_A4", "1"}, {"STRIX_MOE_W4A4_ARM", "p2"}, {"STRIX_MOE_W4A4_IMAGE", "resident"},
+            {"STRIX_MOE_W4A4_ACT", "plain"}}) {
+        auto bad = fast;
+        bad[key] = value;
+        bool refused = false;
+        try { (void)md::prefill_policy(lookup(bad)); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "rotated W4A4 rejects " + key);
+    }
+}
+
+// An explicit STRIX_MM_PF_MSA_FLASH_LAYERS is an explicit request for the flash member on an I4 base (w4a4, fast_i4);
+// without it the EXL3-only admission still declines it; the other bundle members keep their admission.
+static void test_w4a4_explicit_flash_layers() {
+    const auto declined_flash = [](const md::PrefillPolicy& p) {
+        for (const auto& d : p.declines)
+            if (d.lever == "msa_flash") return true;
+        return false;
+    };
+    for (const auto* tier : {"fast", "turbo"}) {
+        EnvMap base{{md::kProductProfileEnv, tier}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"}};
+        auto asked = base;
+        asked["STRIX_MM_PF_MSA_FLASH_LAYERS"] = "0-59";
+        const auto p = md::prefill_policy(lookup(asked));
+        check(p.rotated_w4a4 && p.msa_flash == 1 && p.msa_flash_requested == 1 && p.msa_flash_layers == "0-59" && !declined_flash(p),
+              std::string(tier) + ": explicit flash layers admit msa_flash on rotated W4A4");
+        check(p.policies.find("msa-flash") != std::string::npos &&
+                  md::prefill_identity(lookup(asked)).find("msa-flash") != std::string::npos &&
+                  md::prefill_identity(lookup(asked)) != md::prefill_identity(lookup(base)),
+              std::string(tier) + ": the admitted flash member enters the policies and the cache identity");
+        if (std::string_view(tier) == "fast") {
+            // Negative control: the same request without the layers keeps the EXL3-only decline.
+            const auto q = md::prefill_policy(lookup(base));
+            check(q.msa_flash == 0 && declined_flash(q) && q.note.find("w4a4") != std::string::npos,
+                  "fast: W4A4 without explicit flash layers keeps the decline");
+            check(!p.router_wmma, "fast: explicit flash layers admit only the flash member");
+        }
+    }
+    {   // fast_i4 base: the same explicit request is admitted.
+        EnvMap i4{{md::kProductProfileEnv, "fast"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}, {"STRIX_MM_PF_MSA_FLASH_LAYERS", "40-59"}};
+        const auto p = md::prefill_policy(lookup(i4));
+        check(p.fast_i4 && p.msa_flash == 1 && p.msa_flash_layers == "40-59", "fast_i4: explicit flash layers admit msa_flash");
+    }
+    {   // No bundle (exact, or the bundle switch off): explicit layers alone never turn the member on.
+        EnvMap exact{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_PF_MSA_FLASH_LAYERS", "0-59"}};
+        check(md::prefill_policy(lookup(exact)).msa_flash == 0, "exact: flash layers alone keep msa_flash off");
+        EnvMap off{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"},
+                   {"STRIX_MM_PF_MSA_FLASH_LAYERS", "0-59"}};
+        check(md::prefill_policy(lookup(off)).msa_flash == 0, "bundle switch 0: flash layers alone keep msa_flash off");
+    }
+}
+
+// Last group: changes the process environment. export_cli_words() makes '--profile fast' visible to every resolver
+// before the rank's layer-cut arguments run prefill_policy() (w4a4 used to be refused there without the variable).
+static void test_export_cli_words() {
+    const char* keys[] = {md::kProductProfileEnv, md::kBaselineEnv, "STRIX_SESSION_CACHE", "STRIX_MOE_EXPERT_GEMM"};
+    EnvMap saved;
+    for (const char* key : keys) {
+        if (const char* value = std::getenv(key)) saved.emplace(key, value);
+        (void)::unsetenv(key);
+    }
+    const auto words = [](std::vector<std::string> args) {
+        args.insert(args.begin(), "strix-minimax-rank");
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return md::export_cli_words(static_cast<int>(argv.size()), argv.data());
+    };
+    const md::Lookup process = [](const char* k) -> const char* {
+        const char* v = std::getenv(k);
+        return v != nullptr && *v != '\0' ? v : nullptr;
+    };
+    (void)::setenv("STRIX_MOE_EXPERT_GEMM", "w4a4", 1);
+    {   // Negative control: no word exported -> the w4a4 tier check refuses (the old ordering).
+        bool refused = false;
+        try { (void)md::prefill_policy(process); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "w4a4 without a visible profile word is refused");
+    }
+    for (const std::vector<std::string>& args : {std::vector<std::string>{"M", "0", "usb4-auto", "O", "--profile", "fast"},
+                                                 std::vector<std::string>{"M", "0", "usb4-auto", "O", "--profile=fast"}}) {
+        check(words(args) && std::getenv(md::kProductProfileEnv) != nullptr &&
+                  std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              "export_cli_words exports the product word");
+        bool ok = true;
+        try { ok = md::prefill_policy(process).rotated_w4a4; } catch (const std::exception&) { ok = false; }
+        check(ok, "w4a4 resolves after export_cli_words with --profile fast alone");
+        (void)::unsetenv(md::kProductProfileEnv);
+    }
+    (void)::setenv(md::kProductProfileEnv, "exact", 1);
+    check(words({"M", "--profile", "fast"}) && std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+          "the CLI word wins over an inherited product word");
+    (void)::unsetenv(md::kProductProfileEnv);
+    check(!words({"M", "--profile", "s:prompt.u32:8"}) && std::getenv(md::kProductProfileEnv) == nullptr,
+          "the old timing spelling exports no product word");
+    check(!words({"M", "--baseline"}) && std::getenv(md::kBaselineEnv) != nullptr && std::string(std::getenv(md::kBaselineEnv)) == "1",
+          "--baseline is exported at entry");
+    {
+        bool refused = false;
+        (void)::setenv(md::kProductProfileEnv, "fast", 1);
+        try { (void)md::prefill_policy(process); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "w4a4 with --baseline is still refused");
+    }
+    for (const char* key : keys) {
+        (void)::unsetenv(key);
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1603,12 +1827,15 @@ int main(int argc, char** argv) {
         test_off_switches();
         test_pair_pipeline_declaration();
         test_resolution_sources();
+        test_tight_grid_modes();
         test_baseline();
         test_host_receipt();
         test_cli();
         test_async_group();
+        test_single_slot_prefill();
         test_serve_preflight();
         test_session_inspection();
+        test_cohort_retention();
         test_session_defaults();
         test_session_startup();
         test_implicit_profile();
@@ -1616,6 +1843,7 @@ int main(int argc, char** argv) {
         test_entry_points_host_defaults();
         test_split_frame();
         test_fast_prefill_profile();
+        test_rotated_w4a4();
         test_fast_product_profile_bundle();
         test_tp2_exchange_format();
         test_xport_format();
@@ -1623,6 +1851,8 @@ int main(int argc, char** argv) {
         test_router_wmma();
         test_turbo_product_profile();
         test_unbound_levers();
+        test_w4a4_explicit_flash_layers();
+        test_export_cli_words();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

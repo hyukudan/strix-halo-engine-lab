@@ -1,0 +1,74 @@
+# H3 decoder and conditioning schedules
+
+These are EXACT candidates within a fixed numerical identity. Native byte
+comparisons and complete workload timings are pending. Keep the existing
+arithmetic and serving defaults during qualification. Restart the process
+between arms. Each flag below defaults to `0` and accepts `1` for the candidate.
+
+## Text and reference images
+
+| Flag | Work scheduled differently |
+|---|---|
+| `STRIX_H3_TE_UPLOAD_BATCH` | Read a layer into a bounded pinned buffer, bind its views to one allocation and publish after the upload events complete. |
+| `STRIX_H3_TE_EXPAND_TILED` | Transpose 16 rows of encoded blocks in LDS and write successive 16-byte vectors of the expanded panel. |
+| `STRIX_H3_TE_GEMM_PIPE` | Use XOR addressing in LDS and read two input fragments before issuing their WMMA operations. |
+| `STRIX_H3_TE_VISION_GROUP` | Share a K/V tile across four query waves of noncausal vision attention. Each wave retains the same key order and softmax boundaries. |
+
+Both expansion schedules decode the high nibble first and preserve the sign
+of zero and every raw scale encoding. The pack digest and tensor checks still
+apply. The image runner uses the tags from the same layout that produced the
+hidden rows. The clip resume key includes the selected text identity.
+
+Keep the text and vision split choices fixed for each comparison. Compare all
+hidden rows, tags, merged vision rows and intermediate vision features.
+Include a last partial query group and both split and single-term tests.
+
+## Whole-clip video
+
+The explicit `--fast-vae` route uses the distilled 24-layer decoder on rank
+zero in either topology. The 36-layer decoder retains its own identity.
+
+| Flag | Scope |
+|---|---|
+| `STRIX_H3_VAE_GROUP_ROWS` | For eligible tiled matrix products above 4096 rows, visit four adjacent output tiles across each of eight row tiles per group. The K loop and epilogue stay fixed. |
+| `STRIX_H3_VAE_UPLOAD_BATCH` | Submit one converted block at a time with at most two pending host images. |
+| `STRIX_H3_VAE_ALIAS` | Reuse seven padded hidden planes in stream order. The packed projection remains live until separate Q, K and V are written. |
+| `STRIX_H3_VAE_DEVICE_FINALIZE` | Undo patch packing on device, omit the first three frames of each block and apply the original scale, offset and clamp. The clip writer downloads interleaved RGB24 with truncation. The planar API returns FP32. |
+
+The checkpoint reader pairs the gate and up rows during conversion for fused
+SwiGLU. The scalar FP32-to-half rounding rule is unchanged. Set
+`STRIX_H3_VAE_WORKERS=1` for serial conversion and reference rows. Unset or
+zero uses the host concurrency hint. Positive requests are capped at that
+hint, including the caller. The persistent pool is shared across calls.
+
+Compare every planar float and RGB byte, including the final partial temporal
+block. Exercise the multi-block shifted attention windows and a shape large
+enough to select the grouped walk. Include the 36-layer byte regression.
+
+## Single images
+
+The image runner validates the full decoder inventory on opening the VAE.
+Reference encoding shares this inventory and releases its encoder before
+sampling. An external tile decoder can run without loading the host transformer.
+
+| Selection | Arithmetic |
+|---|---|
+| `--vae-fp32-host` (default) | Borrow FP32 weights directly. Parallelize independent rows and keep the eight partial sums, pair tree and double attention reductions. |
+| `--vae-fp32-gpu` | Run the same eight uncontracted FP32 product chains in the shared GPU row kernel. Host code retains bias, normalization, attention, activations and tile assembly. |
+| `--fast-vae-fp16` | Select the separate FAST identity for reference moments and decoder calls. Posterior and post-quantization remain FP32. |
+
+Select one path. Both sequence ranks must agree. For a fixed normalized
+latent run the same HIP build twice, then compare the complete pixel files.
+
+```sh
+for side in host gpu; do
+    strix-h3-image --model MODEL_DIR --vae IMAGE_VAE --width 1024 --height 1024 \
+      --decode-latent INPUT.latent.f32 --vae-fp32-"$side" --output "$side.png"
+done
+cmp host.png.rgb.f32 gpu.png.rgb.f32
+cmp host.png gpu.png
+```
+
+Exercise both decoder widths and rectangular overlapping tiles. On full
+generation and edits, also compare normalized latent bytes. Qualify the FAST
+image path independently against its own rollback before any fidelity study.

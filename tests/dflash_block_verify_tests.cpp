@@ -783,6 +783,67 @@ void promote(BlockProposalController<CarryOps>& c) {
     check(c.gear_block() == 16U, "carry: a full window promotes the gear to B16");
 }
 
+struct ForecastOps : CarryOps {
+    std::uint64_t position = 0U;
+    std::vector<double> predictions;
+    void draft(std::uint32_t k, std::vector<std::uint32_t>& out, strix::spec::DraftSurvivalCalibration* feedback) {
+        CarryOps::draft(k, out);
+        if (!feedback) return;
+        strix::spec::LaneDraftCandidates candidates;
+        candidates.count = k;
+        candidates.p1.fill(0.6F);
+        candidates.p2.fill(0.3F);
+        const auto priced = feedback->begin_pass({}, candidates, position);
+        predictions.assign(priced.begin(), priced.end());
+    }
+};
+
+void pass_feedback() {
+    using strix::spec::dflash::survival_depth_json;
+    auto adaptation = carry_adaptation(true);
+    adaptation.survival_feedback = true;
+    BlockProposalController<ForecastOps> c(ForecastOps{}, adaptation);
+    BlockProposal out;
+    c.ops().position = 10U;
+    c.propose(1U, 10U, 7U, out);
+    const auto cold = out.acceptance;
+    check(c.feedback() && cold == c.ops().predictions, "fresh proposal uses the pass confidence");
+    check(survival_depth_json(c.feedback()->stats()) == "[]", "no forecast evidence before verification");
+    const auto first = run_of(100U, 8U);
+    c.committed(BlockCycle{1U, 10U, first, 7U, 7U, true});
+    c.ops().position = 18U;
+    c.ops().next_id = 200U;
+    c.propose(107U, 18U, 7U, out);
+    check(out.acceptance[0] > cold[0], "successful rows move a later forecast");
+    const auto second = run_of(200U, 8U);
+    c.committed(BlockCycle{107U, 18U, second, 7U, 7U, true});
+    c.propose(207U, 26U, 7U, out);
+    check(out.acceptance.size() == 7U && c.ops().predictions.size() == 15U &&
+          std::equal(out.acceptance.begin(), out.acceptance.end(), c.ops().predictions.begin() + 8U),
+          "carried rows use the original pass's depth, skipping the pending id");
+    const auto third = run_of(208U, 2U);
+    c.committed(BlockCycle{207U, 26U, third, 7U, 1U, true});
+    check(c.feedback()->stats().reached == 16U && c.feedback()->stats().accepted == 15U,
+          "the verified carry teaches its observed prefix only");
+    const auto receipt = survival_depth_json(c.feedback()->stats());
+    check(receipt.find(R"("depth":1,"reached":2,"accepted":2,"adjusted":1)") != std::string::npos &&
+          receipt.find(R"("depth":8,)") == std::string::npos &&
+          receipt.find(R"("depth":9,"reached":1,"accepted":1)") != std::string::npos &&
+          receipt.find(R"("depth":10,"reached":1,"accepted":0)") != std::string::npos &&
+          receipt.find(R"("depth":11,)") == std::string::npos, "receipt skips the pending anchor and untested tail");
+    c.begin_sequence();
+    c.ops().position = 28U;
+    c.propose(209U, 28U, 7U, out);
+    check(out.acceptance == cold, "reused lane starts with fresh confidence at the same frontier");
+    c.committed(BlockCycle{209U, 28U, third, 2U, 2U, false});
+    check(c.feedback()->stats().reached == 16U, "owner cycles do not teach block forecasts");
+    check(receipt == survival_depth_json(c.feedback()->stats()), "reuse keeps counts and discards learned state");
+    adaptation.survival_feedback = false;
+    BlockProposalController<ForecastOps> off(ForecastOps{}, adaptation);
+    off.propose(0U, 0U, 7U, out);
+    check(!off.feedback() && out.acceptance[0] == off.row_acceptance().at(0U), "off keeps owner estimates");
+}
+
 void pass_carry_route_bound() {
     auto adaptation = carry_adaptation(true);
     adaptation.max_block = 8U;
@@ -1118,6 +1179,8 @@ void ledger_window_rules() {
 // ---------------------------------------------------------------------------------------------------------------
 // Optional controller operations
 struct HookOps {
+    unsigned sequences = 0U;
+    void begin_sequence() noexcept { ++sequences; }
     std::vector<std::uint32_t> fed;        // committed_ids, in order
     std::vector<std::uint64_t> fed_at;
     unsigned rounds = 0U;
@@ -1144,6 +1207,8 @@ struct HookOps {
 
 void controller_hooks() {
     BlockProposalController<HookOps> c(HookOps{});
+    c.begin_sequence();
+    check(c.ops().sequences == 1U, "sequence: a served lane resets the target's tap ledger before prefill");
     BlockProposal out;
     // A foreign cycle reports its ids and no round.
     const std::vector<std::uint32_t> foreign{11U, 12U};
@@ -1255,6 +1320,7 @@ int main() {
     adaptive_arbiter();
     adaptive_identity();
     adaptive_sequence_reset();
+    pass_feedback();
     pass_carry_route_bound();
     pass_carry_rules();
     pass_carry_identity();

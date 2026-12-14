@@ -67,6 +67,33 @@ int main() {
                    8ULL * w1.mlp_intermediate_bytes,
             "moe-wave-rows temporary scales with logical rows");
         const auto q4 = strix::ModelContract::qwen4_35b_a3b();
+        {
+            strix::ExecutionBufferRequest expanded;
+            expanded.parallel_moe_router = expanded.moe_route_validation = expanded.shared_router_gate = true;
+            expanded.moe_wave_rows = true;
+            for (const auto width : {8U, 10U, 12U, 16U}) {
+                expanded.moe_expansion = strix::moe::resolve_expansion(8U, width, 256U, strix::moe::NormScale::eq4);
+                const auto plan = strix::build_serial_execution_buffer_plan(q4, expanded);
+                expect(q4.num_experts_per_token == 8U, "MoE expansion never edits checkpoint width");
+                expect(plan.route_index_bytes == ((4ULL * width + 15U) & ~15ULL) + 4ULL,
+                       "expanded indices include aligned validation word");
+                expect(plan.route_weight_bytes == 4ULL * (width + 1U), "expanded weights keep the shared gate after K");
+                expect(plan.mlp_intermediate_bytes == 12304ULL + 4096ULL * width,
+                       "wave-row storage follows execution width");
+            }
+            for (unsigned invalid = 0; invalid < 5U; ++invalid) {
+                auto bad = expanded;
+                if (invalid == 0U) bad.moe_expansion.trained_k = 10U;
+                if (invalid == 1U) bad.moe_expansion.executed_k = 17U;
+                if (invalid == 2U) bad.logical_rows = 2U;
+                if (invalid == 3U) bad.moe_route_validation = false;
+                if (invalid == 4U) bad.q4k_a8g32_gate_up = true;
+                try {
+                    (void)strix::build_serial_execution_buffer_plan(q4, bad);
+                    expect(false, "unbound MoE storage plan must be rejected");
+                } catch (const std::invalid_argument&) {}
+            }
+        }
         strix::ExecutionBufferRequest q4_request;
         q4_request.moe_wave_rows = true;
         expect(strix::build_serial_execution_buffer_plan(q4, q4_request).mlp_intermediate_bytes >=

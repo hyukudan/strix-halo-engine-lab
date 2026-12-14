@@ -5,6 +5,7 @@
 // Host references whose arithmetic is the declared order of the planned device kernels (docs/minimax-msa.md), so a
 // device implementation can be checked bit for bit; the scalar helpers below are shared by host and device code.
 #include "strix/attn/cache_rows.hpp"
+#include "strix/msvc_math_builtins.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 

@@ -177,6 +177,26 @@ void test_serve_route() {
         args.insert(args.end(), extra);
         return w.run(pd::App::serve, args);
     };
+    for (const auto* decode : {"0", "1"}) {
+        w.env["STRIX_DS41_EXPERT_TP"] = decode;
+        for (const auto* prompt : {"0", "1"}) {
+            w.env["STRIX_DS41_PREFILL_EXPERT_TP"] = prompt;
+            bool refused = false;
+            try { (void)run({"--print-effective-config"}); }
+            catch (const std::invalid_argument& e) {
+                refused = std::string_view(e.what()).find("STRIX_DS41_PREFILL_EXPERT_TP") != std::string_view::npos;
+            }
+            check(refused == (std::string_view(decode) != prompt), "inspect and execute agree on shared expert partition");
+            (void)run({"--prefill-path", "rows"});  // no borrowing on this route
+        }
+    }
+    w.env.clear();
+    for (const auto* option : {"--prefix-cache-dir", "--prefix-cache-disk-mb"}) {
+        bool refused = false;
+        try { (void)run({"--serve-route", "cohort", option, "1"}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "explicit cohort refuses the native disk owner");
+    }
     const auto automatic = run({"--session-cache", "off"});
     check(flags(automatic.args).at("--serve-route") == "auto" &&
           automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,

@@ -589,9 +589,14 @@ jobs:
             docker run --rm               -v "$PWD:/work"               -v "$HOME/.ccache-hip:/ccache"               -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=2G               -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache               -w /work               "$image"               bash -lc '
                 set -euo pipefail
                 apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build hip-dev ccache
+                # libibverbs-dev: the RoCE v2 backend (src/dist_rdma.cpp) compiles for real, not as its stub; no NIC needed.
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build hip-dev ccache libibverbs-dev
                 ccache --zero-stats
                 run_start=$(date +%s)
+                # The stub of the RoCE v2 backend (a build without rdma-core): the root tree below compiles the real one,
+                # so check the stub on its own, syntax only (seconds).
+                "$(hipconfig -l)/clang++" -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror \
+                  -D__HIP_PLATFORM_AMD__=1 -DSTRIX_HAVE_RDMA=0 -Iinclude -Isrc -isystem "$(hipconfig -p)/include" src/dist_rdma.cpp
                 cmake -S lab/basic_kernels -B build/basic-kernels-offline -G Ninja -DCMAKE_BUILD_TYPE=Release
                 cmake --build build/basic-kernels-offline
                 cmake -S lab/packed_projection -B build/packed-projection-offline -G Ninja -DCMAKE_BUILD_TYPE=Release

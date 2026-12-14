@@ -66,9 +66,12 @@ of the option sets without split activations are the ones recorded before.
 ### Forms of the HIP runner
 
 `EncoderForms` (`include/strix/vision/encoder.hpp`) holds other forms of steps the runner already has. Every one is
-off by default and read once per process; the incumbent kernels are unchanged by them (same machine code). A form
-has no device receipt until `strix-vision-encoder-hip-tests --forms-gate` has passed on a node: that mode compares
-each bit-keeping form with the incumbent byte for byte and runs the other two under the reference gate.
+off by default and read once per process. The schedule forms keep the same arithmetic identity. Run
+`strix-vision-encoder-hip-tests --forms-gate` on a device to compare hidden rows, taps and projector linears
+byte for byte. It also checks the two separate arithmetic identities against the reference gate.
+`strix-vision-schedule-hip-tests` exercises the shared K16 panel layouts, grouped projection tiles,
+multi-wave attention, FP32 row reduction and inverse temporal patch mapping on synthetic data.
+`--bench` on that test times paired schedules only after comparing their output bytes and guard regions.
 
 | Switch | Form | Rows |
 |---|---|---|
@@ -76,8 +79,23 @@ each bit-keeping form with the incumbent byte for byte and runs the other two un
 | `STRIX_VISION_MLP_PAIR=1` | SwiGLU in the store of the first MLP GEMM (pair store); needs `mlp_width % 16 == 0` and, with split activations, `STRIX_VISION_HILO=1` | same bits by construction |
 | `STRIX_VISION_NORM_WAVE=1` | norm kernel with the row in registers and wave-shuffle reductions (widths up to 2048) | same bits by construction |
 | `STRIX_VISION_COLUMN_FAST=1` | GEMM grid with the column blocks of a row block dispatched together | same bits (same kernel body) |
+| `STRIX_VISION_PACK_TILED=1` | transpose V in local memory and store vectors of eight adjacent slots, including the low term when requested | same slot order and rounding |
+| `STRIX_VISION_STAGE_F16=1` | non-split GELU-tanh towers with the fused linear epilogue store the existing FP16 GEMM operands at normalization, attention compaction and the first MLP store | same FP32 expressions, FP16 cast and ascending products |
 | `STRIX_VISION_KEY_RANGE=1` | attention reads the keys in storage order (the dense flash fixed key range), K and V^T stored once instead of twice | other bits, identity `-keys-v1` |
 | `STRIX_VISION_PROJECT_PACKED=1` | packed-cell merge projector as a device chain on resident hidden rows (Qwen4, Inkling 2 axial) | other bits (device FP64 activation), identity `-packed-v1` |
+
+The staged projections use the column-first grid of the shared 64-column input
+tiles. In a short final MLP chunk their physical row pitch stays at the planned
+chunk size. The output of the last normalization and all residuals stay FP32.
+For a complete synthetic tower, run `strix-vision-encoder-hip-tests --schedule-bytes
+128 1 FILE` with each schedule in a fresh process. Compare all hidden bytes.
+For a Qwen4 projector use the HIP gate's `--device-hidden FILE` and
+`--device-rows FILE` outputs to compare both stages on the same image.
+
+For the opt-in two-term attention with head width 72 or 80, eight waves share a staged
+key/value tile. Each lane prefetches at most one 16-byte piece per plane. A wave keeps
+its 16 consecutive queries, key mask and ascending key-tile sequence. The one-term
+schedule and two-term width 64 retain four waves.
 
 `STRIX_VISION_WARMUP` (default 1) runs one grey image through the tower when a server prepares it at start
 (`vision::prepare_backend`; DeepSeek V4.1 and the Qwen HIP HTTP server); `0` keeps the preparation of the projector

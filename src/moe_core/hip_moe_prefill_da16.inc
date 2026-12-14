@@ -66,6 +66,25 @@ inline bool prefill_da16_kquant() {
     const int o=prefill_da16_override();
     return (o<0?env:o)!=0;
 }
+// FAST lever STRIX_QPF2K_MOE_H_FP16 (default off; EXACT never sets it): the K-quant envelope's DA16 gate/up (tunes 80 / 82,
+// 128 h columns per tile) stores FP16 h with a per-(row, slot, tile) power-of-two exponent instead of FP32 h, and the
+// image writer rescales it (moe_core/swiglu_h_tiles.hpp): half the h bytes written and read. Image words can differ from
+// the EXACT image only below the FP16 normal range (one subnormal step).
+// The same switch drives the qpf2k/moe-mi DA16 gate/up (prefill_f16_launch, strix/moe_q51_prompt_plan.hpp h16_refusal),
+// which the K-quant prompt envelope runs for its Q5_1 down triplet; that dispatch reads the request below.
+inline bool prefill_h_fp16_requested() {
+    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_H_FP16", false, strix::EnvFlagMatch::exact);
+    return env;
+}
+inline bool prefill_h_fp16(unsigned outputs) {
+    const bool on=prefill_h_fp16_requested()&&!::strix::qpf2k::baseline&&
+        strix::moe_core::swiglu_h::h16_fits(outputs,F16Tile<80U>::Columns/2U);
+    if(on) {
+        static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: FP16 h active (FAST)\n");return true;}();
+        (void)witness;
+    }
+    return on;
+}
 // Test hook state: the last enqueue_prefill of this thread took the DA16 path.
 STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_da16_flag(){static thread_local bool v=false;return v;})
 // Per-batch arrival counters (cleared by one hipMemsetAsync per call); sized as the P1 pool for the largest batch bound.
@@ -81,7 +100,9 @@ STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* da16_counters(bool setup = false
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
 // Clamp (K-quant envelope, clamped routed experts): project_quantized_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
-template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>>
+// H16 (FAST, STRIX_QPF2K_MOE_H_FP16): the body stores FP16 h with a per-(row, slot, tile) exponent and the image writer
+// rescales it (moe_core/swiglu_h_tiles.hpp); the FP32 h words are not written.
+template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>,bool H16=false>
 __device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
     const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr,
     float swiglu_limit=0.0F) {
@@ -93,19 +114,73 @@ __device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const 
     if constexpr(Listed)if(blockIdx.y>=list[0])return;
     const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y;
     if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
-    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
+    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile,H16>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
+    static_assert(!H16||!Clamp);
     // rows.row / rows.slot: the body's table of this batch (written before its K loop, never overwritten).
-    da16_write_batch_image<Tile::Batch>(view,batch,rows,outputs,arrive,image,last,scale_of);
+    da16_write_batch_image<Tile::Batch,H16?Tile::Columns/2U:0U>(view,batch,rows,outputs,arrive,image,last,scale_of);
 }
 template<bool Q5K,unsigned Tune>
 __global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_quantized_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
     project_quantized_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
-template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
+template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>,bool H16=false>
 __global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile,H16>(gate,up,view,hidden,outputs,a16,arrive,image);
+}
+
+// The fixture and production dispatch share this specialization. K256
+// scales stay in registers for four K64 steps. Neither the per-group factors
+// nor the short-dequant exactness check and fallback move out of the body.
+struct ReuseDecodedScalesTile : F16TileX<strix::moe_core::KQuantScaleReuse::tune,0U> {
+    static constexpr bool ReuseDecodedScales=true;
+};
+STRIX_MOE_PREFILL_SHARED_STATE(
+    struct PrefillScaleReuseState { bool suppressed=false; bool ran=false; };
+    inline PrefillScaleReuseState& prefill_scale_reuse_state(){static thread_local PrefillScaleReuseState s;return s;}
+)
+
+inline bool prefill_scale_reuse_requested() {
+    static const bool requested=::strix::qpf2k::flag("STRIX_QPF2K_MOE_REUSE_SCALES",false,strix::EnvFlagMatch::exact);
+    return requested;
+}
+template<unsigned Tune>
+void launch_da16_q4k_hdr(const detail::PrefillTail& pass,dim3 grid,const uint4* a16,unsigned* arrive,uint4* image,
+                          bool other_schedule) {
+    using Plan=strix::moe_core::KQuantScaleReuse;
+    using Base=F16TileX<Tune,0U>;
+    const auto launch=[&]<class Tile>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune,Tile>),
+            grid,dim3(Tile::Threads),0,pass.stream,pass.gate,pass.up,pass.rows,pass.request.shape.hidden,
+            pass.request.shape.rows,a16,arrive,image);
+    };
+    if constexpr(Tune==Plan::tune) {
+        const bool requested=prefill_scale_reuse_requested();
+        const bool q4k_pair=pass.request.gate_type==12U&&pass.request.up_type==12U;
+        if(requested&&!prefill_scale_reuse_state().suppressed&&
+           Plan::eligible(pass.tune,q4k_pair,pass.rows.route_bf16||pass.rows.route_i8,other_schedule)) {
+            static const bool admitted=[] {
+                const auto base=project_quantized_prefill_f16x_da16_mg<false,Tune,Base>;
+                const auto cached=project_quantized_prefill_f16x_da16_mg<false,Tune,ReuseDecodedScalesTile>;
+                hipFuncAttributes a{};
+                int before=0,after=0;
+                hip_check(hipFuncGetAttributes(&a,reinterpret_cast<const void*>(cached)),"MoE scale reuse resources");
+                hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&before,base,Base::Threads,0),"MoE header occupancy");
+                hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&after,cached,Base::Threads,0),"MoE scale reuse occupancy");
+                const bool ok=Plan::resources(a.localSizeBytes,before,after);
+                std::fprintf(stderr,"moe-scale-reuse %s vgpr=%d lds=%zu local=%zu blocks=%d->%d\n",
+                    ok?"ADMIT":"SKIP",a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,after);
+                return ok;
+            }();
+            if(admitted) {
+                launch.template operator()<ReuseDecodedScalesTile>();
+                prefill_scale_reuse_state().ran=true;
+                return;
+            }
+        }
+    }
+    launch.template operator()<Base>();
 }
 // K-quant envelope, clamped routed experts: project_quantized_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
 template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
@@ -148,7 +223,7 @@ __global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16
     __shared__ unsigned last;
     __shared__ float scale_of[Tile::Batch];
     project_f16x_body_bf16h<Q5K,Tune,Tile>(gate,up,view,hidden,outputs,a16,blockIdx.y,blockIdx.x,sb,rows);
-    da16_write_batch_image<Tile::Batch,true>(view,blockIdx.y,rows,outputs,arrive,image,last,scale_of);
+    da16_write_batch_image<Tile::Batch,0U,true>(view,blockIdx.y,rows,outputs,arrive,image,last,scale_of);
 }
 // Down: down_prefill_f16x (Core 0, no probe bits) with A staged from the image. B, the K chain and the epilogue are the base's.
 template<bool Q51,unsigned Tune,bool UniformA>
@@ -199,6 +274,26 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_da16
 #include "hip_moe_da16_down_body.inc"
 #undef STRIX_DA16_UNIFORM_A
 #undef STRIX_DA16_CERTIFICATE
+#undef STRIX_DA16_BATCH_TILE
+#undef STRIX_DA16_GUARD
+#undef STRIX_DA16_LDS
+}
+
+// Plain BF16 slot image (STRIX_PREFILL_MOE_KQUANT_BF16 on the K-quant prompt envelope's Q5_1 down triplet,
+// strix/moe_q51_prompt_plan.hpp): down_prefill_f16x_da16 with the packed BF16 store of the K-quant / GSQ downs
+// (moe_route_bf16_store_pair) and no certificate sidecar; the envelope's ordered merge reads the image (zeroing form).
+// Same K chain, staging and WMMA issue as the FP32 entry; only the epilogue store differs.
+template<bool Q51,unsigned Tune,bool UniformA>
+__global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_f16x_da16_bf16(const unsigned char* weights,PrefillRows view,
+    unsigned hidden,unsigned width,const uint4* image) {
+#define STRIX_DA16_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
+#define STRIX_DA16_GUARD if(csr.summary[0]||batch>=csr.summary[2])return;
+#define STRIX_DA16_LDS(S,R) __shared__ __align__(16) S sb[1]; __shared__ R rows;
+#define STRIX_DA16_ROUTE_BF16_PAIR
+#define STRIX_DA16_UNIFORM_A UniformA
+#include "hip_moe_da16_down_body.inc"
+#undef STRIX_DA16_UNIFORM_A
+#undef STRIX_DA16_ROUTE_BF16_PAIR
 #undef STRIX_DA16_BATCH_TILE
 #undef STRIX_DA16_GUARD
 #undef STRIX_DA16_LDS

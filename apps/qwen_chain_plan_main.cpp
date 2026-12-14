@@ -60,6 +60,13 @@ void print(const char* label, const std::vector<strix::pair::chain::Device>& dev
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::puts("usage: strix-qwen-chain-plan --card-rate RATE --node-rate RATE --link-mbps RATE"
+                  " [--rows N] [--pair-mbps RATE] [--blocks LIST] [--decoder card|node-a|node-b|any]"
+                  " [--costs FILE] [--latency-ms MS] [--card-fixed-ms MS] [--node-fixed-ms MS]"
+                  " [--split auto|device-only|handoff-full|layer-cut] [--cuts LIST]");
+        return 0;
+    }
     std::uint64_t rows = 32768U;
     double card_rate = 0.0, node_rate = 0.0, link_mbps = 0.0, pair_mbps = strix::device::find_link_class(strix::device::legacy_pair_link_class)->gbytes_ps * 1000.0, latency = 0.3, card_fixed = 0.0, node_fixed = 0.0;
     std::string block_text = "2048,4096,8192", decoder = "any", split_text = "auto", cut_text;

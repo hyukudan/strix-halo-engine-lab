@@ -8,6 +8,7 @@
 #include "glm/common/glm_math.hpp"
 #include "strix/env_flags.hpp"
 #include "glm/prefill/glm_pf_exact_x.hpp"
+#include "glm/prefill/glm_pf_input_rows.hpp"
 #include "glm/prefill/glm_pf_wmma_x.hpp"
 #include "strix/levers.hpp"
 #ifndef STRIX_GLM_PF_IU4_LIB
@@ -146,6 +147,17 @@ struct I4TokenReferenceSchedule {
     __device__ __forceinline__ void input(const Rows& rows,unsigned k,unsigned m,strix::core::moe_i4::ReferenceRow& r) const {
         const unsigned expert=k==8U ? E:rows.experts[k],pair=token()*P+k;
         r={expert,2*pair+m,m,col(),H,nullptr,nullptr,nullptr,b.a.input};
+    }
+};
+
+// FAST_I4 form of the token-ordered pre-pass: the routed rows store the gate/up A4 image (row 2*pair+m of aq/as, the
+// tile-ordered I4ReferenceSchedule's rows and quantiser), the shared row its FP16 operand. Same rows, same values: each
+// row is the same InputPolicy load and reference_store; only the order changes (one x read per token, not 18).
+struct I4TokenQuantSchedule : I4TokenReferenceSchedule {
+    uint8_t* aq; float* as;
+    __device__ __forceinline__ void input(const Rows& rows,unsigned k,unsigned m,strix::core::moe_i4::ReferenceRow& r) const {
+        const auto d=input_rows::dest(rows.experts,E,token(),k,m);
+        r={d.expert,d.row,m,col(),H,nullptr,d.quant ? aq:nullptr,as,b.a.input};
     }
 };
 

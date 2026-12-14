@@ -25,26 +25,25 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <hip/hip_runtime.h>
 
 #include "inkling2/inkling2_mini_schedule.hpp"
+#include "../tools/bench/pair_clock.hpp"
+#include "strix/cli/generation_args.hpp"
+#include "strix/cli/token_input.hpp"
 #include "strix/device/topology.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/cooperative_head_hip.hpp"
@@ -67,49 +66,15 @@
 namespace {
 using namespace strix::inkling2;
 namespace layers = strix::pair::layers;
-using Clock = std::chrono::steady_clock;
-double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-
-long sysfs_sclk_mhz() {
-    for (int c = 0; c < 4; ++c) {
-        std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/pp_dpm_sclk");
-        std::string line, best;
-        while (std::getline(f, line)) if (line.find('*') != std::string::npos) best = line;
-        if (!best.empty()) return std::atol(best.c_str() + best.find(' ') + 1);
-    }
-    return 0;
-}
-struct ClockSampler {   // average sclk over a phase (receipt: GPU clock beside every timing)
-    std::atomic<bool> run{true};
-    std::atomic<long> sum{0}, n{0};
-    std::thread t{[this] { while (run) { sum += sysfs_sclk_mhz(); ++n; std::this_thread::sleep_for(std::chrono::milliseconds(100)); } }};
-    long stop() { run = false; t.join(); return n ? sum / n : 0L; }
-    ~ClockSampler() { if (t.joinable()) stop(); }
-};
+using strix::bench::Clock;
+using strix::bench::ClockSampler;
+using strix::bench::ms_since;
 
 unsigned parse_u32(const std::string& s) {
     std::size_t used = 0;
     const auto v = std::stoul(s, &used);
     if (used != s.size() || v > 0xffffffffUL) throw std::invalid_argument("not an unsigned 32-bit number: " + s);
     return static_cast<unsigned>(v);
-}
-std::vector<unsigned> parse_list(const std::string& s) {
-    std::vector<unsigned> r;
-    std::stringstream ss(s);
-    std::string t;
-    while (std::getline(ss, t, ',')) {
-        const auto b = t.find_first_not_of(" \t\r\n");
-        if (b != std::string::npos) r.push_back(parse_u32(t.substr(b, t.find_last_not_of(" \t\r\n") + 1U - b)));
-    }
-    return r;
-}
-std::vector<unsigned> read_ids(std::string arg) {
-    if (!arg.empty() && arg[0] == '@') {
-        std::ifstream f(arg.substr(1));
-        if (!f) throw std::invalid_argument("cannot read " + arg.substr(1));
-        arg.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    }
-    return parse_list(arg);
 }
 std::uint64_t fnv_bytes(const void* p, std::size_t n, std::uint64_t h = 14695981039346656037ULL) {
     for (std::size_t i = 0; i < n; ++i) { h ^= static_cast<const unsigned char*>(p)[i]; h *= 1099511628211ULL; }
@@ -135,9 +100,10 @@ std::string checkpoint_identity(const std::string& dir) {
     return hex;
 }
 
-struct Args {
-    std::string checkpoint, ids, placement = "auto", transport = "usb4auto", peer, self_cut;
-    unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
+struct Args : strix::cli::PairArgs {
+    Args() : PairArgs(29670U) {}
+    std::string checkpoint;
+    unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, cut = 0;
     bool tail_set = false, pipe_profile = false;
     bool coop_head = false, coop_slots = false;
     bool packed = false, lockstep = false, lockstep_head = false;
@@ -152,7 +118,6 @@ struct Args {
     std::string dflash;
     strix::dflash_rot_lut::PackRequest rot_lut;
     strix::dist::coop::WireMode wire = strix::dist::coop::WireMode::exact_slots;
-    int legacy_rank = -1;
 };
 
 // The prefill windows of the one-node decoder (the same chunks as MiniResidentDecoder::prefill).
@@ -642,23 +607,14 @@ int main(int argc, char** argv) try {
     Args a;
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + s);
-            return argv[++i];
-        };
+        const auto next = strix::cli::value_after<std::string>(argc, argv, i, strix::cli::MissingValue::missing);
+        if (a.read_pair(s, next, parse_u32)) continue;
         if (s == "--checkpoint") a.checkpoint = next();
-        else if (s == "--prompt-ids") a.ids = next();
         else if (s == "--generate") a.gen = std::max(1U, parse_u32(next()));
         else if (s == "--prefill-chunk") a.width = parse_u32(next());
         else if (s == "--tail") { a.tail = parse_u32(next()); a.tail_set = true; }
         else if (s == "--positions") a.positions = parse_u32(next());
-        else if (s == "--repeat") a.repeat = std::max(1U, parse_u32(next()));
-        else if (s == "--placement") a.placement = next();
         else if (s == "--cut") a.cut = parse_u32(next());
-        else if (s == "--transport") a.transport = next();
-        else if (s == "--peer") a.peer = next();
-        else if (s == "--port") a.port = parse_u32(next());
-        else if (s == "--rank") a.legacy_rank = int(parse_u32(next()));
         else if (s == "--lockstep-ep2") a.lockstep = true;
         else if (s == "--lockstep-head") a.lockstep_head = true;
         else if (s == "--lockstep-rounded-slots") a.rounded_slots = true;
@@ -697,7 +653,6 @@ int main(int argc, char** argv) try {
             else if (value == "fast_bf16_reduce") a.wire = strix::dist::coop::WireMode::fast_bf16_reduce;
             else throw std::invalid_argument("--coop-wire expects exact_slots or fast_bf16_reduce");
         }
-        else if (s == "--self-cut") a.self_cut = next();
         else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
     }
@@ -752,7 +707,7 @@ int main(int argc, char** argv) try {
     if ((a.coop_head || a.coop_slots) && (a.coop_head == a.coop_slots || !a.self_cut.empty() ||
         (a.transport != "usb4auto" && a.transport != "usb4gpu") || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
         throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto or usb4gpu, one fresh pair run");
-    const auto prompt = read_ids(a.ids);
+    const auto prompt = strix::cli::pair_ids(a.ids, parse_u32);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     // The one-node command line's sizing (serial_generation_cli.cpp run): the chunk clamped to the prompt, the tail = the
     // prompt's own remainder when it is at most chunk / divisor. A fixed chunk / divisor tail made the device chunk
@@ -780,7 +735,7 @@ int main(int argc, char** argv) try {
         const auto ref = run_cut(*d, prompt, a.width, a.gen, 0U);
         print_run("self-cut uncut", ref, prompt.size());
         int bad = 0;
-        for (const auto k : parse_list(a.self_cut)) {
+        for (const auto k : strix::cli::comma_ids(a.self_cut, parse_u32)) {
             if (k == 0U || k >= kLogicalVisits) throw std::invalid_argument("--self-cut K must be 1..47");
             const auto r = run_cut(*d, prompt, a.width, a.gen, k);
             const bool same = r.ids == ref.ids && r.logits_fnv == ref.logits_fnv;

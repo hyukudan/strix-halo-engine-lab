@@ -1,4 +1,5 @@
 #include "strix/weight/block_draft.hpp"
+#include "strix/weight/tensor_access.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/spec/block_parallel.hpp"
@@ -169,7 +170,7 @@ Status index_block_draft(std::shared_ptr<const Source> source, std::string_view 
         if (!status) return status;
         for (const auto& t : result.index.tensors) {
             const auto it = expected.find(t.name);
-            if (it == expected.end() || it->second != t.extents || t.wire_dtype != "BF16")
+            if (it == expected.end() || !validate_tensor_wire(t, "BF16", it->second))
                 return {Error::malformed, "block draft: unexpected tensor, dtype or shape: " + t.name};
             result.payload_bytes += t.payload.range.bytes;
             expected.erase(it);

@@ -34,7 +34,12 @@ def body(path, marker):
     extract("src/cuda/core/dense/dense_mma.cu", "bool dense_mma_supported(const MmaCall& c)", "cudaError_t dense_mma_launch("))
 text = (root / "src/cuda/core/dense/nvfp4.cu").read_text()
 parts = []
-for begin, end in [("using WorkspaceKey", "template <"), ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"), ("cudaError_t nvfp4_reserve_workspace(", "namespace {")]:
+for begin, end in [
+    ("using WorkspaceKey", "template <"),
+    ("std::map<WorkspaceKey, UniqueHandle<void*, cudaFree>> norm_counters;", "cudaError_t norm_counters_for("),
+    ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"),
+    ("cudaError_t nvfp4_reserve_workspace(", "bool nvfp4_norm_tail_enabled()"),
+]:
     a = text.index(begin)
     parts.append(text[a:text.index(end, a)])
 (out / "workspace.inc").write_text("\n".join(parts))
@@ -154,6 +159,7 @@ parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
          engine_method(decode, "void CudaEngine::Impl::window_prologue("),
          engine_method(decode, "RowsOut CudaEngine::Impl::forward("),
          engine_method(verify, "RowsOut CudaEngine::Impl::forward_fed("),
+         engine_method(decode, "RowsOut CudaEngine::Impl::forward_top_fed("),
          engine_method(decode, "RowsOut CudaEngine::Impl::run_rows("),
          engine_method(decode, "void CudaEngine::Impl::commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
@@ -165,9 +171,10 @@ parts += [body(eng, "[[nodiscard]] bool attn8_on()"),
           extract(prefill, "    if (attn8_on()) {\n        pf_shadow_init();", "    const std::uint32_t nslots") +
           extract(prefill, "    committed += n;", "    RowsOut o;") + "}"]
 code = "\n".join(parts)
-for view in ("Linear", "Tree", "FedRows"):
+# FedRows: forward_fed (MTP feed slots) and forward_top_fed (the previous window's argmax).
+for view, uses in (("Linear", 1), ("Tree", 1), ("FedRows", 2)):
     launch = f"si::enqueue(&d_step->step, si::{view}"
-    assert code.count(launch) == 1, launch
+    assert code.count(launch) == uses, launch
     code = code.replace(launch, f"mock_enqueue(&d_step->step, si::{view}")
 (out / "window.inc").write_text(r'''
     StepUpload step_storage{};

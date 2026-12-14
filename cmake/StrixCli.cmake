@@ -1,3 +1,16 @@
+include("${CMAKE_CURRENT_LIST_DIR}/StrixModelFamilies.cmake")
+
+function(strix_family_catalog_test name)
+    set(test "strix-model-family-${name}")
+    add_test(NAME "${test}" COMMAND "${CMAKE_COMMAND}"
+        -G "${CMAKE_GENERATOR}" "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        -S "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/model_families"
+        -B "${CMAKE_CURRENT_BINARY_DIR}/model-family-tests/${name}" "-DCASE=${name}")
+    if(ARGC GREATER 1)
+        set_tests_properties("${test}" PROPERTIES PASS_REGULAR_EXPRESSION "${ARGV1}")
+    endif()
+endfunction()
+
 # Configure after backend targets exist, but before packaging consumes the tools target.
 function(strix_add_cli)
     set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
@@ -25,11 +38,7 @@ function(strix_add_cli)
         target_compile_features(strix_serve_json PUBLIC cxx_std_20)
     endif()
     include("${root}/cmake/StrixModelPreset.cmake")
-    if(NOT TARGET strix_deploy)
-        add_library(strix_deploy STATIC "${root}/src/deploy/device.cpp" "${root}/src/deploy/spec.cpp"
-            "${root}/src/deploy/plan.cpp" "${root}/src/deploy/link.cpp" "${root}/src/deploy/route.cpp")
-        target_link_libraries(strix_deploy PUBLIC strix_device)
-    endif()
+    include("${root}/cmake/StrixDeploy.cmake")
     if(NOT TARGET strix_engine_deploy)
         add_library(strix_engine_deploy STATIC "${root}/src/minimax/engine/deployment.cpp"
             "${root}/src/gemma4/engine/deployment.cpp" "${root}/src/gguf_reader.cpp")
@@ -45,6 +54,7 @@ function(strix_add_cli)
     endif()
     strix_target_warnings(strix_cli_inspection_bindings)
 
+    strix_generate_model_bindings("${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_library(strix_cli STATIC "${root}/src/cli/cli.cpp" "${root}/src/cli/doctor.cpp"
         "${root}/src/cli/inspection.cpp" "${root}/src/cli/process.cpp"
         "${root}/src/linux_uma_observation.cpp" "${root}/src/uma_owner_inventory.cpp")
@@ -91,6 +101,16 @@ function(strix_add_cli)
             "STRIX_CLI_BUILD_DATA=\"${CMAKE_CURRENT_BINARY_DIR}/share/strix\"" "STRIX_CLI_README=\"${root}/README.md\"")
         strix_target_warnings(strix-cli-tests)
         add_test(NAME strix-cli-tests COMMAND strix-cli-tests)
+        add_executable(strix-cli-options-tests "${root}/tests/cli_options_tests.cpp")
+        target_link_libraries(strix-cli-options-tests PRIVATE strix_cli)
+        strix_target_warnings(strix-cli-options-tests)
+        add_test(NAME strix-cli-options-tests COMMAND strix-cli-options-tests)
+        strix_family_catalog_test(valid)
+        strix_family_catalog_test(duplicate "Invalid or duplicate model description")
+        strix_family_catalog_test(engine "Duplicate model engine")
+        strix_family_catalog_test(adapter "Invalid service adapter")
+        strix_family_catalog_test(listener "Missing listener flags")
+        strix_family_catalog_test(route "Duplicate model route")
         add_executable(strix-multi-device-tests "${root}/tests/multi_device_tests.cpp")
         target_link_libraries(strix-multi-device-tests PRIVATE strix_model_preset strix_model_registry)
         strix_target_warnings(strix-multi-device-tests)

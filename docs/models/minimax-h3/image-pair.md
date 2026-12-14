@@ -103,12 +103,14 @@ length. `--lazy-prepare` restores first-use preparation on the single-node route
 (TE first). Timings separate residency/pairing from sampling; moving work to
 startup does not establish a cold wall-time improvement.
 
-Off the sequence pair, the VAE (host head and `--fast-vae-fp16` decoder) loads
-on a thread during sampling and decoding waits for it (`--serial-vae` loads it
-after the DiT is released, as before). The receipts are `vae_load` (the load,
-with `alongside_dit`) and `vae_load_wait` (what is left on the critical path).
-The FAST decoder uploads its weights on its own stream, so loading does not wait
-for or stall the sampling stream.
+Off the sequence pair, the selected VAE can load during sampling. The runner
+checks the decoder width and budgets its weights, buffers and conversion
+workspace alongside the retained latents and DiT. If the combined peak does
+not fit, it releases the DiT before loading the decoder. `--serial-vae` forces
+that order. The `image_vae` record reports `load_bytes`, `alongside_dit` and
+`overlap_declined`. `vae_load` measures preparation and `vae_load_wait` reports
+the portion still exposed when decoding starts. See the [decoder paths and
+byte gates](decoder-schedules.md) for FP32 host, FP32 GPU products and FP16.
 
 `--vae-parallel auto|off` controls tile dispatch in sequence mode. The canonical
 spatial tiles, including overlap, are split into two contiguous ranges. Each rank

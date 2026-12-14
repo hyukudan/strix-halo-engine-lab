@@ -2,12 +2,37 @@
 
 #include "strix/model_description.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 namespace strix::serve {
+
+// Omission and an explicit zero are different wire values. A route may pin
+// greedy selection even with filters, or let the API infer a temperature.
+enum class FilterTemperature { infer, greedy };
+
+inline void apply_filter_temperature(ApiConfig& config, FilterTemperature mode) {
+    config.infer_filter_temperature = mode == FilterTemperature::infer;
+    if (mode == FilterTemperature::greedy) config.default_temperature = 0.0;
+}
+
+// Project a startup sampler onto the API before request overrides. Keep the
+// seed even when it is zero, and retain the startup sampler's float rounding.
+inline void apply_sampling_defaults(ApiConfig& config, const TokenSamplingPolicy& policy,
+                                    FilterTemperature mode = FilterTemperature::greedy,
+                                    bool explicit_temperature = false) {
+    apply_filter_temperature(config, mode);
+    if (mode == FilterTemperature::greedy || policy.temperature != 0.0F || explicit_temperature)
+        config.default_temperature = policy.temperature;
+    config.default_top_p = policy.top_p;
+    config.default_top_k = policy.top_k;
+    config.default_min_p = policy.min_p;
+    config.default_seed = policy.seed;
+    config.float_sampling_parameters = true;
+}
 
 // A deployment-supplied default has precedence. ApiService still applies explicit request fields.
 inline void apply_model_sampling_defaults(ApiConfig& config, const model_description::ModelDescription& model) {

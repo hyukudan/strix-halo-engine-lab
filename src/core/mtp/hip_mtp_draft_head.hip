@@ -249,27 +249,23 @@ template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_
     if (!threadIdx.x) reinterpret_cast<Partial*>(packet + 1)[blockIdx.x] = value;
 }
 
-struct OrderedParts {
-    const Partial* left;
-    const Partial* right;
-    unsigned split;
-    bool drift;
-    __device__ Partial operator[](unsigned i) const {
-        auto value = i < split ? left[i] : right[i - split];
-        if (drift) value.bad = 1U;
-        return value;
-    }
-};
-
 template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_finish(
     const uint4* left, const uint4* right, unsigned* traps, unsigned split, unsigned count,
     unsigned step, unsigned* slots, Reply* reply) {
     static_assert(sizeof(uint4) == spec::MtpSelectorSplit::stamp_bytes);
     const uint4 a = *left, b = *right;
-    const bool drift = a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w;
-    if (drift && !threadIdx.x) atomicAdd(traps, 1U);
-    const OrderedParts all{reinterpret_cast<const Partial*>(left + 1),
-                           reinterpret_cast<const Partial*>(right + 1), split, drift};
+    // Only a protocol mismatch poisons the fold. A draft hidden digest that differs between the ranks' replicated
+    // trunks still folds the same exchanged partials on both ranks (same token and probability everywhere): it is
+    // counted for the receipt and the proposal stands, verified by the target like every other.
+    const bool drift = spec::mtp_selector_protocol_drift(a, b);
+    if (!threadIdx.x) {
+        if (drift) {
+            atomicAdd(traps + spec::mtp_selector_protocol_trap, 1U);
+            reply->drift |= 1U << step; // published by the finish body's system fence before `completed`
+        } else if (spec::mtp_selector_hidden_drift(a, b)) atomicAdd(traps + spec::mtp_selector_hidden_trap, 1U);
+    }
+    const spec::MtpOrderedParts<Partial> all{reinterpret_cast<const Partial*>(left + 1),
+        reinterpret_cast<const Partial*>(right + 1), split, drift};
     mtp_draft_selector::draft_argmax_finish_body<Second>(all, count, step, slots, reply, nullptr, {}, nullptr);
 }
 
@@ -363,8 +359,8 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
     auto& p=*impl_;
     require(head && stream && config.hidden_size && config.hidden_size%32U==0U && config.hidden_size<=10240U &&
         config.vocab_size && config.max_depth && config.max_depth<=max_slots,"MTP draft head geometry is invalid");
-    require(!config.selector || (!config.full && config.q4 && config.iu4 == HipMtpDraftHeadIu4::off),
-        "paired MTP selector requires a compact Q4_0 head");
+    require(!config.selector || (!config.full && config.iu4 == HipMtpDraftHeadIu4::off),
+        "paired MTP selector requires a compact Q8_0 or Q4_0 head");
     p.head=static_cast<const std::uint8_t*>(head);p.stream=static_cast<hipStream_t>(stream);
     p.row_bytes=config.hidden_size/32U*34U;
     require(config.source!=HipMtpDraftHeadSource::ggml || (hip_mtp_draft_head_ggml_type(config.source_type) &&
@@ -449,10 +445,14 @@ void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void
         const auto slice = spec::MtpSelectorSplit::make(p.rows, rank);
         const auto v = pair->views(slice.bytes());
         const auto blocks = p.config.hidden_size / 32U;
-        const auto* bank = p.compact + std::size_t{slice.first} * blocks * 18U;
-        hipLaunchKernelGGL(draft_q4_head,dim3((slice.rows+7U)/8U),dim3(256),0,p.stream,
-            hidden,bank,blocks,slice.rows,p.logits,static_cast<const std::uint32_t*>(nullptr));
-        hip_check(hipGetLastError(), "MTP draft Q4 slice");
+        const auto* bank = p.compact + std::size_t{slice.first} * (p.config.q4 ? blocks * 18U : p.row_bytes);
+        if (p.config.q4) {
+            hipLaunchKernelGGL(draft_q4_head,dim3((slice.rows+7U)/8U),dim3(256),0,p.stream,
+                hidden,bank,blocks,slice.rows,p.logits,static_cast<const std::uint32_t*>(nullptr));
+            hip_check(hipGetLastError(), "MTP draft Q4 slice");
+        } else {
+            launch_hip_q8_head_rows(hidden, bank, p.config.hidden_size, slice.rows, p.logits, stream);
+        }
         const auto select = [&]<bool Second>() {
             auto* local = static_cast<uint4*>(v.local);
             const auto* remote = static_cast<const uint4*>(v.remote);
@@ -605,6 +605,9 @@ const std::uint32_t* HipMtpDraftHead::device_token(std::uint32_t step) const {
 std::vector<std::uint32_t> HipMtpDraftHead::read(std::uint32_t count) const {
     const auto& p=*impl_;require(count<=p.config.max_depth,"MTP draft read exceeds depth");
     const auto status=__atomic_load_n(&p.reply->status,__ATOMIC_ACQUIRE);
+    // A paired selector step whose packets disagree fails its status too; name it first (a protocol fault, not a NaN).
+    const auto drift=__atomic_load_n(&p.reply->drift,__ATOMIC_ACQUIRE);
+    require(!(drift&(count>=32U?~0U:(1U<<count)-1U)),"MTP draft selector packets differ between ranks (rows, depth, exchange or vocabulary)");
     require(!(status&((count>=16U?0U:(1U<<(2U*count)))-1U)),"MTP draft head selected a non-finite row");
     std::vector<std::uint32_t> tokens(p.reply->tokens,p.reply->tokens+count);
     for(const auto token:tokens) require(token<p.config.vocab_size,"MTP draft head produced out-of-vocabulary token");

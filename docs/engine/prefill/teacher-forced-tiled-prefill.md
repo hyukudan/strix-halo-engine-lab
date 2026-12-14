@@ -262,6 +262,20 @@ projection, or a rotation or group other than 128 / 32) keeps every layer
 at A8 and records the reason as a decline. It is never silently replaced
 by the plain recipe.
 
+`STRIX_DS41_W4A4_WEIGHT` (default `policy`) selects the weight image rule of
+those layers. `policy` keeps the model's `[moe.a4_policy]` rule (`mse_clip`).
+`mse_s16` takes the 16-level rule of `src/core/iu4a4_rot.hpp` (contract
+`dense-iu4a4-rot-v3`). Weight codes use the whole signed nibble `[-8, 7]`,
+and each block's step carries the sign that puts level -8 on either tail.
+Per clip ratio the search tries the `mse_clip` step and both signed `amax / 8`
+steps, so no block error exceeds the `mse_clip` image's. Only the step search
+and the code clamp of the encode change. The kernels, the integer bounds
+(`|code product| <= 56`) and the activation side stay the same. On Gaussian
+(rotated) blocks the weight error is 16 % lower in squared terms. The rule is
+read once per process, and two ranks vote it with the D1 fingerprint. The
+summary line names it (`weight=`). It changes bits and needs its own gate v2
+receipt.
+
 ### W4A4 memory admission
 
 The server makes two decisions. At startup, after loading the drafter,
@@ -384,6 +398,34 @@ reserve after each mandatory allocation in the masked 12 GiB case
 stops the next allocation and vetoes the pair.
 Native timing, model fidelity and end-to-end memory pressure require
 separate device checks.
+
+`STRIX_DS41_W4A4_STEPS_AT_LOAD` (default on; `0` restores the
+first-pass search) builds, at load and before the warm-up run, the step
+tables of every layer a fresh prompt of up to `max_positions` rows runs
+on W4A4: the run's own layer rule (the policy,
+`STRIX_DS41_W4A4_A8_LAYERS` and `STRIX_DS41_W4A4_MIN_ROWS`) applied to
+the most rows each layer plans for such a prompt. Decoder layers run only
+the cone of trailing rows (a few thousand), below the default 8192-row
+threshold, so they get no table: with `STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38`
+the load builds layers 4-19 (`w4a4_mask=ffff0`), not the 32 policy
+layers 4-35. It uses the same kernel and inputs as a layer's first W4A4
+pass. The bytes are the same, so the first long prompt reports
+`steps_ms=0.0` with the same logits. One FP32 step per output and 128
+inputs: 1,105,920 bytes per expert, 202.5 MiB per layer on an
+expert-parallel rank (192 experts) and 405 MiB at world 1; 16 layers take
+3.16 GiB per rank (6.33 GiB at world 1), 38 layers 7.5 GiB (15.0 GiB).
+The tables are built only when they fit together with the code scratch,
+the plan and workspace and the MoE scratch of the widest window of a
+`max_positions` prompt, after the reserve; otherwise (and with streamed
+experts) nothing is built at load and each layer's first W4A4 pass
+searches its table as before. The load builds tables only when every
+selected layer gets its own physical table in the full-image layout
+(no shared last table, no expert stripe). Only a decline for memory
+(or a failed allocation) frees the tables. Any other decline (for
+example a prompt whose layers all stay below
+`STRIX_DS41_W4A4_MIN_ROWS`) keeps the step tables and their layout and
+frees the rest. A request with another layer mask or down-only mask
+still releases the old set first.
 
 The two-rank quality runner (`strix-deepseek41-prefill-quality`) scores
 this route with the arm `m16_sh_eng_fast3_w4a4`. That arm requests the

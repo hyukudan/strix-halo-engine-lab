@@ -1,5 +1,6 @@
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deepseek41_cache_lease.hpp"
+#include "strix/serve/cache_retention.hpp"
 #include "strix/serve/prefill_snapshot_policy.hpp"
 
 #include <csignal>
@@ -19,6 +20,31 @@ using strix::serve::PrefillSnapshotPolicy;
 
 void expect(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void test_request_write_veto() {
+    using strix::serve::CacheRetention;
+    using strix::serve::CacheWrites;
+    const CacheWrites veto{CacheRetention::no_store};
+    const CacheWrites inherit{CacheRetention::server_policy};
+    const CacheWrites keep{CacheRetention::retain};
+    // Prompt plans and memory votes do not depend on write permission. Both
+    // ranks get the same veto for every in-run, stable and final boundary.
+    for (bool admitted : {false, true}) {
+        const auto sender = veto.capture(admitted);
+        const auto peer = CacheWrites::from_mask(veto.bit(0U), 0U).capture(admitted);
+        expect(sender.scheduled == admitted && peer.scheduled == admitted, "retain:false keeps the prompt schedule");
+        expect(!sender.publish && !peer.publish, "no native snapshot on either rank");
+        expect(keep.capture(admitted).publish == admitted && inherit.capture(admitted).publish == admitted,
+               "retention still requires bilateral admission");
+    }
+    const auto group = inherit.bit(0U) | veto.bit(1U) | keep.bit(2U) | veto.bit(63U);
+    expect(group == 5U && !CacheWrites::from_mask(group, 1U).capture(true).publish,
+           "mixed group carries one write decision per member");
+    const auto candidates = 7U, sampled = 4U;
+    expect(CacheWrites::boundaries(candidates, static_cast<std::uint32_t>(group), sampled) == 1U, "decoded boundaries exclude no-store and sampled slots");
+    const auto recycled = keep.bit(1U);
+    expect((recycled & 2U) != 0U && (group & 2U) == 0U, "slot reuse cannot mutate a pending write mask");
 }
 
 void test_prefill_snapshot_admission() {
@@ -60,6 +86,7 @@ ds::ServeCachePolicy policy(std::initializer_list<std::string_view> args = {}, b
 }
 
 int main() try {
+    test_request_write_veto();
     test_prefill_snapshot_admission();
     const auto a = policy(), b = policy({"--cache-profile", "agent"});
     expect(a.prefix_cache_mb == 512 && b.prefix_cache_mb == 512 && a.prefix_reserve_mb == 8192, "bounded default");

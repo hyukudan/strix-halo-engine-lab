@@ -40,6 +40,8 @@ struct Profile {
     bool unmeasured = false;        // no measured facts, throughput rates or tuned schedule
     std::string_view legacy_hip_receipt_product{};  // product field of an existing receipt key
     std::string_view memory_source{}; // optional "specified" or "measured"; otherwise see measured
+    std::uint64_t installed_bytes = 0;   // specified shared DRAM, independent of measured GPU visibility
+    std::uint64_t prefill_uma_bytes = 0; // qualified host envelope, never a GTT observation
 };
 
 // The whole catalogue, in a fixed order. "custom" is the empty profile: every value comes from the entry.

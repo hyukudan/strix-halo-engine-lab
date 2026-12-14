@@ -15,6 +15,10 @@
 
 namespace strix::serve {
 
+// Map the generation fields of a fresh lane, without changing its ownership,
+// sampler acceptance policy, callbacks or cache settings.
+void bind_cohort_generation(const GenerationJob& job, CohortRequest& request);
+
 // Binds a CohortBackend to the shared HTTP session owner. The backend owns
 // physical lane state. The runtime holds request leases and publishes tokens.
 // This adapter serves request-only cohorts (greedy, or sampled when the backend reads final logits); retained
@@ -22,8 +26,10 @@ namespace strix::serve {
 // Owner hooks of an engine bound to the cohort. Each is optional; none set = the plain request-only session.
 struct CohortSessionHooks {
     std::function<void(const GenerationJob&)> validate;
-    // Builds the engine's request fields from the job before submit: may add engine default stop ids, set
-    // sampler_options, context_tokens and traits. Throwing std::invalid_argument refuses the job like validate.
+    // The shared transform's selection_reads_logits demand is set before this
+    // hook builds wire traits. The actual sampler uses the hook's final options.
+    // May add default stops, sampler_options or context_tokens. Throwing
+    // std::invalid_argument refuses the job like validate.
     std::function<void(const GenerationJob&, CohortRequest&)> prepare;
     // Called once per finished request with its result, before the runtime publishes the end.
     std::function<void(const GenerationJob&, const CohortResult&)> finished;
@@ -95,6 +101,9 @@ struct CohortSessionHooks {
     // committed decisions and before the next admission, including at idle.
     std::function<bool()> ownership_pending{};
     std::function<void(std::uint32_t)> service_ownership{};
+    // Translate the resolved consumer into engine words after owner and shared
+    // selections are built, before activation, prefix lookup or lane binding.
+    std::function<void(CohortOutput, std::vector<std::uint32_t>& traits)> finalize_scores{};
     // Opt into the session's greedy and sampled thinking-budget-v1 selection, including transforms.
     // The API checks the loaded tokenizer and stop tokens before advertising or accepting it.
     bool shared_thinking_budget = false;

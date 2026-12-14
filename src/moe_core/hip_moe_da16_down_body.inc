@@ -118,6 +118,12 @@
         }
         unsafe|=(__float_as_uint(d0)&0x7fffffffU)>=0x7b800000U;
         unsafe|=(__float_as_uint(d1)&0x7fffffffU)>=0x7b800000U;
+#elif defined(STRIX_DA16_ROUTE_BF16_PAIR)
+        // Plain BF16 slot image (no certificate sidecar; strix/moe_q51_prompt_plan.hpp route_bf16_refusal): one packed
+        // word per lane at the 32-column group (moe_route_bf16_store_pair). a depends only on the half-wave, so lane
+        // i ^ 1 holds the same row and is here too; the 32 * cg group is even, as the pair rule requires.
+        ::strix::moe_route_bf16_store_pair(reinterpret_cast<std::uint16_t*>(out),dot_index-i,i,
+            acc[mi][0][e]*unscale,acc[mi][1][e]*unscale);
 #else
         out[dot_index]=acc[mi][0][e]*unscale;out[dot_index+16U]=acc[mi][1][e]*unscale;
 #endif

@@ -10,7 +10,10 @@
 //     squared error ratio <= 1.03 on Gaussian rows with outlier channels (printed);
 //  6. weight rule trait: the explicit amax rule is the default image bit for bit (v1), mse_clip (v2) picks a clip
 //     candidate never above v1's step with a per-block error never above v1's, lowers the error on the test pack
-//     (printed), is deterministic, and keeps v1's step on zero and NaN blocks.
+//     (printed), is deterministic, and keeps v1's step on zero and NaN blocks;
+//  7. the 16-level rule mse_s16 (v3): the step is one of its candidates, codes are weight_code in [-8, 7] (level -8 and
+//     both step signs occur), per-block error never above v2's, lower total error on the test pack (printed), the dot
+//     over a v3 image matches FP64, the integer bounds hold with weight code -8, zero / NaN blocks keep v1's step.
 #include "core/iu4a4_rot.hpp"
 
 #include <cmath>
@@ -260,6 +263,97 @@ int main() {
         check(std::string_view(rot::identity(rot::WeightRule::amax)) == rot::kIdentity &&
                   std::string_view(rot::identity(rot::WeightRule::mse_clip)) == "dense-iu4a4-rot-v2",
               "6: contract ids v1 / v2");
+    }
+    {  // 7: the 16-level rule (v3)
+        constexpr unsigned blocks = in / rot::kBlock;
+        std::vector<std::uint8_t> rpack2(pack.size(), 0U), rpack3(pack.size(), 0U), rpack3b(pack.size(), 0U);
+        std::vector<float> wstep2(wstep.size()), wstep3(wstep.size()), wstep3b(wstep.size());
+        for (unsigned n = 0; n < outputs; ++n)
+            for (unsigned b = 0; b < blocks; ++b) {
+                rot::requantise_block(pack.data(), scales.data(), in, outputs, n, b, rpack2.data(), wstep2.data(), rot::WeightRule::mse_clip);
+                rot::requantise_block(pack.data(), scales.data(), in, outputs, n, b, rpack3.data(), wstep3.data(), rot::WeightRule::mse_s16);
+                rot::requantise_block(pack.data(), scales.data(), in, outputs, n, b, rpack3b.data(), wstep3b.data(), rot::WeightRule::mse_s16);
+            }
+        check(rpack3 == rpack3b && wstep3 == wstep3b, "7: mse_s16 image is deterministic");
+        bool candidate = true, no_worse = true, codes_ok = true, bound_ok = true, low_used = false, negative = false;
+        double e2 = 0.0, e3 = 0.0;
+        for (unsigned n = 0; n < outputs; ++n) {
+            std::vector<float> wr(in);
+            for (unsigned k = 0; k < in; ++k) wr[k] = static_cast<float>(wdeq[std::size_t(n) * in + k]);
+            for (unsigned b = 0; b < in; b += rot::kBlock) a4::fwht128(wr.data() + b);
+            for (unsigned b = 0; b < blocks; ++b) {
+                const float s2 = wstep2[std::size_t(n) * blocks + b], s3 = wstep3[std::size_t(n) * blocks + b];
+                float amax = 0.0f;
+                for (unsigned i = 0; i < rot::kBlock; ++i) amax = std::fmax(amax, std::fabs(wr[b * rot::kBlock + i]));
+                bool listed = false;
+                for (unsigned c = 0; c < rot::weight_candidates(rot::WeightRule::mse_s16); ++c)
+                    listed = listed || s3 == rot::weight_candidate(amax, c, rot::WeightRule::mse_s16);
+                candidate = candidate && listed;
+                negative = negative || s3 < 0.0f;
+                double b2 = 0.0, b3 = 0.0;
+                for (unsigned i = 0; i < rot::kBlock; ++i) {
+                    const unsigned k = b * rot::kBlock + i;
+                    const int q3 = rot::pack_code(rpack3.data(), k, n, outputs);
+                    codes_ok = codes_ok && q3 >= -8 && q3 <= 7 && q3 == rot::weight_code(wr[k], s3, rot::WeightRule::mse_s16);
+                    low_used = low_used || q3 == -8;
+                    const double d2 = double(wr[k]) - double(rot::pack_code(rpack2.data(), k, n, outputs)) * double(s2);
+                    const double d3 = double(wr[k]) - double(q3) * double(s3);
+                    b2 += d2 * d2;
+                    b3 += d3 * d3;
+                }
+                no_worse = no_worse && b3 <= b2 * (1.0 + 1e-5);
+                e2 += b2;
+                e3 += b3;
+            }
+        }
+        const double gain = e3 / e2;
+        std::printf("weight rule mse_s16 / mse_clip squared error %.4f\n", gain);
+        check(candidate, "7: the v3 step is one of its candidates (v2's step, +amax / 8 or -amax / 8 per clip ratio)");
+        check(codes_ok, "7: v3 codes are weight_code of the rotated value, in [-8, 7]");
+        check(low_used && negative, "7: v3 uses level -8 and both step signs");
+        check(no_worse, "7: per block, v3 error <= v2 error");
+        check(gain < 0.92, "7: v3 lowers the Gaussian block error by more than 8 %");
+        // The dot of a v3 image: negative steps and -8 codes through the bit-defined product (and its bounds).
+        for (int r = 0; r < 4; ++r) {
+            std::vector<float> y = gaussian_row(gen, in, r % 2 == 1);
+            std::vector<std::int8_t> codes(in);
+            std::vector<std::uint8_t> u(in / rot::kGroupA);
+            const float base = rot::quantise_row(y.data(), in, codes.data(), u.data());
+            for (unsigned n = 0; n < outputs; ++n) {
+                const float got = rot::dot(codes.data(), u.data(), base, rpack3.data(), wstep3.data(), in, outputs, n);
+                double want = 0.0, mag = 0.0;
+                for (unsigned k = 0; k < in; ++k) {
+                    const double term = double(codes[k]) * double(base * static_cast<float>(u[k / rot::kGroupA])) *
+                                        double(rot::pack_code(rpack3.data(), k, n, outputs)) * double(wstep3[std::size_t(n) * blocks + k / rot::kBlock]);
+                    want += term, mag += std::fabs(term);
+                }
+                bound_ok = bound_ok && std::fabs(double(got) - want) <= 1e-5 * mag + 1e-30;
+            }
+        }
+        check(bound_ok, "7: dot over a v3 image == FP64 sum of code * step products");
+        {  // worst-case integer bounds with weight codes -8 (|code product| 56)
+            std::uint8_t ub[rot::kGroupsPerBlock];
+            for (auto& v : ub) v = static_cast<std::uint8_t>(rot::kUMax);
+            const rot::BlockCoef bc = rot::block_coef(ub);
+            std::int64_t c = -static_cast<std::int64_t>(rot::kMaxInputs - rot::kBlock) * 56, t = std::int64_t{bc.lead} * c;
+            bool fits = true;
+            for (unsigned g = 0; g < rot::kGroupsPerBlock; ++g) {
+                c += std::int64_t{7} * -8 * static_cast<std::int64_t>(rot::kGroupA);  // a = 7, w = -8 on every input
+                fits = fits && (c < 0 ? -c : c) < (std::int64_t{1} << 23);
+                t += std::int64_t{bc.e[g]} * c;
+            }
+            check(fits && (t < 0 ? -t : t) < (std::int64_t{1} << 24), "7: |C| < 2^23 and |t| < 2^24 with weight code -8");
+        }
+        float zero[rot::kBlock] = {}, nan_block[rot::kBlock];
+        for (unsigned i = 0; i < rot::kBlock; ++i) nan_block[i] = float(i % 7U) - 3.0f;
+        nan_block[5] = std::nanf("");
+        check(rot::weight_step(zero, rot::WeightRule::mse_s16) == 1.0f, "7: a zero block keeps step 1");
+        check(rot::weight_step(nan_block, rot::WeightRule::mse_s16) == rot::weight_step(nan_block, rot::WeightRule::amax),
+              "7: a NaN block keeps the v1 step");
+        check(std::string_view(rot::identity(rot::WeightRule::mse_s16)) == "dense-iu4a4-rot-v3" &&
+                  rot::weight_code_min(rot::WeightRule::mse_s16) == -8 && rot::weight_code_min(rot::WeightRule::mse_clip) == -7 &&
+                  rot::weight_code_min(rot::WeightRule::amax) == -7,
+              "7: contract id v3 and the code ranges");
     }
     if (failures == 0) std::printf("iu4a4_rot host tests PASS (%s)\n", rot::kIdentity);
     return failures == 0 ? 0 : 1;

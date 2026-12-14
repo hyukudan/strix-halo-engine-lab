@@ -87,6 +87,15 @@ bool looks_secret(std::string_view key) {
     return false;
 }
 
+bool cli_off(const std::vector<std::string>& args, std::string_view flag) {
+    for (std::size_t i = 0; i < args.size() && args[i] != "--"; ++i) {
+        const std::string_view arg = args[i];
+        if ((arg == flag && i + 1U < args.size() && args[i + 1U] == "off") ||
+            (arg.starts_with(flag) && arg.substr(flag.size()) == "=off")) return true;
+    }
+    return false;
+}
+
 bool cli_has(const std::vector<std::string>& args, std::string_view flag) {
     for (const auto& a : args) {
         if (a == "--") break;
@@ -204,6 +213,7 @@ Expanded expand_text(std::string_view text, const std::string& file_path, const 
         }
         case Kind::secret: fail("inline credentials are refused; use the *_file option");
         }
+        if (!option.disabled_by.empty() && cli_off(cli, option.disabled_by)) continue;
         if (cli_has(cli, option.flag)) continue;  // the command line wins (a list replaces the file's whole list)
         printed.insert(option.key);
         effective << option.key << " = ";

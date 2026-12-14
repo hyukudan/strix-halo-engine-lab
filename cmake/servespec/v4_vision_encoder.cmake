@@ -63,6 +63,14 @@ if(STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_hip_runtime)
             target_compile_definitions(strix-vision-encoder-hip-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
         endif()
         strix_target_warnings(strix-vision-encoder-hip-tests)
+        # Shared visual projection and attention schedules. No weights or engine required.
+        add_executable(strix-vision-schedule-hip-tests "${CMAKE_SOURCE_DIR}/tests/hip_vision_schedule_tests.hip")
+        set_target_properties(strix-vision-schedule-hip-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-vision-schedule-hip-tests PRIVATE
+            ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt -Wall -Wextra)
+        target_include_directories(strix-vision-schedule-hip-tests PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/include")
+        target_link_libraries(strix-vision-schedule-hip-tests PRIVATE strix_hip_runtime)
         # Device self-test of the shared dense FP16 core the GEMM is built on (column widths, idle-wave skip, padding).
         add_executable(strix-f16-dense-tall-hip-tests "${CMAKE_SOURCE_DIR}/tests/hip_f16_dense_tall_tests.hip")
         set_target_properties(strix-f16-dense-tall-hip-tests PROPERTIES

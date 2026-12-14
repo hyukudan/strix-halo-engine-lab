@@ -7,6 +7,7 @@
 #include <condition_variable>
 
 #include "strix/serve/chat_template.hpp"
+#include "strix/serve/tool_call_stream.hpp"
 #include "strix/serve/message_starts.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/constraint_selection.hpp"
@@ -38,6 +39,23 @@
 #include <set>
 
 namespace strix::serve {
+std::optional<double> serial_temperature_override(const TokenSamplingPolicy& policy, bool explicit_temperature) {
+    if (explicit_temperature || (policy.temperature != 0.0F &&
+        policy.temperature != omitted_token_sampling_temperature(policy.top_k, policy.top_p, policy.min_p)))
+        return policy.temperature;
+    return {};
+}
+void configure_serial_sampling(ApiConfig& config, const TokenSamplingPolicy& policy, bool explicit_temperature) {
+    config.infer_filter_temperature = true;
+    config.float_sampling_parameters = true;
+    config.maximum_temperature = kMaxSamplingTemperature;
+    config.maximum_seed = UINT64_MAX;
+    config.default_temperature = serial_temperature_override(policy, explicit_temperature);
+    config.default_top_p = policy.top_p;
+    config.default_top_k = policy.top_k;
+    config.default_min_p = policy.min_p;
+    config.default_seed = policy.seed;
+}
 namespace {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
@@ -145,15 +163,20 @@ private:
     bool matched_ = false;
 };
 
-// Splits the assistant text stream into reasoning and content deltas; everything from the first
-// <tool_call> on is kept for the final tool-call parse.
+// The ticket owns the complete text for the final parse. Keep a second tool suffix only when
+// the chat wire consumes it while generation is in progress.
 class ChatSplitter {
 public:
-    explicit ChatSplitter(bool thinking, std::string tool_marker = "<tool_call>")
-        : phase_(thinking ? Phase::reasoning : Phase::content), tool_marker_(std::move(tool_marker)) {}
+    ChatSplitter(bool thinking, std::string_view reasoning_end, std::string_view tool_marker, bool keep_tools = false)
+        : phase_(thinking ? Phase::reasoning : Phase::content), reasoning_end_(reasoning_end), tool_marker_(tool_marker),
+          keep_tools_(keep_tools) {}
     struct Delta { bool reasoning; std::string text; Json tool_calls = {}; };
     std::vector<Delta> push(std::string_view text) {
         std::vector<Delta> out;
+        if (phase_ == Phase::tools) {
+            if (keep_tools_) buffer_.append(text);
+            return out;
+        }
         buffer_.append(text);
         for (bool progress = true; progress;) {
             progress = false;
@@ -164,17 +187,17 @@ public:
                     buffer_.erase(0, first);
                     reasoning_leading_ = false;
                 }
-                const auto end = buffer_.find("</think>");
+                const auto end = buffer_.find(reasoning_end_);
                 if (end != std::string::npos) {
                     auto before = buffer_.substr(0, end);
                     const auto last = before.find_last_not_of(" \t\r\n");
                     before.erase(last == std::string::npos ? 0U : last + 1U);
                     emit(out, true, before);
-                    buffer_.erase(0, end + 8U);
+                    buffer_.erase(0, end + reasoning_end_.size());
                     phase_ = Phase::content;
                     leading_ = true;
                     progress = true;
-                } else hold_tail(out, true, 7U);
+                } else hold_tail(out, true, reasoning_end_.size() - 1U);
             } else if (phase_ == Phase::content) {
                 if (leading_) {
                     const auto first = buffer_.find_first_not_of(" \t\r\n");
@@ -188,13 +211,10 @@ public:
                     const auto last = before.find_last_not_of(" \t\r\n");
                     before.erase(last == std::string::npos ? 0U : last + 1U);
                     emit(out, false, before);
-                    tools_ = buffer_.substr(call);
-                    buffer_.clear();
+                    if (keep_tools_) buffer_.erase(0, call);
+                    else buffer_.clear();
                     phase_ = Phase::tools;
                 } else hold_tail(out, false, tool_marker_.size() - 1U);
-            } else {
-                tools_.append(buffer_);
-                buffer_.clear();
             }
         }
         return out;
@@ -214,6 +234,7 @@ public:
         return out;
     }
     bool saw_tools() const { return phase_ == Phase::tools; }
+    std::string_view tool_text() const { return saw_tools() ? std::string_view(buffer_) : std::string_view{}; }
 private:
     enum class Phase { reasoning, content, tools };
     void emit(std::vector<Delta>& out, bool reasoning, const std::string& text) {
@@ -228,15 +249,16 @@ private:
     // Emits all but a possible partial marker (`hold` bytes) and the trailing whitespace, which is
     // stripped if the block ends there (as the final parse strips it).
     void hold_tail(std::vector<Delta>& out, bool reasoning, std::size_t hold) {
-        auto keep = std::min<std::size_t>(buffer_.size(), hold);
-        const auto last = buffer_.find_last_not_of(" \t\r\n");
-        if (last == std::string::npos) keep = buffer_.size();
-        else keep = std::max(keep, buffer_.size() - last - 1U);
-        emit_cut(out, reasoning, buffer_.size() - keep);
+        if (buffer_.size() <= hold) return;
+        // Whitespace immediately before a partial marker can still be trimmed by the parser.
+        const auto last = buffer_.find_last_not_of(" \t\r\n", buffer_.size() - hold - 1U);
+        if (last != std::string::npos) emit_cut(out, reasoning, last + 1U);
     }
     Phase phase_;
+    std::string_view reasoning_end_;  // borrowed from the service config
     std::string tool_marker_;
-    std::string buffer_, tools_;
+    bool keep_tools_;
+    std::string buffer_;
     bool leading_ = false, reasoning_leading_ = true;
 };
 
@@ -462,6 +484,9 @@ template<class F> decltype(auto) family_call(F&& f, bool legacy_errors = false) 
 
 struct ApiService::Impl {
     ApiConfig config;
+    const bool tool_deltas_requested = envcfg::parse_flag(levers::raw("STRIX_SERVE_TOOL_DELTAS"), false, EnvFlagMatch::exact);
+    const bool tool_deltas_eligible = tool_deltas_requested && !config.output_parser &&
+        config.tool_call_marker == ToolCallStream::marker && !config.compact_chat_envelope && !config.timed_completion_envelope;
     std::shared_ptr<const ApiTokenizer> tokenizer;
     // Prompt ids of recent chat turns: a turn that resends its history encodes only the new tail (exactly the
     // tokenizer's ids; STRIX_SERVE_TOKEN_MEMO=0 encodes every prompt in full).
@@ -703,6 +728,7 @@ struct ApiService::Impl {
                              tokenizer->find("</think>") != tokenizer->eos_token();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
+        if (config.minimum_prompt_tokens) out.set("minimum_prompt_tokens", Json(std::uint64_t(config.minimum_prompt_tokens)));
         Json endpoints = Json::object();
         for (const char* name : {"chat", "completions", "messages"}) endpoints.set(name, Json(true));
         endpoints.set("responses", Json(config.responses)); out.set("endpoints", std::move(endpoints));
@@ -724,7 +750,7 @@ struct ApiService::Impl {
         filter("top_p", parse_json("{\"min\":0,\"min_exclusive\":true,\"max\":1}"), support.top_p);
         filter("min_p", parse_json("{\"min\":0,\"max\":1,\"max_exclusive\":true}"), support.min_p);
         filter("top_k", parse_json("{\"min\":0,\"max\":4294967295}"), support.top_k);
-        filter("seed", Json(Json::Object{{"min", 0}, {"max", Json(static_cast<std::uint64_t>(INT64_MAX))}}), support.seed);
+        filter("seed", Json(Json::Object{{"min", 0}, {"max", Json(config.maximum_seed)}}), support.seed);
         sampling.set("filters", std::move(filters));
         sampling.set("defaults", resolve_filters(Json::object()).filters);
         sampling.set("seed_echo", Json(engine_samples && config.stream_receipts));
@@ -791,6 +817,13 @@ struct ApiService::Impl {
         out.set("default_max_tokens", Json(static_cast<std::uint64_t>(config.default_max_tokens)));
         out.set("default_thinking", Json(config.default_thinking));
         out.set("function_tools", Json(true)); out.set("plaintext_reasoning", Json(true));
+        if (tool_deltas_requested) {
+            Json policy = Json::object();
+            policy.set("identity", Json(std::string(ToolCallStream::identity)));
+            policy.set("requested", Json(true));
+            policy.set("eligible", Json(tool_deltas_eligible));
+            out.set("chat_tool_deltas", std::move(policy));
+        }
         out.set("developer_role", Json("leading_system_message"));
         for (const auto& entry : media_kinds) {
             const auto& options = config.vision.media;
@@ -881,7 +914,9 @@ struct ApiService::Impl {
         : config(std::move(c)), tokenizer(std::move(t)), queue(q), context_tokens(context),
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
+        if (config.reasoning_end_marker.empty()) throw std::invalid_argument("empty reasoning end marker");
         if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
+        if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0)) (void)prefix_replay_tail();
         build_media();
         if (config.capabilities) build_capabilities();
     }
@@ -923,31 +958,38 @@ struct ApiService::Impl {
     }
     ResolvedSampling resolve_filters(const Json& body) const {
         ResolvedSampling s;
-        const auto resolve = [&](const char* key, const auto& server, auto builtin) {
+        const auto resolve = [&](const char* key, const auto& server, auto builtin, const auto& convert) {
             const auto* request = body.find(key);
             const bool supplied = request && !request->is_null();
             Json entry = Json::object();
-            entry.set("value", supplied ? *request : server ? Json(static_cast<decltype(builtin)>(*server)) : Json(builtin));
+            const auto value = supplied ? *request : server ? Json(static_cast<decltype(builtin)>(*server)) : Json(builtin);
+            const auto operand = convert(value);
+            entry.set("value", config.float_sampling_parameters ? Json(operand) : value);
             entry.set("source", Json(supplied ? "request" : server ? "server" : "builtin"));
             s.filters.set(key, entry);
-            return *entry.find("value");
+            return operand;
         };
-        const auto real = [](const Json& value, const char* field, double low, double high, bool open_low, bool open_high) {
-            try { return finite_number(value, field, low, high, open_low, open_high); }
-            catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+        const auto real = [&](const char* field, const auto& server, double builtin, double high,
+                              bool open_low = false, bool open_high = false) {
+            return resolve(field, server, builtin, [&](const Json& value) {
+                try {
+                    const auto number = finite_number(value, field, 0, high, open_low, open_high);
+                    if (!config.float_sampling_parameters) return number;
+                    if (!sampling_parameter_valid(number, 0, high, open_low, open_high))
+                        throw RequestFieldError(field, std::string(field) + " is outside the sampler's float range");
+                    return static_cast<double>(static_cast<float>(number));
+                } catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+            });
         };
-        s.top_k = static_cast<std::uint32_t>(unsigned_integer(resolve("top_k", config.default_top_k, std::uint64_t{0}), "top_k", UINT32_MAX));
-        s.top_p = real(resolve("top_p", config.default_top_p, 1.0), "top_p", 0, 1, true, false);
-        s.min_p = real(resolve("min_p", config.default_min_p, 0.0), "min_p", 0, 1, false, true);
+        s.top_k = static_cast<std::uint32_t>(resolve("top_k", config.default_top_k, std::uint64_t{0},
+            [](const Json& value) { return unsigned_integer(value, "top_k", UINT32_MAX); }));
+        s.top_p = real("top_p", config.default_top_p, 1.0, 1, true);
+        s.min_p = real("min_p", config.default_min_p, 0.0, 1, false, true);
         const double builtin_temperature = config.infer_filter_temperature
             ? omitted_token_sampling_temperature(s.top_k, static_cast<float>(s.top_p), static_cast<float>(s.min_p))
             : 0.0;
-        s.temperature = real(resolve("temperature", config.default_temperature, builtin_temperature),
-                             "temperature", 0, config.maximum_temperature, false, false);
+        s.temperature = real("temperature", config.default_temperature, builtin_temperature, config.maximum_temperature);
         s.requested_sample = s.temperature > 0.0;
-        if (config.float_sampling_parameters) {
-            s.temperature=static_cast<float>(s.temperature);s.top_p=static_cast<float>(s.top_p);s.min_p=static_cast<float>(s.min_p);
-        }
         return s;
     }
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
@@ -955,7 +997,7 @@ struct ApiService::Impl {
         auto s = resolve_filters(body);
         if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
-            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true; s.seed_source = "request";
+            s.seed = unsigned_integer(*seed, "seed", config.maximum_seed); s.seeded = true; s.seed_source = "request";
         }
         if (s.requested_sample && !engine_samples) {
             note = "temperature ignored: this engine decodes greedy (exact)";
@@ -1063,6 +1105,8 @@ struct ApiService::Impl {
         catch (const JsonError& e) { throw ollama::RequestError(400, "invalid_json", std::string("invalid JSON body: ") + e.what()); }
         if (!body.is_object()) throw ollama::RequestError(400, "invalid_json", "the request body must be a JSON object");
         if (show) { ollama::require_model(body, served, true); document(ollama::show(served)); return; }
+        try { refuse_moe_overrides(body); }
+        catch (const RequestFieldError& e) { throw ollama::RequestError(400, "invalid_request_error", e.what()); }
         const auto route = chat ? ollama::Route::chat : ollama::Route::generate;
         auto translated = ollama::translate(route, body, served);
         ollama::ResponseWriter writer(response, route, config.model_id, translated.no_effect);
@@ -1091,7 +1135,7 @@ struct ApiService::Impl {
             Ceiling& operator=(const Ceiling&) = delete;
         } const ceiling(translated.context_ceiling);
         if (translated.raw) completions(as_openai, writer, translated.body);
-        else chat_completions(as_openai, writer, translated.body);
+        else chat_completions(writer, translated.body, false);  // the translator consumes complete calls
     }
 
     // ---- chat ----
@@ -1163,18 +1207,16 @@ struct ApiService::Impl {
             head.add_generation_prompt = false;
             const MessageStartIdentity identity{config.model_id, config.prefix_mark_salt};
             auto& history = head.messages.as_array();
-            while (history.size() > 1U && out.message_starts.size() < *config.prefix_intermediate_limit) {
+            const auto previous = [&]() -> std::optional<std::uint32_t> {
                 history.pop_back();
                 try {
                     const auto prefix = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
-                    const auto cut = message_start(text, out.tokens, prefix, identity, identity,
+                    return message_start(text, out.tokens, prefix, identity, identity,
                         [&](std::string_view part) { return tokenizer->encode(part, true); });
-                    if (cut && *cut % config.prefix_mark_block == 0 &&
-                        (out.message_starts.empty() || *cut < out.message_starts.back()))
-                        out.message_starts.push_back(*cut);
-                } catch (const ChatTemplateError&) {} // some templates cannot render a partial history
-            }
-            std::reverse(out.message_starts.begin(), out.message_starts.end());
+                } catch (const ChatTemplateError&) { return {}; } // not all partial histories are renderable
+            };
+            out.message_starts = verified_message_starts(history.size(), *config.prefix_intermediate_limit,
+                                                          config.prefix_mark_block, prefix_replay_tail() != 0U, previous);
         }
         // the session anchor: the same messages rendered without the generation header, when both sides of that
         // seam tokenize as they do in the prompt (a text prompt of a request that names a session)
@@ -1261,7 +1303,7 @@ struct ApiService::Impl {
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
         spec->starts_in_reasoning = prompt.thinking;
-        const auto end = tokenizer->find("</think>");
+        const auto end = tokenizer->find(config.reasoning_end_marker);
         if (end < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), end) == spec->eos_ids.end()) spec->end_thinking_id = end;
         if (prompt.thinking && !spec->end_thinking_id) bad(responses ? "text.format" : "response_format", "constraints unavailable: missing end-thinking token");
         return spec;
@@ -1376,7 +1418,7 @@ struct ApiService::Impl {
             if (base && !base->program && !base->thinking) {
                 auto selection = std::make_shared<ConstraintSpec>(*base);
                 selection->starts_in_reasoning = prompt.thinking;
-                const auto end = tokenizer->find("</think>");
+                const auto end = tokenizer->find(config.reasoning_end_marker);
                 if (end < tokenizer->vocab_size()) selection->end_thinking_id = end;
                 return selection;
             }
@@ -1411,8 +1453,9 @@ struct ApiService::Impl {
         spec->eos_ids = config.stop_tokens;
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
-        if (!thinking_closure_usable(*tokenizer, spec->eos_ids)) bad("thinking_policy", "missing usable end-thinking control token");
-        const auto end = tokenizer->find("</think>");
+        if (!thinking_closure_usable(*tokenizer, spec->eos_ids, config.reasoning_end_marker))
+            bad("thinking_policy", "missing usable end-thinking control token");
+        const auto end = tokenizer->find(config.reasoning_end_marker);
         spec->end_thinking_id = end;
         thinking.closure_ids.push_back(end);
         const auto suffix = tokenizer->encode(thinking_answer_separator, false);
@@ -1656,6 +1699,9 @@ struct ApiService::Impl {
         std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
         std::uint32_t session_anchor = 0) {
         const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
+        if (prompt.size() < config.minimum_prompt_tokens)
+            throw ApiError(400, "invalid_request_error", "prompt requires at least " +
+                std::to_string(config.minimum_prompt_tokens) + " tokens", "prompt");
         if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
             throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
         (void)bool_or(body, "return_token_ids", false); // reject malformed presentation before admission
@@ -1965,18 +2011,22 @@ struct ApiService::Impl {
             out.set("route", parse_json(::strix::route::json(::strix::route::delta(::strix::route::snapshot(), api_request_scope->route_start), "request", false)));
         return out;
     }
+    Json tool_entry(const Json* name, std::string arguments, const Json* id = nullptr) const {
+        Json function = Json::object();
+        Json entry = Json::object();
+        if (name) {
+            function.set("name", *name);
+            entry.set("id", config.compact_chat_envelope && id ? *id : Json(random_id("call_")));
+            entry.set("type", Json("function"));
+        }
+        function.set("arguments", Json(std::move(arguments)));
+        entry.set("function", std::move(function));
+        return entry;
+    }
     Json tool_calls_json(const Json& calls) const {
         Json out = Json::array();
-        for (const auto& call : calls.as_array()) {
-            Json function = Json::object();
-            function.set("name", *call.find("name"));
-            function.set("arguments", Json(call.find("arguments")->dump()));
-            Json entry = Json::object();
-            entry.set("id", config.compact_chat_envelope && call.find("id") ? *call.find("id") : Json(random_id("call_")));
-            entry.set("type", Json("function"));
-            entry.set("function", std::move(function));
-            out.push(std::move(entry));
-        }
+        for (const auto& call : calls.as_array())
+            out.push(tool_entry(call.find("name"), call.find("arguments")->dump(), call.find("id")));
         return out;
     }
 
@@ -2052,7 +2102,7 @@ struct ApiService::Impl {
         }
     }
 
-    void chat_completions(const HttpRequest&, HttpResponseWriter& response, const Json& request_body) {
+    void chat_completions(HttpResponseWriter& response, const Json& request_body, bool direct_chat) {
         ApiMediaGuard media_guard;
         const Json& body = media_in(request_body, media::Api::chat_completions);
         require_one_candidate(body);
@@ -2155,7 +2205,21 @@ struct ApiService::Impl {
             return chunk(std::move(first), Json());
         };
         if (!config.compact_chat_envelope) start_stream();  // existing default event after headers
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        std::optional<ToolCallStream> tool_stream;
+        if (direct_chat && tool_deltas_eligible && !prompt.tools_off && prompt.tools.size() &&
+            !spec && !ticket->output()) tool_stream.emplace();
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt), tool_stream.has_value());
+        const auto send_tools = [&](std::span<const ToolCallStream::Part> parts) {
+            for (const auto& part : parts) {
+                Json name = part.name ? Json(*part.name) : Json();
+                auto call = tool_entry(part.name ? &name : nullptr, part.arguments);
+                call.set("index", Json(static_cast<std::uint64_t>(part.index)));
+                Json calls = Json::array(); calls.push(std::move(call));
+                Json delta = Json::object(); delta.set("tool_calls", std::move(calls));
+                if (!chunk(std::move(delta), Json())) return false;
+            }
+            return true;
+        };
         std::int64_t streamed_tool_index=0;
         const auto send_deltas = [&](const std::vector<ChatSplitter::Delta>& deltas) {
             if (!config.compact_chat_envelope && !start_stream()) return false;
@@ -2172,7 +2236,10 @@ struct ApiService::Impl {
             return true;
         };
         auto outcome = drive(ticket, stops, [&](const std::string& text) {
-                if (!config.timed_completion_envelope || prompt.tools_off) return send_deltas(splitter.push(text));
+                if (!config.timed_completion_envelope || prompt.tools_off) {
+                    if (!send_deltas(splitter.push(text))) return false;
+                    return !tool_stream || !splitter.saw_tools() || send_tools(tool_stream->push(splitter.tool_text(), prompt.tools));
+                }
                 std::vector<ChatSplitter::Delta> one;
                 one.push_back(ChatSplitter::Delta{false,text});
                 return send_deltas(one); },
@@ -2188,6 +2255,17 @@ struct ApiService::Impl {
         if ((!config.timed_completion_envelope || prompt.tools_off) && !outcome.family && (!spec || (!spec->program && !spec->thinking))) send_deltas(splitter.finish());
         if (prompt.tools_off && outcome.error.empty()) if (const auto held = parsed_output(outcome, prompt).withheld; !held.empty()) send_deltas({{false, held}});
         std::string finish = public_finish(outcome);
+        std::size_t closed_calls = 0;
+        if (tool_stream && splitter.saw_tools() && outcome.error.empty()) {
+            closed_calls = tool_stream->completed();
+            const auto parsed = parsed_output(outcome, prompt);
+            const auto tail = tool_stream->finish(parsed.tool_calls);
+            if (!tail) outcome.error = "streamed tool calls differ from the final assistant parse";
+            else {
+                if (!send_tools(*tail)) { response.end_stream(); finish_entry(entry, outcome); return; }
+                if (parsed.tool_calls.size() && finish == "stop") finish = "tool_calls";
+            }
+        }
         if (!outcome.error.empty()) {
             Json error = Json::object();
             Json detail = Json::object(); detail.set("message", Json(outcome.error)); detail.set("type", Json("server_error"));
@@ -2199,7 +2277,7 @@ struct ApiService::Impl {
             // complete (or merely truncated) answer.
             writer.write("data: [DONE]\n\n");response.end_stream();finish_entry(entry,outcome);return;
         }
-        if (splitter.saw_tools() || (outcome.family && !outcome.streamed_tools && outcome.family->parsed.tool_calls.size())) {
+        if ((!tool_stream && splitter.saw_tools()) || (outcome.family && !outcome.streamed_tools && outcome.family->parsed.tool_calls.size())) {
             const auto parsed = parsed_output(outcome, prompt);
             if (parsed.tool_calls.size()) {
                 auto calls = tool_calls_json(parsed.tool_calls);
@@ -2214,6 +2292,14 @@ struct ApiService::Impl {
         if (config.stream_receipts || spec) final_receipt = receipt(&outcome, note, body, limit, sampling_params, spec);
         else if (outcome.repetition) final_receipt = Json::Object{{"loop_guard", outcome.repetition->json()}};
         if (config.timed_completion_envelope) { final_receipt = Json::object(); completion_data(final_receipt, outcome, body, note); }
+        if (config.stream_receipts && tool_stream) {
+            Json events = Json::object();
+            events.set("identity", Json(std::string(ToolCallStream::identity)));
+            events.set("early_names", Json(static_cast<std::uint64_t>(tool_stream->early_names())));
+            events.set("closed_before_finish", Json(static_cast<std::uint64_t>(closed_calls)));
+            events.set("calls", Json(static_cast<std::uint64_t>(tool_stream->completed())));
+            final_receipt.set("chat_tool_deltas", std::move(events));
+        }
         chunk(Json::object(), Json(finish));
         if (include_usage) {
             Json out = Json::object();
@@ -2527,7 +2613,7 @@ struct ApiService::Impl {
             auto p = fields(); p.set("part", part(reasoning, "")); event("response.content_part.added", std::move(p));
         };
         start_stream();  // the first event right after the headers, as before; keepalive comments follow it
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt));
         const auto deltas = [&](const std::vector<ChatSplitter::Delta>& values) {
             if (!start_stream()) return false;
             for (const auto& d : values) {
@@ -2886,7 +2972,7 @@ struct ApiService::Impl {
             event("content_block_start", start);
         };
         start_stream();  // the first event right after the headers, as before; keepalive comments follow it
-        ChatSplitter splitter(prompt.thinking, withheld_marker(prompt));
+        ChatSplitter splitter(prompt.thinking, config.reasoning_end_marker, withheld_marker(prompt));
         const auto send_deltas = [&](const std::vector<ChatSplitter::Delta>& deltas) {
             if (!start_stream()) return false;
             for (const auto& d : deltas) {
@@ -3255,9 +3341,13 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
             request.path=="/v1/messages" || request.path=="/v1/responses" || request.path=="/tokenize" || request.path=="/detokenize";
+        if (token_route && request.path.starts_with("/v1/")) {
+            try { refuse_moe_overrides(body); }
+            catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+        }
         if (!impl.tokenizer && token_route) throw ApiError(503,"server_error","tokenizer is unavailable");
         if (token_route && impl.config.validate_request) family_call([&] { impl.config.validate_request(request, body); });
-        if (request.path == "/v1/chat/completions") impl.chat_completions(request, response, body);
+        if (request.path == "/v1/chat/completions") impl.chat_completions(response, body, true);
         else if (request.path == "/v1/completions") impl.completions(request, response, body);
         else if (request.path == "/v1/responses" && impl.config.responses) impl.responses(request, response, body);
         else if (request.path == "/v1/messages") impl.messages(request, response, body);

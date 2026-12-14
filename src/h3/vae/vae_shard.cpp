@@ -327,6 +327,7 @@ float window_id(int i, int o, int m) {  // ((i + o) % m + 0.5) / m * 2 - 1 in FP
 
 Geometry build_geometry(int T, int H, int W) {
     validate_dimensions(T, H, W);
+    if (!admitted_shape(T, H, W)) throw std::invalid_argument("h3 vae fast decoder: unsupported geometry");
     constexpr int tb = 5, ws = 16, S = kSuffix;
     Geometry g;
     g.T = T; g.H = H; g.W = W;

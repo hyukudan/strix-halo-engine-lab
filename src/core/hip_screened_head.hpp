@@ -20,6 +20,8 @@
 #include "core/row_transforms.hpp"
 #include "core/screened_head.hpp"
 #include "core/screened_head_plan.hpp"
+#include "core/tiered_head_resident.hpp"
+#include "strix/core/mtp_launchers.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/hip_greedy_output.hpp"
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <memory>
 #include <optional>
@@ -1015,6 +1018,13 @@ inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& 
 // Off switch of every binding (STRIX_SCREENED_HEAD=0): core/screened_head_plan.hpp.
 using screened_head_plan::enabled;
 
+// The prefetch launcher walks a tight Q8_0 image. A registered replacement
+// can change the arithmetic even if the manifest still describes Q8_0.
+inline bool tiered_prefetch_supported(const void* weights, std::uint64_t bytes, unsigned width, unsigned rows) {
+    const auto pitch = tiered_head::native_bytes(tiered_head::Format::q8_0, width);
+    return pitch && rows && bytes == pitch * rows && plain_q8_head_rows(weights, width, rows);
+}
+
 // Device memory of the resident bindings below (one hipMalloc each, freed with the binding).
 namespace resident_memory {
 struct Free {
@@ -1072,14 +1082,24 @@ public:
     // softcap == 0 selects identity transform (no post-transform monotone proof needed).
     ResidentScreen(const std::uint8_t* device_q8_data, std::size_t q8_row_bytes, unsigned rows, unsigned width,
                    float softcap, hipStream_t stream, unsigned bits = screened_head_plan::kQ8PlaneBits,
-                   unsigned max_lanes = 1U) {
+                   unsigned max_lanes = 1U, tiered_head::Order order = tiered_head::Order::dense16) {
         if (!screened_head_plan::head_shape_supported(device_q8_data, rows, width, bits)) return;
         if (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) return;
         if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes) return;
+        if (width % 32U || q8_row_bytes < width / 32U * 34U ||
+            q8_row_bytes > std::numeric_limits<std::size_t>::max() / rows) return;
         const std::size_t total = std::size_t{rows} * q8_row_bytes;
         std::vector<std::uint8_t> host(total);
         check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
         check(hipStreamSynchronize(stream));
+        if (const auto opt = tiered_head::resolve(); opt.enabled) {
+            tiered_ = tiered_head::Resident::build(
+                {rows, width, tiered_head::Format::q8_0, q8_row_bytes, order, softcap},
+                device_q8_data, host, max_lanes, stream, opt);
+            if (tiered_) max_lanes_ = max_lanes;
+            return;  // A declined plane leaves the caller on its exact native order.
+        }
+        if (order != tiered_head::Order::dense16) return;
         const auto plan = screened_head_plan::plan_resident_q8(host.data(), q8_row_bytes, rows, width, bits);
         host = {};
         if (!plan.usable) return;
@@ -1105,8 +1125,11 @@ public:
         build(built, {nullptr, rows, width, softcap, candidates}, max_lanes);
     }
 
-    [[nodiscard]] bool usable() const noexcept { return scratch_ != nullptr; }
-    [[nodiscard]] std::size_t device_bytes() const noexcept { return plane_bytes_ + scratch_bytes_; }
+    [[nodiscard]] bool usable() const noexcept { return tiered_ || scratch_ != nullptr; }
+    [[nodiscard]] const tiered_head::Resident* tiered() const noexcept { return tiered_.get(); }
+    [[nodiscard]] std::size_t device_bytes() const noexcept {
+        return tiered_ ? tiered_->device_bytes() : plane_bytes_ + scratch_bytes_;
+    }
     [[nodiscard]] bool unimodal() const noexcept { return unimodal_.has_value(); }
     [[nodiscard]] unsigned plane_bits() const noexcept { return view_.bits; }
 
@@ -1118,6 +1141,14 @@ private:
         check(hipMemcpyAsync(host.data(), device_weights, host.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost,
                              stream));
         check(hipStreamSynchronize(stream));
+        if (const auto opt = tiered_head::resolve(); opt.enabled && !unimodal_) {
+            tiered_ = tiered_head::Resident::build(
+                {rows, width, tiered_head::Format::bf16, 2U * width, tiered_head::bf16_order, softcap},
+                device_weights, {reinterpret_cast<const std::uint8_t*>(host.data()), host.size() * 2U},
+                max_lanes, stream, opt);
+            if (tiered_) max_lanes_ = max_lanes;
+            return;
+        }
         const auto plan = screened_head_plan::plan_resident(host, rows, width, bits);
         host = {};
         if (!plan.usable) return;
@@ -1150,6 +1181,7 @@ public:
     // full head + enqueue_hip_greedy_rows over the same rows.
     hipError_t enqueue(const float* x, HipGreedyRowsReply* device_reply, hipStream_t stream) const {
         if (!usable()) return hipErrorNotReady;
+        if (tiered_) return enqueue_lanes(x, 1U, tiered_->image().shape.width, device_reply, stream);
         return enqueue_screened_greedy(view_, bound_, head_, x, static_cast<std::uint8_t*>(scratch_.get()), kCapacity,
                                        device_reply, stream, Grids{}, unimodal_ ? &*unimodal_ : nullptr);
     }
@@ -1160,6 +1192,11 @@ public:
     bool reserve_lanes(unsigned lanes) {
         if (!usable() || lanes == 0U || lanes > screened_head_plan::kMaxLanes) return false;
         if (lanes <= max_lanes_) return true;
+        if (tiered_) {
+            if (!tiered_->reserve(lanes)) return false;
+            max_lanes_ = lanes;
+            return true;
+        }
         const auto bytes = screened_head_plan::lanes_layout(head_.rows, kCapacity, lanes).bytes;
         void* data = nullptr;
         const auto status = hipMalloc(&data, bytes);
@@ -1180,6 +1217,10 @@ public:
                              hipStream_t stream, bool batched = false) const {
         if (!usable()) return hipErrorNotReady;
         if (lanes == 0U || lanes > max_lanes_) return hipErrorInvalidValue;
+        if (tiered_) {
+            if (!device_replies) return hipErrorInvalidValue;
+            return tiered_->greedy(x, lanes, x_stride, TieredReply{device_replies}, stream);
+        }
         const unsigned per = screened_head_plan::pass1_lanes(head_.width, lanes, shared_limit_);
         const screened_head_plan::Launch launch{view_, bound_, head_, x, static_cast<std::uint8_t*>(scratch_.get()),
                                                 kCapacity, lanes, x_stride, Grids{}, per == 0U ? 1U : per};
@@ -1187,6 +1228,16 @@ public:
     }
 
 private:
+    struct TieredReply {
+        HipGreedyRowsReply* replies;
+        __device__ void operator()(unsigned lane, head_argmax::Pick pick) const {
+            const bool valid = pick.index != head_argmax::kNone;
+            const argmax::Partial best{pick.value, valid ? pick.index : 0U, pick.nonfinite ? 1U : 0U,
+                                       valid ? 1U : 0U};
+            replies[lane] = {best.token, argmax::status(best)};
+        }
+    };
+    std::unique_ptr<tiered_head::Resident> tiered_;
     using Device = resident_memory::Device;
     static void check(hipError_t status) { resident_memory::check(status); }
     static Device allocate(std::size_t bytes) { return resident_memory::allocate(bytes); }

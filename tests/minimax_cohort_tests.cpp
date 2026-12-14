@@ -144,6 +144,8 @@ struct FakeEngine {
     bool has_drafter = false;  // a DSpark drafter is loaded
     bool taps = false;         // the engine's draft taps
     std::uint64_t device_kept = 0;  // device draft rows a step verified correct
+    std::array<std::uint64_t, sv::kPairLaneSpecSlots> tap_pos{};
+    std::uint32_t sampled_non_greedy = 0;
     std::vector<std::uint64_t> draft_pos = std::vector<std::uint64_t>(kSlots, 0U);
     std::vector<std::vector<std::uint32_t>> draft_tokens = std::vector<std::vector<std::uint32_t>>(kSlots);
 
@@ -236,7 +238,24 @@ struct FakeEngine {
     std::uint64_t member_rows = 64;
     unsigned group_width() const { return width; }
     std::uint64_t group_member_rows() const { return member_rows; }
-    bool int4_regime(std::uint64_t rows) const { return rows >= 48U; }
+    std::uint64_t int4_threshold = 48U;
+    bool int4_regime(std::uint64_t rows) const { return rows >= int4_threshold; }
+    std::size_t state_row_bytes() const { return sizeof(std::uint32_t); }
+    std::vector<std::uint8_t> export_state(std::uint32_t slot, std::uint64_t rows) {
+        if (rows > cache.at(slot).size()) throw std::logic_error("fake engine: oversized export");
+        std::vector<std::uint8_t> bytes(rows * state_row_bytes());
+        std::memcpy(bytes.data(), cache.at(slot).data(), bytes.size());
+        return bytes;
+    }
+    void import_state(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured,
+                      std::span<const std::uint8_t> bytes) {
+        if (rows > captured || captured > cap || bytes.size() != captured * state_row_bytes())
+            throw std::logic_error("fake engine: invalid prefix import");
+        cache.at(slot).resize(cap);
+        std::memcpy(cache.at(slot).data(), bytes.data(), rows * state_row_bytes());
+        imports.emplace_back(rows, captured);
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imports;
     void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                        std::span<std::uint32_t> firsts) {
         if (width < 2U || slots.size() < 2U || slots.size() > 8U || prompts.size() != slots.size() ||
@@ -261,6 +280,7 @@ struct FakeEngine {
     std::vector<std::uint32_t> groups;  // members of each grouped prefill call
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
         if (context && (!has_drafter || !taps)) throw std::logic_error("fake engine: a drafter context without taps");
+        tap_pos[slot] = context ? pos0 + tokens.size() : 0U;
         std::string call = "P " + std::to_string(slot) + " " + std::to_string(pos0) + (context ? " c" : "");
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             write(slot, pos0 + i, tokens[i]);
@@ -293,6 +313,17 @@ struct FakeEngine {
             last.emplace_back(r.slot, r.pos);
             next.push_back(greedy_at(cache[r.slot], r.pos));
         }
+        for (std::size_t first = 0; first < rows.size();) {
+            auto end = first + 1U;
+            const auto s = rows[first].slot;
+            while (end < rows.size() && rows[end].slot == s) ++end;
+            if ((append >> s) & 1U) {
+                std::size_t n = 1U;
+                while (first + n < end && rows[first + n].token == next[first + n - 1U]) ++n;
+                tap_pos[s] = rows[first].pos + n;
+            }
+            first = end;
+        }
         // device draft rows verified correct: the slot's window carries the block after the anchor row and each
         // drafted id is the previous row's pick
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -307,6 +338,20 @@ struct FakeEngine {
         }
         return next;
     }
+    void commit_taps(std::span<const mm::Row> rows, std::uint64_t append, std::span<const sv::SlotRows> lanes,
+                     std::span<const std::uint32_t> keep) {
+        if (!has_drafter || !taps || last.size() != rows.size())
+            throw std::logic_error("fake engine: no retained draft taps");
+        sv::for_each_kept_slot("fake", lanes, keep, [&](auto slot, auto offset, auto n) {
+            if (!((append >> slot) & 1U)) return;
+            if (last[offset] != std::pair{slot, tap_pos[slot]} || rows[offset].pos != tap_pos[slot])
+                throw std::logic_error("fake engine: tap discontinuity or overwritten pass");
+            for (std::size_t i = 1; i < n; ++i)
+                if (rows[offset + i].token != greedy_at(cache[slot], tap_pos[slot] + i - 1U)) ++sampled_non_greedy;
+            tap_pos[slot] += n;
+            trace.push_back("K " + std::to_string(slot) + " " + std::to_string(offset) + " " + std::to_string(n));
+        });
+    }
     void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
         trace.push_back("R " + std::to_string(rows) + " " + std::to_string(mask));
@@ -318,8 +363,11 @@ struct FakeEngine {
                 slice.clear();
                 const auto [slot, p] = last.at(row);
                 for (std::uint32_t v = lo; v < hi; ++v) {
-                    const bool preferred = sample_greedy_logits && v == greedy_at(cache[slot], p);
-                    slice.push_back(preferred ? 10.0F : logit_at(cache[slot], p, v));
+                    const auto best = greedy_at(cache[slot], p);
+                    float value = logit_at(cache[slot], p, v);
+                    if (sample_greedy_logits && v == best) value = 10.0F;
+                    if (sample_greedy_logits && v == (best + 1U) % 16U) value = 9.99F;
+                    slice.push_back(value);
                 }
                 return std::span<const float>(slice);
             },
@@ -411,6 +459,7 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Op
         auto config = mc::config(cap, windows, slots, options.lane_spec, options.step_rows, lane_spec_cap);
         if (options.lane_spec != sv::PairLaneSpec::legacy) config.context_draft = false;
         sv::CohortDecoder decoder(*lead.replica, std::move(config));
+        if (sample_greedy_logits) decoder.set_fake_clock(1.0);
         for (const auto& r : reqs) decoder.submit(r);
         collect(decoder, run.results);
         run.steps = decoder.steps();
@@ -428,6 +477,8 @@ std::vector<sv::CohortResult> run_single(FakeEngine& engine, const std::vector<s
     engine = FakeEngine(0, false, nullptr, cap);
     auto backend = mc::make_backend(engine, kSlots, opts(cap, true));
     sv::CohortDecoder decoder(*backend, mc::config(cap, windows));
+    // Host load must not price away the windows that exercise rejection.
+    if (windows) decoder.set_fake_clock(1.0);
     for (const auto& r : reqs) decoder.submit(r);
     std::vector<sv::CohortResult> results;
     collect(decoder, results);
@@ -510,8 +561,8 @@ void pair_lane_regime() {
                   "serving lane policy honors each opt-out and baseline");
         }
         check(!ms::serve_grouped_draft("0", false) && !ms::serve_grouped_draft(nullptr, true) &&
-                  ms::serve_long_prompt_contexts(nullptr, false) && !ms::serve_long_prompt_contexts("0", false) &&
-                  !ms::serve_long_prompt_contexts(nullptr, true) && !ms::serve_append_sync(nullptr, false) &&
+                  ms::serve_long_prompt_contexts(nullptr, false, slots) && !ms::serve_long_prompt_contexts("0", false, slots) &&
+                  !ms::serve_long_prompt_contexts(nullptr, true, slots) && !ms::serve_append_sync(nullptr, false) &&
                   ms::serve_append_sync("1", false) && ms::serve_append_sync(nullptr, true) &&
                   ms::pair_draft_policy(defaults, slots, ds::Mode::automatic, ds::Prior::probe_v1, false).lanes.mode ==
                       sv::PairLaneSpec::legacy,
@@ -659,6 +710,29 @@ void pair_sampled_drafts() {
         check(result.drafted > 0U && result.accepted > 0U,
               "sampled draft window: DSpark proposes and the target keeps a prefix");
     }
+}
+
+void pair_non_greedy_taps() {
+    auto reqs = requests(1, 0U, false);
+    auto& r = reqs.front();
+    r.sampling.temperature = 1.0F;
+    r.sampling.top_k = 2U;
+    r.sampling.seed = 7341U;
+    r.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+    r.max_tokens = 120U;
+    Run drafted, plain;
+    r.traits = {1U};
+    run_pair(drafted, reqs, opts(256, true, 1U), true, 0U, false, true);
+    r.traits = {0U};
+    run_pair(plain, reqs, opts(256, true), false, 0U, false, true);
+    check(drafted.follower_error.empty() && drafted.rank0.trace == drafted.rank1.trace &&
+              drafted.rank0.tap_pos == drafted.rank1.tap_pos, "sampled taps: ranks publish the same final prefixes");
+    check(drafted.results.size() == 1U && plain.results.size() == 1U &&
+              drafted.results[0].error.empty() && drafted.results[0].ids.size() == r.max_tokens &&
+              drafted.results[0].ids == plain.results[0].ids, "sampled taps: every seeded ID matches serial");
+    check(drafted.rank0.sampled_non_greedy > 0U &&
+              drafted.rank1.sampled_non_greedy == drafted.rank0.sampled_non_greedy,
+          "sampled taps: accepted a non-argmax draft on both ranks");
 }
 
 void pair_sampled() {
@@ -880,10 +954,19 @@ void admission_hooks() {
     auto hot = ok;
     hot.sampling.temperature = 0.7;
     check(refused(hot), "hooks: sampling is refused unless the pair agreed it");
+    strix::TokenSamplerOptions policy{strix::SampledAcceptance::coupled};
+    policy.trace_rng = true;
+    policy.argmax_draft_below = 0.125F;
+    sv::CohortRequest sampled;
+    const auto enabled = mc::session_hooks(100, true, policy, {}, [] {});
+    enabled.prepare(hot, sampled);
+    check(sampled.sampler_options.trace_rng && sampled.sampler_options.argmax_draft_below == 0.125F &&
+              sampled.sampler_options.acceptance == strix::SampledAcceptance::coupled &&
+              sampled.sampler_options.request_identity == 1U, "hooks: use the admitted sampler snapshot");
     sv::CohortRequest request;
     hooks.prepare(ok, request);
     check(request.context_tokens == 97U, "hooks: context_tokens = capacity - prompt");
-    check(request.traits == std::vector<std::uint32_t>{0U}, "hooks: no drafter asked without a drafter policy");
+    check(request.traits == std::vector<std::uint32_t>{0U, 0U, 3U}, "hooks: no drafter asked without a drafter policy");
     mc::DrafterPolicy on;
     on.mode = strix::minimax::dspark::Mode::on;
     on.assets = true;
@@ -901,10 +984,9 @@ void admission_hooks() {
     const auto drafting = mc::session_hooks(100, false, {}, on, [] {});
     sv::CohortRequest asked;
     drafting.prepare(ok, asked);
-    check(asked.traits == std::vector<std::uint32_t>{1U}, "hooks: prepare carries the drafter prior as trait word 0");
+    check(asked.traits == std::vector<std::uint32_t>{1U, 0U, 3U}, "hooks: prepare carries the drafter prior as trait word 0");
     {
-        // Prompts beyond one engine chunk: a context while the policy's row limit admits them (the serving default
-        // passes the context capacity; STRIX_MM_SERVE_DSPARK_LONG=0 passes the chunk), marked as yielding to a prefix.
+        // A streamed multi-chunk context yields to a prefix.
         sv::GenerationJob long_job;
         long_job.prompt.assign(80U, 1U);
         check(!mc::drafter_trait(on, long_job, 200), "drafter: the one-chunk limit keeps a longer prompt plain");
@@ -912,12 +994,27 @@ void admission_hooks() {
         streamed.max_rows = 200U;
         streamed.chunk_rows = 64U;
         check(mc::drafter_trait(streamed, long_job, 200), "drafter: a prompt of several chunks may hold a context");
+        auto automatic = on;
+        automatic.mode = ds::Mode::automatic;
+        automatic.prior = ds::Prior::probe_v1;
+        automatic.live_gate = true;
+        automatic.chunk_rows = 4096U;
+        sv::GenerationJob prompt;
+        prompt.max_tokens = 128U;
+        for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
+            automatic.max_rows = ms::serve_long_prompt_contexts(setting, false, 1U) ? 36864U : automatic.chunk_rows;
+            for (const unsigned rows : {4096U, 4097U, 7791U, 30179U}) {
+                prompt.prompt.assign(rows, 1U);
+                check(mc::drafter_trait(automatic, prompt, 36864U) == (rows <= 4096U || (setting && *setting == '1')),
+                      "single slot: stream taps beyond the chunk only on explicit admission");
+            }
+        }
         const auto long_hooks = mc::session_hooks(200, false, {}, streamed, [] {});
         sv::CohortRequest long_request, short_request;
         long_hooks.prepare(long_job, long_request);
         long_hooks.prepare(ok, short_request);
-        check(long_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
-                  short_request.traits == std::vector<std::uint32_t>{1U},
+        check(long_request.traits == std::vector<std::uint32_t>{1U, 1U, 80U} &&
+                  short_request.traits == std::vector<std::uint32_t>{1U, 0U, 3U},
               "hooks: a multi-chunk context yields while a prompt below the row threshold keeps its context");
         // Inside one chunk: a prompt of at least kPrefixYieldRows rows yields too (a chat turn restores its prefix).
         auto wide = streamed;
@@ -930,8 +1027,8 @@ void admission_hooks() {
         sv::CohortRequest turn_request, brief_request;
         wide_hooks.prepare(turn_job, turn_request);
         wide_hooks.prepare(brief_job, brief_request);
-        check(turn_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
-                  brief_request.traits == std::vector<std::uint32_t>{1U},
+        check(turn_request.traits == std::vector<std::uint32_t>{1U, 1U, 128U} &&
+                  brief_request.traits == std::vector<std::uint32_t>{1U, 0U, 127U},
               "hooks: a one-chunk prompt yields to a resident prefix from kPrefixYieldRows rows");
     }
     hooks.idle();
@@ -966,7 +1063,7 @@ void admission_hooks() {
 // Retained prefixes (Options::reuse_rows): a repeated prompt on the same slot restarts the prefill at the longest shared
 // prefix cut to the reuse alignment and to the rows the slot's last prefill wrote; ids equal the cold run, rank 1
 // mirrors the restore, a drafter-context request restores nothing.
-void pair_prefix_reuse() {
+void pair_prefix_reuse(bool with_home) {
     const std::uint64_t cap = 256;
     auto options = opts(cap, false);
     options.reuse_rows = 4U;
@@ -998,7 +1095,14 @@ void pair_prefix_reuse() {
     std::vector<sv::CohortResult> results;
     try {
         auto lead = mc::make_lead(r0, r0, kSlots, options);
-        sv::CohortDecoder decoder(*lead.replica, mc::config(cap, false));
+        sv::CohortRetention retention;
+        retention.identity = {"fixture", "exact", "rows", 1};
+        retention.resident = sv::CohortRetention::Resident::conversation;
+        retention.fixed_prefill_row_bytes = r0.state_row_bytes();
+        sv::CohortLaneStore home(*lead.replica, retention);
+        auto config = mc::config(cap, false);
+        if (with_home) config.lane_home = &home;
+        sv::CohortDecoder decoder(*lead.replica, config);
         for (const auto* r : {&a, &b, &c, &d}) {
             decoder.submit(*r);
             collect(decoder, results);
@@ -1214,6 +1318,165 @@ void decoder_contract() {
           "decoder: a group sets every member's frontier; its score rows are the members in order");
 }
 
+void sampled_tap_lifetime() {
+    FakeEngine engine(0, false, nullptr, 256);
+    engine.has_drafter = true;
+    auto options = opts(engine.cap, true, 2U);
+    options.lane_spec = sv::PairLaneSpec::speculate;
+    mc::Decoder decoder(engine, options);
+    decoder.allocate_slots(2);
+    const std::uint32_t wants[] = {1U};
+    const std::uint32_t prompt[] = {1U, 2U, 3U};
+    const sv::SlotRows lanes[] = {{0U, 8U}};
+    const std::uint32_t tokens[] = {9U, 7U, 4U, 1U, 2U, 6U, 10U, 12U};
+    std::uint32_t top[8]{};
+    for (unsigned generation = 1U; generation <= 2U; ++generation) {
+        decoder.bind_slot(0U, generation, wants);
+        (void)decoder.prefill_slot_first(0U, prompt, true);
+        check(engine.tap_pos[0] == 3U, "sampled taps: reassignment starts at the new prompt frontier");
+        for (std::uint32_t n = 0; n <= 8U; ++n) {
+            const auto prior = decoder.frontier(0);
+            decoder.stage_slot_rows(lanes, tokens, top, true);
+            check(engine.tap_pos[0] == prior, "sampled taps: no greedy publication during verification");
+            if (!n) {
+                const auto blocked = [](auto&& f) {
+                    try { f(); } catch (const std::logic_error&) { return true; }
+                    return false;
+                };
+                const std::uint32_t bad[] = {9U};
+                check(blocked([&] { decoder.commit_slot_rows(lanes, tokens, bad); }) &&
+                          blocked([&] { decoder.stage_slot_rows(lanes, tokens, top, true); }) &&
+                          blocked([&] { decoder.release_slot(0); }) &&
+                          blocked([&] { decoder.decode_slots({1U}, std::span(tokens).first(1), std::span(top).first(1)); }),
+                      "sampled taps: an unresolved pass refuses bad keeps, buffer reuse and release");
+            }
+            decoder.commit_slot_rows(lanes, tokens, std::span(&n, 1));
+            check(engine.tap_pos[0] == prior + n && decoder.frontier(0) == prior + n,
+                  "sampled taps: discard or publish exactly the committed prefix at every depth");
+        }
+        decoder.release_slot(0U);
+    }
+}
+
+void grouped_state_provenance() {
+    FakeEngine engine(0, false, nullptr, 10000U);
+    engine.width = 2;
+    engine.member_rows = engine.int4_threshold = 9000U;
+    auto options = opts(engine.cap, false);
+    options.reuse_rows = 4096U;
+    mc::Decoder<FakeEngine> decoder(engine, options);
+    decoder.allocate_slots(2);
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    const std::vector<std::uint32_t> tokens(8193U, 6U);
+    const auto prompt = std::span(tokens);
+    (void)decoder.prefill_slot_first(0, prompt, true);
+    decoder.capture_slot(0, prompt);
+    decoder.release_slot(0);
+    const std::uint32_t slots[]{0, 1};
+    const std::span<const std::uint32_t> group[]{prompt.first(4095), prompt.first(4096)};
+    std::uint32_t firsts[2]{}, top{};
+    decoder.prefill_group_first(slots, group, firsts);
+    decoder.decode_slots({0}, prompt.first(1), std::span(&top, 1));
+    const auto recycled = decoder.capture_slot_state(0, 4096, Purpose::prompt);
+    const auto fresh = decoder.capture_slot_state(1, 4096, Purpose::prompt);
+    check(decoder.slot_prefill_rows(recycled) == 4095 && decoder.slot_prefill_rows(fresh) == 4096,
+          "grouped state certifies only the rows of this occupant's prefill");
+    for (auto slot : slots) {
+        decoder.capture_slot(slot, prompt.first(4096));
+        decoder.release_slot(slot);
+    }
+    const std::uint32_t traits[]{0, 0, 8193};
+    check(decoder.resident_prefix_rows(0, prompt, traits) == 0 &&
+          decoder.resident_prefix_rows(1, prompt, traits) == 4096 && decoder.frontier(1) == 0,
+          "resident probe is pure and decode cannot finish the chunk");
+    for (const auto rows : {4095U, 4096U, 4097U, 8193U}) {
+        const std::uint32_t request[]{0, 0, rows};
+        check(decoder.resident_prefix_rows(1, prompt.first(rows), request) == (rows > 4096U ? 4096U : 0U),
+              "resident restore leaves an anchor at either side of the alignment boundary");
+    }
+    decoder.bind_slot(0, 2, traits);
+    check(!decoder.restore_slot_state(0, recycled, 4096) && engine.imports.empty(),
+          "a decoded boundary is never imported as prefill");
+    const auto encoded = decoder.encode_slot_state(fresh);
+    const auto loaded = decoder.decode_slot_state(encoded);
+    check(decoder.restore_slot_state(0, loaded, 4096) && decoder.frontier(0) == 4096,
+          "fresh group member survives a save and reload");
+    for (unsigned field : {0U, 8U, 9U}) {
+        auto malformed = encoded;
+        if (field == 9) malformed.pop_back();
+        else malformed[field] = 2U;
+        bool refused = false;
+        try { (void)decoder.decode_slot_state(std::move(malformed)); }
+        catch (const std::runtime_error&) { refused = true; }
+        check(refused, "invalid prefill frontier, regime or payload must be refused");
+    }
+}
+
+void paired_prefix_regimes(bool named) {
+    constexpr std::uint64_t capacity = 10000U;
+    auto options = opts(capacity, false);
+    options.reuse_rows = 1024;
+    options.state_budget = 1U << 20;
+    Pipe pipe;
+    FakeEngine lead_engine(0, true, &pipe, capacity), peer(1, true, &pipe, capacity);
+    lead_engine.int4_threshold = peer.int4_threshold = 4096;
+    std::string follower_error;
+    std::thread follower([&] {
+        try { (void)mc::follow(peer, peer, 1, options, [] {}); }
+        catch (const std::exception& e) { follower_error = e.what(); }
+    });
+    try {
+        auto lead = mc::make_lead(lead_engine, lead_engine, 1, options);
+        sv::CohortRetention retention;
+        retention.identity = {"fixture", "exact", "pair-v2", 1};
+        retention.fixed_prefill_row_bytes = lead_engine.state_row_bytes();
+        retention.resident = sv::CohortRetention::Resident::prompt;
+        retention.policy.completed_turns = true;
+        retention.policy.max_bytes = options.state_budget;
+        sv::CohortLaneStore home(*lead.replica, retention);
+        auto config = mc::config(capacity, false, 1);
+        config.lane_home = &home;
+        sv::CohortDecoder decoder(*lead.replica, config);
+        std::vector<sv::CohortResult> results;
+        auto turn = std::make_shared<sv::CohortTurn>();
+        turn->metadata = {"turn", "chat", "pair", ""};
+        turn->max_state_bytes = capacity * lead_engine.state_row_bytes();
+        const auto run = [&](std::uint32_t rows, std::uint32_t suffix, std::uint64_t restored) {
+            sv::CohortRequest r;
+            r.id = results.size() + 1U;
+            r.prompt.assign(rows, 5U);
+            std::fill(r.prompt.begin() + 2048, r.prompt.end(), suffix);
+            r.max_tokens = 4;
+            r.traits = {0, 0, rows};
+            if (named) r.turn = turn;
+            decoder.submit(r);
+            collect(decoder, results);
+            const auto& result = results.at(r.id - 1U);
+            check(result.error.empty() && result.ids == solo_greedy(r, capacity), "warm prefix changed the cold ids");
+            check(result.restored == restored, "prefix regime at " + std::to_string(rows) + " got " +
+                  std::to_string(result.restored) + " expected " + std::to_string(restored));
+        };
+        run(2049, 1, 0);
+        run(5000, 1, 0);      // same prefix, now INT4
+        run(8193, 2, 2048);   // follower sees 2049 tokens, both prompts were INT4
+        run(8193, 2, 8192);   // preserve one anchor
+        run(4095, 2, 0);      // cross back to the short-prompt regime
+        run(4096, 2, 0);      // first row count in the long regime
+        run(4097, 2, 4096);
+        run(4096, 2, 3072);   // one anchor, aligned down to the previous 1024-row boundary
+        check(home.stats().hits == 4 && !home.stats().capture_failed, "four certified warm hits");
+        lead.close();
+    } catch (const std::exception& e) {
+        check(false, std::string("paired prefix run threw: ") + e.what());
+        pipe.abort();
+    }
+    follower.join();
+    check(follower_error.empty() && !lead_engine.mismatch && !peer.mismatch && lead_engine.trace == peer.trace,
+          "prefix decisions agree on both ranks " + follower_error);
+    check(lead_engine.imports == peer.imports && lead_engine.imports.size() == (named ? 4U : 0U),
+          "rank-local prefix payloads agree");
+}
+
 // A context that yields to a resident prefix (bind_slot word 1): the prompt restores its reuse-aligned prefix and decodes
 // without the context; a context that does not yield restores nothing and is opened by the cold prefill.
 void yielding_context() {
@@ -1232,6 +1495,8 @@ void yielding_context() {
     (void)decoder.prefill_slot_first(0U, first, true);
     decoder.capture_slot(0U, first);
     decoder.release_slot(0U);
+    check(!decoder.resident_prefix_rows(0, next, context) && decoder.resident_prefix_rows(0, next, yielding) == 8U &&
+          decoder.resident_prefix_rows(0, next, plain) == 8U && !decoder.frontier(0), "pure drafter eligibility");
     decoder.bind_slot(0U, 2U, context);
     check(decoder.restore_slot(0U, next) == 0U, "decoder: a context that does not yield restores no prefix");
     (void)decoder.prefill_slot_first(0U, next, true);
@@ -1270,12 +1535,18 @@ int main() {
     decoder_contract();
     yielding_context();
     pair_grouped();
-    pair_prefix_reuse();
+    pair_prefix_reuse(false);
+    pair_prefix_reuse(true);
+    sampled_tap_lifetime();
+    grouped_state_provenance();
+    paired_prefix_regimes(false);
+    paired_prefix_regimes(true);
     admission_hooks();
     session_pair();
     pair_greedy();
     pair_sampled();
     pair_sampled_drafts();
+    pair_non_greedy_taps();
     pair_drafts();
     pair_slot_owner_drafts();
     wide_pair_drafts();

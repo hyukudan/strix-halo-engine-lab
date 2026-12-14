@@ -38,6 +38,10 @@ int main() {
         {12U, 7U, 2560U, 640U, 16U, 10U, true, false, 128U},
         {h32, h32, 1056U, 160U, 12U, 3U, false},
         {20U, 20U, 2048U, 512U, 16U, 8U, false},  // plain IQ4_NL whole chunks (register codebook leaves)
+        // Expanded verify, cohort and the large-cohort segmented down path.
+        {12U, 7U, 2048U, 512U, 32U, 12U, true, false, 8U},
+        {12U, 12U, 2048U, 512U, 32U, 12U, true, false, 48U},
+        {8U, 8U, 2048U, 512U, 32U, 16U, true, false, 128U},
     };
     int failures = 0;
     std::uint64_t seed = 0x5741564552535052ULL;

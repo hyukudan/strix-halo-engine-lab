@@ -3,9 +3,8 @@
 // without a device (tests/hy4_serve_tests.cpp).
 //
 // The --tp2 Lane lives for the whole service behind ReplicatedCohort, so nothing a request binds may outlive it.
-// CohortDecoder binds a sampler at admission, before the prompt, and only for a sampled request
-// (CohortBackend::bind_sampler); a greedy request binds nothing. The prompt therefore takes the binding, and release()
-// drops one that was never taken: a greedy request that follows a sampled one picks its first id by the first-max rule.
+// The deciding rank can have a sampler or a host selector reading the prompt's final scores. A plain greedy request
+// binds neither. The prompt takes its binding once and release() drops one that was never taken.
 // Rank 1 (the ReplicatedCohort follower) is never bound, so its anchor is always the first maximum and no collective
 // may depend on the anchor: the TP pricing steps run once at start-up (Lane::price_collective).
 
@@ -16,19 +15,33 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace strix::hy4::serve {
 
 class LaneRequest {
 public:
-    void bind_sampler(std::shared_ptr<TokenSampler> sampler) noexcept { sampler_ = std::move(sampler); }
-    // The sampler bound for this prompt (empty for a greedy request); the binding ends here.
-    [[nodiscard]] std::shared_ptr<TokenSampler> take_prompt_sampler() noexcept { return std::exchange(sampler_, nullptr); }
-    void release() noexcept { sampler_.reset(); }
-    [[nodiscard]] bool bound() const noexcept { return sampler_ != nullptr; }
+    struct Selection {
+        std::shared_ptr<TokenSampler> sampler;
+        bool reads_scores = false;
+        // A host transform chooses the first id after prefill. Never seed a draft
+        // chain with the untransformed first maximum for this request.
+        [[nodiscard]] bool target_only() const noexcept { return reads_scores; }
+    };
+    void bind_sampler(std::shared_ptr<TokenSampler> sampler) noexcept { pending_.sampler = std::move(sampler); }
+    void bind_score_selection() noexcept { pending_.reads_scores = true; }
+    [[nodiscard]] Selection take_prompt() noexcept { return std::exchange(pending_, {}); }
+    void remember(const Selection& selection, std::span<const float> scores) {
+        if (selection.sampler || selection.reads_scores) logits_.assign(scores.begin(), scores.end());
+        else logits_.clear();
+    }
+    [[nodiscard]] std::span<const float> prompt_logits() const noexcept { return logits_; }
+    void release() noexcept { pending_ = {}; logits_.clear(); }
+    [[nodiscard]] bool bound() const noexcept { return pending_.sampler || pending_.reads_scores; }
 
 private:
-    std::shared_ptr<TokenSampler> sampler_;
+    Selection pending_;
+    std::vector<float> logits_;
 };
 
 // The first id after a prompt of `prompt_tokens` ids: the sampler's draw at that position, else the first maximum.

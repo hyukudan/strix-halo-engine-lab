@@ -10,8 +10,31 @@ import contextlib
 import shutil
 import time
 
+
+@contextlib.contextmanager
+def session_scratch(prefix):
+    scratch = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield scratch
+    except BaseException:
+        print(f"Retained failed session fixture: {scratch}")
+        raise
+    else:
+        # All child processes and external handles are closed before teardown.
+        # Windows can briefly retain a pending directory deletion after exit.
+        for attempt in range(5):
+            try:
+                shutil.rmtree(scratch)
+                break
+            except OSError as error:
+                if os.name != "nt" or error.winerror not in (32, 145) or attempt == 4:
+                    raise
+                print(f"Retry Windows session-fixture teardown: {error.winerror}")
+                time.sleep(0.05)
+
+
 exe = str(pathlib.Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix="ds41-compat-") as tmp:
+with session_scratch("ds41-compat-") as tmp:
     root = pathlib.Path(tmp)
     model = root / "model.bin"
     model.write_bytes(b"immutable numerical model" * 4096)
@@ -48,7 +71,7 @@ print("PASS explicit hash-cache directory: two ranks, two fresh runs, mutable ou
 
 # Independent server pairs contend on one set of rank-local disk directories.
 # Holding rank 0's OS lock must block publication in another process.
-with tempfile.TemporaryDirectory(prefix="ds41-disk-lock-") as tmp:
+with session_scratch("ds41-disk-lock-") as tmp:
     root = pathlib.Path(tmp)
     (root / "rank0").mkdir()
     (root / "rank1").mkdir()
@@ -75,37 +98,16 @@ print("PASS interprocess lock, concurrent quota/publication/replacement/delete")
 
 # Fresh processes exercise the actual durable Sessions path (plain and DSpark),
 # with entry-recorded byte hashes checked by the executable in each process.
-with tempfile.TemporaryDirectory(prefix="ds41-process-restart-") as tmp:
+with session_scratch("ds41-process-restart-") as tmp:
     subprocess.run([exe, "--codec-write", tmp], check=True, timeout=30)
     subprocess.run([exe, "--codec-read", tmp], check=True, timeout=30)
 print("PASS production Sessions write/read across fresh processes, both-rank payload/group bytes")
-
-@contextlib.contextmanager
-def lock_scratch():
-    scratch = tempfile.mkdtemp(prefix="ds41-ordered-lock-")
-    try:
-        yield scratch
-    except BaseException:
-        print(f"Retained failed lock fixture: {scratch}")
-        raise
-    else:
-        # All child processes and external handles are closed before teardown.
-        # Windows can briefly retain a pending directory deletion after exit.
-        for attempt in range(5):
-            try:
-                shutil.rmtree(scratch)
-                break
-            except OSError as error:
-                if os.name != "nt" or error.winerror not in (32, 145) or attempt == 4:
-                    raise
-                print(f"Retry Windows lock-fixture teardown: {error.winerror}")
-                time.sleep(0.05)
 
 # Both ranks keep independent persistent lock inodes, even when their payload
 # directories coincide. Exercise each old lock name as an external lock holder.
 for shared in (False, True):
     for blocked_rank in range(2):
-        with lock_scratch() as tmp:
+        with session_scratch("ds41-ordered-lock-") as tmp:
             root = pathlib.Path(tmp)
             paths = [root / ("shared" if shared else f"rank{r}") for r in range(2)]
             for path in paths:

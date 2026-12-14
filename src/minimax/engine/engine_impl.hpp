@@ -52,9 +52,6 @@
 #include "minimax/moe/mmx_prefill.hpp"
 #include "minimax/moe/mmx_moe_traits.hpp"
 #include "moe_core/exl3_rot_source.hpp"
-#include "strix/lowprec/a4_policy.hpp"
-#include "strix/model_data/minimax_m3_1_flash.hpp"
-#include "strix/moe/expert_gemm_override.hpp"
 #include "moe_core/grouped_policy.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -935,15 +932,11 @@ struct Engine::Impl {
     // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST / TURBO, default off): the routed and shared experts of the layers the model's
     // [moe.a4_policy] keeps at A4 run on the shared rotated W4A4 body over the stored EXL3 (moe_core/exl3_rot_source.hpp).
     // Resident step tables per layer (built on first use), one codes scratch + buffers (created on first use).
-    bool w4a4 = false;
-    static constexpr auto kW4a4Policy = STRIX_A4_POLICY(::strix::model_data::minimax_m3_1_flash::moe);
+    fast_i4::RotatedW4a4 w4a4;
+    static constexpr auto kW4a4Policy = fast_i4::RotatedW4a4::policy;
     static_assert(kW4a4Policy.gate_up.rotation == 128 && kW4a4Policy.gate_up.group == 32 && kW4a4Policy.down.rotation == 128 &&
                       kW4a4Policy.down.group == 32 && kW4a4Policy.gate_up.weight == kW4a4Policy.down.weight,
                   "the rotated W4A4 body is rotation 128, group 32, one weight rule");
-    static constexpr bool w4a4_layer(unsigned L) {
-        return kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
-               kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
-    }
     static constexpr strix::core::iu4a4_rot::WeightRule w4a4_weight_rule() {
         return strix::moe_core::grouped_iu4a4_csr::weight_rule(kW4a4Policy.gate_up.weight);
     }
@@ -962,6 +955,29 @@ struct Engine::Impl {
             pass.release();
         }
     } w4a4_state;
+    std::uint64_t w4a4_encodes = 0, w4a4_reuses = 0;  // routed passes that encoded / reused the layer's codes
+    void w4a4_report() const {  // with the prefill timeline (STRIX_MM_PF_TIMELINE): the encode / reuse split since load
+        if (w4a4.enabled)
+            std::printf("pftimeline rank %u: w4a4 layer codes encoded %llu, reused %llu (passes since load)\n", opt.rank,
+                        static_cast<unsigned long long>(w4a4_encodes), static_cast<unsigned long long>(w4a4_reuses));
+    }
+    // The resident step table of layer L of one bank (routed or shared): built by setup_w4a4 at load; a layer missing
+    // there (none in production) is built here, synchronously, as before.
+    const strix::moe_core::exl3_rot::Layer& w4a4_layer(std::map<unsigned, strix::moe_core::exl3_rot::Layer>& cached, unsigned L,
+                                                       const mmoe::ExpertSlices* slices, unsigned experts_n) {
+        auto it = cached.find(L);
+        if (it == cached.end()) {
+            strix::moe_core::exl3_rot::Layer l;
+            hip_ok(strix::moe_core::exl3_rot::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr),
+                   "w4a4 layer steps");
+            it = cached.emplace(L, l).first;
+        }
+        return it->second;
+    }
+    // STRIX_MOE_EXPERT_GEMM=w4a4: every A4 layer's step tables and the pass buffers at load (the step search is a
+    // synchronous device search per layer; the first prompt no longer pays it inside its prefill).
+    void setup_w4a4();
+    void setup_w4a4_cache(unsigned candidates);  // STRIX_MM_W4A4_CACHE_LAYERS: resident layer codes (opt-in)
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;
@@ -1012,6 +1028,7 @@ struct Engine::Impl {
     // Shared route receipt (strix/route_receipt.hpp): why a MoE layer's prefill runs IU4 or keeps the EXL3 operator.
     strix::route::Reason route_i4_reason(unsigned L, bool i4) const {
         using R = strix::route::Reason;
+        if (w4a4.enabled) return w4a4.layer(L) ? R::selected : R::layer_mask;
         return i4 ? R::selected : !model_fast_i4 || !mmoe::prefill_iu4() ? R::disabled : !task.i4.on ? R::short_call :
                !i4_jit_layer(L) ? R::layer_mask : R::no_match;
     }
@@ -1288,7 +1305,7 @@ struct Engine::Impl {
     // Chunks per group-wide MoE call for layer L of a unit of m chunks (1 = one stage_ffn per chunk). The conditions are
     // those of stage_ffn_impl's device-plan branch for an EXL3 layer; identical on both ranks.
     std::size_t pf_moe_width(unsigned L, bool i4_layer, std::size_t m) const {
-        if (pf_gws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats || profiling ||
+        if (pf_gws == nullptr || i4_layer || w4a4.layer(L) || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats || profiling ||
             !mmoe::prefill_moe_device_plan(opt.max_rows))
             return 1;
         return std::min<std::size_t>(pf_moe_cap, strix::pair::prefill_group::moe_width(pf_moe_group, static_cast<unsigned>(m)));
@@ -1296,7 +1313,7 @@ struct Engine::Impl {
     // Members per group-wide MoE call of a multi-slot unit: all of them when their summed rows fit the multi-slot
     // workspace (the eligibility of pf_moe_width otherwise), else one call per member.
     std::size_t pf_slots_moe_width(unsigned L, bool i4_layer, std::span<const std::size_t> rows) const {
-        if (pf_sws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
+        if (pf_sws == nullptr || i4_layer || w4a4.layer(L) || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
             profiling || !mmoe::prefill_moe_device_plan(opt.max_rows) || grp_route.size() + 1U < rows.size())
             return 1;
         std::size_t total = 0;
@@ -1520,20 +1537,16 @@ struct Engine::Impl {
 
     // Prompt-state hand-off blob (engine.hpp export_rows / import_rows): per layer K, V, index key rows.
     void state_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, std::uint8_t* host, bool to_host, unsigned l0 = 0,
-                    unsigned l1 = kLayers) {
+                    unsigned l1 = kLayers, std::uint64_t captured = 0) {
         no_task("state rows");
         if (slot >= opt.slots || pos0 > opt.capacity || n > opt.capacity - pos0 || l1 > kLayers) throw std::invalid_argument("state rows: bad slot / range");
         const hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
-        for (unsigned L = l0; L < l1; ++L) {
-            auto* bytes_host = host + static_cast<std::size_t>(L - l0) * n * kv::layer_row_bytes;
-            for (unsigned plane = 0; plane < cache.size(); ++plane) {
-                auto* dev = cache_rows(plane, slot, L, pos0);
-                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], pos0, pos0 + n);
-                if (to_host) hip_ok(hipMemcpy(bytes_host, dev, bytes, kind), "export rows");
-                else hip_ok(hipMemcpy(dev, bytes_host, bytes, kind), "import rows");
-                bytes_host += bytes;
-            }
-        }
+        pair::state::for_each_dense_plane(kv::pieces, l0, l1, captured ? captured : n, n,
+            [&](unsigned layer, unsigned plane, std::size_t offset, std::size_t bytes) {
+                auto* dev = cache_rows(plane, slot, layer, pos0);
+                if (to_host) hip_ok(hipMemcpy(host + offset, dev, bytes, kind), "export rows");
+                else hip_ok(hipMemcpy(dev, host + offset, bytes, kind), "import rows");
+            });
     }
 
     void set_taps(bool on) {

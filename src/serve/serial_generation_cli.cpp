@@ -14,6 +14,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/media.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/spec/selector/block_setup.hpp"
@@ -61,9 +62,10 @@
 namespace strix::serve {
 namespace {
 
-constexpr auto speculation_modes = "off|auto|verify|lookup";
+constexpr auto speculation_modes = "off|auto|verify|lookup|dual-sam|dual-sam-hybrid";
 
-std::string_view speculation_name(CliSpeculation mode) {
+std::string_view speculation_name(CliSpeculation mode, spec::SamMode sam = spec::SamMode::off) {
+    if (sam == spec::SamMode::standalone || sam == spec::SamMode::hybrid) return spec::sam_mode_name(sam);
     switch (mode) {
         case CliSpeculation::off: return "off";
         case CliSpeculation::automatic: return "auto";
@@ -438,11 +440,16 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
+            options.dual_sam.mode = spec::SamMode::off;
             if (mode == "off") options.speculation = CliSpeculation::off;
-            else if (mode == "auto") options.speculation = CliSpeculation::automatic;
-            else if (mode == "verify") options.speculation = CliSpeculation::verify;
+            else if (mode == "auto") {
+                options.speculation = CliSpeculation::automatic;
+                options.dual_sam.mode = spec::SamMode::inherit;
+            } else if (mode == "verify") options.speculation = CliSpeculation::verify;
             else if (mode == "lookup") options.speculation = CliSpeculation::lookup;
-            else throw std::invalid_argument("--speculation must be off, auto, verify or lookup");
+            else if (mode == "dual-sam") options.dual_sam.mode = spec::SamMode::standalone;
+            else if (mode == "dual-sam-hybrid") options.dual_sam.mode = spec::SamMode::hybrid;
+            else throw std::invalid_argument(std::string("--speculation expects ") + speculation_modes);
         }
         else if (sampling.read(argument, value)) {
             options.sampling_requested = true;
@@ -468,6 +475,14 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     if (family.supports_speculation && (no_mtp || session::speculation_environment_requested_off())) {
         options.speculation = CliSpeculation::off;
         options.speculation_requested = true;
+        options.dual_sam.mode = spec::SamMode::off;
+    } else if (family.supports_speculation) {
+        options.dual_sam.mode = spec::resolve_sam_mode(options.dual_sam.mode);
+        if (options.dual_sam.enabled()) {
+            options.speculation_requested = true;
+            options.speculation = options.dual_sam.mode == spec::SamMode::standalone
+                ? CliSpeculation::lookup : CliSpeculation::automatic;
+        }
     }
     const unsigned inputs = static_cast<unsigned>(!options.prompt.empty()) +
         static_cast<unsigned>(options.text != nullptr) + static_cast<unsigned>(options.messages != nullptr) +
@@ -481,7 +496,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     options.sampling = sampling.policy();
     if ((options.speculation == CliSpeculation::verify || options.speculation == CliSpeculation::lookup) &&
         token_sampling_enabled(options.sampling) && !family.sampled_speculation)
-        throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation)) +
+        throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation, options.dual_sam.mode)) +
                                     " requires greedy decoding");
     options.scl = quality::scl::resolve(scl_text, family.scl_defaults);
     options.qgate = resolve_qgate_options(qgate);
@@ -567,7 +582,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const bool greedy = !token_sampling_enabled(options.sampling);
     const bool rows_decidable = greedy || family.sampled_speculation;
     const auto verify_rows = options.speculation != CliSpeculation::off && rows_decidable && options.generate > 1U
-        ? options.generate - 1U : 0U;
+        ? sam_verify_limit(options.generate - 1U, options.dual_sam)
+        : 0U;
     const auto load_start = Clock::now();
     const auto chunk = std::min(options.prefill_chunk, prompt_size);
     const auto fallback = std::min(family.prefill_chunk_fallback, prompt_size);
@@ -631,8 +647,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     // identity as the serial path below), so the ids equal serial sampled decode.
     const auto row_rule = greedy ? spec::RowRule{} : spec::RowRule(options.sampling, sampler_options.request_identity);
     auto* sample = sampler ? &*sampler : nullptr;
-    const bool resident_speculation = options.speculation == CliSpeculation::automatic && max_rows > 1U &&
-        decoder->admits_resident_speculation(sample);
+    const bool resident_speculation = options.speculation == CliSpeculation::automatic && !options.dual_sam.enabled() &&
+        max_rows > 1U && decoder->admits_resident_speculation(sample);
     if (resident_speculation) verify = nullptr;
     if (verify_rows > 1U && !resident_speculation) {
         const exec::DecodeCapabilities offered{.verifier = verify != nullptr, .sampling = true,
@@ -646,7 +662,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     }
     std::optional<spec::BlockDrafter> drafter;
     // Opened (file read) before the decode clock; stored after it.
-    auto cost_table = verify ? open_verify_cost_table(family, checkpoint, *decoder, options.speculation, !greedy,
+    auto cost_table = verify && !options.dual_sam.enabled()
+                             ? open_verify_cost_table(family, checkpoint, *decoder, options.speculation, !greedy,
                                                       max_rows, prompt_size)
                              : std::nullopt;
     // An untimed bucket seeds the curve shape from the nearest timed bucket of the same key (read only).
@@ -695,6 +712,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         spec::BlockSetup setup;
         setup.max_rows = max_rows;
         setup.probe_loss = family.speculation_probe_loss;
+        setup.dual_sam = options.dual_sam;
         if (options.speculation != CliSpeculation::verify)
             setup.tune = [&](spec::BlockConfig& config) {
                 decoder->tune_speculation(config);
@@ -707,7 +725,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         if (arms.size() < 2U) arms.clear();
         spec::ChainDrafter* arm_chain = nullptr;
         setup.chain = [&](spec::BlockConfig& config) -> spec::ChainDrafter* {
-            config.force_lookup = options.speculation == CliSpeculation::lookup;
+            config.force_lookup = options.speculation == CliSpeculation::lookup && !options.dual_sam.enabled();
             if (!arms.empty()) return arm_chain;
             return options.speculation == CliSpeculation::automatic ? decoder->chain_drafter(next, prompt_size) : nullptr;
         };
@@ -808,7 +826,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
             verify_emitted += own.verify_emitted;
         }
         // tokens_per_verify: ids emitted per pass that verified at least one draft (accepted drafts + the target's id).
-        out << "speculation mode " << speculation_name(options.speculation)
+        out << "speculation mode " << speculation_name(options.speculation, options.dual_sam.mode)
             << " acceptance " << accepted << '/' << drafted << " draft_passes " << draft_passes
             << " mean_accepted_length "
             << (draft_passes ? static_cast<double>(accepted) / static_cast<double>(draft_passes) : 0.0)

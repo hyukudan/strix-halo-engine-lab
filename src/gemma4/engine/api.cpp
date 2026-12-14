@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "native_memory.hpp"
 #include "session_engine.hpp"
@@ -28,9 +29,7 @@ const Json& get(const Json& j, const char* name) {
     const auto* p = j.find(name); return p ? *p : empty;
 }
 std::uint64_t integer(const Json& j, const char* field, std::uint64_t maximum = UINT32_MAX) {
-    const auto n = j.as_int();
-    if (n < 0 || std::uint64_t(n) > maximum) throw std::invalid_argument(std::string("invalid ")+field);
-    return std::uint64_t(n);
+    return strix::serve::unsigned_integer(j,field,maximum);
 }
 std::size_t env_count(const char* name, std::size_t fallback, std::size_t maximum) {
     return std::min(strix::env_number<std::size_t>(name, fallback), maximum);
@@ -50,12 +49,11 @@ ServePrefixPolicy serve_prefix_policy() {
     return policy;
 }
 std::size_t cohort_serve_slots(std::size_t requested) {
-    if (!serve_batched()) return 1;
-    // The default width stays one native frame (memory: one KV stream per slot); a deployment or STRIX_G4_SERVE_SLOTS
-    // may ask for every lane of the cohort decoder's pass.
-    const std::size_t maximum = Gemma4CohortDecoder::kPassRows;
-    return std::clamp<std::size_t>(
-        requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
+    constexpr std::size_t maximum = Gemma4CohortDecoder::kPassRows;
+    if (requested > maximum) throw std::invalid_argument("cohort --slots exceeds the decode pass capacity");
+    const auto width = requested ? requested :
+        strix::env_number<std::size_t>("STRIX_G4_SERVE_SLOTS", kDecodePassRows, 1U, maximum);
+    return serve_batched() ? width : 1U;
 }
 std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts) {
     // Packed serving and input continuation are limited to one physical pass.
@@ -113,15 +111,22 @@ ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Requ
     for (const auto* name : {"max_tokens","max_completion_tokens"}) if (j.find(name)) r.generation.max_tokens = integer(get(j,name),name);
     if (!r.generation.max_tokens) throw std::invalid_argument("max_tokens must be positive");
     const auto supplied = [&](const char* key) { return !get(j,key).is_null(); };
-    if (supplied("top_p")) r.generation.sampling.top_p = float(get(j,"top_p").as_double());
-    if (supplied("min_p")) r.generation.sampling.min_p = float(get(j,"min_p").as_double());
-    if (supplied("top_k")) r.generation.sampling.top_k = std::uint32_t(integer(get(j,"top_k"),"top_k"));
-    if (supplied("seed")) r.generation.sampling.seed = integer(get(j,"seed"),"seed",UINT64_MAX);
-    if (supplied("temperature")) r.generation.sampling.temperature = float(get(j,"temperature").as_double());
-    else if (defaults.sampling.temperature == 0.0F && !defaults.sampling.explicit_temperature)
-        r.generation.sampling.temperature = omitted_token_sampling_temperature(
-            r.generation.sampling.top_k,r.generation.sampling.top_p,r.generation.sampling.min_p);
-    r.generation.sampling.validate();
+    auto& sampling = r.generation.sampling;
+    strix::serve::SamplingParameters values;
+    values.top_p = supplied("top_p") ? get(j,"top_p").as_double() : sampling.top_p;
+    values.min_p = supplied("min_p") ? get(j,"min_p").as_double() : sampling.min_p;
+    values.top_k = supplied("top_k") ? std::uint32_t(integer(get(j,"top_k"),"top_k")) : sampling.top_k;
+    values.seed = supplied("seed") ? integer(get(j,"seed"),"seed",UINT64_MAX) : sampling.seed;
+    values.temperature = supplied("temperature") ? get(j,"temperature").as_double() : sampling.temperature;
+    const auto narrowed = sampling_from_request(values,sampling.draws);
+    const bool infer = !supplied("temperature") &&
+        !strix::serve::serial_temperature_override(sampling.policy(),sampling.explicit_temperature);
+    sampling.top_k = narrowed.top_k; sampling.top_p = narrowed.top_p;
+    sampling.min_p = narrowed.min_p; sampling.seed = narrowed.seed;
+    sampling.temperature = infer ? omitted_token_sampling_temperature(sampling.top_k,sampling.top_p,sampling.min_p)
+                                 : narrowed.temperature;
+    sampling.explicit_temperature |= supplied("temperature");
+    sampling.validate();
     if (j.find("thinking_budget")) r.thinking_budget = std::uint32_t(integer(get(j,"thinking_budget"),"thinking_budget"));
     if (r.thinking_budget && (!r.input.enable_thinking || r.thinking_budget >= r.generation.max_tokens))
         throw std::invalid_argument("thinking_budget requires thinking and must be below max_tokens");
@@ -293,7 +298,7 @@ struct Api::Impl {
             if(!known_string("model_hash") || !known_string("rope_hash") || !known_string("identity") ||
                 !known_string("backend") ||
                 (identity.find("backend")->as_string()!="host-reference" && !backend.native_turn_work_bound()) ||
-                identity.find("identity")->as_string()!=arithmetic_id) h.identity={};
+                !backend.exact_prompt_state(identity)) h.identity={};
             else h.identity.state_format="gemma4-complete-turn-state-v1";
             h.turn_cache=[this,bound=backend.identity().dump()](const SessionView& v)->std::optional<SessionTurnCache>{
                 const auto t=task(v.job);
@@ -319,6 +324,7 @@ struct Api::Impl {
         h.initial_allowance=[](const GenerationJob& j){return std::uint32_t(task(j)->phase.max_tokens);};
         h.opened=[this](const SessionView& v){auto t=task(v.job);t->handle=v.state;t->admitted=steps;
             t->steps=t->width_sum=t->width_max=t->shared_prefill=0;t->prompt_kept=false;
+            t->phase.retain_prompt_prefix=prefix_cache && !turns && v.job.cache_retention!=CacheRetention::no_store;
             session_engine->prepare(v.state,t->phase);};
         h.ready=[this](const SessionView& v){session_engine->start(v.state);};
         h.initial_cursor=[this](const SessionView& v){return session_engine->initial_cursor(v.state);};
@@ -337,8 +343,8 @@ struct Api::Impl {
             const auto& r=session_engine->result(v.state);const bool same=session_engine->matches_decode();
             if(boundary==SessionCheckpoint::progress){const auto chunk=session_engine->chunk_rows();
                 if(t->prompt_kept || r.status==Status::failed || r.frontier<=r.cached_tokens ||
-                    !(same?r.frontier+1>=v.job.prompt.size():chunk && r.prefill_frontier==r.frontier && r.frontier%chunk==0 &&
-                        v.job.prompt.size()-1-r.frontier<chunk))return false;
+                    !(same?r.frontier+1>=v.job.prompt.size():r.prefill_frontier==r.frontier &&
+                        session::prompt_windows::last_aligned_checkpoint(r.frontier,v.job.prompt.size(),chunk)))return false;
                 t->prompt_kept=true;
             } else if(!same || (r.status!=Status::stopped && r.status!=Status::length))return false;
             return session_engine->cache_candidate(v.state);
@@ -399,7 +405,8 @@ struct Api::Impl {
             policy=turn_config.policy;
             // Invalid bounded configuration safely declines the turn route.
             // Do not fall back to the old environment-controlled prompt cache.
-            if(policy.max_entries==UINT64_MAX || !turn_config.request || !turn_headroom()) policy.enabled=false;
+            if(!policy.max_entries || policy.max_entries==UINT64_MAX || !policy.max_bytes || policy.max_bytes==UINT64_MAX ||
+               !turn_config.request || !turn_headroom()) policy.enabled=false;
         }
         session_runtime=std::make_unique<strix::serve::SessionRuntime>(queue,*session_engine,session_engine->store(),policy,hooks());
 
@@ -411,24 +418,27 @@ struct Api::Impl {
         using namespace strix::serve;
         ApiConfig c;
         if (packed) packed->configure_api(c);
-        // The serial session runtime runs one request at a time; the status capacity says so (a replica router
-        // treats a worker without slots as unhealthy). Metadata only: no slot response headers.
-        else c.status_slots = 1U;
+        else c.status_slots = static_cast<std::uint32_t>(slots);
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
-        c.float_sampling_parameters=true;
-        c.infer_filter_temperature = true;
-        if (defaults.sampling.temperature != 0.0F || defaults.sampling.explicit_temperature)
-            c.default_temperature=defaults.sampling.temperature;
-        c.default_top_p=defaults.sampling.top_p;
-        c.default_top_k=defaults.sampling.top_k;c.default_min_p=defaults.sampling.min_p;c.default_seed=defaults.sampling.seed;
+        configure_serial_sampling(c,defaults.sampling.policy(),defaults.sampling.explicit_temperature);
+        c.minimum_prompt_tokens=packed ? 2U : 1U;
+        // The family handler rejects active transforms, even on a packed backend with readable logits.
+        c.engine_logit_transforms=false;
+        c.engine_sampled_transforms=false;
         c.request_timings=true;c.strict_context_limit=true;c.strict_request_json=true;c.compact_chat_envelope=true;c.chat_id_prefix="chatcmpl-g4-";
         c.sse_keepalive_seconds=0;c.sse_progress_seconds=0;
         c.capabilities_extra=[this, cohort = std::move(c.capabilities_extra)](Json& out) {
             if (cohort) cohort(out);
             out.set("identity",*effective_config(backend,defaults,bool(drafts)).find("decode_identity"));
-            out.set("dflash",effective_config(backend,defaults,bool(drafts)));
+            auto resolved=effective_config(backend,defaults,bool(drafts),slots);
+            auto stops=Json::array();
+            for(auto id:adapter.stop_ids()) stops.push(std::uint64_t(id));
+            resolved.set("stop_ids",stops);
+            out.set("dflash",resolved);
+            out.set("serve_route",packed ? "packed" : "coordinator");
+            out.set("decode_slots",std::uint64_t(slots));
             out.set("features",backend.identity().find("feature_identity")?*backend.identity().find("feature_identity"):Json());
             const auto caps = runtime().capabilities();
             out.set("session_sampling",Json(Json::Object{{"temperature",caps.temperature},{"top_p",caps.top_p},
@@ -455,14 +465,6 @@ struct Api::Impl {
                 if(!known && strict_fields)throw RequestFieldError(key,"unsupported field: "+key);
                 if(!known)warn_ignored_field(key);
             }
-            if (const auto* v=body.find("temperature"); v && v->is_number()) {
-                const auto value=finite_number(*v,"temperature",0,100,false,false);
-                if (value>0 && float(value)==0) throw RequestFieldError("temperature","temperature is too small to sample with");
-            }
-            if (const auto* v=body.find("top_p"); v && v->is_number() && float(finite_number(*v,"top_p",0,1,true,false))==0)
-                throw RequestFieldError("top_p","top_p is too small to sample with");
-            if (const auto* v=body.find("min_p"); v && v->is_number() && float(finite_number(*v,"min_p",0,1,false,true))==1)
-                throw RequestFieldError("min_p","min_p is too close to 1 to sample with");
             if(body.find("max_tokens") && body.find("max_completion_tokens"))
                 throw RequestFieldError("max_tokens","choose one max token field");
             for(const auto* name:{"max_tokens","max_completion_tokens","max_output_tokens","n"})if(const auto* v=body.find(name)) {
@@ -508,7 +510,7 @@ struct Api::Impl {
                     if(value!="on" && value!="off" && value!="auto")throw RequestFieldError("dflash","dflash must be on/off/auto");
                     t->request.generation.dflash=value=="on"?DraftMode::on:value=="off"?DraftMode::off:DraftMode::automatic;
                 }
-                prepared.emplace();prepared->ids=job.prompt;prepared->stop_ids={adapter.tokenizer().find("<eos>"),adapter.tokenizer().find("<turn|>")};
+                prepared.emplace();prepared->ids=job.prompt;prepared->stop_ids=adapter.stop_ids();
             } else {
                 prepared=std::move(t->prepared);
             }
@@ -516,9 +518,9 @@ struct Api::Impl {
             t->request.generation.sampling=sampling_from_request(job.sampling,defaults.sampling.draws);
             t->request.generation.sampling.validate();
             if (packed_slots && t->request.generation.dflash == DraftMode::on)
-                throw RequestFieldError("dflash", "drafts are unavailable in the CUDA cohort");
-            if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment())
-                throw RequestFieldError("dflash","DFlash on requires a drafter");
+                throw RequestFieldError("dflash", "dflash on is unavailable in the CUDA cohort");
+            if(t->request.generation.dflash==DraftMode::on && (!drafts || !dflash::enabled_from_environment()))
+                throw RequestFieldError("dflash","DFlash on requires a drafter. Set dflash to off or auto.");
             t->client_gone=turns?job.client_gone:Cancelled{}; // preserve the opt-in cache probe boundary
             if(turns && chat_context && turn_config.request) {
                 try {t->turn=turn_config.request(request,t->request);} catch(...) {t->turn.reset();}
@@ -528,8 +530,9 @@ struct Api::Impl {
             // observed; never retain that partial presentation as a full turn.
             if(!chat_context || body.find("stop") || body.find("stop_sequences"))job.cache_retention=CacheRetention::no_store;
             auto output=t->output;
+            output->tool_frames_parsed=true;
             t->chat=std::make_unique<ChatJob>(adapter,t->request,[output](const gemma4::serve::OutputDelta& delta) {
-                output->publish({delta.content,delta.reasoning,delta.tool_calls.size()?gemma4::serve::shared_calls(delta.tool_calls):Json()});return true;
+                output->publish(gemma4::serve::shared_delta(delta));return true;
             },std::move(prepared));
             output->consume_tokens=[this, context=std::weak_ptr<Task>(t)](std::span<const std::uint32_t> ids) {
                 const auto task=context.lock();

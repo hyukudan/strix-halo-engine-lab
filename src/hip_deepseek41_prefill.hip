@@ -8,6 +8,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
+#include "strix/ds41_flash_runs.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -21,6 +22,7 @@
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/deepseek41_prefill_lease.hpp"
+#include "strix/profile/decline.hpp"
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include "core/hip_host_ready.hpp"
@@ -509,6 +511,9 @@ std::uint32_t w4a4_cache_layers() {
     if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "auto") return kW4a4CacheAuto;
     return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_CACHE_LAYERS", 0U, 0U, 64U);
 }
+// STRIX_MOE_EXPERT_GEMM=w4a4: build the step tables of the W4A4 layers at load (default on; =0: each layer's first W4A4
+// pass searches its table, the earlier route). Bitwise either way (Impl::prebuild_w4a4_steps). Read once, at load.
+bool w4a4_steps_at_load() { return strix::envcfg::flag("STRIX_DS41_W4A4_STEPS_AT_LOAD", true, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_moe_window_cap() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_MOE_WINDOW_CAP", 16384U, 1U, 65536U); }
 bool prefill_joint_layer() { return strix::envcfg::flag("STRIX_DS41_PREFILL_JOINT_LAYER", true, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", 1024U, 0U, 65536U); }
@@ -831,6 +836,9 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::uint8_t> prefill_ring;
     // ds41-attn-bf16flash-v1: BF16 mirrors of the ring (per entry, as written) and of the layer's compressed cache
     Dev<std::uint16_t> ring16, kv16;
+    // ds41-attn-bf16flash-v1: the flash calls' partials, chunk_rows x kHeads x (2 + kHeadDim) (one slot per row and head;
+    // a call covers a run of a chunk's windows, ds41_flash_runs.hpp)
+    Dev<float> flash_partial;
     Dev<std::uint64_t> restore_pos;  // absolute positions of an imported D1 window, rebuilt once per suffix
     bool flash_run = false;   // fresh prompt, or an admitted D1 suffix that also mirrors the restored history
     bool flash_attn_at(std::uint32_t layer) const {
@@ -860,6 +868,8 @@ struct DevicePrefill::Impl : LayerTemps {
         };
         make(prefill_capacity, ring16, kv16);
         for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
+        if (flash_partial.p == nullptr)
+            flash_partial = Dev<float>(std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim));
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
     // above (attn / prefill_ring / rows_done / local_rows_done / last_row_local are the solo sequence's), sized for
@@ -897,6 +907,8 @@ struct DevicePrefill::Impl : LayerTemps {
     // in-run snapshots (set_snapshot_points): the points of the next run, those of the last run and their rings
     // (point-major, one ring_capacity ring per layer)
     std::vector<std::uint32_t> snap_next, snap_points;
+    bool capture_next = true;
+    std::size_t captured_points = 0;
     std::vector<Dev<std::uint8_t>> snap_rings;
     // a stream and the scratch of one attention window per lane
     struct Lane {
@@ -1133,9 +1145,10 @@ struct DevicePrefill::Impl : LayerTemps {
         if (!moe || !moe_persist) return {};
         return {moe->chunk_rows(), moe->slot_workspace_bytes(), moe->has_joint()};
     }
-    void release_w4a4() {
+    // keep_steps: a decline not caused by memory keeps the step tables (Routed::release).
+    void release_w4a4(bool keep_steps = false) {
         if (!w4a4_routed) return;
-        w4a4_routed->release(stream);
+        w4a4_routed->release(stream, keep_steps);
         if (moe && moe->slot_workspace_bytes() > ds41::prefill_moe_layout(moe->chunk_rows(), w4a4::kTopK,
                 expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).o_raw)
             moe.reset();  // return an enlarged workspace too, after the stream wait
@@ -1171,7 +1184,7 @@ struct DevicePrefill::Impl : LayerTemps {
                                          ds41::w4a4_cache::Window& window, bool allow_trim = true) {
         namespace cache = ds41::w4a4_cache;
         const auto bits = cache::layer_bits(mask);
-        if (!bits) return "no eligible layers at this row threshold and A8 policy";
+        if (!bits) return cache::kNoLayers;
         if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers);
         w4a4_routed->select(bits, cache::down_a8_bits(mask), stream);
         const auto widest = w4a4_capacity(prompt_rows);
@@ -1183,7 +1196,7 @@ struct DevicePrefill::Impl : LayerTemps {
         std::optional<cache::Memory> mem;
         do {
             mem = w4a4_memory();
-            if (!mem) return "device memory query failed";
+            if (!mem) return cache::kMemoryQuery;
             window = mem->above_floor() ? cache::plan_window(options.moe_chunk_rows, options.chunk_rows, widest,
                 mem->available(), fixed, steps, pending) : cache::Window{};
             if (window.rows == widest && window.tables == steps.selected) break;
@@ -1252,7 +1265,7 @@ struct DevicePrefill::Impl : LayerTemps {
                      static_cast<unsigned long long>(minimum + fixed),
                      static_cast<unsigned long long>(staging), steps.selected, window.tables, window.rows, window.stripe,
                      static_cast<unsigned>(window.keep_tail));
-        if (window.rows == 0U) return "insufficient device/host memory for the minimum W4A4 and MoE window plus reserve";
+        if (window.rows == 0U) return cache::kShortMemory;
         return {};
     }
     [[nodiscard]] unsigned w4a4_cache_fit(const std::vector<std::uint8_t>& mask, ds41::w4a4_cache::Window window) const {
@@ -1311,8 +1324,63 @@ struct DevicePrefill::Impl : LayerTemps {
         ds41::w4a4_cache::Window window;
         std::string why = check_w4a4(mask, rows, window);
         if (why.empty()) why = allocate_w4a4(mask, window, w4a4_cache_fit(mask, window));
-        if (!why.empty()) release_w4a4();
+        if (!why.empty()) release_w4a4(!ds41::w4a4_cache::memory_short(why));
         return why;
+    }
+    // STRIX_DS41_W4A4_STEPS_AT_LOAD (default on): at load, while W4A4 is this process's route (STRIX_MOE_EXPERT_GEMM=w4a4,
+    // FAST MoE, resident experts), search the step tables of every layer a fresh prompt of up to max_positions rows can
+    // run on W4A4 (load_mask: the policy, STRIX_DS41_W4A4_A8_LAYERS and STRIX_DS41_W4A4_MIN_ROWS against each layer's
+    // widest planned rows) with the same kernel and inputs as a layer's first pass (Routed::prebuild): the same bytes, so
+    // the first long prompt reports steps_ms=0. Admitted only when those tables, the codes scratch and the widest MoE window
+    // of a max_positions prompt fit the free memory less the reserve together (check_w4a4), so the tables never take room a
+    // later admission needs; else nothing is built here and the first W4A4 pass of each layer searches it, as before.
+    // Streamed experts (no resident tensors at load) keep the first-pass search. Returns "" or why nothing was built.
+    template <class Tensor>
+    [[nodiscard]] std::string prebuild_w4a4_steps(const Tensor& tensor) {
+        namespace cache = ds41::w4a4_cache;
+        if (::strix::moe_core::expert_gemm::override_from_env() != ::strix::moe_core::expert_gemm::Override::w4a4) return "W4A4 not selected";
+        if (!w4a4_steps_at_load()) return "STRIX_DS41_W4A4_STEPS_AT_LOAD=0";
+        const bool i4 = options.fast_i4 > 0 || (options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on());
+        // two ranks: the D1 vote applies the FAST MoE class per request (decline_reason(true, ...)); world 1: the options
+        const bool fast_moe = distributed() || options.fast_moe;
+        if (const char* why = w4a4::decline_reason(fast_moe, !distributed() && i4, expert_tp)) return why[0] ? why : "W4A4 not selected";
+        if (options.stream_experts) return "streamed experts (the first pass of each layer searches its table)";
+        const auto a8 = w4a4::extra_a8();
+        if (!a8) return w4a4::kBadA8;
+        const auto& c = model.config;
+        for (std::uint32_t l = 0; l < options.layers; ++l)
+            if (const char* why = w4a4::layer_reason(l, static_cast<std::uint32_t>(c.num_experts_per_tok), static_cast<std::uint32_t>(c.n_routed_experts),
+                                                     static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size));
+                why != nullptr && why[0] != 0)
+                return why;
+        // The run's own mask rule (layer_mask) at the widest rows a fresh prompt gives each layer and the run's row
+        // threshold: the decoder layers' cone stays below STRIX_DS41_W4A4_MIN_ROWS, so they hold no table.
+        const auto widest = cache::widest_layer_rows(options.layers, options.max_positions, options.window_rows,
+                                                     [this](std::uint32_t T) { return planned_layer_rows(T); });
+        const auto mask = cache::load_mask(widest, w4a4_min_rows(), *a8);
+        if (cache::layer_bits(mask) == 0U) return cache::kNoLayers;
+        ds41::w4a4_cache::Window window;
+        const std::string why = check_w4a4(mask, options.max_positions, window);
+        // Every selected layer needs its private table in the full-image layout (no shared tail, no expert stripe).
+        if (!why.empty() || window.rows != w4a4_capacity(options.max_positions) ||
+            window.tables != w4a4_routed->steps().selected || window.stripe != 0U || window.keep_tail) {
+            release_w4a4();
+            return why.empty() ? "the step tables and the widest MoE window of a max_positions prompt do not fit together" : why;
+        }
+        // Recheck both counters before each table: the tables leave the window's scratch, MoE and staging room free.
+        const auto later = w4a4_routed->missing_bytes() + pending_shared_bytes() + pending_moe_bytes(window.rows);
+        const auto fits = [&](std::uint64_t bytes) {
+            const auto mem = w4a4_memory();
+            return mem && mem->above_floor() && cache::fits(bytes + later, window.staging, mem->available());
+        };
+        try {
+            w4a4_routed->prebuild(mask, tensor, fits, stream);
+        } catch (const std::runtime_error& e) {
+            clear_allocation_error();
+            release_w4a4();
+            return std::string("allocation failed: ") + e.what();
+        }
+        return {};
     }
     std::unique_ptr<ds41::WeightOverlay> overlay;  // weights_overlay (Q8_0 form)
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
@@ -1322,15 +1390,31 @@ struct DevicePrefill::Impl : LayerTemps {
     }
 };
 
+namespace {
+
+const char* expert_kind_tensor(const std::string& kind) {
+    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
+}
+
+// Sizing, the memory guard and binding must all use the same interpretation
+// of the batch forward's expert slices. Standalone prefill owns its layout.
+bool prefill_expert_tp(const PrefillOptions& options) {
+    const auto* forced = options.world == 2U ? ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP") : nullptr;
+    return ds41::expert_tp::prefill_partition(options.expert_tp, forced ? forced : "", ds41::expert_tp::packed_from_env(),
+                                               options.world, options.rank, options.shared_weights);
+}
+
+weight::ShardLayout prefill_layout(const PrefillOptions& options, std::string_view name, bool tp) {
+    return ds41::expert_tp::shard_layout(name, options.world, options.rank, tp, false);
+}
+
+}  // namespace
+
 DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOptions& requested) : impl_(std::make_unique<Impl>()) {
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
-    // The routed experts follow PrefillOptions::expert_tp (or STRIX_DS41_PREFILL_EXPERT_TP=1), not STRIX_DS41_EXPERT_TP:
-    // off, the expert-parallel identity (with an expert-TP decode, the declared mixed identity ds41-prefill-ep+decode-tp);
-    // on, ds41-expert-tp2-i1152-v1, the decode's bits.
     PrefillOptions options = requested;
-    // (the variable applies to two-rank prefills only: a world-1 prefill holds every expert whole, the expert-parallel form)
-    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP"); v != nullptr && *v != 0 && options.world == 2U) options.expert_tp = v[0] == '1';
+    options.expert_tp = prefill_expert_tp(requested);
     // STRIX_DS41_PREFILL_WINDOW=W: rows per attention call and row-split unit (same bits for any W)
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
         options.window_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
@@ -1376,8 +1460,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         if (options.expert_tp) {
             if (options.world != 2U || options.stream_experts || c.moe_intermediate_size != ds41::expert_tp::inter)
                 throw std::invalid_argument("deepseek41 prefill: expert TP needs two ranks, resident experts and I = 2304");
-            if (ds41::expert_tp::packed_from_env())
-                throw std::invalid_argument("deepseek41 prefill: expert TP reads the dup layout (STRIX_DS41_EXPERT_TP_LAYOUT=dup)");
             m.expert_tp = true;
             m.expert_first = 0;
             m.expert_end = c.n_routed_experts;
@@ -1395,10 +1477,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         std::uint64_t need = 0, shared = 0;
         for (const auto& n : names) {
             std::uint64_t bytes = m.tensors.at(n)->byte_size;
-            if (n.ends_with("_exps.weight")) bytes = bytes / c.n_routed_experts * (m.expert_end - m.expert_first) * (options.stream_experts ? 2U : 1U);
+            const bool exps = n.ends_with("_exps.weight");
+            if (exps && m.expert_tp)
+                bytes = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
+            else if (exps) bytes = bytes / c.n_routed_experts * (m.expert_end - m.expert_first) * (options.stream_experts ? 2U : 1U);
             else if (n == "output.weight") bytes = bytes / c.vocab_size * m.head_slice.count;
             const auto it = options.shared_weights.find(n);
-            if (!options.stream_experts && it != options.shared_weights.end() && it->second.second == bytes) shared += bytes;
+            if (!(options.stream_experts && exps) && it != options.shared_weights.end() &&
+                it->second.borrow(bytes, prefill_layout(options, n, m.expert_tp))) shared += bytes;
             else need += bytes;
         }
         std::uint64_t avail_kb = 0;
@@ -1420,6 +1506,11 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         std::unique_ptr<DirectLoader> overlay_loader;
         if (m.overlay) overlay_loader = std::make_unique<DirectLoader>(m.overlay->path());
         const std::function<void()> loaded = [&] { loader.ready(); if (overlay_loader) overlay_loader->ready(); };
+        const auto borrow = [&](const std::string& name, std::uint64_t bytes) -> const void* {
+            const auto it = options.shared_weights.find(name);
+            return it == options.shared_weights.end() ? nullptr
+                : it->second.borrow(bytes, prefill_layout(options, name, m.expert_tp));
+        };
         for (const auto& n : names) {
             const auto* t = m.tensors.at(n);
             const auto* over = m.overlay ? m.overlay->find(n) : nullptr;
@@ -1429,8 +1520,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             if (m.expert_tp && n.ends_with("_exps.weight")) {  // this rank's K-half parts of every expert
                 const bool down = n.ends_with("ffn_down_exps.weight");
                 const std::uint64_t part = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, down, c.hidden_size);
-                if (const auto it = options.shared_weights.find(n); it != options.shared_weights.end() && it->second.second == part) {
-                    m.weights.emplace(n, Dev<std::uint8_t>::borrow(it->second.first, part));
+                if (const auto* data = borrow(n, part)) {
+                    m.weights.emplace(n, Dev<std::uint8_t>::borrow(data, part));
                     continue;
                 }
                 Dev<std::uint8_t> d(part);
@@ -1458,8 +1549,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                 offset += per * m.head_slice.first;
                 bytes = per * m.head_slice.count;
             }
-            if (const auto it = options.shared_weights.find(n); it != options.shared_weights.end() && it->second.second == bytes) {
-                m.weights.emplace(n, Dev<std::uint8_t>::borrow(it->second.first, bytes));  // the same bytes, read in place
+            if (const auto* data = borrow(n, bytes)) {
+                m.weights.emplace(n, Dev<std::uint8_t>::borrow(data, bytes));
                 continue;
             }
             Dev<std::uint8_t> d(bytes);
@@ -1699,6 +1790,13 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
+    {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
+        const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
+            return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
+        });
+        if (!why.empty() && ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
+            std::fprintf(stderr, "ds41 prefill: W4A4 step tables not built at load (%s); each layer's first W4A4 pass searches it\n", why.c_str());
+    }
     if (options.warmup_rows != 0U) {  // one run of a dummy prompt (first launches, scratch first touch); the next run starts fresh
         const std::uint32_t n = std::min<std::uint32_t>(options.warmup_rows, options.max_rows != 0U ? options.max_rows : options.max_positions);
         std::vector<std::uint32_t> dummy(n);
@@ -1736,6 +1834,8 @@ std::uint64_t DevicePrefill::weight_bytes() const noexcept {
     for (const auto& [name, d] : impl_->weights) n += d.owned ? d.n : 0U;
     return n;
 }
+bool DevicePrefill::expert_tp() const noexcept { return impl_->expert_tp; }
+
 std::uint64_t DevicePrefill::shared_weight_bytes() const noexcept {
     std::uint64_t n = 0;
     for (const auto& [name, d] : impl_->weights) n += d.owned ? 0U : d.n;
@@ -1748,6 +1848,7 @@ std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
     return prefill_row_storage(o, total, split_threshold(o)).saved_bytes(total);
 }
 std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o) {
+    const bool tp = prefill_expert_tp(o);
     const auto model = validate_target(read_file(gguf));
     const auto plan = build_decode_plan(model, 0, o.layers);
     const auto& c = model.config;
@@ -1757,19 +1858,19 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
     for (const auto& st : plan.steps)
         for (const auto& w : st.weights)
             if (w.find("engram_embd") == std::string::npos) names.insert(w);
-    const auto experts = o.expert_tp ? c.n_routed_experts
+    const auto experts = tp ? c.n_routed_experts
         : strix::plan::uniform_rank_cut(c.n_routed_experts, std::max(1U, o.world));
     const auto head = o.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, o.rank).count : c.vocab_size;
     std::uint64_t need = 0;
     for (const auto& n : names) {  // the constructor's rules: the expert range (or TP part), the vocabulary slice, shared tensors
         std::uint64_t bytes = sizes.at(n);
         const bool exps = n.ends_with("_exps.weight");
-        if (exps && o.expert_tp) bytes = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
+        if (exps && tp) bytes = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
         else if (exps) bytes = bytes / c.n_routed_experts * experts * (o.stream_experts ? 2U : 1U);
         else if (n == "output.weight") bytes = bytes / c.vocab_size * head;
         const auto it = o.shared_weights.find(n);
         if (o.stream_experts && exps) need += bytes;
-        else if (it == o.shared_weights.end() || it->second.second != bytes) need += bytes;
+        else if (it == o.shared_weights.end() || !it->second.matches(bytes, prefill_layout(o, n, tp))) need += bytes;
     }
     return need;
 }
@@ -2218,6 +2319,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         } else w4a4_memory = w4a4::kBadA8;
     }
     constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
+    // The weight rule enters the same word: a pair whose ranks name different rules has no paired D1.
+    constexpr std::uint64_t kD1W4a4S16Vote = 0x5331364D53453136ULL;
+    const std::uint64_t w4a4_vote_word = d1_w4a4 ? kD1W4a4Vote ^ (ds41::w4a4_cache::weight_s16() ? kD1W4a4S16Vote : 0U) : 0U;
     using Vote = ds41::w4a4_cache::Vote;
     Vote w4a4_vote;
     if (local && d1_w4a4 && w4a4_memory.empty())
@@ -2225,7 +2329,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // A different checkpoint set would change the decoder cone and the subsequent exchanges.
     const std::array<std::uint32_t, 3> shape{prefix.resume, prefix.block, snapshots.defer_on_admission ? 1U : 0U};
     const auto plan = fnv_bytes(m.snap_next.data(), m.snap_next.size() * sizeof(std::uint32_t), fnv_bytes(shape.data(), sizeof(shape)));
-    const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U,
+    const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ w4a4_vote_word : 0U,
                                             w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
                                             ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
     std::array<std::uint64_t, 6> peer{};
@@ -2237,7 +2341,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
     if (!admitted || !d1_w4a4) {  // W4A4 is not this request's route: the pair holds none of its memory
         m.w4a4_pair_mask = 0U;
-        m.release_w4a4();
+        m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     if (!admitted) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
@@ -2282,7 +2386,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         m.w4a4_pair_mask = w4a4_pair ? mine[3] : 0U;
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
         m.w4a4_pair_down = w4a4_pair ? mine[5] : 0U;
-        if (!w4a4_pair) m.release_w4a4();
+        if (!w4a4_pair) m.release_w4a4(!ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
     // a group pass) declines W4A4 again instead of inheriting the agreement. The memory stays (resident codes).
@@ -2402,7 +2506,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     for (const auto p : m.snap_points)
         if (p <= P0 || p >= P0 + T || p % m.options.window_rows != 0U)
             throw std::invalid_argument("deepseek41 prefill: snapshot point outside the run or not a multiple of window_rows");
-    while (m.snap_rings.size() < m.snap_points.size() * m.options.layers)
+    m.captured_points = std::exchange(m.capture_next, true) ? m.snap_points.size() : 0U;
+    while (m.snap_rings.size() < m.captured_points * m.options.layers)
         m.snap_rings.emplace_back(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
     for (const auto t : tokens)
         if (t >= c.vocab_size) throw std::invalid_argument("deepseek41 prefill: token outside the vocabulary");
@@ -2708,25 +2813,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     lease_request.distributed = m.distributed();
     lease_request.task = m.task != nullptr;
     const auto lease_decision = prefill_lease::resolve(lease_request);
-    // Pair the two ranks' Channels before the transport changes hands (strix/deepseek41_prefill_lease.hpp): each offers
-    // the generation it could reuse on this transport, stream and rank; both reuse it only if both offer the same one,
-    // else both make the next generation (also the Channel's wire epoch). One control exchange per leased run.
-    // A world-1 prefill has no communicator: the binding is read only for an effective lease, never before it.
+    // One common control round, even for an off vote. Solo runs have no communicator.
     prefill_lease::Offer lease_peer;
-    if (lease_decision.effective) {
-        if (m.options.communicator == nullptr)
-            throw std::logic_error("deepseek41 prefill lease: an effective lease needs a communicator");
-        const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
-        const auto mine = m.lease.offer(lease_decision, lease_binding).wire();
-        std::array<std::uint64_t, 3> other{};
-        try {
+    if (m.distributed()) {
+        const prefill_lease::Binding binding{&m.options.communicator->transport(), st, me};
+        lease_peer = m.lease.negotiate(lease_decision, binding, [&](const auto& mine, auto& other) {
             m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
-                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6C736531U, P0});
-        } catch (...) {
-            (void)m.lease.reset_if_idle();  // the pair's state is unknown: never reuse this Channel
-            throw;
-        }
-        lease_peer = prefill_lease::Offer::from_wire(other);
+                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6C736532U, P0});
+        });
     }
     prefill_lease::Scope<prefill_xport::Exchange> lease_scope(m.lease);  // yields after the Channel's users below are gone
     prefill_xport::Exchange* const prefill_channel = m.lease.acquire(
@@ -2740,10 +2834,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             opt.depth = 4;
             return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
         });
-    if (lease_decision.requested)
+    if (lease_decision.requested) {
+        const auto* reason = lease_decision.effective && !lease_peer.enabled ? "peer-declined" : lease_decision.reason;
+        if (!prefill_channel)
+            ::strix::profile::record_decline({"STRIX_DS41_PREFILL_LEASE", "1", "0", ::strix::profile::DeclineOrigin::backend,
+                                               "phase=prefill", reason}, std::cerr);
         std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s%s%s generation=%llu\n", prefill_channel ? 1U : 0U,
-                     lease_decision.reason, prefill_channel ? " pairing=" : "", prefill_channel ? m.lease.last_pairing().reason : "",
+                     reason,
+                     prefill_channel ? " pairing=" : "", prefill_channel ? m.lease.last_pairing().reason : "",
                      static_cast<unsigned long long>(m.lease.generation()));
+    }
     prefill_xport::Runtime prefill_runtime;
     prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel, prefill_runtime);
     using PrefillRawCommunicator = prefill_xport::Communicator;
@@ -3840,6 +3940,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // deltas and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass
                     const bool fast_o_a = m.options.fp16_fast && m.fp16_at(8U, layer, n);
                     const bool o_a8_fused = !fast_o_a && !m.bf16_at(layer) && !m.fast_attn_at(layer) && prefill_o_a8_fused();
+                    // ds41-attn-bf16flash-v1: the chunk's flash calls, one per run of windows (ds41_flash_runs.hpp)
+                    std::vector<ds41::flash_runs::Run> flash_runs;
+                    std::vector<attn::hip::AttentionView> flash_views;
                     // this rank's windows of the chunk in local order (a chunk starts at a window; a group pass has one chunk): the
                     // window's rows, its window number in the run (candidate slot), and the member whose state it uses
                     for (std::size_t jw = grp != nullptr ? 0U : r0 / W; jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; ++jw) {
@@ -3932,7 +4035,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             if (v.ring16 == nullptr || (r.ratio != 0U && v.kv16 == nullptr))
                                 throw std::logic_error("ds41-attn-bf16flash-v1: missing mirror of the window's sequence");
                             if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(q_bank(r0)) + std::size_t{w0 - r0} * QL;
-                            attn::hip::enqueue_attention_flash_prefill(v, ls);
+                            // one call per run of the chunk's windows, after the lanes join (ds41_flash_runs.hpp)
+                            if (ds41::flash_runs::append(flash_runs, win.seg, w0, Rw, static_cast<std::uint32_t>(jw))) flash_views.push_back(v);
                             if (!flash_reported) {
                                 std::fprintf(stderr, "deepseek41 prefill effective attention: ds41-attn-bf16flash-v1 q16=%d\n", q16_chunk ? 1 : 0);
                                 flash_reported = true;
@@ -3944,6 +4048,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (auto& ln : m.lanes) {
                         check(hipEventRecord(ln.done, ln.stream), "lane done");
                         check(hipStreamWaitEvent(st, ln.done, 0), "chunk join");
+                    }
+                    // every window's index list is in: the chunk's flash attention, one call per run (the runs share the
+                    // chunk-sized partial in stream order)
+                    for (std::size_t k = 0; k < flash_runs.size(); ++k) {
+                        attn::hip::AttentionView fv = flash_views[k];
+                        fv.rows = flash_runs[k].rows;
+                        fv.partial = m.flash_partial.p;
+                        fv.tickets = nullptr;
+                        if (fv.rows > m.options.chunk_rows) throw std::logic_error("ds41-attn-bf16flash-v1: a flash run exceeds the chunk partial");
+                        attn::hip::enqueue_attention_flash_prefill(fv, st);
                     }
                     mark_part(3);
                     drain_windows(2U);
@@ -4065,7 +4179,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 for (; !tp && chunks_cut < chunks_most; ++chunks_cut) cut(PrefillUnitLevel::finest, s.layer, "attn.pad");
                 close_halves();
                 mark_part(4);
-                for (std::size_t k = 0; k < m.snap_points.size(); ++k) {  // the ring at each in-run snapshot point
+                for (std::size_t k = 0; k < m.captured_points; ++k) {  // the ring at each in-run snapshot point
                     auto& ring = m.snap_rings[k * m.options.layers + layer];
                     check(hipMemcpyAsync(ring.p, Lof(0U).ring.p, Lof(0U).ring.n, hipMemcpyDeviceToDevice, st), "snapshot ring");
                     const std::uint32_t end = m.snap_points[k], first = end > attn::kWindow ? end - attn::kWindow : 0U;
@@ -4767,10 +4881,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
-                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx\n",
+                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx weight=%s\n",
                          on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T,
                          m.w4a4_routed->cached_layers(w4a4_layer), timing.cache_hits, a8.c_str(),
-                         static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8));
+                         static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8),
+                         w4a4::weight_rule_name());
         }
     }
     m.seed_rows = defer ? 0U : seed_n;
@@ -5229,11 +5344,12 @@ void DevicePrefill::set_decoder_deferral(std::uint32_t next_rows) {
     impl_->defer_next = next_rows;
 }
 
-void DevicePrefill::set_snapshot_points(std::vector<std::uint32_t> positions) {
+void DevicePrefill::set_snapshot_points(std::vector<std::uint32_t> positions, bool capture) {
     if (impl_->task != nullptr) throw std::logic_error("deepseek41 prefill: a task is in progress");
     std::sort(positions.begin(), positions.end());
     positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
     impl_->snap_next = std::move(positions);
+    impl_->capture_next = capture;
 }
 
 AttentionState DevicePrefill::export_state_at(std::uint32_t position) const {
@@ -5241,7 +5357,7 @@ AttentionState DevicePrefill::export_state_at(std::uint32_t position) const {
     if (m.state_incomplete) throw std::logic_error("deepseek41 prefill: the last run deferred its decoder (its continuation completes the state)");
     namespace attn = ds41::attn;
     const auto it = std::find(m.snap_points.begin(), m.snap_points.end(), position);
-    if (it == m.snap_points.end() || position > m.rows_done)
+    if (m.captured_points == 0U || it == m.snap_points.end() || position > m.rows_done)
         throw std::invalid_argument("deepseek41 prefill: export_state_at: not a snapshot point of the last run");
     const std::size_t k = static_cast<std::size_t>(it - m.snap_points.begin());
     AttentionState s;

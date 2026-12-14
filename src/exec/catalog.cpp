@@ -2,6 +2,7 @@
 
 #include "strix/device/runtime.hpp"
 #include "strix/execution_binding.hpp"
+#include "strix/hip/arch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,9 +14,14 @@
 namespace strix::device {
 
 ArchMask arch_mask(std::string_view arch) noexcept {
-    // Catalog masks identify instruction families. The selected launcher still checks the exact image.
-    if (arch == "sm_120" || arch == "sm_120a" || arch == "sm_121" || arch == "sm_121a") return ArchMask::sm120;
+    if (arch == "sm_120" || arch == "sm_120a") return ArchMask::sm120;
+    if (arch == "sm_121" || arch == "sm_121a") return ArchMask::sm121;
+    if (arch == "sm_89") return ArchMask::sm89;
+    arch = hip::arch::base_name(arch);
+    if (arch == "gfx1150") return ArchMask::gfx1150;
     if (arch == "gfx1151") return ArchMask::gfx1151;
+    if (arch == "gfx1152") return ArchMask::gfx1152;
+    if (arch == "gfx1153") return ArchMask::gfx1153;
     return ArchMask::none;
 }
 
@@ -85,6 +91,29 @@ constexpr KernelEntry instance(graph::Op op, FormId form, weight::FormatId forma
             .launcher = &Launcher, .capturable = capturable};
 }
 
+// Each range refers to one declared launcher's weight and row keys in the v1
+// inventory. Its variants share binding, arithmetic, cost and workspace callbacks.
+struct TargetRange {
+    std::size_t begin, end;
+    device::ArchMask arch;
+    std::string_view identity;
+};
+
+template <std::size_t N>
+consteval auto expand_targets(std::span<const KernelEntry> entries, std::span<const TargetRange> targets) {
+    std::array<KernelEntry, N> result{};
+    std::size_t next = 0;
+    for (const auto& target : targets) {
+        for (auto i = target.begin; i < target.end; ++i) {
+            auto& row = result.at(next++);
+            row = entries[i];
+            row.arch = target.arch;
+            row.identity = target.identity;
+        }
+    }
+    return result;
+}
+
 // BEGIN D4 INSTANCES
 constexpr LauncherRef cuda_dense_rows{"strix::cuda_core::dense_rows",
     "src/cuda/core/dense/dense.cu", "fp32", 32U};
@@ -93,9 +122,9 @@ constexpr LauncherRef cuda_dense_rows_multi{"strix::cuda_core::dense_rows_multi"
 constexpr LauncherRef cuda_dense_mma{"strix::cuda_core::dense_mma_launch",
     "src/cuda/core/dense/dense_mma.cu", "mma3", 32U};
 constexpr LauncherRef cuda_nvfp4_rows{"strix::cuda_core::nvfp4_dense_rows",
-    "src/cuda/core/dense/nvfp4.cu", "w4a16.split_exact", 32U};
+    "src/cuda/core/dense/nvfp4.cu", "w4a16.split_exact", 32U, cuda::arch::Feature::native_nvfp4};
 constexpr LauncherRef cuda_nvfp4_rows_multi{"strix::cuda_core::nvfp4_dense_rows_multi",
-    "src/cuda/core/dense/nvfp4.cu", "w4a16.split_exact", 32U};
+    "src/cuda/core/dense/nvfp4.cu", "w4a16.split_exact", 32U, cuda::arch::Feature::native_nvfp4};
 constexpr LauncherRef hip_dense_linear{"strix::core::dense_linear::enqueue_bf16_tight_rows",
     "src/core/dense_linear.hpp", "tight.fp32_store", 16U};
 constexpr LauncherRef hip_fma_rows{"strix::core::fma_rows::launch_auto",
@@ -205,13 +234,13 @@ constexpr LauncherRef cuda_decode_bank_batch{"strix::cuda::mix::enqueue_batch",
 constexpr LauncherRef cuda_decode_transition{"strix::cuda::mix::enqueue_transition",
     "src/cuda/core/mix_cuda_transition.cuh", "add.bank_softmax.rms_bf16.a8g32.row_owner", 1U};
 constexpr LauncherRef cuda_decode_gate_up_nvfp4{"strix::moe_core::microscaled_r1::launch_gate_up",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_gate_up_mxfp8{"strix::moe_core::microscaled_r1::launch_gate_up",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_down_combine_nvfp4{"strix::moe_core::microscaled_r1::launch_down_combine",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_down_combine_mxfp8{"strix::moe_core::microscaled_r1::launch_down_combine",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_pick_part{"strix::cuda::core::head_argmax::pick_partial",
     "src/cuda/core/head_argmax.cuh", "plain", 1U};
 constexpr LauncherRef cuda_decode_pick_final{"strix::cuda::core::head_argmax::pick_final",
@@ -231,9 +260,9 @@ constexpr LauncherRef cuda_decode_rope{"strix::cuda_core::rope_apply",
 constexpr LauncherRef cuda_decode_kv_store{"strix::cuda_core::kv_store",
     "src/cuda/core/attn_production.cu", "linear", 1U};
 constexpr LauncherRef cuda_decode_pick_part_pdl{"strix::cuda::core::head_argmax::pick_partial",
-    "src/cuda/core/head_argmax.cuh", "pdl", 1U};
+    "src/cuda/core/head_argmax.cuh", "pdl", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_pick_final_pdl_index{"strix::cuda::core::head_argmax::pick_final",
-    "src/cuda/core/head_argmax.cuh", "pdl.index", 1U};
+    "src/cuda/core/head_argmax.cuh", "pdl.index", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_gdn_convolution{"strix::cuda_core::gdn_row_span_convolution",
     "src/cuda/core/recur_parity.cu", "linear.parity", 1U};
 constexpr LauncherRef cuda_decode_gdn_recurrence{"strix::cuda_core::gdn_row_span_recurrence",
@@ -253,9 +282,9 @@ constexpr LauncherRef cuda_moer_pipe_down_combine_nvfp4{"strix::moe_core::micros
 constexpr LauncherRef cuda_moer_pipe_down_combine_mxfp8{"strix::moe_core::microscaled_r1::pipe::launch_down_combine",
     "src/cuda/core/moe_r1_pipe.cuh", "r1.k8.pipe", 1U};
 constexpr LauncherRef cuda_decode_down_combine_tail_nvfp4{"strix::moe_core::microscaled_r1::launch_down_combine_tail",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef cuda_decode_down_combine_tail_mxfp8{"strix::moe_core::microscaled_r1::launch_down_combine_tail",
-    "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U};
+    "src/moe_core/microscaled_r1.hpp", "r1.k8.conv4_residual", 1U, cuda::arch::Feature::pdl};
 constexpr LauncherRef hip_decode_embedding_bf16{"strix::core::enqueue_hip_bf16_embedding_rows",
     "src/core/hip_bf16_embedding_rows.hpp", "bf16", 1U};
 constexpr LauncherRef hip_decode_rms_f32{"strix::ops::norm::rmsnorm_kernel",
@@ -808,6 +837,159 @@ constexpr KernelEntry hip_entries[] = {
     instance<OperandClass::f32_fma, RowsClass::r1, hip_decode_group_score, unpriced_single_launch, no_workspace>(
         graph::Op::select, "group_score", {"", 0U}, device::ArchMask::gfx1151, "hip-gfx1151-group-score-scan-r1-v1", true),
 };
+
+constexpr TargetRange cuda_targets[] = {
+    {0U, 9U, device::ArchMask::sm89, "cuda-sm89-dense-rows-fp32-v1"},
+    {0U, 9U, device::ArchMask::sm121, "cuda-sm121-dense-rows-fp32-v1"},
+    {9U, 18U, device::ArchMask::sm89, "cuda-sm89-dense-rows-multi-fp32-v1"},
+    {9U, 18U, device::ArchMask::sm121, "cuda-sm121-dense-rows-multi-fp32-v1"},
+    {18U, 24U, device::ArchMask::sm89, "cuda-sm89-dense-rows-mma3-v1"},
+    {18U, 24U, device::ArchMask::sm121, "cuda-sm121-dense-rows-mma3-v1"},
+    {24U, 27U, device::ArchMask::sm121, "cuda-sm121-nvfp4-rows-w4a16-v1"},
+    {27U, 30U, device::ArchMask::sm121, "cuda-sm121-nvfp4-rows-multi-w4a16-v1"},
+    {30U, 34U, device::ArchMask::sm89, "cuda-sm89-norm-rms-v1"},
+    {30U, 34U, device::ArchMask::sm121, "cuda-sm121-norm-rms-v1"},
+    {34U, 38U, device::ArchMask::sm89, "cuda-sm89-norm-rms-bf16-gain-v1"},
+    {34U, 38U, device::ArchMask::sm121, "cuda-sm121-norm-rms-bf16-gain-v1"},
+    {38U, 42U, device::ArchMask::sm89, "cuda-sm89-norm-l2-v1"},
+    {38U, 42U, device::ArchMask::sm121, "cuda-sm121-norm-l2-v1"},
+    {42U, 46U, device::ArchMask::sm89, "cuda-sm89-norm-gated-rms-swish-v1"},
+    {42U, 46U, device::ArchMask::sm121, "cuda-sm121-norm-gated-rms-swish-v1"},
+    {46U, 50U, device::ArchMask::sm89, "cuda-sm89-norm-gated-rms-sigmoid-v1"},
+    {46U, 50U, device::ArchMask::sm121, "cuda-sm121-norm-gated-rms-sigmoid-v1"},
+    {50U, 54U, device::ArchMask::sm89, "cuda-sm89-pointwise-add-inplace-v1"},
+    {50U, 54U, device::ArchMask::sm121, "cuda-sm121-pointwise-add-inplace-v1"},
+    {54U, 58U, device::ArchMask::sm89, "cuda-sm89-residual-bank-softmax-v1"},
+    {54U, 58U, device::ArchMask::sm121, "cuda-sm121-residual-bank-softmax-v1"},
+    {58U, 59U, device::ArchMask::sm89, "cuda-sm89-residual-bank-softmax-tiled-r1-v1"},
+    {58U, 59U, device::ArchMask::sm121, "cuda-sm121-residual-bank-softmax-tiled-r1-v1"},
+    {59U, 63U, device::ArchMask::sm89, "cuda-sm89-select-pick-ordered-v1"},
+    {59U, 63U, device::ArchMask::sm121, "cuda-sm121-select-pick-ordered-v1"},
+    {63U, 67U, device::ArchMask::sm89, "cuda-sm89-select-pick-float-v1"},
+    {63U, 67U, device::ArchMask::sm121, "cuda-sm121-select-pick-float-v1"},
+    {67U, 71U, device::ArchMask::sm89, "cuda-sm89-select-pick-raw-v1"},
+    {67U, 71U, device::ArchMask::sm121, "cuda-sm121-select-pick-raw-v1"},
+    {71U, 75U, device::ArchMask::sm89, "cuda-sm89-select-pick-mask-v1"},
+    {71U, 75U, device::ArchMask::sm121, "cuda-sm121-select-pick-mask-v1"},
+    {75U, 79U, device::ArchMask::sm89, "cuda-sm89-select-score-relu-tree-v1"},
+    {75U, 79U, device::ArchMask::sm121, "cuda-sm121-select-score-relu-tree-v1"},
+    {79U, 83U, device::ArchMask::sm89, "cuda-sm89-select-score-weighted-fma-v1"},
+    {79U, 83U, device::ArchMask::sm121, "cuda-sm121-select-score-weighted-fma-v1"},
+    {83U, 87U, device::ArchMask::sm89, "cuda-sm89-select-score-weighted-bf16-v1"},
+    {83U, 87U, device::ArchMask::sm121, "cuda-sm121-select-score-weighted-bf16-v1"},
+    {87U, 91U, device::ArchMask::sm89, "cuda-sm89-select-score-weighted-bf16x3-v1"},
+    {87U, 91U, device::ArchMask::sm121, "cuda-sm121-select-score-weighted-bf16x3-v1"},
+    {91U, 95U, device::ArchMask::sm89, "cuda-sm89-select-score-weighted-fp4-v1"},
+    {91U, 95U, device::ArchMask::sm121, "cuda-sm121-select-score-weighted-fp4-v1"},
+    {95U, 99U, device::ArchMask::sm89, "cuda-sm89-select-score-block-max-v1"},
+    {95U, 99U, device::ArchMask::sm121, "cuda-sm121-select-score-block-max-v1"},
+    {99U, 103U, device::ArchMask::sm89, "cuda-sm89-select-score-block-max-tiled-v1"},
+    {99U, 103U, device::ArchMask::sm121, "cuda-sm121-select-score-block-max-tiled-v1"},
+    {103U, 107U, device::ArchMask::sm89, "cuda-sm89-select-score-weighted-fp8-v1"},
+    {103U, 107U, device::ArchMask::sm121, "cuda-sm121-select-score-weighted-fp8-v1"},
+    {107U, 108U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-mma3-output-split-round-v1"},
+    {107U, 108U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-mma3-output-split-round-v1"},
+    {108U, 109U, device::ArchMask::sm89, "cuda-sm89-controller-norms-down-r1-v1"},
+    {108U, 109U, device::ArchMask::sm121, "cuda-sm121-controller-norms-down-r1-v1"},
+    {109U, 110U, device::ArchMask::sm89, "cuda-sm89-controller-gate-norm-r1-v1"},
+    {109U, 110U, device::ArchMask::sm121, "cuda-sm121-controller-gate-norm-r1-v1"},
+    {110U, 111U, device::ArchMask::sm89, "cuda-sm89-controller-site-norms-down-r1-v1"},
+    {110U, 111U, device::ArchMask::sm121, "cuda-sm121-controller-site-norms-down-r1-v1"},
+    {111U, 112U, device::ArchMask::sm89, "cuda-sm89-controller-site-gate-norm-r1-v1"},
+    {111U, 112U, device::ArchMask::sm121, "cuda-sm121-controller-site-gate-norm-r1-v1"},
+    {112U, 113U, device::ArchMask::sm89, "cuda-sm89-embedding-bf16-r1-v1"},
+    {112U, 113U, device::ArchMask::sm121, "cuda-sm121-embedding-bf16-r1-v1"},
+    {113U, 114U, device::ArchMask::sm89, "cuda-sm89-rms-bf16-image-r1-v1"},
+    {113U, 114U, device::ArchMask::sm121, "cuda-sm121-rms-bf16-image-r1-v1"},
+    {114U, 115U, device::ArchMask::sm89, "cuda-sm89-prepared-kv-convolution-bf16-v1"},
+    {114U, 115U, device::ArchMask::sm121, "cuda-sm121-prepared-kv-convolution-bf16-v1"},
+    {115U, 116U, device::ArchMask::sm89, "cuda-sm89-prepared-bf16-kv-step-v1"},
+    {115U, 116U, device::ArchMask::sm121, "cuda-sm121-prepared-bf16-kv-step-v1"},
+    {116U, 117U, device::ArchMask::sm89, "cuda-sm89-prepared-flash-pad2-d128-v1"},
+    {116U, 117U, device::ArchMask::sm121, "cuda-sm121-prepared-flash-pad2-d128-v1"},
+    {117U, 118U, device::ArchMask::sm89, "cuda-sm89-prepared-flash-decode-split-d128-v1"},
+    {117U, 118U, device::ArchMask::sm121, "cuda-sm121-prepared-flash-decode-split-d128-v1"},
+    {118U, 119U, device::ArchMask::sm89, "cuda-sm89-prepared-finite-check-v1"},
+    {118U, 119U, device::ArchMask::sm121, "cuda-sm121-prepared-finite-check-v1"},
+    {119U, 120U, device::ArchMask::sm89, "cuda-sm89-causal-convolution-r1-v1"},
+    {119U, 120U, device::ArchMask::sm121, "cuda-sm121-causal-convolution-r1-v1"},
+    {120U, 121U, device::ArchMask::sm89, "cuda-sm89-head-clip-bf16-r1-v1"},
+    {120U, 121U, device::ArchMask::sm121, "cuda-sm121-head-clip-bf16-r1-v1"},
+    {121U, 122U, device::ArchMask::sm89, "cuda-sm89-residual-bank-norm-r1-v1"},
+    {121U, 122U, device::ArchMask::sm121, "cuda-sm121-residual-bank-norm-r1-v1"},
+    {122U, 123U, device::ArchMask::sm89, "cuda-sm89-residual-add-r1-v1"},
+    {122U, 123U, device::ArchMask::sm121, "cuda-sm121-residual-add-r1-v1"},
+    {123U, 124U, device::ArchMask::sm89, "cuda-sm89-residual-controller-r1-v1"},
+    {123U, 124U, device::ArchMask::sm121, "cuda-sm121-residual-controller-r1-v1"},
+    {124U, 125U, device::ArchMask::sm89, "cuda-sm89-pointwise-bf16-round-v1"},
+    {124U, 125U, device::ArchMask::sm121, "cuda-sm121-pointwise-bf16-round-v1"},
+    {125U, 126U, device::ArchMask::sm89, "cuda-sm89-pointwise-bf16-sigmoid-product-v1"},
+    {125U, 126U, device::ArchMask::sm121, "cuda-sm121-pointwise-bf16-sigmoid-product-v1"},
+    {126U, 127U, device::ArchMask::sm89, "cuda-sm89-pointwise-bf16-softcap-v1"},
+    {126U, 127U, device::ArchMask::sm121, "cuda-sm121-pointwise-bf16-softcap-v1"},
+    {127U, 128U, device::ArchMask::sm89, "cuda-sm89-relative-bf16-d16-v1"},
+    {127U, 128U, device::ArchMask::sm121, "cuda-sm121-relative-bf16-d16-v1"},
+    {128U, 129U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-fp32-group-v1"},
+    {128U, 129U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-fp32-group-v1"},
+    {129U, 130U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-mma3-group-v1"},
+    {129U, 130U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-mma3-group-v1"},
+    {130U, 131U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-mma3-independent-v1"},
+    {130U, 131U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-mma3-independent-v1"},
+    {131U, 132U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-mma3-group-round-v1"},
+    {131U, 132U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-mma3-group-round-v1"},
+    {132U, 133U, device::ArchMask::sm89, "cuda-sm89-controller-pair-norm-r1-v1"},
+    {132U, 133U, device::ArchMask::sm121, "cuda-sm121-controller-pair-norm-r1-v1"},
+    {133U, 134U, device::ArchMask::sm89, "cuda-sm89-residual-bank-batch-tiled-r1-v1"},
+    {133U, 134U, device::ArchMask::sm121, "cuda-sm121-residual-bank-batch-tiled-r1-v1"},
+    {134U, 135U, device::ArchMask::sm89, "cuda-sm89-residual-transition-r1-v1"},
+    {134U, 135U, device::ArchMask::sm121, "cuda-sm121-residual-transition-r1-v1"},
+    {135U, 136U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-gate-up-r1-k8-pdl-v1"},
+    {136U, 137U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-gate-up-r1-k8-pdl-v1"},
+    {137U, 138U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-down-combine-r1-k8-pdl-v1"},
+    {138U, 139U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-r1-k8-pdl-v1"},
+    {139U, 140U, device::ArchMask::sm89, "cuda-sm89-greedy-partial-r1-v1"},
+    {139U, 140U, device::ArchMask::sm121, "cuda-sm121-greedy-partial-r1-v1"},
+    {140U, 141U, device::ArchMask::sm89, "cuda-sm89-greedy-final-r1-v1"},
+    {140U, 141U, device::ArchMask::sm121, "cuda-sm121-greedy-final-r1-v1"},
+    {141U, 142U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-fp32-round-v1"},
+    {141U, 142U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-fp32-round-v1"},
+    {142U, 143U, device::ArchMask::sm89, "cuda-sm89-bf16-r1-fp32-softcap-v1"},
+    {142U, 143U, device::ArchMask::sm121, "cuda-sm121-bf16-r1-fp32-softcap-v1"},
+    {143U, 144U, device::ArchMask::sm89, "cuda-sm89-causal-convolution-round-r1-v1"},
+    {143U, 144U, device::ArchMask::sm121, "cuda-sm121-causal-convolution-round-r1-v1"},
+    {144U, 145U, device::ArchMask::sm89, "cuda-sm89-embedding-q8-r1-v1"},
+    {144U, 145U, device::ArchMask::sm121, "cuda-sm121-embedding-q8-r1-v1"},
+    {145U, 147U, device::ArchMask::sm89, "cuda-sm89-dense-gate-up-mma3-r1-v1"},
+    {145U, 147U, device::ArchMask::sm121, "cuda-sm121-dense-gate-up-mma3-r1-v1"},
+    {147U, 148U, device::ArchMask::sm89, "cuda-sm89-rope-device-position-r1-v1"},
+    {147U, 148U, device::ArchMask::sm121, "cuda-sm121-rope-device-position-r1-v1"},
+    {148U, 149U, device::ArchMask::sm89, "cuda-sm89-kv-store-bf16-linear-r1-v1"},
+    {148U, 149U, device::ArchMask::sm121, "cuda-sm121-kv-store-bf16-linear-r1-v1"},
+    {149U, 150U, device::ArchMask::sm121, "cuda-sm121-greedy-partial-pdl-r1-v1"},
+    {150U, 151U, device::ArchMask::sm121, "cuda-sm121-greedy-final-pdl-index-r1-v1"},
+    {151U, 152U, device::ArchMask::sm89, "cuda-sm89-gdn-convolution-parity-r1-v1"},
+    {151U, 152U, device::ArchMask::sm121, "cuda-sm121-gdn-convolution-parity-r1-v1"},
+    {152U, 153U, device::ArchMask::sm89, "cuda-sm89-gdn-recurrence-parity-r1-v1"},
+    {152U, 153U, device::ArchMask::sm121, "cuda-sm121-gdn-recurrence-parity-r1-v1"},
+    {153U, 154U, device::ArchMask::sm89, "cuda-sm89-attention-decode-bf16-scores-r1-v1"},
+    {153U, 154U, device::ArchMask::sm121, "cuda-sm121-attention-decode-bf16-scores-r1-v1"},
+    {154U, 155U, device::ArchMask::sm89, "cuda-sm89-attention-decode-bf16-values-r1-v1"},
+    {154U, 155U, device::ArchMask::sm121, "cuda-sm121-attention-decode-bf16-values-r1-v1"},
+    {155U, 156U, device::ArchMask::sm89, "cuda-sm89-attention-decode-bf16-combine-r1-v1"},
+    {155U, 156U, device::ArchMask::sm121, "cuda-sm121-attention-decode-bf16-combine-r1-v1"},
+    {156U, 157U, device::ArchMask::sm89, "cuda-sm89-packed-nvfp4-gate-up-r1-k8-pipe-v1"},
+    {156U, 157U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-gate-up-r1-k8-pipe-v1"},
+    {157U, 158U, device::ArchMask::sm89, "cuda-sm89-packed-mxfp8-gate-up-r1-k8-pipe-v1"},
+    {157U, 158U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-gate-up-r1-k8-pipe-v1"},
+    {158U, 159U, device::ArchMask::sm89, "cuda-sm89-packed-nvfp4-down-combine-r1-k8-pipe-v1"},
+    {158U, 159U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-down-combine-r1-k8-pipe-v1"},
+    {159U, 160U, device::ArchMask::sm89, "cuda-sm89-packed-mxfp8-down-combine-r1-k8-pipe-v1"},
+    {159U, 160U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-r1-k8-pipe-v1"},
+    {160U, 161U, device::ArchMask::sm121, "cuda-sm121-packed-nvfp4-down-combine-conv4-residual-r1-k8-pdl-v1"},
+    {161U, 162U, device::ArchMask::sm121, "cuda-sm121-packed-mxfp8-down-combine-conv4-residual-r1-k8-pdl-v1"},
+};
+
+constexpr auto cuda_variants = expand_targets<310>(cuda_entries, cuda_targets);
 // END D4 INSTANCES
 
 // These are composite serial stages. Their retained typed launcher has already
@@ -861,6 +1043,7 @@ constexpr auto all_hip_entries = [] {
 Catalog make_catalog(Backend backend) {
     Catalog result;
     result.add(Catalog::builtin_entries(backend));
+    if (backend == Backend::cuda) result.add(cuda_variants);
     return result;
 }
 
@@ -909,22 +1092,50 @@ void Catalog::add(std::span<const KernelEntry> entries) {
             entry.launcher->source.empty() || entry.launcher->max_rows == 0) {
             throw std::invalid_argument("incomplete kernel entry");
         }
-        if (entries_.contains(entry.key) || !added.emplace(entry.key, &entry).second) {
-            throw std::invalid_argument("duplicate kernel key");
-        }
+        const auto conflicts = [&](const KernelEntry* other) {
+            return (other->arch & entry.arch) != device::ArchMask::none || other->identity == entry.identity;
+        };
+        auto& pending = added[entry.key];
+        const auto prior = entries_.find(entry.key);
+        if ((prior != entries_.end() && std::any_of(prior->second.begin(), prior->second.end(), conflicts)) ||
+            std::any_of(pending.begin(), pending.end(), conflicts))
+            throw std::invalid_argument("duplicate kernel key or overlapping target");
+        pending.push_back(&entry);
     }
     entries_.merge(added);
+    // Existing keys stay in added. Splicing keeps every returned pointer slot stable.
+    for (auto& [key, variants] : added) {
+        auto& prior = entries_.find(key)->second;
+        prior.splice(prior.end(), variants);
+    }
 }
 
 std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, device::ArchMask arches) const {
     const auto it = entries_.find(key);
-    if (it == entries_.end() || (it->second->arch & arches) == device::ArchMask::none) return {};
-    return {&it->second, 1};
+    if (it == entries_.end()) return {};
+    for (const auto& row : it->second)
+        if ((row->arch & arches) != device::ArchMask::none) return {&row, 1};
+    return {};
 }
 
 std::span<const KernelEntry* const> Catalog::find(const KernelKey& key, const device::Capabilities& caps) const {
-    return find(key, caps.major == 12 && (caps.minor == 0 || caps.minor == 1) ?
-                     device::ArchMask::sm120 : device::ArchMask::none);
+    using device::ArchMask;
+    if (!caps.hip_arch.empty()) {
+        if (caps.major || caps.minor || caps.module ||
+            !hip::arch::launch_refusal(caps.hip_arch, caps.wave_size, hip::arch::LaunchRequirement::Rdna3Layout).empty())
+            return {};
+        return find(key, device::arch_mask(caps.hip_arch));
+    }
+    ArchMask arch = ArchMask::none;
+    if (caps.major == 8 && caps.minor == 9) arch = ArchMask::sm89;
+    if (caps.major == 12 && caps.minor == 0) arch = ArchMask::sm120;
+    if (caps.major == 12 && caps.minor == 1) arch = ArchMask::sm121;
+    const auto found = find(key, arch);
+    if (found.empty() || !caps.module) return found;
+    const auto feature = found.front()->launcher->feature;
+    if (!caps.module->supports(caps.major, caps.minor, feature) ||
+        (feature == cuda::arch::Feature::pdl && !caps.pdl)) return {};
+    return found;
 }
 
 std::span<const KernelEntry> Catalog::builtin_entries(Backend backend) noexcept {

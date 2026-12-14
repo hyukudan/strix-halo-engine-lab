@@ -6,6 +6,7 @@
 
 #include "../src/attn_core/two_term_model.hpp"
 #include "../src/vision/encoder_layout.hpp"
+#include "../src/vision/patch_output.hpp"
 #include "../src/vision/encoder_plan.hpp"
 #include "vision_encoder_toy.hpp"
 
@@ -444,6 +445,7 @@ void test_arithmetic_identity() {
     // Forms that keep the bits keep the identity.
     EncoderOptions same = o;
     same.forms.hilo = same.forms.mlp_pair = same.forms.norm_wave = same.forms.column_fast = true;
+    same.forms.pack_tiled = same.forms.stage_f16 = true;
     same.mlp_workspace_bytes = 1U << 20U;
     CHECK(Encoder::effective_arithmetic(same) == Encoder::effective_arithmetic(o));
     // A packed-cell projector without the packed device form runs the host graph: no device projector suffix.
@@ -707,6 +709,78 @@ void test_taps_and_types() {
     CHECK(std::string(ef.arithmetic()) == "vision-ref-f32");
 }
 
+// Model the tiled writes using arbitrary half bits, including padding, signed zero, non-finite
+// encodings and low terms. Red zones on both sides of each head must remain untouched.
+void test_operand_layouts() {
+    using P = layout::PackTile;
+    for (bool storage : {false, true}) {
+        for (unsigned n : {1U, 7U, 15U, 16U, 17U, 31U, 33U, 47U, 65U, 169U, 4096U, 16384U}) {
+            const unsigned cap = layout::key_slots(n, storage), stride = cap + 48U;
+            const auto bits = [=](unsigned slot, unsigned d) -> std::uint16_t {
+                if ((storage && slot >= n) || d >= 8U) return 0;
+                return static_cast<std::uint16_t>((slot % n) * 31337U + d * 8191U + 0x8000U);
+            };
+            std::vector<std::uint16_t> ref(P::dims * stride, 0xdeadU), got = ref;
+            for (unsigned slot = 0; slot < cap; ++slot)
+                for (unsigned d = 0; d < P::dims; ++d) ref[d * stride + 16U + slot] = bits(slot, d);
+            for (unsigned first = 0; first < cap; first += P::slots) {
+                std::uint16_t tile[P::slots][P::pitch] = {};
+                for (unsigned lane = 0; lane < P::threads; ++lane)
+                    for (unsigned s = lane / P::dims; s < P::slots && first + s < cap; s += P::threads / P::dims)
+                        tile[s][lane % P::dims] = bits(first + s, lane % P::dims);
+                for (unsigned lane = 0; lane < P::stores; ++lane) {
+                    const unsigned d = P::write_dim(lane), s = P::write_slot(lane);
+                    if (first + s >= cap) continue;
+                    CHECK((first + s) % P::vector == 0 && first + s + P::vector <= cap);
+                    for (unsigned j = 0; j < P::vector; ++j) got[d * stride + 16U + first + s + j] = tile[s + j][d];
+                }
+            }
+            CHECK(got == ref);
+        }
+    }
+    // Read as the tall core does, a K16 unit at a time. Reuse the same allocation with fewer
+    // live rows to check that a changed leading dimension cannot expose a previous chunk's pad.
+    constexpr unsigned pitch = 256, in = 4352;
+    std::vector<std::uint16_t> tile(pitch * in, 0U);
+    for (unsigned rows : {pitch, 7U, 129U}) {
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned c = 0; c < 4304U; ++c)
+                tile[layout::operand_index(r, c, pitch)] = static_cast<std::uint16_t>(r * rows + c);
+        bool match = true;
+        for (unsigned u = 0; u < in / 16U; ++u)
+            for (unsigned r = 0; r < rows; ++r)
+                for (unsigned j = 0; j < 16U; ++j) {
+                    const unsigned c = u * 16U + j;
+                    const unsigned idx = (u / 4U * pitch + r) * 64U + u % 4U * 16U + j;
+                    match &= tile[idx] == (c < 4304U ? static_cast<std::uint16_t>(r * rows + c) : 0U);
+                }
+        CHECK(match);
+    }
+}
+
+void test_patch_output() {
+    // Enumerate source blocks in order. A last partial block still drops its leading frames.
+    for (const unsigned steps : {1U, 4U, 5U, 6U, 10U, 37U}) {
+        const PatchOutput<16, 4, 5, 3> shape{2, 3, 5, 4 * steps - 3 * ((steps + 4) / 5),
+                                            {0.25F, 0.5F, 0.125F}, {0.5F, 0.25F, 0.0F}};
+        CHECK(shape.plane() == 32 * 48);
+        CHECK(shape.normalize(-3, 0) == 0 && shape.normalize(2, 1) == 1 && shape.normalize(1, 2) == 0.125F);
+        unsigned f = 0, row = 0;
+        for (unsigned t = 0; t < steps; ++t) {
+            if (t != 0 && t % 5 == 0) row += 5;
+            for (unsigned pt = t % 5 == 0 ? 3U : 0U; pt < 4; ++pt, ++f)
+                for (unsigned y = 0; y < 32; ++y)
+                    for (unsigned x = 0; x < 48; ++x) {
+                        const unsigned token = row + (y / 16) * 3 + x / 16;
+                        const unsigned at = token * 3072 + pt * 256 + y % 16 * 16 + x % 16;
+                        CHECK(shape.source(f, y, x) == at);
+                    }
+            row += 6;
+        }
+        CHECK(f == shape.frames);
+    }
+}
+
 void test_plan() {
     EncoderConfig c;  // the 32 x 1024 SwiGLU tower shape
     c.layers = 32;
@@ -754,6 +828,29 @@ void test_plan() {
     c.pos = EncoderConfig::Pos::rope2d_plus_learned;
     c.pos_grid = 48;
     CHECK(plan(c, 1024, 1).head_pad == 80);
+    {
+        EncoderOptions opt;
+        opt.forms = {};
+        const auto base = layout::geometry(c, 16384, 32768, opt);
+        opt.forms.stage_f16 = true;
+        const auto tile = layout::geometry(c, 16384, 32768, opt);
+        CHECK(base.chunk == 4096);
+        CHECK(tile.stage_f16 == layout::fused_epilogue());
+        if (tile.stage_f16) {
+            CHECK(tile.nrm * 2U == base.nrm && tile.cmp * 2U == base.cmp);
+            CHECK(tile.chunk == 16384 && tile.mid == 0 && tile.o2 == 0);
+            CHECK(tile.mlp() == std::size_t{16384} * 4352U * 2U && tile.mlp() <= opt.mlp_workspace_bytes);
+            const auto upper = plan(c, 24000, 1, opt);
+            for (unsigned rows : {1U, 15U, 127U, 129U, 1024U, 16384U, 19200U, 19201U, 23999U}) {
+                const auto sub = plan(c, rows, 1, opt);
+                CHECK(sub.workspace_bytes() <= upper.workspace_bytes());
+                CHECK(sub.mlp_bytes <= opt.mlp_workspace_bytes);
+            }
+        }
+        opt.split_activations = true;
+        const auto fallback = layout::geometry(c, 513, 1056, opt);
+        CHECK(!fallback.stage_f16 && fallback.mid && fallback.o2 && fallback.nrm == fallback.x);
+    }
     c.heads = 24;  // head dim 48
     std::string why;
     CHECK(!hip_supported(c, &why) && !why.empty());
@@ -1292,6 +1389,8 @@ int main(int argc, char** argv) {
         test_rope_translation();
         test_tiles();
         test_taps_and_types();
+        test_operand_layouts();
+        test_patch_output();
         test_plan();
         test_panel_cache_and_drive();
         test_two_term_model();

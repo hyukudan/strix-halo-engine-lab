@@ -257,7 +257,6 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
     i4_shadow = env_flag("STRIX_MMX_FAST_I4_SHADOW", false);
-    w4a4 = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
     // FAST identity (lossy): 1 = one-term BF16 operands, 2 = two-term (hi + lo) queries and probabilities, 0 = the
     // exact in-block kernel (default: opt-in, also with the FAST_I4 format, whose INT4 layers amplify the change
     // past the gate). The layer set defaults to the deepest layers (kMsaFlashLayers): the quality gate fails
@@ -267,6 +266,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     {
         const auto policy = defaults::prefill_policy(strix::envcfg::text);
         model_fast_i4 = policy.fast_i4;
+        w4a4.enabled = policy.rotated_w4a4;
         iu4_layers = policy.iu4_layers;
         // Keep the selection for runtime rework controls; dispatch applies the same guards.
         pf_msa_flash = policy.msa_flash_requested;
@@ -462,6 +462,7 @@ LoadReport Engine::Impl::load() {
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
     if (model_fast_i4 && !resident.grouped) setup_fast_i4();
+    if (w4a4.enabled && moe_opt) setup_w4a4();
     route_levers();  // shared route receipt: requested vs effective, part of the rank fingerprint
     LoadReport r;
     r.seconds = secs(t0, Clock::now());
@@ -473,6 +474,67 @@ LoadReport Engine::Impl::load() {
     index_layouts_loaded = layouts;
     index_weights_ready = true;
     return r;
+}
+
+// STRIX_MOE_EXPERT_GEMM=w4a4: the resident step tables of every layer the model's [moe.a4_policy] keeps at A4, and the
+// pass buffers, at load. Same tables and bits as the former first-use build inside the prefill (one build per layer and
+// bank, the same rule); the first prompt no longer runs the step search (a synchronous device search) in its prefill.
+void Engine::Impl::setup_w4a4() {
+    const auto t0 = Clock::now();
+    auto& st = w4a4_state;
+    if (!st.pass.ready()) hip_ok(st.pass.create(opt.max_rows, kExpertLocal), "w4a4 buffers");
+    unsigned built = 0;
+    for (unsigned L = kFirstMoe; L < kLayers; ++L) {
+        const Layer& y = layers[L];
+        if (!w4a4.layer(L) || !y.moe) continue;
+        (void)w4a4_layer(st.routed, L, y.experts_raw.data(), kExperts);
+        (void)w4a4_layer(st.shared, L, &y.shared_raw, 1U);
+        ++built;
+    }
+    std::printf("mm rank %u: w4a4 (identity %s): step tables of %u layers built at load in %.2f s\n", opt.rank,
+                defaults::kRotatedW4a4Identity, built, secs(t0, Clock::now()));
+    setup_w4a4_cache(built);
+}
+
+// STRIX_MM_W4A4_CACHE_LAYERS (opt-in, default 0 = off; N or auto): keep the encoded codes of up to N A4 layers resident
+// (exl3_rot::Pass slots, routed + shared bank), primed here in ascending layer order, so their passes never encode again
+// (every prompt and turn after load). Bounded by the free device memory less a reserve (STRIX_MM_W4A4_CACHE_RESERVE, bytes;
+// default exl3_rot::cache_reserve_default: an eighth of the device memory, at least 4 GiB). Fail closed: an allocation
+// failure frees every slot and the passes keep the one layer scratch. Same bits: a slot holds the bytes the scratch would.
+void Engine::Impl::setup_w4a4_cache(unsigned candidates) {
+    namespace er = strix::moe_core::exl3_rot;
+    const char* raw = strix::envcfg::text("STRIX_MM_W4A4_CACHE_LAYERS");
+    const er::CacheRequest req = er::parse_cache_layers(raw);
+    if (!req.ok) throw std::invalid_argument("STRIX_MM_W4A4_CACHE_LAYERS must be 0, a layer count up to 4096, or auto");
+    if (req.layers == 0U || candidates == 0U) return;
+    auto& st = w4a4_state;
+    const auto t0 = Clock::now();
+    std::size_t free_b = 0, total_b = 0;
+    hip_ok(hipMemGetInfo(&free_b, &total_b), "w4a4 code cache memory");
+    const std::uint64_t reserve = strix::env_bytes("STRIX_MM_W4A4_CACHE_RESERVE", er::cache_reserve_default(total_b));
+    const std::size_t per_layer = st.pass.slot_bytes();
+    const unsigned slots = er::cache_slots(req.layers, candidates, per_layer, free_b, reserve);
+    const char* state = slots == 0U ? "no headroom: single-layer scratch" : "resident";
+    if (slots != 0U && st.pass.reserve_slots(slots) != hipSuccess) {
+        state = "allocation failed: single-layer scratch";
+    } else if (slots != 0U) {
+        unsigned primed = 0;
+        for (unsigned L = kFirstMoe; L < kLayers && primed < slots; ++L) {
+            const Layer& y = layers[L];
+            if (!w4a4.layer(L) || !y.moe) continue;
+            const auto& routed_l = w4a4_layer(st.routed, L, y.experts_raw.data(), kExperts);
+            const auto& shared_l = w4a4_layer(st.shared, L, &y.shared_raw, 1U);
+            hip_ok(st.pass.encode(routed_l, shared_l, nullptr), "w4a4 code cache prime");
+            ++primed;
+        }
+        hip_ok(hipStreamSynchronize(nullptr), "w4a4 code cache prime");
+    }
+    const double gib = 1073741824.0;
+    std::printf("mm rank %u: w4a4 code cache: requested %s, %u of %u A4 layers resident (%.3f GiB per layer, free %.1f GiB, "
+                "reserve %.1f GiB), primed in %.2f s: %s\n",
+                opt.rank, req.layers == er::kCacheAuto ? "auto" : raw, st.pass.slots_used(), candidates,
+                static_cast<double>(per_layer) / gib, static_cast<double>(free_b) / gib, static_cast<double>(reserve) / gib,
+                secs(t0, Clock::now()), state);
 }
 
 // Allocate once, after the ordinary context/slots/workspace. Allocation failure is fatal;
@@ -528,14 +590,17 @@ void Engine::Impl::route_levers() const {
         return value;
     };
     std::string effective = "exl3";
-    if (iu4) {
+    if (w4a4.enabled) {
+        asked = "w4a4";
+        effective = defaults::kRotatedW4a4Identity;
+    } else if (iu4) {
         effective = std::string("iu4:") + (i4_scope == fast_i4::Scope::all ? "all" : "gate_up") + ":min_rows=" + std::to_string(i4_min_rows) +
                     ":a8=" + std::to_string(i4_a8) + ":exl3_layers=";
         for (unsigned L = kFirstMoe; L < kLayers; ++L) effective += iu4_layers.test(L) ? '0' : '1';
         if (i4_a8) effective += ":a8_layers=" + mask(i4_a8_layers, kFirstMoe);
     }
     rr::lever("minimax.moe_prefill_format", asked != nullptr && *asked != 0 ? asked : "default", effective,
-              iu4 ? rr::Reason::selected : rr::Reason::disabled);
+              iu4 || w4a4.enabled ? rr::Reason::selected : rr::Reason::disabled);
     const unsigned flash = defaults::msa_flash_decline_reason(pf_msa_rework != 0, attn_prefill_fused,
                                                              pf_msa_flash_layers.count()) == nullptr ? pf_msa_flash : 0U;
     rr::lever("minimax.msa_flash", pf_msa_flash_asked,
@@ -697,18 +762,18 @@ void Engine::Impl::alloc() {
         std::fprintf(stderr, "mm rank %u: prefill group width %u (STRIX_MM_PFX_DEPTH)\n", static_cast<unsigned>(opt.rank), pf_group);
     }
     if (pf != nullptr || pf_comm_interleave) {  // at start-up: no multi-GB allocation inside a prefill (KFD queue eviction)
-        pf_moe_cap = moe_opt ? strix::pair::prefill_group::moe_width(pf_moe_group, pf_group) : 1U;
+        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
+        const auto workspaces = strix::pair::prefill_group::moe_workspaces(
+            moe_opt, opt.slots, pf_group, pf_moe_group, pf_slots_rows, opt.max_rows);
+        pf_moe_cap = workspaces.prompt_width;
         if (pf_moe_cap > 1) {
             pf_gws_bytes = mmoe::prefill_moe_group_workspace_bound(static_cast<std::uint32_t>(pf_moe_cap * T));
             hip_ok(hipMalloc(&pf_gws, pf_gws_bytes), "prefill group moe workspace");
             std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                          static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
         }
-        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
-        const bool slots_moe = moe_opt && pf_group >= 2 && pf_slots_rows != 0;
-        if (slots_moe) {
-            pf_sws_rows = static_cast<std::uint32_t>(std::min<std::size_t>(std::size_t{pf_group} * pf_slots_rows,
-                                                                          std::size_t{pf_group} * T));
+        pf_sws_rows = workspaces.slot_rows;
+        if (pf_sws_rows) {
             pf_sws_bytes = mmoe::prefill_moe_group_workspace_bound(pf_sws_rows);
             if (pf_gws != nullptr && pf_gws_bytes >= pf_sws_bytes) {
                 pf_sws = pf_gws;  // the long-prompt workspace already covers it (same stream, never concurrent)
@@ -720,7 +785,7 @@ void Engine::Impl::alloc() {
                          static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0);
         }
         for (unsigned g = 1; g < pf_group; ++g) {
-            if (pf_moe_cap > 1 || slots_moe) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
+            if (workspaces.separate_routes()) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
             grp_h.push_back(dalloc<float>(T * kHidden));
             grp_hn.push_back(dalloc<float>(T * kHidden));
             if (pf_comm_interleave) {
@@ -1115,11 +1180,14 @@ std::vector<float> Engine::gate_logits(std::span<const std::uint32_t> tokens, st
 }
 std::uint32_t Engine::agree(std::uint32_t value) { return impl_->agree(value); }
 std::uint32_t Engine::peer(std::uint32_t value) { return impl_->peer(value); }
-std::vector<float> Engine::last_logits(std::size_t rows) const {
+std::vector<float> Engine::last_logits(std::size_t rows) const { return last_logits_range(0, rows); }
+std::vector<float> Engine::last_logits_range(std::size_t first, std::size_t rows) const {
     if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
-    if (rows == 0 || rows > impl_->opt.step_rows) throw std::invalid_argument("last_logits: target row capacity");
+    if (!rows || first >= impl_->opt.step_rows || rows > impl_->opt.step_rows - first)
+        throw std::invalid_argument("last_logits: target row capacity");
     std::vector<float> out(rows * impl_->vn);
-    hip_ok(hipMemcpy(out.data(), impl_->logits, out.size() * 4, hipMemcpyDeviceToHost), "last logits");
+    hip_ok(hipMemcpy(out.data(), impl_->logits + first * impl_->vn, out.size() * sizeof(float), hipMemcpyDeviceToHost),
+           "last logits");
     return out;
 }
 void Engine::abort(const std::string& reason) { impl_->comm.transport().abort(reason); }
@@ -1193,6 +1261,11 @@ void Engine::export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uin
 }
 void Engine::import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false);
+}
+void Engine::import_prefix(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, const void* host) {
+    if (!host || !rows || rows > captured || captured > impl_->opt.capacity)
+        throw std::invalid_argument("import_prefix: invalid saved image");
+    impl_->state_rows(slot, 0, rows, static_cast<std::uint8_t*>(const_cast<void*>(host)), false, 0, kLayers, captured);
 }
 void Engine::import_layer(std::uint32_t slot, unsigned layer, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false, layer, layer + 1);

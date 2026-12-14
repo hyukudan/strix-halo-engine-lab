@@ -14,7 +14,8 @@ A group that requires ownership leases must first drain and restart as independe
   Omit `lockstep_ms` and pair prefill. Use the direct router command without the replica-only
   `--description` or `--pair` admission. The leader owns its usual rank protocol.
 - A detachable pair requires a coordinated backend on both workers. The shared host protocol
-  and tests are available. No native model binding or automatic qualification is supplied here.
+  and binding hooks require an independently admitted worker on each rank.
+  The DeepSeek V4.1 sharded launcher keeps a single leader and cannot detach.
   Do not point two independent workers at a shared transport.
 
 Use the same execution identity on every endpoint. Keep the calibration private. These illustrative
@@ -103,6 +104,15 @@ execution and layout must match that plan. Install `ReplicaOptions::handoff`, ca
 bounded control path for the follower to request a split. The queue and callbacks must outlive
 admission. Serialize device reservations against incompatible grants. Reserve all needed slots
 and KV before publishing a grant. A split retires the duplicate reservation only after publication.
+
+For a replicated cohort, `bind_cohort_ownership` installs the same coordinator
+on the control loop and the worker endpoint. The worker must publish its execution
+identity and independent capacity. It must own the complete draft state when
+drafting is enabled. A distributed lane store and a detachable cohort cannot share
+an ownership epoch. The DeepSeek adapter checks the worker's rank and admitted
+width. A curve for C=2 through C=8 prices concurrent requests. A joint cohort
+must drain to one live lane or idle before a split. Host fixtures use synthetic
+prices and complete state doubles. They grant no model or hardware qualification.
 
 The shared admission hook pins each independent request before calling the reservation callback.
 The pin lasts through final lane cleanup, including client cancellation. A join declines if either

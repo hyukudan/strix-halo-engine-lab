@@ -21,14 +21,18 @@
 // the resident steps (stream mode). Both modes run the same real-weight arithmetic, so the codes are the ones the steps were
 // searched on. FAST / TURBO class only.
 //
-// Cost (prediction, not a measurement): a layer's image is decoded and transformed on every pass (the experts are not
-// resident in this form): about 70 integer / FP32 operations per weight element, plus the 4-bit trellis read.
+// Cost (prediction, not a measurement): a layer's image is decoded and transformed once per run of passes of that layer
+// on one stream (the experts are not resident in this form; exl3_rot_residency.hpp CodesResidency reuses the codes for
+// the next chunk of a layer-major group): about 70 integer / FP32 operations per weight element, plus the 4-bit trellis
+// read, for every expert of the bank whatever the chunk's rows.
 #include "core/iu4a4_rot.hpp"
+#include "moe_core/exl3_rot_residency.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
 #include "moe_core/routed_iu4a4.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace strix::moe_core::exl3_rot {
@@ -107,6 +111,49 @@ inline void real_block(const Matrix& m, unsigned out, unsigned ob, unsigned b, f
 
 namespace detail {
 
+// Pass 1 of exl3_rot_kernel at trellis width Bits, run form: wave `wave` takes the input tile b * 8 + wave (16 decoded
+// rows kk = 16 wave + r), lane `lane` the outputs n = lane + 32 j of the block (j < 4, output tiles ob * 8 + lane / 16 + 2 j,
+// tile column lane % 16 for every j). Each (input tile, n) is one run of 16 states: the shared Fragment reader
+// (core/trellis_codec.hpp, lane = output column, its 16 input coordinates) loads Fragment::kLoads words per run (kNL:
+// 6 at 3 and 4 bits, 10 at 8 bits) and takes state r with compile-time word and shift, where decoded() read two
+// dependent ring words per element (128 loads per lane). The values are Mul1::value of the same 16-bit states, so every
+// row kk is the same 4 floats per lane as the element form; hadamard128, the svh scale and the swizzled store are the
+// element form's operations on them (the rows only move between waves: each row's transform is lane-local per row).
+// Host check of the geometry against Format::state for every width, column and r: tests/moe_core/exl3_rot_run_decoder_host_tests.cpp.
+template <int Bits>
+__device__ __forceinline__ void pass1_runs(const Matrix& m, unsigned out, unsigned ob, unsigned b, unsigned wave, unsigned lane,
+                                           float* tile, const float (&scale)[4]) {
+#pragma clang fp contract(off)
+    namespace tr = strix::core::trellis;
+    using Reader = tr::Fragment<Bits>;
+    static_assert(Reader::kLoads == ((47 + 27 * Bits) >> 5) + 2, "the run window the host test checks");
+    const Reader reader(static_cast<int>(lane % 16U));
+    std::uint32_t nrm[4][Reader::kNormalized];
+    {  // all 4 x kLoads loads issue before the first normalize
+        std::uint32_t raw[4][Reader::kLoads];
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j)
+            reader.issue(m.trellis + tr::Format::tile(b * 8U + wave, ob * 8U + lane / 16U + 2U * j, out / 16U, Bits), raw[j]);
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) reader.normalize(raw[j], nrm[j]);
+    }
+    const auto row = [&]<int R>() __attribute__((always_inline)) {  // inlined: nrm stays in registers
+        float v[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) v[j] = tr::Mul1::value(Reader::template state<R>(nrm[j]));
+        core::hadamard128(v, lane);
+        const unsigned kk = 16U * wave + static_cast<unsigned>(R);
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) {
+            const unsigned n = lane + 32U * j;
+            tile[n * 128U + (kk ^ (n & 31U))] = v[j] * scale[j];
+        }
+    };
+    [&]<int... R>(std::integer_sequence<int, R...>) __attribute__((always_inline)) {
+        (row.template operator()<R>(), ...);  // rows r = 0..15 in order
+    }(std::make_integer_sequence<int, 16>{});
+}
+
 // One workgroup: expert blockIdx.y, output block ob and input block b from blockIdx.x. kind: 0 gate, 1 up (rows of the
 // paired image, rot columns paired_index), 2 down (rot column = row). Build = true: search the block's step under `rule`
 // and store it; false: encode the codes at the stored step. n_total = outputs of the rotated image (2 inter or hidden).
@@ -120,20 +167,32 @@ __global__ __launch_bounds__(256) void exl3_rot_kernel(const Matrix* __restrict_
     const unsigned ob = blockIdx.x / blocks_in, b = blockIdx.x % blocks_in;
     const Matrix m = mats[e];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    // Pass 1: a wave per decoded input row k (lanes = outputs lane + 32 j): output transform, svh.
+    // Pass 1: each decoded input row kk (lanes = outputs lane + 32 j): output transform, svh. Run form per width
+    // (pass1_runs: wave w = input tile w, 16 states per (tile, output) from one window); m.bits is uniform per workgroup.
     float scale[4];
 #pragma unroll
     for (unsigned j = 0; j < 4U; ++j) scale[j] = core::trellis::half_bits_to_float(m.svh[ob * 128U + lane + 32U * j]);
-    for (unsigned kk = wave; kk < 128U; kk += 8U) {
-        float v[4];
+    switch (m.bits) {
+        case 2U: pass1_runs<2>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 3U: pass1_runs<3>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 4U: pass1_runs<4>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 5U: pass1_runs<5>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 6U: pass1_runs<6>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 7U: pass1_runs<7>(m, out, ob, b, wave, lane, tile, scale); break;
+        case 8U: pass1_runs<8>(m, out, ob, b, wave, lane, tile, scale); break;
+        default:  // not admitted (matrix_ok: 2..8); the element form, a wave per row kk = wave + 8 i
+            for (unsigned kk = wave; kk < 128U; kk += 8U) {
+                float v[4];
 #pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) v[j] = decoded(m, out, b * 128U + kk, ob * 128U + lane + 32U * j);
-        core::hadamard128(v, lane);
+                for (unsigned j = 0; j < 4U; ++j) v[j] = decoded(m, out, b * 128U + kk, ob * 128U + lane + 32U * j);
+                core::hadamard128(v, lane);
 #pragma unroll
-        for (unsigned j = 0; j < 4U; ++j) {
-            const unsigned n = lane + 32U * j;
-            tile[n * 128U + (kk ^ (n & 31U))] = v[j] * scale[j];
-        }
+                for (unsigned j = 0; j < 4U; ++j) {
+                    const unsigned n = lane + 32U * j;
+                    tile[n * 128U + (kk ^ (n & 31U))] = v[j] * scale[j];
+                }
+            }
+            break;
     }
     __syncthreads();
     // Pass 2: a half-wave per real row (8 inputs per lane): input transform, suh, rot rotation, step / codes.
@@ -167,28 +226,30 @@ __global__ __launch_bounds__(256) void exl3_rot_kernel(const Matrix* __restrict_
                 amax = o > amax ? o : amax;
             }
             step = core::integer_math::a4_step_f(amax);
-            if (rule == rot::WeightRule::mse_clip) {  // rot::weight_step: first least error, errors summed in ascending k
-                float best = 0.0F;
-                for (unsigned c = 0; c < core::integer_math::kA4ClipSteps; ++c) {
-                    const float s = core::integer_math::a4_step_f(amax * core::integer_math::a4_clip_ratio(c));
-                    float dd[8];
+            if (rule == rot::WeightRule::mse_clip) {  // uniform over the launch: every thread meets every barrier
+                // rot::weight_step, bit for bit (the form of grouped_iu4a4_csr stream_steps_kernel): the rotated block goes
+                // to LDS in place of the tile row it came from (only this half-wave reads row nl, once), then lane `sub`
+                // sums candidates sub and sub + 16 serially (rot::candidate_error: ascending k from 0, a4_code_f's codes)
+                // with the block maximum it already holds, the errors go to the head of the same dead row, and
+                // rot::pick_step takes the first least error. No LDS beyond the 64 KB tile. The replaced form summed
+                // each candidate as a 16-hop __shfl chain on all 16 lanes (each lane re-adding its 8 terms per hop).
+                constexpr unsigned kCand = rot::weight_candidates(rot::WeightRule::mse_clip);
+                static_assert(kCand <= 32U && kCand <= rot::kBlock, "two candidates per lane; the errors fit one row");
+                float* row = tile + nl * 128U;
+                __syncthreads();  // every lane of the half-wave has read its swizzled inputs of row nl
 #pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j) {
-                        const float d = v[j] - s * static_cast<float>(core::integer_math::a4_code_f(v[j], s));
-                        dd[j] = d * d;
-                    }
-                    float acc = 0.0F;
-                    for (unsigned l = 0; l < 16U; ++l) {  // lane l extends the running sum by its 8 terms
-                        float t = acc;
+                for (unsigned j = 0; j < 8U; ++j) row[sub * 8U + j] = v[j];
+                __syncthreads();
+                float err[2] = {0.0F, 0.0F};
 #pragma unroll
-                        for (unsigned j = 0; j < 8U; ++j) t += dd[j];
-                        acc = __shfl(t, static_cast<int>(l), 16);
-                    }
-                    if (c == 0U || acc < best) {
-                        best = acc;
-                        step = s;
-                    }
-                }
+                for (unsigned r = 0; r < 2U; ++r)
+                    if (sub + 16U * r < kCand) err[r] = rot::candidate_error(row, rot::weight_candidate(amax, sub + 16U * r, rule), rule);
+                __syncthreads();  // the row's values are dead: its head takes the errors in candidate order
+#pragma unroll
+                for (unsigned r = 0; r < 2U; ++r)
+                    if (sub + 16U * r < kCand) row[sub + 16U * r] = err[r];
+                __syncthreads();
+                step = rot::pick_step(amax, row, rule);
             }
             if (sub == 0U) steps[at] = step;
         } else {
@@ -217,7 +278,9 @@ inline hipError_t launch_matrix(const Matrix* mats, unsigned experts, unsigned i
 template <bool Build>
 inline hipError_t run_layer(const Bank& w, unsigned experts, unsigned hidden, unsigned inter, bool down, std::uint8_t* scratch,
                             float* steps, rot::WeightRule rule, hipStream_t s) {
-    if (!supported(hidden, inter) || !w.gate || !w.up || (down && !w.down) || (!Build && (!scratch || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U)))
+    // The 16-level rule (rot::WeightRule::mse_s16) is not bound here: this source searches amax / mse_clip only.
+    if (!supported(hidden, inter) || !w.gate || !w.up || (down && !w.down) || (!Build && (!scratch || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U)) ||
+        rule == rot::WeightRule::mse_s16)
         return hipErrorInvalidValue;
     const csr::StreamLayout l = csr::stream_layout(experts, hidden, inter, down);
     std::uint8_t* gu = Build ? nullptr : scratch + l.gate_up_codes;
@@ -254,6 +317,7 @@ struct Layer {
     Matrix* tables{};  // device [3][experts]: gate, up, down
     float* steps{};    // device csr::step_table_floats
     unsigned experts{}, hidden{}, inter{};
+    std::uint64_t serial{};  // next_layer_serial() of build_layer (the CodesResidency key); 0 = not built
     [[nodiscard]] Bank bank() const noexcept { return {tables, tables + experts, tables + 2U * std::size_t{experts}}; }
     [[nodiscard]] bool built() const noexcept { return tables != nullptr; }
 };
@@ -287,6 +351,7 @@ inline hipError_t build_layer(Layer& layer, const Slices* host, unsigned experts
         (void)hipFree(l.steps);
         return r;
     }
+    l.serial = next_layer_serial();
     layer = l;
     return hipSuccess;
 }
@@ -310,7 +375,14 @@ struct Pass {
     std::uint8_t* base{};
     unsigned capacity{}, hidden{}, inter{};
     std::size_t off_ws{}, off_eo{}, off_status{}, off_codes{}, bytes{};
+    mutable CodesResidency held{};  // the layer whose codes the scratch holds (stream-ordered, one owner)
+    // Resident layer codes (opt-in, reserve_slots): one device buffer of codes_bytes() per slot; CodesSlots says which
+    // layer each holds. A slotted layer's passes read its slot and never encode again; other layers use the scratch.
+    std::vector<std::uint8_t*> slot_codes;
+    mutable CodesSlots slots{};
     static constexpr std::size_t align(std::size_t v) noexcept { return csr::align256(v); }
+    // Bytes of one layer's codes (= the scratch's codes region and one slot).
+    [[nodiscard]] std::size_t codes_bytes() const noexcept { return csr::stream_layout(Experts, hidden, inter, true).bytes; }
     hipError_t create(unsigned cap, unsigned h, unsigned i) {
         if (base || cap == 0U || !supported(h, i)) return hipErrorInvalidValue;
         capacity = cap, hidden = h, inter = i;
@@ -321,22 +393,78 @@ struct Pass {
         bytes = off_codes + csr::stream_layout(Experts, h, i, true).bytes;
         return hipMalloc(reinterpret_cast<void**>(&base), bytes);
     }
+    // `count` resident slots, all or none (fail closed: on any allocation failure every slot is freed, the error is
+    // returned and cleared, and the passes keep the one scratch). Replaces earlier slots. create() first.
+    hipError_t reserve_slots(unsigned count) {
+        release_slots();
+        if (!base) return hipErrorInvalidValue;
+        slot_codes.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            std::uint8_t* p = nullptr;
+            if (const hipError_t e = hipMalloc(reinterpret_cast<void**>(&p), codes_bytes()); e != hipSuccess) {
+                release_slots();
+                (void)hipGetLastError();
+                return e;
+            }
+            slot_codes.push_back(p);
+        }
+        slots.reset(count);
+        return hipSuccess;
+    }
+    void release_slots() {
+        for (std::uint8_t* p : slot_codes) (void)hipFree(p);
+        slot_codes.clear();
+        slots.reset(0U);
+    }
     void release() {
+        release_slots();
         (void)hipFree(base);
         *this = {};
     }
     // Raw slot rows of the last pass: eo[row * TopK + slot][hidden] (FP32, unweighted).
     [[nodiscard]] const float* eo() const noexcept { return reinterpret_cast<const float*>(base + off_eo); }
-    // Encode the layer's codes, run the routed pass over `rows` prompt rows (ids device [rows][TopK]) and publish a bad status
-    // as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
+    [[nodiscard]] bool admits(const Layer& layer) const noexcept {
+        return base && layer.built() && layer.experts == Experts && layer.hidden == hidden && layer.inter == inter;
+    }
+    // The layer's codes: a layer with a resident slot on this stream is already encoded there; a layer that can take a
+    // free slot is encoded into it (once, CodesSlots); any other layer goes to the scratch, enqueued unless the scratch
+    // already holds this layer's codes from this stream (CodesResidency; same bytes). *encoded (optional) says whether
+    // this call enqueued an encode.
+    hipError_t encode(const Layer& layer, hipStream_t s, bool* encoded = nullptr) const {
+        if (encoded) *encoded = false;
+        if (!admits(layer)) return hipErrorInvalidValue;
+        if (slots.find(layer.serial, s) >= 0) return hipSuccess;
+        if (const int slot = slots.claim(layer.serial, s); slot >= 0) {
+            if (const hipError_t e = enqueue_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, slot_codes[static_cast<std::size_t>(slot)], s);
+                e != hipSuccess) {
+                slots.drop(slot);  // a failed encode holds nothing
+                return e;
+            }
+            if (encoded) *encoded = true;
+            return hipSuccess;
+        }
+        if (held.holds(layer.serial, s)) return hipSuccess;
+        held.clear();  // the scratch is being overwritten: a failure below leaves it holding nothing
+        if (const hipError_t e = enqueue_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, base + off_codes, s); e != hipSuccess)
+            return e;
+        held.hold(layer.serial, s);
+        if (encoded) *encoded = true;
+        return hipSuccess;
+    }
+    // Where the layer's codes are for a pass on stream s (after encode): its slot, else the scratch.
+    [[nodiscard]] std::uint8_t* codes_of(const Layer& layer, hipStream_t s) const noexcept {
+        const int slot = slots.find(layer.serial, s);
+        return slot >= 0 ? slot_codes[static_cast<std::size_t>(slot)] : base + off_codes;
+    }
+    // Encode the layer's codes (encode: once per layer and stream), run the routed pass over `rows` prompt rows (ids device
+    // [rows][TopK]) and publish a bad status as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
     template <class Input, class Act>
     hipError_t run(const Layer& layer, const std::uint32_t* ids, unsigned rows, const Input& input, const Act& act, unsigned* flag,
                    unsigned mask, hipStream_t s) const {
-        if (!base || !layer.built() || layer.experts != Experts || layer.hidden != hidden || layer.inter != inter || rows == 0U || rows > capacity)
-            return hipErrorInvalidValue;
-        auto* codes = base + off_codes;
+        if (!admits(layer) || rows == 0U || rows > capacity) return hipErrorInvalidValue;
         auto* status = reinterpret_cast<unsigned*>(base + off_status);
-        if (const hipError_t e = enqueue_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, codes, s); e != hipSuccess) return e;
+        if (const hipError_t e = encode(layer, s); e != hipSuccess) return e;
+        auto* codes = codes_of(layer, s);
         if (const hipError_t e = hipMemsetAsync(status, 0, sizeof(unsigned), s); e != hipSuccess) return e;
         const csr::Image image = csr::stream_image(codes, layer.steps, Experts, hidden, inter, true);
         const routed_iu4a4::Buffers b{reinterpret_cast<unsigned*>(base), base + off_ws, reinterpret_cast<float*>(base + off_eo), status};
@@ -413,6 +541,27 @@ struct RoutedWithShared {
         capacity = 0;
     }
     [[nodiscard]] bool ready() const noexcept { return aux != nullptr; }
+    // Resident codes of `count` layers in both banks (Pass::reserve_slots, all or none); slot_bytes() per layer.
+    [[nodiscard]] std::size_t slot_bytes() const noexcept { return routed.codes_bytes() + shared.codes_bytes(); }
+    hipError_t reserve_slots(unsigned count) {
+        hipError_t e = routed.reserve_slots(count);
+        if (e == hipSuccess) e = shared.reserve_slots(count);
+        if (e != hipSuccess) {
+            routed.release_slots();
+            shared.release_slots();
+        }
+        return e;
+    }
+    [[nodiscard]] unsigned slots_used() const noexcept { return routed.slots.used(); }
+    // Both banks' codes (Pass::encode: once per layer and stream). run() calls it too; an engine calls it first to time the
+    // encode apart from the pass. *encoded (optional): whether any bank enqueued an encode.
+    hipError_t encode(const Layer& routed_layer, const Layer& shared_layer, hipStream_t s, bool* encoded = nullptr) const {
+        bool r = false, sh = false;
+        hipError_t e = routed.encode(routed_layer, s, &r);
+        if (e == hipSuccess) e = shared.encode(shared_layer, s, &sh);
+        if (encoded) *encoded = r || sh;
+        return e;
+    }
     template <class Input, class Act>
     hipError_t run(const Layer& routed_layer, const Layer& shared_layer, const std::uint32_t* routes, unsigned rows, const Input& input,
                    const Act& act, unsigned* flag, unsigned mask, float* out, hipStream_t s) const {

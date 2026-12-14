@@ -16,7 +16,7 @@ void set_fast_moe(int) { ++process_wide_writes; }
 void set_fast_engram(int) { ++process_wide_writes; }
 }
 namespace attn {
-constexpr unsigned kWindow = 128, kHeadDim = 512;
+constexpr unsigned kWindow = 128, kHeadDim = 512, kHeads = 64;
 namespace hip {
 struct Mirror {
     const std::uint16_t* src;
@@ -63,6 +63,7 @@ struct DevicePrefill {
         PrefillOptions options;
         bool task = false, broken = false, flash_run = true;
         Dev<std::uint16_t> ring16, kv16;
+        Dev<float> flash_partial;
         struct Role { unsigned ratio; };
         std::vector<Role> roles{{0}, {8}, {2}};
         unsigned prefill_capacity = 4096;

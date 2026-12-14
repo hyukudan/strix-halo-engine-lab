@@ -7,7 +7,10 @@ strix-hy4-placement-tests	SRC:tests/data/hy4/q4km-component-bytes.tsv	committed	
 strix-hy4-tokenizer-tests	PACK	committed	shared BPE tokenizer hy_v4 rule (pack header when PACK is given)
 strix-hy4-chat-tests	-	committed	HY4 chat template data on the shared chat kit
 strix-hy4-host-ref-tests	PACK	committed	CPU oracle hy4-host-ref-v1 on the tiny config (+ pack header config)
-hy4_serve_tests	-	committed	HY4 ServiceFactory on the shared serve shell, one resolver
+strix-hy4-hip-plan-tests	PACK	committed	HY4 ring handoff, cache sizes and prompt windows
+strix-hy4-slot-engine-tests	-	committed	HY4 packed verification, rollback and MTP passes
+hy4_serve_tests	SRC:.	committed	HY4 ServiceFactory on the shared serve shell, one resolver
+hy4_audit_host_tests	-	committed	HY4 host contracts for window inputs, request options and pair admission
 strix-wfmt-gguf-tensor-map-tests	-	committed	shared tensor naming map + GGUF type 43 by file (tests/wfmt build: --wfmt-build)
 strix-mla-contract-tests	-	committed	shared MLA attention contract: absorbed latent, list | window selection (hy4_attn)
-block-parallel-spec	-	pending	shared block-parallel drafter contract, DFly2 (hy4_spec, not committed)
+strix-spec-block-parallel-tests	-	committed	shared block-parallel drafter contract and DFly2 policy (strix_spec)

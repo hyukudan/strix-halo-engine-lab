@@ -6836,8 +6836,11 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     if (Recompute && qpf2k_hc_proj_tile() != 0U) {
                         if constexpr (Recompute) {
                             const unsigned tile = std::max(qpf2k_hc_proj_tile(), 16U);
+                            // 128 rows (RT 8, 512 threads) where the geometry admits it, else 64.
+                            constexpr bool wide_tile = ::strix::core::hc::recompute_projection_admits_wide<G>();
+                            const unsigned row_tiles = ::strix::core::hc::recompute_projection_row_tiles<G>(tile);
                             // Full-width recompute projection: one block per row tile, same bytes (see hip_qpf2k_hc.inc).
-                            const dim3 tiles((wide.count + tile - 1U) / tile);
+                            const dim3 tiles(::strix::core::hc::recompute_projection_blocks(wide.count, row_tiles));
                             const auto launch = [&]<unsigned RT, unsigned LowMode>() {
                                 if constexpr (kFastPath || LowMode == 0U || LowMode == 4U) {
                                     using Tile = ::strix::core::hc::RecomputeProjectionTile<G, RT>;
@@ -6846,10 +6849,18 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                                 } else throw std::logic_error("HC recompute: low mode not compiled for this geometry");
                             };
+                            if (tile == 128U) {
+                                static std::atomic<bool> tile_witnessed{false};
+                                if (!tile_witnessed.exchange(true))
+                                    std::fprintf(stderr, "qpf2k HC projection tile: requested=128 rows=%u threads=%u (rows %u)\n",
+                                        16U * row_tiles, row_tiles == 8U ? 512U : 256U, wide.count);
+                            }
                             const auto shaped = [&]<unsigned LowMode>() {
-                                if (tile == 16U) launch.template operator()<1U, LowMode>();
-                                else if (tile == 32U) launch.template operator()<2U, LowMode>();
-                                else launch.template operator()<4U, LowMode>();
+                                if (row_tiles == 1U) launch.template operator()<1U, LowMode>();
+                                else if (row_tiles == 2U) launch.template operator()<2U, LowMode>();
+                                else if (row_tiles == 8U) {
+                                    if constexpr (wide_tile) launch.template operator()<8U, LowMode>();
+                                } else launch.template operator()<4U, LowMode>();
                             };
                             switch (low_mode) {
                             case 1U: shaped.template operator()<1U>(); break;
@@ -6931,19 +6942,27 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 std::uint64_t{4U} * config.hidden_size * H::up_row_bytes, wide.count, stream) : up);
             const dim3 grid((wide.count + 31U) / 32U, config.hidden_size / 128U);
             const bool vec8 = qpf2k_hc_out16_vec8();
-            // Schedule form (STRIX_QPF2K_HC_OUT16_FORM, default the incumbent kernel). The packed operand is the bank's
+            // Schedule form (STRIX_QPF2K_HC_OUT16_FORM; unset = form 4 where it applies, else the incumbent kernel). The packed operand is the bank's
             // FP16 image of this up tensor; without it the form keeps the Q8 decode. Inverse reuse and the vec8
             // epilogue stage through the incumbent's 32-row buffers and keep it.
             const void* packed_up = (weight_bank && !q8_bf16) ? ::strix::core::hc::find_weight_entry(
                 weight_bank->up16_entries, reinterpret_cast<std::uintptr_t>(up), up_generation) : nullptr;
+            // Form 4 preloads the recompute stream rows as 16-byte vectors: a recompute call whose rows admit them, on a
+            // geometry with one input vector per thread and stage.
+            const bool preload_admitted = Recompute && wide.recompute_input &&
+                ::strix::core::hc::Out16PreloadForm<4U, true>::admits_rank_blocks(G::rank_blocks) &&
+                ::strix::core::hc::Out16Vec8Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(wide.recompute_input),
+                    wide.recompute_stride, config.hidden_size);
             const auto form = ::strix::core::hc::out16_selection(qpf2k_hc_out16_form(), packed_up != nullptr,
-                inverse_reuse || (Recompute && vec8));
+                inverse_reuse || (Recompute && vec8), preload_admitted);
             if (!form.incumbent()) {
                 static std::atomic<unsigned> form_witnessed{0U};
-                const unsigned form_bit = 1U << ((form.row_tiles == 4U ? 2U : 0U) + (form.packed_up ? 1U : 0U));
+                const unsigned form_bit = 1U << ((form.row_tiles == 4U ? 2U : 0U) + (form.packed_up ? 1U : 0U) +
+                    (form.preload ? 4U : 0U));
                 if (!(form_witnessed.fetch_or(form_bit) & form_bit))
-                    std::fprintf(stderr, "qpf2k HC out16 form: rows=%u up=%s barrier=lds (rows %u)\n", 16U * form.row_tiles,
-                        form.packed_up ? "packed-fp16" : "q8", wide.count);
+                    std::fprintf(stderr, "qpf2k HC out16 form: rows=%u up=%s barrier=lds input=%s (rows %u)\n",
+                        16U * form.row_tiles, form.packed_up ? "packed-fp16" : "q8",
+                        form.preload ? "lds-preload" : "epilogue", wide.count);
                 const auto launch_form = [&]<typename Storage, class Form>() {
                     const dim3 form_grid(Form::row_groups(wide.count), config.hidden_size / Form::features);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<Storage, Recompute, G, false, Form>),
@@ -6955,6 +6974,14 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     else launch_form.template operator()<float, Form>();
                 };
                 namespace hcf = ::strix::core::hc;
+                if constexpr (Recompute && hcf::Out16PreloadForm<4U, true>::admits_rank_blocks(G::rank_blocks)) {
+                    // Admission puts the preload form on the packed 64-row form of an admitted geometry only.
+                    if (form.preload) {
+                        form_by_storage.template operator()<hcf::Out16PreloadForm<4U, true>>();
+                        check_hip(hipGetLastError(), "qpf2k HC out16 form launch");
+                        return;
+                    }
+                }
                 if (form.row_tiles == 4U) {
                     if (form.packed_up) form_by_storage.template operator()<hcf::Out16Form<4U, true, true>>();
                     else form_by_storage.template operator()<hcf::Out16Form<4U, false, true>>();
@@ -7867,7 +7894,8 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
         return {};
     const bool q8_bf16 = config.prefill_q8_bf16;
     const bool cache_up = qpf2k_hc_upcopy();
-    // The packed FP16 up operand of the out16 schedule forms 2 and 3 (the Q8 x BF16 output form does not read it).
+    // The packed FP16 up operand of the out16 schedule forms 2..4 and of the unset (auto) form; the Q8 x BF16 output
+    // form does not read it.
     const bool cache_up16 = qpf2k_hc_out16_form() >= 2U && !q8_bf16;
     const int device = hip_prefill_device();
     struct Cached {

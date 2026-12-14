@@ -19,9 +19,12 @@
 // selected for that layer (no drafter KV). Block rows see each other by `mask`.
 // Cost: one forward for any k <= max_drafts -> the cost is FLAT in k (BlockConfig flush = pass, step = 0).
 // Exactness: drafts are arbitrary ids; BlockSpeculator's greedy verify keeps emitted == serial greedy decode.
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -182,6 +185,24 @@ struct MoeVerifyBytes {
 [[nodiscard]] double break_even_emitted(double plain_ms, double verify_ms, double draft_ms);
 // Mean emitted tokens per step for per-depth acceptance alpha and `rows` verify rows: sum_{i<rows} alpha^i.
 [[nodiscard]] double expected_emitted(double alpha, std::uint32_t rows);
+
+// A supplied verify table replaces both plain-step probes. All participants
+// in a collective forward must agree on its presence before calling this.
+template <class Forward>
+[[nodiscard]] std::optional<double> probe_verify_step(Forward& forward, std::uint32_t anchor,
+                                                      std::span<const double> supplied = {}) {
+    if (!supplied.empty()) return std::nullopt;
+    using Clock = std::chrono::steady_clock;
+    const auto trial = [&] {
+        const auto start = Clock::now();
+        (void)forward.step_greedy(anchor);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        forward.rewind();
+        return ms;
+    };
+    const double first = trial();
+    return std::min(first, trial());
+}
 
 // Verify seed table of the Arbiter (BlockDrafter::seed_verify_ms / Arbiter::seed_cost) from the bytes of a routed-MoE
 // verify pass: ms[R - 1] = fixed + verify_gb(m, R) / gbps for R = 1 .. max_rows, where fixed = plain_ms - verify_gb(m, 1)

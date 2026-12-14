@@ -4,14 +4,17 @@
 // device-fact exchange and canonical plan-hash agreement. Host transport only;
 // every call here runs before any device owner is constructed.
 #include "strix/deploy/plan.hpp"
+#include "strix/device/process_topology.hpp"
 #include "strix/dist/mesh.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix::deploy {
@@ -35,16 +38,30 @@ inline bool pinned(const Spec& s, const std::string& name) {
     return s.pins.contains(name) || s.pins.contains("memory." + name);
 }
 
+// A planning snapshot of the same observations for partition and deployment.
+// Never mutate the process declaration or publish rank-local facts as peer facts.
+struct RankedInventory {
+    device::Topology topology;
+    std::vector<DeviceFacts> devices;
+};
+[[nodiscard]] RankedInventory bind_topology(const device::Topology& topology, std::vector<DeviceFacts> devices,
+                                             std::optional<unsigned> only_rank = {});
+
+inline std::vector<DeviceFacts> apply_rank_budgets(std::vector<DeviceFacts> devices,
+                                                   std::optional<unsigned> only_rank = {}) {
+    const auto* topology = device::resolved_process_topology();
+    if (!topology || !device::topology_declared()) return devices;
+    return bind_topology(*topology, std::move(devices), only_rank).devices;
+}
+
 // Inspection: the orchestrator-supplied inventory with this rank's entry replaced
 // by the fresh local observation. Never invents a peer.
 inline std::vector<DeviceFacts> inspection_devices(const Spec& spec, unsigned rank, const DeviceFacts& local) {
     auto devices = spec.devices;
-    if (devices.empty()) devices.push_back(local);
-    else {
-        if (rank >= devices.size()) throw std::invalid_argument("deployment: rank outside supplied inventory");
-        devices[rank] = local;
-    }
-    return devices;
+    if (devices.empty()) return apply_rank_budgets({local}, rank);
+    if (rank >= devices.size()) throw std::invalid_argument("deployment: rank outside supplied inventory");
+    devices[rank] = local;
+    return apply_rank_budgets(std::move(devices));
 }
 
 inline void require_plan(const Plan& plan) {
@@ -95,7 +112,7 @@ inline std::vector<DeviceFacts> exchange_facts(unsigned rank, unsigned world, co
     dist::all_gather(rank, world, std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(all)), exchange);
     std::vector<DeviceFacts> devices(world);
     for (unsigned r = 0; r < world; ++r) devices[r] = r == rank ? local : detail::decode_facts(all[r], r);
-    return devices;
+    return apply_rank_budgets(std::move(devices));
 }
 
 // Two ranks over the pair's symmetric Exchange: the N = 2 form of exchange_facts (one exchange of one record).

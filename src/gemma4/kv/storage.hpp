@@ -1,6 +1,8 @@
 #pragma once
 
 #include "attn_core/kv_publication_plan.hpp"
+#include "strix/attn/derived_prefix.hpp"
+#include "strix/attn/partial_kv_commit.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "layout.hpp"
 #include "gemma4/engine/native_memory.hpp"
@@ -122,6 +124,8 @@ struct DeviceStream::Impl {
     ModelConfig config;
     std::uint32_t admitted = 0;
     std::uint64_t frontier = 0;
+    // A pipeline receiver has only the live suffix of remote rings at handoff.
+    std::uint64_t complete_at = 0;
     bool busy = false, poisoned = false;
     bool pooled = true;
     bool publish_batch = true;
@@ -138,8 +142,8 @@ struct DeviceStream::Impl {
     // stream, never read by the exact routes.
     std::shared_ptr<Fp16Mirror> fp16_mirror;
     std::int32_t decode_attention = -1; // DeviceStream::bind_decode_attention
-    // FAST flash prefill only: FP16 K / V^T packs of the global producers, rows [0, packed) valid (same append-only
-    // rule as the mirror); empty on a new or forked stream.
+    // FAST flash prefill only. Global packs start empty on a new stream or fork.
+    // The transaction advances their valid prefixes only after KV publication.
     std::shared_ptr<FlashPrefillPack> flash_pack;
     Impl() = default;
     Impl(const Impl&) = delete;
@@ -151,6 +155,8 @@ struct DeviceStream::Impl {
         std::shared_ptr<Impl> stream;
         std::uint64_t start;
         std::vector<detail::Overlay> overlay;
+        std::vector<attn::DerivedPrefix::Update> flash_updates;
+        attn::PartialKvCommit coverage;
         std::size_t rows = 0;
         std::size_t reserved = 0;
         bool evaluated = false, published = false, failed = false;

@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/hip_weight_uploader.hpp"
+#include "core/weight_upload_batch.hpp"
+#include "strix/env_flags.hpp"
+#include "vision/patch_output.hpp"
 #include "h3/vae/latent_stats.hpp"
 #include "h3/vae/vae_kernels.hpp"
 
@@ -180,7 +184,7 @@ struct DevLinear { _Float16 *w = nullptr, *b = nullptr; };
 // per-call device scratch, released on return or exception
 struct Scratch {
     std::vector<void*> p;
-    Scratch() = default;
+    Scratch() { p.reserve(16); }
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
     ~Scratch() { for (void* q : p) (void)hipFree(q); }
@@ -197,11 +201,11 @@ struct GpuDecoder::Dev {
     struct Layer { _Float16 *norm1, *norm2, *scale1, *scale2; DevLinear qkv, out, w1, w2; };
     std::vector<Layer> layers;
     DevLinear x_embed, proj;
-    _Float16 *registers = nullptr, *ln_w = nullptr, *ln_b = nullptr;
+    _Float16 *ln_w = nullptr, *ln_b = nullptr;
     hipStream_t st = nullptr;
     std::vector<void*> owned;
     ~Dev() {
-        (void)hipDeviceSynchronize();
+        if (st) (void)hipStreamSynchronize(st);
         for (void* p : owned) (void)hipFree(p);
         if (st) (void)hipStreamDestroy(st);
     }
@@ -224,27 +228,71 @@ struct GpuDecoder::Dev {
 
 GpuDecoder::GpuDecoder(const std::string& weights) {
     SafeTensors st(weights);
+    device_finalize_ = strix::envcfg::flag("STRIX_H3_VAE_DEVICE_FINALIZE", false);
+    reuse_ = strix::envcfg::flag("STRIX_H3_VAE_ALIAS", false);
     head_ = load_head(st, "");
+    if (head_.post_quant.in != kLatentC || head_.post_quant.out != kLatentC ||
+        head_.x_embed.in != kLatentC || head_.x_embed.out != kDim ||
+        head_.proj.in != kDim || head_.proj.out != kProj || head_.registers.size() != kRegisters * kDim ||
+        head_.norm_out_w.size() != kDim || head_.norm_out_b.size() != kDim)
+        throw std::invalid_argument("h3 vae fast decoder: unsupported head geometry");
     head_.latents_mean.resize(24);
     head_.latents_std.resize(24);
     for (int c = 0; c < 24; ++c) { head_.latents_mean[std::size_t(c)] = f2h(kLatentsMean[c]); head_.latents_std[std::size_t(c)] = f2h(kLatentsStd[c]); }
     auto dev = std::make_unique<Dev>();
     Dev& d = *dev;
+    d.layers.reserve(24);
+    d.owned.reserve(24 * 12 + 6);
     ck(hipStreamCreate(&d.st), "stream");
-    for (int l = 0; l < 24; ++l) {
-        const LayerH w = load_layer(st, l, "blocks.");
-        LinearH w1 = w.w1, p = w.w1;  // fused gated SiLU order
-        for (unsigned r = 0; r < unsigned(w1.out); ++r) {
-            const unsigned src = gpu::swiglu_source_row(r, unsigned(w1.out));
-            std::memcpy(p.w.data() + std::size_t(r) * std::size_t(w1.in), w1.w.data() + std::size_t(src) * std::size_t(w1.in), std::size_t(w1.in) * 2);
-            p.b[r] = w1.b[src];
-        }
-        d.layers.push_back({d.upload(w.norm1), d.upload(w.norm2), d.upload(w.scale1), d.upload(w.scale2), d.upload(w.qkv), d.upload(w.out),
-                            d.upload(p), d.upload(w.w2)});
+    // On exceptions, drain the queue before destroying its destinations.
+    std::unique_ptr<core::HipWeightUploader> uploader;
+    std::unique_ptr<core::WeightLoadQueue> queue;
+    if (strix::envcfg::flag("STRIX_H3_VAE_UPLOAD_BATCH", false)) {
+        uploader = std::make_unique<core::HipWeightUploader>();
+        queue = std::make_unique<core::WeightLoadQueue>(*uploader, core::WeightLoadOptions{});
     }
+    core::WeightLoadQueue::Ticket pending[2]{};
+    for (int l = 0; l < 24; ++l) {
+        // Bound converted host data as well as the queue's pinned images.
+        if (queue && l >= 2) queue->wait(pending[l % 2]);
+        LayerH w = load_layer(st, l, "blocks.", true);
+        if (w.norm1.size() != kDim || w.norm2.size() != kDim ||
+            w.scale1.size() != kDim || w.scale2.size() != kDim ||
+            w.qkv.in != kDim || w.qkv.out != kQkv || w.out.in != kDim || w.out.out != kDim ||
+            w.w1.in != kDim || w.w1.out != kFf2 || w.w2.in != kFf || w.w2.out != kDim)
+            throw std::invalid_argument("h3 vae fast decoder: unsupported block geometry");
+        auto& dst = d.layers.emplace_back();
+        core::WeightUploadBatch batch;
+        const auto add = [&](_Float16*& view, H16& v) {
+            if (!queue) {
+                view = d.upload(v);
+                return;
+            }
+            const auto count = v.size();
+            batch.append(view, count, [data = std::move(v)](std::uint8_t* image) {
+                std::memcpy(image, data.data(), data.size() * sizeof(half_bits));
+            });
+        };
+        const auto linear = [&](DevLinear& view, LinearH& src) {
+            add(view.w, src.w);
+            add(view.b, src.b);
+        };
+        add(dst.norm1, w.norm1);
+        add(dst.norm2, w.norm2);
+        add(dst.scale1, w.scale1);
+        add(dst.scale2, w.scale2);
+        linear(dst.qkv, w.qkv);
+        linear(dst.out, w.out);
+        linear(dst.w1, w.w1);
+        linear(dst.w2, w.w2);
+        if (queue) {
+            void* allocation = d.alloc_bytes(batch.bytes());
+            pending[l % 2] = queue->submit(std::move(batch).bind(allocation));
+        }
+    }
+    if (queue) queue->publish();
     d.x_embed = d.upload(head_.x_embed);
     d.proj = d.upload(head_.proj);
-    d.registers = d.upload(head_.registers);
     d.ln_w = d.upload(head_.norm_out_w);
     d.ln_b = d.upload(head_.norm_out_b);
     d_ = dev.release();
@@ -253,7 +301,18 @@ GpuDecoder::GpuDecoder(const std::string& weights) {
 GpuDecoder::~GpuDecoder() { delete d_; }
 
 std::vector<float> GpuDecoder::decode(const H16& z_norm, int T, int H, int W, double* seconds, const TemporalShard* shard) {
-    if (T < 1 || H < 1 || W < 1) throw std::invalid_argument("h3 vae fast decoder: T, H, W must be >= 1");
+    return decode_impl(z_norm, T, H, W, seconds, shard, nullptr);
+}
+
+std::vector<std::uint8_t> GpuDecoder::decode_rgb(const H16& z_norm, int T, int H, int W, double* seconds) {
+    std::vector<std::uint8_t> rgb;
+    decode_impl(z_norm, T, H, W, seconds, nullptr, &rgb);
+    return rgb;
+}
+
+std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int W, double* seconds,
+                                           const TemporalShard* shard, std::vector<std::uint8_t>* rgb) {
+    if (!admitted_shape(T, H, W)) throw std::invalid_argument("h3 vae fast decoder: unsupported geometry");
     if (z_norm.size() != std::size_t(24) * std::size_t(T) * std::size_t(H) * std::size_t(W))
         throw std::invalid_argument("h3 vae fast decoder: latent length != 24 x T x H x W");
     const auto t0 = std::chrono::steady_clock::now();
@@ -280,10 +339,23 @@ std::vector<float> GpuDecoder::decode(const H16& z_norm, int T, int H, int W, do
     std::vector<unsigned> trow(g.token_row.begin(), g.token_row.end());
     // per-call device scratch (released on return or exception)
     Scratch sc;
-    _Float16 *x = sc.get<_Float16>(std::size_t(expanded) * kDim), *a = sc.get<_Float16>(std::size_t(expanded) * kDim);
-    _Float16 *qkv = sc.get<_Float16>(std::size_t(expanded) * kQkv), *o = sc.get<_Float16>(std::size_t(expanded) * kDim);
-    _Float16 *gb = sc.get<_Float16>(std::size_t(R) * kFf);
-    _Float16 *q = sc.get<_Float16>(std::size_t(32) * Rp * 64), *k = sc.get<_Float16>(std::size_t(32) * Rp * 64), *v = sc.get<_Float16>(std::size_t(32) * Rp * 64);
+    // One node: the plane arena (optionally aliased). A temporal shard keeps
+    // separate buffers: its odd layers read `expanded` rows and its boundary
+    // transfer uses qkv as idle scratch next to o.
+    _Float16 *x, *a, *qkv, *o, *gb, *q, *k, *v;
+    if (!shard) {
+        const auto layout = ScratchLayout::make(reuse_);
+        const auto pitch = ScratchLayout::pitch(R);
+        auto* arena = sc.get<_Float16>(pitch * layout.planes);
+        const auto at = [&](unsigned plane) { return arena + plane * pitch; };
+        x = at(layout.x); a = at(layout.a); qkv = at(layout.qkv); o = at(layout.o);
+        gb = at(layout.gb); q = at(layout.q); k = at(layout.k); v = at(layout.v);
+    } else {
+        x = sc.get<_Float16>(std::size_t(expanded) * kDim); a = sc.get<_Float16>(std::size_t(expanded) * kDim);
+        qkv = sc.get<_Float16>(std::size_t(expanded) * kQkv); o = sc.get<_Float16>(std::size_t(expanded) * kDim);
+        gb = sc.get<_Float16>(std::size_t(R) * kFf);
+        q = sc.get<_Float16>(std::size_t(32) * Rp * 64); k = sc.get<_Float16>(std::size_t(32) * Rp * 64); v = sc.get<_Float16>(std::size_t(32) * Rp * 64);
+    }
     _Float16* dz = sc.get<_Float16>(zin.size());
     unsigned* drow = sc.get<unsigned>(trow.size());
     ck(hipMemcpyAsync(dz, zin.data(), zin.size() * 2, hipMemcpyHostToDevice, st), "z");
@@ -342,10 +414,33 @@ std::vector<float> GpuDecoder::decode(const H16& z_norm, int T, int H, int W, do
     gpu::layer_norm(x, d.ln_w, d.ln_b, a, R, st);
     _Float16* pr = qkv;  // reuse: R x 3072 <= R x 6144
     gpu::gemm(a, kDim, d.proj.w, d.proj.b, pr, kProj, R, kProj, kDim, st);
+    const int F = frames(T);
+    const ::strix::vision::PatchOutput<16, 4, 5, 3> shape{
+        unsigned(H), unsigned(W), kSuffix, unsigned(F),
+        {rh(0.229F), rh(0.224F), rh(0.225F)}, {rh(0.485F), rh(0.456F), rh(0.406F)}};
+    std::vector<float> out;
+    if (!shard && (device_finalize_ || rgb)) {  // whole-clip geometry only
+        // The entire Q,K,V region is dead. The projection precedes it and
+        // never aliases the destination, including for a partial last block.
+        const auto finish = [&]<class Pixel>(std::vector<Pixel>& result) {
+            const auto n = 3 * shape.plane() * shape.frames;
+            auto* dst = reinterpret_cast<Pixel*>(q);
+            STRIX_HIP_LAUNCH(Rdna3Layout, ::strix::vision::patch_output_kernel<<<
+                dim3(unsigned((shape.plane() + 1023) / 1024), shape.frames), 256, 0, st>>>(pr, shape, dst));
+            ck(hipGetLastError(), "finalize");
+            result.resize(n);
+            ck(hipMemcpyAsync(result.data(), dst, n * sizeof(Pixel), hipMemcpyDeviceToHost, st), "pixels");
+            ck(hipStreamSynchronize(st), "pixels");
+        };
+        if (rgb) finish(*rgb);
+        else finish(out);
+        if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return out;
+    }
     H16 rows(std::size_t(R) * kProj);
     ck(hipMemcpyAsync(rows.data(), pr, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj");
     ck(hipStreamSynchronize(st), "sync");
-    auto out = finish_frames(g, rows);
+    out = finish_frames(g, rows);
     if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return out;
 }

@@ -13,6 +13,7 @@
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
 #include "ernie/hip/rot_lut_device.hpp"
+#include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
@@ -55,6 +56,7 @@ using clock_type = std::chrono::steady_clock;
 
 namespace pr = strix::ernie::pair;
 using dev::RankForward;
+using strix::exec::Phase;
 
 double ms_since(clock_type::time_point t) {
     return std::chrono::duration<double, std::milli>(clock_type::now() - t).count();
@@ -64,7 +66,7 @@ std::vector<std::uint32_t> read_ids(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot read " + path);
     std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
-    if (bytes.size() % 4U != 0U) throw std::runtime_error("not u32 ids: " + path);
+    if (bytes.empty() || bytes.size() % 4U != 0U) throw std::runtime_error("expected nonempty u32 ids: " + path);
     std::vector<std::uint32_t> ids(bytes.size() / 4U);
     std::memcpy(ids.data(), bytes.data(), bytes.size());
     return ids;
@@ -73,7 +75,7 @@ std::vector<std::uint32_t> read_ids(const std::string& path) {
 struct Digest {
     double sum = 0, squares = 0;
     std::size_t count = 0;
-    void add(const std::vector<float>& v) {
+    void add(std::span<const float> v) {
         for (const float x : v) sum += x, squares += double(x) * x, ++count;
     }
 };
@@ -234,7 +236,7 @@ int replay(RankForward& forward, const std::string& dir, unsigned rows, hipStrea
     for (unsigned i = 0; rows != 0U && i < count; ++i) {  // isolated: every layer from the host's own input
         upload(forward.first() + i, rows);
         forward.reset();
-        forward.layer(i, rows, 0U, s);
+        forward.layer(i, rows, 0U, Phase::prefill, s);
         download();
         report("isolated", forward.first() + i);
     }
@@ -255,7 +257,7 @@ int replay(RankForward& forward, const std::string& dir, unsigned rows, hipStrea
             std::ranges::sort(t);
             return t[t.size() / 2U];
         };
-        const double a = timed([&] { forward.reset(); forward.attention_site(i, 1U, 0U, s); });
+        const double a = timed([&] { forward.reset(); forward.attention_site(i, 1U, 0U, Phase::decode, s); });
         const double b = timed([&] { forward.ffn_site(i, 1U, s); });
         sum_att += a, sum_ffn += b;
         std::printf("replay timing layer %u rows 1 attention_site_ms %.3f ffn_site_ms %.3f\n", forward.first() + i, a, b);
@@ -266,7 +268,7 @@ int replay(RankForward& forward, const std::string& dir, unsigned rows, hipStrea
     upload(forward.first(), rows);  // chain: only the rank's first input comes from the host
     forward.reset();
     for (unsigned i = 0; i < count; ++i) {
-        forward.layer(i, rows, 0U, s);
+        forward.layer(i, rows, 0U, Phase::prefill, s);
         download();
         report("chain", forward.first() + i);
     }
@@ -295,7 +297,7 @@ int step_timing(RankForward& forward, unsigned rank, const std::vector<unsigned>
             const unsigned rows = std::min(dev::kMaxRows, length - position);
             dev::check(hipMemcpyAsync(forward.streams(), host.data(), std::size_t{rows} * dev::kFlat * sizeof(float),
                                       hipMemcpyHostToDevice, s), "step-timing upload");
-            forward.layers(rows, position, s);
+            forward.layers(rows, position, Phase::prefill, s);
         }
         if (timed) steps.drain(s);
         else dev::check(hipStreamSynchronize(s), "step-timing sync");
@@ -354,7 +356,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
         dev::check(hipMemcpyAsync(forward.streams(), host.data(), std::size_t{rows} * dev::kFlat * sizeof(float),
                                   hipMemcpyHostToDevice, s), "decode-timing upload");
         forward.set_clock(timed ? &steps : nullptr);
-        forward.layers(rows, position, s);
+        forward.layers(rows, position, rows == 1U ? Phase::decode : Phase::verify, s);
         forward.set_clock(nullptr);
         if (head) {
             dev::check(hipEventRecord(h0, s), "head event record");
@@ -391,7 +393,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
         const auto run_rows = [&](unsigned first, unsigned count, float* out, float* out_logits) {
             dev::check(hipMemcpyAsync(forward.streams(), host.data() + first * flat, count * flat * sizeof(float),
                                       hipMemcpyHostToDevice, s), "identity upload");
-            forward.layers(count, position + first, s);
+            forward.layers(count, position + first, Phase::verify, s);
             dev::check(hipMemcpyAsync(out, forward.streams(), count * flat * sizeof(float), hipMemcpyDeviceToHost, s),
                        "identity rows");
             if (head) {
@@ -431,7 +433,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
             const unsigned rows = std::min(dev::kMaxRows, length - position);
             dev::check(hipMemcpyAsync(forward.streams(), host.data(), std::size_t{rows} * dev::kFlat * sizeof(float),
                                       hipMemcpyHostToDevice, s), "decode-timing prompt upload");
-            forward.layers(rows, position, s);
+            forward.layers(rows, position, Phase::prefill, s);
         }
         dev::check(hipStreamSynchronize(s), "decode-timing prompt sync");
         double head_ms = 0.0;
@@ -489,7 +491,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
                        speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows,
-                       settings.decoded_tile, settings.index_bf16);
+                       settings.decoded_tile, settings.index_bf16, settings.schedule);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -542,7 +544,8 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
         if (pair_rounds) {  // the rounds check that both ranks end at the same position (pair_follow's end message)
             std::vector<std::uint32_t> ids;
             const auto joins0 = device.joins();
-            std::uint64_t mine = 1, peer = 0;
+            strix::receipt::TargetWitness target;
+            std::uint64_t mine = 0, peer = 0;
             if (rank == 0U) {
                 pr::LeadRequest request;
                 request.prompt = chat.prompt;
@@ -552,33 +555,37 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
                 request.context = settings.context;
                 request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
                 const auto r = pr::tp_generate(device, exchange, draft ? draft->hooks() : pr::FollowerDraft{}, request, draft_mode,
-                                               settings.draft_depth);
+                                               settings.draft_depth, &target);
+                mine = target.digest(ids.size(), r.finish);
                 const unsigned steps = r.generated > 1U ? r.generated - 1U : 1U;
                 const double decode_ms = r.total_ms - r.ttft_ms;
-                unsigned equal = 0;
-                for (std::size_t i = 0; i < ids.size() && i < chat.expect.size() && ids[i] == chat.expect[i]; ++i) ++equal;
-                if (!chat.expect.empty()) {
-                    ++with_expect;
-                    if (equal == std::min(ids.size(), chat.expect.size())) ++all_equal;
-                }
+                const auto check = strix::receipt::compare_tokens(ids, chat.expect);
+                with_expect += !chat.expect.empty();
+                all_equal += check.equal();
                 std::printf("rank0 tp spec chat %zu prompt=%zu ttft_ms=%.1f generated=%u passes=%llu ms_per_token=%.2f "
-                            "tok_s=%.2f joins_per_token=%.1f ids_equal=%u/%zu finish=%s\n",
+                            "tok_s=%.2f joins_per_token=%.1f ids_equal=%zu/%zu expected=%zu %s finish=%s\n",
                             c, chat.prompt.size(), r.ttft_ms, r.generated, static_cast<unsigned long long>(r.cycles),
                             decode_ms / steps, 1000.0 * steps / decode_ms,
-                            static_cast<double>(device.joins() - joins0 - device.prefill_stats().joins) / steps, equal,
-                            std::min(ids.size(), chat.expect.size()), r.finish.c_str());
+                            static_cast<double>(device.joins() - joins0 - device.prefill_stats().joins) / steps,
+                            check.common, check.actual, check.expected, check.verdict(), r.finish.c_str());
                 if (!r.speculation.empty()) std::printf("rank0 tp spec chat %zu speculation %s\n", c, r.speculation.c_str());
                 std::printf("rank0 tp ids");
                 for (const auto token : ids) std::printf(" %u", token);
                 std::printf("\n");
             } else {
-                const auto f = pr::tp_follow(device, exchange, chat.prompt);
+                const auto f = pr::tp_follow(device, exchange, chat.prompt, &target);
+                // The CLI has a fixed budget and no stop list. The prompt
+                // supplies the first pick, then one per committed input.
+                mine = target.digest(f.committed + 1U, "length");
                 std::printf("rank1 tp follow chat %zu rounds=%llu passes=%llu rows=%llu committed=%llu\n", c,
                             static_cast<unsigned long long>(f.rounds), static_cast<unsigned long long>(f.passes),
                             static_cast<unsigned long long>(f.rows), static_cast<unsigned long long>(f.committed));
             }
             tpg->exchange_control(&mine, &peer, sizeof(mine), control++);
             if (mine == peer) ++agreed;
+            std::printf("rank%u tp target chat=%zu raw_picks_and_commits=%016llx ranks_agree=%s selection=%s\n",
+                        rank, c, static_cast<unsigned long long>(mine), mine == peer ? "yes" : "NO",
+                        strix::token_sampling_enabled(sampling) ? "leader-sampled" : "greedy");
             print_prefill(c);
             std::fflush(stdout);
             continue;
@@ -586,7 +593,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
         device.reset();
         std::vector<std::uint32_t> ids;
         const auto t0 = clock_type::now();
-        std::uint32_t id = device.step(chat.prompt, 0U);
+        std::uint32_t id = device.step(chat.prompt, 0U, Phase::prefill);
         const double prefill_ms = ms_since(t0);
         print_prefill(c);
         if (witness) {
@@ -598,27 +605,24 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
         const auto joins0 = device.joins();
         const auto t1 = clock_type::now();
         for (unsigned g = 1; g < generate; ++g) {
-            id = device.step(std::span(&id, 1), static_cast<unsigned>(chat.prompt.size() + g - 1U));
+            id = device.step(std::span(&id, 1), static_cast<unsigned>(chat.prompt.size() + g - 1U), Phase::decode);
             ids.push_back(id);
         }
         const double decode_ms = ms_since(t1);
         const unsigned steps = generate > 1U ? generate - 1U : 1U;
-        unsigned equal = 0;
-        for (std::size_t i = 0; i < ids.size() && i < chat.expect.size() && ids[i] == chat.expect[i]; ++i) ++equal;
-        if (!chat.expect.empty()) {
-            ++with_expect;
-            if (equal == std::min(ids.size(), chat.expect.size())) ++all_equal;
-        }
+        const auto check = strix::receipt::compare_tokens(ids, chat.expect);
+        with_expect += !chat.expect.empty();
+        all_equal += check.equal();
         std::uint64_t mine = 1469598103934665603ULL;  // FNV-1a of the ids: both ranks must pick the same tokens
         for (const auto v : ids) mine = (mine ^ v) * 1099511628211ULL;
         std::uint64_t peer = 0;
         tpg->exchange_control(&mine, &peer, sizeof(mine), control++);
         if (mine == peer) ++agreed;
         std::printf("rank%u tp chat %zu prompt=%zu prefill_ms=%.1f decode_tokens=%u ms_per_token=%.2f tok_s=%.2f "
-                    "joins_per_token=%.1f ids_equal=%u/%zu ranks_agree=%s\n",
+                    "joins_per_token=%.1f ids_equal=%zu/%zu expected=%zu %s ranks_agree=%s\n",
                     rank, c, chat.prompt.size(), prefill_ms, steps, decode_ms / steps, 1000.0 * steps / decode_ms,
-                    static_cast<double>(device.joins() - joins0) / steps, equal, std::min(ids.size(), chat.expect.size()),
-                    mine == peer ? "yes" : "NO");
+                    static_cast<double>(device.joins() - joins0) / steps, check.common, check.actual, check.expected,
+                    rank == 0U ? check.verdict() : "leader-reference", mine == peer ? "yes" : "NO");
         if (rank == 0U) {
             std::printf("rank0 tp ids");
             for (const auto token : ids) std::printf(" %u", token);
@@ -630,10 +634,18 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     std::printf("RESULT tp chats=%zu ids_equal_chats=%u ranks_agree=%u\n", c, all_equal, agreed);
     tpg.reset();
     (void)hipStreamDestroy(stream);
-    return agreed == c && all_equal == with_expect ? 0 : 3;
+    return agreed == c && (with_expect == 0U || all_equal == c) ? 0 : 3;
 }
 
 int run(int argc, char** argv) {
+    constexpr auto usage =
+        "usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
+        " [--tp|--layer-cut] [--seam-witness] [--hca-group-sweep 0|1] [--compact-head 0|1]"
+        " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...";
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::puts(usage);
+        return 0;
+    }
     namespace kvp = strix::session::kv_precision;
     namespace kvf = strix::session::kv_forms;
     kvp::Request kv_request;
@@ -644,6 +656,7 @@ int run(int argc, char** argv) {
     bool print_effective_config = false;
     std::string replay_dir;
     unsigned replay_rows = 0;
+    bool seam_witness = false;
     std::vector<unsigned> step_lengths;    // --step-timing LEN[,LEN...]
     std::vector<unsigned> decode_lengths;  // --decode-timing LEN[,LEN...]
     std::vector<Chat> chats;
@@ -651,11 +664,9 @@ int run(int argc, char** argv) {
     pr::resolve_profile(args, settings);
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
-        const auto value = [&]() -> std::string {
-            if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
-            return args[++i];
-        };
+        const auto value = strix::cli::value_after(args, i, strix::cli::MissingValue::missing);
         if (kvp::take(a, value, kv_request)) continue;
+        if (a == "--seam-witness") { seam_witness = true; continue; }
         if (a == "--tp" || a == "--layer-cut") {
             const auto requested = a == "--tp" ? pr::RankLayout::tensor : pr::RankLayout::layer_cut;
             if (layout != pr::RankLayout::automatic && layout != requested)
@@ -694,6 +705,8 @@ int run(int argc, char** argv) {
             chats.push_back(std::move(c));
         } else throw std::invalid_argument("unknown argument " + a);
     }
+    const bool trace = std::ranges::any_of(chats, [](const Chat& chat) { return !chat.hidden.empty(); });
+    seam_witness = seam_witness || trace;
     const auto kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, settings.product.profile, kv_request);
     pr::resolve_prefill_iu4(settings);
     kvp::emit_receipt(kv);
@@ -701,6 +714,7 @@ int run(int argc, char** argv) {
         auto config = pr::profile_json(settings);
         config.pop_back();
         config += ",\"prefill_program\":\"" + std::to_string(pr::prompt_program(settings)) + "\"";
+        config += ",\"seam_witness\":" + std::string(seam_witness ? "true" : "false");
         config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\",\"kv\":" + kv.json() + "}";
         std::printf("%s\n", config.c_str());
         return 0;
@@ -708,8 +722,7 @@ int run(int argc, char** argv) {
     const auto sampling_policy = sampling.policy();
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
-        throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
-                                    " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
+        throw std::invalid_argument(usage);
 
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
     // stage binds on the rank that owns the whole head (ernie/hip/rot_lut_device.hpp); the other stage classes, and
@@ -726,13 +739,12 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("--tp requires a paired chat run");
     std::unique_ptr<strix::dist::Transport> link;
     if (!offline) {
-        const bool trace = std::ranges::any_of(chats, [](const Chat& chat) { return !chat.hidden.empty(); });
         // A provisional FAST default has no TP qualification. Keep explicit numerical requests on the layer cut.
         const bool use_decoded_tile = settings.decoded_tile &&
             (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
         const pr::RankOptions options{
             .layout = layout,
-            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
+            .tensor_supported = !seam_witness && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
@@ -775,21 +787,27 @@ int run(int argc, char** argv) {
     std::unique_ptr<Tracer> tracer;
     Digest digest;
     dev::Probe probe;
-    probe.begin = [&](const pr::StepInfo& info) {
-        if (info.first) tracer = std::make_unique<Tracer>(info.chat < chats.size() ? chats[info.chat].hidden : std::string(), info.chat);
-        if (tracer) tracer->step(info.position, info.first);
-    };
-    probe.observer = [&](unsigned l, const float* a, const float* b, unsigned n) {
-        if (tracer && tracer->active()) tracer->layer(l, a, b, n);
-    };
-    probe.end = [&] { if (tracer && tracer->active()) tracer->end_step(); };
-    probe.seam = [&](const pr::StepInfo& info, std::span<const float> rows) {
-        if (!info.first) return;
-        digest = Digest{};
-        digest.add(std::vector<float>(rows.begin(), rows.end()));
-        if (rank == 1U)
-            std::printf("rank1 chat %u seam_digest sum=%.9g sumsq=%.9g n=%zu\n", info.chat, digest.sum, digest.squares, digest.count);
-    };
+    if (trace) {
+        probe.begin = [&](const pr::StepInfo& info) {
+            if (info.first()) tracer = std::make_unique<Tracer>(
+                info.chat < chats.size() ? chats[info.chat].hidden : std::string(), info.chat);
+            if (tracer) tracer->step(info.position, info.phase == Phase::prefill);
+        };
+        probe.observer = [&](unsigned l, const float* a, const float* b, unsigned n) {
+            if (tracer && tracer->active()) tracer->layer(l, a, b, n);
+        };
+        probe.end = [&] { if (tracer && tracer->active()) tracer->end_step(); };
+    }
+    if (seam_witness) {
+        probe.seam = [&](const pr::StepInfo& info, std::span<const float> rows) {
+            if (!info.first()) return;
+            digest = Digest{};
+            digest.add(rows);
+            if (rank == 1U)
+                std::printf("rank1 chat %u seam_digest sum=%.9g sumsq=%.9g n=%zu\n",
+                            info.chat, digest.sum, digest.squares, digest.count);
+        };
+    }
     // Flow-shop timeline of each prompt (host clock, per window): wait = idle on the input frame, sync = seam load + fence
     // (consumer) or seal (producer), enqueue = the forward call.
     probe.prefill = [&](const strix::pair::layers::PrefillStats& s) {
@@ -833,16 +851,16 @@ int run(int argc, char** argv) {
             request.window = pr::prompt_window(settings, chat.prompt.size());
             request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
             const auto result = pr::generate(device, *link, request, draft_mode, settings.draft_depth);
-            unsigned equal = 0;
-            for (std::size_t i = 0; i < ids.size() && i < chat.expect.size(); ++i) equal += ids[i] == chat.expect[i];
-            const bool same = !chat.expect.empty() && equal == ids.size();
+            const auto check = strix::receipt::compare_tokens(ids, chat.expect);
             with_expect += !chat.expect.empty();
-            all_equal += same;
-            std::printf("chat %zu prompt=%zu ttft_ms=%.1f decode_tok_s=%.3f ids_equal=%u/%zu %s seam_digest sum=%.9g "
-                        "sumsq=%.9g n=%zu\nids", c, chat.prompt.size(), result.ttft_ms,
-                        generate > 1U ? double(generate - 1U) / ((result.total_ms - result.ttft_ms) / 1000.0) : 0.0, equal,
-                        ids.size(), chat.expect.empty() ? "NO-EXPECT" : same ? "EQUAL" : "DIFFER", digest.sum, digest.squares,
-                        digest.count);
+            all_equal += check.equal();
+            std::printf("chat %zu prompt=%zu ttft_ms=%.1f decode_tok_s=%.3f ids_equal=%zu/%zu expected=%zu %s",
+                        c, chat.prompt.size(), result.ttft_ms,
+                        generate > 1U ? double(generate - 1U) / ((result.total_ms - result.ttft_ms) / 1000.0) : 0.0,
+                        check.common, check.actual, check.expected, check.verdict());
+            if (seam_witness)
+                std::printf(" seam_digest sum=%.9g sumsq=%.9g n=%zu", digest.sum, digest.squares, digest.count);
+            std::printf("\nids");
             for (const auto id : ids) std::printf(" %u", id);
             std::printf("\n");
             if (!result.speculation.empty()) std::printf("chat %zu speculation %s\n", c, result.speculation.c_str());
@@ -850,7 +868,7 @@ int run(int argc, char** argv) {
         }
         pr::lead_done(*link);
         std::printf("RESULT first-token chats=%zu ids_equal_chats=%u\n", chats.size(), all_equal);
-        return all_equal == with_expect ? 0 : 3;
+        return with_expect == 0U || all_equal == chats.size() ? 0 : 3;
     }
 
     (void)pr::follow(device, *link, draft.hooks());

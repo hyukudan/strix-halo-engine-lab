@@ -830,7 +830,7 @@ void prefill_candidate_pending_admission() {
 void startup_environment_carries_admission_inputs() {
     const auto captured = dc::requested_prefill_environment([](const char* name) -> const char* {
         const std::string_view n(name);
-        return n == "STRIX_QPF2K_QSA_UNION_CAP" ? "64" : "1";  // every switch set: capture is judged per key
+        return n == "STRIX_QPF2K_QSA_UNION_CAP" ? "64" : n == "STRIX_PROMPT_TILE_MAX" ? "8192" : "1";  // every switch set: capture is judged per key
     });
     std::vector<std::string> keys{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "STRIX_QPF2K_QSA_UNION_CAP"};
     for (const auto& info : strix::kPrefillOptions) keys.emplace_back(info.env);

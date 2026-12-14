@@ -16,6 +16,7 @@ if(STRIX_CUDA_CORE_ONLY AND BUILD_TESTING)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/CudaTokenSampling.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/CoreRowsPlan.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/CoreTieredHead.cmake")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,6 +60,7 @@ endif()
 add_library(strix_cuda_core_kernels STATIC
     $<TARGET_OBJECTS:strix_cuda_core_fp4>
     ${_cc_root}/src/cuda/core/dense/dense.cu
+    ${_cc_root}/src/cuda/core/head_tiered.cu
     ${_cc_root}/src/cuda/core/dense/chunk16_linear.cu
     ${_cc_root}/src/cuda/core/dense/dense_mma.cu
     ${_cc_root}/src/cuda/core/dense/controller_block_wide_cuda.cu
@@ -86,7 +88,7 @@ option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights befo
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
 endif()
-target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_cuda_rot_lut325)
+target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan strix_tiered_head_plan strix_cuda_rot_lut325)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).
 target_compile_options(strix_cuda_core_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
@@ -160,6 +162,20 @@ if(MSVC)
     target_compile_options(cuda_core_nvfp4_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 
+# Fused attention decode prologue (q/k rmsnorm + rope + K/V store): bitwise vs the five launches, eager and graph replays.
+add_executable(cuda_core_qk_rope_store_test ${_cc_root}/tests/cuda_core/qk_rope_store_test.cu)
+target_link_libraries(cuda_core_qk_rope_store_test PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(cuda_core_qk_rope_store_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
+# One-row GDN window with the conv folded into the delta window: bitwise vs conv_pre + delta_window, eager and graph replays.
+add_executable(cuda_core_gdn_conv_fold_test ${_cc_root}/tests/cuda_core/gdn_conv_fold_test.cu)
+target_link_libraries(cuda_core_gdn_conv_fold_test PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(cuda_core_gdn_conv_fold_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
 # Shared R1 MoE decode kernels over launch geometries (columns per warp, runs in flight): bits vs the one-column one-run
 # geometry + us per launch on synthetic top-8 experts (--check-only is the identity form).
 add_executable(cuda_core_moe_r1_geometry_bench ${_cc_root}/tests/cuda_core/moe_r1_geometry_bench.cu)
@@ -197,6 +213,20 @@ target_compile_options(strix-cuda-step-tr-bench PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
 if(MSVC)
     target_compile_options(strix-cuda-step-tr-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(cuda_core_tiered_head_test ${_cc_root}/tests/cuda_core/tiered_head_cuda.cu)
+    target_link_libraries(cuda_core_tiered_head_test PRIVATE strix_cuda_core_kernels)
+    target_include_directories(cuda_core_tiered_head_test PRIVATE ${_cc_root}/src)
+    target_compile_options(cuda_core_tiered_head_test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+    if(MSVC)
+        target_compile_options(cuda_core_tiered_head_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+    endif()
+    add_test(NAME cuda_core_tiered_head_test COMMAND cuda_core_tiered_head_test)
+    set_tests_properties(cuda_core_tiered_head_test PROPERTIES LABELS "cuda;core;exactness" TIMEOUT 600
+        ENVIRONMENT "STRIX_TIERED_HEAD=1;STRIX_SCREENED_HEAD=1")
 endif()
 
 # EXACT screened greedy LM head (src/cuda/core/head_screened.cuh): device test (monotone G, mapped-row identity vs the incumbent
@@ -569,7 +599,8 @@ if(BUILD_TESTING)
     target_include_directories(cuda_core_kv_decode_dispatch_host_test SYSTEM PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     add_test(NAME cuda_core_kv_decode_dispatch_host_test COMMAND cuda_core_kv_decode_dispatch_host_test)
     set_tests_properties(cuda_core_kv_decode_dispatch_host_test PROPERTIES LABELS "cpu;cuda")
-    foreach(t cuda_core_test qwen35_cuda_engine_test cuda_core_dense_big_test cuda_core_bf16_plane_report_test)
+    foreach(t cuda_core_test qwen35_cuda_engine_test cuda_core_dense_big_test cuda_core_bf16_plane_report_test
+              cuda_core_qk_rope_store_test cuda_core_gdn_conv_fold_test)
         add_test(NAME ${t} COMMAND ${t})
         set_tests_properties(${t} PROPERTIES LABELS "gpu;cuda")
     endforeach()
@@ -587,6 +618,8 @@ if(BUILD_TESTING)
     add_test(NAME cuda_core_decode_split_bench_args COMMAND cuda_core_decode_split_bench --check-args)
     set_tests_properties(cuda_core_flash_bench PROPERTIES LABELS "gpu;cuda")
 endif()
+
+strix_cuda_module_images(strix_cuda_core_kernels strix_cuda_core_fp4)
 
 # FAST8 needs a feature-specific image and must not select a generic SM120
 # image whose MMA helper traps. Other device generations are rejected at runtime.

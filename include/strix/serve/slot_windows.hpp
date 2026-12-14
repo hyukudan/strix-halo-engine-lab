@@ -98,4 +98,18 @@ inline void check_slot_keeps(std::string_view who, std::span<const session::Slot
     check_slot_keeps(who, lanes.size(), keep, [&](std::size_t i) { return lanes[i].rows; });
 }
 
+// Publish only committed prefixes from one retained physical pass. Validate the
+// complete decision first. A rejected or cancelled tail still occupies rows in
+// the image, so the next window starts after the full staged span.
+template <class Publish>
+void for_each_kept_slot(std::string_view who, std::span<const session::SlotRows> lanes,
+                        std::span<const std::uint32_t> keep, Publish&& publish) {
+    check_slot_keeps(who, lanes, keep);
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        if (keep[i]) publish(lanes[i].slot, offset, keep[i]);
+        offset += lanes[i].rows;
+    }
+}
+
 }  // namespace strix::serve

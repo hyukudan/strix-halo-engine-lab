@@ -7,6 +7,7 @@
 #include "strix/cuda/qwen_prefix_pool.hpp"
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/serve/conversation_snapshot_cache.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 
 #include <cuda_runtime.h>
 #include <atomic>
@@ -177,7 +178,8 @@ public:
             p.root = session::root_mark(root, n, settings_.block, 2);
             if (!p.stops.empty()) p.end = p.stops.back();
             p.selected = capture_points(n, settings_.block, restored, settings_.stride, root,
-                                        settings_.max_intermediate, job.message_starts);
+                                         settings_.max_intermediate, job.message_starts,
+                                         *settings_.max_intermediate ? serve::prefix_replay_tail() : 0U, mtp_);
         } else p.selected = p.stops;
         return p;
     }

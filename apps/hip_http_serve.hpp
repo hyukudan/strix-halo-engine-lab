@@ -28,6 +28,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/serial_target.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
@@ -451,10 +452,10 @@ inline void run_http_service(const Options& options, QwenHttpService& service,
     serve::serve_session(config, service, true);
 }
 
-// The serving adapter of the serial greedy pair executors (resident layer pair, --pair-mode=disaggregate): one
-// request at a time, rank 0 emits every token. `submit(emit)` runs the executor and returns the final state position.
+// One serial request at a time. Both single and paired targets report the
+// committed state position after the final token's callback.
 template<class Submit>
-inline MtpServeResult run_serial_pair_http_request(const MtpServeRequest& request, bool accepted, std::uint64_t context,
+inline MtpServeResult run_serial_http_request(const MtpServeRequest& request, bool accepted, std::uint64_t context,
                                                    const char* refusal, Submit&& submit) {
     MtpServeResult result;
     if (!request.max_tokens || !request.on_tokens || !accepted || request.prompt.size() >= context) {
@@ -482,8 +483,24 @@ inline MtpServeResult run_serial_pair_http_request(const MtpServeRequest& reques
     return result;
 }
 
+inline MtpServeResult run_serial_target_http_request(SerialGreedyStepBackend& backend, const MtpServeRequest& request,
+    std::uint64_t context, std::uint64_t vocab, const std::function<void()>& reset) {
+    auto result = run_serial_http_request(request, !request.prompt.empty() && !request.stop_tokens.empty(), context,
+        "serial target needs a prompt, a stop token and output budget within context", [&](const auto& emit) {
+            serve::SerialTargetRows rows(backend, request.sampler.get(), request.constraint.get());
+            reset();
+            const SerialGreedyRequest generation{request.prompt, vocab, context, request.max_tokens, request.stop_tokens.front()};
+            return serve::run_serial_target(rows, generation, [&](std::uint32_t token) {
+                if (request.backend_probe) request.backend_probe->boundary(serve::BackendProof::work_completion);
+                return emit(token);
+            }, request.on_progress);
+        });
+    if (request.constraint) result.constraint = request.constraint->verdict(result.finish);
+    return result;
+}
+
 inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair, const MtpServeRequest& request) {
-    return run_serial_pair_http_request(request, pair.accepts_prompt(request.prompt), pair.context(),
+    return run_serial_http_request(request, pair.accepts_prompt(request.prompt), pair.context(),
         "resident request exceeds context or has no output budget", [&](const auto& emit) {
             pair.request(request.prompt, emit);
             return pair.position();
@@ -494,7 +511,7 @@ inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair,
 // decodes on this rank. `cached_rows` is the prefix-cache hit of the request (a hit is always local).
 inline MtpServeResult run_disaggregate_http_request(pair::disaggregate::Coordinator& coordinator, const MtpServeRequest& request,
                                                     std::uint64_t cached_rows = 0) {
-    return run_serial_pair_http_request(request, coordinator.accepts(request.prompt), coordinator.limits().context,
+    return run_serial_http_request(request, coordinator.accepts(request.prompt), coordinator.limits().context,
         "disaggregate request exceeds context or has no output budget", [&](const auto& emit) {
             const auto outcome = coordinator.request(request.prompt, cached_rows, emit);
             std::fprintf(stderr, "qwen-disaggregate request route=%s reason=%s rows=%llu paired-rows=%llu generated=%llu\n",
@@ -548,10 +565,13 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
-            out.set("mtp_history_copy",mtp_history_copy_policy(options));
-            out.set("mtp_paged_lookup",mtp_paged_lookup_policy(options));
-            out.set("mtp_burst_depth",mtp_burst_depth_policy(options));
-            out.set("block_drafter_file",mtp_block_drafter_policy(options));
+            options.product_profile.moe_expansion.report(out);
+            if (!serial_moe_http(options)) {
+                out.set("mtp_history_copy",mtp_history_copy_policy(options));
+                out.set("mtp_paged_lookup",mtp_paged_lookup_policy(options));
+                out.set("mtp_burst_depth",mtp_burst_depth_policy(options));
+                out.set("block_drafter_file",mtp_block_drafter_policy(options));
+            }
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
@@ -567,6 +587,15 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.engine_description = engine_description;
         qwen::bind_http_session_support(config, options.session_management_requested, full_history_cache_sessions(options));
         bind_http_q8_decode_layout(config, options);
+        if (serial_moe_http(options)) {
+            config.validate_request = [validate = std::move(config.validate_request)](
+                const serve::HttpRequest& request, const serve::Json& body) {
+                if (validate) validate(request, body);
+                for (const char* key : {"ngram_draft", "tool_draft", "draft_depth_max", "ngram_peers"})
+                    if (const auto* v = body.find(key); v && !v->is_null() && !(v->is_bool() && !v->as_bool()))
+                        throw serve::RequestFieldError(key, std::string(key) + " is unavailable on a serial MoE target");
+            };
+        }
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
                 MtpServeRequest stats; stats.session_operation="stats"; (void)run(stats);
@@ -610,7 +639,8 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         const MtpServeRunner leased_run = keepalive_leased_runner(run, *keepalive);
         MtpBridgeEngine bridge(leased_run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
-            options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
+            options.http_sampling_policy == "sample", options.mtp.sampler_options,
+            serial_moe_http(options) ? std::nullopt : mtp_tool_frame_config(*tokenizer));
         ImagePromptEngine engine(bridge, {});
         // --vision: image_url content parts (shared media bridge on the Qwen adapter), one request at a time.
 #if defined(STRIX_QWEN_VISION_SERVE)
@@ -926,6 +956,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         cert.set("mtp_history_copy",mtp_history_copy_policy(options));
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
+            profile.moe_expansion.report(out);
             qwen_rotary_capabilities(out);
             add_prefill_capabilities(out);
             out.set("session_numerical_modes",modes);

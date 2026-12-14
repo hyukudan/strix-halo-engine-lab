@@ -646,49 +646,54 @@ void test_batch_controller() {
     std::vector<std::vector<std::uint32_t>> text(n);
     for (auto& t : text)
         for (std::uint32_t k = 0; k < length + 8U; ++k) t.push_back(static_cast<std::uint32_t>(rng() % 1000U));
+    // Preserve the original seeded inputs and draft stream, then remove the
+    // eight lookahead tokens so an overlong request fails the bounds checks.
+    for (auto& t : text) t.resize(length);
     const double q[n] = {0.95, 0.6, 0.1};
     std::vector<std::vector<std::uint32_t>> out(n, std::vector<std::uint32_t>{});
     BatchWindowController toy(n);
     c.plain[3] = 0.053F;
     toy.set_costs(c);
     std::uniform_real_distribution<double> u(0.0, 1.0);
-    bool done = false;
     std::uint64_t windows = 0;
-    while (!done) {
+    for (;;) {
+        // Retire finished requests. A plain row still consumes a target token,
+        // even while another request is catching up.
         std::vector<std::uint32_t> sl, lim;
-        for (std::uint32_t i = 0; i < n; ++i) sl.push_back(i), lim.push_back(std::max<std::uint32_t>(1U, std::min<std::uint32_t>(6U, length - std::min<std::uint32_t>(length, static_cast<std::uint32_t>(out[i].size())))));
+        for (std::uint32_t slot = 0; slot < n; ++slot) {
+            if (out[slot].size() >= length) continue;
+            sl.push_back(slot);
+            lim.push_back(std::min(block_size + 1U, length - static_cast<std::uint32_t>(out[slot].size())));
+        }
+        if (sl.empty()) break;
         const auto dr = toy.plan_drafts(sl, lim, 8);
-        std::vector<Draft> ds(n);
-        for (std::uint32_t i = 0; i < n; ++i) {
-            const auto at = out[i].size();
-            ds[i].tokens[0] = at ? out[i].back() : 0U;
-            for (std::uint32_t j = 1; j <= block_size; ++j) {
-                const bool right = u(rng) < q[i];
-                ds[i].tokens[j] = right ? text[i][at + j - 1U] : 5000U + j;  // draft j: the greedy token after row j - 1
+        std::vector<Draft> ds(sl.size());
+        for (std::size_t i = 0; i < sl.size(); ++i) {
+            const auto slot = sl[i];
+            const auto at = out[slot].size();
+            ds[i].tokens[0] = at ? out[slot].back() : 0U;
+            for (std::uint32_t j = 1; j < lim[i]; ++j) {
+                const bool right = u(rng) < q[slot];
+                ds[i].tokens[j] = right ? text[slot].at(at + j - 1U) : 5000U + j;
                 ds[i].confidence[j - 1U] = right ? 3.0F : -1.0F;
             }
         }
         const auto R = toy.choose_rows(sl, lim, 8, dr, ds);
         std::uint32_t tot = 0;
-        for (std::uint32_t i = 0; i < n; ++i) {
+        for (std::size_t i = 0; i < sl.size(); ++i) {
+            const auto slot = sl[i];
             tot += R[i];
             expect(R[i] >= 1U && R[i] <= lim[i] && (R[i] == 1U || dr[i]), "batch controller: rows within the request's limit, windows only if drafted");
-            // the target's greedy token after row j is text[at + j]; draft j + 1 is kept while it equals it
-            const auto at = out[i].size();
+            const auto at = out[slot].size();
             std::uint32_t accepted = 0;
-            while (accepted + 1U < R[i] && ds[i].tokens[accepted + 1U] == text[i][at + accepted]) ++accepted;
-            (void)at;
-            for (std::uint32_t j = 0; j <= accepted; ++j) out[i].push_back(text[i][out[i].size()]);
-            if (dr[i]) toy.observe(i, ds[i], std::max(R[i] - 1U, 1U), R[i] > 1U ? accepted : 0U);
+            while (accepted + 1U < R[i] && ds[i].tokens.at(accepted + 1U) == text[slot].at(at + accepted)) ++accepted;
+            for (std::uint32_t j = 0; j <= accepted; ++j) out[slot].push_back(text[slot].at(at + j));
+            if (dr[i]) toy.observe(slot, ds[i], std::max(R[i] - 1U, 1U), R[i] > 1U ? accepted : 0U);
             windows += R[i] > 1U;
         }
         expect(tot <= 8U, "batch controller: the step's rows fit the budget");
-        done = true;
-        for (std::uint32_t i = 0; i < n; ++i) done = done && out[i].size() >= length;
     }
-    bool equal = true;
-    for (std::uint32_t i = 0; i < n; ++i) equal = equal && std::equal(out[i].begin(), out[i].begin() + length, text[i].begin());
-    expect(equal && windows > 0U, "batch controller: toy batch ends with every request's greedy text");
+    expect(out == text && windows > 0U, "batch controller: toy batch ends with every request's greedy text");
     expect(toy.slot_survival(0, 0) > toy.slot_survival(2, 0) + 0.3, "batch controller: per-request survival separates the requests");
     std::cout << "batch controller: costs, two stages, budget, exploration, local search and toy batch ok\n";
 }

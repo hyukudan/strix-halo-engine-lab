@@ -4,6 +4,7 @@
 #include <bit>
 #include <limits>
 #include <iostream>
+#include <optional>
 #include <thread>
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -93,7 +94,15 @@ public:
     MetadataBackend(e::Backend& b, f::Identity i) : backend(b), frozen(std::move(i)) {}
     std::unique_ptr<e::StreamState> create_stream() override { return backend.create_stream(); }
     const g::ModelConfig& config() const override { return backend.config(); }
-    Json identity() const override { auto j = backend.identity(); j.set("feature_identity",frozen.json()); return j; }
+    std::optional<std::string> prefill = "prefill-exact";
+    std::size_t chunk = 0;
+    std::size_t prefill_chunk_rows() const override { return chunk; }
+    Json identity() const override {
+        auto j = backend.identity();
+        j.set("feature_identity",frozen.json());
+        if (prefill) j.set("prefill_identity",*prefill);
+        return j;
+    }
     g::ForwardResult forward_rows(std::span<const g::RowPlan> rows) override { return backend.forward_rows(rows); }
     e::Backend& backend; f::Identity frozen;
 };
@@ -128,6 +137,18 @@ void http(e::Backend& backend, f::Identity identity, const std::filesystem::path
     std::cout << "PASS HTTP route, concurrent serialization, identity refusal, chat rendering\n";
 }
 void gates(e::Backend& backend, const f::Identity& identity) {
+    MetadataBackend switched(backend,identity);
+    f::Exporter existing(switched,identity);
+    for (const char* route : {"g4-wmma-pf-v1","g4-wmma-pf-v2",""}) {
+        switched.prefill = route;
+        refuses([&] { f::Exporter mismatched(switched,identity); });
+        refuses([&] { (void)existing.export_features(feature_fixture::request(identity)); });
+    }
+    switched.chunk=512;
+    switched.prefill.reset(); // unnamed many-row route
+    refuses([&] { (void)existing.export_features(feature_fixture::request(identity)); });
+    switched.prefill="prefill-exact"; // no implementation confirmation
+    refuses([&] { (void)existing.export_features(feature_fixture::request(identity)); });
     f::Exporter exporter(backend,identity,1); auto request = feature_fixture::request(identity);
     const auto result = exporter.export_features(request);
     CHECK(result.before == result.after && result.frontier == 13);

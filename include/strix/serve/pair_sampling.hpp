@@ -89,6 +89,33 @@ void sample_pair_rows(std::uint32_t mask, bool lead, std::size_t follower_width,
                      std::forward<Read>(read), std::forward<Exchange>(exchange));
 }
 
+// Read contiguous runs of requested scores, preserving physical row numbers,
+// exchange order and sampler positions. The image is scoped to this call so a
+// later verify pass cannot reuse a stale score, even on a recycled slot.
+template<class ReadRange, class Exchange>
+void sample_pair_row_ranges(const SamplingRowMask& mask, std::size_t rows, std::size_t width, bool lead,
+                            std::size_t follower_width, std::size_t vocabulary,
+                            std::span<const PairSamplingRow> choices, std::span<std::uint32_t> tokens,
+                            ReadRange&& read, Exchange&& exchange) {
+    if (rows > kSamplingRowCapacity || (mask >> rows).any() ||
+        (rows && (!width || width > SIZE_MAX / rows)))
+        throw std::invalid_argument("pair sampling: invalid score image or row mask");
+    std::vector<float> image;
+    std::size_t first = 0, end = 0;
+    sample_pair_rows(mask, lead, follower_width, vocabulary, choices, tokens,
+        [&](std::size_t row) {
+            if (row >= end) {
+                first = row;
+                end = row + 1U;
+                while (end < rows && mask[end]) ++end;
+                image = read(first, end - first);
+                if (image.size() != (end - first) * width)
+                    throw std::logic_error("pair sampling: wrong score range size");
+            }
+            return std::span<const float>(image).subspan((row - first) * width, width);
+        }, std::forward<Exchange>(exchange));
+}
+
 // Collect the selected rows of a retained score image for a rank-local binding.
 template<class Sample, class Run>
 void sample_cohort_pair_rows(std::span<Sample> samples, std::size_t rows, Run&& run) {

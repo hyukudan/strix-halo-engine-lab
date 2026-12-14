@@ -513,6 +513,113 @@ void debt_tests() {
     check(planner.plan({}, limits).decode_lanes.empty(), "no lanes, empty plan");
 }
 
+// Odd and heterogeneous cohorts served in prompt pieces (CohortConfig::overtake_unit). One heavy prompt arrives
+// first, then `lights` light prompts; every step runs one piece of the head prompt, the caller charges the passed
+// prompts with charge_overtake exactly as CohortDecoder does (overtaker = the youngest granted request).
+struct PieceRun {
+    int last_light_done = -1;  // step at which the last light prompt read its last row
+    int heavy_first = -1;      // first step that ran a heavy piece
+    int heavy_done = -1;
+    unsigned heavy_overtakes = 0;
+};
+
+PieceRun run_pieces(std::uint64_t heavy_rows, unsigned lights, std::uint64_t light_rows, std::uint32_t piece,
+                    OvertakeUnit unit, unsigned decoders = 0) {
+    StepPlanner planner;
+    StepLimits limits;
+    const std::array<std::uint32_t, 1> units{piece};
+    limits.prompt_units = units;
+    std::vector<StepLane> lanes;
+    std::vector<std::uint64_t> last_by;
+    for (unsigned d = 0; d < decoders; ++d) {  // running decoders (C counts them): never prompts
+        StepLane lane;
+        lane.lane = static_cast<std::uint32_t>(lanes.size());
+        lane.order = lanes.size();
+        lanes.push_back(lane);
+    }
+    const auto heavy = static_cast<std::uint32_t>(lanes.size());
+    for (unsigned k = 0; k <= lights; ++k) {
+        StepLane lane;
+        lane.lane = static_cast<std::uint32_t>(lanes.size());
+        lane.prompt = true;
+        lane.prompt_remaining = k == 0 ? heavy_rows : light_rows;
+        lane.order = lanes.size();
+        lanes.push_back(lane);
+    }
+    last_by.assign(lanes.size(), kNoOvertaker);
+    PieceRun run;
+    unsigned lights_left = lights;
+    for (int step = 0; step < 100000 && (run.heavy_done < 0 || lights_left != 0); ++step) {
+        const auto plan = planner.plan(lanes, limits);
+        if (plan.prompt.empty()) break;
+        std::uint64_t by = kNoOvertaker;
+        for (const auto& grant : plan.prompt)
+            if (by == kNoOvertaker || lanes[grant.lane].order > by) by = lanes[grant.lane].order;
+        for (const auto id : plan.overtaken)
+            (void)charge_overtake(lanes[id].overtakes, last_by[id], unit == OvertakeUnit::request ? by : kNoOvertaker);
+        for (const auto& grant : plan.prompt) {
+            auto& lane = lanes[grant.lane];
+            lane.prompt_remaining -= grant.rows;
+            if (grant.lane == heavy && run.heavy_first < 0) run.heavy_first = step;
+            if (lane.prompt_remaining == 0) {
+                lane.prompt = false;
+                if (grant.lane == heavy) run.heavy_done = step;
+                else if (--lights_left == 0) run.last_light_done = step;
+            }
+        }
+        run.heavy_overtakes = std::max(run.heavy_overtakes, lanes[heavy].overtakes);
+    }
+    return run;
+}
+
+void piece_overtake_tests() {
+    // The shared helper: one charge per overtaking request, consecutive pieces of one request count once.
+    unsigned overtakes = 0;
+    std::uint64_t last = kNoOvertaker;
+    check(charge_overtake(overtakes, last, 5) && overtakes == 1 && last == 5, "charge: first overtaker counts");
+    check(!charge_overtake(overtakes, last, 5) && overtakes == 1, "charge: its next piece does not");
+    check(charge_overtake(overtakes, last, 6) && overtakes == 2, "charge: another request counts");
+    check(charge_overtake(overtakes, last, 5) && overtakes == 3, "charge: an alternating overtaker counts again");
+    check(charge_overtake(overtakes, last, kNoOvertaker) && charge_overtake(overtakes, last, kNoOvertaker) &&
+          overtakes == 5, "charge: an unknown overtaker counts every time (the incumbent step unit)");
+
+    constexpr std::uint64_t kHeavy = 32768, kLight = 512;
+    constexpr std::uint32_t kPiece = 128;  // 4 pieces per light prompt, 256 per heavy prompt
+    // C=4 (3 x 512 + 1 x 32768), C=3 (2 lights), C=5 (4 lights), C=7 (6 lights), all prompts at once.
+    for (const unsigned lights : {2U, 3U, 4U, 6U}) {
+        const auto light_steps = static_cast<int>(lights * (kLight / kPiece));
+        const auto fixed = run_pieces(kHeavy, lights, kLight, kPiece, OvertakeUnit::request);
+        check(fixed.last_light_done == light_steps - 1, "request unit: every light prompt done before the heavy one starts");
+        check(fixed.heavy_first == light_steps && fixed.heavy_overtakes == lights,
+              "request unit: the heavy prompt is charged once per light request");
+        check(fixed.heavy_done == light_steps + static_cast<int>(kHeavy / kPiece) - 1, "request unit: no step lost");
+        // Negative control: the incumbent step unit ages the heavy prompt after 8 pieces. With more than 8 light
+        // pieces a light prompt then waits behind the whole 32K prefill (256 pieces).
+        const auto incumbent = run_pieces(kHeavy, lights, kLight, kPiece, OvertakeUnit::step);
+        if (light_steps > static_cast<int>(kMaxQueueOvertakes)) {
+            check(incumbent.heavy_first == static_cast<int>(kMaxQueueOvertakes), "step unit: heavy aged by pieces");
+            check(incumbent.last_light_done > incumbent.heavy_done, "step unit: a light prompt waits for the heavy prefill");
+        } else {
+            check(incumbent.last_light_done == fixed.last_light_done, "step unit: equal when lights fit the bound");
+        }
+    }
+    // The same cohorts beside three running decoders (C counts them): the prompt order is unchanged.
+    for (const unsigned lights : {2U, 4U}) {
+        const auto run = run_pieces(kHeavy, lights, kLight, kPiece, OvertakeUnit::request, 3U);
+        check(run.last_light_done == static_cast<int>(lights * (kLight / kPiece)) - 1, "decoders: lights first");
+    }
+    // The starvation bound still holds per request: 12 light prompts age the heavy one at the first piece of the
+    // eighth of them (7 whole light prompts, then one piece), and the heavy prompt then runs to the end before the
+    // rest. The incumbent unit ages it at the eighth piece of any request: the request unit is never earlier.
+    const auto aged = run_pieces(kHeavy, 12U, kLight, kPiece, OvertakeUnit::request);
+    const auto aged_steps = run_pieces(kHeavy, 12U, kLight, kPiece, OvertakeUnit::step);
+    check(aged.heavy_first == static_cast<int>((kMaxQueueOvertakes - 1U) * (kLight / kPiece)) + 1 &&
+          aged.heavy_overtakes == kMaxQueueOvertakes, "request unit: aged at the eighth overtaking request");
+    check(aged.last_light_done > aged.heavy_done, "request unit: the bound still preempts later light prompts");
+    check(aged_steps.heavy_first == static_cast<int>(kMaxQueueOvertakes) && aged_steps.heavy_first < aged.heavy_first,
+          "step unit: aged at the eighth piece");
+}
+
 }  // namespace
 
 int main() {
@@ -522,7 +629,7 @@ int main() {
     check(StepPlanner::short_pass_rows(128, 256, 39, 5, 1, 2) == 32, "member overhead charged");
     check(StepPlanner::short_pass_rows(16, 8, 39, 5, 0, 2) == 8, "one physical pass");
     check(StepPlanner::short_pass_rows(16, 8, 6, 5, 0, 2) == 0, "mandatory decode leaves no company");
-    time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
+    time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); piece_overtake_tests(); co_forward_equivalence_tests();
     longest_prompt_tests();
     adaptive_mixed_prefill_tests(); certified_phase_budget(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';

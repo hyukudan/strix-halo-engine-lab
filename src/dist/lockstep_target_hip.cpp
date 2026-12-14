@@ -112,8 +112,8 @@ struct TargetSession::State {
         if (geometry.mode != opts.wire || (geometry.column_bytes != 0) != opts.columns ||
             geometry.output_sum != opts.output_sum || geometry.output_columns != opts.output_columns)
             throw std::invalid_argument("lockstep target geometry differs from request");
-        if (!parallel && opts.trunk != spec::DraftTrunk::replicated)
-            throw std::invalid_argument("split draft trunk requires the block drafter");
+        if (!parallel && !opts.mtp_head && opts.trunk != spec::DraftTrunk::replicated)
+            throw std::invalid_argument("split draft trunk requires a parallel drafter");
         hello.rank = *opts.rank;
         hello.max_rows = geometry.max_rows;
         hello.placement = static_cast<unsigned>(opts.wire);
@@ -129,7 +129,7 @@ struct TargetSession::State {
         target->binding().down_columns = opts.down_columns;
         if (opts.mtp_head) {
             if (parallel || !opts.graph) throw std::invalid_argument("split chain head requires native chain graphs");
-            selector = std::make_unique<LockstepSelector>(link, geometry.vocabulary);
+            selector = std::make_unique<LockstepSelector>(link, geometry.vocabulary, opts.trunk);
         }
         if (parallel) draft = std::make_unique<LockstepDraft>(link, opts.graph, opts.trunk);
     }
@@ -160,9 +160,12 @@ void TargetSession::finish(std::ostream& receipt) {
             << " joins=" << t.joins << " draft_heads=" << t.drafts << " target_graphs=" << s.target->launches()
             << " target_captures=" << s.target->captures() << " draft_graphs=" << (s.draft ? s.draft->launches() : 0U)
             << " mtp_head_graphs=" << (s.selector ? s.selector->launches() : 0U)
+            << " mtp_head_hidden_drift=" << (s.selector ? s.selector->hidden_drifts() : 0U)
+            << " draft_tp=" << unsigned(s.options.trunk)
             << " draft_joins=" << t.trunk << " pulse_us=" << s.options.pulse_us << " pulses=" << s.link.pulses()
             << " divergence_traps=" << traps << " prepost_misses=" << s.link.prepost_misses() << '\n';
     if (traps || !t.experts || !t.heads || (s.options.graph && !s.target->launches()) ||
+        (s.options.trunk != spec::DraftTrunk::replicated && !t.trunk) ||
         (s.options.columns && !t.joins) || (s.draft && !t.drafts) || (s.selector && !s.selector->launches()))
         throw std::runtime_error("incomplete or divergent lockstep target");
     s.target->clear();

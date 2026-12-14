@@ -5,8 +5,8 @@
 // Storage is the session layer's: one session::KvStore of the cohort's lanes whose hooks reach the backend's
 // lane state (CohortBackend::capture_lane / restore_lane), and one session::PrefixCache (prefix entries, sealed
 // complete-turn entries, protected `keep` names) under the shared host budget (PrefixStateCache). Snapshots are
-// store-issued (sealed), immutable, and never installed into a lane except whole: a declined restore leaves the lane
-// fresh, a throwing one poisons only that lease until the lane retires.
+// store-issued (sealed) and immutable. Restoring a certified prefix is atomic.
+// A decline leaves the lane fresh. An exception poisons only the current lease.
 //
 // What is kept (the same rules as the session runtime's generic owner):
 // - prompt mode (policy.completed_turns false): a progress checkpoint when a lane's prompt rows are all read (before
@@ -20,6 +20,7 @@
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -46,6 +47,45 @@ struct CohortRetention {
     enum class Resident { disabled, prompt, conversation };
     Resident resident = Resident::disabled;
     bool prefixes_with_turns = false;  // ordinary and named snapshots share the strict turn budget
+    // Opt in for fixed-size positional state. Ordinary checkpoints export aligned
+    // prefill prefixes. A named turn keeps the whole history, but only the
+    // backend-certified leading prefill rows may be restored.
+    std::uint64_t fixed_prefill_row_bytes = 0;
+};
+
+// A positional slot's last prefill. Decode/verify advance the live position
+// independently and can never extend this provenance. The engine supplies the
+// numerical regime of the original request, including on a suffix restart.
+class CohortPrefillPrefix {
+public:
+    void reset(std::uint64_t rows, std::uint32_t regime) {
+        ids_.clear();
+        written_ = rows;
+        regime_ = regime;
+    }
+    void capture(std::span<const std::uint32_t> committed, std::uint64_t alignment) {
+        const auto n = aligned(std::min<std::uint64_t>(written_, committed.size()), alignment);
+        const auto prefix = committed.first(static_cast<std::size_t>(n));
+        ids_.assign(prefix.begin(), prefix.end());
+    }
+    [[nodiscard]] std::uint64_t match(std::span<const std::uint32_t> prompt, std::uint64_t alignment,
+                                      std::uint32_t regime, bool needs_prompt_taps) const noexcept {
+        if (alignment == 0U || needs_prompt_taps || regime != regime_ || prompt.size() < 2U) return 0U;
+        const auto limit = std::min(ids_.size(), prompt.size() - 1U);
+        std::size_t n = 0;
+        while (n < limit && ids_[n] == prompt[n]) ++n;
+        return aligned(n, alignment);
+    }
+    [[nodiscard]] std::uint64_t written() const noexcept { return written_; }
+    [[nodiscard]] std::uint32_t regime() const noexcept { return regime_; }
+    [[nodiscard]] static constexpr std::uint64_t aligned(std::uint64_t rows, std::uint64_t alignment) noexcept {
+        return alignment ? rows - rows % alignment : 0U;
+    }
+
+private:
+    std::vector<std::uint32_t> ids_;
+    std::uint64_t written_ = 0;
+    std::uint32_t regime_ = 0;
 };
 
 struct CohortLaneStoreStats {

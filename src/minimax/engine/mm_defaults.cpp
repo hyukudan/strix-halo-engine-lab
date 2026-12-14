@@ -14,6 +14,7 @@
 #include "minimax/engine/mm_sp4_attn.hpp"
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/family_unbound_levers.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
 #include "moe_core/grouped_policy.hpp"
@@ -220,10 +221,35 @@ PrefillPolicy prefill_policy(const Lookup& env) {
                 throw std::invalid_argument("MiniMax IU4 expert prefill requires --profile fast or --profile turbo");
         }
     }
+    namespace eg = strix::moe_core::expert_gemm;
+    const auto request = [&](std::string_view key) {
+        const char* v = env(key.data());
+        return std::string_view(v ? v : "");
+    };
+    const auto body = request(eg::kOverrideEnv);
+    if (!body.empty() && body != "table" && body != "incumbent" && body != "fused" && body != "w4a4")
+        throw std::invalid_argument("STRIX_MOE_EXPERT_GEMM must be table, incumbent, fused or w4a4");
+    p.rotated_w4a4 = body == "w4a4";
+    if (p.rotated_w4a4) {
+        if ((profile.profile != profile::Name::fast && profile.profile != profile::Name::turbo) ||
+            baseline(env) || strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact))
+            throw std::invalid_argument("STRIX_MOE_EXPERT_GEMM=w4a4 requires --profile fast or turbo without baseline");
+        const auto fakeq = request("STRIX_MMX_FAKEQ_A4");
+        if (p.fast_i4 || route::fp32_profile(env("STRIX_MM_PREFILL_IDENTITY")) || request("STRIX_MM_MOE") == "off" ||
+            (!fakeq.empty() && fakeq != "0"))
+            throw std::invalid_argument("STRIX_MOE_EXPERT_GEMM=w4a4 conflicts with fast_i4, fp32 prefill, MoE off or fake quantization");
+        bool act_ok = false, given = false, arm_ok = false, image_ok = false;
+        const auto act = eg::parse_w4a4_activation(request(eg::kW4a4ActivationEnv), act_ok, given);
+        const auto arm = eg::parse_w4a4_arm(request(eg::kW4a4ArmEnv), arm_ok);
+        const bool stream = eg::parse_w4a4_image_stream(request(eg::kW4a4ImageEnv), image_ok);
+        if (!act_ok || (given && act != eg::W4a4Activation::rot) || !arm_ok || arm != eg::W4a4Arm::p1 ||
+            !image_ok || !stream || !request(eg::kW4a4SmoothEnv).empty())
+            throw std::invalid_argument("MiniMax STRIX_MOE_EXPERT_GEMM=w4a4 supports only rot g32, p1, stream, no smoothing");
+    }
     // Under FAST the MSA flash member runs on the exact EXL3 MoE base only (its FAST gate fails on FAST_I4); an explicit
     // value still wins. Under TURBO the bundle stays on the IU4 base (TURBO nests FAST, fp::nest_admit): the quality of
     // the combination is the pending iu4_layers TURBO gate (mm_profile_table.hpp turbo_gates).
-    const bool i4 = p.fast_i4;
+    const bool i4 = p.fast_i4 || p.rotated_w4a4;
     const char* tier_word = env(kProductProfileEnv);
     const bool turbo_tier = tier_word != nullptr && profile::is_name(tier_word) && profile::parse(tier_word) == profile::Name::turbo;
     // The bundle switch as the product profile selects it (fp::profile_switch): '--profile fast' expands the same
@@ -234,7 +260,13 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         throw std::invalid_argument(std::string("--profile ") + env(kProductProfileEnv) + " selects the FAST bundle " + kFastBundle.profile + "; " +
                                     kBaselineEnv + "=1 (--baseline) is the exact baseline: drop one of the two");
     const fp::Getenv bundle_env = fp::profile_switch(kFastBundle, p.bundle_from_profile ? "1" : "", env);
-    p.canonical = fp::expand(kFastBundle, bundle_env, fp::nest_admit(turbo_tier, [i4](const fp::Member&) { return !i4; }));
+    // An explicit STRIX_MM_PF_MSA_FLASH_LAYERS (environment, not a profile row) names the flash member's layers: on an I4
+    // base it is an explicit request for that member as STRIX_MM_PF_MSA_FLASH is ("an explicit value still wins"), so
+    // the bundle admits it there; the other members keep the EXL3-only admission. Exact / no bundle: no effect.
+    const bool flash_layers_explicit = fp::set(env("STRIX_MM_PF_MSA_FLASH_LAYERS"));
+    p.canonical = fp::expand(kFastBundle, bundle_env, fp::nest_admit(turbo_tier, [i4, flash_layers_explicit, &flash](const fp::Member& m) {
+        return !i4 || (flash_layers_explicit && std::strcmp(m.env, flash.env) == 0);
+    }));
     if (p.bundle_from_profile) p.canonical.erase(kFastBundle.env);  // requested by the word, not by the switch
     const auto it = p.canonical.find(flash.env);
     const std::string mode = it != p.canonical.end() ? it->second : "0";
@@ -267,9 +299,9 @@ PrefillPolicy prefill_policy(const Lookup& env) {
                          ? std::string(msa_flash_policy(p.msa_flash_layers))
                          : std::string("msa-flash-bf16") + (p.msa_flash == 2 ? "-2term" : p.msa_flash == 3 ? "-rg4" : "") + "-l" + p.msa_flash_layers;
     const bool incompatible_bundle = i4 && !turbo_tier && fp::switch_on(bundle_env(kFastBundle.env));
-    if (incompatible_bundle && !fp::set(raw)) {
+    if (incompatible_bundle && !fp::set(raw) && !flash_layers_explicit) {
         p.note = std::string(flash.policy) + " not selected by " + (p.bundle_from_profile ? std::string("--profile ") + env(kProductProfileEnv) : std::string(kFastBundle.env)) +
-                 " on STRIX_MMX_MODEL_FORMAT=fast_i4";
+                 (p.rotated_w4a4 ? " on STRIX_MOE_EXPERT_GEMM=w4a4" : " on STRIX_MMX_MODEL_FORMAT=fast_i4");
         p.declines.push_back({"msa_flash", flash.value, "0", profile::DeclineOrigin::conflict, {}, p.note});
     }
     // Index projections on the shared WMMA core (opt-in member, mm_profile_table.hpp kIdxWmmaPolicy).
@@ -404,6 +436,7 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
     const char* iu4 = env("STRIX_MM_IU4_LAYERS");
     const std::string iu4_ranges = strix::fast_profile::layer_ranges(kMsaLayers, [&](unsigned l) { return p.iu4_layers.test(l); });
     const auto settings = [&](const char* key) -> const char* {
+        if (std::strcmp(key, "STRIX_MOE_EXPERT_GEMM") == 0) return p.rotated_w4a4 ? "w4a4" : nullptr;
         if (std::strcmp(key, "STRIX_MMX_MODEL_FORMAT") == 0) {
             if (p.fast_i4) return "fast_i4";
             return strix::fast_profile::set(format) ? "exl3" : nullptr;
@@ -546,6 +579,7 @@ std::string prefill_identity(const Lookup& env) {
     if (p.exchange_fmt != strix::xport::ExchangeFormat::f32)
         out += std::string(out.empty() ? "" : ";") + "tp2_exchange_fmt=" + strix::xport::exchange_format_name(p.exchange_fmt);
     if (p.router_wmma) out += std::string(out.empty() ? "" : ";") + "prefill_router=mm-pf-router-wmma-v1-l" + p.router_wmma_layers;
+    if (p.rotated_w4a4) out += std::string(out.empty() ? "" : ";") + "moe_prefill_format=" + kRotatedW4a4Identity;
     if (p.fast_i4) {
         out += std::string(out.empty() ? "" : ";") + "moe_prefill_format=fast_i4";
         if (strix::fast_profile::set(env("STRIX_MM_IU4_LAYERS")))
@@ -616,6 +650,7 @@ void apply() {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_applied) return;
     const Lookup env = process_env;
+    (void)route::moe_grid_mode(env("STRIX_MMX_MOE_TIGHT_GRID"));
     for (const Resolved& r : resolve(env)) {
         if (r.source == Source::env) continue;
         if (export_env(r.item->env, r.value.c_str(), 0) == 0) strix::envcfg::note_default_export(r.item->env, r.value.c_str());
@@ -716,6 +751,18 @@ std::uint16_t transport_capabilities(const std::string& transport, const Lookup&
     return bits;
 }
 
+bool serve_pfx_default(const Cli& cli, const Lookup& inspection) {
+    const Lookup env = inspection ? inspection : process_env;
+    if (baseline(env) || envcfg::parse_flag(env("STRIX_BASELINE"), false, EnvFlagMatch::exact)) return false;
+    // The single-slot USB4 HTTP schedule interleaves FP32 partials through the communicator.
+    // Explicit packed wires still need the module. Keep the multi-slot USB4 default.
+    const bool usb = std::string_view(cli.transport).starts_with("usb4");
+    const bool packed = xport::parse_exchange_format(prefill_wire_request(env)) != xport::ExchangeFormat::f32;
+    const bool fallback = usb && (cli.slots > 1 || packed);
+    return inspection ? envcfg::parse_flag(env("STRIX_MM_SERVE_PFX"), fallback, EnvFlagMatch::exact)
+                      : envcfg::flag("STRIX_MM_SERVE_PFX", fallback, EnvFlagMatch::exact);
+}
+
 namespace {
 struct ServePolicy {
     serve::Sched sched;
@@ -770,25 +817,64 @@ SessionConfig session_policy(const Cli& cli, const Lookup& env, bool explicit_cl
     c.enabled = c.reason.empty();
     return c;
 }
+std::map<std::string, std::string> cohort_cache_fields(const Cli& cli, const Lookup& env, std::string pack_digest,
+                                                       std::uint64_t route, std::uint64_t alignment, std::uint32_t step_rows) {
+    const auto resolution = profile_resolution(env, cli.rank);
+    auto fields = session_cache_identity_fields(env);
+    fields["producer"] = "minimax-cohort-kv-v2";
+    fields["pack"] = std::move(pack_digest);
+    fields["world"] = "2";
+    fields["template"] = "minimax-chat";
+    fields["capacity"] = std::to_string(cli.capacity);
+    fields["max_rows"] = std::to_string(cli.max_rows);
+    fields["slots"] = std::to_string(cli.slots);
+    fields["step_rows"] = std::to_string(step_rows);
+    fields["alignment"] = std::to_string(alignment);
+    fields["profile"] = profile::name(resolution.profile);
+    fields["profile-fingerprint"] = std::to_string(resolution.fingerprint());
+    fields["numeric-route"] = std::to_string(route);
+    fields["linear-order"] = linear_order(env);
+    return fields;
+}
+
+namespace {
+host_memory::Reading session_memory(std::uint64_t available) {
+    if (available != UINT64_MAX) return {0U, 0U, available, true};
+#ifdef _WIN32
+    MEMORYSTATUSEX m{}; m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m)) return {};
+    return {m.ullTotalPhys, 0U, m.ullAvailPhys, true};
+#else
+    return host_memory::read_meminfo();
+#endif
+}
+} // namespace
+
+std::uint64_t cohort_state_budget(const Lookup& env, std::uint64_t cli_budget, std::uint64_t available) {
+    std::uint64_t limit = cli_budget ? cli_budget : 4ULL << 30U;
+    if (const char* text = env("STRIX_SESSION_RAM_BYTES")) {
+        std::uint64_t bytes = 0;
+        const auto* end = text + std::strlen(text);
+        const auto parsed = std::from_chars(text, end, bytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::invalid_argument("STRIX_SESSION_RAM_BYTES must be an unsigned byte count");
+        limit = cli_budget ? std::min(cli_budget, bytes) : bytes;
+    }
+    const auto memory = session_memory(available);
+    // Keep headroom for an incoming image alongside the retained shares.
+    return std::min({limit, memory.available / 4U, host_memory::usable_above_floor(memory) / 2U});
+}
+
 SessionConfig session_config(const Cli& cli, const Lookup& env, std::uint64_t available,
                              bool explicit_cli, const std::string& explicit_directory) {
     auto c = session_policy(cli, env, explicit_cli);
     auto value = [&](const char* key, const char* fallback) { const char* v = env(key); return std::string(v ? v : fallback); };
-    std::uint64_t total = 0;  // unknown when the caller passes MemAvailable: the floor keeps its 4 GiB minimum
-    if (available == UINT64_MAX) {
-        available = 0;
-#ifdef _WIN32
-        MEMORYSTATUSEX m{}; m.dwLength = sizeof(m);
-        if (GlobalMemoryStatusEx(&m)) { available = m.ullAvailPhys; total = m.ullTotalPhys; }
-#else
-        const auto reading = ::strix::host_memory::read_meminfo();
-        available = reading.available; total = reading.total;
-#endif
-    }
+    const auto memory = session_memory(available);
+    available = memory.available;
     // MemAvailable is read after the model load, so it is what remains for the host; a quarter admits the six-peak
     // capture guard at the default 8256-token context on the two-node serve route (~31 GB available -> ~7.7 GB).
     // The pool never takes the shared host floor (unchanged while MemAvailable >= 4/3 of the floor).
-    const auto host_floor = ::strix::host_memory::floor_bytes(total);
+    const auto host_floor = ::strix::host_memory::floor_bytes(memory.total);
     c.ram_bytes = std::min<std::uint64_t>({8ULL << 30, available / 4, available > host_floor ? available - host_floor : 0});
     if (env("STRIX_SESSION_RAM_BYTES")) c.ram_bytes = std::stoull(value("STRIX_SESSION_RAM_BYTES", "0"));
     auto xdg = value("XDG_CACHE_HOME", "");
@@ -863,6 +949,7 @@ void apply_host_defaults(const std::string& app) {
 }
 
 std::string effective_config(const Cli& cli, const Lookup& env) {
+    (void)route::moe_grid_mode(env("STRIX_MMX_MOE_TIGHT_GRID"));
     std::ostringstream o;
     o << "app=" << cli.app << "\n"
       << "decode_exchange=" << decode_exchange_name(decode_exchange(env)) << "\n"
@@ -956,7 +1043,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
                                         requested == dspark::Mode::off ? "plain:off" : "legacy") << "\n"
           << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : draft.inflight) << "\n"
           << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n"
-          << "serve.dspark_long=" << serve::serve_long_prompt_contexts(env("STRIX_MM_SERVE_DSPARK_LONG"), serve::serve_baseline(env)) << "\n"
+          << "serve.dspark_long=" << serve::serve_long_prompt_contexts(env("STRIX_MM_SERVE_DSPARK_LONG"), serve::serve_baseline(env), cli.slots) << "\n"
+          << "serve.pfx_default=" << serve_pfx_default(cli, env) << "\n"
           << "serve.append_sync=" << serve::serve_append_sync(env("STRIX_MM_SERVE_APPEND_SYNC"), serve::serve_baseline(env)) << "\n";
         if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
         if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
@@ -1006,6 +1094,25 @@ bool apply_implicit_profile(const std::string& app, int argc, char** argv) {
     return true;
 }
 
+bool export_cli_words(int argc, char** argv) {
+    bool word = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--baseline") { (void)export_env(kBaselineEnv, "1", 1); (void)export_env("STRIX_SESSION_CACHE", "0", 1); }
+        // Product profile: the CLI value wins over an inherited variable (CLI > environment).
+        if (a == "--profile" && i + 1 < argc && profile::is_name(argv[i + 1])) {
+            (void)export_env(kProductProfileEnv, argv[++i], 1);
+            word = true;
+        } else if (a.starts_with("--profile=")) {
+            const auto value = a.substr(10);
+            (void)product_option(a, {}, nullptr);  // validate the attached product word before exporting it
+            (void)export_env(kProductProfileEnv, value.c_str(), 1);
+            word = true;
+        }
+    }
+    return word;
+}
+
 bool print_or_apply(const std::string& app, int argc, char** argv) {
     std::vector<std::string> args;
     bool print = false;
@@ -1013,20 +1120,16 @@ bool print_or_apply(const std::string& app, int argc, char** argv) {
         if (std::strcmp(argv[i], kPrintFlag) == 0) print = true;
         else args.emplace_back(argv[i]);
     }
+    (void)export_cli_words(argc, argv);  // also called at app entry, before any resolver reads (idempotent)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--baseline") { (void)export_env(kBaselineEnv, "1", 1); (void)export_env("STRIX_SESSION_CACHE", "0", 1); }
-        // Product profile and TURBO weight toggle: the CLI value wins over an inherited variable (CLI > environment).
+        // Product profile words: exported by export_cli_words() above (the value is skipped here).
         if (a == "--profile" && i + 1 < argc && profile::is_name(argv[i + 1])) {
-            (void)export_env(kProductProfileEnv, argv[++i], 1);
+            ++i;
             continue;
         }
-        if (a.starts_with("--profile=")) {
-            const auto value = a.substr(10);
-            (void)product_option(a, {}, nullptr);  // validate the attached product word before exporting it
-            (void)export_env(kProductProfileEnv, value.c_str(), 1);
-            continue;
-        }
+        if (a.starts_with("--profile=")) continue;
+        // TURBO weight toggle: the CLI value wins over an inherited variable (CLI > environment).
         if (a == profile::turbo::kWeightsOption || a == profile::turbo::kBitsOption || a == profile::turbo::kPackOption) {
             if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
             const auto key = a == profile::turbo::kWeightsOption ? profile::turbo::kWeightsEnv :

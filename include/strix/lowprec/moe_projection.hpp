@@ -43,7 +43,7 @@ inline constexpr std::array kMoeProjectionCapabilities{
 
 [[nodiscard]] constexpr bool supports_moe_projection(DeviceCaps caps, MoeProjectionContract contract) noexcept {
     // The CUDA block-scaled MoE body is compiled for SM120 and SM121.
-    if (contract.body == MoeProjectionBody::block_scaled && caps.device != Device::sm_120) return false;
+    if (contract.body == MoeProjectionBody::block_scaled && !matches_device(Device::sm_120, caps.device)) return false;
     for (const auto& entry : kMoeProjectionCapabilities)
         if (entry.contract == contract && entry.family == caps.family)
             return caps.supports(entry.matrix);

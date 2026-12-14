@@ -261,11 +261,14 @@ void plane_serves_after_prompt(TargetTapPoint point) {
     constexpr std::uint64_t keep = 2048U;
     for (const std::uint32_t block : {64U, 256U, 4096U, 16384U})
         for (const std::uint64_t prompt : {64ULL, 300ULL, 4096ULL, 20000ULL, 131072ULL})
-            for (const bool known : {false, true}) {
-                PostMixTapLedger ledger(static_cast<unsigned>(kTaps.size()), 1U << 21U);
+            for (const unsigned policy : {0U, 1U, 2U, 3U}) {
+                const bool known = (policy & 1U) != 0U;
+                const bool ring = (policy & 2U) != 0U;
+                PostMixTapLedger ledger(static_cast<unsigned>(kTaps.size()), 1U << 21U, ring ? 4096U : 0U);
                 std::vector<Stored> rows;
                 RowTaps<Recorder> taps(s, Recorder{&rows}, 1U << 21U, keep);
-                if (known) taps.set_floor(prompt);
+                if (known && ring) taps.begin_prompt(prompt);
+                else if (known) taps.set_floor(prompt);
                 const auto drain = [&] {
                     for (const auto& row : rows)
                         for (unsigned t = 0U; t < kTaps.size(); ++t)
@@ -283,6 +286,9 @@ void plane_serves_after_prompt(TargetTapPoint point) {
                     drain();
                 }
                 const bool ok = ledger.commit_through(prompt, keep) && ledger.closed().empty() && ledger.serves(prompt, keep);
+                if (known)
+                    check(taps.rows() == kTaps.size() * (prompt > keep ? keep + 1U : prompt),
+                          "known prompt: only the marker and readable suffix of each layer");
                 if (!ok) std::fprintf(stderr, "  block %u prompt %llu known %d base %llu\n", block,
                                       static_cast<unsigned long long>(prompt), known ? 1 : 0,
                                       static_cast<unsigned long long>(ledger.base()));

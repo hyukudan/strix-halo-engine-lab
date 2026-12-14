@@ -38,6 +38,7 @@ inline constexpr std::array yarn_environment_rules{
     // Route validation separately excludes unqualified MTP arithmetic.
     YarnEnvironmentRule{"STRIX_QPF2K_T16K", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QPF2K_T16K_SINGLE_PASS", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PROMPT_TILE_MAX", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_QPF2K_INDEX_BATCH", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QPF2K_EARLY_SETUP", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_EAGER_CODE_LOAD", YarnEnvironmentClass::nonrotary, ""},
@@ -79,6 +80,13 @@ inline constexpr std::array yarn_environment_rules{
     // the restoration is admitted.
     YarnEnvironmentRule{"STRIX_MTP_COHORT_ACCEPT_GRAPH", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_DFLASH_GRAPH", YarnEnvironmentClass::off_switch, "0"},
+    // Sliding draft windows and bounded prefix reuse require their own rotary state qualification.
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_RING", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_BATCH", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_TAP_TAIL", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_SURVIVAL_FEEDBACK", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_MTP_SURVIVAL_FEEDBACK", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_PREFIX_CACHE_REPLAY_TAIL", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -245,6 +253,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_LOG", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_VERIFY_LOG", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_SERVE_RECEIPT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_SERVE_TOOL_DELTAS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOL_SLAB", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOL_PACKED", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_WINDOW_POOLED", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -287,8 +296,9 @@ inline constexpr std::array yarn_environment_rules{
     // Opt-in (code default OFF, "1" requests) until a device receipt: coalesced vec8 HC recompute loads and the GDN
     // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
-    // Opt-in schedule forms of the HC out16 kernel (barrier kind, packed up operand, 64-row block): no rotary site.
-    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3"},
+    // Opt-in schedule forms of the HC out16 kernel (barrier kind, packed up operand, 64-row block, input preload): no
+    // rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3|4"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Opt-in grid admission of the fused GDN core (how many value heads run at once); recurrence only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_CORE_PAIRWISE", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -505,7 +515,7 @@ inline EffectiveConfig resolve_yarn_config(const RequestedOptions& request,
         }
         o.known_prefill_workspace_budget = 8U * gib;
         o.known_prefill_metadata_budget = gib;
-        o.known_prefill_uma_budget = std::min(120U * gib, *memory.total);
+        o.known_prefill_uma_budget = std::min(memory.uma_policy.ceiling_bytes, *memory.total);
         o.known_prefill_host_headroom = env_is(result.environment,"STRIX_QWEN_YARN_HOST_RESERVE","1")
             ? yarn_legacy_host_reserve : 0U;
         o.known_prefix_prefill_rows = 8192U;

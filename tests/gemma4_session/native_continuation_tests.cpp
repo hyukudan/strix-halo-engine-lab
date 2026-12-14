@@ -152,7 +152,7 @@ void stable(e::SessionEngine& engine,s::KvHandle h) {
 }
 void lifecycle(Observed& backend) {
     auto a=backend.create_stream(),b=backend.create_stream();auto at=a->begin(),bt=b->begin();
-    refuses([&]{a->fork(backend.config().max_positions);});refuses([&]{a->digest();});
+    refuses([&]{(void)a->fork(backend.config().max_positions);});refuses([&]{(void)a->digest();});
     refuses([&]{a->begin();});
     g::KvView view;std::uint32_t producer=0;
     while(producer<backend.config().layers && backend.config().layer[producer].producer!=producer)++producer;

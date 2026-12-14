@@ -1,59 +1,86 @@
 #include "h3/vae/vae_ref.hpp"
 #include "h3/vae/precision.hpp"
-#include "h3/vae/vae_threads.hpp"
+#include "strix/bp_codec.hpp"
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <limits>
 #include <thread>
 
 namespace strix::h3::vae {
 
+void precision::run_tasks(std::size_t tasks, const std::function<void(std::size_t)>& f) {
+    if (!tasks) return;
+    if (tasks == 1) { f(0); return; }
+    // Shared across layers, tiles and loader calls. The caller also runs work.
+    static strix::bp_codec::WorkerPool pool([] {
+        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const int requested = strix::envcfg::integer("STRIX_H3_VAE_WORKERS", 0);
+        return (requested > 0 ? std::min(hw, static_cast<unsigned>(requested)) : hw) - 1U;
+    }());
+    pool.run(tasks, f);
+}
+
 namespace {
-template <class F> void parallel_rows(int rows, F&& f) {
-    const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
-    const int nt = int(std::min<unsigned>(hw, unsigned(std::max(1, rows))));
-    Workers pool;
-    for (int t = 0; t < nt; ++t)
-        pool.run([&, t] {
-            for (int r = t; r < rows; r += nt) f(r);
-        });
-    pool.join();
-}
-H16 to_h16(const std::vector<std::uint8_t>& raw) {
-    H16 out(raw.size() / 2);
-    std::memcpy(out.data(), raw.data(), raw.size());
-    return out;
-}
-H16 read_f16(const SafeTensors& st, const std::string& name) {
-    if (st.info(name).dtype == "f16") return to_h16(st.read(name));
-    if (st.info(name).dtype == "f32") {  // the fast decoder ships FP32: cast as the module's .to(fp16)
-        const auto raw = st.read(name);
-        H16 out(raw.size() / 4);
-        for (std::size_t i = 0; i < out.size(); ++i) {
-            float f;
-            std::memcpy(&f, raw.data() + 4 * i, 4);
-            out[i] = f2h(f);
-        }
+H16 read_f16(const SafeTensors& st, const std::string& name, unsigned paired_rows = 0) {
+    const auto& t = st.info(name);
+    if (t.dtype != "f16" && t.dtype != "f32") throw std::runtime_error("unsupported dtype for " + name);
+    const auto n = static_cast<std::size_t>(t.numel());
+    if (paired_rows && ((paired_rows % 32U) || n % paired_rows || n < paired_rows))
+        throw std::invalid_argument("VAE: invalid gate/up geometry");
+    H16 out(n);
+    if (t.dtype == "f16" && !paired_rows) {
+        st.read_into(name, out.data(), out.size() * sizeof(half_bits));
         return out;
     }
-    throw std::runtime_error("unsupported dtype for " + name);
+    const auto raw = st.read(name);
+    // Each job owns a disjoint range. Pair the source rows while converting,
+    // avoiding a second matrix and preserving the scalar f2h rounding policy.
+    const std::size_t width = paired_rows ? n / paired_rows : 1;
+    const auto rows = n / width, grain = std::max<std::size_t>(1, 65536 / width);
+    const bool fp32 = t.dtype == "f32";
+    precision::run_tasks((rows + grain - 1) / grain, [&](std::size_t job) {
+        const auto first = job * grain, last = std::min(rows, first + grain);
+        const auto copy = [&](std::size_t dst, std::size_t src, std::size_t count) {
+            if (fp32) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    float value;
+                    std::memcpy(&value, raw.data() + (src + i) * sizeof(float), sizeof(float));
+                    out[dst + i] = f2h(value);
+                }
+            } else {
+                std::memcpy(out.data() + dst, raw.data() + src * sizeof(half_bits), count * sizeof(half_bits));
+            }
+        };
+        if (!paired_rows) copy(first, first, last - first);
+        else for (auto r = first; r < last; ++r)
+            copy(r * width, swiglu_source_row(static_cast<unsigned>(r), paired_rows) * width, width);
+    });
+    return out;
 }
 }  // namespace
 
-LinearH load_linear(const SafeTensors& st, const std::string& prefix) {
+LinearH load_linear(const SafeTensors& st, const std::string& prefix, bool paired) {
     LinearH l;
     const auto& wi = st.info(prefix + ".weight");
+    if (wi.shape.empty() || wi.shape[0] <= 0 || wi.shape[0] > std::numeric_limits<int>::max() ||
+        wi.numel() / wi.shape[0] > std::numeric_limits<int>::max())
+        throw std::invalid_argument("VAE: invalid linear geometry");
     l.out = int(wi.shape[0]);
     l.in = int(wi.numel() / wi.shape[0]);
-    l.w = read_f16(st, prefix + ".weight");
-    if (st.has(prefix + ".bias")) l.b = read_f16(st, prefix + ".bias");
-    else l.b.assign(std::size_t(l.out), 0);
+    const unsigned pair = paired ? static_cast<unsigned>(l.out) : 0;
+    l.w = read_f16(st, prefix + ".weight", pair);
+    if (st.has(prefix + ".bias")) {
+        l.b = read_f16(st, prefix + ".bias", pair);
+        if (l.b.size() != std::size_t(l.out)) throw std::invalid_argument("VAE: invalid linear bias");
+    } else l.b.assign(std::size_t(l.out), 0);
     return l;
 }
 
-LayerH load_layer(const SafeTensors& st, int layer, const std::string& block_prefix) {
+LayerH load_layer(const SafeTensors& st, int layer, const std::string& block_prefix, bool fused) {
     const std::string p = block_prefix + std::to_string(layer) + ".";
     LayerH w;
     w.norm1 = read_f16(st, p + "norm1.weight");
@@ -62,7 +89,7 @@ LayerH load_layer(const SafeTensors& st, int layer, const std::string& block_pre
     w.scale2 = read_f16(st, p + "scale2");
     w.qkv = load_linear(st, p + "attn.to_qkv");
     w.out = load_linear(st, p + "attn.to_out");
-    w.w1 = load_linear(st, p + "ff.w1");
+    w.w1 = load_linear(st, p + "ff.w1", fused);
     w.w2 = load_linear(st, p + "ff.w2");
     return w;
 }

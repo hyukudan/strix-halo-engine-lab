@@ -8,6 +8,7 @@
 #include "core/hc_out16_form.hpp"
 #include "core/hc_weight_cache.hpp"
 #include "strix/core/hc_weight_cache_plan.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -145,6 +146,11 @@ static_assert(hc::out16_selection(1U, true, false) == hc::Out16Selection{2U, fal
               hc::out16_selection(2U, false, false) == hc::Out16Selection{2U, false, true} &&
               hc::out16_selection(3U, true, false) == hc::Out16Selection{4U, true, true} &&
               hc::out16_selection(3U, false, false) == hc::Out16Selection{4U, false, true});
+// Form 4 (input preload; tests/hc_out16_preload_tests.cpp holds its contracts): form 3 unless admitted. 5 is no form.
+static_assert(hc::out16_selection(4U, true, false, true) == hc::Out16Selection{4U, true, true, true} &&
+              hc::out16_selection(4U, true, false) == hc::out16_selection(3U, true, false) &&
+              hc::out16_selection(5U, true, false, true).incumbent() &&
+              (hc::Out16PreloadForm<4U, true>::lds_bytes(Q4::stage_pitch) == 31744U));
 
 // One Q8_0 block per (stream, feature, rank block): a scale and 32 signed codes, as the checkpoint stores them.
 struct Q8Up {
@@ -163,19 +169,16 @@ struct Q8Up {
         return bytes.data() + (std::size_t{s} * hidden + f) * (rank / 32U) * 34U + std::size_t{j} * 34U;
     }
 };
+// Portable binary16 codec (strix/numeric/f16_bits.hpp: the hardware conversion's bits on every non-NaN value), so
+// the test also builds on hosts without a native half type (MSVC).
 float half_bits_to_float(std::uint16_t bits) {
-    _Float16 h;
-    std::memcpy(&h, &bits, 2U);
-    return static_cast<float>(h);
+    return strix::numeric::f16_bits::f16_bits_to_f32(bits);
 }
 // hcw_q8_value followed by the kernel's FP16 rounding: the operand both the in-loop decode and the pack kernel form.
 std::uint16_t q8_operand(const unsigned char* block, unsigned k) {
     const float scale = half_bits_to_float(static_cast<std::uint16_t>(block[0] | (block[1] << 8U)));
     const float value = scale * static_cast<float>(static_cast<signed char>(block[2U + k]));
-    const _Float16 h = static_cast<_Float16>(value);
-    std::uint16_t bits;
-    std::memcpy(&bits, &h, 2U);
-    return bits;
+    return strix::numeric::f16_bits::f32_to_f16_bits(value);
 }
 // hcw_pack_up_kernel<G, F16Product>: [feature / 16][k16][stream][feature % 16][16 K values].
 std::vector<std::uint16_t> pack_up(const Q8Up& up) {
@@ -339,6 +342,8 @@ void out16_form_tests() {
             "form 3 (64-row tile, Q8): same operands and K16 order as the incumbent");
         form_equals_incumbent<hc::Out16Form<4U, true, true>>(up, packed, low16, count, reference,
             "form 3 (64-row tile, packed): same operands and K16 order as the incumbent");
+        form_equals_incumbent<hc::Out16PreloadForm<4U, true>>(up, packed, low16, count, reference,
+            "form 4 (form 3 + input preload): same operands and K16 order as the incumbent");
     }
     // The 64-row tile halves the CTAs (and so the up-weight reads) of a call and doubles the WMMAs per staged B.
     expect(hc::Out16Form<4U, true, true>::row_groups(8192U) * 2U == Incumbent::row_groups(8192U) &&

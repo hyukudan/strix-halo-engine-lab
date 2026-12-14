@@ -760,6 +760,7 @@ public:
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] bool samples_on_device() const override { return device_rows; }
     [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
+    [[nodiscard]] bool samples_rejection_windows() const override { return rejection_windows; }
     [[nodiscard]] bool device_drafts() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
@@ -864,7 +865,7 @@ public:
         }
     }
 
-    bool device_rows = false, group_prompts = false;
+    bool device_rows = false, group_prompts = false, rejection_windows = false;
     std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
     std::size_t overflow_windows = 0;
     std::size_t resident_passes = 0, resident_rows = 0, unavailable = 0;
@@ -893,6 +894,10 @@ void test_batched_sampled_windows() {
     cfg.max_draft = 5U;
     cfg.verify_first_device_draft = true;
     CohortDecoder on(device, cfg), off(reference, cfg);
+    // The planner prices draft windows from elapsed time. Give both arms
+    // the same clock when comparing their exact draft and acceptance counts.
+    on.set_fake_clock(1.0);
+    off.set_fake_clock(1.0);
     for (std::uint32_t lane = 0; lane < 3U; ++lane) {
         CohortRequest request;
         request.id = 7U + lane;
@@ -1016,6 +1021,58 @@ void test_sampled_resident_round() {
               "fixture stages sampled and greedy resident IDs and exercises an unavailable lane");
     else
         check(backend.resident_passes == 0U, "resident sample off switch uses foreground proposals");
+}
+
+// Coupled window admission (SampledWindowMode::coupled: the resident decoder default where one-row sampled turns
+// already use the device CDF). Coupled sampled lanes draft in the resident round. A rejection lane keeps its one-row
+// turns, so its seeded stream is the stream it has without any window. With rejection windows admitted too (the
+// explicit opt-in), the same lane drafts.
+void test_coupled_window_admission() {
+    const auto job = [](std::uint32_t lane) {
+        CohortRequest request{lane, {1U, lane + 1U}, 32U, {}};
+        request.sampling.temperature = lane == 1U ? 0.0F : 0.6F;
+        request.sampling.seed = 311U + lane;
+        request.sampler_options.acceptance = lane == 3U ? strix::SampledAcceptance::rejection
+                                                        : strix::SampledAcceptance::coupled;
+        return request;
+    };
+    const auto run = [&](bool rejection_windows) {
+        SampledWindowFixture backend(true, true, 4U);
+        backend.device_rows = true;
+        backend.rejection_windows = rejection_windows;
+        CohortConfig cfg;
+        cfg.context_draft = true;
+        cfg.device_greedy_prefix = true;
+        cfg.burst_admission = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.max_num_batched_tokens = 24U;
+        CohortDecoder decoder(backend, cfg);
+        for (std::uint32_t lane = 0U; lane < backend.lanes(); ++lane) decoder.submit(job(lane));
+        decoder.run();
+        std::map<std::uint64_t, CohortResult> results;
+        for (auto& result : decoder.take_finished()) results[result.id] = std::move(result);
+        return std::pair{std::move(results), backend.resident_rows};
+    };
+    const auto [coupled, coupled_rows] = run(false);
+    const auto [all, all_rows] = run(true);
+    check(coupled.size() == 4U && all.size() == 4U, "coupled window admission completes every request");
+    for (std::uint32_t lane = 0U; lane < 4U; ++lane) {
+        const auto& result = coupled.at(lane);
+        check(result.error.empty(), "coupled window request succeeds: " + result.error);
+        check(result.ids == solo(job(lane), 23U),
+              "coupled window admission keeps the one-row stream of lane " + std::to_string(lane));
+    }
+    check(coupled.at(3U).drafted == 0U, "a rejection lane holds one row under coupled window admission");
+    check(all.at(3U).drafted != 0U, "the explicit window opt-in also drafts the rejection lane");
+    if (resident_round_inputs_enabled() && dynamic_draft_depth_enabled() &&
+        strix::device_draft_sampling_enabled(job(0U).sampling) &&
+        strix::envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))
+        check(coupled_rows != 0U && all_rows != 0U && coupled.at(0U).drafted != 0U,
+              "coupled sampled lanes draft in the resident round beside a rejection lane");
 }
 
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
@@ -1163,6 +1220,100 @@ void test_short_first() {
     check(first_short > 0 && first_short < first_long, "short-first: the short prompt's first token comes first");
 }
 
+// Odd and heterogeneous cohorts (C = 3, 4, 5, 7) served in prompt slices: one heavy prompt (scaled 32K: 400 rows)
+// arrives first, then light ones (scaled 512: 12 rows, three 4-row slices each). The recording backend lists the
+// lanes of every forward and every release, so finished lanes are seen leaving the very next forward.
+class HeteroTraceBackend : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        FakeBackend::verify(groups, tokens, top);
+        std::vector<std::uint32_t> riding;
+        for (const auto& g : groups) {
+            riding.push_back(g.lane);
+            check(!released.contains(g.lane), "hetero: a released lane rode a later forward (ghost row)");
+        }
+        forward_lanes.push_back(std::move(riding));
+    }
+    void release(std::uint32_t lane) override {
+        FakeBackend::release(lane);
+        released.insert(lane);
+        forwards_at_release.push_back(forward_lanes.size());
+    }
+    std::vector<std::vector<std::uint32_t>> forward_lanes;
+    std::vector<std::size_t> forwards_at_release;
+    std::set<std::uint32_t> released;
+};
+
+struct HeteroOutcome {
+    bool light_after_heavy = false;  // some light prompt's first id came after the heavy prompt's
+    std::vector<CohortResult> results;
+};
+
+HeteroOutcome run_hetero(unsigned lights, OvertakeUnit unit) {
+    const std::uint32_t vocab = 23;
+    const unsigned lanes = lights + 1U;
+    HeteroTraceBackend be(lanes, 16, vocab);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 4;
+    cfg.short_first_rows = 16;  // light prompts are in the short class, the heavy one is not
+    cfg.overtake_unit = unit;
+    CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1.0);
+    std::vector<CohortRequest> requests;
+    CohortRequest heavy;
+    heavy.id = 100;
+    for (std::uint32_t k = 0; k < 400; ++k) heavy.prompt.push_back(k % vocab);
+    heavy.max_tokens = 12;
+    requests.push_back(heavy);
+    for (unsigned i = 1; i <= lights; ++i) {
+        CohortRequest light;
+        light.id = i;
+        for (std::uint32_t k = 0; k < 12; ++k) light.prompt.push_back((k * 3U + i) % vocab);
+        light.max_tokens = 2;
+        requests.push_back(light);
+    }
+    for (const auto& r : requests) dec.submit(r);  // the heavy prompt is the oldest
+    dec.run();
+    HeteroOutcome out;
+    out.results = dec.take_finished();
+    const std::string tag = "hetero C=" + std::to_string(lanes) + ": ";
+    check(out.results.size() == requests.size(), tag + "every request finished");
+    double heavy_first = 0.0;
+    for (const auto& r : out.results) {
+        const auto it = std::ranges::find(requests, r.id, &CohortRequest::id);
+        check(it != requests.end() && r.error.empty() && r.ids == solo(*it, vocab), tag + "ids == solo");
+        if (r.id == heavy.id) heavy_first = r.first_ms;
+    }
+    for (const auto& r : out.results)
+        if (r.id != heavy.id && r.first_ms > heavy_first) out.light_after_heavy = true;
+    // Compaction: once the light lanes are released, every later forward carries the heavy lane alone (C -> 1).
+    check(be.forwards_at_release.size() == lanes, tag + "one release per lane");
+    if (be.forwards_at_release.size() == lanes) {
+        const auto after_lights = be.forwards_at_release[lights - 1U];
+        check(after_lights < be.forward_lanes.size(), tag + "the heavy lane decodes after the light lanes left");
+        for (std::size_t f = after_lights; f < be.forward_lanes.size(); ++f)
+            check(be.forward_lanes[f].size() == 1U, tag + "compacted to one lane after the light lanes finished");
+    }
+    for (const auto& lanes_of_forward : be.forward_lanes)
+        check(lanes_of_forward.size() <= lanes, tag + "no forward wider than the live lanes");
+    return out;
+}
+
+void test_hetero_odd_cohorts() {
+    for (const unsigned lights : {2U, 3U, 4U, 6U}) {  // C = 3, 4, 5, 7
+        const auto fixed = run_hetero(lights, OvertakeUnit::request);
+        check(!fixed.light_after_heavy, "hetero: every light prompt's first id precedes the heavy prompt's");
+        // Negative control: the incumbent step unit ages the heavy prompt after eight light slices. With more than
+        // eight (C >= 4) a light prompt then waits behind the heavy prefill; with six (C = 3) both units agree.
+        const auto incumbent = run_hetero(lights, OvertakeUnit::step);
+        check(incumbent.light_after_heavy == (lights * 3U > kMaxQueueOvertakes),
+              "hetero: the step unit parks a light prompt behind the heavy prefill exactly when slices pass the bound");
+    }
+}
+
 // Cost fit at a steady cohort size: 8 lanes for most steps (rows 8..12 from drafting, some jitter) and a short tail of
 // 7..1 lanes whose steps carry an overhead the linear model does not have. The three-term fit then gives a negative
 // lane cost; clamping it to 0 kept lanes * |lane_ms| (~2 ms here, ~20 ms on the RTX t1 receipt) in the fixed cost. At
@@ -1222,6 +1373,7 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
     cfg.prior = {13.3, 0.113, 0.13, 0.0};  // the RTX C8 decode prior; host timings would make the plan noisy
     cfg.learn_cost = false;
     CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1e-6);  // Draft pricing still samples elapsed time with the prior frozen.
     std::vector<CohortRequest> reqs;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
@@ -2640,7 +2792,7 @@ void test_gap_debt() {
         bool repaid = true;
         for (int k = 0; k < 20000 && !b_done; ++k) {
             const double debt = dec.prompt_debt_ms();
-            const std::size_t pieces = std::count(be.trace.begin(), be.trace.end(), 'P');
+            const auto pieces = static_cast<std::size_t>(std::count(be.trace.begin(), be.trace.end(), 'P'));
             dec.step();
             if (pieces != 0U && std::count(be.trace.begin(), be.trace.end(), 'P') > static_cast<std::ptrdiff_t>(pieces) &&
                 debt > 1e-9)
@@ -4630,6 +4782,7 @@ int main(int argc, char** argv) {
     test_batched_sampled_windows();
     test_wide_nonresident_sampled_windows();
     test_sampled_resident_round();
+    test_coupled_window_admission();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_draft_premium_gate(false, false);
@@ -4648,6 +4801,7 @@ int main(int argc, char** argv) {
     test_admission_bytes();
     test_zero_output_refusal();
     test_short_first();
+    test_hetero_odd_cohorts();
     test_prefill_drain();
     test_prompt_piece_rows();
     test_priced_piece_property();

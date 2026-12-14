@@ -538,7 +538,8 @@ void attention_flash(const float* q, const gpu::KvRead* reads, unsigned rows, un
     // 8 segments of 512 tiles cover max_positions; a call that cannot hold its segments fails closed.
     unsigned seg_tiles = 0;
     static const bool absseg = [] {
-        const bool on = envcfg::flag("STRIX_G4_PREFILL_FLASH_ABSSEG", false, EnvFlagMatch::exact);
+        static_assert(kAbsSegTiles == 512U, "update the absolute split identity");
+        const bool on = absolute_segments_enabled();
         if (on) std::fprintf(stderr, "G4 flash split identity dense-flash-absseg-v1/s%u (opt-in)\n", kAbsSegTiles);
         return on;
     }();

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/prompt_service.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/session/prefill_session.hpp"
 
 #include <algorithm>
@@ -244,6 +246,15 @@ template <class Predict>
     std::string t = namespace_text + "dspark=";
     if (dspark_bytes == 0U) return t + "-;";
     return t + std::to_string(dspark_bytes) + ":ranks=" + std::to_string(dspark_ranks) + ":window=" + dspark_window + ":vocab=" + dspark_vocab + ";";
+}
+
+// The standard identity exposes the tier to the cluster policy. Hash the entire
+// producer and resolved route, including the draft and vocabulary identities.
+[[nodiscard]] inline std::string worker_identity(const ::strix::session::CacheIdentity& assets,
+                                                 profile::Name tier, std::string_view route) {
+    return ::strix::serve::worker_execution_identity(
+        "deepseek41", model_content_identity_hex(assets.model), profile::ProfileContract{tier, tier}.requested_word(),
+        "route=" + model_content_identity_hex(assets.state_key(route)));
 }
 
 [[nodiscard]] inline const char* mode_name(Mode m) {

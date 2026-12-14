@@ -624,7 +624,9 @@ struct HipEngine::Impl {
 
     // Rows of a lone committed prompt window on one slot: wider than a packed forward on linear slot K/V (the session
     // window kernels: wide prefill attention), 16 on paged slot K/V.
-    unsigned slot_prompt_rows() const { return opt.packed_paged_kv ? opt.packed_rows : std::max(opt.packed_rows, opt.prefill_rows); }
+    unsigned slot_prompt_rows() const {
+        return qwen35::resolve_slot_prompt_rows(opt.packed_rows, opt.prefill_rows, slot_group_rows(), opt.packed_paged_kv);
+    }
 
     void prefill_slot(const SlotGroup& group, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
 

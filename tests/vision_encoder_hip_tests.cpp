@@ -7,6 +7,8 @@
 // `--forms-gate`: every EncoderForms switch against the incumbent form on the same towers (the bit-keeping forms
 // byte for byte, the other two under the reference gate) and per-head q/k norm against the host reference. A switch
 // has no device receipt until this mode has passed on a node.
+// --schedule-bytes GRID TERMS FILE captures a complete synthetic 27-block
+// tower at the requested patch grid, using the current process switches.
 #include "strix/vision/embed_cache.hpp"
 
 #include "vision_encoder_toy.hpp"
@@ -207,6 +209,40 @@ void bench(std::istream* reference, std::ostream* save) {
     }
 }
 
+void schedule_bytes(unsigned side, unsigned terms, const char* path) {
+    using C = EncoderConfig;
+    dense_fixture::require((side == 32 || side == 64 || side == 128) && (terms == 1 || terms == 2),
+                           "expected grid side 32, 64 or 128 and one or two terms");
+    auto cfg = tower(1152, 16, 4304, C::Norm::layernorm, C::Mlp::gelu_tanh, C::Pos::rope2d_plus_learned, 16);
+    cfg.layers = 27;
+    cfg.temporal = 2;
+    cfg.final_norm = true;
+    cfg.pos_grid = 48;
+    auto t = make_tower(cfg, 521);
+    const auto g = make_grid(cfg, side, side, 522);
+    const auto p = default_positions(cfg, t.w, g);
+    EncoderOptions opt;
+    opt.split_activations = false;
+    opt.attention_terms = terms;
+    Encoder enc(cfg, opt);
+    enc.load(t.w);
+    const auto first = enc.encode(g, p);
+    dense_fixture::require(first.hidden.size() == std::size_t(g.rows) * cfg.width &&
+                            std::all_of(first.hidden.begin(), first.hidden.end(), [](float v) { return std::isfinite(v); }),
+                            "invalid tower output");
+    for (unsigned repeat = 0; repeat < 3; ++repeat) {
+        EncodeStats st;
+        const auto got = enc.encode(g, p, st);
+        dense_fixture::require_repeatable(got, first);
+        std::printf("schedule grid %u terms %u identity %s allocation %zu timed_ms %.6f\n",
+                    side, terms, enc.arithmetic(), enc.device_bytes(), st.total_ms);
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(first.hidden.data()), static_cast<std::streamsize>(first.hidden.size() * sizeof(float)));
+    out.close();
+    dense_fixture::require(static_cast<bool>(out), "failed to save tower output");
+}
+
 // ---- EncoderForms gate ----------------------------------------------------------------------------------------------
 
 struct FormRun {
@@ -261,7 +297,7 @@ bool forms_gate(const std::vector<Case>& cases) {
                 const char* name;
                 EncoderForms f;
             };
-            std::vector<Named> same(5);
+            std::vector<Named> same(7);
             same[0].name = "hilo";
             same[0].f.hilo = true;
             same[1].name = "mlp_pair";
@@ -270,8 +306,13 @@ bool forms_gate(const std::vector<Case>& cases) {
             same[2].f.norm_wave = true;
             same[3].name = "column_fast";
             same[3].f.column_fast = true;
-            same[4].name = "all-four";
-            same[4].f.hilo = same[4].f.mlp_pair = same[4].f.norm_wave = same[4].f.column_fast = true;
+            same[4].name = "pack_tiled";
+            same[4].f.pack_tiled = true;
+            same[5].name = "stage_f16";
+            same[5].f.stage_f16 = true;
+            same[6].name = "all-six";
+            auto& all = same[6].f;
+            all.hilo = all.mlp_pair = all.norm_wave = all.column_fast = all.pack_tiled = all.stage_f16 = true;
             for (const auto& s : same) {
                 const FormRun r = run_forms(k, t, g, p, s.f, terms);
                 const bool pass = same_bits(r, base) && r.arithmetic == base.arithmetic;
@@ -282,6 +323,9 @@ bool forms_gate(const std::vector<Case>& cases) {
             EncoderForms keys;
             keys.key_range = true;
             const FormRun kr = run_forms(k, t, g, p, keys, terms);
+            keys.pack_tiled = keys.stage_f16 = true;
+            const FormRun tiled = run_forms(k, t, g, p, keys, terms);
+            dense_fixture::require(same_bits(tiled, kr) && tiled.arithmetic == kr.arithmetic, "tiled storage-order mismatch");
             Score worst = score(kr.out.hidden, want.hidden, g.rows, k.cfg.width);
             bool pass = worst.pass() && kr.arithmetic != base.arithmetic && kr.linear == base.linear && kr.out.taps.size() == want.taps.size();
             for (std::size_t i = 0; pass && i < want.taps.size(); ++i) pass = score(kr.out.taps[i], want.taps[i], g.rows, k.cfg.width).pass();
@@ -312,7 +356,7 @@ bool qk_norm_gate() {
         const PatchGrid g = make_grid(k.cfg, k.gh, k.gw, seed + 1U, k.tiles);
         const PositionInputs p = default_positions(k.cfg, t.w, g);
         EncoderForms all;
-        all.hilo = all.mlp_pair = all.norm_wave = all.column_fast = true;
+        all.hilo = all.mlp_pair = all.norm_wave = all.column_fast = all.pack_tiled = all.stage_f16 = true;
         const bool pass = same_bits(run_forms(k, t, g, p, all, 2U), run_forms(k, t, g, p, EncoderForms{}, 2U));
         std::printf("FORM %-22s q/k norm with the bit-keeping forms: bits %s\n", k.name, pass ? "EQUAL" : "DIFFER");
         ok = ok && pass;
@@ -440,6 +484,15 @@ void projector_gate() {
 
 int main(int argc, char** argv) {
     using C = EncoderConfig;
+    if (argc == 5 && std::strcmp(argv[1], "--schedule-bytes") == 0) {
+        try {
+            schedule_bytes(static_cast<unsigned>(std::stoul(argv[2])), static_cast<unsigned>(std::stoul(argv[3])), argv[4]);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "vision-schedule-bytes: FAIL %s\n", e.what());
+            return 1;
+        }
+    }
     if (argc == 2 && std::strcmp(argv[1], "--projector-gate") == 0) {
         try {
             projector_gate();
@@ -454,7 +507,7 @@ int main(int argc, char** argv) {
     const bool save_bench = argc > 1 && std::strcmp(argv[1], "--bench-save-reference") == 0;
     const bool forms = argc == 2 && std::strcmp(argv[1], "--forms-gate") == 0;
     if (argc != 1 && !forms && (!(with_bench || save_bench) || argc != 3)) {
-        std::fprintf(stderr, "usage: %s [--forms-gate | --projector-gate | --bench OFF_REFERENCE | --bench-save-reference OFF_REFERENCE]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--forms-gate | --projector-gate | --schedule-bytes GRID TERMS FILE | --bench OFF_REFERENCE | --bench-save-reference OFF_REFERENCE]\n", argv[0]);
         return 1;
     }
     std::vector<Case> cases;
@@ -490,6 +543,9 @@ int main(int argc, char** argv) {
             wide.name = "d64-rms-swiglu-2304-s";
             wide.split = true;
             all.push_back(wide);
+            // 1 MiB permits 384 rows of the padded [1152] half image. Force a short second
+            // chunk, with reused zero pads, and an aligned attention output (no compaction).
+            all.push_back({"d64-mlp-tail", tower(128, 2, 1025, C::Norm::layernorm, C::Mlp::gelu_tanh, C::Pos::rope2d, 14), 20, 21, 3, false});
             const bool a = forms_gate(all), b = qk_norm_gate(), c = packed_gate();
             std::puts(a && b && c ? "vision-forms-gate: PASS" : "vision-forms-gate: FAIL");
             return a && b && c ? 0 : 1;

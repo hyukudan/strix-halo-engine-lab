@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -137,6 +138,34 @@ constexpr bool equal(const Family& a, const Family& b) {
     if (p.extent == Extent::fixed) return p.bytes;
     const std::uint64_t hi = stored_rows(p, rows), lo = std::min(stored_rows(p, row0), hi);
     return (hi - lo) * p.bytes;
+}
+
+// A compact layer-major image, with one contiguous plane per dense piece
+// in each layer. Even a short prefix uses the original captured height for
+// every plane stride. Validate the whole geometry before the first transfer.
+template <class Copy>
+void for_each_dense_plane(std::span<const Piece> pieces, std::uint32_t first_layer, std::uint32_t end_layer,
+                          std::uint64_t captured, std::uint64_t rows, Copy&& copy) {
+    if (first_layer > end_layer || rows > captured || pieces.size() > UINT32_MAX)
+        throw std::invalid_argument("state planes: invalid layer or row range");
+    std::uint64_t width = 0;
+    for (const auto& p : pieces) {
+        if (p.extent != Extent::rows || p.row_div != 1U || p.rows_less || p.layer0 || p.layer_stride != 1U ||
+            p.layers < end_layer || !p.bytes || p.bytes > SIZE_MAX - width)
+            throw std::invalid_argument("state planes: expected dense row pieces");
+        width += p.bytes;
+    }
+    const auto layers = end_layer - first_layer;
+    if (!rows || !layers || !width) return;
+    if (captured > SIZE_MAX / width / layers) throw std::overflow_error("state planes: image too large");
+    std::size_t offset = 0;
+    for (auto layer = first_layer; layer < end_layer; ++layer) {
+        for (std::uint32_t plane = 0; plane < pieces.size(); ++plane) {
+            const auto bytes = pieces[plane].bytes;
+            copy(layer, plane, offset, static_cast<std::size_t>(bytes * rows));
+            offset += static_cast<std::size_t>(bytes * captured);
+        }
+    }
 }
 
 // Which rank owns layer `layer` when stage s starts at stage_first[s] (ascending, stage_first[0] = 0).

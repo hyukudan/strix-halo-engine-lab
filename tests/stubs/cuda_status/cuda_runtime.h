@@ -158,6 +158,8 @@ inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
     if (*event > cuda_status_stub::upload_done) cuda_status_stub::upload_done = *event;
     return cudaSuccess;
 }
+// A queue edge orders device work only; it never completes an upload for the host.
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { return cudaSuccess; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* status) {
     *status = cudaStreamCaptureStatusNone;

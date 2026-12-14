@@ -17,6 +17,58 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void test_score_ranges() {
+    constexpr std::size_t rows = 67, width = 4;
+    std::array<float, rows * width> scores{};
+    for (std::size_t i = 0; i < scores.size(); ++i)
+        scores[i] = static_cast<float>((i * 3U) % 17U) * 0.125F;
+    sv::SamplingRowMask mask;
+    mask.set(0).set(2).set(3).set(4).set(63).set(64).set(66);
+    const std::vector<std::pair<std::size_t, std::size_t>> runs{{0,1},{2,3},{63,2},{66,1}};
+    std::vector<std::pair<std::size_t, std::size_t>> fetched;
+    const auto read = [&](std::size_t first, std::size_t n) {
+        fetched.emplace_back(first, n);
+        const auto part = std::span(scores).subspan(first * width, n * width);
+        return std::vector<float>(part.begin(), part.end());
+    };
+    const auto no_wire = [](auto, auto) { throw std::runtime_error("unexpected frame"); };
+    sv::sample_pair_row_ranges({}, rows, width, true, 0, width, {}, {}, read, no_wire);
+    check(fetched.empty(), "empty mask read scores");
+    std::vector<float> wire, expected;
+    sv::sample_pair_row_ranges(mask, rows, width, false, width, 0, {}, {}, read,
+        [&](auto send, auto) { wire.insert(wire.end(), send.begin(), send.end()); });
+    sv::sample_pair_rows(mask, false, width, 0, {}, {},
+        [&](std::size_t row) { return std::span(scores).subspan(row * width, width); },
+        [&](auto send, auto) { expected.insert(expected.end(), send.begin(), send.end()); });
+    check(fetched == runs && wire == expected && wire.size() == mask.count() * width,
+          "ranged read must preserve the follower frames and skip unrequested rows");
+    fetched.clear();
+    strix::TokenSamplingPolicy policy{.temperature = 0.875F, .top_k = 3U, .seed = 33U};
+    strix::TokenSampler sampler(policy), oracle(policy);
+    std::array<sv::PairSamplingRow, rows> choices{};
+    std::array<std::uint32_t, rows> tokens{}, reference{};
+    tokens.fill(99U);
+    reference.fill(99U);
+    for (std::size_t i = 0; i < rows; ++i) {
+        choices[i] = {&sampler, i + 701U};
+        if (mask[i]) reference[i] = oracle.decide(std::span(scores).subspan(i * width, width), i + 701U, nullptr).token;
+    }
+    sv::sample_pair_row_ranges(mask, rows, width, true, 0, width, choices, tokens, read, no_wire);
+    check(fetched == runs && tokens == reference, "ranged read changed a sampled or greedy token");
+    fetched.clear();
+    bool refused = false;
+    try {
+        sv::sample_pair_row_ranges(mask, rows - 1U, width, true, 0, width, choices, tokens, read, no_wire);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && fetched.empty(), "out-of-range mask read a partial image");
+    refused = false;
+    try {
+        sv::sample_pair_row_ranges(mask, rows, width, true, 0, width, choices, tokens,
+            [](auto, auto) { return std::vector<float>{}; }, no_wire);
+    } catch (const std::logic_error&) { refused = true; }
+    check(refused, "short score image accepted");
+}
+
 void test_selection() {
     sv::GenerationJob job;
     job.sampling = {0.0, 0.98, 4, 0.05, 33, true};
@@ -414,6 +466,7 @@ void test_draft_pick() {
 }  // namespace
 
 int main() try {
+    test_score_ranges();
     test_selection();
     test_window_coupled();
     test_window_cuts();

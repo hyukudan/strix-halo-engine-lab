@@ -2135,8 +2135,12 @@ int main(int argc, char** argv) {
     try {
     namespace kvp = strix::session::kv_precision;
     const auto kv_request = kvp::extract(argc, argv);
-    const auto cut_args = cut_arguments(argc, argv);
+    // The product profile word and --baseline reach the environment before cut_arguments(): its pair identity runs
+    // prefill_policy(), which must see '--profile fast' (STRIX_MOE_EXPERT_GEMM=w4a4 refused it otherwise, and the
+    // layer-cut identity named the exact prefill policies while the engine ran the FAST ones).
+    (void)strix::minimax::defaults::export_cli_words(argc, argv);
     (void)strix::minimax::defaults::apply_implicit_profile("rank", argc, argv);  // no --profile: the model's preset
+    const auto cut_args = cut_arguments(argc, argv);
     const bool print_config = strix::minimax::defaults::print_or_apply("rank", argc, argv);
     const auto kv = strix::minimax::defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
     kvp::emit_receipt(kv);

@@ -8,6 +8,7 @@
 //       embeddings, MRoPE positions and DeepStack features in, layer-50 states vs the fixture (same gate)
 //   strix-h3-te-gpu-tests --vision-full PACK_DIR VISION_DIR MANIFEST name...  whole prompt from the presented
 //       ids and the input frames: vision tower per block (merged / DeepStack vs fixture), then the LM (gate)
+// Prefix the default or --vision-full command with --bytes FILE for cross-process schedule comparisons.
 #include "h3/te/te_gpu.hpp"
 #include "h3/te/te_pack_reader.hpp"
 #include "te_fixture_io.hpp"
@@ -198,6 +199,21 @@ void worst_rows(const std::vector<float>& got, const std::vector<float>& ref, co
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::ofstream bytes;
+    if (argc > 1 && std::string(argv[1]) == "--bytes") {
+        if (argc < 5 || (argv[3][0] == '-' && std::string(argv[3]) != "--vision-full")) return 2;
+        bytes.open(argv[2], std::ios::binary | std::ios::trunc);
+        if (!bytes) return 2;
+        argc -= 2;
+        argv += 2;
+    }
+    const auto capture = [&](const auto& values) {
+        if (!bytes.is_open()) return;
+        const std::uint64_t size = values.size() * sizeof(values[0]);
+        bytes.write(reinterpret_cast<const char*>(&size), sizeof(size));
+        bytes.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(size));
+        if (!bytes.flush()) throw std::runtime_error("TE byte capture failed");
+    };
     if (argc == 5 && std::string(argv[1]) == "--layers") {
         const int n = std::stoi(argv[2]);
         auto te = TextEncoder::load(argv[3], n);
@@ -496,11 +512,11 @@ int main(int argc, char** argv) {
                     double mx = 0;
                     for (std::size_t pl = 0; pl < np; ++pl)
                         for (std::size_t i = 0; i < pre.size() * fw; ++i) {
-                            const float a = p[pl * pre.size() * fw + i], b = f[pl * ids.size() * fw + i];
-                            if (std::memcmp(&a, &b, 4) != 0) {
+                            const float short_row = p[pl * pre.size() * fw + i], full_row = f[pl * ids.size() * fw + i];
+                            if (std::memcmp(&short_row, &full_row, sizeof(float)) != 0) {
                                 ++nd;
                                 if (first == SIZE_MAX) first = pl * 1000000 + i;
-                                mx = std::fmax(mx, std::fabs(double(a) - b));
+                                mx = std::fmax(mx, std::fabs(double(short_row) - full_row));
                             }
                         }
                     std::printf("%s layer %d stage %d width %zu planes %zu: %zu of %zu differ, max_abs %.3g, first plane %zd row %zd col %zd\n",
@@ -548,6 +564,8 @@ int main(int argc, char** argv) {
                 const auto pt = make_patches(blocks[b]);
                 double ms = 0;
                 const auto vo = vt->run(pt, &ms);
+                capture(vo.merged);
+                for (const auto& feature : vo.deep) capture(feature);
                 const auto rm = read_bin<float>(base + ".merged.f32");
                 const auto sm = compare(vo.merged, rm, rm.size() / 5120, 5120);
                 // tower gate: rel L2 <= 1e-3, worst row <= 5e-3, row 0 <= 1e-3, min cos >= 0.99999
@@ -568,7 +586,12 @@ int main(int argc, char** argv) {
             }
             EncodeTimings t;
             double vms = 0;
-            const auto got = encode_presented(*te, vt.get(), pres, blocks, {}, &t, &vms);
+            std::vector<std::int32_t> tags;
+            const auto got = encode_presented(*te, vt.get(), pres, blocks, {}, &t, &vms, &tags);
+            capture(tags);
+            capture(got);
+            const auto expected_tags = read_bin<std::int32_t>(dir + "/" + name + ".tags.i32");
+            if (tags != expected_tags || te->identity() != TextEncoder::requested_identity()) ++bad;
             const auto ref = read_bin<float>(dir + "/" + name + ".hidden.f32");
             const auto s = compare(got, ref, ref.size() / 5120, 5120);
             bool have = false;
@@ -579,7 +602,7 @@ int main(int argc, char** argv) {
             std::printf("%s full S=%zu rel_l2_rows1+ %.3e min_cos_rows1+ %.7f max_row_rel_rows1+ %.3e row0_rel %.3e "
                         "vision %.1f ms LM %.1f ms %s\n", name.c_str(), ref.size() / 5120, s.rel_tail, s.min_cos, s.max_row_rel,
                         s.rel_row0, vms, t.forward_ms, pass ? "PASS" : "FAIL");
-            worst_rows(got, ref, read_bin<std::int32_t>(dir + "/" + name + ".tags.i32"), 5120, 6);
+            worst_rows(got, ref, expected_tags, 5120, 6);
         }
         return bad ? 1 : 0;
     }
@@ -652,6 +675,7 @@ int main(int argc, char** argv) {
             EncodeTimings t;
             (void)te->encode(ids, &t);  // warm
             const auto got = te->encode(ids, &t);
+            capture(got);
             const auto s = compare(got, ref, ids.size(), 5120);
             // gate: aggregate rows 1.. (rel L2 <= 2e-3, min cos >= 0.99999), worst single row 1.. (rel <= 5e-3),
             // row 0 (attention sink, |x| ~ 1.6e4) rel <= 2e-3; rows 1..: per-row limits (row_limits)

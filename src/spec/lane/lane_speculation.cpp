@@ -4,6 +4,7 @@
 #include "strix/device/gate.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/route_counters.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/cost/cost_table_cache.hpp"
 #include "strix/spec/device_accept.hpp"
@@ -185,7 +186,13 @@ LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
           return policy;
       }()) {
     spec::BlockSetup setup;
-    setup.max_rows = config.rows;
+    setup.dual_sam = config.dual_sam;
+    auto& sam = *setup.dual_sam;
+    sam.mode = spec::resolve_sam_mode(sam.mode);
+    setup.max_rows = sam_verify_limit(config.rows, sam);
+    if (sam.enabled()) rows_.reserve(setup.max_rows);
+    if (sam.mode == spec::SamMode::standalone) model = nullptr;
+    const bool prefer_model = config.prefer_model || sam.mode == spec::SamMode::hybrid;
     setup.tune = [&](spec::BlockConfig& c) {
         c.copy = config.copy;
         c.proposer.index.capacity = config.lookup_tokens;
@@ -193,7 +200,7 @@ LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
     };
     auto& lookup = spec::make_block_drafter(lookup_, setup);
     const auto add_lookup = [&] { selector_.add(lookup, config.copy ? "lookup" : "serial"); };
-    if (!model || !config.prefer_model) add_lookup();
+    if (!model || !prefer_model) add_lookup();
     if (model) {
         setup.tune = [&](spec::BlockConfig& c) {
             c.copy = false;
@@ -203,7 +210,7 @@ LaneSpeculator::Linear::Linear(const Config& config, spec::ChainDrafter* model)
         setup.chain = [model](spec::BlockConfig&) { return model; };
         selector_.add(spec::make_block_drafter(model_, setup), std::string(config.model_name), 0.0,
                       [this](std::uint64_t, std::uint32_t rows) { return model_ready_ && rows > 1; });
-        if (config.prefer_model) add_lookup();
+        if (prefer_model) add_lookup();
     }
 }
 
@@ -248,6 +255,7 @@ spec::StepRecord LaneSpeculator::Linear::finish(std::span<const std::uint32_t> g
     record.emitted = accepted + 1;
     record.verify_ms = verify_ms;
     record.draft_ms = block_.draft_ms;
+    selector_.drafter(arm_).recycle_copy(block_);
     return record;
 }
 
@@ -383,7 +391,8 @@ namespace {
 spec::BlockSetup lane_setup(const CohortBackend& backend, const CohortConfig::LaneSpeculation& config,
                             std::uint32_t max_rows, spec::ChainDrafter* chain) {
     spec::BlockSetup setup;
-    setup.max_rows = max_rows;
+    setup.dual_sam = config.dual_sam;
+    setup.max_rows = sam_verify_limit(max_rows, config.dual_sam);
     setup.probe_loss = config.probe_loss;
     setup.tune = [&backend](spec::BlockConfig& c) { backend.tune_lane_speculation(c); };
     setup.chain = [chain](spec::BlockConfig&) { return chain; };
@@ -723,7 +732,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
 void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation& config,
                           std::uint32_t max_rows, std::uint32_t prompt_slice) {
     const auto& input = config.startup_depth_calibration;
-    if (!input || input->vocabulary < 4U || !config.enabled || config.model_only ||
+    if (!input || input->vocabulary < 4U || !config.enabled || config.model_only || config.dual_sam.enabled() ||
         (config.depth_costs && !config.depth_costs->use_draft_seeds) ||
         !envcfg::flag("STRIX_SERVE_CHAIN_STEADY_ARMS", true, EnvFlagMatch::exact) ||
         !envcfg::flag("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", true, EnvFlagMatch::exact))
@@ -782,7 +791,8 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
 std::uint32_t validate_lane_speculation(const CohortBackend& backend, const CohortConfig::LaneSpeculation& config) {
     if (config.max_live == 0U) throw std::invalid_argument("cohort decoder: lane speculation needs max_live >= 1");
     if (config.max_rows < 2U) throw std::invalid_argument("cohort decoder: lane speculation needs max_rows >= 2");
-    const std::uint32_t rows = std::max(std::min(config.max_rows, backend.rows_per_forward()), 1U);
+    const std::uint32_t rows = std::max(sam_verify_limit(std::min(config.max_rows, backend.rows_per_forward()),
+                                                         config.dual_sam), 1U);
     std::optional<spec::BlockDrafter> probe;
     (void)spec::make_block_drafter(probe, lane_setup(backend, config, rows, nullptr));
     return rows;
@@ -793,6 +803,11 @@ LaneSpeculator::LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const
     : backend_(backend), lane_(lane), config_(config), max_rows_(max_rows),
       row_rule_(sampler ? spec::RowRule(sampler->policy(), sampler->options().request_identity) : spec::RowRule{}),
       target_(backend, lane, sampler) {
+    config_.dual_sam.mode = spec::resolve_sam_mode(config_.dual_sam.mode);
+    if (config_.dual_sam.enabled()) {
+        config_.startup_depth_costs.reset();
+        config_.depth_costs.reset();
+    }
     if (sampler || !use_startup_prices) config_.startup_depth_costs.reset();
     if (config_.startup_depth_costs) config_.depth_costs = config_.startup_depth_costs;
     if (sampler) config_.depth_costs.reset();
@@ -876,12 +891,15 @@ bool LaneSpeculator::same_arms(const std::vector<spec::ChainArm>& offered) const
     return true;
 }
 
-void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> stream) {
+void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> stream, std::size_t prompt_size) {
     if (stream.empty() || stream.back() != anchor)
         throw std::invalid_argument("lane speculator: the stream must end with the anchor");
     if (target_.open()) throw std::logic_error("lane speculator: start over an uncommitted window");
     const std::uint64_t position = stream.size() - 1U;  // committed positions; the anchor is the next row
-    backend_.lane_observe_stream(lane_, stream);
+    if (prompt_size == std::dynamic_extent) prompt_size = stream.size() - 1U;
+    if (prompt_size > stream.size()) throw std::invalid_argument("lane speculator: prompt exceeds stream");
+    const bool standalone = config_.dual_sam.mode == spec::SamMode::standalone;
+    if (!standalone) backend_.lane_observe_stream(lane_, stream);
     // The engine's model drafter, restarted at (anchor, position) when its inputs for the lane are complete.
     const auto restart = [&]() -> spec::ChainDrafter* {
         if (!backend_.lane_speculation_ready(lane_)) {
@@ -892,7 +910,10 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         if (!engine) ++chain_refusals_;
         return engine;
     };
-    if (!started()) {
+    if (standalone) {
+        lookup_only_ = true;
+        if (!started()) build(false);
+    } else if (!started()) {
         if (!backend_.lane_speculation_ready(lane_)) {
             lookup_only_ = true;
             ++ready_refusals_;
@@ -948,11 +969,15 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         }
     }
     if (seen_ > stream.size()) throw std::logic_error("lane speculator: the stream is shorter than the one it saw");
-    const auto unseen = stream.subspan(static_cast<std::size_t>(seen_));
-    if (selector_)
-        selector_->commit(unseen);
-    else
-        drafter_->commit(unseen);
+    const auto publish = [&](std::span<const std::uint32_t> ids) {
+        if (selector_) selector_->commit(ids);
+        else drafter_->commit(ids);
+    };
+    if (config_.dual_sam.enabled() && seen_ == 0U) {
+        publish(stream.first(prompt_size));
+        seen_ = prompt_size;
+    }
+    publish(stream.subspan(static_cast<std::size_t>(seen_)));
     seen_ = stream.size();
     speculator_->start(anchor);
     active_ = true;

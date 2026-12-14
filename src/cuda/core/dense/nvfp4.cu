@@ -26,6 +26,7 @@
 #include <mutex>
 
 #include "../common.cuh"
+#include "../norms/row_math.cuh"
 #include "../../arch/capability.hpp"
 #include "../../arch/native_nvfp4.hpp"
 #include "strix/split_k_policy.hpp"
@@ -379,6 +380,72 @@ __global__ void grouped_reduce(const SplitJobs jobs, std::uint32_t rows) {
     reduce_split_k(jobs, rows, blockIdx.y, blockIdx.x);
 }
 
+// Split-K finish with an RMSNorm tail (nvfp4_dense_rows_norm). One job, out % 256 == 0, a split (ks > 1): block b
+// finishes outputs [256 b, 256 b + 256) exactly as fp4_reduce (reduce_split_k, same code), so every block lies in one
+// row r = b / (out / 256). The last block of row r to arrive (self-resetting per-row counter, threadfence order) then
+// normalises the finished row into tail.y with the schedule of norms.cu norm_kernel<Mode::rms, NREG> (one group, 256
+// threads): thread t holds elements t + 256 i (same NREG bucket and zero padding), the same square-sum order, the same
+// block_sum256 tree and the same inverse and products. So y and tail.y are bitwise those of nvfp4_dense_rows followed by
+// rmsnorm, minus one single-block launch and its ramp on the serial chain.
+struct NormTail {
+    const float* gain;  // [out] stored gain (constant)
+    After<float> y;     // [rows][out] normalised output
+    unsigned* count;    // [kNvfp4MaxRows] per-row arrivals, zero between launches
+    float eps;
+};
+
+template <int NREG>
+__global__ void __launch_bounds__(256) fp4_reduce_norm(const Jobs jobs, std::uint32_t rows, NormTail tail) {
+    reduce_split_k(jobs, rows, 0, blockIdx.x);
+    const auto& J = jobs.j[0];
+    const std::uint32_t n = J.out, per_row = n / 256U, r = blockIdx.x / per_row;
+    __shared__ unsigned last;
+    __shared__ float red[8];
+    __threadfence();  // this block's y stores are visible device-wide before its arrival is counted
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(tail.count + r, 1U) == per_row - 1U ? 1U : 0U;
+        if (last) tail.count[r] = 0U;  // every block of row r has arrived: ready for the next launch or graph replay
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const PdlWaited waited = pdl_wait();  // reduce_split_k already waited: returns at once
+    const float* xp = J.y(waited) + static_cast<std::size_t>(r) * n;
+    float* yp = tail.y(waited) + static_cast<std::size_t>(r) * n;
+    float xr[NREG], gr[NREG];
+    float p = 0.0f;
+#pragma unroll
+    for (int i = 0; i < NREG; ++i) {
+        const std::uint32_t idx = threadIdx.x + 256u * i;
+        xr[i] = idx < n ? __ldcg(xp + idx) : 0.0f;  // L2: written by other blocks of this grid
+        gr[i] = idx < n ? tail.gain[idx] : 1.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < NREG; ++i) p = __fadd_rn(p, __fmul_rn(xr[i], xr[i]));
+    const float ss = block_sum256<false>(p, red);
+    const float inv = STRIX_CUDA_RMS_INVERSE_RN(ss, static_cast<float>(n), tail.eps);
+#pragma unroll
+    for (int i = 0; i < NREG; ++i) {
+        const std::uint32_t idx = threadIdx.x + 256u * i;
+        if (idx < n) yp[idx] = __fmul_rn(__fmul_rn(xr[i], inv), gr[i]);
+    }
+}
+
+// The same NREG buckets as norms.cu run() (padding lanes add +0 to a non-negative sum: no bit changes either way).
+cudaError_t launch_reduce_norm(const Jobs& jobs, std::uint32_t rows, const NormTail& tail, cudaStream_t s) {
+    const std::uint32_t n = jobs.j[0].out, nreg = (n + 255U) / 256U;
+    const dim3 grid(n / 256U * rows), block(256);
+    if (nreg <= 1) return launch_pdl(fp4_reduce_norm<1>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 2) return launch_pdl(fp4_reduce_norm<2>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 4) return launch_pdl(fp4_reduce_norm<4>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 8) return launch_pdl(fp4_reduce_norm<8>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 16) return launch_pdl(fp4_reduce_norm<16>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 24) return launch_pdl(fp4_reduce_norm<24>, grid, block, s, jobs, rows, tail);
+    if (nreg <= 32) return launch_pdl(fp4_reduce_norm<32>, grid, block, s, jobs, rows, tail);
+    return cudaErrorInvalidValue;
+}
+
 // ------------------------------------------------------------------------------------------------- weight read-ahead
 // Rule and geometry: strix/decode_weight_sweep.hpp (read-ahead). The GEMV's block (bx, k, z) reads, for its 4 MT tiles
 // m = bx * 4 MT + t, records [k nch / ks, (k + 1) nch / ks) (fp4_gemv above): that is readahead_piece with
@@ -424,10 +491,31 @@ bool readahead_on() {
     return on;
 }
 
-// Per (device, stream): the last GEMV node captured and its capture id.
+// Per (device, stream): the last GEMV node captured, the last read-ahead node of the same capture (lane) and its id.
 struct ReadaheadSite {
     unsigned long long capture = 0;
     cudaGraphNode_t gemv = nullptr;
+    cudaGraphNode_t lane = nullptr;
+};
+
+// STRIX_CUDA_READAHEAD_LANE: bitwise (prefetch-only nodes; no kernel, argument or stream-order change on the main chain);
+// default ON. Each read-ahead node also depends on the previous read-ahead node of the same capture, so a decode graph
+// carries one side branch instead of one leaf branch per GEMV (256 in the Qwen 27B step). RTX PRO 6000 (WDDM), nsys,
+// Qwen 27B NVFP4 raw decode: the graph's exit gap (last node -> next stream op) 79.9 -> 2.9 us; interleaved 3 x 3, ids
+// equal: 11.445..11.451 -> 11.359..11.373 ms/step. =0 restores one leaf branch per read-ahead node.
+inline constexpr ::strix::lever::Decl readahead_lane_lever{
+    .name = "cuda_readahead_lane", .env = "STRIX_CUDA_READAHEAD_LANE", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "prefetch-only graph topology; Qwen 27B decode ids equal, interleaved A/B"};
+bool readahead_lane_on() {
+    static const bool on = ::strix::lever::select(readahead_lane_lever, {}).on;
+    return on;
+}
+
+struct ReadaheadPoint {
+    cudaGraph_t graph = nullptr;
+    cudaGraphNode_t after = nullptr, lane = nullptr;
+    std::pair<int, cudaStream_t> key{};
+    unsigned long long capture = 0;
 };
 std::mutex readahead_mutex;
 std::map<std::pair<int, cudaStream_t>, ReadaheadSite> readahead_sites;
@@ -442,33 +530,39 @@ cudaError_t capture_info(cudaStream_t s, cudaStreamCaptureStatus* st, unsigned l
 }
 
 // Before a GEMV is captured: when the previous GEMV on this stream belongs to the same capture, add the read-ahead node
-// (depends on that GEMV only, nothing depends on it: a leaf of the graph, so the stream order is unchanged).
+// (depends on that GEMV and, with the lane lever, on the previous read-ahead node of the capture; nothing on the main
+// chain depends on it, so the stream order is unchanged).
 // Consumer rows: the rule's stream-bound tiles are RB 1..3 (rows <= 24, launch_by_rows). RB4 (rows 25..32) is bound by
 // its row work: no-model verify chain, RTX PRO 6000 at 528 W, bitwise 4/4: rows 24 -3.3 / -2.7 % with the side node,
 // rows 32 +2.1 / +1.6 % (tests/cuda_core/nvfp4_test.cu --readahead 24 / 32), so RB4 consumers get none
 // (kNvfp4ReadaheadMaxRows, cuda_core/nvfp4.hpp).
-cudaError_t readahead_graph(cudaStream_t s, cudaGraph_t* graph, cudaGraphNode_t* after, int* l2) {
+cudaError_t readahead_graph(cudaStream_t s, ReadaheadPoint* at, int* l2) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     unsigned long long id = 0;
     const cudaGraphNode_t* deps = nullptr;
     std::size_t ndeps = 0;
-    cudaError_t e = capture_info(s, &st, &id, graph, &deps, &ndeps);
+    cudaError_t e = capture_info(s, &st, &id, &at->graph, &deps, &ndeps);
     if (e != cudaSuccess || st != cudaStreamCaptureStatusActive) return e;
     int device = 0;
     if ((e = cudaGetDevice(&device)) != cudaSuccess) return e;
+    at->key = {device, s};
+    at->capture = id;
     {
         std::lock_guard<std::mutex> lock(readahead_mutex);
-        const auto it = readahead_sites.find({device, s});
-        if (it != readahead_sites.end() && it->second.capture == id) *after = it->second.gemv;
+        const auto it = readahead_sites.find(at->key);
+        if (it != readahead_sites.end() && it->second.capture == id) {
+            at->after = it->second.gemv;
+            if (readahead_lane_on()) at->lane = it->second.lane;
+        }
     }
-    if (*after == nullptr) return cudaSuccess;
+    if (at->after == nullptr) return cudaSuccess;
     if ((e = cudaDeviceGetAttribute(l2, cudaDevAttrL2CacheSize, device)) != cudaSuccess) return e;
     return cudaSuccess;
 }
 
 template <class Args>
-cudaError_t add_readahead_node(cudaGraph_t graph, cudaGraphNode_t after, void (*kernel)(Args), Args& a,
-                               unsigned long long pieces, unsigned long long bytes) {
+cudaError_t add_readahead_node(const ReadaheadPoint& at, void (*kernel)(Args), Args& a, unsigned long long pieces,
+                               unsigned long long bytes) {
     void* args[] = {&a};
     cudaKernelNodeParams p{};
     p.func = reinterpret_cast<void*>(kernel);
@@ -477,7 +571,13 @@ cudaError_t add_readahead_node(cudaGraph_t graph, cudaGraphNode_t after, void (*
     p.sharedMemBytes = 0;
     p.kernelParams = args;
     cudaGraphNode_t node = nullptr;
-    if (const auto e = cudaGraphAddKernelNode(&node, graph, &after, 1, &p); e != cudaSuccess) return e;
+    const cudaGraphNode_t deps[2] = {at.after, at.lane};
+    if (const auto e = cudaGraphAddKernelNode(&node, at.graph, deps, at.lane ? 2 : 1, &p); e != cudaSuccess) return e;
+    {
+        std::lock_guard<std::mutex> lock(readahead_mutex);
+        auto& site = readahead_sites[at.key];
+        if (site.capture == at.capture) site.lane = node;
+    }
     g_readahead_last.store(bytes);
     return cudaSuccess;
 }
@@ -486,11 +586,10 @@ static_assert(kNvfp4ReadaheadMaxRows == 24, "read-ahead row bound = the RB3 tile
 cudaError_t readahead_before(const Jobs& jobs, std::uint32_t in, std::uint32_t rows, int tiles_per_block,
                              std::uint32_t gx, std::uint32_t maxks, bool fused, cudaStream_t s) {
     if (!readahead_on() || !::strix::decode::readahead_rows_ok(rows, kNvfp4ReadaheadMaxRows)) return cudaSuccess;
-    cudaGraph_t graph = nullptr;
-    cudaGraphNode_t after = nullptr;
+    ReadaheadPoint at{};
     int l2 = 0;
-    const auto e = readahead_graph(s, &graph, &after, &l2);
-    if (e != cudaSuccess || after == nullptr) return e;
+    const auto e = readahead_graph(s, &at, &l2);
+    if (e != cudaSuccess || at.after == nullptr) return e;
     ReadaheadArgs a{};
     a.g.jobs = static_cast<unsigned>(jobs.n);
     a.g.chunks = in >> 7;
@@ -514,7 +613,7 @@ cudaError_t readahead_before(const Jobs& jobs, std::uint32_t in, std::uint32_t r
     if (a.pieces == 0) return cudaSuccess;
     unsigned long long bytes = 0;
     for (unsigned long long b = 0; b < lead; ++b) bytes += ::strix::decode::readahead_block_records(a.g, b) * kNvfp4RecordBytes;
-    return add_readahead_node(graph, after, fp4_readahead, a, a.pieces, bytes);
+    return add_readahead_node(at, fp4_readahead, a, a.pieces, bytes);
 }
 
 // After a GEMV kernel was captured: remember its node (the stream's single dependency right after the launch).
@@ -530,7 +629,9 @@ cudaError_t readahead_after(cudaStream_t s) {
     int device = 0;
     if ((e = cudaGetDevice(&device)) != cudaSuccess) return e;
     std::lock_guard<std::mutex> lock(readahead_mutex);
-    readahead_sites[{device, s}] = ReadaheadSite{id, ndeps == 1 ? deps[0] : nullptr};
+    auto& site = readahead_sites[{device, s}];
+    const cudaGraphNode_t lane = site.capture == id ? site.lane : nullptr;  // a new capture starts a new lane
+    site = ReadaheadSite{id, ndeps == 1 ? deps[0] : nullptr, lane};
     return cudaSuccess;
 }
 
@@ -590,11 +691,10 @@ cudaError_t rows_readahead_before(RowsReadahead a, unsigned gy, std::uint32_t ro
 #if !defined(STRIX_CUDA_NATIVE_NVFP4)
     if (!cuda::arch::current_device_at_least<9>()) return cudaSuccess;
 #endif
-    cudaGraph_t graph = nullptr;
-    cudaGraphNode_t after = nullptr;
+    ReadaheadPoint at{};
     int l2 = 0;
-    const auto status = readahead_graph(s, &graph, &after, &l2);
-    if (status != cudaSuccess || after == nullptr) return status;
+    const auto status = readahead_graph(s, &at, &l2);
+    if (status != cudaSuccess || at.after == nullptr) return status;
 
     constexpr unsigned record_bytes = Nvfp4 ? kNvfp4RecordBytes : 16 * Mxfp8Decoder::kChunk;
     unsigned long long total_bytes = 0;
@@ -617,7 +717,7 @@ cudaError_t rows_readahead_before(RowsReadahead a, unsigned gy, std::uint32_t ro
         if (bytes == budget) break;
     }
     if (bytes == 0) return cudaSuccess;
-    return add_readahead_node(graph, after, rows_readahead<Nvfp4>, a, a.pieces, bytes);
+    return add_readahead_node(at, rows_readahead<Nvfp4>, a, a.pieces, bytes);
 }
 
 using WorkspaceKey = std::pair<int, cudaStream_t>;
@@ -625,7 +725,8 @@ std::mutex workspace_mutex;
 std::map<WorkspaceKey, std::unique_ptr<Nvfp4Workspace>> workspaces;
 
 template <int RB, int MT>
-cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s) {
+cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
+                        const NormTail* tail = nullptr) {
     std::uint32_t gx = 0, maxks = 1, maxout = 0;
     bool fused = false, any_split = false;
     for (int q = 0; q < jobs.n; ++q) {
@@ -664,17 +765,55 @@ cudaError_t launch_gemv(Jobs& jobs, const float* x, std::uint32_t in, std::uint3
                         static_cast<std::size_t>(kSlab) * RB * 2048, s, args, gemv, x, in, rows);
     if (e == cudaSuccess) e = readahead_after(s);
     if (e != cudaSuccess || (!any_split && !fused)) return e;
+    if (tail) return launch_reduce_norm(jobs, rows, *tail, s);  // nvfp4_dense_rows_norm: one unpacked split job
     const std::size_t n = static_cast<std::size_t>(maxout) * rows;
     const dim3 reductions = pack ? dim3(reduce.blocks()) : dim3(static_cast<unsigned>((n + 255) / 256), static_cast<unsigned>(jobs.n));
     return launch_pdl(fp4_reduce, reductions, dim3(256), s, jobs, rows, pack ? reduce : PackedRows{});
 }
 
-cudaError_t launch_by_rows(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s) {
-    if (rows <= 8) return launch_gemv<1, 4>(jobs, x, in, rows, s);
-    if (rows <= 16) return launch_gemv<2, 4>(jobs, x, in, rows, s);
-    if (rows <= 24) return launch_gemv<3, 2>(jobs, x, in, rows, s);
-    return launch_gemv<4, 2>(jobs, x, in, rows, s);
+cudaError_t launch_by_rows(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
+                           const NormTail* tail = nullptr) {
+    if (rows <= 8) return launch_gemv<1, 4>(jobs, x, in, rows, s, tail);
+    if (rows <= 16) return launch_gemv<2, 4>(jobs, x, in, rows, s, tail);
+    if (rows <= 24) return launch_gemv<3, 2>(jobs, x, in, rows, s, tail);
+    return launch_gemv<4, 2>(jobs, x, in, rows, s, tail);
 }
+
+// Per (device, stream): the norm tail's per-row arrival counters (zeroed once; every launch leaves them zero).
+std::map<WorkspaceKey, UniqueHandle<void*, cudaFree>> norm_counters;
+
+// may_create: allocate and zero them now (a stream that is not capturing). Caller holds workspace_mutex.
+cudaError_t norm_counters_locked(int device, cudaStream_t s, bool may_create, unsigned** out) {
+    auto& owner = norm_counters[{device, s}];
+    if (!owner.get()) {
+        if (!may_create) return cudaErrorNotSupported;
+        UniqueHandle<void*, cudaFree> allocation;
+        cudaError_t e = cudaMalloc(allocation.put(), kNvfp4MaxRows * sizeof(unsigned));
+        if (e == cudaSuccess) e = cudaMemsetAsync(allocation.get(), 0, kNvfp4MaxRows * sizeof(unsigned), s);
+        if (e != cudaSuccess) return e;
+        owner = std::move(allocation);
+    }
+    *out = static_cast<unsigned*>(owner.get());
+    return cudaSuccess;
+}
+
+cudaError_t norm_counters_for(cudaStream_t s, unsigned** out) {
+    int device = 0;
+    cudaError_t e = cudaGetDevice(&device);
+    if (e != cudaSuccess) return e;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    e = cudaStreamIsCapturing(s, &st);
+    if (e != cudaSuccess) return e;
+    std::lock_guard<std::mutex> lock(workspace_mutex);
+    return norm_counters_locked(device, s, st == cudaStreamCaptureStatusNone, out);
+}
+
+// STRIX_CUDA_NVFP4_NORM_TAIL: bitwise (same y and normalised bits, tests/cuda_core/nvfp4_test.cu --norm-tail); default
+// ON. =0 restores the separate rmsnorm launch after the split-K finish.
+inline constexpr ::strix::lever::Decl norm_tail_lever{
+    .name = "cuda_nvfp4_norm_tail", .env = "STRIX_CUDA_NVFP4_NORM_TAIL", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "tests/cuda_core/nvfp4_test.cu --norm-tail (bitwise vs nvfp4_dense_rows + rmsnorm)"};
+int g_norm_tail_mode = -1;
 
 bool ok(const DenseWeight& w, std::uint32_t rows) {
     return w.data != nullptr && w.format == WeightFormat::nvfp4 && rows >= 1 && rows <= kNvfp4MaxRows &&
@@ -842,18 +981,36 @@ cudaError_t nvfp4_quantize_f32(const float* src, std::uint32_t out, std::uint32_
     return quantize<false>(src, out, in, dst, gscale, s);
 }
 
-cudaError_t nvfp4_reserve_workspace(std::size_t bytes, cudaStream_t stream) { return ensure_ws(bytes, stream); }
+cudaError_t nvfp4_reserve_workspace(std::size_t bytes, cudaStream_t stream) {
+    cudaError_t e = ensure_ws(bytes, stream);
+    if (e != cudaSuccess) return e;
+    int device = 0;
+    e = cudaGetDevice(&device);
+    if (e != cudaSuccess) return e;
+    unsigned* counters = nullptr;  // the norm tail's counters, before any capture on this stream
+    std::lock_guard<std::mutex> lock(workspace_mutex);
+    return norm_counters_locked(device, stream, true, &counters);
+}
 void nvfp4_release_workspace(cudaStream_t stream) {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) return;
     std::lock_guard<std::mutex> lock(workspace_mutex);
     workspaces.erase({device, stream});
+    norm_counters.erase({device, stream});
 }
+
+bool nvfp4_norm_tail_enabled() {
+    if (g_norm_tail_mode >= 0) return g_norm_tail_mode == 1;
+    static const bool on = ::strix::lever::select(norm_tail_lever, {}).on;
+    return on;
+}
+void nvfp4_set_norm_tail(int mode) { g_norm_tail_mode = mode < 0 ? -1 : (mode ? 1 : 0); }
 
 namespace {
 // Shared by the single, fused and multi entry points: builds the job table (split-K partial buffers carved from the
 // workspace) and launches. ks per job is nvfp4_split_k(out, in), independent of rows.
-cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s) {
+cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t rows, cudaStream_t s,
+                     const NormTail* tail = nullptr) {
     if (const auto e = cuda::arch::native_nvfp4_status(); e != cudaSuccess) return e;
     std::size_t need = 0;
     for (int q = 0; q < jobs.n; ++q) {
@@ -874,7 +1031,7 @@ cudaError_t run_jobs(Jobs& jobs, const float* x, std::uint32_t in, std::uint32_t
             off += static_cast<std::size_t>(J.w[1] ? 2 : 1) * J.ks * rows * J.out * 4;
         }
     }
-    return launch_by_rows(jobs, x, in, rows, s);
+    return launch_by_rows(jobs, x, in, rows, s, tail);
 }
 }  // namespace
 
@@ -915,6 +1072,29 @@ cudaError_t nvfp4_dense_rows(const DenseWeight& w, const float* x, float* y, std
                              cudaStream_t s) {
     const Nvfp4Job job{w, y, residual};
     return nvfp4_dense_rows_multi(&job, 1, x, rows, s);
+}
+
+cudaError_t nvfp4_dense_rows_norm(const DenseWeight& w, const float* x, float* y, std::uint32_t rows, const float* residual,
+                                  const float* gain, float* yn, float eps, cudaStream_t s) {
+    if (!nvfp4_norm_tail_enabled()) return cudaErrorNotSupported;
+    if (!x || !y || !gain || !yn || yn == y || !(eps > 0.0f) || rows == 0 || rows > kNvfp4MaxRows || !ok(w, rows) ||
+        w.out % 256U != 0 || w.out > 8192U)
+        return cudaErrorNotSupported;
+    const std::uint32_t ks = w.nvfp4_splits ? w.nvfp4_splits : nvfp4_split_k(w.out, w.in);
+    if (ks <= 1U) return cudaErrorNotSupported;  // no split-K finish to carry the tail
+    NormTail tail{gain, yn, nullptr, eps};
+    if (const auto e = norm_counters_for(s, &tail.count); e != cudaSuccess) return e;
+    Jobs J{};
+    J.n = 1;
+    J.j[0].w[0] = static_cast<const unsigned char*>(w.data);
+    J.j[0].w[1] = nullptr;
+    J.j[0].y = y;
+    J.j[0].resid = residual;
+    J.j[0].gs[0] = w.gscale;
+    J.j[0].gs[1] = 1.0f;
+    J.j[0].out = w.out;
+    J.j[0].ks = ks;
+    return run_jobs(J, x, w.in, rows, s, &tail);
 }
 
 cudaError_t nvfp4_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
@@ -1168,18 +1348,20 @@ __global__ void __launch_bounds__(256) expand_f16_kernel(const unsigned char* w,
     for (int h = 0; h < 2; ++h) {
         const std::uint32_t dw[4] = {d[h].x, d[h].y, d[h].z, d[h].w};
         __half* row = dst + static_cast<std::size_t>(m * 16 + 8 * h + g) * in + (static_cast<std::size_t>(c) << 7);
+        // Word i holds groups j = 2i, 2i + 1: its four f16 pairs b = 0..3 land at row + 32 i + 8 t + 2 b (32 (j >> 1) +
+        // 4 (j & 1) + 2 p with j = 2i + (b >> 1), p = b & 1), i.e. 8 contiguous halves: one 16-byte store per word, so the
+        // 4 lanes of a row write 64 contiguous bytes per instruction (the same values as four 4-byte stores).
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            std::uint32_t o[4];
+            std::uint32_t o[4], v[4];
             e2m1_word(dw[i], o);
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                const int j = 2 * i + (b >> 1), p = b & 1;
-                const int sb = 8 * h + j;
+                const int sb = 8 * h + 2 * i + (b >> 1);
                 const std::uint32_t s2 = e4m3x2_to_f16x2((scw[sb >> 2] >> (8 * (sb & 3))) & 0xFFFFu);
-                const std::uint32_t v = hmul2(o[b], prmt(s2, 0x1010));
-                *reinterpret_cast<std::uint32_t*>(row + 32 * (j >> 1) + 8 * t + 4 * (j & 1) + 2 * p) = v;
+                v[b] = hmul2(o[b], prmt(s2, 0x1010));
             }
+            *reinterpret_cast<uint4*>(row + 32 * i + 8 * t) = make_uint4(v[0], v[1], v[2], v[3]);
         }
     }
 }

@@ -22,6 +22,14 @@ const std::string* tensor_metadata(const TensorIndex& index, std::string_view ke
     return nullptr;
 }
 
+Status validate_tensor_wire(const RawTensor& tensor, std::string_view dtype, std::span<const std::uint64_t> extents) {
+    if (tensor.wire_dtype != dtype)
+        return {Error::unknown_format, "unexpected dtype " + tensor.wire_dtype + " for " + tensor.name};
+    if (!std::ranges::equal(tensor.extents, extents))
+        return {Error::unsupported_shape, "unexpected shape for " + tensor.name};
+    return {Error::ok, {}};
+}
+
 Status validate_tensor_schema(const TensorIndex& index, const TensorSchema& schema, TensorSchemaSummary& out) {
     if (index.container != schema.container || index.schema != schema.version)
         return {Error::unknown_format, "expected tensor schema " + std::string(schema.version)};
@@ -39,10 +47,7 @@ Status validate_tensor_schema(const TensorIndex& index, const TensorSchema& sche
         const auto it = remaining.find(spec.name);
         if (it == remaining.end()) return {Error::malformed, "missing tensor " + spec.name};
         const auto& tensor = *it->second;
-        if (tensor.wire_dtype != spec.wire_dtype)
-            return {Error::unknown_format, "unexpected dtype " + tensor.wire_dtype + " for " + spec.name};
-        if (tensor.extents != spec.extents)
-            return {Error::unsupported_shape, "unexpected shape for " + spec.name};
+        if (const auto status = validate_tensor_wire(tensor, spec.wire_dtype, spec.extents); !status) return status;
         if (tensor.payload.range.bytes > std::numeric_limits<std::uint64_t>::max() - summary.bytes)
             return {Error::malformed, "tensor payload total overflows"};
         summary.bytes += tensor.payload.range.bytes;
@@ -58,9 +63,7 @@ Status validate_tensor_schema(const TensorIndex& index, const TensorSchema& sche
 Status TensorLookup::open_safetensors(const std::string& path, const TensorSchema& schema) {
     std::shared_ptr<const Source> source;
     if (const auto status = open_source(path, source); !status) return status;
-    TensorIndex index;
-    if (const auto status = index_safetensors(std::move(source), index); !status) return status;
-    return bind(std::move(index), schema);
+    return open_safetensors(std::move(source), schema);
 }
 
 Status TensorLookup::open_safetensors(std::shared_ptr<const Source> source, const TensorSchema& schema) {

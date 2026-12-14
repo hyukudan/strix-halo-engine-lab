@@ -287,15 +287,17 @@ struct PrefillRunPlan {
 // mix, shared-expert TP, EP map, the prefill identity and the decode identity); `tag` its 16 hex digits. States of
 // another namespace are never reused: give every namespace its own disk directory (<dir>/<tag>) and fold `text` into the
 // model id, so a file written under another configuration, or by code without a namespace, fails the header check
-// and is ignored. Files are identified by size and the SHA-256 of their first and last 16 MiB (of every file of a pack
-// directory: size and first 1 MiB), as the forwards read them.
+// and is ignored. File identities cover complete contents, including nested
+// pack members under their relative names.
 struct PrefixNamespace {
     std::string text, tag;
 };
 // From the environment as the forwards read it (STRIX_DS41_OVERLAY, STRIX_DS41_CB4, STRIX_DS41_TRELLIS,
-// STRIX_DS41_TRELLIS_SITES, STRIX_DS41_TRELLIS_MIX, STRIX_DS41_SHEXP_TP, STRIX_DS41_EP_MAP). expert_tp_decode: the decode
-// forward's identity (BatchForward::expert_tp()); the device prefill is expert parallel.
+// STRIX_DS41_TRELLIS_SITES, STRIX_DS41_TRELLIS_MIX, STRIX_DS41_SHEXP_TP, STRIX_DS41_EP_MAP).
+// Shared prefill inherits the decode layout. An independent prefill reports its own.
+[[nodiscard]] PrefixNamespace prefix_namespace(std::string text);
 [[nodiscard]] PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode, bool d1_prefix = false);
+[[nodiscard]] PrefixNamespace prefix_namespace_for_layout(bool expert_tp_decode, bool expert_tp_prefill, bool d1_prefix = false);
 // Why the configured prefill cannot resume from a stored state (empty: it can). A namespace names the arithmetic of a
 // cold run; a state restored at P0 > 0, or the same prompt cut into other pieces, must continue with that arithmetic.
 // Not true today for FAST attention bf16flash-v1 (only a run from position 0 takes it) nor for FAST dense (its route
@@ -306,8 +308,7 @@ struct PrefixNamespace {
 // prefix_continuation_decline plus the levers whose decoded rows differ from the uncached whole prompt's prefill rows
 // (the Q8 FP16 prompt tile pins the prefill rows of a prompt; decoded rows never take it).
 [[nodiscard]] std::string session_continuation_decline();
-// Identity of a model file and configuration for the disk tier: SHA-256 of the file size, its first 16 MiB (header,
-// metadata and tensor table), the layer count and the namespace text (hashing the whole file would take minutes).
+// Disk identity binds the full checkpoint digest, ordered state layout, layers and producer.
 [[nodiscard]] std::array<std::uint8_t, 32> prefix_model_id(const std::filesystem::path& model, std::uint32_t layers, const PrefixNamespace& ns);
 
 }  // namespace strix::deepseek41

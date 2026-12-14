@@ -1,5 +1,6 @@
 #include "deployment.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/weight/gguf_metadata.hpp"
 #include "strix/env_flags.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -9,13 +10,12 @@ namespace strix::gemma4::engine {
 DeploymentModel deployment_model(const std::filesystem::path& path) {
     const auto info = gguf::read_file(path);
     const auto number = [&](const std::string& key) {
-        const auto* e = info.find_metadata(key);
-        if (!e || !e->unsigned_value || *e->unsigned_value > UINT32_MAX)
+        const auto value = weight::gguf_u32(info.find_metadata(key));
+        if (!value)
             throw std::invalid_argument("Gemma deployment missing/invalid metadata: " + key);
-        return static_cast<std::uint32_t>(*e->unsigned_value);
+        return *value;
     };
-    const auto* arch = info.find_metadata("general.architecture");
-    if (!arch || arch->string_value != "gemma4" || number("general.file_type") != 15)
+    if (!weight::GgufMetadata{info}.architecture_is("gemma4") || number("general.file_type") != 15)
         throw std::invalid_argument("Gemma deployment requires gemma4 Q4_K_M GGUF");
     DeploymentModel m;
     m.hidden = number("gemma4.embedding_length"); m.layers = number("gemma4.block_count");

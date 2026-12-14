@@ -186,7 +186,11 @@ std::vector<std::string> check(const Matrix& matrix, const fs::path& root) {
     std::map<std::string, Archs> archs{
         {"hip", {"linux", cmake_list(support, "STRIX_HIP_QUALIFIED_ARCHS"), {}}},
         {"cuda", {"windows", cmake_list(support, "STRIX_CUDA_QUALIFIED_ARCHS"), {}}}};
-    std::map<std::string, std::set<std::string>> components;
+    // Platform products follow the build catalog even in a host-only check.
+    // Core and tool lists are still literal declarations in the package file.
+    std::map<std::string, std::set<std::string>> components{
+#include "strix/model_products.inc"
+    };
 
     std::set<std::string> covered;
     std::set<decltype(key(Row{}))> seen;

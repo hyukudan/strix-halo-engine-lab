@@ -22,7 +22,6 @@ Request ChatJob::phase_request() {
     complete_turn_ = false;control_output_ = false;
     auto job = request_.generation;
     job.prompt = prompt_; job.stop_ids = stop_ids_; job.sampling.draws = draws_;
-    job.stop_ids.push_back(adapter_.tokenizer().find("<|tool_response>"));
     job.max_tokens = phase_ == 0 && request_.thinking_budget ? request_.thinking_budget : request_.generation.max_tokens-result_.ids.size();
     result_.prompt_tokens += prompt_.size();
     parser_.emplace(starts_in_reasoning_);

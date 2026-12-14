@@ -18,6 +18,13 @@ public:
     void receive(std::span<std::byte> m) override { t_.receive(m); }
     void exchange(std::span<const std::byte> o, std::span<std::byte> i) override { t_.exchange(o, i); }
     void exchange_eager(std::span<const std::byte> o, std::span<std::byte> i, std::size_t eager_bytes) override { t_.exchange_eager(o, i, eager_bytes); }
+    int register_direct(std::span<const std::byte> tx, std::span<std::byte> rx) override { return t_.register_direct(tx, rx); }
+    void unregister_direct(int id) override { t_.unregister_direct(id); }
+    [[nodiscard]] bool direct_capable() const noexcept override { return t_.direct_capable(); }
+    void exchange_direct(std::span<const std::byte> o, std::span<std::byte> i, std::uint64_t sequence, std::uint64_t grant,
+                         bool reuse_ordered = false) override {
+        t_.exchange_direct(o, i, sequence, grant, reuse_ordered);
+    }
     // Inherit exchange-then-callback, even when the backend supports overlap.
     [[nodiscard]] std::string name() const override { return t_.name(); }
     [[nodiscard]] bool verifies_delivery() const noexcept override { return t_.verifies_delivery(); }

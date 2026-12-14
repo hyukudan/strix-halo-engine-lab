@@ -74,6 +74,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"placement", "--placement", Kind::value},
             {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
+            {"moe_topk", "--moe-topk", Kind::value}, {"moe_norm_scale", "--moe-norm-scale", Kind::value, 0, {}, "--moe-topk"},
             {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
             {"vision", "--vision", Kind::path},
             session::kv_precision::kServeConfigOption};
@@ -109,6 +110,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "              (route to two running workers through strix-router, e.g. -- --preset optimal)\n"
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
+                    "  --moe-topk off|N --moe-norm-scale none|eq4 (server-wide, default native, none)\n"
+                    "  Qwen4 HIP can use 10, 12 or 16 experts with MTP and HTTP batching\n"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --vision FILE (image input: the model's projector file, passed to the engine as --vision FILE)\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
@@ -135,6 +138,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 request.all_on = true;
             } else if (arg == "--all-on-band") {
                 request.all_on_band = value(i);
+            } else if (request.moe_expansion.take(arg, [&] { return value(i); })) {
+                continue;
             } else if (arg == "--loop") {
                 if (!request.loop.empty()) throw std::invalid_argument("duplicate --loop");
                 request.loop = value(i);
@@ -219,6 +224,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 config.port = static_cast<std::uint16_t>(port);
             } else family_args.push_back(arg);
         }
+        request.moe_expansion.extract(family_args);
         namespace fs = std::filesystem;
         const auto entries = model_registry::load((fs::path(root) / registry).string());
         std::set<std::string> names;
@@ -270,6 +276,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         }
         if (request.pair || !request.pair_replicas.empty()) {
             if (!request.pair) throw std::invalid_argument("--replica requires --pair");
+            if (request.moe_expansion.given()) throw std::invalid_argument("set MoE width when launching each worker");
             if (!request.vision.empty())
                 throw std::invalid_argument("--vision is a worker option: start each replica with it, not the pair router");
             if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
@@ -286,6 +293,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             auto local = profile::load_model_launch(".", selection.model.name, "serve");
             request.asset = std::move(local.asset);
             selection.arguments = std::move(local.args);
+            request.moe_expansion.inherit(selection.arguments);
             if (request.backend.empty()) request.backend = std::move(local.backend);
         }
         if (pair_mode) {
@@ -315,6 +323,11 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             !std::string_view(selection.arguments.front()).starts_with('-'))
             request.placement.asset = selection.arguments.front();
         const std::string_view backend = request.backend.empty() ? "hip" : std::string_view(request.backend);
+        const auto width = profile::moe_expansion::launch(request.moe_expansion, &selection.description, backend);
+        if (width.active() && (request.placement.devices != 1U ||
+            pair_mode || !request.rank.empty() || (request.placement.placement &&
+            *request.placement.placement != profile::multi_device::Form::single)))
+            throw std::invalid_argument("--moe-topk expansion requires a single local target");
         const bool start_service = !request.print && !family_inspect;
         if (start_service) {
             startup_family = selection.model.family;
@@ -338,14 +351,14 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 } else if (migrated) query.tier = profile::model_default_tier(selection.description);
                 return profile::multi_device::resolve(selection.description, query);
             }
-            return profile::resolve_model_preset(selection.description, request.tier, backend_name, request.placement).placement;
+            return profile::resolve_model_preset(selection.description, request.tier, backend_name, request.placement, width).placement;
         };
         // --loop / STRIX_LOOP: the decision shared with the strix launcher.
         const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop, request.loop_exit);
         if (!request.print) profile::loop::admit(loop);
         if (request.print && (n_rank_inspection || (request.asset.empty() && selection.arguments.empty()))) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
-            auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
+            auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement, width).config;
             loop.report(effective);
             if (pair_receipt) effective.set("pair_mode", *pair_receipt);
             out << effective.dump() << '\n';
@@ -362,6 +375,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (request.all_on || profile::all_on::env_requested())
             all_on.emplace(profile::all_on::begin(&selection.description, request.tier, backend, request.all_on_band, out,
                                                   !request.print, selection.arguments));
+        width.forward(selection.arguments);
         const bool external_cuda = backend == "cuda" && !(factory && factory->serves_cuda);
         if ((preset_requested || placement_requested) && (!factory || external_cuda) && shell.launch) {
             // The native handoff carries the whole query (device count, placement) to the backend launcher, which
@@ -402,7 +416,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 }
                 scope.emplace(false);
             } else {
-                const auto preset = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement);
+                const auto preset = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement, width);
                 // This process serves one worker: only `single` executes here (replicas run behind strix-router).
                 if (!request.print) profile::multi_device::admit(preset.placement, profile::multi_device::Executor::engine);
                 preset.append_options(selection.arguments);

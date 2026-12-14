@@ -3,12 +3,12 @@
 #include "dense_wide_scratch.hpp"
 #include "lds_barrier.hpp"
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/core/parse_number.hpp"
 // Dense decode projection binding of the shared small-row sweep (gemv_rows_direct.inc) to the shared
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
 // Epilogue kinds include store, accumulate into FP32, and SiLU(gate) * up over two matrices sharing activation reads.
 // Home: shared (core): no model names; qwen35 binds it, Gemma4/Qwen4 can later.
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -42,13 +42,6 @@ void dense_row_sweeps(unsigned rows, F&& run) {
 
 
 // Host admission for embedding/dense inputs, shared by backend adapters.
-inline std::uint32_t parse_u32(std::string_view text) {
-    std::uint32_t value = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size())
-        throw std::invalid_argument("expected an unsigned 32-bit decimal integer");
-    return value;
-}
 inline std::size_t checked_product(std::initializer_list<std::size_t> factors) {
     std::size_t result = 1;
     for (auto n : factors) {
@@ -160,6 +153,32 @@ inline constexpr unsigned kTightChunkRows = 16U, kMaxGridY = 65535U;
 // those keep the 16-row loop. Either way the stored bits are the loop's.
 inline constexpr unsigned kChunkGridMaxBlocks = 64U;
 [[nodiscard]] constexpr bool use_chunk_grid(unsigned column_blocks) { return column_blocks <= kChunkGridMaxBlocks; }
+
+// Independent contiguous projections. X and Y are [group][row][column],
+// weights are [group][output][input]. Interleave groups within each sweep,
+// keeping exactly the same per-projection row bucket, output tile and tail.
+struct TightGroupSweep {
+    unsigned count, rows, inputs, outputs;  // widths per member
+
+    [[nodiscard]] constexpr unsigned chunk(unsigned first) const {
+        return rows - first < kTightChunkRows ? rows - first : kTightChunkRows;
+    }
+    [[nodiscard]] constexpr std::size_t offset(unsigned group, unsigned first) const {
+        return std::size_t{group} * rows + first;
+    }
+    [[nodiscard]] constexpr bool eligible(bool long_decode, std::uintptr_t x, std::uintptr_t y) const {
+        if (count < 2U || count > kWideTightGroupMax || rows <= kTightChunkRows || !inputs || !outputs || !x || !y ||
+            outputs > std::numeric_limits<unsigned>::max() / count) return false;
+        // Narrow projections already cover all full chunks in one grid.
+        const unsigned block = 4U * tight_output_tile(kTightChunkRows, long_decode);
+        if (use_chunk_grid(1U + (outputs - 1U) / block)) return false;
+        const auto limit = std::numeric_limits<std::uintptr_t>::max();
+        if (inputs > (limit - x) / sizeof(float) / count / rows ||
+            outputs > (limit - y) / sizeof(float) / count / rows) return false;
+        const auto bytes = std::size_t{count} * rows * sizeof(float);
+        return x + bytes * inputs <= y || y + bytes * outputs <= x;
+    }
+};
 } // namespace strix::core::dense_linear
 
 #if defined(__HIPCC__)
@@ -1130,6 +1149,32 @@ inline hipError_t enqueue_wide_tight_rows_group(WideTightGroup group, unsigned c
     if (rows <= 4U) return launch.template operator()<4U>();
     if (rows <= 8U) return launch.template operator()<8U>();
     return launch.template operator()<16U>();
+}
+
+// The same wide group body used by a single window. The caller has admitted
+// a TightGroupSweep and excluded other arithmetic (such as a decoded tile).
+template <weight_decode::Format Format, bool RoundBf16 = false>
+inline hipError_t enqueue_tight_group_sweep(View w, const float* x, float* y, TightGroupSweep plan, hipStream_t stream) {
+    if (!plan.eligible(kLongDecode<Format>, reinterpret_cast<std::uintptr_t>(x), reinterpret_cast<std::uintptr_t>(y)) ||
+        w.inputs != plan.inputs || w.outputs != plan.count * plan.outputs || !w.data || !w.row_bytes)
+        return hipErrorInvalidValue;
+    WideTightGroup group{};
+    for (unsigned g = 0; g < plan.count; ++g) {
+        group.w[g] = w;
+        group.w[g].data += std::size_t{g} * plan.outputs * w.row_bytes;
+        group.w[g].outputs = plan.outputs;
+    }
+    for (unsigned first = 0U; first < plan.rows;) {
+        const auto n = plan.chunk(first);
+        for (unsigned g = 0; g < plan.count; ++g) {
+            group.in[g] = x + plan.offset(g, first) * plan.inputs;
+            group.out[g] = y + plan.offset(g, first) * plan.outputs;
+        }
+        const auto status = enqueue_wide_tight_rows_group<Format, RoundBf16>(group, plan.count, n, stream);
+        if (status != hipSuccess) return status;
+        first += n;
+    }
+    return hipSuccess;
 }
 
 // Same contract per view as enqueue_bf16_tight_rows; all views read the same input. One launch.

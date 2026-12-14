@@ -4,6 +4,7 @@
 #include "strix/core/loop_adapter.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/sampling_cli.hpp"
+#include "strix/serve/serial_selection.hpp"
 #include "strix/serve/stop_tokens.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/token_penalties.hpp"
@@ -295,6 +296,118 @@ std::vector<std::uint32_t> reference_reply(const sv::LogitTransform& transform, 
     return reply;
 }
 
+// The original vocabulary bitmap is the oracle. Use FP32 deltas which differ
+// from subtracting in double, overlapping histories, and a repeated bias entry.
+void indexed_penalties() {
+    std::vector<std::uint32_t> prompt(8192U, 2U);
+    prompt.insert(prompt.end(), {7U, 2U, 1U, 7U, 0U});
+    sv::LogitTransform t;
+    t.presence = 0.10000003;
+    t.frequency = -0.12345677;
+    t.repetition = 1.10000003;
+    t.bias = {{3U, 0.33333331}, {2U, -0.05}, {3U, 0.12345678}};
+    const auto oracle = [&](auto row, const strix::TokenCounts& reply) {
+        std::vector<bool> seen(row.size());
+        for (auto id : prompt) seen.at(id) = true;
+        for (const auto& entry : reply) seen.at(entry.first) = true;
+        for (std::size_t i = 0; i < row.size(); ++i)
+            if (seen[i]) row[i] = static_cast<float>(row[i] > 0 ? row[i] / t.repetition : row[i] * t.repetition);
+        for (const auto& [id, count] : reply) {
+            row[id] -= static_cast<float>(t.presence);
+            row[id] -= static_cast<float>(t.frequency * static_cast<double>(count));
+        }
+        for (const auto& [id, bias] : t.bias) row[id] += static_cast<float>(bias);
+        return row;
+    };
+    constexpr std::array input{-0.0F, -2.251F, 2.0F, 0.25F, 0.5F, -1.5F, 0.0F, 1.0F};
+    strix::TokenPenaltyPlan plan(t.penalties(), prompt);
+    strix::TokenCounts counts{{1U, 3U}, {2U, 2U}, {3U, 7U}, {6U, 1U}};
+    auto row = input;
+    const auto expected = oracle(input, counts);
+    expect(allocations_of([&] { sv::apply_indexed_logit_transform(row, plan, t.bias, counts); }) == 0U &&
+               same_bits(row, expected), "indexed penalties allocated or changed FP32 bits");
+    row = input;
+    counts.emplace(8U, 1U);
+    expect(throws<std::out_of_range>([&] { plan.apply(row, counts); }) && same_bits(row, input),
+           "an invalid reply partially applied repetition");
+    counts.clear();
+    expect(throws<std::out_of_range>([&] { plan.apply(std::span(row).first(7U), counts); }) && same_bits(row, input),
+           "a changed vocabulary silently accepted a prompt id");
+
+    // Warm serial selection needs no temporary bitmap, branch map, or prompt copy.
+    sv::LogitTransformSelection greedy(t, prompt);
+    (void)greedy.select(input);
+    greedy.discard();
+    std::uint32_t pick = UINT32_MAX;
+    expect(allocations_of([&] { pick = greedy.select(input); }) == 0U && pick == first_max(oracle(input, counts)),
+           "repeated serial selection allocated or changed the first winner");
+    sv::LogitTransform tie;
+    tie.repetition = 2.0;
+    sv::LogitTransformSelection tied(tie, prompt);
+    expect(tied.select(std::array{0.0F, 0.0F, 4.0F, 2.0F, 1.0F, -1.0F, -1.0F, -1.0F}) == 2U,
+           "repeated prompt membership changed the lowest-id tie");
+
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    policy.seed = 3187U;
+    auto sampler = std::make_shared<strix::TokenSampler>(policy, strix::TokenSamplerOptions{});
+    strix::TokenSampler reference(policy, strix::TokenSamplerOptions{});
+    sv::LogitTransformSelection sampled(t, prompt, sampler);
+    for (unsigned i = 0; i < 32U; ++i) {
+        auto logits = oracle(input, counts);
+        const auto want = reference.decide_uncounted(logits, prompt.size() + i, nullptr).token;
+        expect(sampled.select(input) == want, "sampling lost the original absolute position");
+        (void)sampled.seal();
+        expect(sampled.selected() == i && sampled.reply_counts() == counts && sampled.select(input) == want,
+               "a cancelled seal modified indexed sampling");
+        sampled.seal()->publish();
+        ++counts[want];
+    }
+    expect(sampled.reply_counts() == counts, "indexed publication lost committed counts");
+}
+
+void serial_selection() {
+    const std::array<std::uint32_t, 1> prompt{0U};
+    constexpr std::array<float, 3> logits{1.0F, 3.0F, 2.0F};
+    unsigned reads = 0, attempts = 0;
+    const auto read = [&](std::span<float> row) {
+        ++reads;
+        std::ranges::copy(logits, row.begin());
+    };
+    bool fused = false;
+    const auto attempt = [&](strix::TokenSampler& sampler, std::uint64_t position, std::uint32_t& id) {
+        ++attempts;
+        expect(sampler.coupled(), "serial device sampler must be coupled");
+        id = sampler.decide_uncounted(logits, position, nullptr).token;
+        return fused;
+    };
+    sv::SamplingCli cli{sv::SamplingCli::Penalties::executed};
+    sv::SerialRowSelection greedy(cli.row_rule(), {}, prompt, 3U);
+    expect(!greedy.device_sampler() && throws<std::logic_error>([&] { (void)greedy.select(1, attempt, read); }) &&
+           reads == 0U && attempts == 0U, "neutral greedy must keep its device ID");
+    cli.read("--presence-penalty", [] { return "1.5"; });
+    sv::SerialRowSelection penalized(cli.row_rule(), cli.penalties(), prompt, 3U);
+    const auto first = penalized.select(1, attempt, read);
+    expect(first == 1U && penalized.select(1, attempt, read) == first, "a provisional ID entered penalty history");
+    penalized.accept(first);
+    expect(penalized.select(2, attempt, read) == 2U && reads == 3U && !attempts, "committed penalty or full row missing");
+    cli.read("--top-p", [] { return "0.95"; });
+    cli.read("--seed", [] { return "120"; });
+    const auto rule = cli.row_rule();
+    sv::SerialRowSelection sampled(rule, {}, prompt, 3U);
+    expect(rule.sampled() && sampled.device_sampler(), "filter-only serial sample lost its sampler");
+    for (std::uint64_t pos = 1; pos <= 16U; ++pos) {
+        fused = pos % 2U == 0U;
+        expect(sampled.select(pos, attempt, read) == rule.row_token(logits, pos), "device and fallback draw differ");
+    }
+    expect(attempts == 16U && reads == 11U, "a fused pick read a host row or skipped fallback");
+    sv::SerialRowSelection both(rule, cli.penalties(), prompt, 3U);
+    both.accept(1U);
+    const std::array<float, 3> transformed{1.0F, 1.5F, 2.0F};
+    expect(!both.device_sampler() && both.select(2, attempt, read) == rule.row_token(transformed, 2) &&
+           attempts == 16U && reads == 12U, "sampled penalty must draw from the transformed row");
+}
+
 // Compare the FP32 bits before selection for every split between committed and speculative IDs.
 // The same ID can occur in the prompt, committed history and tentative prefix at once.
 void window_penalty_bits() {
@@ -430,7 +543,7 @@ std::vector<std::uint32_t> sampled_reply(const sv::LogitTransform& transform, st
 }
 
 // Publication runs after the backend committed the rows: it must not allocate (an allocation failure there would
-// escape the serving owner and leave a window half published), every allocation it needs is staged by seal(), and
+// escape the serving owner and leave a window half published), every allocation it needs is staged before commit, and
 // an allocation failure while sealing is a refusal of this request that changes nothing (regression: publish()
 // inserted into the reply counts and could throw std::bad_alloc after the commit).
 void allocation_free_publication() {
@@ -489,6 +602,15 @@ void allocation_free_publication() {
     (void)failing.select(kAttractor);
     failing.seal()->publish();  // the reply holds one token: the next window has a held token and new ones
     const auto before = failing.reply_counts();
+    // The row scratch is warm. Fail the next receipt's allocation during
+    // selection, then retry from the same committed history.
+    bool stage_refused = false;
+    (void)allocations_of([&] {
+        stage_refused = throws<strix::MtpSelectionError>([&] { (void)failing.select(kAttractor); });
+    }, 0U);
+    failing.discard();
+    expect(stage_refused && failing.selected() == 1U && failing.reply_counts() == before,
+           "failure to stage a receipt changed the reply or escaped the request");
     bool sealed = false;
     std::size_t refusals = 0;
     for (std::size_t fail_at = 0; !sealed && fail_at < 64U; ++fail_at) {
@@ -552,6 +674,18 @@ void allocation_free_publication() {
         expect(row[3] == kAttractor[3] / 1.5F, "an active history lost its prompt");
     }
     expect(neutral_allocations == 0U && active_allocations != 0U, "a neutral penalty history copied the prompt");
+    // Pure reply penalties consume counts, never the input history. The
+    // implementation's empty map cost may vary across standard libraries.
+    std::optional<strix::TokenPenaltyHistory> short_history, long_history;
+    const strix::TokenPenalties reply_only{.frequency = 0.5};
+    const auto empty_cost = allocations_of([&] { short_history.emplace(reply_only, std::span<const std::uint32_t>{}); });
+    const auto full_cost = allocations_of([&] { long_history.emplace(reply_only, long_prompt); });
+    expect(full_cost == empty_cost, "a reply-only penalty copied the prompt");
+    long_history->accept(3U);
+    auto penalized = kAttractor;
+    long_history->apply(penalized);
+    expect(long_history->reply_counts().at(3U) == 1U && penalized[3] == kAttractor[3] - 0.5F,
+           "reply-only history lost its accepted token");
 }
 
 void warm_selection_allocations() {
@@ -653,6 +787,20 @@ void stop_tokens() {
     expect(sv::chatml_stop_tokens(plain) == std::vector<std::uint32_t>{2U}, "a plain vocabulary stops on its EOS");
     const Vocabulary none{{"a", "b"}, UINT32_MAX};
     expect(sv::chatml_stop_tokens(none).empty(), "an absent EOS became a stop token");
+
+    for (const auto first : {true, false}) {
+        sv::StopTokenCli options;
+        unsigned loads = 0;
+        const auto discover = [&] { ++loads; return sv::chatml_stop_tokens(chatml); };
+        const auto eos = [&] { options.read("--stop-on-eos", [] { return ""; }); };
+        expect(options.resolve(discover).empty() && !loads, "omitted stop flags read the pack");
+        if (first) eos();
+        options.read("--stop-token", [] { return "4,2"; });
+        options.read("--stop-token", [] { return "2"; });
+        if (!first) eos();
+        expect(options.resolve(discover) == std::vector<std::uint32_t>{2, 4} && !loads,
+               "explicit IDs must replace tokenizer stops in either order");
+    }
 
     std::vector<std::uint32_t> stops;
     sv::read_stop_token_list("248046", "--stop-token", stops);
@@ -889,7 +1037,14 @@ void gguf_stops_without_encoder() {
             string("<|endoftext|>");
         }
     };
-    const auto stops = [&] { return sv::gguf_chatml_stop_tokens(path.string(), 2U); };
+    sv::StopTokenCli options;
+    bool consumed = false;
+    const auto next = [&] { consumed = true; return "1"; };
+    expect(!options.read("--unrelated", next) && options.read("--stop-on-eos", next) && !consumed,
+           "the EOS switch must leave the following argument untouched");
+    const auto stops = [&] {
+        return options.resolve([&] { return sv::gguf_chatml_stop_tokens(path.string(), 2U); });
+    };
     write(1U, false);
     expect(stops() == std::vector<std::uint32_t>{1U}, "a token-ID-only GGUF lost its EOS");
     write(1U, true);
@@ -936,6 +1091,8 @@ int main() {
     window_penalty_bits();
     penalties_break_the_greedy_attractor();
     sampling_cli_flags();
+    indexed_penalties();
+    serial_selection();
     transform_selection();
     allocation_free_publication();
     sampled_transform_selection();

@@ -2,8 +2,14 @@
 #include "h3/vae/vae_half.hpp"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <vector>
 namespace strix::h3::vae {
+// Interleave 16 gate rows and 16 up rows. Both the fused store and
+// checkpoint reader use this permutation for matrices and biases.
+constexpr unsigned swiglu_source_row(unsigned p, unsigned n) {
+    return p / 32U * 16U + p % 16U + ((p & 16U) ? n / 2U : 0U);
+}
 // Scalar policies share the reference operators while retaining every FP16 rounding point.
 template<class T> struct Scalar;
 template<> struct Scalar<half_bits> {
@@ -21,7 +27,14 @@ template<> struct Scalar<float> {
     static float round(float v) { return v; }
     static float sanitize(float v) { return std::isnan(v) ? 0.0F : std::clamp(v,-3.4028234663852886e38F,3.4028234663852886e38F); }
 };
-template<class T> struct LinearT { int in=0,out=0; std::vector<T> w,b; };
+// An FP32 product may own device weights. Bias and all downstream operations
+// still use this scalar policy. No callback is installed on half tensors.
+using RowProduct = std::function<void(const float*, float*, unsigned)>;
+template<class T> struct LinearT {
+    int in = 0, out = 0;
+    std::vector<T> w, b;
+    RowProduct product{};
+};
 template<class T> struct LayerT { std::vector<T> norm1,norm2,scale1,scale2; LinearT<T> qkv,out,w1,w2; };
 template<class T> struct HeadT { LinearT<T> post_quant,x_embed,proj; std::vector<T> registers,norm_out_w,norm_out_b,latents_mean,latents_std; };
 namespace enc {

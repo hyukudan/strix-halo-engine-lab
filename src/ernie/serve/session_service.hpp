@@ -22,6 +22,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::weight::rot_lut::family { struct Binding; }
 
@@ -46,7 +47,7 @@ inline constexpr std::uint64_t kResidentRowBudget = std::uint64_t{kCohortSlots} 
 
 struct Options {
     std::uint32_t world = 2U;                // --world 1|2: one node (the whole model) or the layer pair
-    bool prefix_reuse = true;                // --prefix-cache on|off (--world 1 only)
+    bool prefix_reuse = true;                // --prefix-cache on|off (one node, and both ranks of the layer pair)
     bool prefix_reuse_given = false;         // --prefix-cache was on the command line
     std::uint32_t session_cache_mb = 0U;
     std::optional<sv::CohortCliOptions> session_cli;
@@ -94,12 +95,14 @@ struct Options {
 [[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
 [[nodiscard]] std::string tokenizer_path(const Options&);
+[[nodiscard]] session::Identity local_state_identity(const Options&, std::string_view rot_lut_tag);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
 [[nodiscard]] sv::Json effective_config(const Options&);
-// Whether aligned prompt and reply reuse runs on this route, and why not when it does not. The layer pair (--world 2)
-// carries nothing between requests, so --prefix-cache on (the default) has no effect there: `ignored` says the option
-// asked for reuse the route cannot give. Effective config and /v1/capabilities report it; prefix_cache_notice is the
-// startup line (empty when reuse runs or was switched off by the operator).
+// Whether aligned prompt and reply reuse runs on this route, and why not when it does not. One node and the layer pair
+// (--world 2: both ranks keep each lane's rows and resume in step, negotiated in the cohort hello) reuse exact rows; the
+// tensor-parallel pair and approximate prefill carry nothing, so --prefix-cache on (the default) has no effect there:
+// `ignored` says the option asked for reuse the route cannot give. Effective config and /v1/capabilities report it;
+// prefix_cache_notice is the startup line (empty when reuse runs or was switched off by the operator).
 struct PrefixCacheStatus {
     bool active = false;
     bool ignored = false;

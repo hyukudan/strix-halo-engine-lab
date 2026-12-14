@@ -57,6 +57,7 @@
 #include "strix/qpersist.hpp"
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
@@ -6615,10 +6616,14 @@ void qsa_union_stats_end(unsigned layer, hipStream_t stream) {
     qsa_fast::UnionStatsResult result{};
     check_hip(hipMemcpyAsync(&result, d.result, sizeof(result), hipMemcpyDeviceToHost, stream), "QSA union stats copy");
     check_hip(hipStreamSynchronize(stream), "QSA union stats completion");
-    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu\n",
+    // tile_inflation: compute steps of the tile height that ran against two tiles of half its height over the same rows
+    // (strix::QsaAttendTileWork: 2 chunks / half_chunks, >= 1). Under STRIX_PREFILL_QSA_ATTEND_TR8=1 it is the TR=8 / TR=4
+    // attend compute ratio; the chunk fetch ratio is half of it.
+    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu half_chunks %llu tile_inflation %.4f\n",
         layer, result.rows, result.tiles, result.rows ? static_cast<double>(result.per_row_blocks) / static_cast<double>(result.rows) : 0.0,
         result.tiles ? static_cast<double>(result.blocks) / static_cast<double>(result.tiles) : 0.0,
-        result.p50, result.p90, result.maximum, result.chunks, result.padded);
+        result.p50, result.p90, result.maximum, result.chunks, result.padded, result.half_chunks,
+        result.half_chunks ? 2.0 * static_cast<double>(result.chunks) / static_cast<double>(result.half_chunks) : 0.0);
 }
 unsigned qsa_union_cap_for_launch() {
     const auto cap = qsa_union_cap_active();
@@ -6674,18 +6679,26 @@ bool qsa_fast_kv_pair_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_FAST_KV_PAIR", false);
     return enabled;
 }
-// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED=1 reads
+// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED reads
 // a per-call block-tiled image of the batch's BF16 KV prefix (EXACT schedule: the staged tiles are the row source's;
-// default 0; off under the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED). The
-// governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads the image with FP16 V.
+// default ON (Qwen4 32K: same logits and state hash b3670cfe2ccf); =0 restores the row source; off under the baseline,
+// STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED; without the memory for the image the row
+// attend runs, same bits). The governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads
+// the image with FP16 V.
+bool qsa_attend_kv_tiled_explicit() {
+    static const bool set = strix::envcfg::lookup_unrecorded("STRIX_QSA_ATTEND_KV_TILED") != nullptr;
+    return set;
+}
 strix::attn_core::selected_flash_kv::Source qsa_attend_kv_source() {
-    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", false);
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", true);
     const bool tiled = requested && qpf2k::long_context_item_enabled("STRIX_QSA_ATTEND_KV_TILED");
     return strix::attn_core::selected_flash_kv::requested_source(tiled, prefill_option_enabled(PrefillOption::qsa_kv_f16v));
 }
 // A requested image that the launched attend form does not read: said once, so a run cannot pass for the image.
 void qsa_attend_kv_declined(strix::attn_core::selected_flash_kv::Source request, strix::attn_core::selected_flash_kv::AttendDecline why) {
     namespace kvs = strix::attn_core::selected_flash_kv;
+    // The code default (unset) is not a request: a form without the image loaders runs the rows without a decline.
+    if (request == kvs::Source::tiled_bf16 && !qsa_attend_kv_tiled_explicit()) return;
     static const bool noted = [=] {
         const bool f16v = request == kvs::Source::tiled_f16v;
         return strix::profile::record_decline({f16v ? "STRIX_PREFILL_QSA_KV_F16V" : "STRIX_QSA_ATTEND_KV_TILED", "1", "rows_bf16",
@@ -10981,20 +10994,28 @@ void enqueue_hip_mtp_attention_bf16_linear(const std::uint16_t* input,const void
     check_hip(hipGetLastError(),"MTP attention BF16 projection enqueue");
 }
 namespace {
-void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft) {
+void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,spec::MtpSelectorExchange* pair=nullptr) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
     const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
     // Draft any-order: k and v read the same input as q and write their own buffers; the q
     // finite check is barrier-ordered after both norms, the k/v checks only OR the status word.
-    const bool unordered=draft && strix_any_order_enabled();
+    const bool unordered=draft && !pair && strix_any_order_enabled();
+    const auto partition=[&](unsigned outputs) {
+        return pair ? spec::draft_slice(outputs,pair->rank()) : spec::DraftSlice{0U,outputs};
+    };
     const auto project=[&](const TensorPair& tensor,std::uint32_t outputs,float* output,bool after_q) {
+        const auto slice=partition(outputs);
         if(draft) launch_hip_mtp_draft_q8_gemv(reinterpret_cast<const void*>(p.input.address),true,
-            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,outputs,output,false,stream,unordered && after_q,halt);
+            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,slice.count,output+slice.first,false,
+            stream,unordered && after_q,halt,slice.first);
         else mtp_project<WeightKind::q8_0>(p.input,tensor,p.hidden,outputs,output,stream,halt);
     };
     project(p.tensors.q,p.q_width,w.q_gate,false);project(p.tensors.k,p.kv_width,w.current_k,true);
     project(p.tensors.v,p.kv_width,w.current_v,true);
+    // Gather the raw FP32 dots before normalization, RoPE and KV publication.
+    if(pair) pair->gather({spec::DraftPlane::split(w.q_gate,p.q_width),
+        spec::DraftPlane::split(w.current_k,p.kv_width),spec::DraftPlane::split(w.current_v,p.kv_width)},stream);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream,halt);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream,halt);
     mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
@@ -11088,8 +11109,11 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     } // incumbent score + tail
     mtp_attention_finite(p,w.attention_output,p.attention_width,stream,false,halt);
     if(draft) {
+        const auto slice=partition(p.hidden);
+        auto* output=reinterpret_cast<std::uint16_t*>(p.output.address);
         launch_hip_mtp_draft_q8_gemv(w.attention_output,false,reinterpret_cast<const void*>(p.tensors.out.runtime->address),
-            p.attention_width,p.hidden,reinterpret_cast<void*>(p.output.address),true,stream,false,halt);
+            p.attention_width,slice.count,output+slice.first,true,stream,false,halt,slice.first);
+        if(pair) pair->gather({spec::DraftPlane::split(output,p.hidden)},stream);
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<LinearFloatToBf16<WeightKind::q8_0>>),dim3(p.hidden),dim3(kThreads),0,stream,
@@ -11099,7 +11123,9 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
 }
 }
 void launch_hip_mtp_sparse_attention(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,false);}
-void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,true);}
+void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream,spec::MtpSelectorExchange* pair) {
+    mtp_sparse_attention(c,stream,true,pair);
+}
 namespace {
 // Multi-session draft batch kernels: row r of every table is one session's own one-token launch (its own
 // buffers, position, counts, caches and status word); bodies are the one-token kernels' bodies.

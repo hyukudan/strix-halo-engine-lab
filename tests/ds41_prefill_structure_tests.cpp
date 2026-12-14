@@ -99,7 +99,7 @@ struct FakeChannel {
     std::vector<Work> wire{nullptr};
     std::vector<InputTag> tags;
     Work previous;
-    std::uint64_t sent_ = 0, received_ = 0;
+    std::uint64_t sent_ = 0, received_ = 0, released_seq = 0;
     unsigned drains = 0;
     bool fail = false;
     bool idle = true;
@@ -109,6 +109,9 @@ struct FakeChannel {
     explicit FakeChannel(Runtime& value) : runtime(value) {}
     const Options& options() const { return opt; }
     std::uint64_t sent() const { return sent_; }
+    unsigned slot_count() const noexcept { return opt.depth; }  // one slot per pipeline depth (Channel::slot_count)
+    // Same-stream release (ChannelCommunicator::release_staged): stream order already retired the slot.
+    void note_released(std::uint64_t sequence) noexcept { released_seq = std::max(released_seq, sequence); }
     void* tx() { return txs[static_cast<std::size_t>(sent_ % opt.depth)].data(); }
     void send(std::size_t bytes, const InputTag& tag) {
         require(bytes && bytes <= opt.capacity, "invalid mock channel size");

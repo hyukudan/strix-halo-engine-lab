@@ -19,6 +19,10 @@ std::uint32_t RowRule::row_token(std::span<const float> logits, std::uint64_t po
 std::uint32_t RowRule::draft_token(std::span<const float> logits, std::span<const std::uint32_t> ids,
                                    std::uint64_t position) const {
     if (sampled()) {
+        // Keyed races use a draw for each (position, token id), including
+        // on subset rows. A single CDF uniform cannot implement this rule.
+        if (policy_.identity == SamplingPolicyIdentity::keyed_race_v3)
+            return make_sampler().decide_keyed_candidates(logits, ids, position, nullptr).token;
         return sample_token_row(logits, ids, policy_,
             speculation_uniform01(rng_, position, SpeculationRandomDrawClass::serial_target));
     }

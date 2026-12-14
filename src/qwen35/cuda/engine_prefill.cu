@@ -458,6 +458,7 @@ RowsOut CudaEngine::Impl::prefill(const std::uint32_t* tokens, std::uint32_t n, 
     o.top = want == LogitRows::none ? nullptr : d_top;
     o.hidden_post = xn;
     o.hidden_pre = x;
+    top_valid = o.top ? 1U : 0U;  // forward_top_fed may chain on the last prompt row's argmax
     return o;
 }
 

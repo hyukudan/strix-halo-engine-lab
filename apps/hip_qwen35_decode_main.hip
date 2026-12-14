@@ -43,12 +43,14 @@
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/pair_plan.hpp"
 #include "strix/qwen35/hip_loop_cli.hpp"
+#include "../tools/bench/pair_clock.hpp"
+#include "strix/cli/generation_args.hpp"
 #include "strix/qwen35/hip_loop_pair.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/sampling_cli.hpp"
+#include "strix/serve/serial_selection.hpp"
 #include "strix/serve/stop_tokens.hpp"
-#include "strix/token_penalties.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -66,16 +68,7 @@
 #include "device/hip_cost_identity.hpp"
 
 namespace {
-std::string sysfs_clock() {
-    for (int c = 0; c < 4; ++c) {
-        std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/pp_dpm_sclk");
-        std::string line, best;
-        while (std::getline(f, line))
-            if (line.find('*') != std::string::npos) best = line;
-        if (!best.empty()) return best;
-    }
-    return "0: 0Mhz *";
-}
+using strix::bench::sysfs_clock;
 int sysfs_busy() {
     for (int c = 0; c < 4; ++c) {
         std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/gpu_busy_percent");
@@ -127,8 +120,7 @@ int main(int argc, char** argv) try {
     // Stop ids (one sorted set): --stop-token ID[,ID...] (may repeat) or --stop-on-eos (the tokenizer EOS plus the
     // ChatML turn-end markers of the model's vocabulary; explicit ids take precedence). Neither: a fixed token budget
     // (benchmarks never stop early).
-    std::vector<std::uint32_t> stop_tokens;
-    bool stop_on_eos = false, stop_from_tokenizer = false;
+    strix::serve::StopTokenCli stop_options;
     std::string deploy;         // --deploy FILE|auto: shared tp2 admission before any device owner
     bool deploy_check = false;  // --deploy-check: print the plan only
     int tp_rank = pair_cli ? static_cast<int>(strix::pair::env_rank(pair_prefix)) : -1;
@@ -144,30 +136,17 @@ int main(int argc, char** argv) try {
     strix::serve::LoopCliArgs loop_args;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
     strix::serve::SamplingCli sampling{strix::serve::SamplingCli::Penalties::executed};
+    const strix::cli::GenerationArgs generation{model, ids_arg, gen, pf.rows, maxpos, inspect, "--gen"};
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
-            return args[++i];
-        };
-        if (a == "--print-effective-config") inspect = true;
-        else if (a == "--model") model = next();
-        else if (a == "--prompt-ids") ids_arg = next();
-        else if (a == "--gen") gen = strix::core::parse_u32(next());
-        else if (a == "--stop-on-eos") stop_on_eos = stop_from_tokenizer = true;
-        else if (a == "--stop-token") {
-            strix::serve::read_stop_token_list(next(), a, stop_tokens);
-            stop_on_eos = true;
-        }
-        else if (sampling.read(a, next)) {}
-        else if (a == "--rows") pf.rows = strix::core::parse_u32(next());  // diagnostic: prompt on the decode row path, windows of N rows
-        else if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
+        const auto next = strix::cli::value_after(args, i, strix::cli::MissingValue::missing);
+        if (generation.read(a, next) || stop_options.read(a, next) || sampling.read(a, next)) continue;
+        if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
         else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
         else if (a == "--dump-logits") { dump = next(); pf.dump = true; }
         else if (a == "--dump-window") pf.dump_window = true;  // wide path with --dump-logits: every row of the last wide window
         else if (a == "--tf-rows") pf.tf_rows = strix::core::parse_u32(next());  // wide path: the last N prompt tokens as <= 16-row windows (row path)
         else if (a == "--iu4-reference") strix::core::dense_iu4::set_reference(true);  // exactness gate: dequantised-pack reference form
-        else if (a == "--max-pos") maxpos = strix::core::parse_u32(next());
         else if (a == "--repeat") repeat = std::max(1U, strix::core::parse_u32(next()));  // prefills per process (reset between): first = cold, last = warm
         else if (parse_hip_dense_spec_arg(a, next, spec_args)) {}  // --mtp, --draft-rows, --draft-pack, --spec-costs
         // Exact tensor-parallel decode over 2 ranks (HipEngine::enable_tp): each rank loads the model and prefills alone
@@ -216,9 +195,8 @@ int main(int argc, char** argv) try {
         ids_arg.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         while (!ids_arg.empty() && std::isspace(static_cast<unsigned char>(ids_arg.back()))) ids_arg.pop_back();
     }
-    const auto sampling_policy = sampling.policy();
-    const bool samples = strix::token_sampling_enabled(sampling_policy);
-    const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
+    const auto row_rule = sampling.row_rule();
+    const bool samples = row_rule.sampled();
     const auto prompt = parse_ids(ids_arg);
     // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
     // only with the adapter loaded on each rank. Native state images cannot describe the extra visits.
@@ -251,12 +229,12 @@ int main(int argc, char** argv) try {
     if (looped && (!deploy.empty() || deploy_check))
         throw std::invalid_argument("--loop: --deploy inventories only native state");
     // Explicit IDs take precedence over the tokenizer's end markers. Resolve the set before device setup.
-    if (stop_from_tokenizer && stop_tokens.empty()) {
+    const auto stop_tokens = stop_options.resolve([&] {
         if (model.empty()) throw std::invalid_argument("--stop-on-eos requires --model GGUF");
         // Embedding rows define the vocabulary even when the GGUF has no BPE encoder.
         const auto vocab = strix::qwen35::config_from_gguf(strix::gguf::read_file(model)).vocab;
-        stop_tokens = strix::serve::gguf_chatml_stop_tokens(model, vocab);
-    }
+        return strix::serve::gguf_chatml_stop_tokens(model, vocab);
+    });
     const auto stops = [&](std::uint32_t id) { return strix::serve::is_stop_token(stop_tokens, id); };
     // Token penalties (strix/token_penalties.hpp): the penalized row is decided on the host from the target logits,
     // one row per step (no drafts: a draft verified against the unpenalized target would not be the request's token).
@@ -401,6 +379,7 @@ int main(int argc, char** argv) try {
             hello.model_sha256 = hip_loop_assets(model, loaded, loop_spec).bytes;
             bind_hip_loop_pair(hello, loop_setup, arithmetic,
                                {tp_rates, E->prefill_rows(), opt.wide_exact, channel, full_logits, !loop_spec.speculation_off});
+            const auto sampling_policy = sampling.policy();
             bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
                                           tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
@@ -444,29 +423,18 @@ int main(int argc, char** argv) try {
                 plan.mtp_source.empty() ? "" : " ", plan.mtp_source.c_str(), drows ? "subset" : "full",
                 chain && chain->device_feed() ? "device" : "host");
     std::vector<float> dumped;
-    std::vector<float> sample_logits(host_rows ? V : 0U);
-    // A neutral request keeps no penalty history (no copy of the prompt, no reply counts).
-    std::optional<strix::TokenPenaltyHistory> history;
-    if (penalized) history.emplace(penalties, uprompt);
+    strix::serve::SerialRowSelection selection(row_rule, penalties, uprompt, V);
     if (penalized)
         std::printf("token penalties: presence %g frequency %g repetition %g (logit-transform-v1; host rows, speculation off)\n",
                     penalties.presence, penalties.frequency, penalties.repetition);
-    std::optional<strix::TokenSampler> token_sampler;
-    if (samples) token_sampler.emplace(sampling_policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
     const auto sample_row = [&](HipRowsOut row, unsigned index, std::uint64_t position) {
         if (!row.logits) throw std::logic_error("host-selected decode requires target logits");
         row.logits += std::size_t(index) * V;
-        std::uint32_t id{};
-        if (!penalized) {
-            if (E->sample_logits_rows(row, *token_sampler, position, std::span(&id, 1))) return id;
-            E->read_logits(row, 1U, sample_logits.data());
-            return row_rule.row_token(sample_logits, position);
-        }
-        // The penalized row decides: the lowest-id maximum at temperature 0, else the position's sampling-v1 draw.
-        E->read_logits(row, 1U, sample_logits.data());
-        history->apply(sample_logits);
-        // The caller records the selected token (history.accept): once per reply token, on every rank.
-        return row_rule.row_token(sample_logits, position);
+        return selection.select(position,
+            [&](strix::TokenSampler& sampler, std::uint64_t pos, std::uint32_t& id) {
+                return E->sample_logits_rows(row, sampler, pos, std::span(&id, 1));
+            },
+            [&](std::span<float> logits) { E->read_logits(row, 1U, logits.data()); });
     };
     std::uint32_t top[HipEngine::max_rows()];
     auto forward = [&](unsigned n, const int* ids) {
@@ -677,7 +645,7 @@ int main(int argc, char** argv) try {
     // The first reply token enters the penalty history once, after every prefill route: a layer-split rank that received
     // it from the head rank records the same token as the rank that selected it.
     agree(first_top, "the prompt selection");
-    if (history) history->accept(first_top);
+    selection.accept(first_top);
     if (opt.prefill_liveness)
         std::printf("prefill liveness: trunk K/V-only windows %llu\n",
                     static_cast<unsigned long long>(E->prefill_kv_only_windows()));
@@ -801,7 +769,7 @@ int main(int argc, char** argv) try {
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const bool speculative = !plan.speculation_off && state_in.empty() && state_out.empty();
     const auto start_committed = E->committed();
-    const bool pipelined = gen > 1U && !stop_on_eos && !speculative && !host_rows && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
+    const bool pipelined = gen > 1U && stop_tokens.empty() && !speculative && !host_rows && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
         E->supports_pipelined_decode() && strix::envcfg::flag("STRIX_RESIDENT_DECODE", false);
     const auto t0 = std::chrono::steady_clock::now();
     namespace sp = strix::spec;
@@ -849,7 +817,7 @@ int main(int argc, char** argv) try {
         std::uint64_t k_hist[HipEngine::max_rows()] = {};  // drafts verified per step
         E->set_draft_rows(drows.get());
         sp::EngineVerifyTarget<HipEngine> target(*E);
-        if (token_sampler) target.bind_device_sampler(&*token_sampler);
+        if (auto* device_sampler = selection.device_sampler()) target.bind_device_sampler(device_sampler);
         if (chain) target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
         std::optional<sp::pair_round::PairVerifyLeader> leader;
         if (loop_pair) leader.emplace(target, round_exchange, position_of_target);
@@ -890,7 +858,7 @@ int main(int argc, char** argv) try {
             const auto row = forward(1, &id);
             const auto selected = host_rows ? sample_row(row, 0U, position + 1U) : top[0];
             agree(selected, "a decode selection");
-            if (history) history->accept(selected);
+            selection.accept(selected);
             return selected;
         }).generated_tokens;
     }

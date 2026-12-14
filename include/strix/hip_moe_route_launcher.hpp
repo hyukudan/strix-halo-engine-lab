@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/execution_binding.hpp"
+#include "strix/moe/expansion.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/core/mtp_draft_launchers.hpp"
@@ -34,6 +35,11 @@ struct HipMoeRouteLauncherConfig {
     std::shared_ptr<const moe_core::SharedRouterGateBinding> shared_router_gate;
     // fast-prefill-f16wmma-v1, router component: prefill tiles' logits in BF16 WMMA (hip_router_fast_prefill.inc).
     bool router_fast_prefill = false;
+    // router-bf16-wmma-v1 (capability prompt route): the pre-split WMMA logits without the fused select run their
+    // workgroups expert block fastest (the expert blocks of a row block back to back: its activations read from DRAM
+    // once). Same logits bit for bit: only the workgroup order changes.
+    bool router_wmma_raster = false;
+    moe::Expansion expansion{};
 };
 
 void register_hip_moe_route_kernel_variant(
@@ -108,7 +114,8 @@ std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::
 // Layer fixture arms use the production staged router and scalar kernel.
 // Compare the incumbent wave selection with its validated serial trait.
 void router_validation_fixture_select(const float* logits, std::uint32_t experts, std::uint32_t top_k,
-    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* stream);
+    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* stream,
+    moe::Expansion expansion = {});
 void router_shared_gate_fixture_step(const std::uint16_t*, const void*, bool bf16, float* logits,
     std::uint32_t width, std::uint32_t experts, std::uint32_t top_k,
     std::uint32_t* ids, float* selected, const float* extra_row, float* shared_gate);

@@ -211,6 +211,9 @@ void Engine::Impl::prefill_begin(std::uint32_t slot, std::span<const std::uint32
     task.grouped = pf_interleave && (module || pf_comm_interleave) && !profiling && !(taps_on && tap_sink) && task.chunks >= 2 &&
                    opt.unit_chunks != 1;
     task.m = task.grouped ? std::min<std::size_t>(unit_width(), task.chunks) : 1;  // the first unit (as prefill_resume sets it)
+    if (task.chunks > 1)
+        std::fprintf(stderr, "rank %u: MiniMax prefill rows=%zu chunks=%zu first_unit_chunks=%zu exchange=%s tap_sink=%u\n",
+                     opt.rank, toks.size(), task.chunks, task.m, module ? "pfx" : "comm", taps_on && tap_sink ? 1U : 0U);
     task.rows = route::unit_rows(task.m, opt.max_rows, toks.size());
     task.open = true;
     if (pf != nullptr) {  // TP2 exchange receipt (STRIX_TP2_EXCHANGE_FMT): this prefill's module messages
@@ -360,6 +363,7 @@ bool Engine::Impl::prefill_resume(unsigned budget, std::uint32_t* next) {
             mmoe::prefill_moe_device_check();  // invalid routes met by a device-planned MoE call (failed exchange)
             if (task.shadow) task.shadow->print("mm", opt.rank);
             if (tl) tl->report(opt.rank);
+            if (tl) w4a4_report();
             tl = nullptr;
             ++prof.calls;
             task.open = false;
@@ -574,6 +578,7 @@ std::vector<std::uint32_t> Engine::Impl::prefill_slots(std::span<const Engine::P
         if (model_fast_i4) jit_collect(true);
         mmoe::prefill_moe_device_check();
         if (tl) tl->report(opt.rank);
+        if (tl) w4a4_report();
         tl = nullptr;
         ++prof.calls;
         task.open = false;

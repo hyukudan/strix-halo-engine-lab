@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/serve/cache_retention.hpp"
 
 #include "strix/profile/decline.hpp"
 #include "strix/serve/chat_template.hpp"
@@ -137,7 +138,6 @@ struct GenerationProgress {
 
 // One generation on the engine. on_tokens runs on the engine thread after each completed decode
 // step with the newly verified tokens (stop tokens included); returning false stops generation.
-enum class CacheRetention : std::uint8_t { server_policy, retain, no_store };
 
 // Internal typed family data, never populated from a public session identifier.
 // Admission must validate the concrete type before acquiring model state.
@@ -170,6 +170,30 @@ private:
     std::mutex mutex_;
     std::vector<Delta> deltas_;
 };
+
+// Bind a byte-stream parser to the execution owner and HTTP drain. The drain
+// finishes the same parser after the last token. Neither callback owns its
+// presentation, and parser errors never fall back to raw control bytes.
+template<class Parser, class TokenBytes, class Delta, class Output>
+std::shared_ptr<GenerationOutput> parsed_generation_output(std::shared_ptr<Parser> parser, TokenBytes bytes,
+                                                           Delta delta, Output result) {
+    auto output = std::make_shared<GenerationOutput>();
+    output->tool_frames_parsed = true;
+    const std::weak_ptr<GenerationOutput> weak = output;
+    output->consume_tokens = [weak, parser, bytes, delta](std::span<const std::uint32_t> ids) {
+        const auto sink = weak.lock();
+        if (!sink) return false;
+        for (auto id : ids) sink->publish(delta(parser->push(bytes(id))));
+        return true;
+    };
+    output->finish_tokens = [weak, parser, delta, result] {
+        if (const auto sink = weak.lock()) {
+            sink->publish(delta(parser->finish()));
+            sink->parsed = result(parser->output());
+        }
+    };
+    return output;
+}
 
 // The rest of a prompt that is still being tokenized (GenerationJob::prompt_tail). `prompt` must hold exactly the
 // first prompt.size() ids; take() appends every further id that is final and returns true once the prompt is complete.

@@ -81,7 +81,8 @@ inline constexpr xport::BlockExchangeCapability kBlockPrefillFormats[] = {
     {xport::ExchangeFormat::i4b64, profile::Name::turbo},
 };
 
-inline constexpr std::array<strix::profile::Lever, 13> profile_table{{
+inline constexpr const char* kRotatedW4a4Identity = "minimax-rot-w4a4-g32-v1";
+inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     // Prefill only: MSA attention of windows > 8 rows; selection, block lists and K/V caches unchanged.
     // fast: member of the qualified bundle mm-fast-pf-v2 ('--profile fast' expands the bundle, mm_defaults.cpp
     // prefill_policy: same admission as STRIX_MM_FAST_PREFILL=1). The fast cells of the two members are the bundle's
@@ -147,6 +148,10 @@ inline constexpr std::array<strix::profile::Lever, 13> profile_table{{
      {true, false, true, false}, {true, true, true, false}, "", "0",
      "mmx-pf-linear-s1-v2 opt-in; native two-rank identity and workload receipt pending", false, {}, true, {},
      {{{"0", "v1"}, {"1", "mmx-pf-linear-s1-v2"}}}},
+    {"moe_expert_gemm", "STRIX_MOE_EXPERT_GEMM", "", {}, "table", strix::profile::Kind::bit_changing,
+     {true, false, true, false}, {false, true, false, true}, "", "table",
+     "Rotated W4A4 prefill on the model's A4 layers only, explicit pending gate v2 and timing", false, {}, true, {},
+     {{{"table", "v1"}, {"w4a4", kRotatedW4a4Identity}}}},
 }};
 
 // FAST gate v2 ledger (strix::profile::FastGate): the qualified fast cell outside the bundle and its receipt.

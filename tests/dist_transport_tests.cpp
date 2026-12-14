@@ -10,6 +10,7 @@
 //    (STRIX_DIST_USB4_EAGER) with parts far larger than the socket buffers: partial reads and writes on every
 //    stream, both ranks writing at once;
 //  - an abort from another thread ends a pending eager receive at once, and the peer sees the streams close.
+// (The zero-copy calls and the borrowing wrapper's forwarding of them: tests/dist_rdma_protocol_tests.cpp.)
 
 #include "strix/dist/communicator.hpp"
 
@@ -23,7 +24,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <span>
 #include <exception>
 #include <iostream>
 #include <fstream>

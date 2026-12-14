@@ -43,6 +43,11 @@ cudaError_t gdn_row_span_recurrence(const GdnDims& d, const GdnLayer& layer, con
                                   const float* z, float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev,
                                   cudaStream_t stream, const std::uint32_t* leaf_dev = nullptr);
 
+// gdn_row_span of one linear row (rows == 1, leaf_dev == null) runs the conv inside the delta window: one launch, bitwise
+// gdn_row_span_convolution + gdn_row_span_recurrence (lever STRIX_CUDA_GDN_CONV_FOLD, default on; =0 two launches).
+// Test hook: -1 = follow the lever, 0 = off, 1 = on.
+bool gdn_conv_fold_enabled();
+void gdn_conv_fold_set(int mode);
 // Window forward for `rows` (1..32): conv+silu, l2norm of q (scaled 1/sqrt(key_dim)) and k, then the delta rule with rows
 // processed sequentially from the committed state into the shadow side, o = S^T q, gated RMSNorm (swish) with z.
 // beta = sigmoid(b); g = ssm_a * softplus(a + dt_bias) (softplus: x > 20 -> x, else log1p(exp(x))); S *= exp(g);

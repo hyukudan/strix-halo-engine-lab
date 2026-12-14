@@ -14,7 +14,7 @@ public:
                          std::unique_ptr<GenerationEngine> engine)
         : tokenizer_(std::move(tokenizer)), engine_(std::move(engine)),
           owner_(queue_, *engine_), api_(std::move(config), ApiTokenizerBinding(tokenizer_),
-                                         queue_, engine_->context_tokens(), false) {}
+                                         queue_, engine_->context_tokens(), engine_->supports_sampling()) {}
 
     SessionRuntime& runtime() override { return owner_.runtime(); }
     std::optional<int> startup() override { return startup_; }

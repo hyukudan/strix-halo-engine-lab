@@ -4,6 +4,7 @@
 // src/hip_deepseek41_prefill_w4a4.inc). Code buffers are a cache: they never decline W4A4 and never take host memory below
 // the shared admission floor (strix::host_memory::floor_bytes).
 #include "strix/ds41_prefill.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/lowprec/a4_policy.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
@@ -103,6 +104,16 @@ inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
 }
 [[nodiscard]] constexpr bool policy_layer(std::uint32_t layer) noexcept { return policy_route(layer) != kRouteA8; }
 
+// STRIX_DS41_W4A4_WEIGHT: the weight image rule of the W4A4 layers (gate / up and down). `policy` (default; unset or
+// empty) keeps the model's [moe.a4_policy] weight rule; `mse_s16` takes the 16-level rule of core/iu4a4_rot.hpp (contract
+// dense-iu4a4-rot-v3: weight codes in [-8, 7] with a signed block step, every block error at most the mse_clip one; the
+// kernels and the activation side are unchanged). Read once per process: the step tables are searched once per layer.
+// Two ranks vote it with the D1 fingerprint, so a pair never mixes rules.
+[[nodiscard]] inline bool weight_s16() {
+    static const bool value = ::strix::env_choice("STRIX_DS41_W4A4_WEIGHT", 0U, {"policy", "mse_s16"}) == 1U;
+    return value;
+}
+
 // Vote and execute the same set: mask[l] is the layer's route (kRoute*). An override can remove an A4 layer or move
 // its down to A8, never add A4 work.
 [[nodiscard]] inline std::vector<std::uint8_t> layer_mask(const std::vector<std::uint32_t>& rows, std::uint32_t min_rows,
@@ -130,6 +141,49 @@ inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
     for (std::size_t l = 0; l < mask.size() && l < model::dims::layers; ++l)
         if (mask[l] != 0U) bits |= std::uint64_t{1} << l;
     return bits;
+}
+
+// Step tables (STRIX_DS41_W4A4_STEPS_AT_LOAD): one FP32 weight step per output and 128 inputs of each held expert, gate /
+// up (2 inter outputs of `hidden` inputs) then down (`hidden` outputs of `inter` inputs); the order of
+// grouped_iu4a4_csr::step_table_floats. DS41 (hidden 5120, inter 2304): 276,480 floats = 1,105,920 bytes per expert,
+// 212,336,640 bytes per layer on an expert-parallel rank (192 experts), 424,673,280 bytes at world 1 (384); one sixteenth
+// of the layer's 4-bit codes.
+[[nodiscard]] constexpr std::uint64_t step_table_bytes(std::uint32_t experts, std::uint32_t hidden, std::uint32_t inter) noexcept {
+    return std::uint64_t{experts} * (std::uint64_t{2U * inter} * (hidden / 128U) + std::uint64_t{hidden} * (inter / 128U)) * 4U;
+}
+// The most rows each layer runs in a fresh prompt of at most `max_positions` rows; plan(T) gives the rows of a fresh
+// prompt of T rows (Impl::planned_layer_rows). Encoder layers run T rows, the longest prompt being the widest. A decoder
+// layer runs only the cone of its trailing rows, of the same length at every T past it, and planned_layer_rows rounds the
+// cone's start down to `window`, so its rows repeat with period `window`: the widest of the last `window` prompt lengths
+// bounds every shorter prompt (ds41::plan_suffix_replay; window <= attn::kMaxCallRows, so at most 256 plans).
+template <class Plan>
+[[nodiscard]] std::vector<std::uint32_t> widest_layer_rows(std::uint32_t layers, std::uint32_t max_positions, std::uint32_t window,
+                                                           Plan&& plan) {
+    std::vector<std::uint32_t> widest(layers, 0U);
+    const std::uint32_t span = std::min(std::max(window, 1U), max_positions);
+    for (std::uint64_t T = std::uint64_t{max_positions} - span + 1U; T <= max_positions; ++T) {
+        const std::vector<std::uint32_t> rows = plan(static_cast<std::uint32_t>(T));
+        for (std::size_t l = 0; l < std::min<std::size_t>(layers, rows.size()); ++l) widest[l] = std::max(widest[l], rows[l]);
+    }
+    return widest;
+}
+// The layers whose step tables are built at load: layer_mask itself, the run's rule, at the widest rows any fresh prompt
+// gives each layer (widest_layer_rows) and the run's row threshold (STRIX_DS41_W4A4_MIN_ROWS). A fresh run's layer_mask at
+// that threshold is a subset of it; a layer whose cone never reaches the threshold (the decoder layers of a long prompt:
+// a few thousand rows against 8192) never holds a table it would not read. A run outside it (another threshold, a
+// continuation) searches the missing tables on its first pass: the same bytes.
+[[nodiscard]] inline std::vector<std::uint8_t> load_mask(const std::vector<std::uint32_t>& widest_rows, std::uint32_t min_rows,
+                                                         const A8Override& a8) {
+    return layer_mask(widest_rows, min_rows, a8);
+}
+// The admission's decline reasons. Only the two memory reasons free the step tables (Routed::release, keep_steps =
+// false); any other decline (no layer reaches the row threshold, a bad override, a pair outside the vote) keeps them, so a
+// short prompt between two long ones does not make the next long one search them again (the same bits either way).
+inline constexpr const char* kNoLayers = "no eligible layers at this row threshold and A8 policy";
+inline constexpr const char* kMemoryQuery = "device memory query failed";
+inline constexpr const char* kShortMemory = "insufficient device/host memory for the minimum W4A4 and MoE window plus reserve";
+[[nodiscard]] inline bool memory_short(std::string_view why) noexcept {
+    return why == kMemoryQuery || why == kShortMemory || why.starts_with("allocation failed");
 }
 
 // On a confirmed UMA device with a live host reading there is one pool. Charge

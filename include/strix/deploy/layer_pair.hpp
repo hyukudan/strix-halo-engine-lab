@@ -153,4 +153,22 @@ private:
     return plan;
 }
 
+// For a rank runner that has already selected its executor and context. A
+// cheaper placement in the inventory cannot qualify a different execution.
+[[nodiscard]] inline Plan resolve_bound_layer_pair(Spec spec, const std::vector<DeviceFacts>& devices,
+                                                   const LayerInventory& inv, const std::string& topology,
+                                                   std::uint32_t context) {
+    if (spec.topology == "auto") spec.topology = topology;
+    if (!pinned(spec, "context")) spec.context = context;
+    if (spec.topology != topology || spec.context != context) {
+        Plan refused;
+        refused.refusal = spec.topology != topology ? "deployment topology differs from selected executor " + topology
+                                                    : "deployment context differs from selected context";
+        refused.requested = std::move(spec);
+        refused.devices = devices;
+        return refused;
+    }
+    return resolve_layer_pair(std::move(spec), devices, inv);
+}
+
 } // namespace strix::deploy

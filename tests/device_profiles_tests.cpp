@@ -116,6 +116,8 @@ void catalogue() {
         expected.erase("name");
         // Internal admission metadata does not extend the v1 CLI export schema.
         expected.erase("unmeasured");
+        expected.erase("installed_bytes");
+        expected.erase("prefill_uma_bytes");
         expected.erase("legacy_hip_receipt_product");
         require(device::catalogue().at(i).name == key, "catalogue order follows the data");
         require(std::get<Value::Table>(exported.at(key).data) == expected, "exported profile matches its data");
@@ -168,6 +170,10 @@ void declaration() {
             "custom needs memory_gib");
     const auto shape = device::parse_declaration(decl("[devices.pair]\nprofile = \"rtx-5090-32\"\ncount = 2\ninterconnect = \"pcie5x16\"\n"));
     require(shape.devices[0].planned && shape.devices[0].count == 2 && shape.devices[0].interconnect == "pcie5x16", "2x 5090 shape");
+    const auto& attach = shape.devices[0].attach;
+    require(attach.kind == "pcie" && attach.link == "pcie5x16" && attach.port == "attach-pair" &&
+                deploy::plan_device(shape.devices[0], nullptr).host_link == attach.link,
+            "a discrete profile projects the same host link and slot as an explicit attachment");
     require(throws([] { (void)device::parse_declaration(decl("[devices.p]\nprofile = \"rtx-5090-32\"\ncount = 2\n")); }, "interconnect"),
             "count > 1 needs an interconnect");
     require(throws([] { (void)device::parse_declaration(decl("[devices.p]\nprofile = \"rtx-5090-32\"\ncount = 2\ninterconnect = \"nvlink\"\n")); }, "NVLink"),
@@ -217,6 +223,117 @@ void budget() {
     require(device::resolve_budget(g, &cpu, kProBytes).host_bytes == 64 * GiB, "host budget from the cpu unit");
     require(device::parse_total_gib("--x", "none") < 0 && device::parse_total_gib("--x", "32") == 32.0, "flag form");
     require(throws([] { (void)device::parse_total_gib("--x", "0"); }), "zero refused");
+    for (const char* invalid : {"1e40", "1e-20", "nan", "inf"})
+        require(throws([&] { (void)device::parse_total_gib("--x", invalid); }), "invalid GiB conversion refused");
+    require(throws([&] { (void)device::parse_declaration(decl(gorgon_entry + "memory_gib = 17179869184\n")); },
+                   "memory_gib"), "overflow cannot silently clear an operator cap");
+}
+
+void memory_domains() {
+    const std::string entry = R"([devices.main]
+profile = "gorgon-halo-192"
+pci = "03:00.0"
+roles = ["decode"]
+)";
+    device::Visible gpu;
+    gpu.vendor = device::Vendor::amd;
+    gpu.ordinal = 0;
+    gpu.pci = device::normalise_pci("03:00.0");
+    gpu.integrated = true;
+    gpu.wave_size = 32;
+    gpu.arch = "gfx1152"; // Synthetic observation only. The profile does not specify an ISA.
+    gpu.memory_bytes = 176 * GiB;
+    const auto physical = device::parse_declaration(decl(entry));
+    const auto observed = device::resolve(&physical, {gpu}, {});
+    const auto& b = observed.budget;
+    require(b.installed_bytes == 192 * GiB && b.physical_device_bytes == 176 * GiB &&
+            b.device_bytes == 176 * GiB && !b.operator_device_bytes && !b.emulated() &&
+            b.device_source == "visible device" && b.units == 0 && b.bandwidth_gbytes_ps == 0,
+            "specified installed capacity yields to observed visibility without importing tuning");
+    require(!device::qualified_hip_uma(&observed, gpu.arch, 0), "sizing a device cannot qualify its target");
+    const auto capped = device::parse_declaration(decl(entry + "memory_gib = 160\n"));
+    char program[] = "plan";
+    char flag[] = "--device-profile";
+    char profile[] = "gorgon-halo-192";
+    char* argv[] = {program, flag, profile, flag, profile, nullptr};
+    int argc = 5;
+    const auto cli = device::take_command_line(argc, argv);
+    require(argc == 1 && argv[1] == nullptr && cli.profile == profile, "repeated options select one profile");
+    device::Request request;
+    request.profile = cli.profile;
+    const auto bound = device::resolve(&capped, {gpu}, request);
+    const auto& budget = bound.budget;
+    require(budget.device_bytes == 160 * GiB && budget.operator_device_bytes == 160 * GiB &&
+                budget.device_source == "devices.main.memory_gib" && budget.emulated() &&
+                device::route_budget(bound, {}).json() == device::resolve(&capped, {gpu}, {}).budget.json(),
+            "a repeated profile leaves the independent quota and the v1 receipt unchanged");
+    const auto room = budget.device_pool(156 * GiB);
+    require(room && room->total_bytes == 160 * GiB && room->free_bytes == 140 * GiB &&
+                room->remaining(4 * GiB) == 136 * GiB && room->remaining(141 * GiB) == 0,
+            "free space accounts once for 20 GiB existing usage before the reserve");
+    require(!budget.device_pool(std::nullopt) && !budget.device_pool(177 * GiB) &&
+                !device::capped_pool(0, 0, 1) && budget.device_pool(0)->free_bytes == 0 &&
+                budget.device_pool(16 * GiB)->free_bytes == 0,
+            "unknown, inconsistent, exhausted and exactly full pools remain distinct");
+    const auto host = device::capped_pool(192 * GiB, 150 * GiB);
+    require(host && room && std::min(room->remaining(4 * GiB), host->remaining(6 * GiB)) == 136 * GiB,
+            "UMA backing and aperture constraints intersect without adding their free bytes");
+    const auto live = device::resolve_uma(budget, 192 * GiB, 150 * GiB, 176 * GiB);
+    require(live.host_available == 150 * GiB && live.aperture == 160 * GiB &&
+            live.prefill.ceiling_bytes == 160 * GiB && live.prefill.reference_bytes == 120 * GiB,
+            "a corroborated UMA profile can grow only within its independent constraints");
+    auto limited = budget;
+    limited.host_bytes = 144 * GiB;
+    const auto reduced = device::resolve_uma(limited, 192 * GiB, 150 * GiB, 176 * GiB);
+    require(reduced.host_total == 144 * GiB && reduced.host_available == 102 * GiB &&
+            reduced.prefill.ceiling_bytes == 144 * GiB, "host quota preserves the existing 42 GiB of use");
+    require(!device::resolve_uma(limited, {}, 150 * GiB, 176 * GiB).host_available &&
+            !device::resolve_uma(budget, 128 * GiB, 150 * GiB, 176 * GiB).host_available &&
+            device::resolve_uma(budget, 192 * GiB, 150 * GiB, {}).prefill.ceiling_bytes == 120 * GiB &&
+            device::resolve_uma(budget, 128 * GiB, 120 * GiB, 176 * GiB).prefill.ceiling_bytes == 120 * GiB,
+            "a missing or inconsistent observation cannot establish extra capacity");
+    const auto oversized = device::parse_declaration(decl(entry + "memory_gib = 177\n"));
+    require(throws([&] { (void)device::resolve(&oversized, {gpu}, request); }, "cannot exceed"),
+            "an oversized explicit quota still refuses with a repeated profile");
+    device::BudgetOverrides flags;
+    flags.vram_total_gib = 200;
+    const auto emulation = device::route_budget(bound, flags);
+    require(emulation.device_limit() == gpu.memory_bytes && emulation.device_pool(156 * GiB)->free_bytes == 156 * GiB,
+            "a route override never manufactures visible memory");
+    flags.vram_total_gib = -1;
+    require(!device::route_budget(bound, flags).device_capped() &&
+            device::route_budget(bound, flags).device_limit() == gpu.memory_bytes, "none clears policy only");
+
+    device::Descriptor reference;
+    reference.profile = "strix-halo-128";
+    const auto original = device::resolve_budget(reference, nullptr, 128 * GiB);
+    const auto incumbent = device::resolve_uma(original, 128 * GiB, 124 * GiB, 128 * GiB);
+    require(incumbent.aperture == 128 * GiB && incumbent.prefill.ceiling_bytes == 120 * GiB &&
+            original.device_bytes == 125829120000ULL, "the measured reference size does not rewrite a live GTT receipt");
+    reference.budget_bytes = 96 * GiB;
+    const auto capped_reference = device::resolve_uma(device::resolve_budget(reference, nullptr, 128 * GiB),
+                                                       128 * GiB, 124 * GiB, 128 * GiB);
+    require(capped_reference.aperture == 96 * GiB && capped_reference.prefill.ceiling_bytes == 96 * GiB,
+            "explicit quotas also constrain the incumbent");
+
+    const auto planning = device::parse_declaration(decl("[devices.plan]\nprofile = \"gorgon-halo-192\"\n"));
+    const auto plan = deploy::plan_device(planning.devices.front(), nullptr);
+    require(planning.devices.front().planned && plan.facts.unified && plan.facts.gfx_target.empty() &&
+            plan.facts.mem_total_bytes == 192 * GiB && plan.budget.physical_device_bytes == 0,
+            "offline UMA sizing never invents an observed aperture or a Gorgon architecture");
+    const auto spark = device::parse_declaration(decl("[devices.plan]\nprofile = \"dgx-spark-gb10-128\"\n"));
+    const auto& shape = spark.devices.front();
+    const auto spark_plan = deploy::plan_device(shape, nullptr);
+    require(shape.planned && shape.arch == "sm_121" && shape.attach.kind == "integrated" &&
+                spark_plan.facts.unified && spark_plan.facts.gfx_target == shape.arch &&
+                spark_plan.facts.mem_total_bytes == 128 * GiB &&
+                deploy::plan_shape(shape, nullptr, {}).per_device.budget.json() == spark_plan.budget.json(),
+            "profile-only declarations and both offline planners share the same UMA and architecture facts");
+    const auto real = device::parse_declaration(decl("[devices.main]\nprofile = \"rtx-5090-32\"\nuuid = \"" +
+                                                      std::string(kPro) + "\"\nroles = [\"decode\"]\n"));
+    require(!real.devices.front().planned && real.devices.front().arch.empty() &&
+            real.devices.front().attach.kind.empty() && device::planning_view(real.devices.front()).arch == "sm_120",
+            "profile projections do not add runtime identity requirements");
 }
 
 void gate() {
@@ -253,18 +370,37 @@ void gate() {
     const auto via_gate = device::route_budget(b1, o);
     const auto via_tool = device::resolve_budget(b1.device, nullptr, kProBytes, o);
     require(via_gate.json() == via_tool.json(), "gate path and planning path give the same budget");
-    // start_gate records the budget for the planners that never see the binding (deploy::probe_device).
+    // A management listing is provisional until the runtime device has been confirmed.
     const std::string file = "device_profiles_tests_devices.toml";
     {
         std::ofstream out(file, std::ios::binary);
         out << decl("[devices.main]\nuuid = \"" + std::string(kPro) + "\"\nprofile = \"rtx-5080-16\"\nroles = [\"replica\"]\n");
     }
     device::FakeEnumerator cards(device::Vendor::nvidia, {pro_card()});
-    const auto via_start = device::start_gate(cards, {}, file);
+    auto via_start = device::start_gate(cards, {}, file);
     std::remove(file.c_str());
+    require(device::process_device_budget_bytes().load() == 0, "selection alone publishes no process budget");
+    auto runtime = pro_card();
+    runtime.memory_bytes = 8 * GiB;
+    require(throws([&] { device::confirm_runtime_device(via_start, runtime); }, "cannot exceed") &&
+                via_start.visible.memory_bytes == kProBytes && !device::process_device_budget_bytes().load(),
+            "a failed runtime capacity check leaves the binding and process unchanged");
+    runtime.memory_bytes = 64 * GiB;
+    runtime.ordinal = 1;
+    require(throws([&] { device::confirm_runtime_device(via_start, runtime); }, "identity or ordinal"),
+            "runtime ordinal must match the masked selection");
+    runtime.ordinal = 0;
+    runtime.uuid.clear();
+    require(throws([&] { device::confirm_runtime_device(via_start, runtime); }, "identity or ordinal"),
+            "runtime UUID cannot disappear after selection");
+    runtime.uuid = pro_card().uuid;
+    device::confirm_runtime_device(via_start, runtime);
+    device::publish_bound_plans(via_start, r1_rows_tiles::Runtime::cuda, 0);
     require(via_start.budget.device_bytes == 16303ULL * 1048576ULL &&
+                via_start.budget.physical_device_bytes == runtime.memory_bytes &&
+                device::route_budget(via_start, {}).json() == via_start.budget.json() &&
                 device::process_device_budget_bytes().load() == via_start.budget.device_bytes,
-            "start_gate records the process budget");
+            "only the confirmed runtime budget is published");
     deploy::DeviceFacts f;
     f.mem_total_bytes = 96 * GiB;
     f.mem_free_bytes = 90 * GiB;
@@ -397,7 +533,7 @@ void plan() {
 
 int main() {
     for (const auto& [name, run] : {std::pair<const char*, void (*)()>{"catalogue", catalogue}, {"declaration", declaration},
-                                    {"budget", budget}, {"gate", gate}, {"lowbit_profile", lowbit_profile}, {"plan", plan}}) {
+                                    {"budget", budget}, {"memory domains", memory_domains}, {"gate", gate}, {"lowbit_profile", lowbit_profile}, {"plan", plan}}) {
         try {
             run();
         } catch (const std::exception& e) {

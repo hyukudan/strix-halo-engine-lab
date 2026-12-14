@@ -10,6 +10,7 @@
 #include "strix/pair/lockstep.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include "strix/levers.hpp"
@@ -269,6 +270,21 @@ struct Runner {
     std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
     std::uint64_t packed_pick_fences = 0, packed_depth_exchanges = 0;
     std::size_t packed_draft_max = 0, packed_round_max = 0;
+    // Scored passes call this before the next forward can overwrite last_taps().
+    bool commit_taps(std::span<const mm::Row> rows, std::uint64_t append,
+                     std::span<const strix::session::SlotRows> lanes, std::span<const std::uint32_t> keep) {
+        if (!dd || (append & ~contexts)) throw std::logic_error("sampled step: retired drafter context");
+        bool published = false;
+        sv::for_each_kept_slot("minimax sampled step", lanes, keep,
+            [&](std::uint32_t slot, std::size_t offset, std::uint32_t n) {
+                if ((append >> slot) & 1U) {
+                    ms::append_draft_taps(*dd, rows[offset], eng.last_taps() + offset * ds::taps * 6144, n, stage);
+                    published = true;
+                }
+            });
+        return published;
+    }
+
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one
     // batch by the slot's next block pass or after 32 rows (measurement: with the gate mostly shut every 1-row append

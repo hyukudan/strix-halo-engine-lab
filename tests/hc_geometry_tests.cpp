@@ -52,7 +52,7 @@ static_assert(hc::has_width(Fast{}, 10240U) && !hc::has_width(Fast{}, 8192U));
 template <class G, unsigned RT>
 constexpr bool recompute_pack_matches() {
     using Tile = hc::RecomputeProjectionTile<G, RT>;
-    if (Tile::rows != 16U * RT || Tile::threads != (RT == 1U ? 128U : 256U)) return false;
+    if constexpr (Tile::rows != 16U * RT || Tile::threads != (RT == 1U ? 128U : RT == 8U ? 512U : 256U)) return false;
     for (unsigned column = 0; column < G::rank; ++column)
         for (unsigned word = 0; word < 4U; ++word)
             for (unsigned stage = 0; stage < G::stages; ++stage) {
@@ -227,7 +227,7 @@ int main() {
     expect(recompute_pack_matches<Geometry, 1U>() && recompute_pack_matches<Geometry, 2U>() &&
            recompute_pack_matches<Geometry, 4U>(), "FlashNext recompute weight pack");
     expect(recompute_pack_matches<Prompt, 1U>() && recompute_pack_matches<Prompt, 2U>() &&
-           recompute_pack_matches<Prompt, 4U>(), "Qwen4 recompute weight pack");
+           recompute_pack_matches<Prompt, 4U>() && recompute_pack_matches<Prompt, 8U>(), "Qwen4 recompute weight pack");
     for (const std::uint32_t rank : {32U, 64U, 256U, 320U, 512U})
         for (const std::uint32_t streams : {2U, 4U, 8U}) {
             expect(output_cta_maps<32U>(streams, rank) && output_cta_maps<16U>(streams, rank), "output CTA map 32/16");

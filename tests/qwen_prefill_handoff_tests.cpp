@@ -151,9 +151,56 @@ static void test_overlap_handoff() {
     replay(false,false,false); replay(true,false,false); replay(false,true,false); replay(false,false,true);
 }
 
+// CRC elision on an agreed verifying link (handoff_checksum): both ranks stamp and compare 0 without a host pass; the
+// incumbent CRC is unchanged; a one-sided elision (ranks that did not agree) fails as a CRC mismatch, never silently.
+static void test_checksum_elision() {
+    const auto crc=[](std::span<const std::byte> data) { SeamCrc c;c.update(data);return c.value(); };
+    const std::array<std::byte,5> bytes{std::byte{1},std::byte{2},std::byte{3},std::byte{4},std::byte{5}};
+    bool called=false;
+    const auto counting=[&](std::span<const std::byte> data) { called=true;return crc(data); };
+    if(handoff_checksum(true,counting)(bytes)!=0U || called) throw std::runtime_error("elided checksum ran the CRC");
+    if(handoff_checksum(false,crc)(bytes)!=static_cast<std::uint64_t>(crc(bytes)) || handoff_checksum(false,crc)(bytes)==0U)
+        throw std::runtime_error("incumbent checksum changed");
+    const std::array<StatePart,2> parts{{{24U,1U,seam_piece_bytes+9U},{40U,0xffffffffU,64U}}};
+    const auto pattern=[](std::size_t part,std::uint64_t offset) {return static_cast<std::byte>((3U*part+offset)%251U);};
+    const auto run=[&](bool producer_elided,bool consumer_elided) {
+        HostStateStaging send_staging,receive_staging;
+        std::vector<std::vector<std::byte>> wire;
+        const auto sent=handoff_overlap(true,parts,7U,4096U,20U,send_staging,
+            [&](std::span<const std::byte> data) {wire.emplace_back(data.begin(),data.end());},
+            [&](std::span<std::byte> data) {std::copy(wire.back().begin(),wire.back().end(),data.begin());},
+            [&](bool,std::size_t part,std::uint64_t offset,std::span<std::byte> data) {
+                for(std::size_t i=0;i<data.size();++i) data[i]=pattern(part,offset+i);
+            },handoff_checksum(producer_elided,crc),[]{},40U);
+        std::size_t cursor=0;
+        std::uint64_t installed=0;
+        bool rejected=false;
+        try {
+            const auto received=handoff_overlap(false,parts,7U,4096U,20U,receive_staging,
+                [](std::span<const std::byte>) {},
+                [&](std::span<std::byte> data) {
+                    if(cursor>=wire.size() || wire[cursor].size()!=data.size()) throw std::runtime_error("wire shape");
+                    std::copy(wire[cursor].begin(),wire[cursor].end(),data.begin());++cursor;
+                },
+                [&](bool save,std::size_t part,std::uint64_t offset,std::span<std::byte> data) {
+                    if(save) throw std::logic_error("consumer direction");
+                    for(std::size_t i=0;i<data.size();++i)
+                        if(data[i]!=pattern(part,offset+i)) throw std::runtime_error("elided handoff installed other bytes");
+                    installed+=data.size();
+                },handoff_checksum(consumer_elided,crc),[]{},40U);
+            if(received!=sent || installed!=sent) throw std::logic_error("elided handoff total");
+        } catch(const std::runtime_error&) {rejected=true;}
+        return rejected;
+    };
+    if(run(true,true)) throw std::runtime_error("agreed CRC elision rejected a clean handoff");
+    if(run(false,false)) throw std::runtime_error("incumbent CRC rejected a clean handoff");
+    if(!run(true,false) || !run(false,true)) throw std::runtime_error("one-sided CRC elision accepted");
+}
+
 int main() {
     try {
         test_overlap_handoff();
+        test_checksum_elision();
         // Reject a stage-B shared-history overwrite before even the preceding
         // valid layer can be copied or sent.
         for (const auto& position : {32768U, 131072U}) {

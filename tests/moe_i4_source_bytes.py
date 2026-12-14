@@ -10,6 +10,7 @@ files = [
     'src/minimax/moe/mmx_prefill.hpp','src/minimax/moe/mmx_prefill_iu4.inc',
     'src/glm/engine/engine.hip','src/glm/prefill/glm_pf_exact_moe.hip',
     'src/glm/prefill/glm_pf_exact_moe.hpp','src/glm/prefill/glm_pf_iu4.inc',
+    'src/glm/prefill/glm_pf_input_rows.hpp','tests/glm_pf_input_rows_host_tests.cpp',
     'tests/moe_i4_chain_host_tests.cpp',
 ]
 root = Path(__file__).resolve().parents[1]

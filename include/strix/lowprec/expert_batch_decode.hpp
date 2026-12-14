@@ -102,12 +102,12 @@ template <class Format>
 [[nodiscard]] constexpr ExpertBatchDecodeCapability expert_batch_decode_capability(DeviceCaps caps,
                                                                            bool fixed_cuda = false) noexcept {
     if (!caps.supports(MatrixClass::bf16)) return {};
-    if (caps.device == Device::sm_120)
+    if (matches_device(Device::sm_120, caps.device))
         return {.activation = MatrixClass::bf16, .min_rows = fixed_cuda ? 1U : 33U,
                 .max_rows = exec::kCohortTableMaxRows, .register_wmma = false,
                 .includes_verify = fixed_cuda, .cuda_fixed = fixed_cuda};
     if (fixed_cuda) return {};
-    if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
+    if (is_rdna35(caps.device) || caps.device == Device::rdna3)
         return {.activation = MatrixClass::bf16, .min_rows = 1U, .max_rows = exec::kCohortTableMaxRows,
                 .register_wmma = false, .includes_verify = true};
     return {};
@@ -138,7 +138,7 @@ struct BlockScaledDecodeCapability {
 };
 
 [[nodiscard]] constexpr BlockScaledDecodeCapability block_scaled_decode_capability(DeviceCaps caps) noexcept {
-    if (caps.device != Device::sm_120) return {};
+    if (!matches_device(Device::sm_120, caps.device)) return {};
     return {caps.supports(MatrixClass::nvfp4), caps.supports(MatrixClass::fp8_e4m3)};
 }
 

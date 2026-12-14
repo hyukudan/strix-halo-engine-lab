@@ -54,6 +54,12 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             "execution buffer row and element sizes must be non-zero");
     }
 
+    const auto top_k = moe::execution_top_k(request.moe_expansion, model.num_experts_per_token, model.num_experts);
+    if (request.moe_expansion.active() && (!model.norm_topk_probability || request.logical_rows != 1U ||
+        request.activation_element_bytes != 2U || request.index_element_bytes != 4U || request.control_element_bytes != 4U ||
+        request.mlp_intermediate_element_bytes != 4U || request.q4k_a8g32_gate_up || request.fp32_router_input ||
+        (request.parallel_moe_router && !request.moe_route_validation)))
+        throw std::invalid_argument("MoE expansion needs one BF16 target row, FP32 slots and validated router storage");
     if(request.grouped_exact_q51_down && !request.q4k_a8g32_gate_up)
         throw std::invalid_argument("grouped exact Q5_1 down requires Q4K A8 slot workspace");
     if (request.q51_slot_parallel_down && !request.grouped_exact_q51_down)
@@ -97,18 +103,18 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
     plan.route_index_bytes =
         product(
             request.logical_rows,
-            model.num_experts_per_token,
+            top_k,
             request.index_element_bytes);
 
     if (moe_core::serial_route_validation(request.moe_route_validation, request.parallel_moe_router,
             request.logical_rows, 1U) && request.index_element_bytes == sizeof(std::uint32_t))
-        plan.route_index_bytes = checked_add(moe_core::route_status_offset(model.num_experts_per_token),
+        plan.route_index_bytes = checked_add(moe_core::route_status_offset(top_k),
             moe_core::route_status_bytes);
 
     plan.route_weight_bytes =
         product(
             request.logical_rows,
-            model.num_experts_per_token,
+            top_k,
             request.control_element_bytes);
 
     if (request.shared_router_gate && request.logical_rows == 1U && request.parallel_moe_router &&
@@ -138,9 +144,9 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
     plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes, routed_workspace_bytes);
     if (request.moe_wave_rows) {
         // hip_moe_experts_launcher wave_rows_slots_offset + top_k x 2I floats (one serial row).
-        const auto block = (checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
-            model.hidden_size), model.bytes_fp32), 4ULL) + 15ULL) & ~15ULL;
-        const auto slots = checked_mul(checked_mul(checked_mul(model.num_experts_per_token, 2ULL),
+        const auto block = checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
+            model.hidden_size), model.bytes_fp32), 4ULL + 15ULL) & ~15ULL;
+        const auto slots = checked_mul(checked_mul(checked_mul(top_k, 2ULL),
             model.moe_intermediate_size), model.bytes_fp32);
         plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes,
             checked_mul(request.logical_rows, checked_add(block, slots)));
@@ -151,7 +157,7 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             (request.activation_element_bytes != 2 && request.activation_element_bytes != 4))
             throw std::invalid_argument("Q4K A8 runtime requires C1 and typed FP32 workspace");
         const auto layout = moe_q4k_a8::build_runtime_workspace(model.hidden_size,
-            model.moe_intermediate_size, model.num_experts, model.num_experts_per_token,
+            model.moe_intermediate_size, model.num_experts, top_k,
             request.q51_slot_parallel_down, request.a8_down_q51 || request.a8_down_q80);
         plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes, layout.total_bytes);
     }

@@ -960,6 +960,37 @@ template <unsigned Rows, class Output = float> struct GdnInputRowsSite : GdnInpu
 };
 // The GDN qkv+z input projection (widest) is slower on the tile at every row count: never selected.
 static_assert(q8_rows::a8_row_tile_mask<GdnInputRowsSite<4U>>() == 0U);
+// All-Q8 beta / alpha gate rows of a uniformly strided prefill call, Rows per group, group blockIdx.y
+// (q8_rows::launch_grouped_rows): one launch instead of one GdnInputRowsSite<Rows> launch per group. The arithmetic
+// is GdnInputRowsSite's (same coefficient, FMA and tree operand bindings); row r of group y is the call's row
+// y * Rows + r, the row the per-group launch of tiles [8 y, 8 y + 8) stores at its r.
+template <unsigned Rows> struct GdnGateGroupedRowsSite {
+    using Arith = GdnInputRowsSite<Rows>;
+    static constexpr bool grouped_rows = true;
+    using Input = std::uint16_t;
+    static constexpr unsigned rows = Rows;
+    static constexpr bool fused_fma = Arith::fused_fma;
+    static constexpr bool tree_upper_src0 = Arith::tree_upper_src0;
+    const unsigned char* input0;
+    std::uint64_t input_stride;  // bytes
+    q8_rows::Segments segments;
+    std::uint32_t width, outputs;
+    float* output0[2];
+    std::uint64_t output_stride;  // floats
+    __device__ static float coefficient(unsigned scale, std::int8_t code) { return Arith::coefficient(scale, code); }
+    __device__ static void fma(float& acc, float c, float x) { Arith::fma(acc, c, x); }
+    __device__ static float add(float lower, float upper) { return Arith::add(lower, upper); }
+    __device__ std::uint64_t call_row(unsigned r) const { return ::strix::core::q8_grouped_rows::call_row(blockIdx.y, Rows, r); }
+    __device__ const Input* row_input(unsigned r) const {
+        return reinterpret_cast<const Input*>(input0 + call_row(r) * input_stride);
+    }
+    __device__ void store(std::uint32_t out, unsigned r, float value) const {
+        unsigned m; std::uint32_t row;
+        static_cast<void>(q8_rows::segment_row(segments, out, width, m, row));
+        gdn_prefill::store_activation(output0[m][call_row(r) * output_stride + row], value);
+    }
+};
+static_assert(q8_rows::grouped_vopd_site<GdnGateGroupedRowsSite<64U>>() && !q8_rows::grouped_vopd_site<GdnInputRowsSite<64U>>());
 template <unsigned Rows> struct GdnOutputRowsSite {
     static constexpr unsigned turbo_group = strix::onfly_i4::gdn_out;  // TURBO+ onfly INT4 g64 decode (q8_rows/iu4)
     using Input = float;
@@ -4163,7 +4194,28 @@ void enqueue_gdn_prefill_q8_gates(const std::vector<std::array<GdnKnownWindowRow
         q8_rows::launch(in, config.dense_a8_projections, stream);
         check_hip(hipGetLastError(), "GDN prefill Q8 gate projection launch");
     };
-    for (std::size_t t = 0; t < tiles.size();) {
+    std::size_t t = 0;
+    // The whole 64-row groups of a uniformly strided call in one launch (was one launch per group: 256 per 16K-row
+    // window, 64 blocks each). Same kernel body and per-row bits; STRIX_GDN_Q8_GATES_GROUPED=0 keeps the loop.
+    static const bool grouped_env = strix::envcfg::flag("STRIX_GDN_Q8_GATES_GROUPED", true);
+    const auto groups = grouped_env ? ::strix::core::q8_grouped_rows::whole_groups(tiles.size(), 64U) : 0U;
+    const auto input_stride = groups ? gdn_prefill_input_stride(tiles) : 0U;
+    if (input_stride && strided.beta + strided.stride == tiles[0][1].workspace.beta) {
+        GdnGateGroupedRowsSite<64U> in{};
+        in.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.beta.runtime->address), first.value_heads},
+            {reinterpret_cast<const void*>(first.tensors.alpha.runtime->address), first.value_heads}});
+        in.width = first.hidden; in.outputs = in.segments.first[in.segments.count];
+        in.input0 = reinterpret_cast<const unsigned char*>(first.input.address);
+        in.input_stride = input_stride * sizeof(std::uint16_t);
+        in.output0[0] = strided.beta; in.output0[1] = strided.gate; in.output_stride = strided.stride;
+        if (q8_rows::launch_grouped_rows(in, groups, config.dense_a8_projections, stream)) {
+            check_hip(hipGetLastError(), "GDN prefill Q8 grouped gate projection launch");
+            static std::once_flag once;
+            std::call_once(once, [&] { std::fprintf(stderr, "GDN Q8 gates grouped: %u x 64 rows in one launch\n", groups); });
+            t = ::strix::core::q8_grouped_rows::resume_tile(groups, 64U);
+        }
+    }
+    while (t < tiles.size()) {
         const auto left = (tiles.size() - t) * 8U;
         if (left >= 64U) { project.template operator()<64U>(t); t += 8U; }
         else if (left >= 32U) { project.template operator()<32U>(t); t += 4U; }

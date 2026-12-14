@@ -10,23 +10,23 @@
 #include <algorithm>
 #include "strix/pair/wire_mode.hpp"
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <hip/hip_runtime.h>
 
+#include "../tools/bench/pair_clock.hpp"
+#include "strix/cli/generation_args.hpp"
+#include "strix/cli/token_input.hpp"
 #include "strix/device/topology.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -43,41 +43,10 @@ using strix::qwen35::HipEngine;
 using strix::qwen35::HipEngineOptions;
 using strix::qwen35::LogitRows;
 namespace layers = strix::pair::layers;
-using Clock = std::chrono::steady_clock;
-double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+using strix::bench::Clock;
+using strix::bench::ClockSampler;
+using strix::bench::ms_since;
 
-long sysfs_sclk_mhz() {
-    for (int c = 0; c < 4; ++c) {
-        std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/pp_dpm_sclk");
-        std::string line, best;
-        while (std::getline(f, line)) if (line.find('*') != std::string::npos) best = line;
-        if (!best.empty()) return std::atol(best.c_str() + best.find(' ') + 1);
-    }
-    return 0;
-}
-struct ClockSampler {   // average sclk over a phase (receipt: GPU clock beside every timing)
-    std::atomic<bool> run{true};
-    std::atomic<long> sum{0}, n{0};
-    std::thread t{[this] { while (run) { sum += sysfs_sclk_mhz(); ++n; std::this_thread::sleep_for(std::chrono::milliseconds(100)); } }};
-    long stop() { run = false; t.join(); return n ? sum / n : 0L; }
-};
-
-std::vector<std::uint32_t> read_ids(std::string arg) {
-    if (!arg.empty() && arg[0] == '@') {
-        std::ifstream f(arg.substr(1));
-        if (!f) throw std::invalid_argument("cannot read " + arg.substr(1));
-        arg.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    }
-    std::vector<std::uint32_t> r;
-    std::stringstream ss(arg);
-    std::string t;
-    while (std::getline(ss, t, ',')) {
-        const auto b = t.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) continue;
-        r.push_back(strix::core::parse_u32(t.substr(b, t.find_last_not_of(" \t\r\n") + 1U - b)));
-    }
-    return r;
-}
 std::vector<std::uint32_t> parse_list(const std::string& s) {
     std::vector<std::uint32_t> r;
     std::stringstream ss(s);
@@ -91,15 +60,15 @@ std::uint64_t fnv_bytes(const void* p, std::size_t n) {
     return h;
 }
 
-struct Args {
-    std::string model, ids, dump, placement = "auto", transport = "usb4auto", peer, self_cut;
+struct Args : strix::cli::PairArgs {
+    Args() : PairArgs(29650U) {}
+    std::string model, dump;
     std::vector<std::string> cohort_ids;
     std::string deploy;          // --deploy FILE|auto: shared pair admission before any device owner
     bool deploy_check = false;   // --deploy-check: print the plan only
     bool serial_cohorts = false;
     bool grouped_cohorts = false;
-    unsigned gen = 32, wide = 512, maxpos = 0, repeat = 1, port = 29650;
-    int legacy_rank = -1;
+    unsigned gen = 32, wide = 512, maxpos = 0;
     double prefill_rate = 0.0;   // one whole node's prefill rows/s (a measured receipt); 0 = nominal (cuts by shape only)
 };
 
@@ -278,27 +247,17 @@ int main(int argc, char** argv) try {
     Args a;
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + s);
-            return argv[++i];
-        };
+        const auto next = strix::cli::value_after<std::string>(argc, argv, i, strix::cli::MissingValue::missing);
+        if (a.read_pair(s, next, strix::core::parse_u32)) continue;
         if (s == "--model") a.model = next();
-        else if (s == "--prompt-ids") a.ids = next();
         else if (s == "--cohort-prompt-ids") a.cohort_ids.push_back(next());
         else if (s == "--serial-cohorts") a.serial_cohorts = true;
         else if (s == "--grouped-cohorts") a.grouped_cohorts = true;
         else if (s == "--gen") a.gen = strix::core::parse_u32(next());
         else if (s == "--wide") a.wide = strix::core::parse_u32(next());
         else if (s == "--max-pos") a.maxpos = strix::core::parse_u32(next());
-        else if (s == "--repeat") a.repeat = std::max(1U, strix::core::parse_u32(next()));
         else if (s == "--dump-logits") a.dump = next();
-        else if (s == "--placement") a.placement = next();
-        else if (s == "--transport") a.transport = next();
-        else if (s == "--peer") a.peer = next();
-        else if (s == "--port") a.port = strix::core::parse_u32(next());
-        else if (s == "--rank") a.legacy_rank = int(strix::core::parse_u32(next()));
         else if (s == "--prefill-rate") a.prefill_rate = std::stod(next());
-        else if (s == "--self-cut") a.self_cut = next();
         else if (s == "--deploy") a.deploy = next();
         else if (s == "--deploy-check") a.deploy_check = true;
         else throw std::invalid_argument("unknown flag " + s);
@@ -308,7 +267,7 @@ int main(int argc, char** argv) try {
                                     "[--dump-logits FILE] [--placement auto|single|cut:A[,B..]] [--topology FILE --node ID | --rank R] "
                                     "[--transport usb4auto|tcp] [--peer HOST] [--prefill-rate ROWS_PER_S] [--deploy FILE|auto [--deploy-check]] "
                                     "[--cohort-prompt-ids @FILE ... [--serial-cohorts|--grouped-cohorts]] | --self-cut K1[,K2..]");
-    const auto prompt = read_ids(a.ids);
+    const auto prompt = strix::cli::pair_ids(a.ids, strix::core::parse_u32);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     const bool cohort_mode = !a.cohort_ids.empty();
     if ((!cohort_mode && (a.serial_cohorts || a.grouped_cohorts)) || (a.serial_cohorts && a.grouped_cohorts))
@@ -322,7 +281,7 @@ int main(int argc, char** argv) try {
     if (cohort_mode) {
         prompts.push_back(prompt);
         for (const auto& path : a.cohort_ids) {
-            prompts.push_back(read_ids(path));
+            prompts.push_back(strix::cli::pair_ids(path, strix::core::parse_u32));
             if (prompts.back().empty()) throw std::invalid_argument("empty cohort prompt");
             required = std::max(required, prompts.back().size() + a.gen);
         }

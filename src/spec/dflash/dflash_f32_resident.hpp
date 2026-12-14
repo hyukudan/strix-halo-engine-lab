@@ -21,21 +21,25 @@
 // crosses it); __device__ static float exp(float), silu(float), tanh(float).
 // Ops:
 //   using Matrix;                                                    a resident weight view (matrix or gain vector)
+//   void bind_stream(hipStream_t queue);                            all operations run on this queue
 //   void linear(const Matrix&, const float* in, unsigned rows, float* out, unsigned* failure);
 //   void norm(const float* in, const Matrix& gain, float* out, unsigned rows, unsigned width);
 //   void rotate(float* rows, const Matrix& gain, unsigned rows, unsigned heads, unsigned dim, const std::uint64_t* positions);
 //   void residual(float* x, const float* branch, std::size_t count);
 //   void finite(const float* values, std::size_t count, unsigned* failure);
 //   void embed(const std::uint32_t* tokens, unsigned rows, float* out);
-//   void argmax(const float* logits, unsigned rows, unsigned width);   enqueue; winners(ids) reads them after the sync
-//   void winners(std::span<std::uint32_t> ids);
+//   void argmax(const float* logits, unsigned rows, unsigned width);
+//   const Candidate* winner_data() const;                           device rows with a .id field
 
 #include <hip/hip_runtime.h>
 
 #include "attn_core/kv_publication_device.hpp"
 #include "attn_core/tagged_block_attention.hpp"
 #include "strix/device/runtime.hpp"
+#include "strix/hip_stream_readback.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
+#include "strix/spec/dflash/resident_ring.hpp"
+#include "strix/spec/prompt_taps.hpp"
 
 #include <array>
 #include <cstddef>
@@ -122,90 +126,64 @@ public:
           logits_(std::size_t{kDrafts} * m_.head_outputs), positions_(kBlock), tokens_(kBlock),
           scores_(std::size_t{kBlock} * c_.heads * Plan::max_chunks() * Plan::kChunk),
           maxima_(std::size_t{kBlock} * c_.heads * (Plan::max_chunks() + 1U)),
-          partials_(std::size_t{kBlock} * c_.heads * Plan::max_chunks() * (c_.head_dim + 1U)), failure_(1U),
-          host_tags_(kWindow, ~std::uint64_t{0}) {
-        upload(tags_.data(), host_tags_.data(), host_tags_.size() * sizeof(std::uint64_t));
-        checked(hipEventCreate(&start_));
-        checked(hipEventCreate(&stop_));
+          partials_(std::size_t{kBlock} * c_.heads * Plan::max_chunks() * (c_.head_dim + 1U)), failure_(1U) {
+        ops_.bind_stream(queue_.get());
+        checked(hipMemsetAsync(tags_.data(), 0xff, tags_.span().size_bytes(), queue_.get()));
     }
-    ~F32Resident() {
-        if (start_) (void)hipEventDestroy(start_);
-        if (stop_) (void)hipEventDestroy(stop_);
-    }
+    ~F32Resident() { (void)hipStreamSynchronize(queue_.get()); }
     F32Resident(const F32Resident&) = delete;
     F32Resident& operator=(const F32Resident&) = delete;
 
     [[nodiscard]] const Config& config() const noexcept { return c_; }
-    [[nodiscard]] std::uint64_t frontier() const noexcept { return frontier_; }
+    [[nodiscard]] std::uint64_t frontier() const noexcept { return ring_.frontier(); }
     [[nodiscard]] const F32Timings& timings() const noexcept { return times_; }
     [[nodiscard]] F32Timings& timings() noexcept { return times_; }
-    [[nodiscard]] bool reusable() const noexcept { return !poisoned_; }
+    [[nodiscard]] bool reusable() const noexcept { return !poisoned_ && !ring_.poisoned() && ring_.idle(); }
     [[nodiscard]] Ops& ops() noexcept { return ops_; }
 
-    // Scheduling boundary: discards pending work, clears the rings, tags, frontier and timings; keeps every allocation.
     void reset() {
         good();
-        pending_.clear();
-        checked(hipMemset(k_.data(), 0, k_.span().size_bytes()));
-        checked(hipMemset(v_.data(), 0, v_.span().size_bytes()));
-        std::fill(host_tags_.begin(), host_tags_.end(), ~std::uint64_t{0});
-        upload(tags_.data(), host_tags_.data(), host_tags_.size() * sizeof(std::uint64_t));
-        frontier_ = 0;
-        initialized_ = false;
+        ring_.reset();
+        checked(hipMemsetAsync(k_.data(), 0, k_.span().size_bytes(), queue_.get()));
+        checked(hipMemsetAsync(v_.data(), 0, v_.span().size_bytes(), queue_.get()));
+        checked(hipMemsetAsync(tags_.data(), 0xff, tags_.span().size_bytes(), queue_.get()));
         times_ = {};
     }
-    // Stage 1..kBlock contiguous committed tap rows [rows][tap_width]; the first append may start after zero.
+
     void stage_append(std::span<const float> taps, std::span<const std::uint64_t> positions) {
-        good();
-        require(!positions.empty() && positions.size() <= kBlock && pending_.empty() &&
-                    taps.size() == positions.size() * c_.tap_width(), "append geometry/pending state");
-        require(!initialized_ || positions.front() == frontier_, "duplicate, gap or rollback in append");
-        for (std::size_t r = 0; r < positions.size(); ++r)
-            require(positions[r] == positions.front() + r && positions[r] < Policy::kPositionLimit &&
-                        positions[r] < m_.table_positions, "append positions");
-        const auto rows = static_cast<unsigned>(positions.size());
-        upload(taps_.data(), taps.data(), taps.size_bytes());
-        upload(positions_.data(), positions.data(), positions.size_bytes());
-        begin();
-        ops_.finite(taps_.data(), taps.size(), failure_.data());
-        ops_.linear(m_.fc, taps_.data(), rows, projected_.data(), failure_.data());
-        norm(projected_.data(), m_.context_norm, context_.data(), rows, c_.hidden);
-        const auto kvw = kv_width();
-        for (unsigned l = 0; l < c_.layers; ++l) {
-            auto* k = staged_k_.data() + std::size_t{l} * rows * kvw;
-            auto* v = staged_v_.data() + std::size_t{l} * rows * kvw;
-            ops_.linear(m_.layers[l].k, context_.data(), rows, k, failure_.data());
-            ops_.linear(m_.layers[l].v, context_.data(), rows, v, failure_.data());
-            rotate(k, m_.layers[l].k_norm, rows, c_.kv_heads);
-        }
-        times_.append_ms = finish();
-        pending_.assign(positions.begin(), positions.end());
+        require(taps.size() == positions.size() * c_.tap_width(), "append geometry");
+        stage(taps, {}, positions, true, true);
     }
-    // Publish the staged rows (after the target's commit). A failure here poisons the instance.
+    void stage_device(const PromptGroup& group) {
+        require(group.device.valid() && group.device.rows == group.positions.size() &&
+                    group.device.width == c_.tap_width() && group.taps.empty(), "resident append geometry");
+        require(group.first || (group.device.ready == ready_ && group.device.producer == producer_ &&
+                                group.device.data == next_taps_), "invalid resident prompt continuation");
+        stage({}, group.device, group.positions, group.first, group.last);
+    }
+
+    // Only the last resident group needs a separate publication fence. The
+    // next projection validates after all earlier work on this same queue.
     void publish_append() {
         good();
-        require(!pending_.empty(), "no staged append");
-        try {
-            const auto rows = static_cast<unsigned>(pending_.size()), width = static_cast<unsigned>(kv_width());
+        ring_.publish(more_, [&](unsigned rows) {
+            const auto width = static_cast<unsigned>(kv_width());
             hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::kv_publication::publish_ring_kernel<kWindow>),
-                               dim3((rows * width + 255U) / 256U, c_.layers), dim3(256), 0, nullptr, k_.data(), v_.data(),
+                               dim3((rows * width + 255U) / 256U, c_.layers), dim3(256), 0, queue_.get(), k_.data(), v_.data(),
                                static_cast<const float*>(staged_k_.data()), static_cast<const float*>(staged_v_.data()),
                                static_cast<const std::uint64_t*>(positions_.data()), rows, width, 0U, nullptr);
             checked(hipGetLastError());
-            checked(hipDeviceSynchronize());
-            auto tags = host_tags_;
-            for (auto p : pending_) tags[p % kWindow] = p;
-            upload(tags_.data(), tags.data(), tags.size() * sizeof(std::uint64_t));
-            host_tags_ = std::move(tags);
-            frontier_ = pending_.back() + 1;
-            initialized_ = true;
-            pending_.clear();
-        } catch (...) {
-            poisoned_ = true;
-            throw;
-        }
+        }, [&](unsigned slot, unsigned source, unsigned count) {
+            // The staged absolute positions are the tag bytes, including a split across slot zero.
+            ::strix::device::native::copy(tags_.data() + slot, positions_.data() + source, count * sizeof(std::uint64_t),
+                                 ::strix::device::native::device_to_device, queue_.get());
+        }, [&] {
+            published_.record(queue_.get());
+            if (producer_) Event::depend(producer_, published_.get());
+            published_.wait();
+        });
     }
-    void discard_append() noexcept { pending_.clear(); }
+    void discard_append() noexcept { ring_.discard(); }
     void append(std::span<const float> taps, std::span<const std::uint64_t> positions) {
         if (positions.empty()) {
             require(taps.empty(), "empty append shape");
@@ -220,6 +198,7 @@ public:
         std::array<std::uint32_t, kBlock> tokens;
         tokens.fill(c_.mask_token);
         tokens[0] = anchor;
+        DrainOnError drain(queue_.get(), poisoned_);
         upload(tokens_.data(), tokens.data(), sizeof(tokens));
         ops_.embed(tokens_.data(), kBlock, residual_.data());
         block_forward(position);
@@ -228,6 +207,7 @@ public:
     // Diagnostic entrypoints (host input / output, the same device block and head).
     std::vector<float> forward(std::span<const float> embedded, std::uint64_t position) {
         require(embedded.size() == std::size_t{kBlock} * c_.hidden, "embedded shape");
+        DrainOnError drain(queue_.get(), poisoned_);
         upload(residual_.data(), embedded.data(), embedded.size_bytes());
         block_forward(position);
         std::vector<float> result(embedded.size());
@@ -236,6 +216,7 @@ public:
     }
     std::array<std::uint32_t, kDrafts> select(std::span<const float> normalized) {
         require(normalized.size() == std::size_t{kBlock} * c_.hidden, "normalized shape");
+        DrainOnError drain(queue_.get(), poisoned_);
         upload(normalized_.data(), normalized.data(), normalized.size_bytes());
         return select();
     }
@@ -253,6 +234,49 @@ public:
     }
 
 private:
+    using Event = ::strix::device::native::StreamEvent;
+    using DrainOnError = ::strix::device::native::StreamDrainOnError;
+
+    void stage(std::span<const float> taps, DeviceTapRows device_taps, std::span<const std::uint64_t> positions,
+               bool first, bool last) {
+        good();
+        require(first == ring_.idle(), "invalid append order");
+        ring_.begin(positions, std::min<std::uint64_t>(Policy::kPositionLimit, m_.table_positions));
+        try {
+            DrainOnError drain(queue_.get(), poisoned_);
+            producer_ = static_cast<hipStream_t>(device_taps.producer);
+            ready_ = static_cast<hipEvent_t>(device_taps.ready);
+            next_taps_ = last ? nullptr : device_taps.data + device_taps.rows * device_taps.width;
+            more_ = !last;
+            if (device_taps) {
+                if (first) Event::depend(queue_.get(), ready_);
+            } else {
+                upload(taps_.data(), taps.data(), taps.size_bytes());
+            }
+            upload(positions_.data(), positions.data(), positions.size_bytes());
+            project(device_taps ? device_taps.data : taps_.data(), static_cast<unsigned>(positions.size()));
+        } catch (...) {
+            discard_append();
+            throw;
+        }
+    }
+
+    void project(const float* taps, unsigned rows) {
+        begin();
+        ops_.finite(taps, std::size_t{rows} * c_.tap_width(), failure_.data());
+        ops_.linear(m_.fc, taps, rows, projected_.data(), failure_.data());
+        norm(projected_.data(), m_.context_norm, context_.data(), rows, c_.hidden);
+        const auto kvw = kv_width();
+        for (unsigned l = 0; l < c_.layers; ++l) {
+            auto* k = staged_k_.data() + std::size_t{l} * rows * kvw;
+            auto* v = staged_v_.data() + std::size_t{l} * rows * kvw;
+            ops_.linear(m_.layers[l].k, context_.data(), rows, k, failure_.data());
+            ops_.linear(m_.layers[l].v, context_.data(), rows, v, failure_.data());
+            rotate(k, m_.layers[l].k_norm, rows, c_.kv_heads);
+        }
+        times_.append_ms = finish();
+    }
+
     using Floats = ::strix::device::native::Buffer<float>;
     using Tags = ::strix::device::native::Buffer<std::uint64_t>;
 
@@ -270,27 +294,32 @@ private:
     static void checked(hipError_t e) {
         if (e != hipSuccess) throw std::runtime_error(std::string("device dflash: ") + hipGetErrorString(e));
     }
-    static void upload(void* device, const void* host, std::size_t bytes) {
-        checked(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice));
+    void upload(void* device_ptr, const void* host, std::size_t bytes) {
+        ::strix::device::native::copy(device_ptr, host, bytes, ::strix::device::native::host_to_device, queue_.get());
     }
-    static void download(void* host, const void* device, std::size_t bytes) {
-        checked(hipMemcpy(host, device, bytes, hipMemcpyDeviceToHost));
+    void download(void* host, const void* device_ptr, std::size_t bytes) const {
+        ::strix::device::native::copy(host, device_ptr, bytes, ::strix::device::native::device_to_host, queue_.get());
+        ::strix::device::native::synchronize(queue_.get());
     }
     [[nodiscard]] std::size_t kv_width() const noexcept { return std::size_t{c_.kv_heads} * c_.head_dim; }
-    void good() const { require(!poisoned_, "instance poisoned by failed publication"); }
+    void good() const { require(!poisoned_ && !ring_.poisoned(), "instance poisoned by failed publication"); }
     void begin() {
         good();
-        checked(hipMemset(failure_.data(), 0, sizeof(unsigned)));
-        checked(hipEventRecord(start_));
+        ::strix::device::native::clear(failure_.data(), sizeof(unsigned), queue_.get());
+        start_.record(queue_.get());
     }
-    double finish() {
-        checked(hipEventRecord(stop_));
-        checked(hipEventSynchronize(stop_));
-        unsigned failed = 0;
-        download(&failed, failure_.data(), sizeof(failed));
-        require(!failed, "nonfinite arithmetic or missing context tag");
+    struct Reply { unsigned failure; std::array<typename Ops::Candidate, kDrafts> winners; };
+    double finish(std::array<std::uint32_t, kDrafts>* ids = nullptr) {
+        stop_.record(queue_.get());
+        const auto reply = status_.receive(queue_.get(), [&](Reply& result, const auto& copy) {
+            copy(std::span<unsigned>(&result.failure, 1U), failure_.data(), "read draft failure word");
+            if (ids) copy(std::span(result.winners), ops_.winner_data(), "read draft proposals");
+        }, "validate draft arithmetic");
+        ring_.confirm();
+        require(!reply.failure, "nonfinite arithmetic or missing context tag");
+        if (ids) for (unsigned i = 0; i < kDrafts; ++i) (*ids)[i] = reply.winners[i].id;
         float ms = 0;
-        checked(hipEventElapsedTime(&ms, start_, stop_));
+        checked(hipEventElapsedTime(&ms, start_.get(), stop_.get()));
         return ms;
     }
     void norm(const float* in, const Matrix& gain, float* out, unsigned rows, unsigned width) {
@@ -303,7 +332,7 @@ private:
     }
     std::vector<float> context_row(const Floats& ring, std::uint32_t layer, std::uint64_t position, const char* what) const {
         good();
-        require(layer < c_.layers && position < Policy::kPositionLimit && host_tags_[position % kWindow] == position, what);
+        require(layer < c_.layers && position < Policy::kPositionLimit && ring_.contains(position), what);
         std::vector<float> result(kv_width());
         download(result.data(), ring.data() + (std::size_t{layer} * kWindow + position % kWindow) * result.size(),
                  result.size() * sizeof(float));
@@ -311,12 +340,13 @@ private:
     }
 
     void block_forward(std::uint64_t p) {
-        require(p == frontier_ && p <= Policy::kPositionLimit - kBlock && p + kBlock <= m_.table_positions &&
-                    pending_.empty(), "invalid block frontier/reservation");
+        require(p == ring_.frontier() && p <= Policy::kPositionLimit - kBlock && p + kBlock <= m_.table_positions &&
+                    ring_.idle(), "invalid block frontier/reservation");
         const auto left = Plan::first(p, 0U);
-        for (auto j = left; j < p; ++j) require(host_tags_[j % kWindow] == j, "incomplete context tail");
+        for (auto j = left; j < p; ++j) require(ring_.contains(j), "incomplete context tail");
         std::array<std::uint64_t, kBlock> pos;
         std::iota(pos.begin(), pos.end(), p);
+        DrainOnError drain(queue_.get(), poisoned_);
         upload(positions_.data(), pos.data(), sizeof(pos));
         const auto base = Plan::base(p);
         const auto chunks = Plan::chunks(p);
@@ -336,7 +366,7 @@ private:
                 v_.data() + std::size_t{l} * kWindow * kvw, tags_.data(), kb_.data(), vb_.data(), p, base, c_.heads,
                 c_.head_dim, static_cast<unsigned>(kvw), chunks};
             checked(attn_core::tagged_block::enqueue<Policy>(q_.data(), read, scores_.data(), maxima_.data(),
-                                                             partials_.data(), att_.data(), failure_.data(), nullptr));
+                                                             partials_.data(), att_.data(), failure_.data(), queue_.get()));
             ops_.linear(w.o, att_.data(), kBlock, output_.data(), failure_.data());
             ops_.residual(residual_.data(), output_.data(), std::size_t{kBlock} * hidden);
             ops_.finite(residual_.data(), std::size_t{kBlock} * hidden, failure_.data());
@@ -345,7 +375,7 @@ private:
             ops_.linear(w.up, x_.data(), kBlock, up_.data(), failure_.data());
             const unsigned n = kBlock * c_.intermediate;
             hipLaunchKernelGGL(HIP_KERNEL_NAME(f32_device::silu_kernel<Policy>), dim3((n + 255U) / 256U), dim3(256), 0,
-                               nullptr, gate_.data(), static_cast<const float*>(up_.data()), n, failure_.data());
+                               queue_.get(), gate_.data(), static_cast<const float*>(up_.data()), n, failure_.data());
             checked(hipGetLastError());
             ops_.linear(w.down, gate_.data(), kBlock, output_.data(), failure_.data());
             ops_.residual(residual_.data(), output_.data(), std::size_t{kBlock} * hidden);
@@ -360,12 +390,11 @@ private:
         ops_.linear(m_.head, normalized_.data() + c_.hidden, kDrafts, logits_.data(), failure_.data());
         const unsigned n = kDrafts * m_.head_outputs;
         hipLaunchKernelGGL(HIP_KERNEL_NAME(f32_device::policy_kernel<Policy>), dim3((n + 255U) / 256U), dim3(256), 0,
-                           nullptr, logits_.data(), n, m_.logit_scale, m_.logit_cap, failure_.data());
+                           queue_.get(), logits_.data(), n, m_.logit_scale, m_.logit_cap, failure_.data());
         checked(hipGetLastError());
         ops_.argmax(logits_.data(), kDrafts, m_.head_outputs);
-        times_.head_ms = finish();
         std::array<std::uint32_t, kDrafts> result{};
-        ops_.winners(result);
+        times_.head_ms = finish(&result);
         return result;
     }
 
@@ -380,12 +409,15 @@ private:
     ::strix::device::native::Buffer<std::uint32_t> tokens_;
     Floats scores_, maxima_, partials_;
     ::strix::device::native::Buffer<unsigned> failure_;
-    std::vector<std::uint64_t> host_tags_;
-    std::vector<std::uint64_t> pending_;
-    std::uint64_t frontier_ = 0;
-    bool initialized_ = false, poisoned_ = false;
+    ResidentRing<kWindow, kBlock> ring_;
+    ::strix::device::native::StreamOwner queue_;
+    ::strix::device::HipStreamReadback<Reply> status_;
+    Event start_{true}, stop_{true}, published_;
+    hipStream_t producer_ = nullptr;
+    hipEvent_t ready_ = nullptr;
+    const float* next_taps_ = nullptr;
+    bool more_ = false, poisoned_ = false;
     F32Timings times_;
-    hipEvent_t start_ = nullptr, stop_ = nullptr;
 };
 
 }  // namespace strix::spec::dflash

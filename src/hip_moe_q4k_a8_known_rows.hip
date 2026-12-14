@@ -49,12 +49,15 @@
 #include "moe_core/kquant_block_reads.hpp"
 #include "moe_core/kquant_code_operand.hpp"
 #include "moe_core/kquant_header_scales.hpp"
+#include "moe_core/swiglu_h_tiles.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/moe_q51_prompt_plan.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "dist/lockstep_capture_hip.hpp"
 #include "strix/moe/routed_window_batch.hpp"
+#include "moe_core/slot_sum.hpp"
 #include "moe_core/hip_h32.hpp"
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -139,7 +142,11 @@ void prefill_tail_f16_tunes(const PrefillTail&);
 void prefill_tail_f16_production(const PrefillTail&);
 void prefill_route_i8_admit(unsigned tune,unsigned down_type);
 void launch_f16x_da16_mg(bool q5k,unsigned tune,dim3 project_grid,hipStream_t stream,const unsigned char* gate,
-    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image);
+    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image,
+    bool h16=false);
+// The plain BF16 slot down (down_prefill_f16x_da16_bf16) against the FP32 DA16 down it replaces, once per (tune, down):
+// q51_prompt::resources_admitted (no residency loss, no private memory, <= 192 VGPRs). Prints one line; true = admitted.
+bool route_bf16_plain_resources(unsigned tune,unsigned down_type);
 // part 5
 void enqueue_prefill_w4a4(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const ::strix::moe_core::grouped_iu4_g64::LayerImage& image,hipStream_t stream);
@@ -251,7 +258,7 @@ __device__ __forceinline__ float paired(Coefficient q,int4 a0,int4 a1,int s0,int
 // already have set it, and skipping on it would make the written bytes depend on CTA order.
 constexpr unsigned projection_nonfinite=8U;
 // The public component does not trust caller-provided device CSR contents.
-// Admit the complete <=80 assignment permutation before any projection CTA.
+// Admit the complete assignment permutation before any projection CTA.
 #if STRIX_KR_PART(0)  // launched by enqueue
 __global__ void admit_csr(DeviceRows view,DeviceCsr csr,unsigned rows,unsigned experts,unsigned top_k) {
     if(threadIdx.x) return;
@@ -270,21 +277,25 @@ __global__ void admit_csr(DeviceRows view,DeviceCsr csr,unsigned rows,unsigned e
             if(e<experts)bad|=csr.offsets[e]==csr.offsets[e+1U];
         }
     }
-    bool seen[80]={};
+    // The row table can describe a union of windows. Each batch must fit
+    // the staged projections below, and the permutation covers the whole union.
+    unsigned seen[(max_assignments + 31U) / 32U]={};
+    bad |= count > max_assignments;
     if(!bad) for(unsigned b=0;b<batches;++b) {
         const auto begin=csr.begins[b],end=csr.begins[b+1U],e=csr.experts[b];
-        if(e>=experts||begin>=end||end>count||end-begin>rows||(b&&e<csr.experts[b-1U])){bad=true;break;}
+        if(e>=experts||begin>=end||end>count||end-begin>rows||end-begin>8U||(b&&e<csr.experts[b-1U])){bad=true;break;}
         if(begin<csr.offsets[e]||end>csr.offsets[e+1U]){bad=true;break;}
         for(unsigned a=begin;a<end;++a) {
             const auto r=csr.rows[a],slot=csr.slots[a];
             if(r>=rows||slot>=top_k){bad=true;break;}
             const auto key=r*top_k+slot;
-            if(seen[key]||view.routes[r][slot]!=e){bad=true;break;}
-            seen[key]=true;
+            const auto bit=1U<<(key%32U);
+            if((seen[key/32U]&bit)||view.routes[r][slot]!=e){bad=true;break;}
+            seen[key/32U]|=bit;
         }
         if(bad)break;
     }
-    if(!bad)for(unsigned a=0;a<count;++a)bad|=!seen[a];
+    if(!bad)for(unsigned a=0;a<count;++a)bad|=(seen[a/32U]&(1U<<(a%32U)))==0U;
     if(bad) {
         atomicOr(csr.summary,invalid_route);
         for(unsigned r=0;r<rows;++r)atomicOr(view.status[r],invalid_route);
@@ -1796,6 +1807,30 @@ void prefill_resources_at(const void* kernel,const char* name,unsigned tune,unsi
 template<auto Kernel,unsigned Threads> void prefill_resources(const char* name,unsigned tune) {
     prefill_resources_at(reinterpret_cast<const void*>(Kernel),name,tune,Threads);
 }
+// FP16 h on the qpf2k/moe-mi DA16 gate/up (STRIX_QPF2K_MOE_H_FP16, strix/moe_q51_prompt_plan.hpp): the H16 header-reuse
+// entry against the FP32 header-reuse entry, once per (Q5K, Tune). The H16 body keeps its h values live across the
+// max |h| barriers; this admits it only without residency loss, private memory or more than 192 VGPRs (two 16-wave
+// CTAs per WGP at tune 82). The line is printed whenever the lever is requested (the device witness of the budget).
+template<bool Q5K,unsigned Tune> bool prefill_h16_mi_resources() {
+    static const bool admitted=[]{
+        constexpr unsigned Threads=F16Tile<Tune>::Threads;
+        const auto base=project_quantized_prefill_f16x_da16_mg<Q5K,Tune>;
+        const auto h16=project_quantized_prefill_f16x_da16_mg<Q5K,Tune,F16TileX<Tune,0U>,true>;
+        hipFuncAttributes a{},b{};int before=0,after=0;
+        hip_check(hipFuncGetAttributes(&a,reinterpret_cast<const void*>(base)),"MoE FP16 h base attributes");
+        hip_check(hipFuncGetAttributes(&b,reinterpret_cast<const void*>(h16)),"MoE FP16 h attributes");
+        hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&before,base,static_cast<int>(Threads),0),"MoE FP16 h base occupancy");
+        hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&after,h16,static_cast<int>(Threads),0),"MoE FP16 h occupancy");
+        const bool ok=::strix::moe_q4k_a8::q51_prompt::resources_admitted(b.numRegs,
+            static_cast<unsigned long long>(b.localSizeBytes),before,after);
+        std::fprintf(stderr,"intprefill-resource %s tune=%u threads=%u vgpr=%d lds=%zu local=%zu resident_blocks_per_mp=%d "
+            "(FP32 h: vgpr=%d lds=%zu local=%zu resident_blocks_per_mp=%d) %s\n",Q5K?"gate_up_q5k_da16_h16":"gate_up_q4k_da16_h16",
+            Tune,Threads,b.numRegs,b.sharedSizeBytes,b.localSizeBytes,after,a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,
+            ok?"ADMIT":"SKIP");
+        return ok;
+    }();
+    return admitted;
+}
 // Bound resource growth before publishing engagement. Query only for requested
 // prepared consumers; OFF never performs an additional runtime resource query.
 template<unsigned Tune,bool DA16> bool direct_b_resource_admitted() {
@@ -1828,7 +1863,7 @@ Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51
     if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_cohort_union_rows))
         throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..128 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
-    // and admit_csr's 8 x max_top_k assignment table. Widening them is the window/prefill geometry lift, not this guard.
+    // and the ten-slot device plan. Exact unions use a separate launch contract.
     if(request.shape.rows>max_rows||request.shape.top_k>max_top_k)
         throw std::invalid_argument("A8 multi-row forms admit I <= 640 and K <= 10 only");
     // The bound of the all-rows staging form (project_csr); cohort unions run the window kernels only.
@@ -2377,7 +2412,7 @@ static bool w4a4_rot(const ::strix::moe_core::grouped_iu4_g64::LayerImage& im) {
 // Slots per row the W4A4 pass admits: the CSR plan packs assignments at PrefillCsrPolicy::kTopK (10) per pool row, so a call
 // of `count` rows x top_k needs ceil(count * top_k / 10) pool rows (checked per call against csr_mw_blocks_max, as for the
 // K-quant envelope which already runs top-16); the callers reserve those rows (reserve_prefill_pools(ceil(rows*top_k/10))).
-static constexpr unsigned w4a4_max_top_k=16U;
+static constexpr unsigned w4a4_max_top_k=moe::kMaxExpandedTopK;
 // Geometry: the chain forms are bound for the class list (i4::supported); the rot form takes any pair of widths the shared
 // binding supports (grouped_iu4a4_csr::supported: multiples of 128). A call outside the list needs a rot image (checked at
 // the enqueue, w4a4_geometry_ok).
@@ -2400,7 +2435,7 @@ bool prefill_w4a4_route(const Request& request,unsigned count,unsigned down_type
     if(!prefill_w4a4_supported(request,count))return false;
     if(down_a4)return true;
     const auto& shape=request.shape;
-    return form==3&&(down_type==12U||down_type==13U||down_type==14U||shape.top_k>10U||shape.rows>max_rows||
+    return form==3&&(down_type==12U||down_type==13U||down_type==14U||shape.top_k>max_top_k||shape.rows>max_rows||
         std::isfinite(request.swiglu_limit))&&kquant_f16_weights_supported(request.gate_type,request.up_type,down_type)&&
         kquant_f16_geometry_supported({shape.hidden,shape.rows,shape.experts,shape.top_k});
 }
@@ -2824,7 +2859,8 @@ void detail::enqueue_prefill_kquant(const Request& request,const PrefillRows& ro
                 if(da16) {
                     // project_quantized_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
                     // The instantiation is part 4's (the DA16 schedules of tunes 80 / 82): its launcher, same resources line.
-                    detail::launch_f16x_da16_mg(Q5K,Tune,project_grid,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
+                    detail::launch_f16x_da16_mg(Q5K,Tune,project_grid,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,
+                        prefill_h_fp16(shape.rows));
                     return;
                 }
                 // Header reuse (template flag HdrReuse): the same body and bytes as the clamped entry's.
@@ -2944,13 +2980,14 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4) {
     const bool q5k=request.gate_type==13U,q20=gsq_a8::gate_type(request.gate_type);  // every GSQ gate type: dot4 form
     const bool h32=moe_core::h32::paired(request.gate_type,request.up_type,down_type);
+    prefill_scale_reuse_state().ran=false;
     direct_b_ran()=false;direct_b_reason()=direct_b_requested()?"not-selected":"off";
     prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
     prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
     // The caller selected the integer W4A4 body for this layer (expert_gemm_select) and bound its image.
     if(w4a4&&w4a4->down_a4){detail::enqueue_prefill_w4a4(request,rows,count,clear_words,*w4a4,stream);return;}
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
-    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||form==kquant_bf16_activation_form||form==kquant_bf16_activation_da16_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
+    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||form==kquant_bf16_activation_form||form==kquant_bf16_activation_da16_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>max_top_k||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
         detail::enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,w4a4);
         return;
     }
@@ -2961,7 +2998,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                   (request.gate_type!=12U&&!q5k&&!q20)||(gsq_a8::down_type(down_type)&&!q20)))||
        (h32 && (form!=3 || rows.route_bf16 || rows.route_i8))||
        !gate||!up||!down_weights||
-       count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>10U||request.shape.experts>512U||
+       count<16U||count%8U||count>q51_known_rows::prefill_max_rows||request.shape.top_k>max_top_k||request.shape.experts>512U||
        request.shape.hidden>max_hidden||request.shape.hidden%256U||request.shape.rows>max_rows||request.shape.rows%128U||
        request.shape.hidden%64U)
         throw std::invalid_argument("A8 prefill geometry/format is invalid");
@@ -3005,7 +3042,20 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         !rows.rawdots.base||rows.rawdots.stride%alignof(std::uint16_t)!=0U||
         rows.rawdots.stride<strix::moe_route_row_bytes(request.shape.hidden,request.shape.top_k,true)))
         throw std::invalid_argument("MoE route BF16 on GSQ experts requires the GSQ FP16 WMMA down (Q2_0 / IQ4_NL), no I8 plane");
-    if(rows.route_bf16 && !gsq_route && (!certificate || prefill_core2()!=0U || (down_type!=7U && down_type!=8U)))
+    // Plain BF16 slot image (K-quant prompt envelope, Q5_1 down triplet; PrefillRows::route_bf16_plain): the mi DA16 down
+    // writes it without the certificate sidecar, the envelope's ordered merge reads it. Its caller asked
+    // kquant_prompt_q51_route_bf16_refusal on the same schedule first; this re-check fails closed.
+    const bool plain_route=rows.route_bf16&&rows.route_bf16_plain&&!gsq_route;
+    if(rows.route_bf16_plain&&!rows.route_bf16)
+        throw std::invalid_argument("MoE plain route BF16 is a form of route BF16 (route_bf16_plain without route_bf16)");
+    if(plain_route) {
+        namespace qp=::strix::moe_q4k_a8::q51_prompt;
+        qp::Schedule s;
+        s.tune=tune;s.da16=prefill_da16();s.core2=prefill_core2();s.small=prefill_small();s.route_i8=rows.route_i8;
+        s.gsq=q20;s.h32=h32;s.down_type=down_type;s.hidden=request.shape.hidden;s.intermediate=request.shape.rows;
+        const char* why=!f16?"the call is not the FP16 WMMA form":rows.unsafe?"a certificate sidecar was bound":qp::route_bf16_refusal(s);
+        if(why)throw std::invalid_argument(std::string("MoE plain route BF16 (K-quant prompt envelope, Q5_1 down): ")+why);
+    } else if(rows.route_bf16 && !gsq_route && (!certificate || prefill_core2()!=0U || (down_type!=7U && down_type!=8U)))
         throw std::invalid_argument("MoE route BF16 requires DA16 certificate writer and matching ordered merge");
     if(rows.route_i8) {
         const auto layout=strix::moe_route_i8_layout(request.shape.hidden,request.shape.top_k);
@@ -3517,8 +3567,20 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                     uint4* image=da16_image();
                     prefill_da16_mark(0U,stream);
                     hip_check(hipMemsetAsync(arrive,0,static_cast<std::size_t>(batches)*sizeof(unsigned),stream),"qpf2k DA16 counters clear");
+                    // Plain BF16 slot image (K-quant prompt envelope, Q5_1 down triplet; enqueue_prefill checked
+                    // q51_prompt::route_bf16_refusal): the base DA16 organization with the packed BF16 down. The tier split,
+                    // the TILE64 down and the LDS epilogue store BF16 words only on the certificate path: kept off here.
+                    namespace qp=::strix::moe_q4k_a8::q51_prompt;
+                    const bool plain_bf16=rows.route_bf16&&rows.route_bf16_plain&&!certificate;
+                    const qp::Organizations orgs=qp::route_bf16_organizations(plain_bf16,{
+                        Tune==82U&&strix::moe_route_organizations(rows.route_i8,prefill_tiers()!=0,false,false).tiers,
+                        false,prefill_down_lds_admitted(rows)});
+                    if(plain_bf16) {
+                        static const bool bf16_witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 BF16 slots active (packed BF16 slot image, "
+                            "no certificate; K-quant prompt envelope Q5_1 down, FAST/TURBO unqualified)\n");return true;}();(void)bf16_witness;
+                    }
                     // Tunes 80/88 already have 64-row CTAs; retain their launch path.
-                    if constexpr(Tune==82U) if(strix::moe_route_organizations(rows.route_i8,prefill_tiers()!=0,false,false).tiers) {
+                    if constexpr(Tune==82U) if(orgs.tiers) {
                         if(prefill_tile64()) {
                             static const bool declined=[] {
                                 std::fprintf(stderr,"qpf2k moe tile64 declined: tier organization active\n");return true;
@@ -3551,9 +3613,9 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                     // Keep individually qualified organizations independent until joint native gates exist.
                     const unsigned asked_tile64=Tune==82U&&!q20&&(down_type==7U||down_type==8U)?prefill_tile64():0U;
                     // Route I8: the TILE64 down stores BF16 route words (declined with the route I8 notice); gate/up stays.
-                    const unsigned requested_tile64=strix::moe_route_organizations(rows.route_i8,false,false,(asked_tile64&2U)!=0U).tile64_down
-                        ?asked_tile64:(asked_tile64&~2U);
-                    const unsigned tile64=prefill_down_lds_admitted(rows)?0U:requested_tile64;
+                    const unsigned requested_tile64=strix::moe_route_organizations(rows.route_i8,false,false,(asked_tile64&2U)!=0U).tile64_down&&
+                        !plain_bf16?asked_tile64:(asked_tile64&~2U);
+                    const unsigned tile64=orgs.down_lds?0U:requested_tile64;
                     if(requested_tile64&&!tile64) {
                         static const bool declined=[] {
                             std::fprintf(stderr,"qpf2k moe tile64 declined: LDS epilogue organization active\n");return true;
@@ -3563,16 +3625,45 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                     if constexpr(Tune==80U||Tune==82U||Tune==88U) {
                         if(direct)direct_project.template operator()<true>(arrive,image);
                     }
+                    // FAST STRIX_QPF2K_MOE_H_FP16 on this (mi) DA16 gate/up (strix/moe_q51_prompt_plan.hpp h16_refusal): the
+                    // header-reuse DA16 entry storing FP16 h with a tile exponent; the image writer rescales it, the down is
+                    // unchanged. Until this dispatch only the K-quant envelope schedule (enqueue_prefill_kquant) read the lever,
+                    // so the Q5_1 down triplet (Qwen4) never engaged it. A one-time resource check keeps the incumbent's
+                    // residency (no private memory, <= 192 VGPRs) or declines.
+                    bool h16=false;
+                    if constexpr(Tune==80U||Tune==82U||Tune==88U) {
+                        qp::H16Schedule hs;
+                        hs.requested=prefill_h_fp16_requested();hs.baseline=::strix::qpf2k::baseline;hs.tune=Tune;
+                        hs.gsq=q20||qpf2k::gsq_model;hs.h32=false;hs.tiers=false;   // the tier organization returned above
+                        hs.tile64_gate=(tile64&1U)!=0U&&!q5k;hs.direct_b=direct_b_ran();
+                        hs.scale_reuse=!q5k&&prefill_scale_reuse_requested()&&Tune==strix::moe_core::KQuantScaleReuse::tune;
+                        hs.intermediate=request.shape.rows;hs.tile_outputs=F16Tile<80U>::Columns/2U;
+                        const char* why=qp::h16_refusal(hs);   // tune 88 (no H16 instantiation) is refused here
+                        if constexpr(Tune!=88U)
+                            if(!why&&!(q5k?prefill_h16_mi_resources<true,Tune>():prefill_h16_mi_resources<false,Tune>()))
+                                why="resource check (residency loss, private memory or more than 192 VGPRs)";
+                        h16=why==nullptr;
+                        if(hs.requested&&why)
+                            strix::profile::record_decline({"STRIX_QPF2K_MOE_H_FP16","1","FP32 h",strix::profile::DeclineOrigin::backend,{},
+                                std::string("phase=prefill qpf2k-moe-mi da16 gate/up: ")+why},std::cerr);
+                        if(h16) {
+                            static const bool h16_witness=[]{std::fprintf(stderr,"qpf2k-moe-mi da16 FP16 h active (FAST, tune=%u): gate/up stores "
+                                "FP16 h + tile exponent, image writer rescales\n",Tune);return true;}();(void)h16_witness;
+                        }
+                    }
                     if(direct_b_ran()) {} else
                     if((tile64&1U)&&!q5k) {
                         launch_tile64_project(gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image,batches,stream,
                             prefill_hdr_reuse(q20||qpf2k::gsq_model));
+                    } else if(h16) {
+                        detail::launch_f16x_da16_mg(q5k,Tune,project_grid,stream,gate,up,rows,request.shape.hidden,request.shape.rows,
+                            const_cast<uint4*>(a16),arrive,image,true);
                     } else if(prefill_hdr_reuse(q20||qpf2k::gsq_model)) {
                         static const bool hdr_witness=[]{std::fprintf(stderr,"qpf2k moe gate/up header reuse active\n");return true;}();(void)hdr_witness;
                         if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<true,Tune>),project_grid,dim3(Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
-                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),project_grid,dim3(Threads),0,stream,
-                            gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
+                        else launch_da16_q4k_hdr<Tune>(kr_tail,project_grid,a16,arrive,image,
+                            tile64!=0U||direct_b_requested()||prefill_small()!=0U||prefill_core2()!=0U);
                     } else
                     if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16<true,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
@@ -3617,8 +3708,27 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                         prefill_da16_mark(2U,stream);
                         return;
                     }
-                    if(prefill_down_lds_admitted(rows)) {
+                    if(orgs.down_lds) {
                         launch_prefill_down_tier<Tune>(down_weights,rows,request.shape.hidden,request.shape.rows,image,nullptr,batches,down_type==7U,false,stream);
+                        prefill_da16_mark(2U,stream);
+                        return;
+                    }
+                    if(plain_bf16) {
+                        // The packed BF16 slot image (moe_route_bf16_store_pair) the envelope's ordered merge reads.
+                        // The organizations kept off above for this writer (their BF16 stores need the certificate).
+                        if(prefill_tiers()!=0||prefill_down_lds()||(prefill_tile64()&2U))
+                            strix::profile::record_decline({"STRIX_QPF2K_MOE_TIERS/DOWN_LDS_EPI/TILE64","1","base DA16 down",
+                                strix::profile::DeclineOrigin::backend,{},"phase=prefill qpf2k-moe-mi da16 BF16 slots: the tier split, "
+                                "LDS epilogue and TILE64 down write BF16 slots only with the certificate"},std::cerr);
+                        if(down_type==7U)prefill_resources_at(reinterpret_cast<const void*>(STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16_bf16,true,Tune)),
+                            "down_q51_da16_bf16",Tune,Threads);
+                        else prefill_resources_at(reinterpret_cast<const void*>(STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16_bf16,false,Tune)),
+                            "down_q80_da16_bf16",Tune,Threads);
+                        if(down_type==7U)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16_bf16,true,Tune),down_grid,dim3(Threads),0,
+                            stream,down_weights,rows,request.shape.hidden,request.shape.rows,image);
+                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16_bf16,false,Tune),down_grid,dim3(Threads),0,
+                            stream,down_weights,rows,request.shape.hidden,request.shape.rows,image);
+                        hip_check(hipGetLastError(),"FP16 prefill WMMA down (DA16, plain BF16 slots)");
                         prefill_da16_mark(2U,stream);
                         return;
                     }
@@ -3630,6 +3740,9 @@ template<unsigned Tune> void prefill_f16_launch(const detail::PrefillTail& kr_ta
                     prefill_da16_mark(2U,stream);
                     return;
                 }
+                // Every schedule below stores FP32 slots: a plain BF16 slot image must have taken the DA16 branch above
+                // (enqueue_prefill admitted it on the same predicate), so reaching here is a logic error, not a fallback.
+                if(rows.route_bf16_plain)throw std::logic_error("MoE plain route BF16 reached a schedule without its BF16 slot writer");
                 // qpf2k/moe-mi SMALL (STRIX_QPF2K_MOE_SMALL=<rows>, hip_moe_prefill_small.inc): gate/up batches with <= rows assignments
                 // run the core2 depth-3 body, the others the base body, in one launch; the base down. Same bits.
                 if constexpr(Tune==80U||Tune==82U) if(const unsigned small=prefill_small();small!=0U&&
@@ -3748,9 +3861,18 @@ void detail::prefill_route_i8_admit(unsigned tune,unsigned down_type) {
 }
 // Gate / up DA16 with header reuse for the K-quant envelope (enqueue_prefill_kquant, part 2).
 void detail::launch_f16x_da16_mg(bool q5k,unsigned tune,dim3 project_grid,hipStream_t stream,const unsigned char* gate,
-    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image) {
+    const unsigned char* up,const PrefillRows& rows,unsigned hidden,unsigned outputs,uint4* a16,unsigned* arrive,uint4* image,
+    bool h16) {
     const auto launch=[&]<bool Q5K,unsigned Tune>() {
         constexpr unsigned Threads=F16Tile<Tune>::Threads;
+        if(h16) {
+            // FAST (STRIX_QPF2K_MOE_H_FP16): the same body storing FP16 h with a tile exponent; the image writer rescales.
+            prefill_resources<project_quantized_prefill_f16x_da16_mg<Q5K,Tune,F16TileX<Tune,0U>,true>,Threads>(
+                Q5K?"gate_up_q5k_da16_h16":"gate_up_q4k_da16_h16",Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,Tune,F16TileX<Tune,0U>,true>),
+                project_grid,dim3(Threads),0,stream,gate,up,rows,hidden,outputs,a16,arrive,image);
+            return;
+        }
         prefill_resources<project_quantized_prefill_f16x_da16_mg<Q5K,Tune>,Threads>(Q5K?"gate_up_q5k_da16":"gate_up_q4k_da16",Tune);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,Tune>),project_grid,dim3(Threads),0,stream,
             gate,up,rows,hidden,outputs,a16,arrive,image);
@@ -3758,6 +3880,34 @@ void detail::launch_f16x_da16_mg(bool q5k,unsigned tune,dim3 project_grid,hipStr
     if(tune==82U){if(q5k)launch.template operator()<true,82U>();else launch.template operator()<false,82U>();}
     else if(tune==80U){if(q5k)launch.template operator()<true,80U>();else launch.template operator()<false,80U>();}
     else throw std::logic_error("K-quant envelope DA16 gate/up: tune outside 80 / 82");
+}
+// The plain BF16 slot down against the FP32 DA16 down (the kernels prefill_f16_launch selects for the same tune).
+bool detail::route_bf16_plain_resources(unsigned tune,unsigned down_type) {
+    const auto check=[]<bool Q51,unsigned Tune>()->bool {
+        static const bool admitted=[]{
+            constexpr unsigned Threads=F16Tile<Tune>::Threads;
+            const auto base=STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16,Q51,Tune);
+            const auto bf16=STRIX_DA16_ISSUE_KERNEL(down_prefill_f16x_da16_bf16,Q51,Tune);
+            hipFuncAttributes a{},b{};int before=0,after=0;
+            hip_check(hipFuncGetAttributes(&a,reinterpret_cast<const void*>(base)),"MoE plain route BF16 base attributes");
+            hip_check(hipFuncGetAttributes(&b,reinterpret_cast<const void*>(bf16)),"MoE plain route BF16 attributes");
+            hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&before,base,static_cast<int>(Threads),0),"MoE plain route BF16 base occupancy");
+            hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&after,bf16,static_cast<int>(Threads),0),"MoE plain route BF16 occupancy");
+            const bool ok=::strix::moe_q4k_a8::q51_prompt::resources_admitted(b.numRegs,
+                static_cast<unsigned long long>(b.localSizeBytes),before,after);
+            std::fprintf(stderr,"intprefill-resource %s tune=%u threads=%u vgpr=%d lds=%zu local=%zu resident_blocks_per_mp=%d "
+                "(FP32 slots: vgpr=%d lds=%zu local=%zu resident_blocks_per_mp=%d) %s\n",Q51?"down_q51_da16_bf16":"down_q80_da16_bf16",
+                Tune,Threads,b.numRegs,b.sharedSizeBytes,b.localSizeBytes,after,a.numRegs,a.sharedSizeBytes,a.localSizeBytes,before,
+                ok?"ADMIT":"SKIP");
+            return ok;
+        }();
+        return admitted;
+    };
+    const auto by_down=[&]<unsigned Tune>(){return down_type==7U?check.template operator()<true,Tune>():check.template operator()<false,Tune>();};
+    if(tune==80U)return by_down.template operator()<80U>();
+    if(tune==82U)return by_down.template operator()<82U>();
+    if(tune==88U)return by_down.template operator()<88U>();
+    return false;
 }
 #endif
 #if STRIX_KR_PART(0)
@@ -3837,21 +3987,15 @@ __global__ void prefill_merge_check_kernel(PrefillRows v,unsigned* header,unsign
         // Some fused value was non-finite: run the merge kernel's chain itself (same dots, order, instruction), so the
         // header/status race outcome follows the serial merge.
         const float* raw=at(v.rawdots,row);const float* w=at(v.route_weights,row);
-        float dots[10];
-#pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<top_k)dots[slot]=raw[static_cast<std::uint64_t>(slot)*hidden+out];
-        current=0.0F;
-#pragma unroll
-        for(unsigned slot=0;slot<10U;++slot)if(slot<top_k) {
-            const float weight=w[slot];
-            asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
-        }
+        current=moe_core::ordered_slot_sum(raw,w,hidden,out,top_k);
         acc_row[out]=current;
     } else current=acc_row[out];
     if((__float_as_uint(current)&0x7fffffffU)>=0x7f7f8000U){atomicOr(status,8U);atomicOr(header,8U);}
 }
 } // namespace
 void enqueue_prefill_merge_check(const PrefillRows& rows,unsigned count,unsigned hidden,unsigned experts,unsigned top_k,hipStream_t stream) {
+    if (!top_k || top_k > moe::kMaxExpandedTopK || top_k > experts)
+        throw std::invalid_argument("MoE prefill merge exceeds the routed slot capacity");
     const unsigned* flag=fuse_counter_pool()+static_cast<std::size_t>(count)*(hidden/256U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_merge_check_kernel,dim3((hidden+255U)/256U,count),dim3(256),0,stream,rows,rows.csr.summary,hidden,experts,top_k,flag);
     hip_check(hipGetLastError(),"fused merge check");
@@ -3960,15 +4104,11 @@ void enqueue(const Request& request,std::span<const Bindings> rows,const q51_kno
 
 void set_prefill_direct_b(int on){direct_b_override()=on;}
 bool prefill_direct_b_ran(){return direct_b_ran();}
+void suppress_prefill_scale_reuse(bool suppress){prefill_scale_reuse_state().suppressed=suppress;}
+bool prefill_scale_reuse_ran(){return prefill_scale_reuse_state().ran;}
 const char* prefill_direct_b_reason(){return direct_b_reason();}
 #endif
 #if STRIX_KR_PART(4)
-namespace {
-struct ReuseDecodedScalesTile : F16TileX<82U,0U> {
-    static constexpr bool ReuseDecodedScales=true;
-};
-} // namespace
-
 void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outputs,const unsigned char* gate,
     const unsigned char* up,unsigned batches,unsigned tune,bool direct,hipStream_t stream,DirectBOperands direct_assets,
     unsigned* arrive,uint4* image,bool reuse_decoded_scales) {
@@ -4079,7 +4219,7 @@ __global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,co
         const auto* slot=raw+static_cast<std::uint64_t>(k)*hidden;
         float2 v;
         if constexpr(std::is_same_v<Dot,std::uint16_t>)
-            v=make_float2(strix::moe_route_bf16_load(slot,0U),strix::moe_route_bf16_load(slot,1U));
+            v=strix::moe_route_bf16_load_pair(slot,0U);
         else v=*reinterpret_cast<const float2*>(slot);
         a=fmaf(w[k],v.x,a);b=fmaf(w[k],v.y,b);
     }
@@ -4169,11 +4309,44 @@ static void kquant_prompt_tap(const KQuantPromptRows& p,const PrefillRows& v,uns
         q6p::iu4::tap_append(std::span<const std::uint32_t>(&down,1U),p.intermediate,h.data(),static_cast<std::uint32_t>(K));
     }
 }
+// The schedule of the Q5_1 down triplet's enqueue_prefill (form 3) for a pass of `count` rows, as prefill_f16_launch reads it.
+static ::strix::moe_q4k_a8::q51_prompt::Schedule kquant_prompt_q51_schedule(const KQuantPromptRows& p,unsigned count) {
+    Request rq;
+    rq.enabled=true;rq.input=InputKind::bf16;rq.gate_type=p.gate_type;rq.up_type=p.up_type;
+    rq.shape={p.hidden,p.intermediate,p.experts,p.top_k,count};
+    ::strix::moe_q4k_a8::q51_prompt::Schedule s;
+    s.tune=prefill_effective_tune(rq,count,p.down_type,3);
+    s.da16=prefill_da16();s.core2=prefill_core2();s.small=prefill_small();s.route_i8=false;   // the envelope never sets route I8
+    s.gsq=false;s.h32=false;s.down_type=p.down_type;s.hidden=p.hidden;s.intermediate=p.intermediate;
+    return s;
+}
+const char* kquant_prompt_q51_route_bf16_refusal(const KQuantPromptRows& p) noexcept {
+    const bool h32=!p.rot_lut&&moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
+    if(!p.compact_rawdots||p.rot_lut||h32||!prompt_q51_down_weights(p.gate_type,p.up_type,p.down_type))return nullptr;
+    if(p.w4a4)return "the W4A4 body owns the layer (FP32 slots)";
+    if(p.operand!=KQuantPromptOperand::F16Product)return "the Q5_1 down runs the FP16 product operand only";
+    if(p.rows<16U)return "fewer than 16 rows";
+    try {
+        // Every pass runs the same schedule except the tune's batch-major bit (82 / 80, both admitted): check the first
+        // pass and the smallest one a remainder can leave (16 rows).
+        const unsigned first=std::min(p.rows,moe_prompt_pass::reserved_rows(p.rows,kquant_prompt_pass_rows()));
+        for(const unsigned count:{first,16U}) {
+            const auto s=kquant_prompt_q51_schedule(p,count);
+            if(const char* why=::strix::moe_q4k_a8::q51_prompt::route_bf16_refusal(s))return why;
+            if(!detail::route_bf16_plain_resources(s.tune,p.down_type))
+                return "BF16 slot down resource check (residency loss, private memory or more than 192 VGPRs)";
+        }
+    } catch(...) {
+        return "the schedule or resource query failed";
+    }
+    return nullptr;
+}
 bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool h32=!p.rot_lut&&moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
     const Geometry g{p.hidden,p.intermediate,p.experts,p.top_k};
-    // Q4_K gate/up + Q5_1 down runs the f16x Q5_1 down body (enqueue_prefill form 3): FP16 products and FP32 slot dots
-    // only, and a W4A4 image only when it owns the down too (moe_q4k_a8_contract.hpp prompt_q51_down_weights).
+    // Q4_K gate/up + Q5_1 down runs the f16x Q5_1 down body (enqueue_prefill form 3): FP16 products, FP32 slot dots or
+    // the plain BF16 slot image where its DA16 schedule writes it (kquant_prompt_q51_route_bf16_refusal), and a W4A4
+    // image only when it owns the down too (moe_q4k_a8_contract.hpp prompt_q51_down_weights).
     const bool q51=!h32&&prompt_q51_down_weights(p.gate_type,p.up_type,p.down_type);
     if(p.rot_lut&&(p.w4a4||p.operand!=KQuantPromptOperand::F16Product||!p.rot_lut->gate.tiles||!p.rot_lut->up.tiles||
         !p.rot_lut->down.tiles||!p.rot_lut->gate.row_scale||!p.rot_lut->up.row_scale||!p.rot_lut->down.row_scale||
@@ -4181,7 +4354,8 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool weights=p.rot_lut ? kquant_f16_geometry_supported(g)&&!::strix::moe_rot_lut_prompt::refusal(
             {p.hidden,p.intermediate,p.experts,p.top_k},p.rot_lut->gate.bits,p.rot_lut->up.bits,p.rot_lut->down.bits) :
         h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k && kquant_f16_geometry_supported(g) :
-        q51 ? prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g)&&!p.compact_rawdots&&
+        q51 ? prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g)&&
+              (!p.compact_rawdots||kquant_prompt_q51_route_bf16_refusal(p)==nullptr)&&
               p.operand==KQuantPromptOperand::F16Product&&(!p.w4a4||p.w4a4->down_a4) :
         prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g);
     return weights&&!(h32&&p.compact_rawdots)&&p.intermediate%64U==0U&&
@@ -4195,7 +4369,7 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 static bool kquant_prompt_w4a4_ready(const KQuantPromptRows& p) noexcept {
     namespace i4=::strix::moe_core::grouped_iu4_g64;
     if(!p.w4a4)return true;
-    if(!i4::supported(p.hidden,p.intermediate)||p.top_k>10U||p.experts>512U)return false;
+    if(!i4::supported(p.hidden,p.intermediate)||p.top_k>max_top_k||p.experts>512U)return false;
     const unsigned chunk=std::min(p.rows,moe_prompt_pass::reserved_rows(p.rows,kquant_prompt_pass_rows())),assignments=chunk*p.top_k;
     const auto& w=w4a4_scratch();
     return w.base&&std::max(i4::workspace(chunk,assignments,w4a4_max_tiles(assignments,p.experts,i4::tile_rows(1)),p.hidden,
@@ -4233,6 +4407,14 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
     // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
     const unsigned pass=kquant_prompt_pass_rows();
     const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
+    // A Q5_1 down layer of this geometry whose schedule cannot write the plain BF16 slot image runs FP32 slots (the
+    // launcher clears compact_rawdots on kquant_prompt_q51_route_bf16_refusal): reserve the FP32 image for it then.
+    if(compact_bf16&&prompt_q51_down_geometry({hidden,intermediate,experts,top_k})) {
+        KQuantPromptRows probe;
+        probe.rows=rows;probe.hidden=hidden;probe.intermediate=intermediate;probe.experts=experts;probe.top_k=top_k;
+        probe.gate_type=probe.up_type=12U;probe.down_type=7U;probe.compact_rawdots=true;
+        if(kquant_prompt_q51_route_bf16_refusal(probe))compact_bf16=false;
+    }
     const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16,
         compact_activation&&!q6p::iu4::tap_active());
     auto& s=kquant_prompt_scratch();
@@ -4342,6 +4524,8 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         v.down_deltas={reinterpret_cast<float*>(at(l.down_deltas)),K*I/32U*4U};
         v.down_sums={reinterpret_cast<int*>(at(l.down_sums)),K*I/32U*4U};
         v.route_bf16=p.compact_rawdots;
+        // Q5_1 down triplet: the mi DA16 down writes the image without the certificate (kquant_prompt_supported admitted it).
+        v.route_bf16_plain=v.route_bf16&&!rot_lut&&!h32&&prompt_q51_down_weights(p.gate_type,p.up_type,p.down_type);
         v.rawdots={reinterpret_cast<float*>(at(l.rawdots)),strix::moe_route_row_bytes(p.hidden,p.top_k,v.route_bf16)};
         const auto lay=q51_known_rows::scratch_layout(n,p.experts,p.top_k,true);
         const auto csr=[&](std::uint64_t off){return reinterpret_cast<unsigned*>(at(l.csr+off));};
@@ -4352,8 +4536,10 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         try {
             const int form=compact_activation?kquant_bf16_activation_form:bf16h?kquant_bf16_activation_da16_form:
                 code_operand?kquant_bf16_code_form:3;
-            if(rot_lut)detail::enqueue_prefill_rot_lut(rq,v,n,p.hidden,*p.rot_lut,stream);
-            else enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,form,{},tap?nullptr:p.w4a4);
+            // The clear rows are never read on these passes (moe_prompt_pass::prologue_clear_words): no zero fill.
+            const unsigned clear_words=moe_prompt_pass::prologue_clear_words(p.hidden,p.down_type,rot_lut);
+            if(rot_lut)detail::enqueue_prefill_rot_lut(rq,v,n,clear_words,*p.rot_lut,stream);
+            else enqueue_prefill(rq,v,n,clear_words,p.gate,p.up,p.down_type,p.down,stream,form,{},tap?nullptr:p.w4a4);
         }
         catch(...) { prefill_tap_plain()=false; throw; }
         prefill_tap_plain()=false;

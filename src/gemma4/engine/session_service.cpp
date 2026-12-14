@@ -7,6 +7,8 @@
 #endif
 #include "strix/env_flags.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/model_sampling.hpp"
+#include "strix/serve/model_service.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/request_fields.hpp"
@@ -18,19 +20,21 @@
 
 namespace strix::gemma4::engine {
 namespace {
-struct Prepared final : strix::serve::ServicePreparation {
+struct Prepared {
     ServePreparation value;
     bool explicit_route = false;
-#ifdef STRIX_G4_COHORT_SERVICE
     bool cohort = false;
+#ifdef STRIX_G4_COHORT_SERVICE
     std::string prompt_u32;
 #endif
+    void inspect(const SessionAssets& assets,std::ostream& out) const {
+        const auto slots=cohort ? value.deployment_slots : serve_slots(value.deployment_slots,*assets.backend,bool(assets.drafts));
+        auto config=effective_config(*assets.backend,value.options.request,bool(assets.drafts),slots);
+        config.set("serve_route",cohort ? "cohort" : assets.backend->uses_packed_serve() ? "packed" : "coordinator");
+        out<<config.dump()<<'\n';
+    }
 };
-const Prepared& prepared(const strix::serve::ServiceSelection& s) {
-    const auto p=std::dynamic_pointer_cast<const Prepared>(s.preparation);
-    if(!p)throw std::invalid_argument("Gemma4 service has not passed validation");
-    return *p;
-}
+constexpr strix::serve::ModelServiceBinding<Prepared> binding{"Gemma4", {}};
 class Service final : public strix::serve::SessionService {
     SessionAssets assets_;
     ServePreparation settings_;
@@ -59,6 +63,7 @@ public:
 struct CohortChat final : strix::serve::GenerationContext {
     DraftMode mode = DraftMode::automatic;
     std::vector<std::uint32_t> stops;
+    bool starts_in_reasoning = false;
 };
 struct CohortParts {
     std::unique_ptr<Gemma4Cohort> backend;
@@ -91,15 +96,28 @@ class CohortService final : public strix::serve::SessionService {
         if(!t)throw std::invalid_argument("Gemma4 cohort route requires its request context");
         return t;
     }
-    static strix::serve::CohortSessionHooks hooks() {
+    static strix::serve::CohortSessionHooks hooks(const Backend& backend) {
         strix::serve::CohortSessionHooks h;
-        h.prepare=[](const strix::serve::GenerationJob& job,strix::serve::CohortRequest& request) {
-            request.traits=cohort_traits(job.prompt,job.max_tokens,job.sampling.temperature>0,chat(job)->mode);
+        h.validate=[](const strix::serve::GenerationJob& job) {
+            const auto context=chat(job);
+            if(job.prompt.size()<2U || job.stop_tokens!=context->stops)
+                throw std::invalid_argument("Gemma4 cohort prompt or stops differ from admission");
         };
+        h.prepare=[](const strix::serve::GenerationJob& job,strix::serve::CohortRequest& request) {
+            // The one-row transform owner selects after reading the logits. Never
+            // prime or publish a draft context from the untransformed winner.
+            const bool transformed=job.constraint && job.constraint->transform.active();
+            request.traits=cohort_traits(job.prompt,job.max_tokens,job.sampling.temperature>0,
+                                         transformed ? DraftMode::off : chat(job)->mode);
+        };
+        const auto identity=backend.identity();
+        if (const auto* form=identity.find("decode_attention")) {
+            h.annotate=[value=form->dump()](const strix::serve::GenerationJob&,const strix::serve::CohortResult&,
+                                            strix::serve::GenerationStats& stats) {
+                stats.engine_extra.emplace_back("decode_attention",value);
+            };
+        }
         return h;
-    }
-    std::vector<std::uint32_t> default_stops() const {
-        return {adapter_.tokenizer().find("<eos>"),adapter_.tokenizer().find("<turn|>")};
     }
     strix::serve::ApiConfig api_config() {
         using namespace strix::serve;
@@ -111,17 +129,19 @@ class CohortService final : public strix::serve::SessionService {
         c.model_id=model_;c.default_thinking=false;
         c.chat_extension_fields={"dflash","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
-        c.maximum_temperature=100.0;c.float_sampling_parameters=true;
-        c.default_temperature=defaults.sampling.temperature;c.default_top_p=defaults.sampling.top_p;
-        c.default_top_k=defaults.sampling.top_k;c.default_min_p=defaults.sampling.min_p;c.default_seed=defaults.sampling.seed;
+        configure_serial_sampling(c,defaults.sampling.policy(),defaults.sampling.explicit_temperature);
+        c.minimum_prompt_tokens=2;
+        c.strict_request_json=true;
         c.request_timings=true;c.strict_context_limit=true;c.chat_id_prefix="chatcmpl-g4-";
         c.tool_call_marker="<|tool_call>";
-        c.stop_tokens=default_stops();
+        c.stop_tokens=adapter_.stop_ids();
         const auto cohort_extra=c.capabilities_extra;
         c.capabilities_extra=[cohort_extra,this](Json& out) {
             if(cohort_extra)cohort_extra(out);
             out.set("identity",*effective_config(*assets_.backend,settings_.options.request,bool(assets_.drafts)).find("decode_identity"));
             out.set("serve_route",Json("cohort"));
+            const auto identity=assets_.backend->identity();
+            if(const auto* form=identity.find("decode_attention")) out.set("decode_attention",*form);
             out.set("draft_window_max",std::uint64_t(parts_.config.max_draft));
             out.set("draft_multi_lane",parts_.config.lane_speculation.batch_verify);
             out.set("pass_rows",std::uint64_t(Gemma4CohortDecoder::kPassRows));
@@ -151,34 +171,29 @@ class CohortService final : public strix::serve::SessionService {
             const auto request=parse_chat_request(family,settings_.options.request.dflash,settings_.options.request);
             const auto prepared=adapter_.prepare(request.input);
             auto t=std::make_shared<CohortChat>();t->mode=request.generation.dflash;t->stops=prepared.stop_ids;
+            t->starts_in_reasoning=prepared.starts_in_reasoning;
             ApiChatPrompt out;out.tokens=prepared.ids;out.thinking=prepared.starts_in_reasoning;
             out.tools=request.input.tools;out.context=t;return out;
         };
         c.prepare_job=[this](const HttpRequest&,const Json& body,GenerationJob& job) {
             auto t=std::dynamic_pointer_cast<CohortChat>(job.family_context);
             if(!t) {
-                t=std::make_shared<CohortChat>();t->mode=settings_.options.request.dflash;t->stops=default_stops();
+                t=std::make_shared<CohortChat>();t->mode=settings_.options.request.dflash;t->stops=adapter_.stop_ids();
                 if(const auto* d=body.find("dflash"))t->mode=d->as_string()=="off"?DraftMode::off:
                     d->as_string()=="on"?DraftMode::on:DraftMode::automatic;
             }
+            if(t->mode==DraftMode::on && (!parts_.config.max_draft || !dflash::enabled_from_environment()))
+                throw RequestFieldError("dflash","DFlash on requires a drafter. Set dflash to off or auto.");
             job.stop_tokens=t->stops;job.family_context=t;
-        };
-        c.output_parser=[](const std::string& text,bool thinking,const Json&) {
-            try {
-                gemma4::serve::OutputParser parser(thinking);
-                (void)parser.push(text);(void)parser.finish();
-                return gemma4::serve::shared_output(parser.output());
-            } catch(const std::exception&) {
-                AssistantOutput raw;raw.content=text;return raw;
-            }
+            job.output=adapter_.incremental_output(t->starts_in_reasoning);
         };
         return c;
     }
 public:
     CohortService(const ServePreparation& p,SessionAssets assets)
         :assets_(std::move(assets)),settings_(p),adapter_(assets_.tokenizer),
-         parts_(cohort_parts(*assets_.backend,assets_.drafts,cohort_serve_slots(p.deployment_slots),p.options.request.draft_k)),
-         cohort_(queue_,*parts_.backend,parts_.config,hooks()),
+         parts_(cohort_parts(*assets_.backend,assets_.drafts,p.deployment_slots,p.options.request.draft_k)),
+         cohort_(queue_,*parts_.backend,parts_.config,hooks(*assets_.backend)),
          api_(api_config(),strix::serve::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)),queue_,
               parts_.backend->max_positions(),parts_.backend->supports_final_logits()) {
         // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
@@ -199,10 +214,9 @@ void install_session_service(strix::serve::ServiceFactories& factories) { instal
 void install_session_service(strix::serve::ServiceFactories& factories,SessionAssetLoader loader) {
     if(!loader)loader=[](const Options& options){auto assets=std::make_shared<Runtime>(options);
         return SessionAssets{assets,assets->backend.get(),assets->tokenizer,assets->drafts};};
-    strix::serve::ServiceFactory f;
-    f.validate=[](const strix::serve::ServiceSelection& s) {
+    auto f = binding.factory([](const strix::serve::ServiceSelection& s, Prepared& p) {
         (void)validate_model_description(s.description);
-        auto p=std::make_shared<Prepared>();std::vector<std::string> args{"strix-serve"};
+        std::vector<std::string> args{"strix-serve"};
         for (std::size_t i = 0; i < s.arguments.size(); ++i) {
             const auto& arg = s.arguments[i];
 #ifdef STRIX_G4_COHORT_SERVICE
@@ -210,12 +224,12 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
                 if (++i == s.arguments.size() || s.arguments[i].empty())
                     throw std::invalid_argument(arg + " needs a value");
                 const auto& val = s.arguments[i];
-                if (arg == "--prompt-u32") p->prompt_u32 = val;
+                if (arg == "--prompt-u32") p.prompt_u32 = val;
                 else {
                     if (val != "cohort" && val != "coordinator")
                         throw std::invalid_argument("--serve-route needs coordinator or cohort");
-                    p->explicit_route = true;
-                    p->cohort = val == "cohort";
+                    p.explicit_route = true;
+                    p.cohort = val == "cohort";
                 }
                 continue;
             }
@@ -224,59 +238,42 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
         }
         std::vector<char*> argv;
         for(auto& arg:args)argv.push_back(arg.data());
-        p->value=prepare_serve(int(argv.size()),argv.data());
+        if (!p.explicit_route) p.cohort=strix::env_flag_default_off("STRIX_G4_SERVE_COHORT");
+        p.value=prepare_serve(int(argv.size()),argv.data(),p.cohort);
 #ifdef STRIX_G4_COHORT_SERVICE
-        if (p->value.options.help)
-            p->value.output += "strix-serve: --serve-route coordinator|cohort (default coordinator)\n"
+        if (p.value.options.help)
+            p.value.output += "strix-serve: --serve-route coordinator|cohort (default coordinator)\n"
                 "  cohort accepts --dflash on|auto with fixed decode attention, or --dflash off for plain completions\n"
                 "  --prompt-u32 FILE runs one greedy request with --serve-route cohort --dflash off\n";
-        if (p->cohort && !p->value.options.help && p->value.options.decode_bands) {
-            // The cohort pass binds every lane with one fixed decode attention; the per-request band rows (TURBO on the
-            // device backend) are a coordinator-route resolution. Decline them here and keep the startup value, so
-            // --serve-route cohort --profile turbo starts instead of refusing.
-            auto& v = p->value;
-            v.options.decode_bands = {};
-            const std::string per_request = "; global decode mirror resolved per request";
-            if (const auto at = v.options.kv.note.find(per_request); at != std::string::npos)
-                v.options.kv.note.erase(at, per_request.size());
-            std::erase_if(v.notices, [](const std::string& line) { return line.rfind("g4-dattn-f2: resolved per request", 0) == 0; });
-            std::string line = "cohort declines decode_bands; using fixed decode attention";
-            std::cerr << line << '\n';
-            v.notices.push_back(std::move(line));
-        }
-        if (!p->prompt_u32.empty() && (!p->cohort || p->value.options.request.dflash != DraftMode::off))
+        if (!p.prompt_u32.empty() && (!p.cohort || p.value.options.request.dflash != DraftMode::off))
             throw std::invalid_argument("--prompt-u32 requires --serve-route cohort --dflash off");
 #endif
-        if(!p->value.options.help && !p->value.exit_code && !p->value.options.inspect && p->value.options.tokenizer.empty())
+        if(!p.value.options.help && !p.value.exit_code && !p.value.options.inspect && p.value.options.tokenizer.empty())
             throw std::invalid_argument("serve requires --tokenizer");
-        s.preparation=std::move(p);
-    };
+    });
     f.early_exit=[loader](const strix::serve::ServiceSelection& s,std::ostream& out)->std::optional<int> {
-        const auto& p=prepared(s).value;
+        const auto& p=binding.prepared(s).value;
         if(p.exit_code){out<<p.output;return p.exit_code;}
-        if(p.options.inspect){auto assets=loader(p.options);out<<effective_config(*assets.backend,p.options.request,bool(assets.drafts),serve_slots(p.deployment_slots, *assets.backend, bool(assets.drafts))).dump()<<'\n';return 0;}
+        if(p.options.inspect){binding.prepared(s).inspect(loader(p.options),out);return 0;}
         return std::nullopt;
     };
     f.inspect=[loader](const strix::serve::ServiceSelection& s,std::ostream& out) {
-        const auto& p = prepared(s).value;
+        const auto& p = binding.prepared(s).value;
         auto options=p.options;options.inspect=true;
-        auto assets=loader(options);out<<effective_config(*assets.backend,options.request,bool(assets.drafts),serve_slots(p.deployment_slots, *assets.backend, bool(assets.drafts))).dump()<<'\n';
+        binding.prepared(s).inspect(loader(options),out);
     };
     f.create=[loader](const strix::serve::ServiceSelection& s) -> std::unique_ptr<strix::serve::SessionService> {
-        const auto& family = prepared(s);
+        const auto& family = binding.prepared(s);
         const auto& p = family.value;
         auto assets=loader(p.options);
         if(!assets.owner || !assets.backend || !assets.tokenizer)throw std::invalid_argument("incomplete Gemma4 service assets");
-#ifdef STRIX_G4_COHORT_SERVICE
         if (family.cohort) {
+#ifdef STRIX_G4_COHORT_SERVICE
             if (!family.prompt_u32.empty())
                 return make_cohort_service(p, std::move(assets), family.prompt_u32);
+#endif
             return std::make_unique<CohortService>(p, std::move(assets));
         }
-#endif
-        if (!family.explicit_route && !(assets.backend->uses_packed_serve() && assets.drafts) &&
-            strix::env_flag_default_off("STRIX_G4_SERVE_COHORT"))
-            return std::make_unique<CohortService>(p, std::move(assets));
         return std::make_unique<Service>(p,std::move(assets));};
     factories.install("gemma4",std::move(f));
 }

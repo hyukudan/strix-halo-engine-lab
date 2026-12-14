@@ -546,6 +546,29 @@ constexpr double kEagerStepMaxS = 10.0;
 
 using strix::h3::io::write_png;
 
+// Both clip entry points retain the planar rollback. Device finalization can
+// produce the writer's exact RGB24 bytes without a projected or FP32 host copy.
+struct DecodedFrames {
+    std::vector<float> planar;
+    std::vector<std::uint8_t> rgb;
+
+    void fast(vae::fast::GpuDecoder& decoder, const vae::H16& z, int t, int h, int w, double* seconds) {
+        if (decoder.device_finalize()) rgb = decoder.decode_rgb(z, t, h, w, seconds);
+        else planar = decoder.decode(z, t, h, w, seconds);
+    }
+    std::size_t count(std::size_t plane) const {
+        const auto n = rgb.empty() ? planar.size() : rgb.size();
+        if (!plane || !n || n % (3 * plane)) throw std::runtime_error("decoder frame count");
+        return n / (3 * plane);
+    }
+    const std::vector<std::uint8_t>& bytes(std::size_t plane) {
+        if (!rgb.empty()) return rgb;
+        count(plane);
+        rgb = vae::rgb24(planar, plane);
+        return rgb;
+    }
+};
+
 // Preview: frames 0, F/3, 2F/3, F-1 as full-size PNGs plus one strip of them box-downscaled to <= 448 px wide each.
 void write_previews(const std::filesystem::path& dir, const std::vector<std::uint8_t>& rgb, std::size_t F, int w, int h) {
     if (F == 0) return;
@@ -1282,13 +1305,13 @@ int run_decode_only(const Args& a) {
     for (std::size_t i = 0; i < nv; ++i) z[i] = vae::f2h(lv[i]);
     const double t0 = now_s();
     double vdec_s = 0, adec_ms = 0;
-    std::vector<float> frames;
+    DecodedFrames decoded;
     if (a.fast_vae) {
         vae::fast::GpuDecoder vd(a.fast_vae_weights);
-        frames = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
+        decoded.fast(vd, z, tm.latent_t, lh, lw, &vdec_s);
     } else {
         vae::GpuDecoder vd(a.vae_video);
-        frames = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
+        decoded.planar = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
     }
     const double vtot = now_s() - t0;
     std::vector<float> wave;
@@ -1297,10 +1320,9 @@ int run_decode_only(const Args& a) {
         wave = ad.decode(la, tm.audio_t, &adec_ms);
     }
     const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
-    const std::size_t F = frames.size() / (3 * plane);
-    if (F * 3 * plane != frames.size() || F == 0) throw std::runtime_error("decode-only: decoder frame count");
-    if (a.dump_velocity && a.fast_vae) report_frames(frames, plane, 0);
-    auto rgb = vae::rgb24(frames, plane);
+    const std::size_t F = decoded.count(plane);
+    if (a.dump_velocity && a.fast_vae && decoded.rgb.empty()) report_frames(decoded.planar, plane, 0);
+    const auto& rgb = decoded.bytes(plane);
     write_bin(od / "frames_rgb24.raw", rgb.data(), rgb.size());
     write_wav(od / "audio.wav", wave, 2, 32000);
     write_previews(od, rgb, F, a.width, a.height);
@@ -1382,6 +1404,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             if (a.fast_vae) id << "accel=" << vae::fast::kIdentity << " weights=" << content_id(a.fast_vae_weights) << "\n";
             if (a.dump_velocity) id << "dump_velocity=1 (every step's model output in velocity/)\n";
             id << "tokenizer=" << content_id(a.tok) << "\nte_pack_manifest=" << content_id(a.te_pack + "/te-pack.json")
+               << "\nte_identity=" << te::TextEncoder::requested_identity()
                << "\nvae_audio=" << content_id(a.vae_audio) << "\n" << assets;
             std::error_code ec;
             const bool have_id = std::filesystem::exists(od / "run_identity.txt", ec);
@@ -1815,8 +1838,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
         // finishes all canvases in canonical order: the same bits as one node)
         t0 = now_s();
         const double t_vae0 = t0;
-        std::vector<float> frames;
-        std::vector<std::uint8_t> rgb;
+        DecodedFrames decoded;
         double vdec_s = 0, vload_s = 0, vgather_s = 0;
         std::vector<float> wave;
         double adec_ms = 0, aload_s = 0;
@@ -1847,7 +1869,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 link->bcast(tail.data(), tail.size() * 2U, true);
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
-                rgb = temporal_decode(*link, *pre.fast, own, vae::fast::local_latents(own, z), a.dump_velocity, vdec_s, vgather_s);
+                decoded.rgb = temporal_decode(*link, *pre.fast, own, vae::fast::local_latents(own, z), a.dump_velocity, vdec_s, vgather_s);
             } else if (ctx.world2() && !a.fast_vae) {
                 Link* link = peer_link();
                 // calls split at n/2 + shift (shift = calls moved to rank 0; rank 0 also runs the audio VAE); rank 1
@@ -1909,7 +1931,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 rx.join();
                 if (rx_err) std::rethrow_exception(rx_err);
                 const double tj = now_s();
-                frames = fa.take();
+                decoded.planar = fa.take();
                 vgather_s = now_s() - ta0 - ta;
                 vdec_s = now_s() - t0 - vload_s - ta;
                 std::printf("[vae] two nodes: %d calls, rank 0 [%d, %d) %.1f s (+ audio %.2f s), rank 1 [%d, %d): %zu pieces %.1f MB, last "
@@ -1922,17 +1944,17 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 if (a.fast_shard) std::printf("[vae] FAST24 one temporal block, decoding locally\n");
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
-                frames = pre.fast->decode(z, tm.latent_t, lh, lw, &vdec_s);
+                decoded.fast(*pre.fast, z, tm.latent_t, lh, lw, &vdec_s);
                 std::printf("[vae] fast 24L decoder (%s, FAST-class)\n", vae::fast::kIdentity);
             } else {
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
-                frames = pre.full->decode(z, tm.latent_t, lh, lw, &vdec_s);
+                decoded.planar = pre.full->decode(z, tm.latent_t, lh, lw, &vdec_s);
             }
         }
         const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
-        const std::size_t F = (rgb.empty() ? frames.size() : rgb.size()) / (3 * plane);
-        if (a.dump_velocity && a.fast_vae && rgb.empty()) report_frames(frames, plane, 0);
+        const std::size_t F = decoded.count(plane);
+        if (a.dump_velocity && a.fast_vae && decoded.rgb.empty()) report_frames(decoded.planar, plane, 0);
         std::printf("[vae] video: load %.1f s, decode %.1f s -> %zu frames %dx%d\n", vload_s, vdec_s, F, a.width, a.height);
         if (vload_bg >= 0) std::printf("[vae] video decoder loaded during sampling in %.1f s (load above = the wait for it)\n", vload_bg);
         std::fflush(stdout);
@@ -1943,7 +1965,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
 
         // ---- 4. dump: uint8 RGB as the reference's video save ((x * 255).clamp(0, 255).byte(): truncation)
         t0 = now_s();
-        if (rgb.empty()) rgb = vae::rgb24(frames, plane);
+        const auto& rgb = decoded.bytes(plane);
         write_bin(std::filesystem::path(a.out) / "frames_rgb24.raw", rgb.data(), rgb.size());
         write_wav(std::filesystem::path(a.out) / "audio.wav", wave, 2, 32000);
         write_previews(od, rgb, F, a.width, a.height);

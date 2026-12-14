@@ -56,6 +56,7 @@ namespace {
 
 namespace ernie = strix::ernie;
 namespace dev = strix::ernie::device;
+using strix::exec::Phase;
 namespace rt = strix::core::row_transforms;
 
 constexpr unsigned kHidden = 4096U;
@@ -169,7 +170,7 @@ int attn_case(const std::string& dir, unsigned layer, unsigned rows) {
     const auto run_chunks = [&](const float* in, float* out, unsigned step) {
         for (unsigned first = 0; first < rows; first += step) {
             const unsigned n = std::min(step, rows - first);
-            if (!ok(att->rows(in + std::size_t{first} * kHidden, n, first, out + std::size_t{first} * kHidden, stream), "chunk rows"))
+            if (!ok(att->rows(in + std::size_t{first} * kHidden, n, first, Phase::prefill, out + std::size_t{first} * kHidden, stream), "chunk rows"))
                 return false;
         }
         return ok(hipStreamSynchronize(stream), "sync");
@@ -365,7 +366,7 @@ int attn_case(const std::string& dir, unsigned layer, unsigned rows) {
     }
     att->reset();
     for (unsigned r = 0; r < rows; ++r)
-        if (!ok(att->rows(d_x.p + std::size_t{r} * kHidden, 1, r, d_rows.p + std::size_t{r} * kHidden, stream), "row") ||
+        if (!ok(att->rows(d_x.p + std::size_t{r} * kHidden, 1, r, Phase::prefill, d_rows.p + std::size_t{r} * kHidden, stream), "row") ||
             !ok(hipStreamSynchronize(stream), "sync"))
             return 2;
     if (rows > dev::AttentionLayer::kMaxRows) {  // groups straddling the chunks
@@ -375,9 +376,9 @@ int attn_case(const std::string& dir, unsigned layer, unsigned rows) {
     // Rejections.
     att->reset();
     const Dev<float> d_tmp(kHidden);
-    const bool reject = att->rows(d_x.p, 1, 5, d_tmp.p, stream) == hipErrorInvalidValue &&
-                        att->rows(d_x.p, dev::AttentionLayer::kMaxRows + 1U, 0, d_tmp.p, stream) == hipErrorNotSupported &&
-                        att->rows(d_x.p, 1, 0, d_tmp.p, stream) == hipSuccess;
+    const bool reject = att->rows(d_x.p, 1, 5, Phase::prefill, d_tmp.p, stream) == hipErrorInvalidValue &&
+                        att->rows(d_x.p, dev::AttentionLayer::kMaxRows + 1U, 0, Phase::prefill, d_tmp.p, stream) == hipErrorNotSupported &&
+                        att->rows(d_x.p, 1, 0, Phase::prefill, d_tmp.p, stream) == hipSuccess;
     (void)hipStreamSynchronize(stream);
 
     const auto batch = d_batch.get(host.size()), rowwise = d_rows.get(host.size());
@@ -780,37 +781,42 @@ int idx_case(const std::string& dir, unsigned layer, unsigned total, unsigned te
     att->enable_debug();
     const Dev<float> d_x(x), d_out(std::size_t{128U} * kHidden);
     hipStream_t stream = nullptr;
-    (void)hipStreamCreate(&stream);
+    if (!ok(hipStreamCreate(&stream), "index witness stream")) return 2;
     std::size_t bad_total = 0;
     for (int pass = 0; pass < 2; ++pass) {
         const bool prefill = pass == 0;
         att->reset();
-        att->set_index_prefill(prefill);
-        const bool run_layer = full && prefill;
+        const auto phase = prefill ? Phase::prefill : Phase::verify;
         const unsigned lead = total - test;
+        // A launch straddling the boundary leaves only the sparse tail in
+        // the index and projection snapshots. The output covers both pieces.
+        const unsigned first_sparse = std::max(lead, kDense);
+        const unsigned sparse_rows = total - first_sparse;
         for (unsigned first = 0; first < lead; first += 128U) {
             const unsigned n = std::min(128U, lead - first);
             const float* in = d_x.p + std::size_t{first} * kHidden;
-            if (!ok(run_layer ? att->rows(in, n, first, d_out.p, stream) : att->index_fill(in, n, first, stream), "fill")) return 2;
+            const auto status = full ? att->rows(in, n, first, Phase::prefill, d_out.p, stream)
+                                     : att->index_fill(in, n, first, stream);
+            if (!ok(status, "fill")) return 2;
         }
-        if (!ok(att->rows(d_x.p + std::size_t{lead} * kHidden, test, lead, d_out.p, stream), "test rows") ||
+        if (!ok(att->rows(d_x.p + std::size_t{lead} * kHidden, test, lead, phase, d_out.p, stream), "test rows") ||
             !ok(hipStreamSynchronize(stream), "sync"))
             return 2;
         // Index keys: every stored row.
         std::vector<float> keys(std::size_t{total} * 128U);
-        (void)hipMemcpy(keys.data(), att->debug_index_keys(), keys.size() * sizeof(float), hipMemcpyDeviceToHost);
+        if (!ok(hipMemcpy(keys.data(), att->debug_index_keys(), keys.size() * sizeof(float), hipMemcpyDeviceToHost), "index witness copy")) return 2;
         std::size_t key_bad = 0;
         for (unsigned q = 0; q < total; ++q)
             key_bad += compare(std::span<const float>(keys).subspan(std::size_t{q} * 128U, 128U), host_keys[q]).bitwise;
         std::vector<std::uint32_t> ids(std::size_t{128U} * dev::idx::kListMax), counts(128U);
-        (void)hipMemcpy(ids.data(), att->debug_index_ids(), ids.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost);
-        (void)hipMemcpy(counts.data(), att->debug_index_counts(), counts.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost);
-        std::vector<float> qlora(std::size_t{test} * 1024U);
-        (void)hipMemcpy(qlora.data(), att->snapshot("in:q_up"), qlora.size() * sizeof(float), hipMemcpyDeviceToHost);
+        if (!ok(hipMemcpy(ids.data(), att->debug_index_ids(), ids.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "index witness copy")) return 2;
+        if (!ok(hipMemcpy(counts.data(), att->debug_index_counts(), counts.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "index witness copy")) return 2;
+        std::vector<float> qlora(std::size_t{sparse_rows} * 1024U);
+        if (!ok(hipMemcpy(qlora.data(), att->snapshot("in:q_up"), qlora.size() * sizeof(float), hipMemcpyDeviceToHost), "index witness copy")) return 2;
         std::size_t list_bad = 0, list_total = 0;
-        std::vector<std::vector<std::uint32_t>> lists(test);
-        for (unsigned t = 0; t < test; ++t) {
-            const unsigned p = lead + t;
+        std::vector<std::vector<std::uint32_t>> lists(sparse_rows);
+        for (unsigned t = 0; t < sparse_rows; ++t) {
+            const unsigned p = first_sparse + t;
             const auto cur = std::span<const std::uint8_t>(entries).subspan(std::size_t{p} * packed, packed);
             lists[t] = ac::select_indexed_rows_reference(
                 hw, roles, lshape, rope_at(p), std::span<const float>(x).subspan(std::size_t{p} * kHidden, kHidden),
@@ -822,20 +828,20 @@ int idx_case(const std::string& dir, unsigned layer, unsigned total, unsigned te
             list_total += lists[t].size();
         }
         std::printf("IDX pass=%s total=%u test_rows=%u key_rows=%u key_bitwise_mismatch=%zu list_rows_mismatch=%zu list_entries=%zu\n",
-                    prefill ? "prefill" : "decode", total, test, total, key_bad, list_bad, list_total);
+                    prefill ? "prefill" : "decode", total, sparse_rows, total, key_bad, list_bad, list_total);
         std::size_t attend_bad = 0;
-        if (run_layer) {
+        if (full) {
             constexpr unsigned dim = 768U, live = 576U, out_w = 512U;
             const float scale = 1.0F / std::sqrt(256.0F);
             std::vector<std::uint16_t> cb(std::size_t{total} * live);
-            (void)hipMemcpy(cb.data(), att->debug_cache(), cb.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+            if (!ok(hipMemcpy(cb.data(), att->debug_cache(), cb.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost), "index witness copy")) return 2;
             std::vector<float> cf(cb.size());
             for (std::size_t i = 0; i < cb.size(); ++i) cf[i] = strix::weight::scalar_float::u2f(std::uint32_t{cb[i]} << 16U);
-            std::vector<float> qa(std::size_t{test} * 64U * dim), cx(qa.size());
-            (void)hipMemcpy(qa.data(), att->snapshot("q_attn"), qa.size() * sizeof(float), hipMemcpyDeviceToHost);
-            (void)hipMemcpy(cx.data(), att->snapshot("ctx"), cx.size() * sizeof(float), hipMemcpyDeviceToHost);
+            std::vector<float> qa(std::size_t{sparse_rows} * 64U * dim), cx(qa.size());
+            if (!ok(hipMemcpy(qa.data(), att->snapshot("q_attn"), qa.size() * sizeof(float), hipMemcpyDeviceToHost), "index witness copy")) return 2;
+            if (!ok(hipMemcpy(cx.data(), att->snapshot("ctx"), cx.size() * sizeof(float), hipMemcpyDeviceToHost), "index witness copy")) return 2;
             std::size_t cols = 0;
-            for (unsigned t = 0; t < test; ++t)
+            for (unsigned t = 0; t < sparse_rows; ++t)
                 for (unsigned h = 0; h < 64U; ++h) {
                     const std::size_t at = (std::size_t{t} * 64U + h) * dim;
                     const auto qh = std::span<const float>(qa).subspan(at, live);
@@ -853,7 +859,26 @@ int idx_case(const std::string& dir, unsigned layer, unsigned total, unsigned te
             std::printf("IDX attend_selected live_columns=%zu bitwise_mismatch=%zu\n", cols, attend_bad);
         }
         bad_total += key_bad + list_bad + attend_bad;
+        if (full && !prefill) {
+            // Discard the whole verify and replay the same inputs as serial
+            // decode. Compare every output bit, including any dense head.
+            std::vector<float> batched(std::size_t{test} * kHidden), serial(batched.size());
+            const auto bytes = batched.size() * sizeof(float);
+            if (!ok(hipMemcpy(batched.data(), d_out.p, bytes, hipMemcpyDeviceToHost), "verify output")) return 2;
+            att->rewind(lead);
+            for (unsigned r = 0; r < test; ++r) {
+                const auto p = lead + r;
+                if (!ok(att->rows(d_x.p + std::size_t{p} * kHidden, 1U, p, Phase::decode,
+                                   d_out.p + std::size_t{r} * kHidden, stream), "serial decode")) return 2;
+            }
+            if (!ok(hipStreamSynchronize(stream), "serial sync") ||
+                !ok(hipMemcpy(serial.data(), d_out.p, bytes, hipMemcpyDeviceToHost), "serial output")) return 2;
+            const auto mismatch = compare(batched, serial).bitwise;
+            std::printf("IDX verify_vs_serial_decode rows=%u bitwise_mismatch=%zu\n", test, mismatch);
+            bad_total += mismatch;
+        }
     }
+    if (!ok(hipStreamDestroy(stream), "index witness stream destroy")) return 2;
     std::printf("IDX RESULT idx_bitwise_total=%zu %s\n", bad_total, bad_total == 0 ? "PASS" : "FAIL");
     return bad_total == 0 ? 0 : 1;
 }

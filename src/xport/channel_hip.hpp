@@ -36,6 +36,11 @@ struct ChannelOptions {
     std::uint64_t plan = Traits::kPlan;  // "GLMX"
     std::size_t capacity = 0;            // largest payload in bytes
     unsigned depth = 4;                  // TX / RX slots
+    // Zero-copy slots (Transport::register_direct) when the transport offers them: one spare physical slot, so the GPU
+    // refills a TX slot only after the next RX flag, which proves the peer received that slot's message (the peer
+    // posts message s + 1 only after it has received s). Off by default: owners that index slots by `depth` themselves
+    // (GLM seqpar) keep exactly the old layout.
+    bool zero_copy = false;
     hipStream_t stream = nullptr;
     Publish publish = Publish::kernel;   // default for send()
     bool crc = Traits::kCrc;
@@ -224,7 +229,9 @@ public:
         return !options_.replicated_state_check && wait_budget_ != 0 &&
                options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
     }
-    [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % options_.depth); }
+    [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % slots_); }
+    // Physical TX / RX slots: depth, plus one spare with zero-copy slots (ChannelOptions::zero_copy).
+    [[nodiscard]] unsigned slot_count() const noexcept { return slots_; }
     template <class Work>
     void record_replay(Replay& replay, std::size_t messages, Work&& work) {
         begin_replay(replay, messages);
@@ -248,6 +255,9 @@ public:
     void submit_replay(const Replay& replay, std::uint64_t step);
     [[noreturn]] void fail_replay();
     [[nodiscard]] std::uint64_t sent() const noexcept { return next_ + (recording_ ? recording_->jobs.size() : 0U); }
+    // The caller enqueued the last consumer of RX `sequence` on the channel stream (caller thread): every later send's
+    // TX publication follows it on the device, so the peer may then write sequence + depth zero-copy.
+    void note_released(std::uint64_t sequence) noexcept { if (sequence > released_) released_ = sequence; }
     [[nodiscard]] const Options& options() const noexcept { return options_; }
     [[nodiscard]] std::string name() const;
 
@@ -262,6 +272,10 @@ private:
         RowFold fold = RowFold::none;
         std::size_t head = 0;  // split-producer frame: bytes moved on the head flag before the tail (0 = one frame)
         std::size_t fold_elems = 0;  // values of the folded message (FP32 words of the fold slot)
+        // Zero-copy grant (Transport::exchange_direct): RX sequences up to `released` had their consumers retired on
+        // the channel stream before this job's TX publication. Recorded (replayed) jobs never go zero-copy.
+        std::uint64_t released = 0;
+        bool recorded = false;
     };
     struct RxTrace { std::uint64_t sequence, kind, bytes, tx_seen_ns, wire_done_ns, rx_published_ns; };
     class CrcWorker;
@@ -310,6 +324,10 @@ private:
     unsigned* counter_dev_ = nullptr;
     std::uint64_t* gate_dev_ = nullptr;
     std::uint64_t next_ = 0;       // sequences 1.. ; next_ = last sequence handed out by send()
+    std::uint64_t released_ = 0;   // note_released(): highest RX sequence retired on the channel stream (caller side)
+    int direct_id_ = -1;           // Transport::register_direct of the TX/RX slots; -1 = ordinary exchanges
+    bool direct_slots_ = false;    // the slots come from host_pin::allocate_io (a zero-copy transport)
+    unsigned slots_ = 0;           // physical slots: options_.depth, + 1 with direct_slots_ (set in init)
     std::uint64_t received_ = 0;   // last sequence whose recv() was enqueued
     std::uint64_t tx_taken_ = 0;   // last sequence whose tx() was handed out
     std::uint64_t jobs_posted_ = 0;  // caller side job counter (sends + seals)

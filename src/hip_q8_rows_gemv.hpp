@@ -49,6 +49,7 @@
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_grouped_rows.hpp"
 #include "strix/core/q8_lane_policy.hpp"
 #include "strix/projection_role_policy.hpp"
 #include "strix/prompt_tail_plan.hpp"
@@ -2341,6 +2342,32 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             if (!stepped) start(project_rows_kernel<Site, Outs, false>, groups_for(Outs, kWaves), kThreads, 0U, site);
         }
     }
+}
+
+// Row groups in one launch (grouped-rows sites: Site::grouped_rows, the site addresses row r of group blockIdx.y
+// itself; plan and admission in strix/core/q8_grouped_rows.hpp). Each group is the window launch() would project
+// with the BF16 VOPD wide kernel for a site of Site::rows rows: the same kernel body, block shape and per-row chains
+// and trees, so every stored value has the bits of the per-group launches; only the launch count changes. Declines
+// (returns false, nothing launched) wherever launch() would pick another form, so the caller keeps its walk.
+template <class Site> constexpr bool grouped_vopd_site() {
+    if constexpr (requires { Site::grouped_rows; })
+        return Site::grouped_rows && Site::rows > 8U && Site::rows % 16U == 0U && sizeof(typename Site::Input) == 2U &&
+            fused_fma_of<Site>() && !paired_store_of<Site>() && !head_input_of<Site>() && !short_k_q8_of<Site>();
+    else return false;
+}
+template <class Site>
+    requires(grouped_vopd_site<Site>())
+bool launch_grouped_rows(const Site& site, std::uint32_t groups, bool a8, hipStream_t stream) {
+    // bound_count() is a std::uint64_t: only "any bound" matters, so no narrowing (-Wshorten-64-to-32).
+    std::uint64_t bound = 0U;
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+    bound = hip_rot_lut::bound_count();
+#endif
+    if (!::strix::core::q8_grouped_rows::admits(a8, lane_admits(site), wide_kernel(), wide_stage(), bound != 0U ? 1U : 0U, groups))
+        return false;
+    constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3((site.outputs + 3U) / 4U * (Site::rows / 16U), groups), dim3(128U), 0U, stream, site);
+    return true;
 }
 
 // Prefer the alternate weight view for narrow decode. Other schedules and

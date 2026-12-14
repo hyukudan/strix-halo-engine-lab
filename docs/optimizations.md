@@ -1255,6 +1255,8 @@ On the K-quant grouped prefill envelope, the opt-in `STRIX_PREFILL_MOE_BF16_CODE
 
 On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. The generated gfx1151 code shows why: the code-scale down issues 48 BF16 WMMA per wave and 64-column K step where the incumbent FP16 product down issues 32 (the affine-bias products of the code-scale form), decodes its weight codes with more scalar work per step, and gathers the packed rows again in every column tile instead of staging them from the DA16 image; the bytes it saves are 2 of the 4 written once per SwiGLU value. Value `2` selects `moe-kquant-bf16-activation-da16-v2` instead: the same packed BF16 SwiGLU rows and the slot maximum of the stored values, converted by the last gate/up tile of each batch into the incumbent's DA16 FP16 image (one 16-byte load per image word instead of two), with the incumbent FP16 product down unchanged. It differs from the incumbent by one BF16 rounding of the SwiGLU value, halves the bytes written and read back for it, and adds no WMMA, LDS or register use (the gate/up epilogue gains the BF16 rounding, outside its K loop); the plan and its host checks are `include/strix/moe_kquant_activation_plan.hpp` and `tests/moe_kquant_activation_plan_tests.cpp`. A call whose passes cannot all take the DA16 schedule (`STRIX_QPF2K_MOE_DA16=0`, no reserved image, an H32 or W4A4 layer, the calibration tap) runs the incumbent envelope and records one `strix-decline/v1 lever=moe_kquant_bf16_activation requested=2 effective=0` line. Value `2` has no device timing or gate receipt yet and also defaults off. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
 
+The compact BF16 slot dots of the same envelope (`STRIX_PREFILL_MOE_KQUANT_BF16=1` / `STRIX_QWEN_PROMPT_MOE_WMMA_BF16=1`, identity `moe-kquant-bf16-v1`, pending) are a separate lever from the BF16 activation above: the 3.7% / 4.1% figures belong to the activation candidate. Their writers (f16x K-quant down, GSQ and rot-lut FP16 downs) store one packed BF16 pair per lane after an `l ^ 1` lane exchange (`strix::moe_route_bf16_store_pair`): one 64-byte row segment per store instruction instead of two 16-bit stores per lane, and the ordered merges read each column pair with one 32-bit load (`moe_route_bf16_load_pair`). The slot image bits are unchanged (`tests/moe_route_bf16_pair_tests.cpp`); the FP32 default is untouched. Device timing is pending. On a Q4_K gate/up + Q5_1 down file (Qwen4) the envelope runs the qpf2k/moe-mi DA16 schedule, whose down had no writer for this image, so the resolver used to clear the request there (receipt `moe_wmma_rawdots=declined-no-wmma`) and the fused combine / inject kept `FP32 slots`. The mi DA16 down now stores the same packed pairs without the certificate sidecar (`down_prefill_f16x_da16_bf16`, receipt `moe_wmma_rawdots=bf16-q51-da16-unqualified`, witness `qpf2k-moe-mi da16 BF16 slots active`), admitted by `strix/moe_q51_prompt_plan.hpp` (tunes 80 / 82 / 88, DA16 on, no core2 / SMALL / route I8) plus a one-time resource check against the FP32 down; a call outside that schedule keeps FP32 slots with a decline row (`tests/moe_q51_prompt_plan_tests.cpp`).
+
 - **Preconditions:** Production Q4_K/Q5_K gate/up, supported down type and fast FP16 prefill tunes 80/82; DA16 uses the admitted gate/up output image.
 - **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicit ROUTE is rejected until separately qualified; explicit `STRIX_QPF2K_MOE_DA16=1` runs the GSQ form on the GSQ FP16 prefill (the last gate/up tile writes the same FP16 halves the down would convert, the down stages them as a copy: same bytes; diagnostic tunes 256/512/1024 keep the base down).
 - **Fallback notice:** Defaulted GSQ decline has no separate warning. Explicit GSQ ROUTE throws STRIX_QPF2K_MOE_ROUTE is not qualified with the GSQ prefill profile. GSQ DA16 without a reserved image prints `qpf2k MoE GSQ FP16 prefill: DA16 image not reserved for this shape: base down` once.
@@ -1446,8 +1448,8 @@ Use two logits per wave with fused greedy partials.
 
 Combine eligible verification/row dispatch work.
 
-- **Preconditions:** Admitted single-session tiled decoder, or the single-session MTP route (the documented MTP command: the group 3-4 --mtp* options, the window kernel organization and known-prefix window options, and no other route, low-level or --mtp* option, golden dump, metadata-only diagnostic, sampling, explicit n-gram mode, session or state import, recording, final-state validation or diagnostic control; qualified target and checkpoint), supported fused steps; HTTP, cohort and serving-prefix routes are excluded from injection.
-- **Automatic selection:** Unspecified value becomes 1 after decoder admission or on the single-session MTP route (the startup notice then reports `Qwen MTP route: STRIX_DISPATCH_FUSE=1 (automatic; ...)`); explicit values win.
+- **Preconditions:** Admitted single-session tiled decoder, or the single-session MTP route (the documented MTP command: the group 3-4 --mtp* options, the window kernel organization and known-prefix window options, and no other route, low-level or --mtp* option, golden dump, metadata-only diagnostic, sampling, explicit n-gram mode, session or state import, recording, final-state validation or diagnostic control; qualified target and checkpoint), supported fused steps. The admitted resident server (HTTP and serving-prefix owners, outside the YaRN rotary route) takes it with its prefill organisation, together with `STRIX_LM_HEAD_ROWS_LEAN=2` and `STRIX_LM_HEAD_COHORT_LEAN=1`; a policy (JSON-constrained, penalized or logprobs) request keeps its MTP window under the folds the fuse selects (inject + norm, commit + combine). The explicit `STRIX_WINDOW_COMBINE_INJECT=1` fold still sends a policy request to its fallback.
+- **Automatic selection:** Unspecified value becomes 1 after decoder admission, on the single-session MTP route (the startup notice then reports `Qwen MTP route: STRIX_DISPATCH_FUSE=1 (automatic; ...)`) or with the admitted serving organisation (`STRIX_SERVE_PREFILL_ORG=0` declines the whole organisation); explicit values win.
 - **Fallback notice:** Unsupported operator shapes retain the prior launcher without a general decline notice. Declined routes do not receive this wrapper default.
 - **Exactness evidence:** Qualified profile-pair token IDs and terminal FP32 logits digests match; hold T, capacity and arithmetic fixed for operator comparisons.
 - **Off switch:** STRIX_DISPATCH_FUSE=0
@@ -3666,8 +3668,9 @@ of at least 6551 tokens into the legacy automatic controller. Other prose stays 
 neural probes. The server's default prior is `probe-v1`: the same structural cells, and prose also
 gets a context on a route whose rounds are chosen from observed acceptance (the shared lane
 speculation regime, the default where the pair can draft); elsewhere it equals `structural-v1`.
-Prompts above one prefill chunk keep a context (the prefill streams each chunk's taps;
-`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit). `STRIX_MM_DSPARK_PRIOR=structural-v1`
+With one slot, prompts above one prefill chunk default to interleaved prefill without a drafter
+context. `STRIX_MM_SERVE_DSPARK_LONG=1` allows chunk-serial tap streaming, the multi-slot
+default outside baseline mode. `0` sets the one-chunk limit. `STRIX_MM_DSPARK_PRIOR=structural-v1`
 restores the frozen prior. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
 restores conservative plain admission. Thresholds and route reasons are documented in the
 qualification contract. Serve node qualification under the pre-registered not-slower rule
@@ -4545,6 +4548,11 @@ the tile-ordered kernel); rows the device plan rejects get only their shared-exp
 operations in the same order, so the operand rows and every downstream output are bitwise equal (test:
 `strix-hip-glm5-pf-exact-moe-tests`, device-plan arm). OFF: `STRIX_GLM_PF_IN_TOKEN=0` restores the tile-ordered
 kernel; baseline sets `0`. The switch accepts only `0` or `1`.
+The same switch covers the `fast_i4` routed layers (`glm_pf_iu4.inc`, `launch_i4_input`): their pre-pass writes the
+routed rows as the gate/up A4 image (`I4TokenQuantSchedule`, the tile-ordered kernel's quantiser and rows) and the
+shared rows as FP16. Before, those layers always took the tile-ordered kernel (rocprofv3, 32.5K FAST_I4 TP2:
+`I4ReferenceSchedule` 1,570 ms over 136 calls, 11.5 ms per 4096-row call, versus the FP16 token-ordered form at
+3.8 ms per call on the EXL3 layers). Row-set equality, drop rule and destination kind: `strix-glm-pf-input-rows-host-tests`.
 - **Measured gain (TP2, GLM-5.3-Flash EXL3 4.05 bpw, one binary, unprofiled):** FAST identity 8K warm prefill ABAB,
   4 pairs in both orders: 10.55 -> 10.21 s (pair deltas -0.32, -0.31, -0.20 s and one -1.46 s outlier pair; median
   -0.31 s). Exact identity 8K: 13.195 -> 12.868 s with identical full logits files on both ranks. FAST 32K:
@@ -6363,8 +6371,9 @@ unchanged: every written byte is equal, and the logits are identical at 8K and 3
 
 Three parts make the route faster than the image:
 
-- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 64 rows per block; 32 and 16 selectable, 0 selects
-  the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
+- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 128 rows per block on rank 256 (Qwen4; EXACT,
+  32K -17 ms 1x / -65 ms 2x, same logits and state hash) and 64 on rank 320, under the baseline,
+  `STRIX_QPF2K_DEFAULTS=0` and GSQ; `=64` is the rollback; 32 and 16 selectable, 0 selects the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
   once instead of once per column block.
 - **No unread FP32 low tail** (`STRIX_QPF2K_HC_LOW32`, default 0). The out16 output reads the FP16 low image only, so
   the projection no longer writes the 1,280-byte FP32 low values of each row (1.02 GB per 8192-row block over 97 HC

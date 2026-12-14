@@ -31,6 +31,9 @@ inline constexpr unsigned kIdxHeads = 32, kIdxDim = 128, kMaxRows = 8, kChunk = 
 // Rows of one device call (consecutive positions; the prefill's windows). kMaxRows stays the decode window (it fixes
 // the ring capacity kWindow + kMaxRows); a call of more rows needs a ring of capacity >= kWindow + rows.
 inline constexpr unsigned kLegacyMaxCallRows = 64, kMaxCallRows = 256;
+// Rows of one flash call (ds41-attn-bf16flash-v1, hip enqueue_attention_flash_prefill): a work-group reads only its own
+// row, so a call may cover a run of a chunk's windows (strix/ds41_flash_runs.hpp); bound by the combine's grid.y.
+inline constexpr unsigned kFlashMaxCallRows = 65535;
 inline constexpr unsigned kTopK = 512, kCandBlocks = 2048, kCandBlockSize = 8;
 inline constexpr unsigned kWindowEntryBytes = 528;  // 512 E4M3 codes + 16 E8M0 scales (one per 32)
 inline constexpr unsigned kKvEntryBytes = 288;      // 256 bytes of E2M1 pairs + 32 E4M3 scales (one per 16)

@@ -1,7 +1,9 @@
 // Executes the production Lead loop with due-time arrivals and a control-channel sink.
 #include "minimax/serve/minimax_lead.hpp"
+#include "minimax/serve/minimax_dspark_policy.hpp"
 #include <bit>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -24,12 +26,14 @@ struct FakeEngine {
     std::vector<ms::Control> controls;
     std::array<std::byte, 512> last_wire{};
     bool session_peer = false, prefix_peer = false, conversation_peer = false, cohort_peer = false;
+    bool legacy_peer = false;
     std::uint64_t peer_alignment = 0;  // zero echoes; nonzero simulates a different peer configuration
     unsigned syncs = 0;
     unsigned quiesces = 0;
     bool taps = false;
     double parent_speed = 1;  // cold estimate may exceed actual service, as on native warm runs
-    unsigned slots() const { return 8; }
+    unsigned slot_count = 8;
+    unsigned slots() const { return slot_count; }
     unsigned capacity() const { return 16384; }
     unsigned nested_rows() const { return 512; }
     std::uint64_t reuse_alignment = 4096;
@@ -41,7 +45,10 @@ struct FakeEngine {
     unsigned prefill_layer() const { return active.layer; }
     std::uint64_t prefill_unit_rows() const { return active.rows; }
     std::uint64_t prefill_rows_left() const { return active.rows; }
-    void abort(const char* why) { throw std::runtime_error(why); }
+    void abort(const char* why) {
+        if (auto failure = std::current_exception()) std::rethrow_exception(failure);
+        throw std::runtime_error(why);
+    }
     void set_taps(bool value) { if (prefill_open()) throw std::runtime_error("open-task taps"); taps = value; }
     unsigned rank() const { return 0; }
     unsigned peer(unsigned value) const { return value; }
@@ -67,6 +74,7 @@ struct FakeEngine {
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloConversationVote) | (conversation_peer ? ms::kHelloConversationVote : 0U);
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloCohortVote) | (cohort_peer ? ms::kHelloCohortVote : 0U);
         if (c.command == 0 && peer_alignment != 0) c.dpos[0] = peer_alignment;
+        if (c.command == 0 && legacy_peer) c.dpos[1] = 0;
         std::memset(in, 0, bytes);
         std::memcpy(in, &c, sizeof(c));
     }
@@ -98,9 +106,28 @@ struct FakeEngine {
         if (active.open || !parked.open || parked.id != id) throw std::runtime_error("resume identity");
         active = parked; parked = {};
     }
-    ml::Drafts draft(unsigned, unsigned, std::uint64_t) { return {}; }
+    unsigned sampled_id = 0, sampled_published = 0;
+    bool greedy_append = false;
+    ml::Drafts draft(unsigned, unsigned, std::uint64_t) {
+        ml::Drafts d;
+        d.tokens.fill(sampled_id);
+        return d;
+    }
+    void sample_outputs(std::size_t n, unsigned mask, std::span<const sv::PairSamplingRow>,
+                        std::span<unsigned> out) {
+        for (std::size_t i = 0; i < n; ++i)
+            if ((mask >> i) & 1U) out[i] = sampled_id;
+    }
+    bool commit_taps(std::span<const mm::Row> rows, unsigned append, std::span<const strix::session::SlotRows> lanes,
+                     std::span<const unsigned> keep) {
+        sv::for_each_kept_slot("lead fixture", lanes, keep, [&](auto slot, auto offset, auto n) {
+            if (((append >> slot) & 1U) && rows[offset].token == sampled_id) sampled_published += n;
+        });
+        return true;
+    }
     unsigned pattern = 0;  // 1: the next token depends on the position: period 9, one deviation every 27 positions
-    std::vector<unsigned> step(std::span<const mm::Row> rows, unsigned) {
+    std::vector<unsigned> step(std::span<const mm::Row> rows, unsigned append) {
+        if (sampled_id && rows.size() > 1U && append) greedy_append = true;
         FakeClock::advance(50);
         std::vector<unsigned> out;
         for (const auto& r : rows)
@@ -195,7 +222,7 @@ bool whole(const Result& r, std::uint64_t task) {
     }
     return found;
 }
-int main() {
+int main() try {
     unsigned failures = 0;
     const auto check = [&](bool ok, const char* name) {
         std::cout << (ok ? "PASS " : "FAIL ") << name << '\n'; failures += ok ? 0U : 1U;
@@ -235,6 +262,17 @@ int main() {
               "paired idle heartbeats retire direct receives");
     }
     {
+        FakeEngine old;
+        old.legacy_peer = true;
+        old.cohort_peer = true;
+        for (const bool sample : {false, true}) {
+            bool refused = false, agreed = false;
+            try {
+                (void)ms::session_hello(old, false, false, nullptr, 1, false, nullptr,
+                                        sample ? &agreed : nullptr, !sample, &agreed);
+            } catch (const std::exception&) { refused = true; }
+            check(refused, "mixed collective sequences fail before the first state or sample exchange");
+        }
         // Frozen version-3 hello encoding of public main (control version 3), including zero padding.
         std::array<unsigned char, 512> legacy{};
         legacy[0] = 0x4d; legacy[1] = 0x4d; legacy[2] = 0x53; legacy[3] = 0x43;
@@ -788,6 +826,65 @@ int main() {
         check(count(r, ms::Command::cancel) > 0 && s.tickets.at(2)->stats().cached_tokens == 0,
               "cancelled cold prefill cannot publish reusable rows");
     }
+    // Appended last: the replay suite maps frozen archive inputs by trace index (replay_tests.cpp).
+    for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
+        Scenario s(ms::Sched::interleave);
+        s.engine.slot_count = 1;
+        s.engine.dd = &s.engine;
+        s.shared.policy.dspark_mode = ml::ds::Mode::automatic;
+        s.shared.policy.dspark_prior = ml::ds::Prior::probe_v1;
+        s.shared.policy.inflight = 1;
+        s.shared.policy.context_rows = ms::serve_long_prompt_contexts(setting, false, s.engine.slots()) ? s.engine.capacity() : 0U;
+        s.submit(0, 1, 7791, 8);
+        const auto result = s.run(60000);
+        const auto prefill = std::ranges::find_if(result.controls, [](const auto& c) {
+            return c.command == static_cast<unsigned>(ms::Command::prefill);
+        });
+        const bool streaming = setting && *setting == '1';
+        check(prefill != result.controls.end() && prefill->plen == 7791U && (prefill->pflags & 1U) == unsigned(streaming),
+              "one-slot lead only attaches the serial tap sink to long prompts on opt-in");
+    }
+    // Appended after the one-slot long-prompt cases: sampled serial and drafted (replay indices 67/68).
+    {
+        const auto sampled_run = [&](bool drafting) {
+            Scenario scenario(ms::Sched::off);
+            scenario.shared.sampling = true;
+            scenario.shared.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            scenario.shared.policy.lookup = false;
+            scenario.engine.sampled_id = 107U;  // the target's greedy step returns 100
+            if (drafting) {
+                scenario.engine.dd = &scenario.engine;
+                scenario.engine.taps = true;
+                scenario.shared.policy.dspark_mode = ml::ds::Mode::on;
+                scenario.shared.policy.inflight = 1U;
+            }
+            scenario.events.push_back({0, [&] {
+                sv::GenerationJob job;
+                job.prompt.resize(10U, 1U);
+                job.max_tokens = 20U;
+                job.sampling.temperature = 0.8F;
+                job.sampling.seeded = true;
+                job.sampling.seed = 1207U;
+                job.sampling.top_k = 4U;
+                job.sampling.top_p = 0.9F;
+                job.sampling.min_p = 0.05F;
+                scenario.tickets[1] = scenario.queue.submit(std::move(job));
+            }});
+            (void)scenario.run();
+            bool done = false;
+            auto tokens = scenario.tickets.at(1)->wait(std::chrono::milliseconds(0), done);
+            check(!scenario.engine.greedy_append && (!drafting || scenario.engine.sampled_published > 1U),
+                  "private sampled drafts publish the final keep before slot retirement");
+            return tokens;
+        };
+        const auto serial = sampled_run(false);
+        const auto speculative = sampled_run(true);
+        check(serial == std::vector<unsigned>(20U, 107U) && speculative == serial,
+              "private sampled drafts accept non-argmax IDs and match the serial stream");
+    }
     std::cout << "production Lead traces: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
+} catch (const std::exception& e) {
+    std::cerr << "MiniMax Lead failure: " << e.what() << '\n';
+    return 1;
 }

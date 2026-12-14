@@ -5,6 +5,21 @@
 
 using namespace strix::gemma4;
 namespace {
+void gate_order_tests() {
+    // The second coefficient is visible in an ordinary FP32 dot and zero in
+    // g4-a8-v1. Fusion must never change which of those inputs either side sees.
+    float x[32]{1.0F,1.0F/512.0F};
+    std::int8_t codes[32]{};
+    const auto scale=a8::quantize_group(x,codes);
+    CHECK(codes[0]==127 && scale.delta*codes[1]==0.0F && x[1]!=0.0F);
+    for(auto gate:{WeightFormat::q4_k,WeightFormat::q6_k,WeightFormat::q8_0,WeightFormat::f32,WeightFormat::bf16})
+        for(auto up:{WeightFormat::q4_k,WeightFormat::q6_k,WeightFormat::q8_0,WeightFormat::f32,WeightFormat::bf16}) {
+            CHECK(a8::gate_fusion_compatible(false,gate,up));
+            if(gate!=up && (a8::quantized(gate) || a8::quantized(up)))
+                CHECK(!a8::gate_fusion_compatible(true,gate,up));
+            else CHECK(a8::gate_fusion_compatible(true,gate,up));
+        }
+}
 void quantization_tests() {
     std::int8_t codes[32];
     float x[32] = {};
@@ -153,6 +168,7 @@ void graph_tests() {
 } // namespace
 int main() {
     try {
+        gate_order_tests();
         quantization_tests();
         decode_tests();
         order_tests();

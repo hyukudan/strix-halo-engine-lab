@@ -1,13 +1,14 @@
 #include "../src/qwen35/cuda/cohort_backend.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/qwen35/serve_policy.hpp"
+#include "strix/serve/cli_options.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/run.hpp"
 
 #include <atomic>
-#include <charconv>
 #include <csignal>
 #include <iostream>
 #include <string_view>
@@ -20,44 +21,19 @@ std::atomic<bool> stopping{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 void stop(int) { stopping.store(true, std::memory_order_relaxed); }
 
-struct Options {
-    std::string model;
-    sv::HttpServerConfig http;
+struct Options : sv::PackedServeOptions {
     q::EngineOptions engine;
-    std::uint32_t slots = 8;
-    bool draft = true, mixed = true, trace = false;
 };
-
-std::uint32_t number(std::string_view text, std::string_view flag) {
-    std::uint32_t result = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), result);
-    if (ec != std::errc{} || end != text.data() + text.size())
-        throw std::invalid_argument(std::string(flag) + " expects an unsigned integer");
-    return result;
-}
 
 Options parse(int argc, char** argv) {
     Options o;
     o.engine.turbo_weights = q::TurboWeights::automatic;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
-        const auto next = [&]() -> std::string_view {
-            if (++i == argc) throw std::invalid_argument(std::string(flag) + " needs a value");
-            return argv[i];
-        };
-        if (flag == "--model") o.model = next();
-        else if (flag == "--slots") o.slots = number(next(), flag);
-        else if (flag == "--context") o.engine.max_positions = number(next(), flag);
-        else if (flag == "--bind") o.http.bind_address = next();
-        else if (flag == "--port") {
-            const auto port = number(next(), flag);
-            if (port > 65535U) throw std::invalid_argument("--port exceeds 65535");
-            o.http.port = static_cast<std::uint16_t>(port);
-        } else if (flag == "--no-draft") o.draft = false;
-        else if (flag == "--no-mtp") o.engine.load_mtp = false;
+        const auto next = strix::cli::value_after(argc, argv, i);
+        if (o.read(flag, next, o.engine.max_positions)) continue;
+        if (flag == "--no-mtp") o.engine.load_mtp = false;
         else if (flag == "--no-graphs") o.engine.use_graphs = false;
-        else if (flag == "--separate-prefill") o.mixed = false;
-        else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
     const auto slot_limit = q::cuda_cohort_slot_limit();
@@ -86,12 +62,7 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
 
 sv::CohortSessionHooks session_hooks(std::uint32_t vocab, bool trace) {
     sv::CohortSessionHooks hooks;
-    hooks.validate = [vocab](const sv::GenerationJob& job) {
-        if (job.copy_rows || job.window_rows)
-            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-        if (job.prompt.size() < 2U || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-            throw std::invalid_argument("invalid dense prompt token IDs");
-    };
+    hooks.validate = [vocab](const sv::GenerationJob& job) { q::cuda_packed.validate(job, vocab); };
     if (trace) hooks.annotate = [](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats& stats) {
         auto ids = sv::Json::array();
         for (auto id : result.ids) ids.push(std::uint64_t(id));
@@ -124,9 +95,8 @@ private:
         session_.configure_api(config);
         config.model_id = "qwen3.8-27b";
         config.engine_description = "CUDA dense packed CohortDecoder";
-        config.default_temperature = 0.0;
+        q::cuda_packed.bind(config, *tokenizer_);
         config.request_timings = true;
-        config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
                                      draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
                                      row_limit = backend_.rows_per_forward(), engine_options = engine_->options(),

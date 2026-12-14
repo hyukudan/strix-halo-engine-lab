@@ -69,6 +69,50 @@ private:
     }
 };
 
+void model_catalog(const fs::path& data) {
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const auto catalog = strix::model::bindings();
+    const auto routes = strix::model::launch_routes();
+    require(catalog.size() == entries.size(), "one binding per registry description");
+    for (const auto& entry : entries) {
+        const auto bound = [&](const auto& row) { return row.describes(entry); };
+        require(std::ranges::count_if(catalog, bound) == 1, "model binding and registry disagree");
+        const auto& binding = *std::ranges::find_if(catalog, bound);
+        auto wrong = entry;
+        wrong.family += "_other";
+        require(!binding.describes(wrong), "description ID alone cannot admit a different family");
+        if (entry.family == "qwen35" || entry.id == "inkling2_small")
+            require(binding.engine_key.empty(), "no implicit dense or inspection-only service");
+        if (entry.id == "inkling2_mini")
+            require(binding.engine_key == entry.family, "Mini keeps the family installer key");  // factories.install("inkling2")
+    }
+    for (const auto& route : routes) {
+        const bool serving = route.function == "serve";
+        const auto accepts = [&](const auto& entry) { return route.matches(entry, serving, route.backend); };
+        const auto entry = std::ranges::find_if(entries, accepts);
+        require(entry != entries.end(), "launcher source absent from registry");
+        auto missing_app = *entry;
+        missing_app.apps.clear();
+        require(!accepts(missing_app) && !route.matches(*entry, !serving, {}) &&
+                !route.matches(*entry, serving, "absent"), "launcher requires source, function and backend");
+        require(std::ranges::any_of(matrix.rows, [&](const auto& row) {
+            return row.family == route.family && row.backend == route.backend && row.function == route.function;
+        }), "launcher has no matching support contract");
+    }
+    // Sharing a source or changing a known ID's family cannot confer admission.
+    for (auto entry : entries) {
+        if (entry.id != "inkling2_small") continue;
+        for (const auto& route : routes) {
+            entry.apps = {std::string(route.source)};
+            require(!route.matches(entry, false, {}), "inspection-only shape inherited a Mini route");
+            entry.id = "qwen3_8_27b";
+            require(!route.matches(entry, false, {}), "known ID changed family");
+            entry.id = "inkling2_small";
+        }
+    }
+}
+
 void parsing() {
     require(parse({"--version"}).verb == Verb::version, "version alias");
     require(parse({"version"}).verb == Verb::version, "version command");
@@ -125,6 +169,9 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     require(planned.find("kind")->as_string() == "plan" && !planned.find("measurement")->as_bool() &&
             planned.find("status")->as_string() == "refused" && planned.find("device_budgets")->size() == 1,
             "plan reports budgets and preserves unknown admission");
+    const auto& ceiling = planned.find("device_budgets")->as_array().front();
+    require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
+            ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
     require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
     require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
 
@@ -681,6 +728,41 @@ void deployment(const fs::path& fixture, const Probes& probes, const ExecutableE
     const auto native = strix::deploy::resolve_native_route(spec, observations, *provider);
     require(!native.refused && parse_json(native.route_json).find("route_id")->as_string() ==
         result.find("route")->find("route_id")->as_string(), "CLI route equals provider resolution with the same budgets");
+
+    const auto dual_file = file.parent_path().parent_path() / "two-ports.toml";
+    {
+        std::ofstream ports(dual_file);
+        ports << R"(schema = "strix-devices-v1"
+[devices.a]
+profile = "strix-halo-128"
+[devices.b]
+profile = "gorgon-halo-192"
+memory_gib = 160
+[links.first]
+between = ["a", "b"]
+class = "usb4"
+gbps_measured = 16
+rtt_us_measured = 20
+[links.second]
+between = ["b", "a"]
+class = "usb4"
+gbps_measured = 24
+rtt_us_measured = 60
+)";
+    }
+    const auto dual = parse({"plan", asset.string(), "--context", "2048", "--devices", dual_file.string(), "--json"});
+    std::ostringstream dual_out;
+    const auto status = dispatch(dual, "test bin", STRIX_CLI_BUILD_DATA, probes, exists, dual_out);
+    fs::remove(dual_file);
+    require(status == 0, "CLI plan for heterogeneous pair");
+    const auto heterogeneous = parse_json(dual_out.str());
+    const auto& nodes = heterogeneous.find("deployment")->find("devices")->as_array();
+    const auto& transfers = heterogeneous.find("route")->find("options")->as_array().at(0).find("transfers")->as_array();
+    require(nodes.size() == 2 && nodes[0].find("mem_total_bytes")->as_int() == 125829120000LL &&
+            nodes[1].find("mem_total_bytes")->as_int() == (160LL << 30) &&
+            nodes[0].find("unified")->as_bool() && nodes[1].find("unified")->as_bool() &&
+            transfers.size() == 2 && transfers[0].find("edges")->size() == 2 && transfers[1].find("edges")->size() == 2,
+            "CLI carries both planning budgets and both ports into each direction of the route");
 }
 
 // Collect launcher examples from inline code spans and fenced blocks in each quick-start guide.
@@ -880,6 +962,25 @@ void qwen4_hip_route_parity(const fs::path& data) {
                     strix::profile::native_profile_option(implicit.args) == "exact",
                 "Qwen4 projects its EXACT default to HIP even though the unidentified target defaults to FAST");
     }
+    for (const auto* verb : {"run", "serve"}) {
+        const auto batched = resolve(parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--asset", "MODEL.gguf",
+            "--concurrency", "4", "--moe-topk", "12", "--moe-norm-scale=eq4"}),
+            registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+        require(std::ranges::count(batched.args, "--moe-topk") == 1 &&
+                std::ranges::count(batched.args, "--no-mtp") == 0,
+                "Qwen4 launch retains default drafting with an expanded multi-request target");
+        for (const auto* tier : {"exact", "fast", "turbo", "quality"}) {
+            const auto request = parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--profile", tier,
+                "--asset", "MODEL.gguf", "--moe-topk=12", "--", "--no-mtp", "--moe-norm-scale", "eq4"});
+            auto cmd = resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+            strix::profile::moe_expansion::Request forwarded;
+            forwarded.extract(cmd.args);
+            require(forwarded.width == 12 && forwarded.scale == strix::moe::NormScale::eq4 &&
+                    std::ranges::count(cmd.args, "--no-mtp") == 1, "Qwen4 launch forwards one MoE policy and target-only");
+        }
+    }
+    refuses([] { (void)parse({"run", "qwen4-35b-a3b", "--moe-topk", "10", "--", "--moe-topk", "16"}); },
+            "duplicate --moe-topk");
     const auto run = launch("run");
     auto serve = launch("serve");
     require(run.executable == serve.executable && run.native_resolution && serve.native_resolution,
@@ -1150,6 +1251,7 @@ int main() {
         const Probes probes;
         const ExecutableExists exists = [](const auto&) { return true; };
         parsing();
+        model_catalog(STRIX_CLI_BUILD_DATA);
         inspection(STRIX_CLI_FIXTURE, probes, exists);
         support_policy(STRIX_CLI_FIXTURE, exists);
         launch(STRIX_CLI_FIXTURE, exists);

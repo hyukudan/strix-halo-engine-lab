@@ -12,11 +12,13 @@
 // Home: shared (HIP kernel sites beside the q8_rows core). Bound by: bindings with stock Q8_0 projections and MLA absorb.
 #include "hip_q8_rows_gemv.hpp"
 #include "ops/glu/glu.hpp"
+#include "strix/decode_head_rows.hpp"
 
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace strix::q8_rows {
 
@@ -78,6 +80,24 @@ struct LinearRowsF32 : StockQ8Arithmetic {
     }
 };
 
+// Tight FP32 rows, including packed batches wider than a stock Q8 site. Each
+// window reuses the same weights, bias, reduction order and store epilogue.
+inline void launch_linear_rows_f32(const std::uint8_t* w, std::uint32_t width, std::uint32_t outputs,
+                                   const float* x, float* y, std::uint32_t rows, bool round,
+                                   const float* bias, hipStream_t stream) {
+    decode::for_q8_windows(rows, x, width, y, outputs, [&]<unsigned R>(const float* xr, float* yr) {
+        std::conditional_t<R == 1U, LinearF32, LinearRowsF32<R>> site{};
+        for (unsigned r = 0; r < R; ++r) site.input[r] = xr + std::size_t{r} * width;
+        site.segments = segments({{w, outputs}});
+        site.width = width;
+        site.outputs = outputs;
+        site.out = yr;
+        site.bias = bias;
+        site.round = round;
+        launch(site, false, stream);
+    });
+}
+
 // LinearF32 over up to kMaxSegments Q8_0 weights that read the same FP32 row, in one launch (narrow same-input decode
 // projections ride one full grid instead of several under-filled ones). Segment m covers the outputs
 // [segments.first[m], segments.first[m + 1]) and stores output i of its own at out[m][i] with its own epilogue. The
@@ -136,7 +156,7 @@ inline void launch_heads_f32(const std::uint8_t* w, std::uint32_t heads, std::ui
 // launch_heads_f32 over `rows` input rows (row r: x + r * x_row in, y + r * y_row out): ONE launch per window of up to
 // kHeadRowsMax rows, so a verify window reads the head weights once instead of once per row (or per pair of rows).
 // Every (output, row) value has the bits of launch_heads_f32 on that row (launch_heads).
-inline constexpr std::uint32_t kHeadRowsMax = 8U;
+inline constexpr std::uint32_t kHeadRowsMax = decode::kQ8WindowRows;
 template <unsigned R>
 void launch_heads_window_f32(const std::uint8_t* w, std::uint32_t heads, std::uint32_t width, std::uint32_t head_outputs,
                              const float* x, std::uint32_t x_stride, std::size_t x_row, float* y, std::uint32_t y_stride,
@@ -156,21 +176,10 @@ void launch_heads_window_f32(const std::uint8_t* w, std::uint32_t heads, std::ui
 inline void launch_heads_rows_f32(const std::uint8_t* w, std::uint32_t heads, std::uint32_t width, std::uint32_t head_outputs,
                                   const float* x, std::uint32_t x_stride, std::size_t x_row, float* y, std::uint32_t y_stride,
                                   std::size_t y_row, std::uint32_t rows, hipStream_t s) {
-    for (std::uint32_t r0 = 0; r0 < rows; r0 += kHeadRowsMax) {
-        const std::uint32_t n = rows - r0 < kHeadRowsMax ? rows - r0 : kHeadRowsMax;
-        const float* xr = x + r0 * x_row;
-        float* yr = y + r0 * y_row;
-        switch (n) {
-        case 1U: launch_heads_f32(w, heads, width, head_outputs, xr, x_stride, yr, y_stride, s); break;
-        case 2U: launch_heads_window_f32<2U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        case 3U: launch_heads_window_f32<3U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        case 4U: launch_heads_window_f32<4U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        case 5U: launch_heads_window_f32<5U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        case 6U: launch_heads_window_f32<6U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        case 7U: launch_heads_window_f32<7U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        default: launch_heads_window_f32<8U>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s); break;
-        }
-    }
+    decode::for_q8_windows(rows, x, x_row, y, y_row, [&]<unsigned R>(const float* xr, float* yr) {
+        if constexpr (R == 1U) launch_heads_f32(w, heads, width, head_outputs, xr, x_stride, yr, y_stride, s);
+        else launch_heads_window_f32<R>(w, heads, width, head_outputs, xr, x_stride, x_row, yr, y_stride, y_row, s);
+    });
 }
 
 }  // namespace strix::q8_rows
