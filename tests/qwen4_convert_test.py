@@ -323,11 +323,86 @@ def test_layout(tmp):
         reck = cv.repack_ple(outb, outk, name)
         check(reck["bytes"] == recp["main"]["bytes"] and open(outk, "rb").read() == open(outp, "rb").read(),
               "--repack-ple gives the converter's bytes (%s)" % name)
+        want = open(outp, "rb").read()
+        check(reck["sha256"] == hashlib.sha256(want).hexdigest(), "--repack-ple receipt hash is the file's (%s)" % name)
+        check(reck["ple_rows"] == table.shape[0] and reck["ple_width"] == table.shape[1] and
+              reck["ple_bytes"] == len(pt[2]) and reck["ple_from"] == "BF16", "--repack-ple receipt table facts (%s)" % name)
+        # --ple-source: the default pack (IQ4_NL table), the Q5_1 pack and the Q8_0 pack are re-stored from the BF16
+        # table of another file of the checkpoint (the bf16 reference file, or the BF16-PLE pack): the converter's bytes
+        for src_name, src_pack in (("default", out4), ("q5_1", os.path.join(tmp, "m4-q5_1.gguf"))):
+            for bf16_file in (out, outb):
+                outs = os.path.join(tmp, "m4-%s-graft.gguf" % name)
+                recs = cv.repack_ple(src_pack, outs, name, ple_source=bf16_file, stats=True)
+                check(open(outs, "rb").read() == want, "--repack-ple --ple-source gives the converter's bytes "
+                      "(%s from the %s pack)" % (name, src_name))
+                check(recs["ple_source_check"]["windows"] >= 1 and recs["ple_source_check"]["rows"] >= 1 and
+                      recs["ple_from"] == ("IQ4_NL" if src_name == "default" else "Q5_1"), "source check ran (%s)" % name)
+                te = recs["table_error"]
+                check(abs(te["relative_rms"] - rel) < 1e-6 * max(rel, 1e-3) and te["elements"] == table.size and
+                      abs(te["max_abs"] - float(np.abs(y - table).max())) < 1e-6,
+                      "--ple-stats reports the table error (%s: %g vs %g)" % (name, te["relative_rms"], rel))
+                check(len(te["heads"]) == 4 and [h["first_row"] for h in te["heads"]] == [0, 11, 22, 33] and
+                      all(abs(h["relative_rms"] - np.sqrt(((y[a:b] - table[a:b]) ** 2).sum() / (table[a:b] ** 2).sum())) < 1e-6
+                          for h, (a, b) in zip(te["heads"], ((0, 11), (11, 22), (22, 33), (33, table.shape[0])))),
+                      "--ple-stats per-head error (%s)" % name)
+        # worker threads change no byte
+        jobs = cv.JOBS
+        cv.JOBS = 3
+        try:
+            outj = os.path.join(tmp, "m4-%s-jobs.gguf" % name)
+            recj = cv.repack_ple(out4, outj, name, ple_source=out)
+            check(open(outj, "rb").read() == want and recj["jobs"] == 3, "--repack-ple --jobs 3 gives the same bytes (%s)" % name)
+        finally:
+            cv.JOBS = jobs
         # --reuse: the same file when every other tensor is copied from the default pack
         outr = os.path.join(tmp, "m4-%s-reuse.gguf" % name)
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
         check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
               open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    # --repack-ple to BF16 from the reference table: the BF16-PLE pack, and its error report is zero
+    outbb = os.path.join(tmp, "m4-bf16-graft.gguf")
+    recb = cv.repack_ple(out4, outbb, "bf16", ple_source=out, stats=True)
+    check(open(outbb, "rb").read() == open(outb, "rb").read() and recb["table_error"]["relative_rms"] == 0.0 and
+          recb["table_error"]["max_abs"] == 0.0, "--repack-ple --ple-type bf16 restores the BF16 table")
+    # refusals: a pack without a BF16 table needs --ple-source; a source of another checkpoint or type is refused
+    def refused(what, needle, *a, **k):
+        try:
+            cv.repack_ple(*a, **k)
+        except cv.Refused as e:
+            check(needle in str(e), "%s refusal names the cause: %s" % (what, e))
+        else:
+            raise AssertionError("--repack-ple must refuse " + what)
+    bad = os.path.join(tmp, "m4-bad.gguf")
+    refused("a quantized table without a source", "--ple-source", out4, bad, "q8_0")
+    refused("a quantized table as the source", "needs one BF16", out4, bad, "q8_0", ple_source=out4)
+    refused("OUT as the source", "one file", out4, bad, "q8_0", ple_source=bad)
+    other = os.path.join(tmp, "m4-other-bf16.gguf")
+    blob = bytearray(open(out, "rb").read())
+    at = cv._gguf_layout(out)
+    rel_at = [i for i in at[3] if i[0] == "per_layer_token_embd.weight"][0][3]
+    blob[at[4] + rel_at + 1] ^= 0x40  # one BF16 value of row 0: another table
+    open(other, "wb").write(bytes(blob))
+    refused("another checkpoint's table", "are not the IQ4_NL table", out4, bad, "q8_0", ple_source=other)
+    recu = cv.repack_ple(out4, bad, "q8_0", ple_source=other, check_source=False)
+    check(recu["ple_source_check"] is None and open(bad, "rb").read() != open(os.path.join(tmp, "m4-q8_0.gguf"), "rb").read(),
+          "--no-ple-source-check writes the unverified table and says so")
+    short = os.path.join(tmp, "m4-short-bf16.gguf")
+    open(short, "wb").write(open(out, "rb").read()[:at[4] + rel_at + 64])
+    refused("a truncated source", "truncated", out4, bad, "q8_0", ple_source=short, check_source=False)
+    # the command line: PACK OUT with --ple-source, --ple-stats, --jobs and a receipt
+    cli_out, cli_rec = os.path.join(tmp, "m4-cli.gguf"), os.path.join(tmp, "m4-cli.json")
+    jobs = cv.JOBS
+    try:
+        rc = cv.main(["--repack-ple", out4, cli_out, "--ple-type", "q8_0", "--ple-source", out, "--ple-stats", "--jobs", "2",
+                      "--receipt", cli_rec])
+    finally:
+        cv.JOBS = jobs
+        gq_quant.set_threads(jobs)
+    cli = json.load(open(cli_rec))
+    check(rc == 0 and open(cli_out, "rb").read() == open(os.path.join(tmp, "m4-q8_0.gguf"), "rb").read() and
+          cli["ple_type"] == "q8_0" and cli["table_error"]["relative_rms"] < 0.01 and cli["jobs"] == 2,
+          "--repack-ple command line with --ple-source")
+    check(cv.main(["--ple-stats", hf, os.path.join(tmp, "x.gguf")]) == 2, "--ple-stats without --repack-ple is refused")
     # --dense-bf16: only the per-token dense matrices change type (Q8_0 -> BF16, release values); embedding / head
     # stay Q8_0 and every other tensor is byte-equal to the default q4_k pack
     outd = os.path.join(tmp, "m4-dense-bf16.gguf")
@@ -984,6 +1059,23 @@ def test_g5_recipe(tmp):
     rec = cv.convert(hf, out, "bf16", recipe=recipe, recipe_source=source)
     assert rec["main"]["taken"]["types"] == {"Q5_K": 6, "Q6_K": 2}
     assert Path(out).read_bytes() == Path(legacy).read_bytes()
+    # g5-q8ple.json: G5 with only the PLE table Q8_0. Converting with it gives the bytes of the G5 file re-stored by
+    # --repack-ple --ple-type q8_0 from the BF16 table of the reference file (no second conversion of the experts).
+    q8_path = Path(cv.__file__).parent / "recipes" / "g5-q8ple.json"
+    q8_data = json.loads(q8_path.read_text(encoding="utf-8"))
+    g5_formats = json.loads(recipe_path.read_text(encoding="utf-8"))["formats"]
+    assert q8_data["id"] == "qwen4-udplus-g5-q8ple-v1" and q8_data["formats"]["ple_table"] == "Q8_0"
+    assert {k: v for k, v in q8_data["formats"].items() if k != "ple_table"} ==         {k: v for k, v in g5_formats.items() if k != "ple_table"}
+    q8_data["formats"]["expert_gate_up"]["copy_from_block"] = 2
+    fixture_q8 = work / "g5-q8ple.json"
+    fixture_q8.write_text(json.dumps(q8_data), encoding="utf-8")
+    out_q8, reference, graft = (str(work / name) for name in ("g5-q8ple.gguf", "reference-bf16.gguf", "g5-graft.gguf"))
+    rec_q8 = cv.convert(hf, out_q8, "bf16", recipe=cv.read_recipe(fixture_q8), recipe_source=source)
+    assert rec_q8["pack"] == "qwen4-udplus-g5-q8ple-v1" and rec_q8["ple_type"] == "q8_0"
+    cv.convert(hf, reference, "bf16")
+    rec_graft = cv.repack_ple(out, graft, "q8_0", ple_source=reference)
+    assert rec_graft["ple_from"] == "Q5_1" and rec_graft["ple_source_check"]["type"] == "Q5_1"
+    assert Path(graft).read_bytes() == Path(out_q8).read_bytes()
     for kwargs in ({}, {"recipe_source": source, "ple_type": "bf16"}, {"recipe_source": out}):
         try:
             cv.convert(hf, out, "bf16", recipe=recipe, plan_only=True, **kwargs)

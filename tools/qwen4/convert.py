@@ -3,6 +3,11 @@
 
   convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k|h32_iq4_nl|mixpack] [--ple-proj-q8] [--mtp-out MTP.gguf] [--receipt OUT.json]
   convert.py HF_DIR OUT.gguf --recipe RECIPE.json [--recipe-source SOURCE.gguf]
+  convert.py --repack-ple PACK.gguf OUT.gguf [--ple-type iq4_nl|q5_1|q8_0|bf16] [--ple-source BF16.gguf] [--ple-stats]
+        [--jobs N] [--receipt OUT.json]
+        (PACK with only its PLE n-gram table re-stored from BF16 values, without the release: the table PACK stores
+        BF16, or with --ple-source the BF16 table of another GGUF of the same checkpoint, so an IQ4_NL / Q5_1 pack is
+        re-stored as it is; every other byte of PACK is copied)
   convert.py --repack-h32 BF16.gguf --template PACK.gguf OUT.gguf [--receipt OUT.json]
         (h32_iq4_nl from a --pack bf16 file, without the release: PACK's header and non-expert tensors, checked
         against BF16.gguf, and its routed experts re-stored as H32 IQ4_NL from the BF16 experts)
@@ -860,50 +865,249 @@ def repack_h32(src, template, out, check_dense=True):
             "dense_verified": verified if check_dense else None, "sha256": filehash.hexdigest(), "manifest": manifest}
 
 
-def repack_ple(src, out, ple_type):
-    """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
-    key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
-    pack written by convert() this gives the bytes convert() writes with --ple-type (tested); it needs no release."""
+PLE_TABLE = "per_layer_token_embd.weight"
+
+
+def _ple_quantizer(gt):
+    """The converter's row quantizer of a PLE table type and whether its row slices may run on worker threads. Rows
+    are independent blocks, so slices give the bytes of one call. numpy releases the GIL in the Q8_0 / Q5_1 passes;
+    IQ4_NL runs its own compiled loop (threads = --jobs), so its slices stay sequential."""
+    if gt == GGML_Q8_0:
+        return base.quant_q8_0, True
+    if gt == GGML_Q5_1:
+        return ggml_ref_quant.quant_q5_1, True
+    return Writer.quantizers[gt], False
+
+
+def _ple_dequantizer(gt):
+    return {GGML_Q8_0: ggml_ref_quant.dequant_q8_0, GGML_Q5_1: ggml_ref_quant.dequant_q5_1,
+            GGML_IQ4_NL: ggml_ref_quant.dequant_iq4_nl}[gt]
+
+
+def _gguf_meta(path, wanted):
+    """Values of the header keys in `wanted` (missing keys are absent from the result)."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(1 << 26)
+    pos = [4]
+
+    def take(fmt):
+        v = struct.unpack_from("<" + fmt, head, pos[0])
+        pos[0] += struct.calcsize("<" + fmt)
+        return v[0]
+    scal = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+    def val(t):
+        if t == 8:
+            n = take("Q")
+            pos[0] += n
+            return head[pos[0] - n:pos[0]].decode("utf-8", "replace")
+        if t == 9:
+            et, n = take("I"), take("Q")
+            if et in scal:  # one unpack for a numeric array (the tokenizer arrays are strings, read one by one)
+                fmt = "<%d%s" % (n, scal[et])
+                v = list(struct.unpack_from(fmt, head, pos[0]))
+                pos[0] += struct.calcsize(fmt)
+                return v
+            return [val(et) for _ in range(n)]
+        return take(scal[t])
+    if head[:4] != b"GGUF" or take("I") != 3:
+        raise Refused("not a GGUF v3 file: " + path)
+    _, nkv, found = take("Q"), take("Q"), {}
+    for _ in range(nkv):
+        n = take("Q")
+        key = head[pos[0]:pos[0] + n].decode("utf-8")
+        pos[0] += n
+        v = val(take("I"))
+        if key in wanted:
+            found[key] = v
+    return found
+
+
+def _ple_heads(path, rows):
+    """First row of every n-gram head of the table (ARCH.ple.head_offsets), or None when the header has no usable
+    offsets: the per-head part of the storage error report is then left out."""
+    off = _gguf_meta(path, {ARCH + ".ple.head_offsets"}).get(ARCH + ".ple.head_offsets")
+    if not isinstance(off, list) or not off or off[0] != 0 or any(b <= a for a, b in zip(off, off[1:])):
+        return None
+    return np.array([o for o in off if o < rows], dtype=np.int64)
+
+
+def _check_ple_source(pack, pack_at, pack_gt, bf16_path, bf16_at, width, rows, windows=32, window_rows=1024):
+    """Sampled proof that `bf16_path` holds the table `pack` was quantized from: evenly spaced row windows of the BF16
+    source, re-stored in the pack's table type by the converter's quantizer, must equal the pack's stored bytes."""
+    row_old = nbytes((1, width), pack_gt)
+    quant = None if pack_gt == GGML_BF16 else _ple_quantizer(pack_gt)[0]
+    n = min(rows, window_rows)
+    starts = sorted({(rows - n) * i // max(1, windows - 1) for i in range(windows)})
+    with open(pack, "rb") as fp, open(bf16_path, "rb") as fb:
+        for r0 in starts:
+            fb.seek(bf16_at + r0 * width * 2)
+            raw = np.frombuffer(_read_exact(fb, n * width * 2, bf16_path), dtype=np.uint16).reshape(n, width)
+            fp.seek(pack_at + r0 * row_old)
+            stored = _read_exact(fp, n * row_old, pack)
+            if (raw.tobytes() if quant is None else quant(base.as_f32(raw))) != stored:
+                raise Refused("--ple-source: rows %d.. of %s are not the %s table of %s (another checkpoint, or a table "
+                              "this converter did not write; --no-ple-source-check skips the comparison)" % (
+                                  r0, bf16_path, TYPE_NAMES[pack_gt], pack))
+    return {"type": TYPE_NAMES[pack_gt], "windows": len(starts), "rows": len(starts) * n}
+
+
+def repack_ple(src, out, ple_type, ple_source=None, stats=False, check_source=True):
+    """Rewrite a pack with only its PLE n-gram table stored as `ple_type`: the header key/values and every other tensor
+    are copied byte for byte, the table is quantized from BF16 values. For a pack written by convert() this gives the
+    bytes convert() writes with --ple-type (tested); it needs no release.
+
+    The BF16 table is the pack's own (ple_source None: `src` must store it BF16), or the table of `ple_source`, another
+    GGUF of the same checkpoint that stores it BF16 (the --pack bf16 reference file, or any pack converted with
+    --ple-type bf16). With ple_source the pack may store its table in any PLE type, so an existing IQ4_NL / Q5_1 pack is
+    re-stored without converting it again. check_source: sampled rows of the BF16 source, quantized to the pack's own
+    table type, must equal the pack's stored rows (the two files then carry one checkpoint's table); a pack whose
+    table is BF16 is compared directly.
+
+    stats: the receipt gains "table_error", the storage error of the written table against the BF16 values (relative
+    RMS, worst element, per n-gram head when the header gives the head offsets). It decodes every written row once.
+    Row slices are quantized on --jobs worker threads; the file hash is computed while writing."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
     gt_new = PLE_TYPES[ple_type]
     kv_raw, nkv, _, infos, data0 = _gguf_layout(src)
-    table = [i for i in infos if i[0] == "per_layer_token_embd.weight"]
-    if len(table) != 1 or table[0][2] != GGML_BF16:
-        raise Refused("repack needs one BF16 per_layer_token_embd.weight in " + src)
+    table = [i for i in infos if i[0] == PLE_TABLE]
+    if len(table) != 1:
+        raise Refused("repack needs one %s in %s" % (PLE_TABLE, src))
+    _, t_ne, t_gt, t_rel = table[0]
+    if len(t_ne) != 2 or t_gt not in PLE_TYPES.values():
+        raise Refused("repack: %s of %s is not a PLE table type (%s)" % (PLE_TABLE, src, TYPE_NAMES.get(t_gt, t_gt)))
+    width, rows = t_ne[0], t_ne[1]
+    if ple_source is None:
+        if t_gt != GGML_BF16:
+            raise Refused("repack needs one BF16 %s in %s (or --ple-source BF16.gguf)" % (PLE_TABLE, src))
+        bf16_path, bf16_at = src, data0 + t_rel
+    else:
+        if os.path.abspath(ple_source) == os.path.abspath(out):
+            raise Refused("--ple-source and OUT are one file")
+        _, _, _, sinfos, sdata0 = _gguf_layout(ple_source)
+        stable = [i for i in sinfos if i[0] == PLE_TABLE]
+        if len(stable) != 1 or stable[0][2] != GGML_BF16:
+            raise Refused("--ple-source needs one BF16 %s in %s" % (PLE_TABLE, ple_source))
+        if list(stable[0][1]) != list(t_ne):
+            raise Refused("--ple-source: %s is %s in %s and %s in %s" % (
+                PLE_TABLE, list(reversed(stable[0][1])), ple_source, list(reversed(t_ne)), src))
+        bf16_path, bf16_at = ple_source, sdata0 + stable[0][3]
     plan, off = [], 0
     for name, ne, gt, rel in infos:
         shape = tuple(reversed(ne))
-        new_gt = gt_new if name == "per_layer_token_embd.weight" else gt
+        new_gt = gt_new if name == PLE_TABLE else gt
         nb_old, nb_new = nbytes(shape, gt), nbytes(shape, new_gt)
         plan.append((name, ne, gt, new_gt, data0 + rel, nb_old, nb_new, off))
         off += (nb_new + base.ALIGN - 1) // base.ALIGN * base.ALIGN
     nt = len(plan)
     hdr = _gguf_header(kv_raw, nkv, [(name, ne, new_gt, o) for name, ne, _, new_gt, _, _, _, o in plan])
-    q = base.quant_q8_0 if gt_new == GGML_Q8_0 else Writer.quantizers.get(gt_new)  # Q8_0: the base writer's quantizer
-    with open(src, "rb") as fi, open(out, "wb") as fo:
-        fo.write(hdr)
+    checked = None
+    if ple_source is not None and check_source:
+        checked = _check_ple_source(src, data0 + t_rel, t_gt, bf16_path, bf16_at, width, rows)
+    bf16_out = gt_new == GGML_BF16
+    heads = _ple_heads(src, rows) if stats else None
+    workers = max(1, JOBS)
+    quant, threaded = (None, True) if bf16_out else _ple_quantizer(gt_new)
+    dequant = None if bf16_out else _ple_dequantizer(gt_new)
+    row_new = nbytes((1, width), gt_new)
+    err = {"sq": 0.0, "ref": 0.0, "max": 0.0}
+    head_sq = np.zeros(len(heads)) if heads is not None else None
+    head_ref = np.zeros(len(heads)) if heads is not None else None
+
+    def encode(job):
+        r0, raw = job
+        if bf16_out:
+            b, x = raw.tobytes(), None
+        else:
+            x = base.as_f32(raw)
+            b = quant(x)
+        if not stats:
+            return b, None
+        if x is None:
+            x = base.as_f32(raw)
+        y = x if bf16_out else dequant(b, x.shape[0], width)
+        d = (y.astype(np.float64) - x) ** 2
+        return b, (r0, d.sum(1), (x.astype(np.float64) ** 2).sum(1), float(np.sqrt(d.max())) if d.size else 0.0)
+
+    def account(part):
+        if part is None:
+            return
+        r0, sq, ref, worst = part
+        err["sq"] += float(sq.sum())
+        err["ref"] += float(ref.sum())
+        err["max"] = max(err["max"], worst)
+        if heads is not None:
+            h = np.searchsorted(heads, np.arange(r0, r0 + len(sq)), side="right") - 1
+            head_sq[:] += np.bincount(h, weights=sq, minlength=len(heads))
+            head_ref[:] += np.bincount(h, weights=ref, minlength=len(heads))
+
+    filehash, t0, t_table = hashlib.sha256(), time.perf_counter(), 0.0
+    # Row slices of about 16 MiB of BF16: long enough numpy passes for the worker threads to run in parallel, small
+    # enough temporaries to stay bounded (a window of 2 x jobs slices is in flight).
+    step = max(1, (1 << 23) // width)
+    window = 2 * workers if threaded else 1
+    with open(src, "rb") as fi, open(bf16_path, "rb") as fb, open(out, "wb", buffering=1 << 24) as fo, \
+            ThreadPoolExecutor(workers) as pool:
+        def emit(b):
+            fo.write(b)
+            filehash.update(b)
+        emit(hdr)
         for name, ne, gt, new_gt, at, nb_old, nb_new, _ in plan:
-            fi.seek(at)
-            if new_gt == gt:
+            if name != PLE_TABLE:
+                fi.seek(at)
                 left = nb_old
                 while left:
                     b = fi.read(min(left, 1 << 26))
                     if not b:
                         raise Refused("source pack is truncated: " + src)
-                    fo.write(b)
+                    emit(b)
                     left -= len(b)
             else:
-                width, rows, done, step = ne[0], int(np.prod(ne[1:])), 0, 1 << 18
-                for r0 in range(0, rows, step):
-                    n = min(rows, r0 + step) - r0
-                    raw = np.frombuffer(fi.read(n * width * 2), dtype=np.uint16).reshape(n, width)
-                    b = q(base.as_f32(raw))
-                    fo.write(b)
+                t1 = time.perf_counter()
+                fb.seek(bf16_at)
+
+                def slices():
+                    for r0 in range(0, rows, step):
+                        n = min(rows, r0 + step) - r0
+                        raw = _read_exact(fb, n * width * 2, bf16_path)
+                        yield r0, np.frombuffer(raw, dtype=np.uint16).reshape(n, width)
+                done, pending, source = 0, [], slices()
+                while True:  # the reader stays ahead of the workers, the writer keeps the row order
+                    while len(pending) < window:
+                        job = next(source, None)
+                        if job is None:
+                            break
+                        pending.append(pool.submit(encode, job))
+                    if not pending:
+                        break
+                    b, part = pending.pop(0).result()
+                    emit(b)
+                    account(part)
                     done += len(b)
                 if done != nb_new:
                     raise RuntimeError("%s: wrote %d bytes, planned %d" % (name, done, nb_new))
-            fo.write(b"\0" * (-nb_new % base.ALIGN))
-    return {"tool": "tools/qwen4/convert.py --repack-ple", "source": os.path.abspath(src), "path": out,
-            "ple_type": ple_type, "tensors": nt, "bytes": sum(p_[6] for p_ in plan)}
+                t_table = time.perf_counter() - t1
+            emit(b"\0" * (-nb_new % base.ALIGN))
+    rec = {"tool": "tools/qwen4/convert.py --repack-ple", "source": os.path.abspath(src), "path": out,
+           "ple_type": ple_type, "tensors": nt, "bytes": sum(p_[6] for p_ in plan), "sha256": filehash.hexdigest(),
+           "ple_from": TYPE_NAMES[t_gt], "ple_rows": rows, "ple_width": width, "ple_row_bytes": row_new,
+           "ple_bytes": rows * row_new, "jobs": workers, "seconds": round(time.perf_counter() - t0, 3),
+           "table_seconds": round(t_table, 3)}
+    if ple_source is not None:
+        rec["ple_source"] = os.path.abspath(ple_source)
+        rec["ple_source_check"] = checked
+    if stats:
+        ref = err["ref"]
+        te = {"against": "BF16", "elements": rows * width,
+              "relative_rms": float(np.sqrt(err["sq"] / ref)) if ref else 0.0, "max_abs": err["max"]}
+        if heads is not None:
+            te["heads"] = [{"first_row": int(heads[i]),
+                            "relative_rms": float(np.sqrt(head_sq[i] / head_ref[i])) if head_ref[i] else 0.0}
+                           for i in range(len(heads))]
+        rec["table_error"] = te
+    return rec
 
 
 class Writer(base.GGUFWriter):
@@ -1325,8 +1529,15 @@ def main(argv=None):
                     help="quantize PLE key/value from the release as Q8_0 (TURBO candidate; default BF16)")
     ap.add_argument("--reuse", metavar="GGUF", help="copy matching tensors from an earlier pack, converting Q8_0 GDN "
                     "layouts by byte permutation when needed")
-    ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
-                    "--ple-type (default iq4_nl); no release needed")
+    ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its PLE table re-stored as "
+                    "--ple-type (default iq4_nl) from BF16 values: the table PACK stores BF16, or the one of "
+                    "--ple-source; no release needed")
+    ap.add_argument("--ple-source", metavar="BF16_GGUF", help="with --repack-ple: take the BF16 PLE table from this "
+                    "GGUF of the same checkpoint (PACK may then store its table in any PLE type)")
+    ap.add_argument("--no-ple-source-check", action="store_true", help="with --ple-source: skip the sampled comparison "
+                    "of PACK's stored table against the BF16 source")
+    ap.add_argument("--ple-stats", action="store_true", help="with --repack-ple: report the storage error of the written "
+                    "table against the BF16 values (receipt table_error; per n-gram head)")
     ap.add_argument("--repack-h32", metavar="BF16_PACK", help="write OUT = --template with its routed experts re-stored "
                     "as H32 IQ4_NL from this BF16 pack of the same checkpoint (every other tensor checked against it); "
                     "no release needed")
@@ -1373,22 +1584,28 @@ def main(argv=None):
             print("qwen4 repack-h32: experts=%d tensors=%d bytes=%d dense_verified=%s sha256=%s" % (
                 rec["h32_experts"], rec["tensors"], rec["bytes"], rec["dense_verified"], rec["sha256"]))
             return 0
+        if (a.ple_source or a.ple_stats or a.no_ple_source_check) and not a.repack_ple:
+            raise Refused("--ple-source, --no-ple-source-check and --ple-stats require --repack-ple")
         if a.repack_ple:
             out = a.out or a.hf_dir  # one positional: OUT
             if not out or os.path.abspath(out) == os.path.abspath(a.repack_ple):
                 ap.error("--repack-ple PACK OUT (another file)")
-            rec = repack_ple(a.repack_ple, out, a.ple_type or "iq4_nl")
-            h = hashlib.sha256()
-            with open(out, "rb") as f:
-                for b in iter(lambda: f.read(1 << 24), b""):
-                    h.update(b)
-            rec["sha256"] = h.hexdigest()
+            rec = repack_ple(a.repack_ple, out, a.ple_type or "iq4_nl", a.ple_source, a.ple_stats,
+                             not a.no_ple_source_check)
             if a.receipt:
                 with open(a.receipt, "w", encoding="utf-8") as f:
                     json.dump(rec, f, indent=1)
                     f.write("\n")
             print("qwen4 repack: ple=%s tensors=%d bytes=%d sha256=%s" % (rec["ple_type"], rec["tensors"], rec["bytes"],
                                                                            rec["sha256"]))
+            print("qwen4 repack: table %s -> %s rows=%d width=%d bytes=%d in %.1f s (file %.1f s, jobs %d)" % (
+                rec["ple_from"], rec["ple_type"], rec["ple_rows"], rec["ple_width"], rec["ple_bytes"],
+                rec["table_seconds"], rec["seconds"], rec["jobs"]))
+            if "table_error" in rec:
+                te = rec["table_error"]
+                print("qwen4 repack: table error vs BF16 relative_rms=%.6g max_abs=%.6g%s" % (
+                    te["relative_rms"], te["max_abs"],
+                    " heads=[%s]" % " ".join("%.4g" % h["relative_rms"] for h in te["heads"]) if "heads" in te else ""))
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")

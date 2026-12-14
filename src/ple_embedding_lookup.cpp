@@ -765,7 +765,7 @@ PagedPleInterior paged_ple_interior(
         table.residency != ResidencyPolicy::file_backed_candidate || !table.byte_size ||
         checked_mul_lookup(row_bytes, table.dimensions[1]) != table.byte_size ||
         table.absolute_offset > file_bytes || table.byte_size > file_bytes - table.absolute_offset)
-        throw std::invalid_argument("STRIX_PLE_PAGED requires a file-mapped BF16, IQ4_NL or Q5_1 n-gram table");
+        throw std::invalid_argument("STRIX_PLE_PAGED requires a file-mapped BF16, IQ4_NL, Q5_1 or Q8_0 n-gram table");
     const auto interior = ple_reclaim::reclaim_intervals(table.absolute_offset, table.byte_size, page, {});
     if (interior.empty()) throw std::invalid_argument("PLE paged: table has no complete file pages");
     const auto& range = interior.front();
@@ -1110,17 +1110,13 @@ void FileMappedPleEmbeddingLookupBackend::finish(
             continue;
         }
         if (pending_.ggml_type == 7U || pending_.ggml_type == 8U) {  // Q5_1 / Q8_0: ggml reference decode, BF16 RNE
+            // One pass over the stored blocks (ggml_dequant::dequantize_row_bf16: the bits of dequantize_row() and
+            // the BF16 rounding), into host-cached memory and copied once like the IQ4_NL rows below.
             thread_local std::vector<std::uint16_t> decoded_row;
             decoded_row.resize(static_cast<std::size_t>(pending_.row_bytes / 2U));
-            thread_local std::vector<float> values;
-            values.resize(decoded_row.size());
-            ggml_dequant::dequantize_row(pending_.ggml_type, {input, static_cast<std::size_t>(pending_.stored_row_bytes)}, values);
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                if (!std::isfinite(values[i]))
-                    throw std::invalid_argument("Q5_1 / Q8_0 PLE scale and minimum must be finite");
-                const auto bits = std::bit_cast<std::uint32_t>(values[i]);
-                decoded_row[i] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
-            }
+            if (!ggml_dequant::dequantize_row_bf16(
+                    pending_.ggml_type, {input, static_cast<std::size_t>(pending_.stored_row_bytes)}, decoded_row))
+                throw std::invalid_argument("Q5_1 / Q8_0 PLE scale and minimum must be finite");
             std::memcpy(output, decoded_row.data(), static_cast<std::size_t>(pending_.row_bytes));
             continue;
         }

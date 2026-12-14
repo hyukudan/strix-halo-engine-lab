@@ -128,6 +128,13 @@ and is refused on this route. A FAST base alone makes no speed or quality
 guarantee. Use `--loop off` for native depth. The adapter and thinking
 overrides require a changed schedule.
 
+In a one-row window the adapter sites that read a layer's input norm (GDN qkv, b
+and a, or attention q, k and v) run their A matrices as one stacked projection
+and each B on its slice of the result
+([grouped LoRA A projections](../optimizations.md#qwen27-hip-loop-lora-group)).
+The values are the same. `STRIX_LOOP_LORA_GROUP=0` restores one A launch per
+site.
+
 Add `--print-effective-config` to a looped command to inspect it before device
 or transport setup. The `loop` record includes the visit order, `state_slots`,
 `arithmetic_base`, `placement_requested`, `speculation` and `drafter_source`.
@@ -310,6 +317,8 @@ min_passes = 1    # first pass count with an exit head (default 1, below passes_
 parser, the multi-valued lever rule, CLI = server = environment parity, the quality tier and every shipped model
 spec (default and `off` keep the native schedule). `strix-model-decl-tests` checks that a `[loop]` section matches
 the equivalent `schedule.order`.
+`strix-loop-lora-group-tests` checks the grouped A projection plan, its admission rule, the stacked matrix and the
+bit identity of the stacked and per-site projections in the dense family's summation order.
 `strix-loop-exit-tests` checks the selective-exit schedule, the logit threshold, the exit sidecar map of an
 Inkling 2 Mini shaped checkpoint and the head / bridge references against an independent transcription of the
 training arithmetic.

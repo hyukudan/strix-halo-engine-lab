@@ -1779,6 +1779,31 @@ the decode app keeps 16-row windows unless `--wide-exact N`, the pair app keeps 
 - **Implementation / evidence:** [engine](../src/qwen35/hip/engine.hip), [IU4 dense core](../src/core/dense_linear_iu4.hpp),
   [row-block grid](../src/core/dense_iu4_rows.hpp), [options](../include/strix/qwen35/hip_engine.hpp)
 
+<a id="qwen27-hip-loop-lora-group"></a>
+
+### Qwen 27B HIP looped decode: grouped LoRA A projections
+
+**Engine:** `qwen` (27B dense, HIP, `--loop N` with a depth adapter). **Control:** `STRIX_LOOP_LORA_GROUP`.
+**Default:** 1.
+
+Three adapter sites of a layer read the same rows, the layer's input norm: the GDN projections qkv, b and a, or the
+attention projections q, k and v. Each site adds `B (A x)` to its own output. A one-row window (a decode step) runs the
+three A matrices as one stacked projection of that input and each B on its slice of the result, so the layer visit
+issues one A launch instead of three. The plan, the stacked matrix and the admission rule are shared host code
+(`include/strix/core/loop_lora_group.hpp`); the engine uploads the stacked rows once and binds its dense family.
+
+- **Preconditions:** A changed loop depth with a depth adapter; a one-row window; a layer with at least two adapter sites
+  on its input norm whose A matrices share the input width. Windows of more rows (prompt, verify) run site by site.
+- **Fallback notice:** None. The site-by-site form computes the same values.
+- **Exactness evidence:** The dense family computes each output row from that row's weights and the shared input, so a
+  stacked row holds the value of the single projection. `strix-loop-lora-group-tests` compares both forms bit for bit
+  in the family's summation order on the host. Device identity against `STRIX_LOOP_LORA_GROUP=0` (ids, logits and
+  per-pass state) is pending.
+- **Off switch:** STRIX_LOOP_LORA_GROUP=0 (one allocation and one A launch per site, as before).
+- **Measured gain:** None measured. The launch count drops by two per adapter layer visit.
+- **Implementation / evidence:** [plan](../include/strix/core/loop_lora_group.hpp),
+  [engine](../src/qwen35/hip/engine_decode.hip), [test](../tests/loop_lora_group_tests.cpp)
+
 <a id="qwen27-hip-fast-window"></a>
 
 ### Qwen 27B HIP: FAST and TURBO prefill with the 512-row window inside the gated bands
@@ -8431,7 +8456,7 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | <a id="qwen4-udplus-pack"></a> **Qwen4 UD+5 comparison pack**. The format keeps Q4_K routed gate/up in blocks 0–23. Admission uses tensor types. | `Supply a GGUF admitted as qwen4-udplus-q5ple-v1`<br>Supply the Q8_0 pack. | **TURBO-class comparison pack, unqualified.** Explicit asset. An explicit weight selection bypasses G5 substitution under the HIP launcher preset. | allin50 base | pending integrated run |
 | <a id="qwen4-g5-conversion"></a> **Qwen4 G5 conversion recipe**. Quantizes earlier routed gate/up from BF16 and copies later gate/up and all down from the checked source pack. | `--recipe tools/qwen4/recipes/g5.json --recipe-source GGUF` / `or --expert-raise gate_up:q5_k@0-23 with --reuse GGUF`<br>Omit `--recipe` or `--expert-raise` when building the incumbent pack. | **TURBO pack tooling.** Explicit build option. The G5 recipe is available with the recipe-capable converter. | allin50 plus recipe candidate | pending integrated run |
 | <a id="qwen4-q8hc-recipe"></a> **Qwen4 Q8HC quality recipe**. Creates qwen4-strix-q8hc-v1 with Q8_0 dense weights, experts, indexer and PLE, BF16 HC mixers, and F32 auxiliaries. | `--recipe tools/qwen4/recipes/q8hc.json`<br>Choose the existing pack instead. | **FAST quality candidate.** Explicit converter recipe and explicit asset selection. | candidate bundle | pending integrated run |
-| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack converts the BF16 table in an existing GGUF and keeps the remaining tensors. | `--ple-type q8_0` / `--repack-ple PACK`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
+| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack stores the table from BF16 values, those of the pack or of `--ple-source`, a file of the same checkpoint, and keeps the remaining tensors. Tensor types admit the G5 and UD+5 packs with this table as qwen4-udplus-g5-q8ple-v1 and qwen4-udplus-q8ple-v1. | `--ple-type q8_0` / `--repack-ple PACK [--ple-source BF16_FILE]`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
 | <a id="qwen4-ple-projection-storage"></a> **Qwen4 Q8_0 PLE projections**. Stores the PLE key and value projection weights as Q8_0 on an opt-in TURBO candidate. The PLE table has its own setting. | `--ple-proj-q8`<br>Omit `--ple-proj-q`8. | **Pack construction and qualification.** Off. The legacy Q8_0 and Q4_K packs use BF16 PLE projections by default. | candidate bundle | pending integrated run |
 | <a id="qwen4-dense-bf16-storage"></a> **Qwen4 dense BF16 weights**. Keeps eligible dense matrices in BF16 while the routed experts keep the selected quantized types. | `--dense-bf16`<br>Omit `--dense-bf`16. | **Pack construction and qualification.** Off on legacy packs that otherwise quantize the dense weights. | candidate bundle | pending integrated run |
 | <a id="qwen4-expert-storage-overrides"></a> **Qwen4 expert role overrides**. Quantizes routed gate/up or down from the release as Q5_K, Q6_K or Q8_0 in the selected blocks. The converter rejects overlapping overrides. | `--expert-raise ROLE:TYPE[@LO-HI]`<br>Omit `--expert-raise`. | **Pack construction and qualification.** Explicit. Omitted roles and blocks follow the selected pack and source. | allin50 base | pending integrated run |

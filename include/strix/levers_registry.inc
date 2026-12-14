@@ -1096,6 +1096,7 @@
 {"STRIX_LOAD_HASH_OUT", "text", "site", "unclassified", "docs/engine/scheduling/weight-load-queue.md"},
 {"STRIX_LOAD_STAGING_MIB", "integer", "site", "unclassified", "docs/engine/scheduling/weight-load-queue.md"},
 {"STRIX_LOAD_WORKERS", "integer", "site", "unclassified", "docs/engine/scheduling/weight-load-queue.md"},
+{"STRIX_LOOP_LORA_GROUP", "flag", "on", "unclassified", "docs/engine/loop-and-quality.md"},
 {"STRIX_LOWBIT_FOLDED_SCALE", "text", "site", "profile", "docs/optimizations.json"},
 {"STRIX_LOWBIT_PACK", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},
 {"STRIX_LOWBIT_ROWS_SELECT", "text", "site", "profile", "docs/optimizations.json"},

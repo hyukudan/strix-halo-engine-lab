@@ -11,7 +11,7 @@ void validate_graph_ple_bindings(const PleHistoryHashContract&, std::uint32_t vo
     const ExecutionBufferAddress& gathered, const ExecutionMemoryBinding& history_input,
     const ExecutionMemoryBinding& history_output,
     // GGML type of the resident table; its stored row bytes come from ple_resident_row_bytes
-    // (BF16, Q8_0 and Q5_1 are admitted). The gathered rows stay BF16 (row_bytes = head_dim * 2).
+    // (BF16, Q8_0, Q5_1 and IQ4_NL are admitted). The gathered rows stay BF16 (row_bytes = head_dim * 2).
     std::uint32_t table_ggml_type = 30U,
     // Device-resident history: history_input and history_output are the same binding, advanced in
     // place by the history kernel after the gather. False keeps the two disjoint views.
