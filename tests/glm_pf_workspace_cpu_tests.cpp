@@ -108,10 +108,30 @@ void kda_scratch_plan_checks() {
     check(pf::kda_scratch_plan(4096, 32, 6).saved_bytes == 897U * MiB / 2U);  // 256 + 0.5 + 192 MiB
     std::cout << "PASS: KDA prefill scratch plan (fused scan owns none, planner == constructor, late switch refused)\n";
 }
+// G06 pair safety: `auto` under a tier that does not admit the FAST sharded layout walks fewer capacity candidates than
+// `auto` under FAST / TURBO, so the startup policy word must separate them (a mismatched pair fails the vote at once).
+void kv_shard_policy_word_checks() {
+    check(pf::kv_shard_policy_word(false, false, false) == 0U && pf::kv_shard_policy_word(false, false, true) == 0U);
+    check(pf::kv_shard_policy_word(false, true, true) == 1U);
+    check(pf::kv_shard_policy_word(true, false, true) == 2U && pf::kv_shard_policy_word(true, false, false) == 3U);
+    const auto refused_calls = [](bool shard_auto) {
+        unsigned calls = 0;
+        pf::CapacityLayout selected;
+        (void)pf::select_capacity_layout({}, false, shard_auto, [&](pf::CapacityLayout) {
+            ++calls;
+            return std::array<bool, 2>{false, false};
+        }, selected);
+        return calls;
+    };
+    check(refused_calls(true) != refused_calls(false));  // why the word differs: different vote counts
+    check(pf::kv_shard_policy_word(true, false, true) != pf::kv_shard_policy_word(true, false, false));
+    std::cout << "PASS: KV-shard startup policy word separates auto with and without the FAST sharded pass\n";
+}
 }
 
 int main() {
     kda_scratch_plan_checks();
+    kv_shard_policy_word_checks();
     using Scratch = pf::ScratchPolicy;
     check(pf::parse_scratch_policy(nullptr) == Scratch::automatic);
     check(pf::parse_scratch_policy("auto") == Scratch::automatic);

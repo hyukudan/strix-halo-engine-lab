@@ -1304,7 +1304,9 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && !load_test) {
         // All policies participate, so mismatched auto/explicit peers fail
         // before only one rank can enter the memory-plan vote.
-        const std::array<std::uint32_t, 5> policy{kv_shard_auto ? 2U : kv_shard ? 1U : 0U,
+        // `auto` carries the tier's shard admission (3 = replicated layouts only): an auto pair whose ranks disagree on
+        // it would walk different capacity candidate lists and wait on a vote the peer never sends.
+        const std::array<std::uint32_t, 5> policy{pf::kv_shard_policy_word(kv_shard_auto, kv_shard != nullptr, opt.kv_shard_fast),
             static_cast<std::uint32_t>(pf_policy.scratch), static_cast<std::uint32_t>(pf_policy.query_window + 1),
             pf_seqpar ? 4U | (opt.pf_pipeline << 3U) | (pf_streams == 1 ? 1U << 5U : 0U) : 0U,
             model_fast_i4 ? 0x46493400U ^ i4_policy.tag(static_cast<unsigned>(i4_scale_rule))
@@ -1316,7 +1318,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         if (peer_policy != policy)
             throw std::runtime_error(peer_policy[4] != policy[4]
                                          ? "glm: rank routed-weight or prefill IU4 policy mismatch"
-                                         : "glm: rank policy mismatch (KV_SHARD/PF_SCRATCH/PF_ATTN_QWIN/PF_SEQPAR)");
+                                         : "glm: rank policy mismatch (KV_SHARD and its tier/PF_SCRATCH/PF_ATTN_QWIN/PF_SEQPAR)");
         if (model_fast_i4) std::printf("rank %u model format agreed: fast_i4 on both ranks\n", opt.rank);
     }
     // STRIX_GLM_SMOKE_HEAD=1 (test only): the head on a truncated stack, allowed only for a synthetic model

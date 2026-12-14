@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,16 @@ int failures = 0, checks = 0;
             std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);      \
         }                                                                         \
     } while (0)
+
+// WSL2 kernels keep part of a range advised POSIX_FADV_DONTNEED resident (measured: about 12 % of the plain-read
+// control). There the buffered-eviction checks are printed as advisory; on a native kernel they stay strict.
+bool wsl_kernel() {
+    std::ifstream f("/proc/sys/kernel/osrelease");
+    std::string release;
+    std::getline(f, release);
+    for (auto& ch : release) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return release.find("microsoft") != std::string::npos || release.find("wsl") != std::string::npos;
+}
 
 void write_file(const std::string& p, const std::string& s) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
@@ -586,14 +597,15 @@ void test_pack(const fs::path& tmp) {
         CHECK(msg.find("REFUSED synthetic load") != std::string::npos);
         CHECK(pr.bytes_read() == 0);
         // headers only. Strict: the header/index reads never pull a measurable part of the payload into the page cache
-        // (readahead is bounded, whatever the kernel does with the advice). Advisory: whether the kernel also evicted
-        // the header pages it was told to drop (<= 64 KiB per shard) is printed, not asserted.
+        // (readahead is bounded, whatever the kernel does with the advice). The kernel also evicted the header pages it
+        // was told to drop (<= 64 KiB per shard): strict on a native kernel, printed as advisory under WSL.
         const std::uint64_t rh = resident_all(s);
         CHECK(rh < s.bytes / 100 + r0);
         std::fprintf(stderr, "pack: headers only resident %.1f MiB (advisory bound %.1f MiB: %s)\n",
                      static_cast<double>(rh - std::min(rh, r0)) / mem::kMiB,
                      static_cast<double>(64 * mem::kKiB * s.files.size()) / mem::kMiB,
                      rh < 64 * mem::kKiB * s.files.size() + r0 ? "evicted" : "ADVISORY: the kernel kept advised header pages");
+        if (!wsl_kernel()) CHECK(rh < 64 * mem::kKiB * s.files.size() + r0);  // native kernel: the advised pages are gone
     }
 
     // (b) O_DIRECT streaming with a 64 MiB staging buffer, memory trace on: shards' page cache stays empty, RSS bounded
@@ -632,9 +644,9 @@ void test_pack(const fs::path& tmp) {
     }
 
     // (c) buffered fallback (STRIX_GLM_LOAD_DIRECT=0). Strict contract: every shard opened buffered, every byte read
-    // correctly, RSS bounded by the staging buffer. Page-cache eviction is ADVISORY here (posix_fadvise DONTNEED after
-    // each read: the kernel may keep pages, e.g. readahead the advised range does not cover), so residency is reported
-    // and only the O_DIRECT path above carries the strict "< 1 % resident" assertion.
+    // correctly, RSS bounded by the staging buffer. Page-cache eviction (posix_fadvise DONTNEED after each read) keeps
+    // "< 1 % resident" strict on a native kernel; under WSL, whose kernel keeps part of the advised range, the
+    // residency is reported against the plain-read control below and only the O_DIRECT path above stays strict.
     ::setenv("STRIX_GLM_LOAD_DIRECT", "0", 1);
     std::uint64_t r2 = 0;
     {
@@ -664,10 +676,11 @@ void test_pack(const fs::path& tmp) {
                      static_cast<double>(s.bytes) / mem::kMiB);
         CHECK(r3 > s.bytes / 2);
         for (const auto& f : s.files) drop_file_cache(f);
-        // The buffered reader's advised eviction against the same reads without advice (advisory, printed).
+        // The buffered reader's advised eviction against the same reads without advice (strict except under WSL).
         std::fprintf(stderr, "pack: buffered + DONTNEED resident after %.1f MiB (%.1f %% of the plain-read control; %s)\n",
                      static_cast<double>(r2) / mem::kMiB, r3 ? 100.0 * static_cast<double>(r2) / static_cast<double>(r3) : 0.0,
-                     r2 < s.bytes / 100 ? "evicted" : "ADVISORY: the kernel kept advised pages; not a contract failure");
+                     r2 < s.bytes / 100 ? "evicted" : wsl_kernel() ? "ADVISORY under WSL: the kernel kept advised pages" : "FAIL");
+        if (!wsl_kernel()) CHECK(r2 < s.bytes / 100);  // native kernel: DONTNEED after every read keeps the cache empty
     }
 
     // (e) tmpfs (O_DIRECT only on recent kernels; otherwise the open falls back with a warning): reads stay correct
