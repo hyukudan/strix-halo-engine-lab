@@ -1386,6 +1386,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_DSPARK_DUMP_Y` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_DSPARK_PRIOR` | text | site | unclassified | `docs/engine/serving/dspark-auto-qualification.md` |
 | `STRIX_MM_DSPARK_PROFILE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_DSPARK_TP2` | text | site | exact | `docs/engine/serving/serving.md` |
 | `STRIX_MM_DSPARK_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_FP32_CORE` | text | site | unclassified | `docs/minimax-rtx-fp32-core.md` |
 | `STRIX_MM_INDEX_CONC` | flag | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1397,9 +1398,12 @@ Removal candidates, not proven dead.
 | `STRIX_MM_LOOKUP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_LOOKUP_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_MARKOV` | text | site | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_MM_MARKOV_C` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_CHECK` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_MM_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/serving/serving.md` |
+| `STRIX_MM_MARKOV_H` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_MARKOV_TOPC` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_MARKOV_XCHG` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_MARKOV_XCHG` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_MM_MODEL_DESCRIPTION_CHECK` | text | site | diagnostic | `docs/engine/adding-a-model.es.md` |
 | `STRIX_MM_MOE` | text | site | unclassified | `docs/reproduce.md` |
 | `STRIX_MM_MOMENTS_OUT` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1464,7 +1468,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SERVE_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SERVE_SERVICE_MS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SERVE_SHORT_FIRST` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_SERVE_SLOT_DRAFT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_SERVE_SLOT_DRAFT` | flag | off | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_TIMELINE` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SESSION_DRAFT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MM_SHARED_FIRST` | flag | site | unclassified | **UNDOCUMENTED** |

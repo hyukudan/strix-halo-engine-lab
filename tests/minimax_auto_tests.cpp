@@ -1,7 +1,13 @@
 #include "minimax/dspark/minimax_auto.hpp"
+#include "minimax/dspark/markov_form.hpp"
 #include "minimax/serve/minimax_dspark_policy.hpp"
 #include "minimax/serve/minimax_control.hpp"
+#include <array>
+#include <cstdint>
 #include <cstring>
+#include <map>
+#include <span>
+#include <string>
 #include <iostream>
 
 namespace ds = strix::minimax::dspark;
@@ -147,6 +153,75 @@ int main() {
     second.admit(a); first.admit(a);
     check(std::string_view(first.reason) == "plain:concurrency" && std::string_view(second.reason) == "plain:structural_v1_prose",
           "request isolation and no burst-drain reactivation");
+    {   // The served Markov chain form: the same resolver as the rank CLI (markov_form.hpp).
+        std::map<std::string, std::string> vars;
+        const auto env = [&](const char* name) -> const char* {
+            const auto it = vars.find(name);
+            return it == vars.end() ? nullptr : it->second.c_str();
+        };
+        const auto throws = [&](bool baseline, bool ab) {
+            try { (void)ds::resolve_markov(env, baseline, ab); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        auto c = ds::resolve_markov(env, false, false);
+        check(c.form == ds::MarkovForm::cand && c.candidates == 4096U && c.high_norm == 8192U && c.device_exchange && c.check,
+              "markov default: cand C4096 |H|8192 device exchange, chain check");
+        check(ds::resolve_markov(env, true, false).form == ds::MarkovForm::full, "markov baseline: full chain");
+        vars["STRIX_MM_MARKOV"] = "";
+        check(ds::resolve_markov(env, false, false).form == ds::MarkovForm::cand, "markov empty = unset");
+        vars["STRIX_MM_MARKOV"] = "full";
+        check(ds::resolve_markov(env, false, false).form == ds::MarkovForm::full, "markov explicit full");
+        vars["STRIX_MM_MARKOV"] = "cand";
+        check(ds::resolve_markov(env, true, false).form == ds::MarkovForm::cand, "markov explicit cand wins over baseline");
+        vars["STRIX_MM_MARKOV"] = "ab";
+        check(throws(false, false) && ds::resolve_markov(env, false, true).form == ds::MarkovForm::ab,
+              "markov ab: rank CLI only");
+        for (const char* bad : {"FULL", "cand ", "1", "on"}) {
+            vars["STRIX_MM_MARKOV"] = bad;
+            check(throws(false, true), "markov form rejects other spellings");
+        }
+        vars.erase("STRIX_MM_MARKOV");
+        vars["STRIX_MM_MARKOV_C"] = "1024"; vars["STRIX_MM_MARKOV_H"] = "2048";
+        vars["STRIX_MM_MARKOV_XCHG"] = "host"; vars["STRIX_MM_MARKOV_CHECK"] = "0";
+        c = ds::resolve_markov(env, false, false);
+        check(c.candidates == 1024U && c.high_norm == 2048U && !c.device_exchange && !c.check, "markov explicit settings");
+        for (const char* bad : {"0", "-1", "1048577", "12x", " 12", "4096 ", "+4", "nan"}) {
+            vars["STRIX_MM_MARKOV_C"] = bad;
+            check(throws(false, false), "markov C: positive integer up to 2^20");
+        }
+        vars["STRIX_MM_MARKOV_C"] = "1048576";
+        check(ds::resolve_markov(env, false, false).candidates == ds::kMarkovSetLimit, "markov C limit inclusive");
+        vars["STRIX_MM_MARKOV_XCHG"] = "gpu";
+        check(throws(false, false), "markov exchange: device or host");
+        vars.clear();
+        // Agreement words: exact for every C / |H| in range, the full chain independent of its unused settings.
+        ds::MarkovConfig a1, a2;
+        check(ds::markov_agreement_word(a1) == 0xe0001000U && ds::markov_agreement_sets(a1) == 8192U, "markov agreement default");
+        a2.candidates = 4097U;
+        check(ds::markov_agreement_word(a1) != ds::markov_agreement_word(a2), "markov agreement: C");
+        a2 = a1; a2.high_norm = 8193U;
+        check(ds::markov_agreement_sets(a1) != ds::markov_agreement_sets(a2), "markov agreement: |H|");
+        a2 = a1; a2.device_exchange = false;
+        check(ds::markov_agreement_word(a1) != ds::markov_agreement_word(a2), "markov agreement: exchange form");
+        a2 = a1; a2.check = false;
+        check(ds::markov_agreement_word(a1) != ds::markov_agreement_word(a2), "markov agreement: chain check");
+        a2 = a1; a2.candidates = ds::kMarkovSetLimit;
+        check((ds::markov_agreement_word(a2) & 0x1fffffU) == ds::kMarkovSetLimit, "markov agreement: C 2^20 encoded exactly");
+        ds::MarkovConfig f1, f2;
+        f1.form = f2.form = ds::MarkovForm::full;
+        f2.candidates = 1U; f2.high_norm = 1U; f2.device_exchange = false;
+        check(ds::markov_agreement_word(f1) == 0U && ds::markov_agreement_sets(f1) == 0U &&
+              ds::markov_agreement_word(f1) == ds::markov_agreement_word(f2) &&
+              ds::markov_agreement_sets(f1) == ds::markov_agreement_sets(f2), "markov agreement: full chain");
+        check(ds::markov_agreement_word(f1) != ds::markov_agreement_word(a1), "markov agreement: cand vs full");
+        // Chain hash: FNV-1a 64 reference values, order sensitive.
+        constexpr std::array<std::uint32_t, 2> ab{1U, 2U}, ba{2U, 1U};
+        std::uint64_t ref = 14695981039346656037ULL;
+        for (const auto id : ab) ref = (ref ^ id) * 1099511628211ULL;
+        check(ds::chain_hash(ds::kChainHashSeed, ab) == ref && ds::chain_hash(ds::kChainHashSeed, ab) != ds::chain_hash(ds::kChainHashSeed, ba),
+              "markov chain hash");
+        check(ds::chain_hash(ds::kChainHashSeed, std::span<const std::uint32_t>{}) == ds::kChainHashSeed, "markov chain hash: empty");
+    }
     std::cout << "auto policy: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

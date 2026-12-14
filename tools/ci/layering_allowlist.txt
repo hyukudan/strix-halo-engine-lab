@@ -176,7 +176,7 @@ raw-getenv apps/glm_serve_main.cpp 1
 raw-getenv apps/hip_decode_options.hpp 4
 raw-getenv apps/hip_decode_token_main.cpp 6
 raw-getenv apps/hip_mtp_decode_bridge.hpp 1
-raw-getenv apps/minimax_rank_main.cpp 5
+raw-getenv apps/minimax_rank_main.cpp 4
 raw-getenv apps/qwen_effective_config.hpp 2
 raw-getenv apps/qwen_mtp_bundle.hpp 2
 raw-getenv apps/qwen_prefill_options.hpp 1

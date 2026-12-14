@@ -3747,7 +3747,68 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 - **Exactness evidence:** Target verify is unchanged, so committed tokens equal plain greedy (ids == greedy on every gated session); top-C v2 payloads == v1 == CPU, including ties, +/-0 and NaN.
 - **Off switch:** STRIX_MM_MARKOV=full (C/H/TOPC: 1024/2048/v1)
 - **Measured gain:** ~1.7 ms saved per draft; DSpark median tok/s +1.1 to +1.6 % across json/code/English/Spanish prompts, acceptance unchanged
-- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
+- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp), [shared form resolver](../src/minimax/dspark/markov_form.hpp), [serve drafts](../src/minimax/serve/minimax_device_draft.hpp)
+- **Serve:** the pair server binds the same form for paired-head drafts (startup rank agreement of form, C, |H|, exchange and check; `rank R: MiniMax dspark markov ... blocks= fallbacks= checks=` at shutdown). The measured gain above is the rank CLI's; serve native timing is pending.
+
+<a id="mm-markov-device-gate"></a>
+
+### DSpark Markov device gate
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_MARKOV_DEVICE_GATE`. **Default:** 0 (opt-in, EXACT schedule; native receipt pending).
+
+With the candidate form and the device payload exchange, each drafted block waits on the host three times: after the
+top-C selection, for the two count arrays, and for the picks. With `=1` the shared gated chain kernels
+(`gated_cand_kernel` / `gated_pick_kernel`, [admission predicate](../include/strix/spec/dspark/markov_cand_gate.hpp))
+test both payloads' counts on the device. The counts then return with the picks, so the block has one copy and one
+wait.
+
+- **Preconditions:** `STRIX_MM_MARKOV=cand` (or `ab` sessions running cand) and `STRIX_MM_MARKOV_XCHG=device`. With the
+  host exchange the payload is already on the host, so the form stays `host` (reason `host-exchange`). The full chain
+  reports `full-chain`.
+- **Fallback notice:** A nonfinite base logit refuses the chain on both ranks at the same block (the gated kernels write
+  nothing). Both ranks return false after the single wait and run the full chain, as the host form does. Shutdown line:
+  `gate=device host-waits= refused=`.
+- **Exactness evidence:** The admitted chain uses the same kernel bodies, payload and order as the host form, so it
+  proposes the same drafts bit for bit. The target verifies every token. Host tests: the predicate equals the
+  incumbent decision on all 3^14 count patterns at three values of C, plus a two-rank protocol model. ISA: all 9
+  pre-existing candidate-chain kernels are identical. The two gated kernels have 0 scratch and 0 spills.
+- **Off switch:** `STRIX_MM_MARKOV_DEVICE_GATE=0` (default). Any value other than 0 or 1 is refused.
+- **Implementation:** [form resolver](../src/minimax/dspark/markov_form.hpp), [CandMarkov::draft_gated](../src/minimax/dspark/markov_cand.hip).
+
+<a id="mm-dspark-tp2"></a>
+
+### DSpark output-split drafter (TP2)
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_DSPARK_TP2` (`0`/`none`, `mlp`, `1`/`all`). **Default:** 0 (opt-in, EXACT
+schedule; native receipt pending).
+
+The 5-layer MXFP8 drafter body (1.72 GB) is replicated, so each rank reads all of it for every drafted block. With the
+split, rank r stores and reads only its half of the output rows of the split linears. One device exchange of the two
+`[rows][n]` halves, followed by two strided copies, rebuilds the full activation on both ranks
+([plan](../include/strix/spec/dspark/output_split.hpp)).
+
+| Set | Split kinds | Exchanges per layer | Weights read per rank and draft | Saved per rank |
+|---|---|---|---|---|
+| none | — | 0 | 1.72 GB | — |
+| mlp | gate, up, down | 2 (252 KiB sent at 7 rows) | 1.14 GB | 0.58 GB (−2.7 ms at 215 GB/s, floor) |
+| all | q, o, gate, up, down | 4 (448 KiB sent at 7 rows) | 0.88 GB | 0.84 GB (−3.9 ms at 215 GB/s, floor) |
+
+The saving also applies to device memory, per node.
+
+- **Preconditions:** Two ranks, the drafter's built-in MXFP8 linears (no `--dspark-exl3`; its hook carries whole
+  matrices), and block passes in lockstep (no `STRIX_MM_SERVE_SLOT_DRAFT` slot-owner drafts). `STRIX_MM_BASELINE=1`
+  resolves off. Both ranks agree the placement with one `peer2` before the upload. A mismatch aborts both ranks.
+- **Exactness evidence:** Every output element is still one rank's complete dot product of its own weight row, in the
+  kernel's own order. The gathered activations equal the replicated ones bit for bit, so the drafts are unchanged and
+  the target verifies every token. Host test: a replica of the kernels' lane order (chunk-16, xor butterfly), split vs
+  replicated, bitwise at 1, 7 and 32 rows on both ranks, with a negative control. ISA: all 89 drafter kernels are
+  identical, with no new kernel and no new device buffer (the halves use the pass's existing activation buffers).
+- **Cost to measure:** 20 (all) or 10 (mlp) device exchanges per drafted block, plus 2 strided copies each. Whether
+  they cost less than the bytes they save depends on the link's small-message latency, so the default stays off until
+  an ABBA receipt.
+- **Off switch:** `STRIX_MM_DSPARK_TP2=0` (default). Any value other than those listed is refused.
+- **Implementation:** [drafter](../src/minimax/dspark/hip_minimax_dspark.hip) (`gather_halves`, `split_linear`), serve
+  startup ([serve_runtime.cpp](../src/minimax/serve/serve_runtime.cpp)), rank CLI spec sessions.
 
 <a id="mm-pf-core-v4"></a>
 
