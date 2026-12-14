@@ -47,6 +47,7 @@ struct Request {
     // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
+    profile::moe_expansion::Request moe_expansion{};
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };

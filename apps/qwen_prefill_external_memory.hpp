@@ -35,7 +35,8 @@ inline PrefillExternalMemory qwen_prefill_external_memory(const Options& o, cons
     const auto owner=[&](std::uint64_t rows) {
         // The exact grouped route's lists live in the compiled arena. The A8
         // bound includes every retained partial-row CSR variant.
-        if(!o.prompt_grouped_moe && q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
+        if(!o.prompt_grouped_moe && !o.product_profile.moe_expansion.active() &&
+           q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
                 static_cast<std::uint32_t>(rows))) {
             const auto csr=q51_known_rows::prefill_csr_inventory(static_cast<std::uint32_t>(rows),
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token));

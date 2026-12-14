@@ -115,6 +115,21 @@ int main(int argc, char** argv) {
                 "--asset", "model.gguf", "--print-effective-config"}, factories);
             CHECK(result.code == 0 && result.out.find("\"profile\":\"turbo\"") != std::string::npos &&
                   result.out.ends_with("native config\n") && !profile::model_preset());
+            const auto width = invoke({"serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
+                "--moe-topk", "16", "--profile", "quality", "--moe-norm-scale=eq4", "--concurrency", "4",
+                "--print-effective-config"}, factories);
+            CHECK(width.code == 0 && width.out.find("\"executed_k\":16") != std::string::npos &&
+                  width.out.find("\"norm_scale\":\"eq4\"") != std::string::npos &&
+                  width.out.find("\"loop\":") == std::string::npos);
+            const auto native_width = invoke({"serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
+                "--moe-topk", "8", "--profile", "quality", "--moe-norm-scale=eq4", "--print-effective-config"}, factories);
+            CHECK(native_width.code == 0 && native_width.out.find("\"executed_k\":8") != std::string::npos &&
+                  native_width.out.find("\"norm_scale\":\"none\"") != std::string::npos &&
+                  native_width.out.find("\"arithmetic_base\":\"exact\"") != std::string::npos &&
+                  native_width.out.find("\"loop\":") == std::string::npos);
+            const auto unsupported = invoke({"serve", "--registry-root", root, "--model", "glm5",
+                "--moe-topk", "12", "--print-effective-config"}, factories);
+            CHECK(unsupported.code != 0 && unsupported.error.find("--moe-topk") != std::string::npos);
             const auto host = invoke({"serve", "--registry-root", root, "--model", "qwen3.8-27b", "--profile=turbo",
                 "--backend", "cuda", "--print-effective-config"}, factories);
             CHECK(host.code == 0 && host.out.find("\"policy\":\"fp8\"") != std::string::npos);

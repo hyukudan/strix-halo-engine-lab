@@ -250,6 +250,7 @@ public:
     // ids reach rank 1 as prompt / verify rows. A backend that samples on the device with collective_reads makes
     // rank 1 build its own equal sampler from the policy sent by sample_final / sample_round.
     void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) override;
+    void bind_score_selection(std::uint32_t lane) override;
     void control(std::span<const std::uint32_t> words) override;
 
     // Delivers the queued commits / releases with no forward (an idle heartbeat for transports with a timeout).
@@ -306,6 +307,7 @@ private:
         std::uint64_t request_id = 0;
         std::vector<std::uint32_t> traits;
         std::shared_ptr<TokenSampler> sampler;  // rank 0 only (bind_sampler), bound again after a refused restore
+        bool score_selection = false;
     };
     std::set<std::uint64_t> lane_live_, peer_absent_;
     std::vector<Bind> binds_;

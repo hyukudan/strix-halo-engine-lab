@@ -7,13 +7,16 @@
 #include "hy4/serve/session_service.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/gguf_reader.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
 #include "hy4/serve/lane_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/serve/serial_session_service.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include <algorithm>
@@ -107,6 +110,15 @@ void mixed_round_binding() {
     check(h::effective_config(h::parse_options(args), mtp).dump() == baseline,
           "mixed rounds off has byte-identical Hy4 config");
     env::apply(arms, arms.arms[1]);
+    for (const auto* count : {"9", "16", "32"}) {
+        const auto plain = h::parse_options(std::vector<std::string>{"--slots", count, "--no-mtp"});
+        const auto plan = h::served_decode(plain, mtp);
+        const auto document = h::effective_config(plain, mtp);
+        const auto& spec = *document.find("speculation");
+        check(plan.wide_cohort && !plan.mtp && !plan.speculation.enabled && plan.verify_rows >= plain.slots &&
+                  spec.find("verify_round_rows")->as_int() == plan.verify_rows && !spec.find("shared_row_cost")->as_bool(),
+              "turning off mixed drafts preserves all admitted anchors and declines draft pricing");
+    }
     const auto options = h::parse_options(args);
     sv::CohortConfig incumbent;
     incumbent.lane_speculation.enabled = true;
@@ -270,6 +282,10 @@ void option_tests() {
             for (const auto* tier : {"exact", "fast", "turbo"}) {
                 const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--profile", tier});
                 const auto spec = spec_of(tp);
+                const auto plan = h::served_decode(tp, facts);
+                check(plan.tensor_contract() == 3U && plan.load_mtp() == (tp.pair_rank == 0U) &&
+                          spec.find("mtp_resident")->as_bool() == plan.load_mtp(),
+                      "the HTTP tensor ranks agree on verification and only rank 0 loads the MTP block");
                 check(tp.tp_speculation && enabled(tp) && source(tp) == "\"default\"" &&
                           spec.find("mtp")->as_bool() && spec.find("lookup")->as_bool() &&
                           spec.find("drafter_rank")->dump() == "0" && !spec.find("sampled_drafts")->as_bool() &&
@@ -280,6 +296,8 @@ void option_tests() {
         // --no-mtp: plain tensor lane, the shared CLI opt-out source (the ids of plain greedy decode).
         for (const auto* rank : {"0", "1"}) {
             const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--no-mtp"});
+            check(h::served_decode(tp, facts).tensor_contract() == 0U && !h::served_decode(tp, facts).load_mtp(),
+                  "plain tensor verification has no resident MTP block on either rank");
             check(!enabled(tp) && source(tp) == "\"cli-opt-out\"" && !spec_of(tp).find("mtp")->as_bool() &&
                       !h::served_speculation(tp, facts).enabled,
                   std::string("--tp2 --no-mtp decodes plain (rank ") + rank + ")");
@@ -321,7 +339,7 @@ void option_tests() {
               refusal({"--sessions"}).find("layer pair only") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
           "one-node retention and pair flags are refused by name");
-    // Slots above one: the server's regime declines pf_mha (one sequence's halo rows) instead of failing at load.
+    // Slots above one: decline the single-slot pf_mha route before load.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
         const auto config = h::effective_config(
@@ -335,6 +353,39 @@ void option_tests() {
                       .find("profile_declines") == nullptr,
               "one slot and EXACT keep the incumbent effective configuration document");
     }
+}
+
+void pack_stop_tests() {
+    namespace gg = strix::gguf;
+    gg::FileInfo info;
+    info.metadata.resize(3);
+    info.metadata[0].key = "general.architecture";
+    info.metadata[0].string_value = h::kArchitecture;
+    info.metadata[1].key = "tokenizer.chat_template";
+    info.metadata[1].string_value = "set HYTK = 'opensource' reasoning_effort not in ['high']";
+    auto& eos = info.metadata[2];
+    eos.key = "tokenizer.ggml.eos_token_id";
+    const auto admitted = [&] {
+        try { return h::pack_facts({}, info).dialect_from_pack; }
+        catch (const std::invalid_argument&) { return false; }
+        catch (const std::out_of_range&) { return false; }
+    };
+    eos.type = gg::ValueType::int32;
+    eos.signed_value = 120025;
+    check(admitted(), "signed template EOS");
+    eos.signed_value = 42;
+    check(!admitted(), "wrong signed EOS");
+    eos.signed_value = -1;
+    check(!admitted(), "negative EOS");
+    eos.signed_value.reset();
+    eos.type = gg::ValueType::uint32;
+    eos.unsigned_value = 120025U;
+    check(admitted(), "unsigned template EOS");
+    eos.unsigned_value = 42U;
+    check(!admitted(), "wrong unsigned EOS");
+    eos.type = gg::ValueType::uint64;
+    eos.unsigned_value = (1ULL << 32U) + 120025U;
+    check(!admitted(), "oversized EOS cannot wrap to a valid stop");
 }
 
 void shell_tests(const std::filesystem::path& root) {
@@ -678,6 +729,135 @@ void request_tests() {
     }
 }
 
+// Publish one byte per token so both multibyte text and every marker cross
+// delivery boundaries. Exercise the actual serial owner and HTTP parser.
+struct ScriptEngine final : sv::GenerationEngine {
+    explicit ScriptEngine(std::string suffix, bool samples) : suffix_(std::move(suffix)), samples_(samples) {}
+    std::uint64_t context_tokens() const override { return 8192U; }
+    bool supports_sampling() const override { return samples_; }
+    sv::GenerationStats generate(sv::GenerationJob& job) override {
+        const auto prompt = ByteTokenizer{}.decode(job.prompt);
+        const auto tag = [&](const char* name) { return "<" + std::string(name) + suffix_ + ">"; };
+        std::string text;
+        if (prompt.find("reasoning_effort:no_think") == std::string::npos)
+            text = "  caf\xc3\xa9 \xe6\x9d\xb1 \n\t  " + tag("/think") + "\n ";
+        text += "Done \xf0\x9f\x8c\x8d!";
+        if (prompt.find("TOOL") != std::string::npos)
+            text += " \n  " + tag("tool_calls") + tag("tool_call") + "get_weather" + tag("arg_key") +
+                    "city" + tag("/arg_key") + tag("arg_value") + "Paris" + tag("/arg_value") +
+                    tag("/tool_call") + tag("/tool_calls");
+        sv::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        if (job.sampling.temperature > 0) {
+            if (!samples_ || job.sampling.seed != 42U) throw std::logic_error("wrong serial sampling policy");
+            stats.sampling = "sampling-v1";
+        }
+        if (job.on_admitted) job.on_admitted();
+        for (const char c : text) {
+            const std::uint32_t token = static_cast<unsigned char>(c);
+            if (!job.on_tokens(std::span(&token, 1))) break;
+            ++stats.generated_tokens;
+        }
+        stats.finish = "stop";
+        return stats;
+    }
+    std::string suffix_;
+    bool samples_;
+};
+
+struct Capture final : sv::HttpResponseWriter {
+    using Headers = std::vector<std::pair<std::string, std::string>>;
+    int status = 0;
+    std::string body;
+    void send(int code, std::string_view, std::string_view data, const Headers&) override { status = code; body = data; }
+    bool begin_stream(int code, std::string_view, const Headers&) override { status = code; return true; }
+    bool write(std::string_view data) override { body += data; return true; }
+    void end_stream() override {}
+    bool client_gone() const override { return false; }
+};
+
+std::pair<std::string, std::string> stream_text(const std::string& stream) {
+    std::string reason, answer, line;
+    std::istringstream input(stream);
+    while (std::getline(input, line)) {
+        if (!line.starts_with("data: ") || line == "data: [DONE]") continue;
+        const auto event = sv::parse_json(line.substr(6U));
+        check(!event.find("error"), "no SSE error event");
+        if (const auto* choices = event.find("choices"); choices && choices->size()) {
+            const auto* delta = choices->as_array().front().find("delta");
+            if (!delta) continue;
+            if (const auto* r = delta->find("reasoning_content")) reason += r->as_string();
+            if (const auto* a = delta->find("content"); a && a->is_string()) answer += a->as_string();
+        } else if (const auto* delta = event.find("delta")) {
+            const auto type = event.find("type")->as_string();
+            if (type == "response.reasoning_text.delta") reason += delta->as_string();
+            if (type == "response.output_text.delta") answer += delta->as_string();
+            if (type == "content_block_delta") {
+                if (const auto* r = delta->find("thinking")) reason += r->as_string();
+                if (const auto* a = delta->find("text")) answer += a->as_string();
+            }
+        }
+    }
+    return {reason, answer};
+}
+
+void streaming_tests() {
+    const auto options = h::parse_options(std::vector<std::string>{"--max-tokens", "512"});
+    const std::string user = R"("messages":[{"role":"user","content":"Hi"}])";
+    const std::string chat = "/v1/chat/completions";
+    const std::string reason = "caf\xc3\xa9 \xe6\x9d\xb1", answer = "Done \xf0\x9f\x8c\x8d!";
+    for (const auto* suffix : {":opensource", ":pack-42", ""}) {
+        const bool samples = *suffix != '\0';
+        h::PackFacts facts;
+        if (samples) facts.dialect.suffix = suffix;
+        sv::ApiConfig config;
+        h::bind_api(config, options, facts);
+        check(config.reasoning_end_marker == "</think" + facts.dialect.suffix + ">", "dialect end marker");
+        sv::SerialSessionService service(config, std::make_shared<ByteTokenizer>(),
+                                         std::make_unique<ScriptEngine>(facts.dialect.suffix, samples));
+        std::jthread owner([&](std::stop_token stop) {
+            const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+            service.runtime().run();
+        });
+        const auto call = [&](const std::string& path, const std::string& fields, int status = 200) {
+            sv::HttpRequest request;
+            request.method = fields.empty() ? "GET" : "POST";
+            request.target = request.path = path;
+            request.headers.emplace_back("content-type", "application/json");
+            if (!fields.empty()) request.body = "{" + fields + "}";
+            Capture response;
+            service.handle(request, response);
+            check(response.status == status, path + " expected HTTP " + std::to_string(status) + " got " +
+                      std::to_string(response.status) + " " + response.body.substr(0, 256));
+            return response.body;
+        };
+        const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+        check(caps.find("sampling")->find("sample")->as_bool() == samples && !caps.find("logit_transforms"),
+              "serial HTTP advertises the native sampler and refuses unsupported transforms");
+        const auto response = call(chat, user + R"(,"temperature":0.8,"seed":42)", samples ? 200 : 400);
+        call(chat, user + R"(,"logit_bias":{"3":2})", 400);
+        if (!samples) continue;
+        const auto buffered = sv::parse_json(response);
+        const auto& message = *buffered.find("choices")->as_array().front().find("message");
+        check(message.find("reasoning_content")->as_string() == reason && message.find("content")->as_string() == answer,
+              "buffered serial request preserves typed reasoning and UTF-8 content");
+        const auto streamed = [&](const std::string& path, const std::string& fields, bool thinking = true) {
+            const auto body = call(path, fields + R"(,"stream":true)");
+            const auto [r, a] = stream_text(body);
+            check(r == (thinking ? reason : "") && a == answer, path + " streamed fields match buffered output: " + r + "|" + a);
+            return body;
+        };
+        streamed(chat, user + R"(,"temperature":0.8,"seed":42)");
+        streamed(chat, user + R"(,"reasoning_effort":"no_think")", false);
+        streamed("/v1/responses", R"("input":"Hi")");
+        streamed("/v1/messages", user + R"(,"max_tokens":512,"thinking":{"type":"enabled"})");
+        const auto tools = std::string(R"("messages":[{"role":"user","content":"TOOL"}],"tools":)") + kTools;
+        const auto tool_stream = streamed(chat, tools);
+        check(tool_stream.find("get_weather") != std::string::npos && tool_stream.find("Paris") != std::string::npos &&
+                  tool_stream.find("<tool_call") == std::string::npos, "the tool frame stays out of text deltas");
+    }
+}
+
 void placement_tests(const std::filesystem::path& root) {
     namespace md = strix::profile::multi_device;
     const auto model = strix::model_description::load((root / "models/hy4-flash.toml").string());
@@ -847,18 +1027,19 @@ public:
     void bind_sampler(std::uint32_t, const std::shared_ptr<strix::TokenSampler>& sampler) override {
         request_.bind_sampler(sampler);
     }
+    void bind_score_selection(std::uint32_t) override { request_.bind_score_selection(); }
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
-        const auto sampler = request_.take_prompt_sampler();
+        const auto selection = request_.take_prompt();
         if (!first) throw std::logic_error("whole prompts only");
         if (on_prefill) on_prefill();
         pending_ = false;
         verified_ = false;
         ctx_.assign(tokens.begin(), tokens.end());
         scores_ = lane_logits(ctx_);
-        // As the HIP Lane: the prompt's logits stay readable only for a bound (sampled) request.
-        if (sampler) prompt_logits_ = scores_;
-        else prompt_logits_.clear();
-        anchor_ = h::prompt_anchor(scores_, sampler.get(), tokens.size());
+        request_.remember(selection, scores_);
+        score_reads.push_back(!request_.prompt_logits().empty());
+        target_only.push_back(selection.target_only());
+        anchor_ = h::prompt_anchor(scores_, selection.sampler.get(), tokens.size());
         anchors.push_back(anchor_);
         log.push_back("P:" + join_ids(tokens));
     }
@@ -878,7 +1059,7 @@ public:
         log.push_back("V:" + join_ids(tokens));
     }
     std::span<const float> read_final_logits(std::uint32_t) override {
-        return verified_ ? std::span<const float>(scores_) : std::span<const float>(prompt_logits_);
+        return verified_ ? std::span<const float>(scores_) : request_.prompt_logits();
     }
     std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
         return sampler.decide(read_final_logits(lane), position, nullptr).token;
@@ -895,18 +1076,20 @@ public:
     }
     void release(std::uint32_t) override {
         request_.release();
+        verified_ = false;
         pending_ = false;
         log.push_back("R");
     }
 
     std::vector<std::string> log;
     std::vector<std::uint32_t> anchors;
+    std::vector<bool> score_reads, target_only;
     std::function<void()> on_prefill;
 
 private:
     h::LaneRequest request_;
     std::vector<std::uint32_t> ctx_, window_;
-    std::vector<float> scores_, prompt_logits_;
+    std::vector<float> scores_;
     std::uint32_t anchor_ = 0;
     bool pending_ = false, verified_ = false;
 };
@@ -941,11 +1124,16 @@ void lane_request_tests() {
     auto sampler = std::make_shared<strix::TokenSampler>(policy);
     request.bind_sampler(sampler);
     check(request.bound(), "lane request: a sampled request binds its sampler");
-    check(request.take_prompt_sampler() == sampler, "lane request: the prompt takes the bound sampler");
-    check(!request.take_prompt_sampler(), "lane request: the next (greedy) prompt sees no sampler");
+    check(request.take_prompt().sampler == sampler, "lane request: the prompt takes the bound sampler");
+    check(!request.take_prompt().sampler, "lane request: the next (greedy) prompt sees no sampler");
     request.bind_sampler(sampler);
     request.release();
-    check(!request.bound() && !request.take_prompt_sampler(), "lane request: release drops an untaken binding");
+    check(!request.bound() && !request.take_prompt().sampler, "lane request: release drops an untaken binding");
+    request.bind_score_selection();
+    check(request.bound() && request.take_prompt().target_only() && !request.bound(), "one-shot host selection");
+    request.bind_score_selection();
+    request.release();
+    check(!request.take_prompt().target_only() && request.prompt_logits().empty(), "cancel before prefill drops the selector");
 
     // The anchor: the first maximum without a sampler, the sampler's draw at the prompt length with one.
     const std::vector<float> tie{1.0F, 3.0F, 3.0F, 0.5F};
@@ -993,13 +1181,46 @@ void lane_lockstep_tests() {
         decoder.submit(lane_request(2U, greedy_prompt, 12U, false));
         decoder.run();
         for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+        // CohortSession transfers the sampler to the transform and clears the
+        // request policy. Rank 0 still needs the scores of the very first row.
+        const auto transform = [&](unsigned id, bool sample, unsigned forced) {
+            auto request = lane_request(id, greedy_prompt, 5U, sample);
+            sv::LogitTransform policy;
+            policy.bias.emplace_back(forced, 80.0);
+            request.sampling.top_k = 1U;
+            auto sampler = sample ? std::make_shared<strix::TokenSampler>(request.sampling, request.sampler_options) : nullptr;
+            auto selector = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt, sampler);
+            request.sampling = {};
+            request.selection = selector;
+            request.selection_reads_logits = true;
+            decoder.submit(std::move(request));
+            decoder.run();
+            const auto done = decoder.take_finished();
+            if (forced >= kLaneVocab) {
+                check(done.size() == 1U && !done.front().error.empty() && done.front().ids.empty() &&
+                          selector->selected() == 0U && selector->reply_counts().empty(),
+                      "a refused transform publishes no tokens or penalty history");
+            } else {
+                check(done.size() == 1U && done.front().error.empty() && done.front().ids == std::vector<std::uint32_t>(5U, forced) &&
+                          selector->selected() == 5U && selector->reply_counts().at(forced) == 5U,
+                      "TP transform selects the first and all later ids, publishing each decision once");
+            }
+        };
+        transform(3U, false, 21U);
+        transform(4U, true, kLaneVocab);
+        transform(5U, true, 22U);
+        decoder.submit(lane_request(6U, greedy_prompt, 7U, false));
+        decoder.run();
+        const auto retry = decoder.take_finished();
+        check(retry.size() == 1U && retry.front().ids == greedy_ids(greedy_prompt, 7U) && retry.front().error.empty(),
+              "plain greedy after a refusal and a sampled transform starts with fresh state");
         replica.close();
     } catch (const std::exception& e) {  // e.g. a sampled first id read from an empty prompt row
         lead_error = e.what();
         t0.abort(lead_error);  // the follower leaves follow_cohort
     }
     follower.join();
-    check(lead_error.empty(), "tp lane lockstep: the lead served both requests (" + lead_error + ")");
+    check(lead_error.empty(), "tp lane lockstep: the lead served the requests (" + lead_error + ")");
     check(follower_error.empty(), "tp lane lockstep: the follower ends at close (" + follower_error + ")");
     check(results.size() == 2U && results[0].error.empty() && results[1].error.empty(), "tp lane lockstep: both served");
     if (results.size() == 2U) {
@@ -1007,6 +1228,11 @@ void lane_lockstep_tests() {
         const strix::TokenSampler expected(sampled.sampling, sampled.sampler_options);
         const auto draw =
             expected.decide_uncounted(lane_logits(sampled_prompt), sampled_prompt.size(), nullptr).token;
+        auto serial = sampled_prompt;
+        for (unsigned i = 0; i < 6U; ++i)
+            serial.push_back(expected.decide_uncounted(lane_logits(serial), serial.size(), nullptr).token);
+        check(results[0].ids == std::vector<std::uint32_t>(serial.end() - 6, serial.end()),
+              "all fixed-seed sampled ids match the serial score-row reference");
         check(!results[0].ids.empty() && results[0].ids.front() == draw,
               "tp lane lockstep: the sampled request's first id is the sampler's draw over the prompt's logits");
         check(!lead.anchors.empty() && lead.anchors.front() == draw,
@@ -1017,7 +1243,11 @@ void lane_lockstep_tests() {
         check(!results[1].ids.empty() && results[1].ids.front() == lane_argmax(greedy_prompt),
               "tp lane lockstep: the greedy request's first id is the first maximum");
     }
-    check(lead.anchors.size() == 2U && follow.anchors.size() == 2U && lead.anchors.back() == follow.anchors.back(),
+    check(lead.score_reads == std::vector<bool>{true, false, true, true, true, false} &&
+              lead.target_only == std::vector<bool>{false, false, true, true, true, false} &&
+              follow.score_reads == std::vector<bool>(6U, false) && lead.read_final_logits(0U).empty(),
+          "only a deciding sampler or transform retains prompt scores, and only through release");
+    check(lead.anchors.size() == 6U && follow.anchors.size() == 6U && lead.anchors.back() == follow.anchors.back(),
           "tp lane lockstep: both ranks hold the same greedy anchor");
     check(!lead.log.empty() && lead.log == follow.log, "tp lane lockstep: the same forward / commit sequence on both ranks");
     std::size_t passes = 0;
@@ -1070,9 +1300,11 @@ int main(int argc, char** argv) {
         check(argc == 2, "source fixture root passed");
         if (argc == 2) placement_tests(argv[1]);
         option_tests();
+        pack_stop_tests();
         mixed_round_binding();
         shell_tests(root);
         request_tests();
+        streaming_tests();
         admission_tests();
         lane_request_tests();
         lane_lockstep_tests();

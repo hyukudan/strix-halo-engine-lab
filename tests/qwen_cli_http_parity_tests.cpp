@@ -114,6 +114,8 @@ std::string resolved(const Options& o) {
       << " prefill_disabled=" << o.prefill_disabled << " exact_fp16=" << o.prefill_exact_fp16
       << " kv=" << o.kv.word() << '/' << static_cast<int>(o.kv.source) << '/' << o.kv.tier_word()
       << " attention_kv=" << static_cast<int>(o.attention_kv_storage) << " context=" << o.context_tokens
+      << " moe_k=" << o.moe_request.width.value_or(0U)
+      << " moe_scale=" << strix::profile::moe_expansion::word(o.moe_request.scale.value_or(strix::moe::NormScale::none))
       << ' ' << keepalive_resolution(o.http_serve ? (o.http_batch ? "http-cohort" : "http-single") : "cli");
     return s.str();
 }
@@ -173,6 +175,7 @@ std::vector<std::string> samples(std::string_view flag, strix::serve::config_fil
     static const std::map<std::string_view, std::vector<std::string>> known{
         {"--context", {"8192", "32768"}}, {"--deploy", {"auto"}}, {"--pair-form", {"single", "replica"}},
         {"--pair-mode", {"auto", "replica"}},
+        {"--moe-topk", {"off", "8"}}, {"--moe-norm-scale", {"none", "off"}},
         {"--residency", {"register", "copy"}}, {"--model-retained-budget", {"68719476736"}},
         {"--model-setup-peak-budget", {"68719476736"}}, {"--q8-decode-layout", {"native", "planes4"}},
         {"--http-sampling", {"greedy", "sample", "reject"}}, {"--kv", {"int8", "bf16", "int4"}},
@@ -193,6 +196,31 @@ const std::map<std::string_view, std::string_view> intentional{
     {"--http-default-min-p", "retired on every route (a server-only sampling default would change the stream)"},
     {"--mtp-bundle", "exclusive with the explicit MTP fixture; the bundle tests cover discovery and depth"},
 };
+
+void moe_sampling_parity() {
+    const auto model = strix::ModelContract::qwen4_35b_a3b();
+    for (const char* width : {"8", "10", "12", "16"}) {
+        auto cli = parse({"decoder", "MODEL", "1", "--generate", "2", "--profile", "exact", "--no-mtp",
+                          "--moe-topk", width, "--moe-norm-scale", "eq4", "--top-k", "5", "--temperature", "0.5"});
+        auto http = parse({"decoder", "MODEL", "--http-serve", "--http-batch", "0", "--profile", "exact",
+                           "--no-mtp", "--moe-topk", width, "--moe-norm-scale=eq4", "--http-sampling", "sample"});
+        bind_moe_expansion(cli, model);
+        bind_moe_expansion(http, model);
+        const auto& policy = cli.product_profile.moe_expansion;
+        expect(policy.json().dump() == http.product_profile.moe_expansion.json().dump() &&
+               serial_moe_http(http) && !http.http_selection_mtp && !http.http_batch,
+               "MoE CLI and single-request HTTP resolve one target policy");
+        strix::serve::SamplingParameters sampling;
+        sampling.top_k = 5;
+        sampling.temperature = 0.5;
+        const auto sampler = strix::serve::job_sampling_policy(sampling);
+        const auto cli_sampler = mtp_sampling_policy(cli.mtp);
+        expect(cli_sampler.top_k == 5 && sampler.top_k == cli_sampler.top_k &&
+               sampler.temperature == cli_sampler.temperature && http.http_sampling_policy == "sample" &&
+               policy.executed_k() == *cli.moe_request.width && policy.active() == (policy.executed_k() != 8),
+               "sampling top_k is independent of routed expert width");
+    }
+}
 
 void parity_sweep() {
     using strix::serve::config_file::Kind;
@@ -371,6 +399,7 @@ void drafter_bundle_parity() {
 int main() {
     route_inputs();
     parity_sweep();
+    moe_sampling_parity();
     keepalive_binding_shared();
     keepalive_parity();
     registry_sweep();

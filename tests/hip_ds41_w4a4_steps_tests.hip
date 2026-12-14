@@ -1,6 +1,7 @@
 // DS41 W4A4 streamed image on the device against the host build it replaces, bit for bit: banks of the DS41 storage
 // (IQ2_XXS gate / up, Q2_K down; random blocks with finite scales), the resident step table searched on the device
-// (grouped_iu4a4_csr::hip::enqueue_stream_gguf_steps, the policy's mse_clip rule; and amax) against the host build of
+// (grouped_iu4a4_csr::hip::enqueue_stream_gguf_steps, the policy's mse_clip rule; amax; and the 16-level mse_s16 rule of
+// STRIX_DS41_W4A4_WEIGHT, signed steps and codes in [-8, 7]) against the host build of
 // the earlier binding (strix::ds41::decode_* rows + grouped_iu4a4_csr::build_matrix), then the codes the pass encodes at
 // those steps (enqueue_stream_gguf) against the host build's codes. Skip = 77 without a HIP device.
 #include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_IU4 of core/iu4a4_dense.hpp (included by the CSR binding)
@@ -98,7 +99,7 @@ int main() {
     ok(hipMalloc(&raw, layout.bytes + 256U), "scratch");
     auto* scratch = static_cast<std::uint8_t*>(raw);
     int failures = 0;
-    for (const auto rule : {csr::rot::WeightRule::mse_clip, csr::rot::WeightRule::amax}) {
+    for (const auto rule : {csr::rot::WeightRule::mse_clip, csr::rot::WeightRule::amax, csr::rot::WeightRule::mse_s16}) {
         // Host build of the earlier binding: DS41's decoders, build_matrix (codes and steps).
         std::vector<std::uint8_t> gc(std::size_t{kExperts} * gcb, 0U), dc(std::size_t{kExperts} * dcb, 0U);
         std::vector<float> table(csr::step_table_floats(kExperts, kHidden, kInter, true));
@@ -117,7 +118,7 @@ int main() {
         ok(hipMalloc(&sp, table.size() * sizeof(float)), "steps");
         auto* steps = static_cast<float*>(sp);
         ok(csr::hip::enqueue_stream_gguf_steps(w, kExperts, kHidden, kInter, true, rule, rule, steps, nullptr), "device steps");
-        ok(csr::hip::enqueue_stream_gguf(w, kExperts, kHidden, kInter, true, steps, scratch, nullptr), "device codes");
+        ok(csr::hip::enqueue_stream_gguf(w, kExperts, kHidden, kInter, true, steps, scratch, nullptr, rule, rule), "device codes");
         ok(hipDeviceSynchronize(), "sync");
         const auto got_steps = download(steps, table.size());
         const auto got_codes = download(scratch, layout.bytes);
@@ -126,7 +127,7 @@ int main() {
         const bool codes_same = std::memcmp(got_codes.data() + layout.gate_up_codes, gc.data(), gc.size()) == 0 &&
                                 std::memcmp(got_codes.data() + layout.down_codes, dc.data(), dc.size()) == 0;
         std::printf("ds41 w4a4 streamed image (IQ2_XXS / Q2_K, %s): %zu of %zu steps differ, codes %s the host build\n",
-                    rule == csr::rot::WeightRule::mse_clip ? "mse_clip" : "amax", step_diff, table.size(), codes_same ? "equal" : "DIFFER from");
+                    csr::rot::identity(rule), step_diff, table.size(), codes_same ? "equal" : "DIFFER from");
         failures += step_diff != 0U || !codes_same ? 1 : 0;
         ok(hipFree(sp), "free");
     }

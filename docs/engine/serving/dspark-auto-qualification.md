@@ -10,10 +10,11 @@ baseline mode): the structural cells below, and a prompt they call prose also ge
 (`auto:probe_v1`) on a route that chooses each round's drafts from observed acceptance, which is the
 shared lane-speculation regime (`STRIX_SERVE_MIXED_ROUNDS`, the serving default where the cohort route,
 the drafter and its assets are present; `=0` or `STRIX_MM_SERVE_LANE_SPEC=0` keep the legacy schedule).
-Without such a gate `probe-v1` equals `structural-v1`. Prompts above `max_rows` keep a context: the
-prefill runs chunk-serial and streams each chunk's taps to the drafter, and such a context yields to a
-resident reusable prefix (`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit and
-`plain:grouped_taps_unqualified`). The context cap defaults to 8. Generated tokens are the target's
+Without such a gate `probe-v1` equals `structural-v1`. With one slot, the default context limit is
+`max_rows` so longer prompts can interleave chunks. Multiple slots default to allowing longer
+contexts outside baseline mode. `STRIX_MM_SERVE_DSPARK_LONG=0` sets the one-chunk limit and
+`1` allows longer contexts. An admitted long context yields to a reusable prefix and otherwise
+streams each chunk's taps to the drafter in serial order. The context cap defaults to 8. Generated tokens are the target's
 greedy tokens in every case. These serving defaults have host coverage only: the paired measurement
 below has not been run for `probe-v1`, long prompts or C2..C8, and
 `STRIX_MM_DSPARK_PRIOR=structural-v1` restores the frozen prior.
@@ -34,7 +35,7 @@ Thresholds are constants in `minimax_auto.hpp`; changing them requires a new pri
 - **Long:** at least **6551 prompt tokens**, including the boundary fixture. This length rule
   supersedes the earlier design's proposal that length alone never promotes. With
   `STRIX_MM_SERVE_DSPARK_LONG=0`, prompts above the engine chunk remain
-  `plain:grouped_taps_unqualified`; the default streams their taps without enlarging max_rows.
+  `plain:grouped_taps_unqualified`. This is also the single-slot default.
 - **JSON:** at least **2 matched delimiter pairs** and **2 quoted-key/colon patterns**,
   with `100 * (2 * pairs) >= 2 * byte_count` (2% delimiter density). Curly/square delimiters
   must be typed, balanced and outside double-quoted strings; backslash escapes are honored,

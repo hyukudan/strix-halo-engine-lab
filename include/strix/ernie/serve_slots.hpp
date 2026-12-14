@@ -25,6 +25,29 @@ struct ServeSnapshot {
     std::vector<std::byte> image;
 };
 
+// The rows of `prompt` a lane may keep from the rows it retained (`retained`: the tokens of those rows): the common
+// prefix, at most prompt.size() - 1 (the last prompt row is always read by a prefill call, which decides the first id),
+// cut to the HCA compressor group (kPoolRows): a resumed prefill then starts on a group boundary, so every attention piece
+// and pooled row of the suffix is the one the cold prompt computes. One rule for one node (LocalSlots) and the layer pair
+// (the lead's ResidentSlots; the follower checks the same rows against its own frontier).
+[[nodiscard]] inline std::uint64_t retained_prefix_rows(std::span<const std::uint32_t> retained,
+                                                        std::span<const std::uint32_t> prompt) noexcept {
+    if (prompt.empty()) return 0U;
+    const auto common = std::mismatch(retained.begin(), retained.end(), prompt.begin(), prompt.end());
+    const auto rows = std::min(static_cast<std::size_t>(common.first - retained.begin()), prompt.size() - 1U);
+    return rows - rows % kPoolRows;
+}
+
+// A pair lane that may run the model drafter keeps its draft context: the drafter reads the taps of the last
+// `sliding_window` prompt rows, which only the forward of the suffix writes (FollowerDraft::resume). Cap the kept rows so
+// that window lies in the suffix (at most one more compressor group of prefill); 0 keeps nothing.
+inline constexpr auto kDraftWindowRows = model::narrow<std::uint32_t>(draft_data::attention::sliding_window);
+[[nodiscard]] constexpr std::uint64_t draft_preserving_rows(std::uint64_t rows, std::uint64_t prompt_rows) noexcept {
+    if (prompt_rows <= kDraftWindowRows) return 0U;
+    const auto cap = prompt_rows - kDraftWindowRows;
+    return std::min(rows, cap - cap % kPoolRows);
+}
+
 // Committed-frontier book of the local rank: the SlotBook plans grouped rows, commit rolls rejected rows back.
 template<class Device>
 class ServeState {
@@ -286,10 +309,7 @@ public:
     std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                        std::span<const std::uint32_t>) const noexcept {
         if (!resident_reuse_ || lane >= lanes_.size() || prompt.empty() || settings_.approximate_prefill()) return 0;
-        const auto& cached = lanes_[lane].retained;
-        const auto candidate = std::mismatch(cached.begin(), cached.end(), prompt.begin(), prompt.end());
-        const auto rows = std::min(static_cast<std::size_t>(candidate.first - cached.begin()), prompt.size() - 1U);
-        return rows - rows % kPoolRows;
+        return retained_prefix_rows(lanes_[lane].retained, prompt);
     }
     std::uint64_t restore_slot(std::uint32_t lane, std::span<const std::uint32_t> prompt) {
         const auto rows = static_cast<std::uint32_t>(resident_prefix_rows(lane, prompt, {}));

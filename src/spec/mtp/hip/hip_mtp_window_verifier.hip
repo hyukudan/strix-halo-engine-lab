@@ -459,7 +459,8 @@ struct HipMtpWindowVerifier::Impl {
         // STRIX_WINDOW_ROUTE_LOG=1 (diagnostics, never timed): after each router step of a verify window, the
         // routed expert ids of every row ("route pos=P rows=R row=r layer=L ids=..." on stderr). Synchronizes.
         if(strix::env_number<double>("STRIX_WINDOW_ROUTE_LOG",0.0)!=0.0) for(auto& o:owners) {
-            const auto top_k=static_cast<std::size_t>(target->model().num_experts_per_token);
+            const auto top_k=static_cast<std::size_t>(moe::execution_top_k(target->compiled().moe_expansion,
+                target->model().num_experts_per_token, target->model().num_experts));
             o.window->set_window_step_observer([rows=o.rows,top_k](std::size_t,const std::function<ExecutionDispatchContext(std::uint32_t)>& row) {
                 const auto first=row(0);
                 if(first.op!=SerialOp::moe_route) return;

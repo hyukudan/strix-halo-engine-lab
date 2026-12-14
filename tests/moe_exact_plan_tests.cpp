@@ -226,6 +226,10 @@ int main() {
     require(strix::moe_core::exact_plan_admitted(128U, 10U, 512U), "128-row top-10 cohort union is admitted");
     require(!strix::moe_core::exact_plan_admitted(129U, 10U, 512U) && !strix::moe_core::exact_plan_admitted(16U, 8U, 513U) &&
         !strix::moe_core::exact_plan_admitted(0U, 8U, 256U), "steps past the block budget keep the dispatch sequence");
+    check(make_step(80U, 80U, 16U, 256U, true, 0, false));
+    check(make_step(8U, 8U, 12U, 256U, false, 0, false));
+    require(!strix::moe_core::exact_plan_admitted(81U, 16U, 256U) &&
+            !strix::moe_core::exact_plan_admitted(1U, 17U, 256U), "expanded plans keep both pair and slot bounds");
     // Launch admission: narrow windows by default; wide cohort unions only with the explicit wide switch.
     using strix::moe_core::exact_plan_fused_admitted;
     require(exact_plan_fused_admitted(8U, 8U, 256U, 8U, false, true, false), "narrow 8-row window is fused by default");

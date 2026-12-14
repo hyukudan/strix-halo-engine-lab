@@ -100,6 +100,10 @@ ninja -C build strix-hip-decode-token
 
 ## Command line
 
+For the optional Qwen4 HIP routed-width experiment, see
+[MoE top-k expansion and Eq. 4 scaling](../engine/moe-topk-expansion.md).
+The default width comes from the model.
+
 EXACT is bit-exact to the engine reference. The omitted profile depends on the
 model, backend and launcher. See [profile defaults by model](../toggles.md#profiles-and-automatic-admission).
 Under `--profile turbo`, qualified TURBO levers turn on automatically in
@@ -345,7 +349,11 @@ except that the single-session MTP route also takes `STRIX_DISPATCH_FUSE=1` for 
 MTP command below (groups 1-4, plus the known-prefix window options), with no other route, low-level or `--mtp-*`
 option, cohort, HTTP or diagnostic control, on a qualified target and checkpoint. A `--mtp-golden-dump` run (which
 writes the reference from an unfused run), `--mtp-metadata-only`, sampling, an explicit `--mtp-ngram-draft` mode
-and session or state import keep the historical environment.
+and session or state import keep the historical environment. The admitted resident server (HTTP and the serving
+prefix) takes `STRIX_DISPATCH_FUSE=1`, `STRIX_LM_HEAD_ROWS_LEAN=2` and `STRIX_LM_HEAD_COHORT_LEAN=1` with its prefill
+organisation, outside the YaRN rotary route; each keeps its `=0` switch and `STRIX_SERVE_PREFILL_ORG=0` declines the
+organisation. A JSON-constrained, penalized or logprobs request keeps its MTP window under the fuse. Host tests cover
+the resolution and the admission rule; the HTTP policy gate with the folds on has not been run on the device yet.
 Pre-main initialization retains the historical tiled settings and route-gated PLE reclaim for other clients.
 See the [full catalog](../optimizations.md#qwen-defaults) for every value and guard.
 

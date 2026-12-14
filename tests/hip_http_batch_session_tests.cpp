@@ -1,6 +1,7 @@
 // The real fixed-session batch HTTP adapter, with inert slots and a scripted
 // session runner. No device query, allocation, model weights or GPU execution.
 #include "../apps/hip_http_serve.hpp"
+#include "session_replay/legacy_reference.hpp"
 #include "strix/dist/communicator.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -11,6 +12,72 @@ using namespace strix;
 using namespace strix::decode_cli;
 namespace {
 void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
+
+// Inspect the actual service adapters before they open a listener. No model
+// or device is needed for either capabilities or startup-only field refusal.
+void expansion_capabilities(std::string_view route) {
+    Options options;
+    options.http_model_id = "test";
+    options.http_serve = true;
+    options.context_tokens = 8192;
+    options.mtp.enabled = route != "serial";
+    options.target_only_requested = !options.mtp.enabled;
+    options.http_batch = route == "auto" || route == "private" ? 4U : 0U;
+    options.serve_route = route == "private" ? "private" : "auto";
+    options.moe_request.set("--moe-topk", "12");
+    options.moe_request.set("--moe-norm-scale", "eq4");
+    const auto model = ModelContract::qwen4_35b_a3b();
+    bind_moe_expansion(options, model);
+    const auto tokenizer = serve::BpeTokenizer::from_parts({"a","b","<|endoftext|>"}, {1,1,3}, {}, "qwen35");
+    bool inspected = false;
+    const serve::ServiceFactory::ServeScoped inspect = [&](serve::SessionService& service) {
+        serve::HttpRequest req;
+        req.path = "/v1/capabilities";
+        req.method = "GET";
+        session_fixture::Writer response;
+        service.handle(req, response);
+        require(response.status == 200, "capabilities HTTP status");
+        const auto json = serve::parse_json(response.body);
+        const auto* width = json.find("moe_expansion");
+        require(width && width->dump() == options.product_profile.moe_expansion.json().dump() &&
+            width->find("executed_k") && width->find("executed_k")->as_int() == 12 &&
+            width->find("norm_scale") && width->find("norm_scale")->as_string() == "eq4" &&
+            width->find("draft") && width->find("draft")->as_bool() == options.mtp.enabled,
+            "HTTP expansion must match the resolved target and drafter");
+        const auto* draft_k = width->find("draft_top_k");
+        require(options.mtp.enabled ? draft_k && draft_k->as_int() == 8 : !draft_k,
+                "HTTP expansion preserves the trained draft width only with MTP");
+        if (route == "auto")
+            require(json.find("speculation") && json.find("speculation")->as_bool() &&
+                json.find("scheduler") && json.find("scheduler")->as_string() == "cohort" &&
+                json.find("decode_slots") && json.find("decode_slots")->as_int() == 4,
+                "expanded HTTP cohort keeps speculation and all four slots");
+        req.path = "/v1/completions";
+        req.method = "POST";
+        req.body = R"({"prompt":[0],"moe_topk":16,"max_tokens":1})";
+        session_fixture::Writer refused;
+        service.handle(req, refused);
+        require(refused.status == 400 && refused.body.find("moe_topk") != std::string::npos,
+                "HTTP request cannot change the startup width");
+        inspected = true;
+    };
+    if (options.http_batch) {
+        CompiledSerialExecution compiled;
+        compiled.moe_expansion = options.product_profile.moe_expansion.plan;
+        QualifiedMtpDraftPlan qualified;
+        ActivatedMtpDraftPlan activated;
+        std::vector<std::unique_ptr<MtpBatchRunner::Slot>> slots;
+        for (unsigned i = 0; i < options.http_batch; ++i) slots.push_back(std::make_unique<MtpBatchRunner::Slot>());
+        MtpBatchRunner runner(options, model, compiled, qualified, activated, {}, std::move(slots));
+        runner.slots_capacity = options.http_batch;
+        make_http_batch_serve(options, "test", {}, {}, tokenizer, {}, {}, &inspect)(runner);
+    } else {
+        const MtpServeRunner run = [](const MtpServeRequest&) -> MtpServeResult { throw std::logic_error("unexpected run"); };
+        make_http_serve(options, "test", {}, {}, {}, {}, {}, &inspect, tokenizer)(run, options.mtp.enabled);
+    }
+    require(inspected, "HTTP capabilities adapter was skipped");
+}
+
 void receipt_compatibility() {
     auto tokenizer=serve::BpeTokenizer::from_parts({"a","b","<|endoftext|>"},{1,1,3},{},"qwen35");
     HttpConstraintRequests constraints(tokenizer,false);
@@ -240,7 +307,14 @@ void run_resident_loopback() {
 }
 
 }
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--moe-expansion") {
+        for (const char* key : {"STRIX_BATCH_SERVICE_MS", "STRIX_BATCH_CANCEL_POINTS", "STRIX_BATCH_NEST_ROWS",
+                "STRIX_SERVE_WARMUP", "STRIX_DISPATCH_KEEPALIVE_US", "STRIX_HIP_PACKED_SLOTS", "STRIX_QWEN_FLASH_SPEC_OFF"})
+            ::setenv(key, "0", 1);
+        for (const auto route : {"serial", "single", "private", "auto"}) expansion_capabilities(route);
+        return 0;
+    }
     receipt_compatibility();
     run_resident_loopback();
     // Explicitly disable every constructor option that can query a device.

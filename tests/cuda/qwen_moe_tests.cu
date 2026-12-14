@@ -4,6 +4,7 @@
 // gate_up_chains (:791-909), down_prefill_wmma with down_chains (:957-1032), known_moe_prefill_merge/commit_kernel
 // (src/hip_moe_experts_launcher.hip:2660-2708). Every buffer the pipeline may write is pre-filled with the same sentinel on
 // both sides and compared byte for byte in full (so stray writes are detected too).
+//   qwen_route_bf16_operator --commit-inject (no tables)
 //   qwen_moe_tests <tables dir> [bench|fastmma|fastmma-check|fastmma-bench|expert-bench[=GATE,DOWN]]
 // Optional: STRIX_QWEN_GGUF (real expert weights, default path of qwen_gguf_host.hpp), qrtx-build\fx\d64.dump.
 #include <cuda_runtime.h>
@@ -20,9 +21,11 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "strix/cuda/qwen_moe.hpp"
+#include "strix/cuda/qwen_hc.hpp"
 #include "../../src/cuda/weight/ggml_sources.cuh"
 #include "strix/iq4_nl.hpp"
 #include "strix/moe/h32.hpp"
@@ -1121,7 +1124,82 @@ static void fast_dump(const am::Tables& tables, const char* path) {
 #ifdef STRIX_WFMT_CAPTURE
 #include "qwen_moe_wfmt_capture.inc"
 #endif
+// No tables or weights required. Compare complete routed and stream images,
+// status words and first-error records at the production publication boundary.
+static int commit_injection_test() {
+    namespace hc = strix::cuda::qwen_hc;
+    constexpr u32 rows = 3, n = rows * mo::hidden, wide = rows * hc::kWide;
+    std::vector<u16> shared(n), hyper(wide);
+    std::vector<float> weights(rows * hc::kStreams);
+    std::mt19937 rng(173U);
+    std::uniform_real_distribution<float> input(-4.0F, 4.0F);
+    for (auto& x : shared) x = bf16_of(input(rng));
+    for (auto& x : hyper) x = bf16_of(input(rng));
+    for (auto& x : weights) x = input(rng);
+    hyper[0] = 0xffc1U; shared[1] = 0x8000U;
+    auto* a = dalloc<u16>(n);
+    auto* b = dalloc<u16>(wide);
+    auto* w = dalloc<float>(weights.size());
+    auto* combined = dalloc<u16>(n);
+    auto* out = dalloc<u16>(wide);
+    CK(cudaMemcpy(a, shared.data(), n * sizeof(u16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b, hyper.data(), wide * sizeof(u16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(w, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const strix::moe_slot_merge::CommitInjection post{a, b, w, out};
+
+    State s;
+    init_state(s, rows);
+    s.csr.summary[0] = 0;
+    for (u32 r = 0; r < rows; ++r) {
+        *s.at<u32>(V_status, r) = 0;
+        for (u32 k = 0; k < mo::top_k; ++k) {
+            s.at<u32>(V_routes, r)[k] = k % 2;
+            s.at<float>(V_rw, r)[k] = k == 0 ? 1.0F : input(rng);
+            for (u32 i = 0; i < mo::hidden; ++i) s.at<float>(V_raw, r)[k * mo::hidden + i] = input(rng);
+        }
+    }
+    Device d;
+    const auto run = [&](bool fused, bool sticky) {
+        upload_state(d, s, false);
+        auto& v = d.rows_view;
+        v.output.stride = mo::hidden * sizeof(u16); // HC reads contiguous rows
+        CK(cudaMemset(out, fused ? 0x5a : 0xa5, wide * sizeof(u16)));
+        if (sticky) CK(cudaMemset(d.record, 0x77, 2 * sizeof(u32)));
+        mo::enqueue_merge(v, rows, nullptr);
+        mo::enqueue_commit(v, rows, d.record, nullptr, fused ? &post : nullptr);
+        if (!fused) {
+            hc::combine(a, v.output.base, rows, combined, nullptr);
+            hc::inject(b, combined, w, rows, out, nullptr);
+        }
+        std::vector<u8> bytes;
+        const auto append = [&](const void* src, size_t count) {
+            const size_t start = bytes.size();
+            bytes.resize(start + count);
+            CK(cudaMemcpy(bytes.data() + start, src, count, cudaMemcpyDeviceToHost));
+        };
+        append(d.view[V_out], s.view[V_out].size());
+        append(out, wide * sizeof(u16));
+        append(d.view[V_status], s.view[V_status].size());
+        append(d.summary, s.csr.summary.size() * sizeof(u32));
+        append(d.record, 2 * sizeof(u32));
+        return bytes;
+    };
+    expect(run(false, false) == run(true, false), "ordered HC commit");
+    s.at<float>(V_raw, rows - 1)[mo::hidden - 1] = std::bit_cast<float>(0x7f7f8000U);
+    expect(run(false, false) == run(true, false), "BF16 overflow rollback");
+    s.csr.summary[0] = 3;
+    *s.at<u32>(V_status, 1) = 2;
+    *s.at<u32>(V_status, 2) = 1;
+    for (bool sticky : {false, true}) expect(run(false, sticky) == run(true, sticky), "first bad row and sticky record");
+    free_device(d);
+    for (void* p : {a, b, combined, out}) CK(cudaFree(p));
+    CK(cudaFree(w));
+    std::printf("ordered MoE commit + HC %s\n", g_fail ? "MISMATCH" : "EXACT");
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--commit-inject") return commit_injection_test();
 #ifdef STRIX_WFMT_CAPTURE
     if (argc == 5 && std::string_view(argv[1]) == "--wfmt-backend-capture" &&
         std::string_view(argv[3]) == "--tables") {

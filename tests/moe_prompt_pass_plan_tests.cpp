@@ -114,6 +114,15 @@ int main() {
     expect(pp::code_tile_rows(4088U, 8U, 256U) == 32U && pp::code_tile_rows(4096U, 4U, 512U) == 32U &&
         pp::code_tile_rows(4096U, 8U, 0U) == 32U, "short or sparse BF16 code passes keep the 32-route tile");
 
+    // Prologue clear rows: K-quant down (Q4_K / Q5_K / Q6_K) and the rot-lut pass run only envelope passes, which never
+    // read them; any other down type keeps the full fill (negative controls: Q8_0 8, Q5_1 7, IQ4_NL 20).
+    expect(pp::prologue_clear_words(2048U, 12U, false) == 0U && pp::prologue_clear_words(2048U, 13U, false) == 0U &&
+        pp::prologue_clear_words(2048U, 14U, false) == 0U, "K-quant down passes skip the unread clear rows");
+    expect(pp::prologue_clear_words(2048U, 20U, true) == 0U, "the rot-lut pack pass skips the unread clear rows");
+    expect(pp::prologue_clear_words(2048U, 8U, false) == 2048U && pp::prologue_clear_words(2048U, 7U, false) == 2048U &&
+        pp::prologue_clear_words(2560U, 20U, false) == 2560U, "other down types keep the full clear");
+    expect(std::uint64_t{16384U} * 2048U * 4U == 128ULL << 20U, "a 16384-row pass at H 2048 skips 128 MiB of writes");
+
     expect(pp::persistent_batch_workers(512U, 12U, 40U) == 4U, "worker count follows device processors");
     expect(pp::persistent_batch_workers(3U, 1U, 40U) == 3U, "short grid keeps the incumbent schedule");
     expect(pp::persistent_batch_workers(512U, 12U, 0U) == 512U, "unknown processor count keeps the schedule");

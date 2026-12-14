@@ -4,6 +4,7 @@
 #include "strix/gdn_recurrent_layout.hpp"
 #include "strix/gdn_recurrent_storage.hpp"
 #include "strix/kernel_registry.hpp"
+#include "strix/moe/expansion.hpp"
 #include "strix/model_contract.hpp"
 
 #include <cstdint>
@@ -55,6 +56,7 @@ struct ExecutionBindingRequest {
     // Non-zero for a prefill execution whose launchers run prefill-only arithmetic over the same
     // kernel plan (fast prefill profiles): folded into the kernel-plan and execution identities.
     std::uint64_t prefill_arithmetic_identity = 0;
+    moe::Expansion moe_expansion{};
 };
 
 struct ExecutionKernelBinding {

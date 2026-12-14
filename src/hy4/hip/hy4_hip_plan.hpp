@@ -8,6 +8,7 @@
 //   indexed layers: latent rows by position (List selection), token keys [128] in the indexer's token ring
 //   (group_indexer::token_ring_slots), pooled group keys [128] by group (one row per closed group of 4).
 #include "hy4/ref/hy4_host_ref.hpp"
+#include "strix/a8_row_pitch.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/deploy/layer_pair.hpp"
 #include "strix/attn/group_indexer.hpp"
@@ -28,6 +29,31 @@
 namespace strix::hy4::hipbind {
 
 namespace cr = strix::attn::cache_rows;
+
+// Sliding layers can expand their K/V from the cache. Only the remaining
+// layers need the absorbed query and latent output images.
+inline constexpr unsigned kMhaKeyTile = 16U;
+struct PromptAttentionLayout {
+    std::uint32_t absorbed_heads = 0;
+    std::size_t expanded_rows = 0;  // includes space for leading tile alignment
+    std::size_t a8_bytes = 0;       // codes, with the corresponding metadata at 1/32
+};
+
+[[nodiscard]] inline PromptAttentionLayout prompt_attention_layout(const Config& c, std::uint32_t first,
+                                                                    std::uint32_t last, std::uint32_t rows, bool expand) {
+    PromptAttentionLayout plan;
+    std::size_t heads = 0;
+    for (auto l = first; l < last; ++l) {
+        heads = std::max<std::size_t>(heads, c.heads.at(l));
+        if (expand && !c.indexed.at(l)) plan.expanded_rows = std::size_t{rows} + c.window + kMhaKeyTile;
+        else plan.absorbed_heads = std::max(plan.absorbed_heads, c.heads[l]);
+    }
+    const std::size_t wide = std::max({heads * c.qk_head(), heads * c.v_head,
+        std::size_t{plan.absorbed_heads} * c.kv_lora, std::size_t{c.dense_ff}, std::size_t{c.shared_ff},
+        std::size_t{c.engram_heads()} * c.engram_dim, std::size_t{4U} * c.hidden, std::size_t{c.q_lora}, std::size_t{c.latent}});
+    plan.a8_bytes = std::max(rows * (wide + strix::kA8PitchPadBytes), plan.expanded_rows * strix::a8_row_pitch(c.kv_lora));
+    return plan;
+}
 
 struct LayerCaches {
     cr::Rows latent{};          // width kv_lora + qk_rope
@@ -58,7 +84,7 @@ struct LayerCaches {
     k.token_keys = {c.index_dim, tring};
     k.token_rows = tring;
     k.group_keys = {c.index_dim, 0U};
-    k.group_rows = context / c.index_ratio;
+    k.group_rows = gi::group_cache_slots(preset::indexer, context);
     return k;
 }
 

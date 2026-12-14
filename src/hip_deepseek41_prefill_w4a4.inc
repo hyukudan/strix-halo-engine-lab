@@ -40,6 +40,16 @@ inline constexpr unsigned kExperts = 384U, kTopK = 6U, kHidden = 5120U, kInter =
 using ::strix::ds41::w4a4_cache::kPolicy;
 
 using ::strix::ds41::w4a4_cache::policy_layer;
+// The weight rule of each projection's image: the policy's, or the 16-level rule (STRIX_DS41_W4A4_WEIGHT=mse_s16). The step
+// search and the code encode take the same rule (the encode reads only its code range).
+[[nodiscard]] inline csr::rot::WeightRule weight_rule(::strix::lowprec::a4::Projection p) {
+    return ::strix::ds41::w4a4_cache::weight_s16() ? csr::rot::WeightRule::mse_s16 : csr::weight_rule(kPolicy.of(p).weight);
+}
+// The summary's name of that rule (gate / up and down share the policy's word).
+[[nodiscard]] inline const char* weight_rule_name() {
+    if (::strix::ds41::w4a4_cache::weight_s16()) return "mse_s16";
+    return kPolicy.gate_up.weight == ::strix::lowprec::a4::WeightRule::mse_clip ? "mse_clip" : "amax";
+}
 static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 shape");
 using Sizes = routed::Sizes<kExperts, kTopK>;
 [[nodiscard]] constexpr std::size_t pass_bytes(unsigned rows) {
@@ -443,11 +453,14 @@ private:
         const auto& ev = events_[timed_++];
         check(hipEventRecord(ev[0], st), "w4a4 timing");
         if (search)
-            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, kInter, key.full, csr::weight_rule(kPolicy.gate_up.weight),
-                                                      csr::weight_rule(kPolicy.down.weight), steps, st),
+            check(csr::hip::enqueue_stream_gguf_steps(w, count, kHidden, kInter, key.full, weight_rule(::strix::lowprec::a4::Projection::gate_up),
+                                                      weight_rule(::strix::lowprec::a4::Projection::down), steps, st),
                   "w4a4 step table");
         check(hipEventRecord(ev[1], st), "w4a4 timing");
-        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, kInter, key.full, steps, codes, st), "w4a4 stream codes");
+        check(csr::hip::enqueue_stream_gguf(w, count, kHidden, kInter, key.full, steps, codes, st,
+                                            weight_rule(::strix::lowprec::a4::Projection::gate_up),
+                                            weight_rule(::strix::lowprec::a4::Projection::down)),
+              "w4a4 stream codes");
         check(hipEventRecord(ev[2], st), "w4a4 timing");
     }
     unsigned stripe_ = 0, last_stripe_ = 0;

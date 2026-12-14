@@ -125,11 +125,12 @@ public:
           mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
           lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
           grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation),
+          prefix_resume_(prefix_cache_status(options).active),
           draft_lanes_(options.lane_speculation && options.draft_lanes),
           shapes_(pair::parse_decode_shape(options.pair_decode_shape).value(), kDecodeRowsInvariant) {
         if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
         pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_,
-                           pair::pair_arithmetic(settings_, rot_lut_tag(pack)), draft_lanes_);
+                           pair::pair_arithmetic(settings_, rot_lut_tag(pack)), draft_lanes_, prefix_resume_);
     }
     ~ResidentSlots() {
         if (shapes_.mode() != pair::DecodeShapeMode::grouped)
@@ -180,22 +181,56 @@ public:
         return Slot::prefill_group_refusal();
     }
 
+    // first: the whole prompt from position 0. Not first: the prompt rows after the prefix restore_slot kept (prefix
+    // reuse); both ranks rewind the lane to that prefix and only these rows run through the prompt pipeline.
     std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool first) {
         if (failed_) throw std::runtime_error("ernie serve: pair link aborted");
-        if (!first) throw std::logic_error("ernie serve: expected whole prompt");
-        rank_.select_slot(lane);
         auto& entry = lanes_.at(lane);
+        const auto base = std::exchange(entry.resume_rows, 0U);
+        if (first == (base != 0U) || prompt.empty()) throw std::logic_error("ernie serve: expected whole prompt");
+        rank_.select_slot(lane);
         entry.request.window = pair::prompt_window(settings_, prompt.size());
         pair::check_window(entry.request.window);
         entry.request.chat = chats_++;
         entry.request.context = settings_.context;
         entry.request.max_tokens = settings_.context;
         entry.request.final_logits = entry.final_logits;
-        entry.slot.emplace(rank_, *link_, entry.request,
-                           (lane == 0U || drafted_rounds_) && (mode_ == "auto" || mode_ == dspark_declaration.id), lane);
+        entry.slot.emplace(rank_, *link_, entry.request, drafts(lane), lane);
         score_lanes_.assign(1U, lane);
-        return entry.slot->prefill_slot_first(lane, prompt, first);
+        if (base == 0U) return entry.slot->prefill_slot_first(lane, prompt, first);
+        try {
+            return entry.slot->resume_slot_first(prompt, base);
+        } catch (...) {
+            abort();  // a refused or failed resume leaves the follower out of step: stop the pair (reported on /health)
+            throw;
+        }
     }
+
+    // ---- prefix reuse of the layer pair (--prefix-cache on, the shared lane home in resident conversation mode) ----
+    // Both ranks keep each lane's attention rows after its request; the lead keeps the tokens of those rows (capture_slot)
+    // and certifies the longest common prefix of a new prompt on that lane, cut to the compressor group (kPoolRows) and
+    // leaving the last prompt row to the prefill. The follower checks every resume against its own record of the rows.
+    [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
+                                                     std::span<const std::uint32_t>) const noexcept {
+        if (!prefix_resume_ || failed_.load(std::memory_order_acquire) || lane >= lanes_.size()) return 0U;
+        const auto rows = pair::retained_prefix_rows(lanes_[lane].retained, prompt);
+        return drafts(lane) ? pair::draft_preserving_rows(rows, prompt.size()) : rows;
+    }
+    std::uint64_t restore_slot(std::uint32_t lane, std::span<const std::uint32_t> prompt) {
+        const auto rows = static_cast<std::uint32_t>(resident_prefix_rows(lane, prompt, {}));
+        auto& entry = lanes_.at(lane);
+        entry.retained.clear();  // the lane's rows past `rows` are overwritten by this request
+        entry.resume_rows = rows;  // both ranks rewind in protocol order, at the suffix prefill
+        return rows;
+    }
+    void capture_slot(std::uint32_t lane, std::span<const std::uint32_t> ids) {
+        if (!prefix_resume_) return;
+        auto& entry = lanes_.at(lane);
+        const auto rows = entry.slot ? entry.slot->committed_rows() : 0U;
+        if (ids.size() > rows) throw std::logic_error("ernie serve: retained tokens past the slot frontier");
+        entry.retained.assign(ids.begin(), ids.end());
+    }
+    [[nodiscard]] std::uint64_t restore_alignment() const { return pair::kPoolRows; }
     void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
                            bool read_scores = false) {
         rank_.select_slot(lane);
@@ -312,10 +347,16 @@ public:
     }
 
 private:
+    // The lane's requests ask the follower for the model drafter.
+    [[nodiscard]] bool drafts(std::uint32_t lane) const noexcept {
+        return (lane == 0U || drafted_rounds_) && (mode_ == "auto" || mode_ == dspark_declaration.id);
+    }
     struct Lane {
         pair::LeadRequest request;
         std::optional<Slot> slot;
         bool final_logits = true;
+        std::vector<std::uint32_t> retained;  // tokens of the rows both ranks keep for this lane (prefix reuse)
+        std::uint32_t resume_rows = 0U;       // rows restore_slot kept for the next prefill (0: a fresh prompt)
     };
 
     Rank rank_;
@@ -328,7 +369,9 @@ private:
     ::strix::pair::layers::LayerDecodeRound round_;
     session::SlotBook windows_;
     sv::CohortVerifyWork decode_work_;
-    bool grouped_, drafted_rounds_, draft_lanes_;
+    bool grouped_, drafted_rounds_;
+    bool prefix_resume_;  // prefix_cache_status(options).active: negotiated with the follower in agree_cohort
+    bool draft_lanes_;
     std::vector<pair::ProposeLane> wire_;
     std::vector<float> embeddings_;
     std::vector<std::uint32_t> proposed_;
@@ -462,9 +505,10 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
                                                                              : std::string(pair::draft_mode(options.pair)),
                                         options.lane_speculation ? options.slots : 1U, draft_lanes);
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
+            const bool prefix_resume = prefix_cache_status(options).active;
             pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
                                options.pair_decode_batch, options.lane_speculation,
-                               pair::pair_arithmetic(options.pair, rot_lut_tag(*pack)), draft_lanes);
+                               pair::pair_arithmetic(options.pair, rot_lut_tag(*pack)), draft_lanes, prefix_resume);
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
                         double(rank.weights().device_bytes()) / 1073741824.0);
             std::fflush(stdout);
@@ -481,7 +525,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
                     };
                 steps = pair::follow_cohort(rank, *link, options.slots, {}, options.pair.context,
                                             options.pair_decode_batch, options.lane_speculation, slot_drafts,
-                                            draft_lanes ? lane_hook : pair::FollowerDraftLanes{});
+                                            draft_lanes ? lane_hook : pair::FollowerDraftLanes{}, prefix_resume);
             } catch (...) {
                 link->abort("ernie follower cohort stopped");
                 throw;
@@ -514,6 +558,12 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
         options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-pair-proposal-executor");
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
+    if (prefix_cache_status(options).active) {
+        // The shared lane home in resident conversation mode: a lane's next request restores the rows both ranks kept.
+        auto& retention = assets.leader.retention;
+        retention.identity = {options.pair.model, "exact", "ernie-kv-v1-pair", 1U};
+        retention.resident = sv::CohortRetention::Resident::conversation;
+    }
     assets.leader.abort = [resident] { resident->abort(); };
     assets.leader.healthy = [resident] { return resident->healthy(); };
     std::printf("ernie rank 0 ready context %u slots %u\n", context, options.slots);

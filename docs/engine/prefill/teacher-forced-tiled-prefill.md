@@ -262,6 +262,20 @@ projection, or a rotation or group other than 128 / 32) keeps every layer
 at A8 and records the reason as a decline. It is never silently replaced
 by the plain recipe.
 
+`STRIX_DS41_W4A4_WEIGHT` (default `policy`) selects the weight image rule of
+those layers. `policy` keeps the model's `[moe.a4_policy]` rule (`mse_clip`).
+`mse_s16` takes the 16-level rule of `src/core/iu4a4_rot.hpp` (contract
+`dense-iu4a4-rot-v3`). Weight codes use the whole signed nibble `[-8, 7]`,
+and each block's step carries the sign that puts level -8 on either tail.
+Per clip ratio the search tries the `mse_clip` step and both signed `amax / 8`
+steps, so no block error exceeds the `mse_clip` image's. Only the step search
+and the code clamp of the encode change. The kernels, the integer bounds
+(`|code product| <= 56`) and the activation side stay the same. On Gaussian
+(rotated) blocks the weight error is 16 % lower in squared terms. The rule is
+read once per process, and two ranks vote it with the D1 fingerprint. The
+summary line names it (`weight=`). It changes bits and needs its own gate v2
+receipt.
+
 ### W4A4 memory admission
 
 The server makes two decisions. At startup, after loading the drafter,

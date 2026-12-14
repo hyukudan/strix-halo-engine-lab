@@ -57,6 +57,32 @@ template <class P> struct Shape {
     static_assert(D % 16U == 0U && P::Heads <= 16U && R >= 1U && R <= 8U, "rowgroup shape");
     static_assert((Pitch * 2U) % 128U == 16U, "ldmatrix conflict-free pitch");
 };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_ROWGROUP_HD __host__ __device__
+#else
+#define STRIX_ROWGROUP_HD
+#endif
+
+// Two warps carry the same 16 MMA rows, one eight-head query in each
+// half. They split features of V and the output, never the dot product.
+template <class P> struct RowPair {
+    static constexpr bool supported = P::Heads == 8U && P::Rows == 4U && P::D == 256U;
+    static constexpr unsigned width = P::D / 2U;
+    static constexpr std::size_t query_bytes = Shape<P>::QBytes / 2U;
+
+    STRIX_ROWGROUP_HD static constexpr unsigned first(unsigned warp) { return warp & ~1U; }
+    STRIX_ROWGROUP_HD static constexpr unsigned column(unsigned warp) { return (warp & 1U) * width; }
+    STRIX_ROWGROUP_HD static constexpr unsigned query_start(unsigned warp, unsigned lane) {
+        return 32U * (warp & 1U) + lane;
+    }
+    // Ballot lanes [0,16) read the first row's mask bit, [16,32) the second.
+    STRIX_ROWGROUP_HD static constexpr bool selected(unsigned mask, unsigned warp, unsigned lane) {
+        return ((mask >> (first(warp) + lane / 16U)) & 1U) != 0U;
+    }
+};
+#undef STRIX_ROWGROUP_HD
+
 // Union workspace layout per call: tok [tiles][UnionCap] u32, mask [tiles][UnionCap] u8, count [tiles] u32.
 template <class P> constexpr std::size_t workspace_bytes(unsigned tiles) {
     return ((std::size_t{tiles} * Shape<P>::UnionCap * (sizeof(std::uint32_t) + 1U) + 3U) & ~std::size_t{3}) + std::size_t{tiles} * sizeof(std::uint32_t);

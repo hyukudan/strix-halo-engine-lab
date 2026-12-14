@@ -2,6 +2,7 @@
 // position in its slot and its slot's first cache row; groups keep their rows; bad layouts are refused before any work.
 #include "strix/session/slot_row_map.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -17,12 +18,31 @@ template <class F> bool throws(F f) {
 }
 
 int main() {
+    // Positions of a long MTP catch-up followed by independent depth rows.
+    struct Row { unsigned slot, pos; };
+    std::array<Row, 39> draft{};
+    for (unsigned i = 0; i < draft.size(); ++i) draft[i] = {i < 17U ? 0U : i - 16U, i};
+    for (const auto cap : {8U, 9U, 15U, 16U}) {
+        unsigned seen = 0U;
+        ss::for_each_slot_row_pass<Row>(draft, cap, 8U, [&](std::span<const Row> pass) {
+            CHECK(!pass.empty() && pass.size() <= cap);
+            if (seen < 16U) CHECK(pass.size() == 8U);
+            if (seen == 16U) CHECK(pass.size() == cap);
+            for (const auto& row : pass) CHECK(row.pos == seen++);
+        });
+        CHECK(seen == draft.size());
+    }
+    CHECK(throws([&] { ss::for_each_slot_row_pass<Row>(draft, 0U, 8U, [](auto) {}); }));
+    CHECK(throws([&] { ss::for_each_slot_row_pass<Row>(draft, 8U, 0U, [](auto) {}); }));
     ss::SlotBook b;
     b.configure(4, 100, 16);
     b.set_committed(2, 7);
     b.set_committed(3, 40);
     const ss::SlotRows g[] = {{2, 3}, {0, 1}, {3, 2}};
     const auto& plan = b.plan(g, 3);
+    const ss::SlotRows invalid[] = {{2, 1}, {0, 9}};
+    CHECK(throws([&] { (void)b.plan(std::span(invalid), 0U, 8U); }));
+    CHECK(b.planned_rows() == 6U && b.committed(2) == 7U && b.pending().empty());
     const auto m = ss::make_row_slot_map(plan, 4, 100);
     CHECK(m.rows == 6 && m.groups == 3);
     // rows 0..2: slot 2 at 7, 8, 9; row 3: slot 0 at 0; rows 4, 5: slot 3 at 40, 41

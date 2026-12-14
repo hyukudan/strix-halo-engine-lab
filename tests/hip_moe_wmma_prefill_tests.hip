@@ -7,6 +7,7 @@
 #include "strix/moe/h32.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/prefill_moe_policy.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "qwen_moe_prepared_fixture.hpp"
 #include <hip/hip_runtime.h>
@@ -307,7 +308,19 @@ void decoded_scale_reuse_fixture() {
         c.crafted = true; // Exercise the fixed 1/15/16/17/... tails, then only full batches.
         c.full128 = full128;
         Fixture f(c);
-        f.enqueue(53); // Explicit tune 82 (form = tune - 29).
+        // Explicit tune 82 (form = tune - 29). When requested, check that
+        // production actually dispatched the tested binding, including down.
+        if (strix::prefill_moe_policy().reuse_scales) {
+            kr::suppress_prefill_scale_reuse(true);
+            const auto baseline = f.run(53);
+            kr::suppress_prefill_scale_reuse(false);
+            if (kr::prefill_scale_reuse_ran()) throw std::runtime_error("scale reuse bypass failed");
+            if (baseline != f.run(53) || !kr::prefill_scale_reuse_ran())
+                throw std::runtime_error("Q4_K DA16 scale reuse declined or changed a prefill byte");
+        } else {
+            f.enqueue(53);
+            if (kr::prefill_scale_reuse_ran()) throw std::runtime_error("scale reuse must default off");
+        }
         check(hipStreamSynchronize(f.stream), "scale reuse prepare");
         if (!kr::prefill_da16_ran() || kr::prefill_last_tune() != tune)
             throw std::runtime_error("scale reuse fixture requires the 128-row DA16 route");

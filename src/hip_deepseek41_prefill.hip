@@ -2218,6 +2218,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         } else w4a4_memory = w4a4::kBadA8;
     }
     constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
+    // The weight rule enters the same word: a pair whose ranks name different rules has no paired D1.
+    constexpr std::uint64_t kD1W4a4S16Vote = 0x5331364D53453136ULL;
+    const std::uint64_t w4a4_vote_word = d1_w4a4 ? kD1W4a4Vote ^ (ds41::w4a4_cache::weight_s16() ? kD1W4a4S16Vote : 0U) : 0U;
     using Vote = ds41::w4a4_cache::Vote;
     Vote w4a4_vote;
     if (local && d1_w4a4 && w4a4_memory.empty())
@@ -2225,7 +2228,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     // A different checkpoint set would change the decoder cone and the subsequent exchanges.
     const std::array<std::uint32_t, 3> shape{prefix.resume, prefix.block, snapshots.defer_on_admission ? 1U : 0U};
     const auto plan = fnv_bytes(m.snap_next.data(), m.snap_next.size() * sizeof(std::uint32_t), fnv_bytes(shape.data(), sizeof(shape)));
-    const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ (d1_w4a4 ? kD1W4a4Vote : 0U) : 0U,
+    const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ w4a4_vote_word : 0U,
                                             w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
                                             ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
     std::array<std::uint64_t, 6> peer{};
@@ -4767,10 +4770,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "
-                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx\n",
+                                 "cached_layers=%u cache_hits=%u a8_layers=%s w4a4_mask=%llx down_a8_mask=%llx weight=%s\n",
                          on, m.options.layers - on, timing.encodes, timing.encode_ms, timing.steps_ms, w4a4_min, timing.capacity, T,
                          m.w4a4_routed->cached_layers(w4a4_layer), timing.cache_hits, a8.c_str(),
-                         static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8));
+                         static_cast<unsigned long long>(result.w4a4_mask), static_cast<unsigned long long>(down_a8),
+                         w4a4::weight_rule_name());
         }
     }
     m.seed_rows = defer ? 0U : seed_n;

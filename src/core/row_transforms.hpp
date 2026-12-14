@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/pointwise.hpp"
+#include "core/head_softcap.hpp"
 #include "ops/norm/norm_device.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/numeric/declared.hpp"
@@ -247,13 +248,6 @@ struct Bf16SigmoidProductImage {
         image[i] = ::strix::weight::scalar_float::bf16_encode(Bf16SigmoidProduct::value(input, gate_logits, i));
     }
 };
-
-// The BF16 head boundary then softcap. One expression for every consumer (Bf16Softcap and the screened greedy head,
-// core/hip_screened_head.hpp, which relies on it being monotone non-decreasing; its device test proves that).
-__device__ __forceinline__ float bf16_softcap(float y, float cap) {
-    const float value = bf16_round(y);
-    return isfinite(value) ? __fmul_rn(cap, tanhf(__fdiv_rn(value, cap))) : value;
-}
 
 struct Bf16Softcap {
     float* row;

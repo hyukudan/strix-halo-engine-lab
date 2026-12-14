@@ -78,6 +78,7 @@ std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items(
 struct PrefillPolicy {
     std::map<std::string, std::string> canonical;  // expanded bundle switch and members (strix/fast_profile.hpp)
     bool fast_i4 = false;
+    bool rotated_w4a4 = false;  // streamed g32 expert images, separate from transient g64 fast_i4
     strix::core::LayerSet iu4_layers;
     unsigned msa_flash = 0;                        // 0 exact in-block kernel, 1 one-term BF16, 2 two-term operands
     unsigned msa_flash_requested = 0;              // selected before static execution guards
@@ -239,6 +240,9 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args);  //
 
 // Explicit organization options carried by the USB4 startup negotiation.
 std::uint16_t transport_capabilities(const std::string& transport, const Lookup& env);
+// HTTP startup default before STRIX_MM_PFX=on|load|off is applied by pfx::open.
+// Inspection supplies a lookup. Startup records the resolved flag in the process registry.
+bool serve_pfx_default(const Cli& cli, const Lookup& inspection = {});
 
 // Canonical text, one key=value per line: CLI shape, route/build switches, every item and resolved serve policy.
 // Serve configuration validates scheduler and DSpark policy, independently of process environment export.

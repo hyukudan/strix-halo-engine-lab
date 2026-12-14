@@ -133,13 +133,14 @@ Json observable_trace(const Json& trace) {
 void compare_frozen_results() {
     const auto frozen=sv::parse_json(read(std::string(MM_FIXTURES)+"/legacy_trace.json"));
     // Explicit correspondence, never a search for a matching result. The two
-    // removed concurrency inputs are replayed below at 64/65; new cases occupy
-    // 39, 49/50 and 54..59. A scenario insertion must update this declaration.
+    // removed concurrency inputs are replayed below at 67/68; new cases occupy
+    // 39, 49/50, 54..59 and 64..66 (the one-slot long-prompt lead cases); HTTP
+    // replies follow at 69..73. A scenario insertion must update this declaration.
     static constexpr unsigned current[]={
         0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,
         20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,
-        64,65,40,41,42,43,44,45,46,47,48,51,52,53,60,61,62,63,66,67,68,69,70};
-    need(frozen.size()==std::size(current) && traces.size()==71,"frozen scenario correspondence changed");
+        67,68,40,41,42,43,44,45,46,47,48,51,52,53,60,61,62,63,69,70,71,72,73};
+    need(frozen.size()==std::size(current) && traces.size()==74,"frozen scenario correspondence changed");
     for(std::size_t i=0;i<std::size(current);++i) {
         if(observable_trace(frozen.as_array()[i]).dump()!=observable_trace(traces.as_array()[current[i]]).dump()) {
 #ifdef MM_DIAGNOSTICS

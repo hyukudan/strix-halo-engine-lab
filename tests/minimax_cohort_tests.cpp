@@ -510,8 +510,8 @@ void pair_lane_regime() {
                   "serving lane policy honors each opt-out and baseline");
         }
         check(!ms::serve_grouped_draft("0", false) && !ms::serve_grouped_draft(nullptr, true) &&
-                  ms::serve_long_prompt_contexts(nullptr, false) && !ms::serve_long_prompt_contexts("0", false) &&
-                  !ms::serve_long_prompt_contexts(nullptr, true) && !ms::serve_append_sync(nullptr, false) &&
+                  ms::serve_long_prompt_contexts(nullptr, false, slots) && !ms::serve_long_prompt_contexts("0", false, slots) &&
+                  !ms::serve_long_prompt_contexts(nullptr, true, slots) && !ms::serve_append_sync(nullptr, false) &&
                   ms::serve_append_sync("1", false) && ms::serve_append_sync(nullptr, true) &&
                   ms::pair_draft_policy(defaults, slots, ds::Mode::automatic, ds::Prior::probe_v1, false).lanes.mode ==
                       sv::PairLaneSpec::legacy,
@@ -903,8 +903,7 @@ void admission_hooks() {
     drafting.prepare(ok, asked);
     check(asked.traits == std::vector<std::uint32_t>{1U}, "hooks: prepare carries the drafter prior as trait word 0");
     {
-        // Prompts beyond one engine chunk: a context while the policy's row limit admits them (the serving default
-        // passes the context capacity; STRIX_MM_SERVE_DSPARK_LONG=0 passes the chunk), marked as yielding to a prefix.
+        // A streamed multi-chunk context yields to a prefix.
         sv::GenerationJob long_job;
         long_job.prompt.assign(80U, 1U);
         check(!mc::drafter_trait(on, long_job, 200), "drafter: the one-chunk limit keeps a longer prompt plain");
@@ -912,6 +911,21 @@ void admission_hooks() {
         streamed.max_rows = 200U;
         streamed.chunk_rows = 64U;
         check(mc::drafter_trait(streamed, long_job, 200), "drafter: a prompt of several chunks may hold a context");
+        auto automatic = on;
+        automatic.mode = ds::Mode::automatic;
+        automatic.prior = ds::Prior::probe_v1;
+        automatic.live_gate = true;
+        automatic.chunk_rows = 4096U;
+        sv::GenerationJob prompt;
+        prompt.max_tokens = 128U;
+        for (const char* setting : {static_cast<const char*>(nullptr), "0", "1"}) {
+            automatic.max_rows = ms::serve_long_prompt_contexts(setting, false, 1U) ? 36864U : automatic.chunk_rows;
+            for (const unsigned rows : {4096U, 4097U, 7791U, 30179U}) {
+                prompt.prompt.assign(rows, 1U);
+                check(mc::drafter_trait(automatic, prompt, 36864U) == (rows <= 4096U || (setting && *setting == '1')),
+                      "single slot: stream taps beyond the chunk only on explicit admission");
+            }
+        }
         const auto long_hooks = mc::session_hooks(200, false, {}, streamed, [] {});
         sv::CohortRequest long_request, short_request;
         long_hooks.prepare(long_job, long_request);

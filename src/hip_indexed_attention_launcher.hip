@@ -57,6 +57,7 @@
 #include "strix/qpersist.hpp"
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
@@ -10981,20 +10982,28 @@ void enqueue_hip_mtp_attention_bf16_linear(const std::uint16_t* input,const void
     check_hip(hipGetLastError(),"MTP attention BF16 projection enqueue");
 }
 namespace {
-void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft) {
+void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,spec::MtpSelectorExchange* pair=nullptr) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
     const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
     // Draft any-order: k and v read the same input as q and write their own buffers; the q
     // finite check is barrier-ordered after both norms, the k/v checks only OR the status word.
-    const bool unordered=draft && strix_any_order_enabled();
+    const bool unordered=draft && !pair && strix_any_order_enabled();
+    const auto partition=[&](unsigned outputs) {
+        return pair ? spec::draft_slice(outputs,pair->rank()) : spec::DraftSlice{0U,outputs};
+    };
     const auto project=[&](const TensorPair& tensor,std::uint32_t outputs,float* output,bool after_q) {
+        const auto slice=partition(outputs);
         if(draft) launch_hip_mtp_draft_q8_gemv(reinterpret_cast<const void*>(p.input.address),true,
-            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,outputs,output,false,stream,unordered && after_q,halt);
+            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,slice.count,output+slice.first,false,
+            stream,unordered && after_q,halt,slice.first);
         else mtp_project<WeightKind::q8_0>(p.input,tensor,p.hidden,outputs,output,stream,halt);
     };
     project(p.tensors.q,p.q_width,w.q_gate,false);project(p.tensors.k,p.kv_width,w.current_k,true);
     project(p.tensors.v,p.kv_width,w.current_v,true);
+    // Gather the raw FP32 dots before normalization, RoPE and KV publication.
+    if(pair) pair->gather({spec::DraftPlane::split(w.q_gate,p.q_width),
+        spec::DraftPlane::split(w.current_k,p.kv_width),spec::DraftPlane::split(w.current_v,p.kv_width)},stream);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream,halt);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream,halt);
     mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
@@ -11088,8 +11097,11 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     } // incumbent score + tail
     mtp_attention_finite(p,w.attention_output,p.attention_width,stream,false,halt);
     if(draft) {
+        const auto slice=partition(p.hidden);
+        auto* output=reinterpret_cast<std::uint16_t*>(p.output.address);
         launch_hip_mtp_draft_q8_gemv(w.attention_output,false,reinterpret_cast<const void*>(p.tensors.out.runtime->address),
-            p.attention_width,p.hidden,reinterpret_cast<void*>(p.output.address),true,stream,false,halt);
+            p.attention_width,slice.count,output+slice.first,true,stream,false,halt,slice.first);
+        if(pair) pair->gather({spec::DraftPlane::split(output,p.hidden)},stream);
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<LinearFloatToBf16<WeightKind::q8_0>>),dim3(p.hidden),dim3(kThreads),0,stream,
@@ -11099,7 +11111,9 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
 }
 }
 void launch_hip_mtp_sparse_attention(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,false);}
-void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,true);}
+void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream,spec::MtpSelectorExchange* pair) {
+    mtp_sparse_attention(c,stream,true,pair);
+}
 namespace {
 // Multi-session draft batch kernels: row r of every table is one session's own one-token launch (its own
 // buffers, position, counts, caches and status word); bodies are the one-token kernels' bodies.

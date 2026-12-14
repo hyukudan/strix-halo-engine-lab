@@ -741,6 +741,7 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
     release(lane);
     if (bound.bound) bind_lane(lane, bound.request_id, bound.traits);
     if (bound.sampler) bind_sampler(lane, bound.sampler);
+    if (bound.score_selection) bind_score_selection(lane);
     return false;
 }
 
@@ -790,6 +791,13 @@ void ReplicatedCohort::bind_sampler(std::uint32_t lane, const std::shared_ptr<To
     if (lane >= binds_.size()) binds_.resize(std::size_t{lane} + 1U);
     binds_[lane].sampler = sampler;
     local_.bind_sampler(lane, sampler);  // rank-local: no record, no wire word
+}
+
+void ReplicatedCohort::bind_score_selection(std::uint32_t lane) {
+    check_open();
+    if (lane >= binds_.size()) binds_.resize(std::size_t{lane} + 1U);
+    binds_[lane].score_selection = true;
+    local_.bind_score_selection(lane);
 }
 
 void ReplicatedCohort::control(std::span<const std::uint32_t> words) {
@@ -911,6 +919,7 @@ void ReplicatedCohort::release(std::uint32_t lane) {
     if (lane < binds_.size()) {
         binds_[lane].bound = false;
         binds_[lane].sampler.reset();
+        binds_[lane].score_selection = false;
     }
     if (aborted_ || local_only()) {  // a dead or detached peer has no matching lane
         local_.release(lane);

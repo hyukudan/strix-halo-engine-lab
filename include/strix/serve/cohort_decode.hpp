@@ -748,6 +748,10 @@ public:
     // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
     // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
     virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // A host selector may own sampling itself. Retain the final prompt scores for its first
+    // decision even when there is no separate sampler. Like bind_sampler, this is local to
+    // the deciding rank, before restore / prefill, and ends at release.
+    virtual void bind_score_selection(std::uint32_t /*lane*/) {}
     // The lane's output selection (requests with a selection that does not read logits). At admission, after
     // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
     // single-request route does (the prompt's final row through the engine's row selector, each verify window through
@@ -1313,6 +1317,11 @@ struct CohortConfig {
     // arithmetic (deterministic_mixed_rounds as bound, before its env override) on a backend whose mixed arithmetic
     // does not follow the row count: only then are the ids of both routes the same.
     bool wide_route_arbiter = false;
+    // A selection lane (constraint, penalty, bias, logprobs) rides a wide round as a one-row anchor next to at least
+    // one drafted greedy lane, as a sampled lane does, instead of sending every lane of the round to the narrow plan.
+    // Schedule only: the lane's rows are decided by the same host policy. STRIX_SERVE_WIDE_SELECTION_ANCHOR=0/1
+    // overrides at construction; false restores the round that any selection lane makes narrow.
+    bool wide_selection_anchors = true;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;

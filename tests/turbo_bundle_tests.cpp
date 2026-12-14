@@ -117,9 +117,9 @@ void families() {
     const p::Engine mm{"minimax-pair", "", strix::minimax::defaults::profile_table, false, "minimax-turbo-v1", {}, {},
                        strix::minimax::defaults::ladder};  // the production engine (grants and the decode-wire startup row)
     generic(mm, p::Name::turbo, none, r);
-    require(strix::minimax::defaults::profile_table.size() == 13,
+    require(strix::minimax::defaults::profile_table.size() == 14,
             "minimax retains the IU4 rows, the FAST router rows, the TP2 exchange row, the dense tail opt-in, the SP4 decode "
-            "opt-in and the decode wire row");
+            "opt-in, the rotated W4A4 opt-in and the decode wire row");
     // The decode wire defaults on under FAST and TURBO on its measured startup scope (HIP, gfx1151) only; EXACT,
     // QUALITY and every other scope keep the FP32 join.
     for (auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {

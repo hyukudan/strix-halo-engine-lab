@@ -104,7 +104,7 @@ struct Impl {
     std::uint32_t tree_words[si::kTreeWords] = {};
     std::span<std::uint32_t> d_tree{tree_words};
     bool tree_mode = false, last_tree = false;
-    std::uint32_t committed = 0, last_rows = 0, e4m3_valid_end = 0, q4_valid_end = 0;
+    std::uint32_t committed = 0, last_rows = 0, e4m3_valid_end = 0, q4_valid_end = 0, top_valid = 0;
     bool graphs_on = true;
     // serve::ForwardGraphs<std::uint32_t, 32> as the window uses it: capture once per key (B..E), then launch (L).
     struct RowGraphs : std::unordered_map<std::uint32_t, std::uint64_t> {
@@ -301,9 +301,66 @@ static void run() {
     }
 }
 
+// One-step-ahead greedy feed (forward_top_fed): the device-fed row must give the trunk exactly the inputs of the host-fed
+// row forward(&id, 1) with id = the previous window's argmax: same prologue, every scratch word (ids, padding, position)
+// equal, the same graph key. The mock trunk writes no argmax, so each step stores the "argmax" in d_top by hand.
+static void run_top_fed() {
+    const std::uint32_t ids[4] = {11, 12, 13, 14};
+    const std::uint32_t chain[5] = {7, 40, 3, 63, 0};
+    Impl a, b;  // a: host-fed decode, b: device-fed decode
+    for (Impl* e : {&a, &b}) {
+        e->opt.max_positions = 512;
+        e->prefill_big(30);
+        e->forward(ids, 4, q::LogitRows::all, nullptr);  // stale ids in rows 1..3 of the scratch
+        e->commit_rows(4);
+    }
+    check(b.top_valid == 4, "an all-rows window leaves every row's argmax readable");
+    for (std::uint32_t step = 0; step < 5; ++step) {
+        const std::uint32_t tok = chain[step];
+        clear();
+        a.forward(&tok, 1, q::LogitRows::last, nullptr);
+        const std::string calls_a = calls;
+        clear();
+        b.top_words[step == 0 ? 3 : 0] = tok;  // the previous window's argmax at the fed row
+        b.forward_top_fed(step == 0 ? 3U : 0U, q::LogitRows::last);
+        check(calls_a == (step == 0 ? "IBTEL" : "IL") && calls == (step == 0 ? "FBTEL" : "FL"), "same prologue and graph replay");
+        bool same = a.pos_word == b.pos_word && a.pos_word == 34U + step;
+        for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) same = same && a.ids_words[i] == b.ids_words[i];
+        check(same && b.ids_words[0] == tok && b.ids_words[1] == 0U, "device-fed row inputs byte-identical to the host-fed row");
+        check(a.graphs.size() == b.graphs.size() && b.top_valid == 1U && b.last_rows == 1U, "same graph keys, one-row top");
+        a.commit_rows(1);
+        b.commit_rows(1);
+    }
+    {  // negative control: a stale argmax gives different inputs (the comparison above can fail)
+        const std::uint32_t tok = 9;
+        a.forward(&tok, 1, q::LogitRows::last, nullptr);
+        b.top_words[0] = 10;
+        b.forward_top_fed(0, q::LogitRows::last);
+        check(a.ids_words[0] != b.ids_words[0], "negative control: a different argmax changes the fed id");
+        a.commit_rows(0);
+        b.commit_rows(0);
+    }
+    clear();  // refusals launch nothing: no window yet, a window without argmax, a row past the last window's top
+    Impl e;
+    e.opt.max_positions = 512;
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "no previous window: refused");
+    e.forward(ids, 2, q::LogitRows::none, nullptr);
+    e.commit_rows(2);
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "no argmax in the last window: refused");
+    e.forward(ids, 1, q::LogitRows::last, nullptr);
+    e.commit_rows(1);
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(1, q::LogitRows::last); }) && calls.empty(), "row past the last top: refused");
+    e.reset();
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "reset forgets the argmax");
+}
+
 int main() {
     try {
         run();
+        run_top_fed();
     } catch (const std::exception& ex) {  // a window refused where the prologue should have run: a failure, not terminate
         ++failures;
         std::fprintf(stderr, "FAIL: unexpected exception: %s (calls %s)\n", ex.what(), calls.c_str());
