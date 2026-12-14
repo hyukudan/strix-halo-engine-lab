@@ -10,6 +10,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace strix {
@@ -134,6 +135,12 @@ public:
     // Only committed context supplies continuation tokens; hash matches are checked exactly.
     std::vector<std::uint32_t> lookup(std::span<const std::uint32_t> extra, std::size_t length,
         std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences = nullptr) const;
+    // The same lookup into the caller's vector (cleared first): no allocation once the vector and the drafter's
+    // scratch have grown. The suffix search of the committed context alone (empty `extra`) is kept until the context
+    // changes, so the eligibility row of begin_copy_cycle and the cycle that follows search once. The scratch makes
+    // lookups non-reentrant: one drafter serves one request thread.
+    void lookup_into(std::span<const std::uint32_t> extra, std::size_t length, std::vector<std::uint32_t>& out,
+        std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences = nullptr) const;
 private:
     void push(std::uint32_t token);
     [[nodiscard]] static std::size_t cell(std::uint32_t suffix, bool unanimous, std::size_t row) noexcept;
@@ -165,7 +172,19 @@ private:
     struct Shadow {
         std::vector<std::uint32_t> prefix, tokens;
         std::uint32_t suffix = 0; bool unanimous = false;
+        // An empty shadow that keeps its storage for the next cycle.
+        void clear() noexcept { prefix.clear(); tokens.clear(); suffix = 0; unanimous = false; }
     } shadow_, pending_probe_;
+    // Lookup scratch (lookup_into, chain_match), reused by every call.
+    mutable std::vector<std::uint32_t> key_scratch_, anchor_row_scratch_;
+    mutable std::vector<std::pair<std::size_t, std::uint32_t>> found_scratch_;  // (end, exact common suffix)
+    mutable std::vector<std::size_t> positions_scratch_;
+    mutable std::vector<std::pair<std::uint32_t, std::size_t>> vote_scratch_;   // (token, position)
+    // Suffix search of the committed context alone: continuation positions (ascending) and suffix length.
+    // Invalidated by every context change (push, reset).
+    mutable std::vector<std::size_t> anchor_positions_;
+    mutable std::uint32_t anchor_suffix_ = 0;
+    mutable bool anchor_valid_ = false;
     // Learns from the leading proposal rows against emitted truth (until the first wrong row).
     void score(const Shadow& s, std::span<const std::uint32_t> emitted, bool primary);
     MtpContextDraftStats stats_;
