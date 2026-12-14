@@ -1663,7 +1663,10 @@ inline bool prefill_core2_unpin() {
     static const bool on=[]{
         const bool asked=strix::envcfg::flag("STRIX_QPF2K_MOE_UNPIN", false, strix::EnvFlagMatch::exact);
         if(asked&&!strix::core::kCapRegisterForms)
-            std::fprintf(stderr,"qpf2k-moe core2 down unpinned declined: not built by this compiler (pinned kernel, same bits)\n");
+            strix::profile::record_decline(
+                {"STRIX_QPF2K_MOE_UNPIN","1","0",strix::profile::DeclineOrigin::backend,{},
+                 "core2 down unpinned kernel not built by this compiler (pinned kernel, same bits)"},
+                std::cerr);
         return asked&&strix::core::kCapRegisterForms;
     }();
     return on;
