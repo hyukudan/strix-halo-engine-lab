@@ -85,7 +85,7 @@ void model_catalog(const fs::path& data) {
         if (entry.family == "qwen35" || entry.id == "inkling2_small")
             require(binding.engine_key.empty(), "no implicit dense or inspection-only service");
         if (entry.id == "inkling2_mini")
-            require(binding.engine_key == entry.id, "Mini keeps its own installer key");
+            require(binding.engine_key == entry.family, "Mini keeps the family installer key");  // factories.install("inkling2")
     }
     for (const auto& route : routes) {
         const bool serving = route.function == "serve";

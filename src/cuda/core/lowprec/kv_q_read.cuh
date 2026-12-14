@@ -176,7 +176,7 @@ inline constexpr bool supports_native(lp::DeviceCaps caps, lp::MatrixClass matri
         caps.family != lp::InstructionFamily::nv_blackwell) return false;
     if (!caps.supports(matrix)) return false;
 #if defined(STRIX_CUDA_NATIVE_NVFP4)
-    if (matrix == lp::MatrixClass::nvfp4) return caps.device == lp::Device::sm_120;
+    if (matrix == lp::MatrixClass::nvfp4) return lp::matches_device(lp::Device::sm_120, caps.device);
 #endif
     return matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::fp16 || matrix == lp::MatrixClass::int8 || matrix == lp::MatrixClass::fp8_e4m3;
 }

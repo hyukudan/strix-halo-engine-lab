@@ -30,8 +30,11 @@ enum class Device : std::uint8_t {
 
 // Selectors declaring a family-wide instruction body can accept its exact members.
 // Exact operation registrations and executable images always match the concrete target.
+// SM121 runs the same Blackwell consumer instruction bodies as SM120 (one sm_120 family row before the
+// exact targets were split); an sm_120 declaration therefore also admits sm_121.
 [[nodiscard]] constexpr bool matches_device(Device declared, Device observed) noexcept {
-    return declared == observed || (declared == Device::rdna35 && is_rdna35(observed));
+    return declared == observed || (declared == Device::rdna35 && is_rdna35(observed)) ||
+           (declared == Device::sm_120 && observed == Device::sm_121);
 }
 
 enum class InstructionFamily : std::uint8_t { none, rdna_wmma, cdna_mfma, nv_mma, nv_wgmma, nv_blackwell, scalar };

@@ -698,7 +698,8 @@ void served_score_demand() {
           "presence changes the first repeated ID on the third row");
     check(run(bias, 0.5) == forced && slot->score_reads == 9U, "sampled transform keeps its score policy");
     check(run({}) == neutral && slot->score_reads == 9U, "the next request returns to ID-only traffic");
-    check(slot->score_traits == std::vector<std::uint32_t>{0, 1, 1, 2, 0}, "ERNIE score demand before lane binding");
+    // A sampled transform is executed by the session on the full row: it binds as a score consumer (trait 1).
+    check(slot->score_traits == std::vector<std::uint32_t>{0, 1, 1, 1, 0}, "ERNIE score demand before lane binding");
     check(aborts == 0U, "healthy score and ID traffic leaves the pair open");
     slot->fail_after = slot->score_reads + 1U;
     check(run(bias) == std::vector<std::uint32_t>{9U} && aborts == 1U,
