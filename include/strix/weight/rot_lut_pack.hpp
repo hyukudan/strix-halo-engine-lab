@@ -45,6 +45,18 @@ namespace strix::weight::rot_lut {
 }
 inline constexpr std::string_view kMixedIdentity = "rot-lut4+6-g32-v1";
 
+// Device bytes of `rows` rows of a `bits`-bit entry of `columns` inputs as a device matrix holds them (the HIP
+// DeviceMatrix of strix/hip_rot_lut_launcher.hpp): the payload as stored (rows x FP32 row scales, then the rows'
+// tiles), then the FP16 table (kTiers << bits halves) at the next 64-byte boundary. Zero for a width the format does
+// not have. One rule for a whole entry and for a row window of it (a rank's vocabulary slice), so a receipt can state
+// the bytes a load keeps and the bytes a window leaves on the host.
+[[nodiscard]] constexpr std::uint64_t resident_bytes(unsigned bits, std::uint64_t columns, std::uint64_t rows) noexcept {
+    if (bits != 4U && bits != 6U) return 0U;
+    const std::uint64_t row_bytes = bits == 4U ? Lut4Storage::row_bytes(columns) : Lut6Storage::row_bytes(columns);
+    const std::uint64_t payload = rows * 4U + rows * row_bytes;
+    return (payload + 63U) / 64U * 64U + (std::uint64_t{kTiers} << bits) * 2U;
+}
+
 // The header and payload bytes of an entry.
 struct EncodedMatrix {
     std::vector<std::uint8_t> header, payload;

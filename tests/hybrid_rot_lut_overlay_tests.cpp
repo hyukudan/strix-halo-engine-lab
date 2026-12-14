@@ -9,6 +9,7 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -497,6 +498,154 @@ void test_decline_log(const std::string& pack6, const wei::Digest256& checkpoint
     profile::process_declines().clear();
 }
 
+// ---- residency: the overlay replaces the matrices it serves -------------------------------------------------------------
+// The incumbent allocations a family makes for its matrices, given the overlay's admitted sites (keeps_incumbent is the
+// plan-time rule; a family that loads first and binds after releases exactly the tensors this skips).
+struct Incumbent {
+    std::string tensor;
+    std::uint64_t bytes;
+};
+std::uint64_t allocate_incumbents(std::span<const hy::AdmittedSite> sites, const std::vector<Incumbent>& incumbents,
+                                  std::map<std::string, std::uint64_t>& allocated) {
+    std::uint64_t total = 0;
+    for (const auto& m : incumbents) {
+        const std::uint64_t bytes = hy::keeps_incumbent(sites, m.tensor) ? m.bytes : 0U;
+        allocated[m.tensor] = bytes;
+        total += bytes;
+    }
+    return total;
+}
+
+void test_resident_bytes() {
+    // lut4: 132 B per 256 weights, lut6: 196 B; FP32 row scale; FP16 table of 16 << bits halves at a 64-byte boundary.
+    const std::uint64_t glm_head4 = 154880ULL * 4U + 154880ULL * 16U * 132U;  // 4096 columns = 16 tiles
+    check(rl::resident_bytes(4U, 4096U, 154880U) == (glm_head4 + 63U) / 64U * 64U + 512U, "resident bytes: GLM head lut4");
+    const std::uint64_t half4 = 77440ULL * 4U + 77440ULL * 16U * 132U;
+    check(rl::resident_bytes(4U, 4096U, 77440U) == (half4 + 63U) / 64U * 64U + 512U, "resident bytes: GLM TP2 head slice lut4");
+    check(rl::resident_bytes(6U, 512U, 3U) == (3U * 4U + 3U * 2U * 196U + 63U) / 64U * 64U + 2048U, "resident bytes: lut6 with padding");
+    check(rl::resident_bytes(5U, 512U, 3U) == 0U && rl::resident_bytes(4U, 512U, 0U) == 512U, "resident bytes: other width / no rows");
+    // Two TP2 halves hold the whole payload once (plus one table and padding each), never twice.
+    const std::uint64_t whole = rl::resident_bytes(4U, 4096U, 154880U), halves = 2U * rl::resident_bytes(4U, 4096U, 77440U);
+    check(halves >= whole && halves - whole <= 64U + 512U, "resident bytes: two halves cost one head plus one table");
+}
+
+void test_row_windows() {
+    // GLM-5.3 TP2 head: 154880 rows, rank r owns [r * 77440, +77440), the trellis head's out-slice.
+    constexpr std::uint32_t vocab = 154880U;
+    for (const unsigned world : {1U, 2U, 4U}) {
+        std::vector<unsigned> owners(vocab, 0U);
+        for (unsigned rank = 0; rank < world; ++rank) {
+            const hy::RowWindow w = hy::even_rows(vocab, rank, world);
+            check(!w.whole() && w.count == vocab / world && w.first == rank * (vocab / world) && hy::inside(w, vocab),
+                  "even rows: rank " + std::to_string(rank) + " of " + std::to_string(world));
+            for (std::uint32_t r = w.first; r < w.first + w.count; ++r) ++owners[r];
+            // Exact row mapping: device row i of the window is vocabulary row first + i.
+            check(w.first + (w.count - 1U) == (rank + 1U) * (vocab / world) - 1U, "even rows: last row of the window");
+        }
+        check(std::all_of(owners.begin(), owners.end(), [](unsigned n) { return n == 1U; }),
+              "even rows: every vocabulary row is resident on exactly one rank (world " + std::to_string(world) + ")");
+    }
+    check(hy::even_rows(vocab + 1U, 0U, 2U).whole() && hy::even_rows(vocab, 2U, 2U).whole() && hy::even_rows(vocab, 0U, 0U).whole() &&
+              hy::even_rows(0U, 0U, 1U).whole(),
+          "even rows: an uneven split, a rank outside the world, no world, no rows");
+    check(!hy::inside({}, vocab) && !hy::inside({vocab - 10U, 11U}, vocab) && hy::inside({vocab - 10U, 10U}, vocab) &&
+              !hy::inside({vocab + 1U, 1U}, vocab),
+          "inside: empty, past the end, flush, beyond");
+}
+
+void test_residency(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace glm = strix::glm::hybrid_rot_lut;
+    check(hy::supersedes(hy::Role::head) && hy::supersedes(hy::Role::dense) && hy::supersedes(hy::Role::shared_expert) &&
+              !hy::supersedes(hy::Role::drafter) && !hy::supersedes(hy::Role::routed_expert) && !hy::supersedes(hy::Role::unknown),
+          "supersedes: head, dense and shared-expert serve every pass; drafter, routed and unknown do not");
+    // supersedes() agrees with route(): a superseding label never answers incumbent for a non-empty pass.
+    for (const hy::Role role : {hy::Role::head, hy::Role::dense, hy::Role::shared_expert, hy::Role::drafter})
+        for (const hy::Pass pass : {hy::Pass::decode, hy::Pass::verify, hy::Pass::draft, hy::Pass::prefill})
+            for (const unsigned rows : {1U, 4U, 17U, 64U, 65U, 512U})
+                for (const hy::WideRoute wide : {hy::WideRoute::off, hy::WideRoute::f16})
+                    if (hy::supersedes(role))
+                        check(hy::route(role, pass, rows, wide) != hy::Evaluation::incumbent,
+                              "supersedes: " + std::string(hy::role_name(role)) + " serves every pass");
+    check(hy::route(hy::Role::drafter, hy::Pass::decode, 1U, hy::WideRoute::off) == hy::Evaluation::incumbent,
+          "supersedes: a drafter matrix leaves a target pass to the incumbent (so it keeps the incumbent)");
+
+    // GLM-5.3 tensor names at a small scale (the pack coder runs in the test): head + a dense matrix + a shared expert.
+    const std::string head = "lm_head.weight", dense = "model.language_model.layers.3.self_attn.q_proj.weight",
+                      shared = "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight",
+                      routed = "model.language_model.layers.9.mlp.experts.17.down_proj.weight",
+                      embed = "model.language_model.embed_tokens.weight";
+    const std::vector<Incumbent> incumbents{{head, 200000U}, {dense, 30000U}, {shared, 20000U}, {routed, 900000U}, {embed, 100000U}};
+    const std::uint64_t all = 200000U + 30000U + 20000U + 900000U + 100000U;
+    const std::string path = dir + "/glm-residency.rotlut-pack";
+    (void)write_pack(path, checkpoint, {{head, "head", 4U, 32U, 512U}, {dense, "dense", 6U}, {shared, "shared-expert", 6U}});
+    profile::process_declines().clear();
+    const Opened o = open(glm::kFamily, request_for(path, checkpoint, hy::Tier::turbo));
+    check(o.overlay.on() && o.overlay.head() && o.overlay.head()->bound, "residency: the GLM head is bound");
+    {
+        std::map<std::string, std::uint64_t> allocated;
+        const std::uint64_t total = allocate_incumbents(o.overlay.sites(), incumbents, allocated);
+        check(allocated[head] == 0U, "residency: zero incumbent allocation for the covered head");
+        check(allocated[dense] == 30000U && allocated[shared] == 20000U,
+              "residency: dense / shared-expert entries without a GLM launch site keep their incumbent");
+        check(allocated[routed] == 900000U && allocated[embed] == 100000U, "residency: tensors the pack does not cover keep theirs");
+        check(total == all - 200000U, "residency: the load allocates everything but the replaced head");
+    }
+    {
+        std::map<std::string, std::uint64_t> allocated;
+        const hy::Overlay off;
+        check(allocate_incumbents(off.sites(), incumbents, allocated) == all, "residency: no overlay allocates every incumbent (default load)");
+        hy::Request heads_off = request_for(path, checkpoint, hy::Tier::turbo);
+        heads_off.roles = hy::mask(hy::Role::dense);
+        const Opened no_head = open(glm::kFamily, heads_off);
+        check(allocate_incumbents(no_head.overlay.sites(), incumbents, allocated) == all && allocated[head] == 200000U,
+              "residency: a head the request does not select keeps the incumbent");
+        const Opened declined_tier = open(glm::kFamily, request_for(path, checkpoint, hy::Tier::fast));  // 4-bit entry: TURBO only
+        check(!declined_tier.overlay.on() && allocate_incumbents(declined_tier.overlay.sites(), incumbents, allocated) == all,
+              "residency: a declined overlay allocates every incumbent");
+    }
+    {
+        const std::string draft_pack = dir + "/glm-residency-draft.rotlut-pack";
+        (void)write_pack(draft_pack, checkpoint, {{head, "drafter", 4U, 32U, 512U}});
+        const Opened d = open(glm::kFamily, request_for(draft_pack, checkpoint, hy::Tier::turbo));
+        std::map<std::string, std::uint64_t> allocated;
+        check(d.overlay.on() && d.overlay.head() && d.overlay.head()->bound &&
+                  allocate_incumbents(d.overlay.sites(), incumbents, allocated) == all && allocated[head] == 200000U,
+              "residency: a drafter-labelled head keeps the trellis head for the target passes");
+    }
+
+    // The receipt of the GLM TP2 head at lut4 on one rank: the trellis head slice is replaced by the window.
+    const std::uint64_t trellis_slice = 77440ULL * 4096U * 6U / 8U;  // a 6-bit EXL3 slice (prepared bytes differ by alignment only)
+    const std::uint64_t window = rl::resident_bytes(4U, 4096U, 77440U), whole_head = rl::resident_bytes(4U, 4096U, 154880U);
+    hy::Residency r;
+    r.add(hy::Role::head, trellis_slice, window, whole_head, true);
+    check(r.replaced_base_bytes == trellis_slice && r.overlay_bytes == window && r.kept_base_bytes == 0U && !r.double_resident(),
+          "receipt: replaced, overlay, nothing kept or doubled");
+    check(r.net_saved_bytes() == static_cast<std::int64_t>(trellis_slice) - static_cast<std::int64_t>(window) && r.net_saved_bytes() > 0,
+          "receipt: net_saved_bytes > 0 when a lut4 head replaces the EXL3 head");
+    check(r.trimmed_overlay_bytes == whole_head - window && r.saved_vs_additive_bytes() == trellis_slice + whole_head - window,
+          "receipt: the other rank's rows are not uploaded");
+    const std::string text = r.describe();
+    check(text.find("replaced_base_bytes=" + std::to_string(trellis_slice)) != std::string::npos &&
+              text.find("overlay_bytes=" + std::to_string(window)) != std::string::npos &&
+              text.find("net_saved_bytes=" + std::to_string(r.net_saved_bytes())) != std::string::npos &&
+              text.find("double_resident_bytes=0") != std::string::npos,
+          "receipt: describe names every count");
+    // Negative control: the previous additive load (incumbent kept, whole head on every rank) is caught.
+    hy::Residency additive;
+    additive.add(hy::Role::head, trellis_slice, whole_head, whole_head, false);
+    check(additive.double_resident() && additive.double_resident_bytes == trellis_slice && additive.replaced_base_bytes == 0U &&
+              additive.net_saved_bytes() == -static_cast<std::int64_t>(whole_head) && additive.trimmed_overlay_bytes == 0U,
+          "negative control: an overlay kept next to its superseded incumbent is reported as double-resident");
+    check(additive.describe().find("double_resident_bytes=" + std::to_string(trellis_slice)) != std::string::npos,
+          "negative control: the receipt names the double-resident bytes");
+    // A drafter head keeps its incumbent by design: that is not a double residency.
+    hy::Residency drafted;
+    drafted.add(hy::Role::drafter, trellis_slice, window, whole_head, false);
+    check(!drafted.double_resident() && drafted.kept_base_bytes == trellis_slice && drafted.replaced_base_bytes == 0U,
+          "receipt: a drafter head's kept incumbent is kept, not doubled");
+    profile::process_declines().clear();
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +676,9 @@ int main() {
                     dir.string(), checkpoint);
         test_shape(dir.string(), checkpoint);
         test_decline_log(pack6, checkpoint);
+        test_resident_bytes();
+        test_row_windows();
+        test_residency(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

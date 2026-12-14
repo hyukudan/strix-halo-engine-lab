@@ -6132,6 +6132,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         set_source_files_properties(tests/rot_lut_family_fixture.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
         target_link_libraries(strix-hip-rot-lut-family-tests PRIVATE strix_hip_rot_lut Threads::Threads)
         strix_target_warnings(strix-hip-rot-lut-family-tests)
+        # Hybrid overlay head window (GPU): a TP rank's vocabulary rows only, bit for bit the whole-head load's window.
+        add_executable(strix-hip-hybrid-rot-lut-window-tests tests/hip_hybrid_rot_lut_window_tests.hip tests/rot_lut_family_fixture.cpp)
+        set_target_properties(strix-hip-hybrid-rot-lut-window-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-hybrid-rot-lut-window-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
+        set_source_files_properties(tests/hip_hybrid_rot_lut_window_tests.hip PROPERTIES COMPILE_OPTIONS
+            "-O3;${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
+        target_link_libraries(strix-hip-hybrid-rot-lut-window-tests PRIVATE strix_hip_rot_lut Threads::Threads)
+        strix_target_warnings(strix-hip-hybrid-rot-lut-window-tests)
         # Lossless banded BF16 rows (bf16_band128) against plain BF16 through the same tight-row sweep: bits + GB/s (GPU).
         add_executable(strix-hip-bf16-band-rows-fixture tests/hip_bf16_band_rows_fixture.hip)
         set_target_properties(strix-hip-bf16-band-rows-fixture PROPERTIES

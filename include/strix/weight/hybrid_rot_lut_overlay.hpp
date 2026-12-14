@@ -1,6 +1,6 @@
 #pragma once
 // Hybrid sidecar overlay: a checked rot-lut pack (strix/weight/rot_lut_pack.hpp) that replaces the resident form of
-// the non-routed matrices of a large MoE model, next to the model's own resident weights. The routed expert banks
+// the non-routed matrices of a large MoE model (in place of them: see Residency below). The routed expert banks
 // stay on the storage the family loads them in (its trellis / FP8 / Q4_K image); this contract never admits a pack
 // entry for one.
 //
@@ -32,6 +32,14 @@
 //   STRIX_HYBRID_ROT_LUT_TIER          exact | fast | turbo | baseline: the tier of the run, exported by the family's
 //                                      defaults resolver. Unset is exact.
 //
+// Residency (replace, never add). A bound matrix whose label serves every pass of its site (head, dense,
+// shared-expert: route() never answers incumbent for them) supersedes the incumbent matrix it covers, so the family
+// does not keep both: it skips the incumbent at plan time, or releases it once the overlay matrix is resident and its
+// window verified (supersedes, keeps_incumbent). A drafter-labelled matrix serves draft passes only and its incumbent
+// stays. A tensor-parallel family uploads only its rank's rows of a row-split matrix (RowWindow, even_rows; the HIP
+// HybridDevice takes the head's window at load). Residency is the receipt of both: replaced_base_bytes,
+// overlay_bytes, net_saved_bytes, and the double-resident bytes a superseded incumbent left resident (a defect).
+//
 // Tier rule. A pack of 6-bit entries only (first gate "fast") needs FAST or TURBO; a pack with a 4-bit entry needs
 // TURBO; EXACT and quality need the explicit opt-in; a baseline run refuses the overlay. A refused request is a
 // decline (strix-decline/v1), never a downgrade to another pack or width.
@@ -48,6 +56,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -232,6 +241,75 @@ private:
     std::vector<AdmittedSite> sites_;
     Request request_;
     std::string family_, routed_storage_, regime_;
+};
+
+// ---- residency -------------------------------------------------------------------------------------------------------------
+// Whether a bound matrix labelled `label` serves every pass of its site, so that the incumbent it covers is never read.
+[[nodiscard]] constexpr bool supersedes(Role label) noexcept {
+    return (mask(label) & kOverlayRoles) != 0U && label != Role::drafter;
+}
+// The admitted site of `tensor` among `sites`, or nullptr.
+[[nodiscard]] inline const AdmittedSite* find_site(std::span<const AdmittedSite> sites, std::string_view tensor) noexcept {
+    for (const auto& site : sites)
+        if (site.tensor == tensor) return &site;
+    return nullptr;
+}
+// Whether the family keeps (loads, or does not release) its incumbent matrix for `tensor`: false only for a bound site
+// whose label supersedes it. Every tensor of an off overlay, and every tensor the pack does not bind, keeps it.
+[[nodiscard]] inline bool keeps_incumbent(std::span<const AdmittedSite> sites, std::string_view tensor) noexcept {
+    const AdmittedSite* site = find_site(sites, tensor);
+    return site == nullptr || !site->bound || !supersedes(site->role);
+}
+
+// Rows [first, first + count) of a row-split matrix that one rank keeps resident. Empty (count 0): the whole matrix.
+struct RowWindow {
+    std::uint32_t first = 0, count = 0;
+    [[nodiscard]] constexpr bool whole() const noexcept { return count == 0U; }
+};
+// Whether a non-empty window lies inside a matrix of `rows` rows.
+[[nodiscard]] constexpr bool inside(RowWindow window, std::uint64_t rows) noexcept {
+    return window.count != 0U && window.first <= rows && window.count <= rows - window.first;
+}
+// The even split of `rows` rows over `parts` ranks (rank r owns [r * rows / parts, +rows / parts)), the vocabulary
+// slices of a tensor-parallel head. Empty when the split is not even or the rank is not one of the parts.
+[[nodiscard]] constexpr RowWindow even_rows(std::uint32_t rows, unsigned rank, unsigned parts) noexcept {
+    if (parts == 0U || rank >= parts || rows % parts != 0U || rows == 0U) return {};
+    const std::uint32_t count = rows / parts;
+    return {rank * count, count};
+}
+
+// Device-memory receipt of an overlay load against the family's incumbent matrices. All byte counts are device
+// bytes. net_saved_bytes compares with the same run without the overlay (negative: the overlay costs memory);
+// saved_vs_additive_bytes compares with an overlay kept next to every incumbent with every rank holding whole matrices.
+struct Residency {
+    std::uint64_t replaced_base_bytes = 0;     // superseded incumbent bytes released or never loaded
+    std::uint64_t kept_base_bytes = 0;         // incumbent bytes a bound site still needs (a drafter label)
+    std::uint64_t double_resident_bytes = 0;   // superseded incumbent bytes still resident: the defect this receipt catches
+    std::uint64_t overlay_bytes = 0;           // device bytes the overlay holds
+    std::uint64_t trimmed_overlay_bytes = 0;   // rows of other ranks the overlay did not upload
+
+    // One bound site: its label, its incumbent's device bytes, the overlay bytes resident for it, the bytes it would
+    // hold with every row, and whether the family released (or never loaded) the incumbent.
+    void add(Role label, std::uint64_t base_bytes, std::uint64_t resident, std::uint64_t whole, bool base_released) noexcept {
+        overlay_bytes += resident;
+        trimmed_overlay_bytes += whole > resident ? whole - resident : 0U;
+        if (!supersedes(label)) kept_base_bytes += base_bytes;
+        else if (base_released) replaced_base_bytes += base_bytes;
+        else double_resident_bytes += base_bytes;
+    }
+    [[nodiscard]] std::int64_t net_saved_bytes() const noexcept {
+        return static_cast<std::int64_t>(replaced_base_bytes) - static_cast<std::int64_t>(overlay_bytes);
+    }
+    [[nodiscard]] std::uint64_t saved_vs_additive_bytes() const noexcept { return replaced_base_bytes + trimmed_overlay_bytes; }
+    [[nodiscard]] bool double_resident() const noexcept { return double_resident_bytes != 0U; }
+    // "replaced_base_bytes=... overlay_bytes=... net_saved_bytes=... kept_base_bytes=... trimmed_overlay_bytes=...
+    //  saved_vs_additive_bytes=... double_resident_bytes=..."
+    [[nodiscard]] std::string describe() const {
+        return "replaced_base_bytes=" + std::to_string(replaced_base_bytes) + " overlay_bytes=" + std::to_string(overlay_bytes) +
+               " net_saved_bytes=" + std::to_string(net_saved_bytes()) + " kept_base_bytes=" + std::to_string(kept_base_bytes) +
+               " trimmed_overlay_bytes=" + std::to_string(trimmed_overlay_bytes) + " saved_vs_additive_bytes=" +
+               std::to_string(saved_vs_additive_bytes()) + " double_resident_bytes=" + std::to_string(double_resident_bytes);
+    }
 };
 
 // The decline record of this lever (requested = the pack path or what was asked, effective = "incumbent").

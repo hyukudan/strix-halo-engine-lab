@@ -118,6 +118,37 @@ DeviceMatrix DeviceMatrix::upload(const weight::rot_lut::PackMatrix& matrix) {
     return out;
 }
 
+DeviceMatrix DeviceMatrix::upload_rows(const weight::rot_lut::PackMatrix& matrix, std::uint32_t first, std::uint32_t count) {
+    if ((matrix.bits != 4U && matrix.bits != 6U) || matrix.rows == 0U || !fmt::admits(matrix.columns) ||
+        matrix.row_scales.size() != std::size_t{matrix.rows} * 4U ||
+        matrix.tiles.size() != std::size_t{matrix.rows} * matrix.row_bytes())
+        throw std::invalid_argument("rot-lut upload: not an admitted pack matrix");
+    if (count == 0U || first > matrix.rows || count > matrix.rows - first)
+        throw std::invalid_argument("rot-lut upload: row window outside the pack matrix");
+    DeviceMatrix out;
+    out.view_.bits = matrix.bits;
+    out.view_.rows = count;
+    out.view_.columns = matrix.columns;
+    const std::vector<std::uint16_t> lut = matrix.bits == 4U ? describe<4>(matrix, out.view_) : describe<6>(matrix, out.view_);
+    // The layout of upload() for a matrix of `count` rows: the window's row scales, its tiles right after them, the
+    // FP16 table at the next 64-byte boundary.
+    const std::size_t scale_bytes = std::size_t{count} * 4U, tile_bytes = std::size_t{count} * matrix.row_bytes();
+    const std::size_t lut_bytes = lut.size() * sizeof(std::uint16_t), lut_offset = (scale_bytes + tile_bytes + 63U) / 64U * 64U;
+    hip_check(hipMalloc(&out.payload_, lut_offset + lut_bytes), "rot-lut matrix allocation");
+    out.bytes_ = lut_offset + lut_bytes;
+    auto* base = static_cast<std::uint8_t*>(out.payload_);
+    // A failed copy throws; `out` frees the allocation on the way out.
+    hip_check(hipMemcpy(base, matrix.row_scales.data() + std::size_t{first} * 4U, scale_bytes, hipMemcpyHostToDevice),
+              "rot-lut row-scale window upload");
+    hip_check(hipMemcpy(base + scale_bytes, matrix.tiles.data() + std::size_t{first} * matrix.row_bytes(), tile_bytes,
+                        hipMemcpyHostToDevice), "rot-lut tile window upload");
+    hip_check(hipMemcpy(base + lut_offset, lut.data(), lut_bytes, hipMemcpyHostToDevice), "rot-lut FP16 table upload");
+    out.view_.row_scale = static_cast<const float*>(out.payload_);
+    out.view_.tiles = base + scale_bytes;
+    out.view_.fp16_lut = reinterpret_cast<const std::uint16_t*>(base + lut_offset);
+    return out;
+}
+
 hipError_t pack_a8(const float* input, unsigned rows, unsigned width, std::uint32_t* codes, float* scales, hipStream_t stream) {
     if (!input || !codes || !scales) return hipErrorInvalidValue;
     return kr::launch_pack_a8({input, reinterpret_cast<core::iu4r_a8::ActivationWords*>(codes), scales, rows, width}, stream);

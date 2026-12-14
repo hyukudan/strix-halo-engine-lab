@@ -71,6 +71,20 @@ Decode and verify always use the integer evaluation, so a verify window reproduc
 Each rank launches its vocabulary slice as a row window of the one resident head. The dense and shared-expert roles
 are admitted by the contract and stay on their incumbent storage until their sites bind the shared launch.
 
+### Residency: replace, never add
+
+A bound matrix whose label serves every pass of its site (`head`, `dense`, `shared-expert`) supersedes the
+incumbent matrix it covers (`supersedes`, `keeps_incumbent`). The family does not keep both. It either skips the
+incumbent at plan time, or releases it once the overlay matrix is resident and its window is verified. A matrix
+labelled `drafter` serves draft passes only, so its incumbent stays for the target passes. A tensor-parallel family
+passes its rank's rows of the head (`RowWindow`, `even_rows`) to `HybridDevice::open`. Only those rows are then
+uploaded, in the layout `rot_lut::resident_bytes` states, and `head_window` serves slices inside them. A launch on
+the window reads the same bytes as the same launch on that window of a whole upload, and
+`strix-hip-hybrid-rot-lut-window-tests` compares the two bit for bit. `Residency` is the load receipt:
+`replaced_base_bytes`, `overlay_bytes`, `net_saved_bytes` (against the run without the overlay),
+`saved_vs_additive_bytes`, and `double_resident_bytes`, a superseded incumbent left resident. The receipt counts
+that last case as a defect.
+
 The DeepSeek-V4.1 rank command line and the HTTP server open the overlay through the same call
 (`HybridDevice::open`, `head_window`) and launch the head through the same one (`HybridDevice::launch`, decode
 pass). A step of one row writes each slice in place in the logit row; a step of more rows (a verify window, a

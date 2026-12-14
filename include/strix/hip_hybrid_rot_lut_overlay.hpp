@@ -4,7 +4,9 @@
 // calls. Every evaluation is a launch of strix/hip_rot_lut_launcher.hpp; no kernel lives here.
 //
 //   HybridDevice::load      uploads the bound sites of an overlay and allocates the input packs for `max_rows` input
-//                           rows. A failure (device memory, a tensor schedule the device lacks, a payload that does
+//                           rows. With a head window (weight::hybrid_rot_lut::RowWindow, a tensor-parallel rank's
+//                           vocabulary slice) only those rows of the head are uploaded; head_window then serves
+//                           slices inside it, with the same bits as the same slice of a whole upload. A failure (device memory, a tensor schedule the device lacks, a payload that does
 //                           not verify) is one strix-decline/v1 record and an object that is off: nothing is half
 //                           bound, the family keeps every incumbent matrix.
 //   HybridDevice::matrix    the resident view of a tensor, or nullptr (not in the pack, role not bound).
@@ -43,6 +45,8 @@ public:
         weight::hybrid_rot_lut::Role role = weight::hybrid_rot_lut::Role::unknown;  // what it serves (the pack label)
         bool head = false;                                                           // the family's vocabulary head
         DeviceMatrix device;
+        std::uint32_t first_row = 0;   // the entry row device row 0 holds (a head window), else 0
+        std::uint32_t whole_rows = 0;  // rows of the pack entry (device.view().rows when the whole entry is resident)
     };
 
     HybridDevice();
@@ -52,11 +56,14 @@ public:
     HybridDevice& operator=(const HybridDevice&) = delete;
     ~HybridDevice();
 
-    [[nodiscard]] static HybridDevice load(const weight::hybrid_rot_lut::Overlay& overlay, unsigned max_rows, std::ostream& log);
+    // `head_rows`: the rows of the head this rank keeps (whole when empty). A window outside the head is one decline.
+    [[nodiscard]] static HybridDevice load(const weight::hybrid_rot_lut::Overlay& overlay, unsigned max_rows, std::ostream& log,
+                                           weight::hybrid_rot_lut::RowWindow head_rows = {});
     // Overlay::open and load in one call: what a family's engine runs at load when the request is on.
     [[nodiscard]] static HybridDevice open(const weight::hybrid_rot_lut::Family& family,
                                            const weight::hybrid_rot_lut::Request& request, std::string_view regime,
-                                           unsigned max_rows, std::ostream& log);
+                                           unsigned max_rows, std::ostream& log,
+                                           weight::hybrid_rot_lut::RowWindow head_rows = {});
 
     // What a head site launches: rows [first, first + count) of the resident head (a rank's vocabulary slice) and the
     // role it serves. Empty (rows == 0) when there is no resident head; a head whose shape is not `vocab` x `hidden`,
@@ -74,6 +81,8 @@ public:
     // The resident vocabulary head, or nullptr (no head in the pack, the role not selected or not bound).
     [[nodiscard]] const Matrix* head() const noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
+    // Device bytes the rows outside the head window would have taken (zero for a whole upload).
+    [[nodiscard]] std::uint64_t trimmed_bytes() const noexcept { return trimmed_; }
     [[nodiscard]] const std::string& tag() const noexcept { return tag_; }
     [[nodiscard]] weight::hybrid_rot_lut::WideRoute wide() const noexcept { return wide_; }
 
@@ -101,7 +110,7 @@ private:
     float* scales_ = nullptr;          // a8_scales(integer rows, widest K)
     std::uint16_t* fp16_ = nullptr;    // max_rows x widest K, wide route only
     unsigned max_rows_ = 0, width_ = 0;
-    std::uint64_t bytes_ = 0;
+    std::uint64_t bytes_ = 0, trimmed_ = 0;
     std::string tag_, regime_;
     weight::hybrid_rot_lut::WideRoute wide_ = weight::hybrid_rot_lut::WideRoute::off;
 };
