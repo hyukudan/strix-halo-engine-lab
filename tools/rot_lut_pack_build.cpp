@@ -7,7 +7,7 @@
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--no-factor-cache] [--threads N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--jobs N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes the routed expert banks 4-bit
@@ -46,6 +46,11 @@
 // Every build ends by re-opening the published file against the checkpoint SHA-256 and verifying the whole-file digest
 // and every payload digest (the "verified" stderr line); the pack line states the checkpoint and content identities.
 // --inspect prints the pack line of an existing pack; with --weights the pack must be bound to that checkpoint.
+// --threads N (default: the hardware threads) is the work of one matrix; --jobs N (default: --threads) codes up to N
+// plain matrices (no INPUT) of at most kPooledWeights weights at once, one thread each, so a checkpoint of many small
+// matrices (the experts of a routed bank) keeps every thread busy instead of starting a thread team per matrix; a larger
+// matrix waits for those and runs alone on --threads. Entries, JSON lines and report rows stay in plan order and the
+// pack bytes are the same for any --threads and --jobs (the coder's result never depends on its thread count).
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
 #include "hy4/hy4_rot_lut.hpp"
@@ -62,8 +67,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,14 +92,19 @@ struct PlanLine {
     std::string tensor, role, input, cone;  // cone: the pooled input of a routed expert, or empty
     unsigned bits = 0;
     std::optional<double> iso_var, tau;
+    std::uint64_t weights = 0;  // rows x columns of the source matrix
     bool done = false;
 };
+
+// Largest plain matrix coded alongside others (--jobs): 16 Mi weights hold 64 MiB of FP32 rows while coded.
+constexpr std::uint64_t kPooledWeights = std::uint64_t{1} << 24U;
 
 struct Args {
     std::string weights, plan, out, inspect, report;
     std::vector<std::string> moments, heldout;
     rl::build::Recipe recipe;
     bool factor_cache = true;
+    unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
     // One-command mode.
     std::optional<ap::Mix> mix;
     std::string family = "generic", print_plan, dflash, dflash_out;
@@ -113,7 +125,7 @@ constexpr const char* kUsage =
     "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
-    "[--report TSV]\n"
+    "[--jobs N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
@@ -145,6 +157,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--damp") a.recipe.damp = number(key, value(), 0.0, 1.0);
         else if (key == "--sweeps") a.recipe.options.cd_sweeps = static_cast<unsigned>(number(key, value(), 0.0, 64.0));
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
+        else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
@@ -392,10 +405,11 @@ int build(const Args& a, const Job& job) {
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
-    for (const auto& line : plan) {
+    for (auto& line : plan) {
         wei::PackMatrixSource source;
         if (const auto status = wei::resolve_pack_matrix(checkpoint, line.tensor, source); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
+        line.weights = static_cast<std::uint64_t>(source.rows) * source.columns;
         std::uint64_t bytes = 0;
         if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
@@ -419,20 +433,30 @@ int build(const Args& a, const Job& job) {
         report << "tensor\trole\tbits\trows\tcolumns\tinput\tbits_per_weight\trel_weight_error\trel_output_error\n";
     }
 
-    const auto code = [&](PlanLine& line, const Statistics* statistics, FactorCache* cache) {
+    // A coded matrix waiting for its turn in plan order.
+    struct Coded {
+        rl::build::CodedMatrix coded;
+        wei::Digest256 source_digest{}, calibration{};
+        bool factor_reused = false;
+        double tau = 0.0, seconds = 0.0;
+    };
+    // Decodes and codes one matrix on `threads` threads. It shares nothing written but the factor cache, which only the
+    // statistics passes use (one matrix at a time), so plain matrices can be prepared on several threads at once.
+    const auto prepare = [&](const PlanLine& line, const Statistics* statistics, FactorCache* cache, unsigned threads) {
         wei::PackMatrixSource source;
         if (const auto status = wei::resolve_pack_matrix(checkpoint, line.tensor, source); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         std::vector<float> w;
-        wei::Digest256 source_digest{};
-        if (const auto status = source.decode(w, &source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
+        Coded out;
+        if (const auto status = source.decode(w, &out.source_digest); !status) throw std::runtime_error(line.tensor + ": " + status.detail);
         rl::build::Recipe recipe = a.recipe;
         recipe.bits = line.bits;
         recipe.iso_var = line.iso_var;
+        recipe.threads = threads;
         std::shared_ptr<const rl::calib::Factor> factor;
-        wei::Digest256 calibration{};
-        bool factor_reused = false;
-        double tau = 0.0;
+        wei::Digest256& calibration = out.calibration;
+        bool& factor_reused = out.factor_reused;
+        double& tau = out.tau;
         if (statistics) {
             const auto full = [&](const std::string& name) {
                 const auto* input = statistics->set.find(name);
@@ -478,12 +502,21 @@ int build(const Args& a, const Job& job) {
             }
         }
         const auto code_started = Clock::now();
-        auto coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
-        factor.reset();
+        out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        out.seconds = seconds_since(code_started);
+        return out;
+    };
+    // Reports and appends a prepared matrix; called on this thread, in plan order.
+    const auto commit = [&](PlanLine& line, Coded&& prepared) {
+        auto& coded = prepared.coded;
+        const bool factor_reused = prepared.factor_reused;
+        const double tau = prepared.tau;
+        rl::build::Recipe recipe = a.recipe;
+        recipe.iso_var = line.iso_var;
         ++coded_count;
         std::fprintf(stderr, "[%zu/%zu] %s  %u-bit %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
                      plan.size(), line.tensor.c_str(), line.bits, line.role.c_str(), coded.rows, coded.columns,
-                     coded.relative_weight_error, seconds_since(code_started), seconds_since(started));
+                     coded.relative_weight_error, prepared.seconds, seconds_since(started));
         std::printf("{\"tensor\":\"%s\",\"role\":\"%s\",\"identity\":\"%s\",\"outputs\":%zu,\"inputs\":%zu,"
                     "\"bits_per_weight\":%.4f,\"payload_bytes\":%zu,\"table\":[",
                     json(line.tensor).c_str(), line.role.c_str(), std::string(rl::identity_of(line.bits)).c_str(), coded.rows,
@@ -505,8 +538,11 @@ int build(const Args& a, const Job& job) {
             else report << '-';
             report << '\n';
         }
-        rl::build::add_matrix(writer, line.tensor, line.role, source_digest, calibration, std::move(coded));
+        rl::build::add_matrix(writer, line.tensor, line.role, prepared.source_digest, prepared.calibration, std::move(coded));
         line.done = true;
+    };
+    const auto code = [&](PlanLine& line, const Statistics* statistics, FactorCache* cache) {
+        commit(line, prepare(line, statistics, cache, a.recipe.threads));
     };
 
     if (!moment_files.empty()) {
@@ -526,11 +562,26 @@ int build(const Args& a, const Job& job) {
                 if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
         }
     }
+    // The plain matrices: up to `jobs` small ones in flight on one thread each, committed in plan order.
+    const unsigned jobs = a.jobs != 0U ? a.jobs : a.recipe.threads;
+    std::deque<std::pair<PlanLine*, std::future<Coded>>> pending;
+    const auto commit_oldest = [&] {
+        auto [line, result] = std::move(pending.front());
+        pending.pop_front();
+        commit(*line, result.get());
+    };
     for (auto& line : plan) {
         if (line.done) continue;
+        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights;
+        while (!pending.empty() && (!pooled || pending.size() >= jobs)) commit_oldest();
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
-        code(line, nullptr, nullptr);
+        if (!pooled) {
+            code(line, nullptr, nullptr);
+            continue;
+        }
+        pending.emplace_back(&line, std::async(std::launch::async, [&prepare, &line] { return prepare(line, nullptr, nullptr, 1U); }));
     }
+    while (!pending.empty()) commit_oldest();
     if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
     if (report.is_open()) {
         report.close();

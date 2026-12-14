@@ -57,10 +57,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -538,6 +540,12 @@ inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, st
 
 namespace detail {
 
+// c ? a : b by bit masks, so that the choice is never a branch.
+inline double select(bool c, double a, double b) noexcept {
+    const std::uint64_t mask = std::uint64_t{0} - static_cast<std::uint64_t>(c);
+    return std::bit_cast<double>((std::bit_cast<std::uint64_t>(a) & mask) | (std::bit_cast<std::uint64_t>(b) & ~mask));
+}
+
 // The signed levels of a table in ascending order with their codes.
 template <unsigned Bits>
 struct Levels {
@@ -553,6 +561,12 @@ struct Levels {
             value[S::levels + i] = static_cast<double>(h.table[i]);
             code[S::levels + i] = static_cast<std::uint8_t>(i);
         }
+        for (unsigned c = 0; c < kCells; ++c) {
+            const double centre = (static_cast<double>(c) - 511.5) * 0.5;
+            near_cell[c] = static_cast<std::uint8_t>(nearest(centre));
+            below_cell[c] = static_cast<std::uint8_t>(below(centre));
+        }
+        for (unsigned u = 0; u < kUnits; ++u) below_unit[u] = static_cast<std::uint8_t>(below(static_cast<double>(u) - 256.0));
     }
     // Largest index whose level is <= x, clamped to [0, count - 2]: x lies between it and the next (or outside both).
     [[nodiscard]] unsigned below(double x) const noexcept {
@@ -568,7 +582,50 @@ struct Levels {
         const unsigned lo = below(x);
         return x - value[lo] <= value[lo + 1U] - x ? lo : lo + 1U;
     }
+
+    // Exact fast forms of nearest(x / s), below(y / s) and below(q), equal to those calls for every input (no division
+    // and no search on the common path). Every level is an integer in [-127, 127] (Header), so the answer of below()
+    // changes only where its argument crosses an integer, and that of nearest() only within 2^-44 of a multiple of 1/2
+    // (the midpoints; the rounding of its two differences, both below 2^9, moves the decision by no more than that).
+    // The quotient is formed as x * r with r = 1 / s rounded: within 3 * 2^-53 of x / s relative, under 2^-42 for
+    // |x / s| < 256, far inside the 2^-16 margin kept from every edge of its half-unit cell, whose answer is precomputed
+    // at the cell centre. A quotient inside the margin, or NaN, takes the original division and search; beyond +-255
+    // every level and midpoint lies on one side of it. below_floor reads the unit cell [floor(q), floor(q) + 1).
+    static constexpr unsigned kCells = 1024U, kUnits = 512U;
+    static constexpr double kEdge = 0x1p-16;
+    std::array<std::uint8_t, kCells> near_cell{}, below_cell{};  // cell c: 2 q in [c - 512, c - 511)
+    std::array<std::uint8_t, kUnits> below_unit{};               // unit u: q in [u - 256, u - 255)
+
+    [[nodiscard]] unsigned nearest_quotient(double x, double s, double r) const noexcept {
+        const std::uint32_t c = cell(x * r);
+        return c != kNoCell ? near_cell[c] : nearest(x / s);
+    }
+    [[nodiscard]] unsigned below_quotient(double y, double s, double r) const noexcept {
+        const std::uint32_t c = cell(y * r);
+        return c != kNoCell ? below_cell[c] : below(y / s);
+    }
+    // Half-unit cell of an approximate quotient q, or kNoCell when q is NaN or within the margin of a cell edge. q is
+    // clamped to +-255.75, the centres of the end cells, whose answers are those of every quotient beyond +-255.
+    static constexpr std::uint32_t kNoCell = 0xffffffffU;
+    [[nodiscard]] static std::uint32_t cell(double q) noexcept {
+        constexpr double kClamp = 255.75;
+        if (q != q) return kNoCell;
+        const double low = q > -kClamp ? q : -kClamp;
+        const double t = 2.0 * (low < kClamp ? low : kClamp) + 512.0;
+        const auto c = static_cast<std::uint32_t>(t);
+        const double f = t - static_cast<double>(c);
+        return f > kEdge && f < 1.0 - kEdge ? c : kNoCell;
+    }
+    [[nodiscard]] unsigned below_floor(double q) const noexcept {
+        if (q >= -256.0 && q < 256.0) {
+            int c = static_cast<int>(q);
+            if (static_cast<double>(c) > q) --c;
+            return below_unit[static_cast<unsigned>(c + 256)];
+        }
+        return below(q);
+    }
 };
+static_assert(Storage<6>::levels * 2U <= 255U, "level indices fit the cell tables");
 
 inline double generalised_gaussian_kurtosis(double beta) noexcept {
     return std::exp(std::lgamma(5.0 / beta) + std::lgamma(1.0 / beta) - 2.0 * std::lgamma(3.0 / beta));
@@ -663,9 +720,11 @@ public:
              const std::vector<std::uint32_t>& order, const Options& options)
         : levels_(header), k_(k), factor_(factor), diagonal_(diagonal), order_(order), options_(options),
           w_(k), work_(k), level_(k), error_(k), g_(k), a_(k), ha_(k), kept_g_(k), start_g_(k), index_(k), tier_(k / kGroup),
-          kept_index_(k), kept_tier_(k / kGroup), start_index_(k), start_tier_(k / kGroup) {
+          kept_index_(k), kept_tier_(k / kGroup), start_index_(k), start_tier_(k / kGroup), hint_(k / kGroup) {
         if (options.scale_points == 0U || options.scale_points > kMaxScalePoints)
             throw std::invalid_argument("rot-lut calib: scale_points must be 1 .. 9");
+        // A tier's sum may stop once it can no longer win only when no term is negative (weights >= 0, not NaN).
+        for (std::size_t j = 0; j < k && prune_; ++j) prune_ = weight(j) >= 0.0;
     }
 
     void run(const float* source, std::uint8_t* tiles, float& row_scale, RowTrace* trace) {
@@ -684,6 +743,15 @@ public:
             std::fill(tier_.begin(), tier_.end(), std::uint8_t{0});
         } else {
             const bool feedback = options_.feedback && factor_ != nullptr;
+            // First tier tried per group (speed only, never the result): the smallest scale that keeps the group's
+            // peak at or under the top level.
+            for (std::size_t g = 0; g < k_ / kGroup; ++g) {
+                double group_peak = 0.0;
+                for (std::size_t j = g * kGroup; j < (g + 1U) * kGroup; ++j) group_peak = std::max(group_peak, std::fabs(w_[j]));
+                unsigned t = 0;
+                while (t + 1U < kTiers && static_cast<double>(tier_value(t + 1U)) * peak >= group_peak) ++t;
+                hint_[g] = static_cast<std::uint8_t>(t);
+            }
             scale_ = start_scale(full_scale);
             const float start = scale_;
             code_pass(feedback);
@@ -773,30 +841,74 @@ private:
             y[i] += a * weight(i);
         }
     }
-    // Tier of a group for the given (error-updated) values under row scale `scale`: least diagonal-weighted error of
-    // the nearest levels, ties to the larger scale. error (optional) receives that least error.
-    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first, double scale, double* error = nullptr) const noexcept {
-        double best = HUGE_VAL;
-        std::uint8_t tier = 0;
+    // sigma_[t] = scale * tier_value(t) (the products sigma() and the tier searches form) and inverse_[t] = 1 / sigma_[t]
+    // for the row scale `scale`; recomputed only when the scale changes.
+    void tier_scales(double scale) noexcept {
+        if (scale == sigma_base_) return;
+        sigma_base_ = scale;
         for (unsigned t = 0; t < kTiers; ++t) {
-            const double s = scale * static_cast<double>(tier_value(t));
-            double e = 0.0;
-            for (std::size_t j = first; j < first + kGroup; ++j) {
-                const double d = values[j] - s * levels_.value[levels_.nearest(values[j] / s)];
-                e += weight(j) * d * d;
+            sigma_[t] = scale * static_cast<double>(tier_value(t));
+            inverse_[t] = 1.0 / sigma_[t];
+        }
+    }
+    // Tier of a group for the given (error-updated) values under row scale `scale`: least diagonal-weighted error of
+    // the nearest levels, ties to the larger scale (the smaller tier). error (optional) receives that least error.
+    // Every tier's error is the sequential sum over the group's 32 elements; the group's hint tier is summed first and
+    // another tier stops once its running sum can no longer win (no term is negative, so a sum never decreases): the
+    // same tier and error as summing all sixteen in ascending order and keeping a strictly lower one.
+    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first, double scale, double* error = nullptr) noexcept {
+        tier_scales(scale);
+        const std::size_t group = first / kGroup;
+        const unsigned hint = hint_[group];
+        double best = HUGE_VAL;
+        unsigned tier = 0;
+        double e = 0.0;
+        for (std::size_t j = first; j < first + kGroup; ++j) {
+            const double d = values[j] - sigma_[hint] * levels_.value[levels_.nearest_quotient(values[j], sigma_[hint], inverse_[hint])];
+            e += weight(j) * d * d;
+        }
+        if (e < best) {
+            best = e;
+            tier = hint;
+        }
+        // The other fifteen side by side, each its own sum; every four elements a tier that can no longer beat the
+        // hint (its sum above it, or equal with a larger tier) leaves. The rest are complete sums, taken in ascending order.
+        std::array<double, kTiers> sum{};
+        std::array<std::uint8_t, kTiers> live{};
+        unsigned count = 0;
+        for (unsigned t = 0; t < kTiers; ++t)
+            if (t != hint) live[count++] = static_cast<std::uint8_t>(t);
+        for (std::size_t j = first; j < first + kGroup && count != 0U; ++j) {
+            const double x = values[j], wj = weight(j);
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned t = live[i];
+                const double d = x - sigma_[t] * levels_.value[levels_.nearest_quotient(x, sigma_[t], inverse_[t])];
+                sum[t] += wj * d * d;
             }
-            if (e < best) {
-                best = e;
-                tier = static_cast<std::uint8_t>(t);
+            if (prune_ && (j - first) % 4U == 3U) {
+                unsigned kept = 0;
+                for (unsigned i = 0; i < count; ++i) {
+                    const unsigned t = live[i];
+                    if (!(sum[t] > best || (sum[t] == best && t > tier))) live[kept++] = static_cast<std::uint8_t>(t);
+                }
+                count = kept;
             }
         }
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned t = live[i];
+            if (sum[t] < best || (sum[t] == best && t < tier)) {
+                best = sum[t];
+                tier = t;
+            }
+        }
+        hint_[group] = static_cast<std::uint8_t>(tier);
         if (error) *error = best;
-        return tier;
+        return static_cast<std::uint8_t>(tier);
     }
     // (S): the start scale. Every candidate is judged by the diagonal-weighted error of nearest-level coding with the
     // best tier per group; the largest scale wins a tie. A scale below peak / top level clips the largest weights to
     // the top level and moves the grid of every group by a fraction of a tier step.
-    [[nodiscard]] float start_scale(float full_scale) const noexcept {
+    [[nodiscard]] float start_scale(float full_scale) noexcept {
         float best_scale = full_scale;
         double best = HUGE_VAL;
         for (unsigned i = 0; i < options_.scale_points; ++i) {
@@ -838,8 +950,9 @@ private:
         work_ = w_;
         for (std::size_t i = 0; i < k_; ++i) {
             if (i % kGroup == 0U) tier_[i / kGroup] = choose_tier(work_.data(), i, static_cast<double>(scale_));
-            const double s = sigma(i / kGroup);
-            index_[i] = static_cast<std::uint8_t>(levels_.nearest(work_[i] / s));
+            const unsigned t = tier_[i / kGroup];
+            const double s = sigma_[t];  // sigma(i / kGroup): choose_tier set the products for scale_
+            index_[i] = static_cast<std::uint8_t>(levels_.nearest_quotient(work_[i], s, inverse_[t]));
             if (!feedback) continue;
             const double* ui = factor_->u.data() + i * k_;
             const double err = (work_[i] - s * levels_.value[index_[i]]) / ui[i];
@@ -896,6 +1009,11 @@ private:
     void refit_tiers() {
         const double s = static_cast<double>(scale_);
         if (!(s > 0.0)) return;
+        tier_scales(s);
+        if (!factor_) {
+            refit_tiers_diagonal(s);
+            return;
+        }
         std::array<double, kGroup * kGroup> block{};  // H over the group, row a at kGroup a
         std::array<double, kGroup> r{}, q0{}, delta{}, best_delta{};
         std::array<std::uint8_t, kGroup> pick{}, best_pick{};
@@ -911,7 +1029,7 @@ private:
             std::uint8_t best_tier = tier_[g];
             for (unsigned n = 0; n < kTiers; ++n) {
                 const unsigned t = n == 0U ? tier_[g] : n <= tier_[g] ? n - 1U : n;
-                const double sig = s * static_cast<double>(tier_value(t));
+                const double sig = sigma_[t], inverse = inverse_[t];  // s * tier_value(t)
                 for (unsigned a = 0; a < kGroup; ++a) r[a] = g_[first + a];
                 double change = 0.0;
                 for (unsigned a = 0; a < kGroup; ++a) {
@@ -920,7 +1038,9 @@ private:
                     unsigned choice = 0;
                     double step = 0.0, step_change = HUGE_VAL;
                     if (hjj > 0.0) {
-                        const unsigned lo = levels_.below((q0[a] - r[a] / hjj) / sig);
+                        // r / 1 is r exactly: the plain squared error skips the division.
+                        const double target = q0[a] - (hjj == 1.0 ? r[a] : r[a] / hjj);
+                        const unsigned lo = levels_.below_quotient(target, sig, inverse);
                         for (unsigned candidate = lo; candidate <= lo + 1U; ++candidate) {
                             const double d = sig * levels_.value[candidate] - q0[a];
                             const double c = 2.0 * d * r[a] + d * d * hjj;
@@ -931,7 +1051,7 @@ private:
                             }
                         }
                     } else {  // an input without energy: the nearest level of the weight itself
-                        choice = levels_.nearest(w_[j] / sig);
+                        choice = levels_.nearest_quotient(w_[j], sig, inverse);
                         step = sig * levels_.value[choice] - q0[a];
                         step_change = 2.0 * step * r[a];
                     }
@@ -958,6 +1078,73 @@ private:
             energy_ += best;
         }
     }
+    // refit_tiers without moments (H diagonal): a coordinate's step never moves the gradient of another, so the picks
+    // of a tier do not depend on each other and every tier's change is formed side by side, coordinate by coordinate.
+    // Each change is still the sum over the group in ascending K, every pick the same two-candidate choice, and the
+    // tier is chosen in the same order: the codes, tiers and error of refit_tiers' loop.
+    void refit_tiers_diagonal(double s) {
+        std::array<std::array<double, kGroup>, kTiers> delta{};
+        std::array<std::array<std::uint8_t, kGroup>, kTiers> pick{};
+        std::array<double, kTiers> change{};
+        for (std::size_t g = 0; g < k_ / kGroup; ++g) {
+            const std::size_t first = g * kGroup;
+            const double current = s * static_cast<double>(tier_value(tier_[g]));
+            change.fill(0.0);
+            for (unsigned a = 0; a < kGroup; ++a) {
+                const std::size_t j = first + a;
+                const double q0 = current * levels_.value[index_[j]], r = g_[j], hjj = weight(j);
+                if (hjj > 0.0) {
+                    const double target = q0 - (hjj == 1.0 ? r : r / hjj);
+                    for (unsigned t = 0; t < kTiers; ++t) {
+                        const double sig = sigma_[t];
+                        const unsigned lo = levels_.below_quotient(target, sig, inverse_[t]);
+                        const double d0 = sig * levels_.value[lo] - q0, d1 = sig * levels_.value[lo + 1U] - q0;
+                        const double c0 = 2.0 * d0 * r + d0 * d0 * hjj, c1 = 2.0 * d1 * r + d1 * d1 * hjj;
+                        // lo when its change is below HUGE_VAL, then lo + 1 when strictly below that (a select by
+                        // masks: the outcome is data, and a branch on it is mispredicted half the time).
+                        if (c0 < HUGE_VAL) {
+                            const bool hi = c1 < c0;
+                            pick[t][a] = static_cast<std::uint8_t>(lo + static_cast<unsigned>(hi));
+                            delta[t][a] = select(hi, d1, d0);
+                            change[t] += select(hi, c1, c0);
+                        } else {
+                            const bool hi = c1 < HUGE_VAL;
+                            pick[t][a] = static_cast<std::uint8_t>(hi ? lo + 1U : 0U);
+                            delta[t][a] = hi ? d1 : 0.0;
+                            change[t] += hi ? c1 : HUGE_VAL;
+                        }
+                    }
+                } else {  // an input without energy: the nearest level of the weight itself
+                    for (unsigned t = 0; t < kTiers; ++t) {
+                        const double sig = sigma_[t];
+                        const unsigned choice = levels_.nearest_quotient(w_[j], sig, inverse_[t]);
+                        const double step = sig * levels_.value[choice] - q0;
+                        pick[t][a] = static_cast<std::uint8_t>(choice);
+                        delta[t][a] = step;
+                        change[t] += 2.0 * step * r;
+                    }
+                }
+            }
+            double best = 0.0;
+            bool found = false;
+            unsigned best_tier = tier_[g];
+            for (unsigned n = 0; n < kTiers; ++n) {
+                const unsigned t = n == 0U ? tier_[g] : n <= tier_[g] ? n - 1U : n;
+                if (change[t] < best) {
+                    best = change[t];
+                    best_tier = t;
+                    found = true;
+                }
+            }
+            if (!found) continue;
+            for (unsigned a = 0; a < kGroup; ++a) {
+                if (delta[best_tier][a] != 0.0) axpy_row(delta[best_tier][a], first + a, g_);
+                index_[first + a] = pick[best_tier][a];
+            }
+            tier_[g] = static_cast<std::uint8_t>(best_tier);
+            energy_ += best;
+        }
+    }
     // (B) tiers with the codes kept: for one group with levels u, E(alpha) = const + 2 s alpha u^T H r +
     // s^2 alpha^2 u^T H u, r the error without the group. All sixteen tiers are evaluated; the current one stays unless
     // another is strictly lower.
@@ -965,7 +1152,11 @@ private:
         const double s = static_cast<double>(scale_);
         for (std::size_t g = 0; g < k_ / kGroup; ++g) {
             const std::size_t first = g * kGroup;
-            std::fill(ha_.begin(), ha_.end(), 0.0);
+            // Without moments H is diagonal: ha_ is zero outside the group and the update below adds step * +0 there,
+            // which leaves every entry of g_ as it is (g_ never holds -0: it starts at +0 and only ever has values
+            // added to it, and a round-to-nearest sum is -0 only when both terms are). Both stay within the group.
+            const std::size_t span = factor_ ? k_ : kGroup, base = factor_ ? 0U : first;
+            std::fill(ha_.begin() + static_cast<std::ptrdiff_t>(base), ha_.begin() + static_cast<std::ptrdiff_t>(base + span), 0.0);
             for (std::size_t j = first; j < first + kGroup; ++j) axpy_row(levels_.value[index_[j]], j, ha_);
             const double current = static_cast<double>(tier_value(tier_[g]));
             double p = 0.0, c = 0.0;
@@ -986,7 +1177,7 @@ private:
             }
             if (tier == tier_[g]) continue;
             const double step = s * (static_cast<double>(tier_value(tier)) - current);
-            axpy(step, ha_.data(), g_.data(), k_);
+            axpy(step, ha_.data() + base, g_.data() + base, span);
             energy_ += best - cost(current);
             tier_[g] = tier;
         }
@@ -998,7 +1189,7 @@ private:
             const double s = sigma(i / kGroup), hii = weight(i);
             if (!(s > 0.0) || !(hii > 0.0)) continue;
             const double here = levels_.value[index_[i]];
-            const unsigned lo = levels_.below(here - g_[i] / (hii * s));
+            const unsigned lo = levels_.below_floor(here - g_[i] / (hii * s));
             double best = 0.0;
             unsigned pick = index_[i];
             for (unsigned candidate = lo; candidate <= lo + 1U; ++candidate) {
@@ -1023,9 +1214,12 @@ private:
     const std::vector<std::uint32_t>& order_;
     Options options_;
     std::vector<double> w_, work_, level_, error_, g_, a_, ha_, kept_g_, start_g_;
-    std::vector<std::uint8_t> index_, tier_, kept_index_, kept_tier_, start_index_, start_tier_;
+    std::vector<std::uint8_t> index_, tier_, kept_index_, kept_tier_, start_index_, start_tier_, hint_;
+    std::array<double, kTiers> sigma_{}, inverse_{};
+    double sigma_base_ = std::numeric_limits<double>::quiet_NaN();  // the scale of sigma_ (NaN: none yet)
     float scale_ = 0.0F;
     double energy_ = 0.0;
+    bool prune_ = true;
 };
 
 }  // namespace detail
