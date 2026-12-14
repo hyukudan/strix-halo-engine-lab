@@ -7,6 +7,7 @@
 // Build with -ffp-contract=off -fno-fast-math -fno-gpu-flush-denormals-to-zero.
 // Layouts are the engine's (unchanged): KDA state [slot][head][k][v] fp32, conv state [slot][3 * C][3] fp32, DSA caches
 // as glm_dsa.hpp DsaSlot. All pointers are device pointers. Rows = independent sequence slots unless stated.
+#include "glm/attn/glm_kda_prep_scratch.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "strix/attn/group_score_plan.hpp"
@@ -78,8 +79,11 @@ void set_scores_auto();  // back to the attention auto schedule (default)
 // ---------------------------------------------------------------- KDA (R8-R10), split variants add a finalizer
 // rows independent slots: identical to dev::kda_step (prep + update + out) without the scratch round trips.
 //   qkv [rows][3C], f / gate [rows][C], b [rows][H]; S [rows][H][128][128]; conv_state [rows][3C][3]; y [rows][C].
+// prep: the execution owner's shared-prep workspace (kda_prep_floats(k.heads, rows) floats). The shared-prep lanes (auto at 2..8 rows,
+// 2sp / 4sp / cqs) bake its address into the launch, so the owner sizes it before any graph records and invalidates graphs that
+// reference it if it changes (exec::GraphScratch). A missing or short workspace refuses those lanes.
 void kda_step(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
-              float* conv_state, float* y, unsigned* flag, unsigned rows, hipStream_t s);
+              float* conv_state, float* y, unsigned* flag, unsigned rows, hipStream_t s, KdaPrepWork prep = {});
 // Benchmark hook: copy state through registers with the default Q2 ownership.
 void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s);
 // npos consecutive positions of ONE slot (speculative verify): equal to npos sequential kda_step calls with rows = 1.
@@ -87,7 +91,7 @@ void kda_state_copy_floor(float* S, unsigned heads, unsigned rows, hipStream_t s
 // snap (optional, may be null): S after each position, [npos][H][128][128]; conv_snap (optional): [npos][3C][3].
 void kda_steps_seq(const dev::KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
                    float* conv_state, float* y, float* snap, float* conv_snap, unsigned* flag, unsigned npos,
-                   hipStream_t s);
+                   hipStream_t s, KdaPrepWork prep = {});
 
 // ---------------------------------------------------------------- DSA indexer (R4, R11, R12, R5, section 1.4)
 // Per row r: slot slots[r], query position tpos[r] (device). The row's token t = tpos[r] must already be appended

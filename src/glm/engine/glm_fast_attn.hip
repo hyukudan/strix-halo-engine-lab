@@ -19,6 +19,7 @@
 #include "glm/engine/glm_lib.hpp"
 #include "glm/spec/glm_spec_dev.hpp"
 #include "strix/sparse_select_policy.hpp"
+#include "strix/exec/graph_scratch.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/pair/producer_publish_hip.hpp"
 
@@ -77,6 +78,16 @@ void publish_partial(const strix::pair::ProducerPublish& t, hipStream_t s) {
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("fast attention: publish launch");
 }
 
+// hipMalloc / hipFree for the KDA shared-prep scratch (exec::GraphScratch allocator).
+struct KdaPrepAllocator {
+    void* allocate(std::size_t bytes) {
+        void* data = nullptr;
+        hip_ok(hipMalloc(&data, std::max<std::size_t>(bytes, 1U)), "fast attention kda prep scratch");
+        return data;
+    }
+    void release(void* data) { hip_ok(hipFree(data), "fast attention kda prep scratch free"); }
+};
+
 class FastAttn final : public AttnPath {
 public:
     FastAttn(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap)
@@ -111,11 +122,13 @@ public:
         o_ = dalloc<float>(R * Hm_ * kMlaDim);
         slots_ = dalloc<D::DsaSlot>(R);
         tpos_ = dalloc<unsigned>(R);
+        // Admitted maximum (kMaxRows rows of Hk_ heads) before any graph records: the launches below bake its address.
+        kda_prep_.reserve(F::kda_prep_floats(Hk_, R) * sizeof(float));
         tb_ws_ = dalloc<unsigned char>(TB::workspace_bytes());
         hip_ok(hipMemset(tb_ws_, 0, TB::workspace_bytes()), "tierb workspace");
     }
     ~FastAttn() override {
-        kda_graphs_.clear();
+        kda_graphs_.clear();  // before kda_prep_ (a member) frees the scratch the graphs address
         dsa_graphs_.clear();
         for (void* p : {static_cast<void*>(qkv3_), static_cast<void*>(qkv_), static_cast<void*>(fa_), static_cast<void*>(ga_),
                         static_cast<void*>(bb_), static_cast<void*>(f_), static_cast<void*>(g_), static_cast<void*>(ky_), static_cast<void*>(o_kda_),
@@ -133,11 +146,12 @@ public:
         const auto launch = dsa_launch(rows, false);
         const auto n = static_cast<unsigned>(rows.size());
         const auto score = F::indexer_score_launch(n, launch.score ? launch.p_bound : 0U, verify);
-        return PairGraphShape{::strix::serve::launch_epoch(), score.route, score.tiles, launch.query,
+        return PairGraphShape{::strix::serve::launch_epoch(), kda_prep_.generation(), score.route, score.tiles, launch.query,
                               F::mla_scores_staged(launch.visible, n)};
     }
 
     bool publishes() const override { return true; }
+    std::uint64_t graph_generation() const noexcept override { return kda_prep_.generation(); }
     // Split-producer chunk frames: only the Tier B o projection (raw weights) writes its halves in two launches.
     bool splits_o(const KdaLayerWeights& w) const override { return raw(w.o); }
     bool splits_o(const DsaLayerWeights& w) const override { return raw(w.o); }
@@ -188,7 +202,7 @@ private:
         const float* input;
         unsigned* flags;
         unsigned* replay_flags;
-        std::uint64_t workspace, launches;
+        std::uint64_t workspace, scratch, launches;
         unsigned rows;
         bool r1b, verify, split;
         ::strix::serve::SpecLayoutKey<F::kMaxRows> layout{};
@@ -205,23 +219,40 @@ private:
         bool query, staged, verify, split;
         bool operator==(const DsaBinding&) const = default;
     };
+    // Owned by this execution object, not the process. Declared before the graphs that address it, so it is released after them.
+    ::strix::exec::GraphScratch<KdaPrepAllocator> kda_prep_;
     ::strix::serve::ForwardGraphs<KdaBinding, 16> kda_graphs_{kLayers};
     ::strix::serve::ForwardGraphs<DsaBinding, 16> dsa_graphs_{kLayers};
 
     // KDA still binds its recurrent state addresses on the host. Include the
     // slot and (for verify) the source/target replay bank and replay length.
-    [[nodiscard]] static KdaBinding kda_binding(const CallCtx& c, const float* x, unsigned rows) {
+    [[nodiscard]] KdaBinding kda_binding(const CallCtx& c, const float* x, unsigned rows) {
         KdaBinding key{x, c.spec ? c.spec->row_flag : c.flag, c.spec ? c.spec->replay_flag : nullptr,
-                       c.lin->workspace_generation(), ::strix::serve::launch_epoch(), rows,
+                       c.lin->workspace_generation(), kda_prep_.generation(), ::strix::serve::launch_epoch(), rows,
                        strix::glm::r1b::active(), c.spec != nullptr, c.split_cols != 0U};
         key.layout.bind(c.rows, c.spec);
         return key;
+    }
+
+    // The scratch for `rows` rows. Sized to kMaxRows at construction, so growth is unreachable today; if it is ever needed
+    // it is refused while a graph records (the eager retry grows it), and otherwise drains the stream, drops every KDA graph and
+    // bumps graph_generation() (which keys the enclosing layer / pair graphs) before the old scratch is freed.
+    [[nodiscard]] F::KdaPrepWork kda_prep_work(unsigned rows, hipStream_t stream) {
+        const auto floats = F::kda_prep_floats(Hk_, rows);
+        if (floats * sizeof(float) > kda_prep_.capacity()) {
+            kda_prep_.recording(::strix::serve::stream_recording_forward(stream));
+            kda_prep_.reserve(floats * sizeof(float), [] { hip_ok(hipDeviceSynchronize(), "kda prep scratch growth sync"); },
+                              [this](std::uint64_t) { kda_graphs_.clear(); });
+        }
+        return {static_cast<float*>(kda_prep_.data()), kda_prep_.capacity() / sizeof(float)};
     }
 
     void kda_run(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) {
         if (w.heads != Hk_) throw std::invalid_argument("fast attention: KDA heads");
         const std::size_t SZ = static_cast<std::size_t>(Hk_) * kKdaDim * kKdaDim, CZ = static_cast<std::size_t>(3) * C_ * 3;
         const D::KdaDev kd{Hk_, w.conv, w.A_log, w.dt_bias, w.o_norm};
+        // Before the key is bound: it carries the scratch generation.
+        const F::KdaPrepWork prep = kda_prep_work(static_cast<unsigned>(std::min<std::size_t>(F::kMaxRows, c.rows.size())), c.stream);
         auto* programs = c.graph_stage < kLayers && c.rows.size() <= F::kMaxRows
             ? kda_graphs_.programs(kda_binding(c, x, static_cast<unsigned>(c.rows.size()))) : nullptr;
         if (c.spec) {
@@ -245,15 +276,15 @@ private:
                     one_slot_seq = one_slot_seq && rows[r].slot == rows[0].slot && rows[r].pos == rows[0].pos + r;
                 }
                 if (distinct_consecutive) {
-                    F::kda_step(kd, qkv_, f_, g_, bb_, st.S + rows[0].slot * SZ, st.conv + rows[0].slot * CZ, ky_, c.flag, n, c.stream);
+                    F::kda_step(kd, qkv_, f_, g_, bb_, st.S + rows[0].slot * SZ, st.conv + rows[0].slot * CZ, ky_, c.flag, n, c.stream, prep);
                 } else if (one_slot_seq) {
                     F::kda_steps_seq(kd, qkv_, f_, g_, bb_, st.S + rows[0].slot * SZ, st.conv + rows[0].slot * CZ, ky_, nullptr, nullptr,
-                                     c.flag, n, c.stream);
+                                     c.flag, n, c.stream, prep);
                 } else {
                     for (unsigned r = 0; r < n; ++r)
                         F::kda_step(kd, qkv_ + static_cast<std::size_t>(r) * 3 * C_, f_ + static_cast<std::size_t>(r) * C_,
                                     g_ + static_cast<std::size_t>(r) * C_, bb_ + static_cast<std::size_t>(r) * Hk_, st.S + rows[r].slot * SZ,
-                                    st.conv + rows[r].slot * CZ, ky_ + static_cast<std::size_t>(r) * C_, c.flag, 1, c.stream);
+                                    st.conv + rows[r].slot * CZ, ky_ + static_cast<std::size_t>(r) * C_, c.flag, 1, c.stream, prep);
                 }
             });
             kda_o(w, y + r0 * kHidden, n, c);

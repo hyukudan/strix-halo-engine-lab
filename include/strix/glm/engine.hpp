@@ -241,12 +241,16 @@ struct CallCtx {
 class AttnPath {
 public:
     struct PairGraphShape {
-        std::uint64_t generation;
+        std::uint64_t generation;  // launch epoch
+        std::uint64_t scratch;     // graph_generation() of the seam's device scratch the recorded launches address
         unsigned index_route, index_tiles;
         bool query, staged;
         bool operator==(const PairGraphShape&) const = default;
     };
     virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+    // Generation of the seam's device scratch addressed by recorded launches: it changes (before the old scratch is freed) whenever
+    // such an address changes, so every graph key that carries it, enclosing graphs included, stops matching. Monotone.
+    virtual std::uint64_t graph_generation() const noexcept { return 0U; }
 
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;

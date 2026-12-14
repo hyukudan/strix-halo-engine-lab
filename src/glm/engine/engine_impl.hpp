@@ -283,6 +283,11 @@ struct Engine::Impl {
         bool operator==(const HeadGraphBinding&) const = default;
     };
     ::strix::serve::ForwardGraphs<HeadGraphBinding, 4U * decode_rows> head_graphs;
+    // Layer and pair graphs address both the linear workspace and the attention seam's scratch: either changing
+    // (both are monotone counters, so the sum never repeats) retires every graph recorded against the old address.
+    [[nodiscard]] std::uint64_t forward_workspace_generation() const noexcept {
+        return lib.workspace_generation() + (attn ? attn->graph_generation() : 0U);
+    }
     struct LayerGraphBinding {
         const float* residual;
         const float* norm;

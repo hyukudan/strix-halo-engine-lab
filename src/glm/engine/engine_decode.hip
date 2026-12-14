@@ -89,7 +89,7 @@ bool Engine::Impl::bind_pair_forward_key(PairGraphBinding& key, unsigned phase, 
                            const SpecRows* spec) {
     const auto width = static_cast<unsigned>(rows.size());
     const bool narrow = width <= decode_rows;
-    key.shape = {.workspace = lib.workspace_generation(), .width = width,
+    key.shape = {.workspace = forward_workspace_generation(), .width = width,
                  .ring_phase = phase, .verify = spec != nullptr, .r1b = strix::glm::r1b::active(),
                  .producer = narrow && xb_publish_on(),
                  .split = narrow && width >= 2 && split_policy().on(width),
@@ -279,13 +279,13 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
     const float* const step_residual = X;
     const auto select_programs = [&] {
         return capture ? layer_graphs.programs(
-            {step_residual, xn, lib.workspace_generation(), R, r1b, sp != nullptr, producer_publish}) : nullptr;
+            {step_residual, xn, forward_workspace_generation(), R, r1b, sp != nullptr, producer_publish}) : nullptr;
     };
-    auto workspace = lib.workspace_generation();
+    auto workspace = forward_workspace_generation();
     auto* programs = select_programs();
     const auto refresh_programs = [&] {
-        if (workspace != lib.workspace_generation()) {
-            workspace = lib.workspace_generation();
+        if (workspace != forward_workspace_generation()) {
+            workspace = forward_workspace_generation();
             programs = select_programs();
         }
     };
