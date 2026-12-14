@@ -157,6 +157,11 @@ struct Options {
     const auto role_of = [](family::Stage stage) -> std::string {
         return stage == family::Stage::head ? "head" : stage == family::Stage::dense ? "dense" : "expert";
     };
+    const auto payload_bytes_of = [](unsigned bits, std::uint64_t rows, std::uint64_t columns) -> std::uint64_t {
+        if (pair_width(bits)) return pair_payload_bytes(bits, rows, columns);
+        std::uint64_t bytes = 0;
+        return rot_lut_payload_bytes(storage_of(bits), rows, columns, bytes) ? bytes : 0U;
+    };
     std::array<std::vector<Line>, family::kStages> staged;
     const auto admit = [&](const std::string& entry, family::Stage stage, std::string_view listed) {
         PackMatrixSource source;
@@ -203,8 +208,7 @@ struct Options {
             if (!admit(packed_expert_name(tensor.name, 0U), *stage, tensor.name)) continue;
             auto& lines = staged[static_cast<std::size_t>(*stage)];
             const Line first = lines.back();
-            std::uint64_t bytes = 0;
-            (void)rot_lut_payload_bytes(storage_of(first.bits), first.rows, first.columns, bytes);
+            const std::uint64_t bytes = payload_bytes_of(first.bits, first.rows, first.columns);
             for (std::uint64_t expert = 1; expert < experts; ++expert) {
                 Line line = first;
                 line.tensor = packed_expert_name(tensor.name, static_cast<std::size_t>(expert));
@@ -227,8 +231,7 @@ struct Options {
         std::erase_if(dense, [&](const Line& line) {
             const auto layer = dflash_layer(line.tensor);
             if (!layer || !partial.contains(*layer)) return false;
-            std::uint64_t bytes = 0;
-            (void)rot_lut_payload_bytes(storage_of(line.bits), line.rows, line.columns, bytes);
+            const std::uint64_t bytes = payload_bytes_of(line.bits, line.rows, line.columns);
             out.payload_bytes -= bytes;
             out.weights -= line.rows * line.columns;
             out.skipped.push_back({line.tensor, "its drafter layer cannot be coded whole (a layer is replaced whole)"});
