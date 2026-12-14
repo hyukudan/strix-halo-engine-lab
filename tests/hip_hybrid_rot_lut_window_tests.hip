@@ -7,12 +7,12 @@
 //   bounds   a window outside the head declines the load; a slice outside the resident rows declines head_window
 //   drafter  a drafter-labelled head keeps the incumbent on target passes (the family must keep its own head)
 // The synthetic pack is coded on the host (rot_lut_family_fixture.cpp); this unit sees the written file only.
+#include <hip/hip_runtime.h>
+
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "rot_lut_family_fixture.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
-
-#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
