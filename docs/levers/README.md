@@ -199,7 +199,6 @@ Removal candidates, not proven dead.
 - `STRIX_SERVE_LOCAL_SLOT_PROPOSALS`
 - `STRIX_SERVE_PLAIN_ROW_PLAN`
 - `STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD`
-- `STRIX_SERVE_PROMPT_ORDER`
 - `STRIX_SERVE_ROUTE_COUNTERS`
 - `STRIX_SERVE_SIDE_FIRST`
 - `STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH`
@@ -2192,6 +2191,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_NATIVE_CYCLE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_SERVE_OLLAMA` | flag | on | unclassified | `docs/engine/serving/ollama-api.md` |
+| `STRIX_SERVE_OVERTAKE_UNIT` | choice | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_PACK_PROMPT_CHUNKS` | flag | site | unclassified | `docs/optimizations.json` |
 | `STRIX_SERVE_PAGED_PREFIX` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PAIR_FORWARD_GRAPH` | flag | on | unclassified | `docs/optimizations.md` |
@@ -2202,7 +2202,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_PREFILL_TIMELINE` | integer | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PREFIX_FORK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PROMPT_LEAF` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_SERVE_PROMPT_ORDER` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_PROMPT_ORDER` | choice | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_PROMPT_PIECES` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PROMPT_SHARE` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_QUALIFIED_SCHEDULE` | flag | on | unclassified | **UNDOCUMENTED** |

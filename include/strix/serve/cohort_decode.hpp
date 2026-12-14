@@ -1168,6 +1168,10 @@ struct CohortConfig {
     std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
+    // Unit of the eight-overtake starvation bound (short_first.hpp OvertakeUnit): one charge per overtaking request,
+    // so a prompt served in pieces ages a waiting prompt once, not once per piece. STRIX_SERVE_OVERTAKE_UNIT=step
+    // restores the incumbent charge per step. Scheduling only: no lane's ids change.
+    OvertakeUnit overtake_unit = OvertakeUnit::request;
     // Grouped prompts share the backend's admitted capacity. Beside decode
     // the ordinary policy uses one prompt slice. Rolling prefill can use the
     // certified one-pass arena when the prompt backlog exceeds that slice.
