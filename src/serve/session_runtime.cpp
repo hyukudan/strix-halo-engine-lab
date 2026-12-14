@@ -35,12 +35,17 @@ const char* name(FinishReason r) {
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 // Embedding rows (session/embed_rows.hpp) pass through untouched: the runtime only checks, before a lane exists,
 // that the engine takes them and that the job's table resolves every virtual id of its prompt. Text jobs on an
-// engine without the capability pay one scan and change nothing.
-void embed_admission(const GenerationJob& j, const session::Capabilities& c) {
-    if (!c.embed_rows) {
-        if (j.embeds) throw std::invalid_argument("unsupported or invalid request field: embeds");
-        session::reject_embed_ids(j.prompt);
-    } else if (j.embeds) j.embeds->validate(j.prompt);
+// engine without the capability pay one scan and change nothing. A lane passes `seen`, its record of the prompt ids
+// already checked: the decode and mixed steps re-run admission per lane, and then scan only the ids added since
+// (same checks, same exceptions).
+void embed_admission(const GenerationJob& j, const session::Capabilities& c,
+                     session::EmbedPrevalidation* seen = nullptr) {
+    if (!c.embed_rows && j.embeds) throw std::invalid_argument("unsupported or invalid request field: embeds");
+    if (seen) {
+        seen->admit(j.prompt, j.embeds);  // no capability: j.embeds is null here, every virtual id is refused
+        return;
+    }
+    if (j.embeds) j.embeds->validate(j.prompt);
     else session::reject_embed_ids(j.prompt);
 }
 // Gives back a lease that never ran: nothing was written, so a plain release is right; a store that refuses
@@ -48,13 +53,14 @@ void embed_admission(const GenerationJob& j, const session::Capabilities& c) {
 void drop_unused(session::KvStore& store, session::KvHandle handle) noexcept {
     try { store.release(handle); } catch (...) { store.invalidate(handle); }
 }
-void admission(const GenerationJob& j, const session::Capabilities& c, const SessionHooks& hooks) {
+void admission(const GenerationJob& j, const session::Capabilities& c, const SessionHooks& hooks,
+               session::EmbedPrevalidation* seen = nullptr) {
     const auto& s = j.sampling;
     const auto reject = [](bool bad, const char* field) {
         if (bad) throw std::invalid_argument(std::string("unsupported or invalid request field: ") + field);
     };
     reject(j.prompt.empty() || j.prompt.size() > c.max_context, "prompt");
-    embed_admission(j, c);
+    embed_admission(j, c, seen);
     reject(!std::isfinite(s.temperature) || s.temperature < 0 || (s.temperature != 0 && !c.temperature), "temperature");
     reject(!std::isfinite(s.top_p) || s.top_p <= 0 || s.top_p > 1 || (s.top_p != 1 && !c.top_p), "top_p");
     reject(s.top_k != 0 && !c.top_k, "top_k");
@@ -116,6 +122,8 @@ struct SessionRuntime::Impl {
         session::Identity resident_identity;
         bool resident_reply_hit = false;  // the resident hit reused consumed reply rows
         std::optional<SessionTurnCache> turn;
+        // Prompt ids admission already checked for embedding rows; cleared wherever the prompt is replaced.
+        session::EmbedPrevalidation embed_seen;
         SessionView view() const { return {taken.job, handle, stats, offset, rng, phase_remaining}; }
     };
     GenerationQueue& queue;
@@ -405,7 +413,7 @@ struct SessionRuntime::Impl {
         bool preflight = true;
         try {
             if (!tail_error.empty()) throw std::runtime_error(tail_error);
-            admission(l->taken.job, caps, hooks);
+            admission(l->taken.job, caps, hooks, &l->embed_seen);
             if(l->taken.job.family_context && !hooks.validate) throw std::invalid_argument("unvalidated family context");
             if (hooks.validate) hooks.validate(l->taken.job);
             if (hooks.initial_allowance) {
@@ -516,6 +524,7 @@ struct SessionRuntime::Impl {
                 if (restart) {
                     store.reset(l.handle);
                     l.taken.job.prompt = std::move(next->suffix); l.offset = 0;
+                    l.embed_seen.reset();  // a new prompt: nothing of it has been checked
                     open(l); progress(l);
                 } else {
                     l.offset = l.taken.job.prompt.size();
@@ -585,7 +594,7 @@ struct SessionRuntime::Impl {
             // Validate every lane before the one native batch call.
             for (auto i : w.lanes) {
                 auto& l = *lanes[i];
-                admission(l.taken.job, caps, hooks);
+                admission(l.taken.job, caps, hooks, &l.embed_seen);
                 before.push_back(frontier(l));
                 const auto remaining = std::min<std::uint64_t>(l.phase_remaining,
                     l.taken.job.max_tokens - l.stats.generated_tokens);
@@ -633,7 +642,7 @@ struct SessionRuntime::Impl {
         std::vector<session::Frontier> before;
         samplers.reserve(w.lanes.size());
         for (auto i : w.lanes) {
-            auto& l = *lanes[i]; admission(l.taken.job, caps, hooks);
+            auto& l = *lanes[i]; admission(l.taken.job, caps, hooks, &l.embed_seen);
             before.push_back(frontier(l));
             const auto remaining = std::min<std::uint64_t>(l.phase_remaining, l.taken.job.max_tokens-l.stats.generated_tokens);
             samplers.push_back({l.taken.job.sampling,l.rng,static_cast<std::uint32_t>(remaining),
