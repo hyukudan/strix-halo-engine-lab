@@ -720,7 +720,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_DECODE_ATTN` | text | site | profile | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_DECODE_EXPORT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_DFLASH` | text | site | profile | `docs/engine/speculative/dflash-gemma4.md` |
-| `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/measured-gains.es.md` |
+| `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/engine/gemma4-continuation.md` |
 | `STRIX_G4_DRAFT` | text | site | profile | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_DRAFT_KIND` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_DRAFT_MULTI` | flag | on | unclassified | `docs/engine/gemma4-parity-bindings.md` |
@@ -846,7 +846,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_SERVE_PREFILL_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_SERVE_PREFIX` | flag | on | unclassified | `docs/engine/gemma4-continuation.md` |
 | `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
-| `STRIX_G4_SERVE_SLOTS` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
+| `STRIX_G4_SERVE_SLOTS` | number | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_SERVE_STRICT_FIELDS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SHARED_WEIGHTS` | text | site | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
 | `STRIX_G4_STAGED_INPUT` | text | site | unclassified | `docs/measured-gains.es.md` |
@@ -1734,7 +1734,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROBE_DEPTH` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_DIAG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_GAPS_US` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_PROBE_GAP_BEFORE_EXCHANGE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_PROBE_GAP_BEFORE_EXCHANGE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_GPU_LINKS` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_HOT_GAP` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_ITERATIONS` | number | site | diagnostic | **UNDOCUMENTED** |
@@ -1742,6 +1742,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROBE_LOAD` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_OUTLIER_US` | number | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_PAUSE_US` | number | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_PROBE_RDMA_GPU` | flag | on | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_STAGED` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_STAGED_READY` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_SYNC` | flag | on | diagnostic | `docs/engine/transport/communicator.md` |
@@ -2080,7 +2081,7 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_DIRECT_WAIT_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_DEPTH` | number | site | unclassified | `docs/engine/transport/communicator.md` |
-| `STRIX_RDMA_GPU_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_GPU_DIRECT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_PART_KIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GPU_TX_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
