@@ -493,6 +493,48 @@ void Engine::Impl::setup_w4a4() {
     }
     std::printf("mm rank %u: w4a4 (identity %s): step tables of %u layers built at load in %.2f s\n", opt.rank,
                 defaults::kRotatedW4a4Identity, built, secs(t0, Clock::now()));
+    setup_w4a4_cache(built);
+}
+
+// STRIX_MM_W4A4_CACHE_LAYERS (opt-in, default 0 = off; N or auto): keep the encoded codes of up to N A4 layers resident
+// (exl3_rot::Pass slots, routed + shared bank), primed here in ascending layer order, so their passes never encode again
+// (every prompt and turn after load). Bounded by the free device memory less a reserve (STRIX_MM_W4A4_CACHE_RESERVE, bytes;
+// default exl3_rot::cache_reserve_default: an eighth of the device memory, at least 4 GiB). Fail closed: an allocation
+// failure frees every slot and the passes keep the one layer scratch. Same bits: a slot holds the bytes the scratch would.
+void Engine::Impl::setup_w4a4_cache(unsigned candidates) {
+    namespace er = strix::moe_core::exl3_rot;
+    const char* raw = strix::envcfg::text("STRIX_MM_W4A4_CACHE_LAYERS");
+    const er::CacheRequest req = er::parse_cache_layers(raw);
+    if (!req.ok) throw std::invalid_argument("STRIX_MM_W4A4_CACHE_LAYERS must be 0, a layer count up to 4096, or auto");
+    if (req.layers == 0U || candidates == 0U) return;
+    auto& st = w4a4_state;
+    const auto t0 = Clock::now();
+    std::size_t free_b = 0, total_b = 0;
+    hip_ok(hipMemGetInfo(&free_b, &total_b), "w4a4 code cache memory");
+    const std::uint64_t reserve = strix::env_bytes("STRIX_MM_W4A4_CACHE_RESERVE", er::cache_reserve_default(total_b));
+    const std::size_t per_layer = st.pass.slot_bytes();
+    const unsigned slots = er::cache_slots(req.layers, candidates, per_layer, free_b, reserve);
+    const char* state = slots == 0U ? "no headroom: single-layer scratch" : "resident";
+    if (slots != 0U && st.pass.reserve_slots(slots) != hipSuccess) {
+        state = "allocation failed: single-layer scratch";
+    } else if (slots != 0U) {
+        unsigned primed = 0;
+        for (unsigned L = kFirstMoe; L < kLayers && primed < slots; ++L) {
+            const Layer& y = layers[L];
+            if (!w4a4.layer(L) || !y.moe) continue;
+            const auto& routed_l = w4a4_layer(st.routed, L, y.experts_raw.data(), kExperts);
+            const auto& shared_l = w4a4_layer(st.shared, L, &y.shared_raw, 1U);
+            hip_ok(st.pass.encode(routed_l, shared_l, nullptr), "w4a4 code cache prime");
+            ++primed;
+        }
+        hip_ok(hipStreamSynchronize(nullptr), "w4a4 code cache prime");
+    }
+    const double gib = 1073741824.0;
+    std::printf("mm rank %u: w4a4 code cache: requested %s, %u of %u A4 layers resident (%.3f GiB per layer, free %.1f GiB, "
+                "reserve %.1f GiB), primed in %.2f s: %s\n",
+                opt.rank, req.layers == er::kCacheAuto ? "auto" : raw, st.pass.slots_used(), candidates,
+                static_cast<double>(per_layer) / gib, static_cast<double>(free_b) / gib, static_cast<double>(reserve) / gib,
+                secs(t0, Clock::now()), state);
 }
 
 // Allocate once, after the ordinary context/slots/workspace. Allocation failure is fatal;

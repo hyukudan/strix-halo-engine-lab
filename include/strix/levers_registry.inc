@@ -1223,6 +1223,8 @@
 {"STRIX_MM_SP4_PACK_ID", "text", "site", "unclassified", ""},
 {"STRIX_MM_STAGING", "text", "site", "unclassified", ""},
 {"STRIX_MM_STATE_FNV", "text", "site", "unclassified", ""},
+{"STRIX_MM_W4A4_CACHE_LAYERS", "text", "site", "unclassified", "docs/toggles.md"},
+{"STRIX_MM_W4A4_CACHE_RESERVE", "bytes", "site", "unclassified", "docs/toggles.md"},
 {"STRIX_MM_XB_CHECK_PIPE", "text", "site", "diagnostic", ""},
 {"STRIX_MM_XB_CHECK_SET", "text", "site", "diagnostic", ""},
 {"STRIX_MM_XB_CHECK_WARM", "text", "site", "diagnostic", ""},

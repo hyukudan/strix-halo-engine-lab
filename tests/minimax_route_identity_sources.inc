@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xdf94a64ca000ae64ULL},
+{"CMakeLists.txt", 0x7a42285bd83a5669ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x8758cba494400769ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -194,9 +194,9 @@
 {"src/minimax/engine/deployment.hpp", 0xa8eb8e035ac39158ULL},
 {"src/minimax/engine/draft_lin.hip", 0x529136895ae4f2fdULL},
 {"src/minimax/engine/draft_lin.hpp", 0xec4e3e229649748fULL},
-{"src/minimax/engine/engine.hip", 0x3bb8ce67afef27b8ULL},
+{"src/minimax/engine/engine.hip", 0x127c5124e12ebeaeULL},
 {"src/minimax/engine/engine_decode.hip", 0x297f33e749cf2f73ULL},
-{"src/minimax/engine/engine_impl.hpp", 0xec7be28c0288bad6ULL},
+{"src/minimax/engine/engine_impl.hpp", 0xc7726f6cf53e8a85ULL},
 {"src/minimax/engine/engine_prefill.hip", 0x31a98a7fe2944f4dULL},
 {"src/minimax/engine/engine_verify.hip", 0x0fe86809768c43f1ULL},
 {"src/minimax/engine/mm_common.hpp", 0x6b54e579e78edd6eULL},
@@ -281,8 +281,8 @@
 {"src/moe_core/device_plan.hpp", 0xf662a04ea8c0aaa3ULL},
 {"src/moe_core/device_plan_index.hpp", 0xd7eeb9ff8344098cULL},
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
-{"src/moe_core/exl3_rot_residency.hpp", 0x58fb059767e48cd2ULL},
-{"src/moe_core/exl3_rot_source.hpp", 0x234ad18a90048f69ULL},
+{"src/moe_core/exl3_rot_residency.hpp", 0x968d40c7752dde65ULL},
+{"src/moe_core/exl3_rot_source.hpp", 0xfc1c454fc791150aULL},
 {"src/moe_core/exl3_trellis.hpp", 0x527b1af487b2a7c9ULL},
 {"src/moe_core/expert_activation.hpp", 0x9a19cd053ccd83fcULL},
 {"src/moe_core/expert_batch_decode_plan.hpp", 0x01d0477d5a640875ULL},

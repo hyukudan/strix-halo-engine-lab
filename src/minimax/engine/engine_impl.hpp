@@ -977,6 +977,7 @@ struct Engine::Impl {
     // STRIX_MOE_EXPERT_GEMM=w4a4: every A4 layer's step tables and the pass buffers at load (the step search is a
     // synchronous device search per layer; the first prompt no longer pays it inside its prefill).
     void setup_w4a4();
+    void setup_w4a4_cache(unsigned candidates);  // STRIX_MM_W4A4_CACHE_LAYERS: resident layer codes (opt-in)
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;

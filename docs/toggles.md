@@ -368,6 +368,8 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MMX_PREFILL_TAIL_STREAM` | minimax | 1 | [mm-pf-tail-stream](optimizations.md#mm-pf-tail-stream) |
 | `STRIX_MMX_PREFILL_PIPE_TAIL` | minimax | 1 | [mm-pf-pipe-tail](optimizations.md#mm-pf-pipe-tail) |
 | `STRIX_MM_PFX` | minimax | on | [mm-rank-pfx](optimizations.md#mm-rank-pfx) |
+| `STRIX_MM_W4A4_CACHE_LAYERS=N` / `auto` | minimax | 0 (off) | Opt-in, same bits as the uncached W4A4 pass. With `STRIX_MOE_EXPERT_GEMM=w4a4`, keeps the encoded 4-bit codes of up to N A4 layers resident (routed + shared bank, `exl3_rot::Pass` slots, primed at load in ascending layer order), so those layers never run `moe-w4a4-encode` again on any prompt or turn. MiniMax per rank: about 1.83 GB per layer. `auto` takes as many as fit; N is capped the same way: at most (free device memory - reserve) / bytes per layer. On an allocation failure every slot is freed and the pass keeps the one layer scratch. The load log line `w4a4 code cache` reports requested / resident / reason. Not measured on a device yet. |
+| `STRIX_MM_W4A4_CACHE_RESERVE` | minimax | max(device/8, 4 GiB) | Bytes kept free after the `STRIX_MM_W4A4_CACHE_LAYERS` slots (K/M/G/T suffixes). |
 | `STRIX_MM_PFX_CHUNK` | minimax | 4194304 | [mm-pfx-chunk](optimizations.md#mm-pfx-chunk) |
 | `STRIX_MM_PFX_JOINED` | minimax | 1 | [mm-pfx-joined](optimizations.md#mm-pfx-joined) |
 | `STRIX_MM_PF_ASYNC_START` | minimax | ON | [minimax-grouped-prefill.md](minimax-grouped-prefill.md) |
