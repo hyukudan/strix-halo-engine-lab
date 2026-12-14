@@ -114,6 +114,7 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -1842,6 +1843,23 @@ int main(int argc, char** argv) {
         };
 
         CudaStepIo io;
+        struct TokenGuard {
+            TierSite& site;
+            CudaPrefill& driver;
+            int exceptions = std::uncaught_exceptions();
+            bool ended = false;
+            ~TokenGuard() {
+                if (ended && std::uncaught_exceptions() == exceptions) return;
+                site.abort_token();
+                try { driver.wait_io(); } catch (...) {}  // preserve the initiating error
+            }
+            void end(std::uint32_t rows) {
+                site.end_token(rows);
+                ended = true;
+            }
+        };
+        io.before_segments = [&](cudaStream_t st) { tier->begin_token(st); };
+        io.after_segments = [&](cudaStream_t st) { tier->finish_segments(st); };
         io.moe_site_graphs = true;
         io.after_launch = [&]() { flush_deferred(); };
         std::vector<float> stream_out;
@@ -1909,7 +1927,7 @@ int main(int argc, char** argv) {
             census_last_t0 = t0;
             last_t0 = t0;
             have_last = true;
-            tier->begin_token();
+            TokenGuard transaction{*tier, p};
             const auto s = p.step(fed, io);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
@@ -1920,7 +1938,7 @@ int main(int argc, char** argv) {
             engram_gate(s);
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
             const auto t1 = std::chrono::steady_clock::now();
-            tier->end_token(static_cast<std::uint32_t>(fed.size()));  // completed rows; service + boundary
+            transaction.end(static_cast<std::uint32_t>(fed.size()));  // completed rows; service + boundary
             const auto t2 = std::chrono::steady_clock::now();
             // the token's stats and timeline, outside the timed boundary
             const std::vector<TierLayer> layers = tier->collect();
@@ -2065,11 +2083,11 @@ int main(int argc, char** argv) {
             // winpf: the rows not hinted yet (all of them outside the speculative loop); no-op when off
             if (rows.size() > hinted_rows) hint_rows(rows.data() + hinted_rows, static_cast<std::uint32_t>(rows.size()) - hinted_rows);
             hinted_rows = 0;
-            tier->begin_token();
+            TokenGuard transaction{*tier, p};
             auto s = p.step(rows, io);
             ordinary_rows(rows,s);
             const auto t1 = std::chrono::steady_clock::now();
-            tier->end_token(static_cast<std::uint32_t>(rows.size()));  // completed verify rows; service + boundary
+            transaction.end(static_cast<std::uint32_t>(rows.size()));  // completed verify rows; service + boundary
             const auto t2 = std::chrono::steady_clock::now();
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
             for (const auto& l : layers)
@@ -3978,6 +3996,7 @@ int main(int argc, char** argv) {
                 if (trace_out.is_open()) trace_out.flush();
                 spool.finish(*name, os.str());
                 idle_from = std::chrono::steady_clock::now();
+                if (fatal) residency_save.clear();  // the failed step may have closed the tier
                 if (fatal || quit || (serve_max != 0U && served >= serve_max)) break;
             }
             g_serving = false;

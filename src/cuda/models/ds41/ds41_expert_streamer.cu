@@ -125,7 +125,6 @@ ExpertStreamer::ExpertStreamer(FileReader& file, StreamerPlan plan) : file_(file
     }
     p_.host_pin_choice = ring;
     p_.staging_pages = ring.ring_mib / 64U;
-    STRIX_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
     resident_.resize(p_.end);
     perm_.resize(p_.end);
     host_.resize(p_.end);
@@ -264,8 +263,7 @@ ExpertStreamer::~ExpertStreamer() {
     }
     wake_.notify_all();
     if (worker_.joinable()) worker_.join();
-    cudaStreamSynchronize(copy_);
-    cudaStreamDestroy(copy_);
+    (void)cudaStreamSynchronize(copy_);
 }
 
 std::uint32_t ExpertStreamer::groups(std::uint32_t l) const {

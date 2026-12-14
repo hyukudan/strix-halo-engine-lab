@@ -186,7 +186,13 @@ private:
     std::deque<Slot> slots_;
     std::vector<Staging> staging_;
     std::size_t next_staging_ = 0;
-    cudaStream_t copy_ = nullptr;
+    // Declared after staging and resident storage: drain partial construction
+    // before either side of an asynchronous copy is released.
+    struct CopyStream {
+        Stream stream;
+        ~CopyStream() { (void)cudaStreamSynchronize(stream.get()); }
+    } copy_owner_;
+    cudaStream_t copy_ = copy_owner_.stream.get();
     std::thread worker_;
     mutable std::mutex mutex_;
     std::condition_variable wake_, done_;

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <deque>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -22,6 +23,21 @@
 namespace strix::ds41::cuda {
 
 namespace {
+
+// All acquisitions write directly into their owner, even during construction.
+template<class T, auto Release>
+struct Handle {
+    T value = nullptr;
+    Handle() = default;
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() { reset(); }
+    void reset() noexcept {
+        if (value) (void)Release(value);
+        value = nullptr;
+    }
+    operator T() const noexcept { return value; }
+};
 
 constexpr std::uint32_t kMaxPred = 64;  // rows * predict
 
@@ -76,14 +92,17 @@ struct TierSite::Impl {
     TierSiteOptions o;
     MoeShape s;
     std::uint32_t L = 0, K = 0, predict = 0, residents = 0;
-    ss_desc* desc = nullptr;
-    ss_plan* plan = nullptr;
-    ss_ctx* c = nullptr;
+    Handle<ss_desc*, ts_desc_free> desc;
+    Handle<ss_plan*, ts_plan_free> plan;
+    Handle<ss_ctx*, ts_close> c;
+    cudaStream_t step = nullptr;  // borrowed until end or abort
+    bool fenced = false;
     ss_dg_device_view v{};
     std::vector<std::uint32_t> unit_base;  // host copy of the view's unit_base
     // the predictor runs on a forked branch of the step (captured with it)
-    cudaStream_t side = nullptr;
-    std::vector<cudaEvent_t> ev_fork, ev_join;
+    Stream side;
+    using Event = Handle<cudaEvent_t, cudaEventDestroy>;
+    std::deque<Event> ev_fork, ev_join;
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
     DeviceBuffer<std::uint8_t> workspace;
@@ -114,7 +133,7 @@ struct TierSite::Impl {
         if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
         const ss_file_identity expected{key->device, key->file, o.source->size()};
         const std::string json = descriptor(r, o.model, L, o.verify_hash ? o.source.get() : nullptr);
-        ts_check(ts_desc_from_json(json.data(), json.size(), &desc), "descriptor");
+        ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
         std::uint32_t placed = 0;
@@ -167,7 +186,7 @@ struct TierSite::Impl {
         b.dynamic_slots_per_layer = 2;  // the plan's billing only: dg_spare_slots sets the arena's D
         b.ring_slots = 2U * o.max_rows * K + 1U;
         b.host_spare_units = o.host_spares;  // (+ the inclusive share: the replica adds it)
-        ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan), "plan");
+        ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan.value), "plan");
         ss_options so;
         ts_options_defaults(&so);
 #ifdef STRIX_HAVE_TIERSTREAM_MFILE
@@ -225,7 +244,7 @@ struct TierSite::Impl {
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
         (void)weight::source_mtime_ns(*o.source);
-        ts_check(ts_open(desc, &b, plan, &so, &c), "open");
+        ts_check(ts_open(desc, &b, plan, &so, &c.value), "open");
         (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_dg_get_device_view(c, &v), "device view");
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
@@ -241,12 +260,11 @@ struct TierSite::Impl {
         for (std::uint32_t l = 0; l <= L; ++l)
             if (unit_base[l] != l * E) throw std::runtime_error("ds41 tier site: unit_base");
 
-        STRIX_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
         ev_fork.resize(L);
         ev_join.resize(L);
         for (std::uint32_t l = 0; l < L; ++l) {
-            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[l], cudaEventDisableTiming));
-            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[l], cudaEventDisableTiming));
+            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[l].value, cudaEventDisableTiming));
+            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[l].value, cudaEventDisableTiming));
         }
         d_pred.resize(std::size_t{L} * kMaxPred);
         d_pred.zero();
@@ -255,16 +273,20 @@ struct TierSite::Impl {
         workspace.resize(moe_layer_workspace_bytes(o.max_rows, s));
         ts_check(ts_stats_dg(c, &before), "stats");
     }
-    ~Impl() {
-        for (auto e : ev_fork)
-            if (e) (void)cudaEventDestroy(e);
-        for (auto e : ev_join)
-            if (e) (void)cudaEventDestroy(e);
-        if (side) (void)cudaStreamDestroy(side);
-        ts_close(c);
-        ts_plan_free(plan);
-        ts_desc_free(desc);
+    void abort() noexcept {
+        if (!c.value) return;
+        // The close path publishes host_abort, joins readers and drains DMA.
+        // It must see a device completion stamp to reclaim the arena. Fence
+        // partial submissions too, without calling host end on missing exports.
+        if (in_token && !fenced) {
+            (void)cudaStreamSynchronize(side.get());
+            (void)ts_dg_enqueue_end(c, step);
+        }
+        c.reset();
+        (void)cudaDeviceSynchronize();
+        in_token = false;
     }
+    ~Impl() { if (in_token) abort(); }
 };
 
 TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(reader, options)) {}
@@ -279,17 +301,16 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     const auto& s = m.s;
     const int g = static_cast<int>(l);
-    if (l == 0U) ts_check(ts_dg_enqueue_begin(m.c, st), "enqueue begin");
     int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
     const bool fork = m.predict && l + 1U < m.L && route_other;
     if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
         std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
         STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
-        STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side, m.ev_fork[l], 0));
-        route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side);
+        STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
+        route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
         n_pred = static_cast<int>(rows * m.predict);
-        ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side), "enqueue predict");
-        STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side));
+        ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()), "enqueue predict");
+        STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
     }
     ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(ids), static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
     // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
@@ -355,7 +376,6 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     if (shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, shared_join, 0));  // the shared expert's side branch
     enqueue_moe_combine(c, st);
     if (fork) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.ev_join[l], 0));  // join before the next layer's export
-    if (l + 1U == m.L) ts_check(ts_dg_enqueue_end(m.c, st), "enqueue end");
 }
 
 void TierSite::set_predict(std::uint32_t k) {
@@ -399,17 +419,29 @@ void TierSite::set_budgets(std::uint32_t spare_target, std::uint32_t prefetch_pe
     ts_check(ts_dg_set_budgets(impl_->c, spare_target, prefetch_per_layer, prefetch_per_token), "budgets");
 }
 
-void TierSite::begin_token() {
+void TierSite::begin_token(cudaStream_t stream) {
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
+    if (!m.c.value || !stream) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
+    m.step = stream;
+    m.fenced = false;
+    ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
 }
+
+void TierSite::finish_segments(cudaStream_t stream) {
+    auto& m = *impl_;
+    if (!m.in_token || m.fenced || m.step != stream) throw std::logic_error("ds41 tier site: invalid token fence");
+    ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
+    m.fenced = true;
+}
+
+void TierSite::abort_token() noexcept { impl_->abort(); }
 
 void TierSite::end_token(std::uint32_t rows) {
     auto& m = *impl_;
-    if (!m.in_token) throw std::logic_error("ds41 tier site: no token open");
-    m.in_token = false;
+    if (!m.in_token || !m.fenced) throw std::logic_error("ds41 tier site: incomplete token");
 #ifdef SS_DG_AUTO_EVICT
     ts_check(ts_dg_end_rows(m.c, rows), "token not accepted");
 #else
@@ -417,6 +449,7 @@ void TierSite::end_token(std::uint32_t rows) {
     ts_check(ts_end(m.c), "token not accepted");
 #endif
     (void)weight::source_mtime_ns(*m.o.source);
+    m.in_token = false;
 }
 
 std::vector<TierLayer> TierSite::collect() {

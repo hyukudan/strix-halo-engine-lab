@@ -5,14 +5,14 @@
 // deepseek41 CUDA MoE site of the streamed-expert replica on tierstream's device-gated decode mode (the one weight cache
 // of every engine; design notes). Per layer, in the step's (captured) graph:
 //
-//   [layer 0]   ts_dg_enqueue_begin
+//   before segments, outside capture: ts_dg_enqueue_begin
 //   [predict]   layer l+1's router on layer l's F32 MoE input on a forked branch, then ts_dg_enqueue_predict(l)
 //   ts_dg_enqueue_export(l)   the window's ids (and the promised prediction count)
 //   the shared expert
 //   ts_dg_enqueue_wait(l)
 //   resident routes (id -> slot through the library's table) + routed gate/up + down on the library's arena, combine,
 //   join of the predictor branch
-//   [last layer] ts_dg_enqueue_end
+//   after segments, outside capture: ts_dg_enqueue_end
 //
 // The host brackets every step with begin_token / end_token (ts_begin / ts_end); end_token throws when the library
 // refused the token (the outputs must be discarded). The expert bytes and the GEMVs are the engine's: only where the
@@ -115,7 +115,9 @@ public:
     void hint_window(const std::uint32_t* tokens, std::uint32_t rows);
     [[nodiscard]] bool winpf() const noexcept;
 
-    void begin_token();
+    void begin_token(cudaStream_t stream);
+    void finish_segments(cudaStream_t stream);
+    void abort_token() noexcept;  // terminal: closes the context without accepting partial exports
     // After the step returned: ts_end (service, boundary, write-backs). Throws if the token was refused.
     void end_token(std::uint32_t rows = 1);
     // After end_token: the token's stats and per-layer timeline (kept out of the timed boundary, as the engine arm's).
