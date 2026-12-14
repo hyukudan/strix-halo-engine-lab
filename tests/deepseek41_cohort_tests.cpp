@@ -2004,13 +2004,16 @@ void test_sample_batch() {
                     same(rows, batch, what);
                     check(rows.ranks_agree && batch.ranks_agree, what + ": rank 1 follows the same calls");
                     check(rows.round_calls == 0U && rows.window_calls == 0U, what + ": off keeps one call per sampled row");
-                    check(batch.commits == rows.commits, what + ": the same windows roll back");
                     check(batch.round_calls + batch.window_calls != 0U, what + ": the batched calls serve the sampled rows");
-                    check(batch.single_calls <= rows.single_calls && batch.single_calls + batch.round_rows + batch.window_rows >= rows.single_calls,
-                          what + ": every row the row-by-row path decides is decided");
-                    if (paired) check(batch.exchanges <= rows.exchanges, what + ": no more exchanges than one per row");
-                    if (paired && requests > 1U && max_draft == 0U)
-                        check(batch.exchanges < rows.exchanges, what + ": a round's sampled rows share one exchange");
+                    // Counts are compared inside a run only: the shared planner sizes windows from measured times, so
+                    // two runs need not stage the same rows.
+                    if (paired) {
+                        check(rows.exchanges == rows.single_calls, what + ": row by row, one exchange per decided row");
+                        check(batch.exchanges == batch.single_calls + batch.round_calls + batch.window_calls,
+                              what + ": one exchange per round call and per window call");
+                        check(batch.round_rows >= batch.round_calls && batch.window_rows >= batch.window_calls,
+                              what + ": every batched call decides at least one row");
+                    }
                     if (paired) {
                         // the window call needs the replica's offer: without it the round call alone is used
                         const auto round_only = run_sample_batch(SampleBatchArm::round_only, true, max_draft, requests, scenario);
@@ -2048,6 +2051,24 @@ struct FakeContextDevice {
     };
     std::vector<Context> contexts;
     std::uint32_t selected = 0;
+    // host waits made, host buffers a pending upload still reads, and the preparation group (DeviceDrafter's)
+    std::uint64_t waits = 0, leases = 0, groups = 0, settles = 0;
+    bool open = false;
+    bool fail_settle = false;
+    void begin_group() {
+        check(!open, "one preparation group at a time");
+        open = true;
+        ++groups;
+    }
+    void settle_group() {
+        if (!open) return;
+        open = false;
+        ++waits;
+        ++settles;
+        leases = 0U;
+        if (fail_settle) throw std::runtime_error("settle failed");
+    }
+    [[nodiscard]] bool group_open() const { return open; }
     void set_sequences(std::uint32_t count) { contexts.assign(count, {}); }
     void select(std::uint32_t at) {
         (void)contexts.at(at);
@@ -2065,6 +2086,10 @@ struct FakeContextDevice {
     std::size_t add_vocabulary(std::span<const std::uint32_t> ids) {
         auto& added = contexts.at(selected).added;
         added.insert(added.end(), ids.begin(), ids.end());
+        if (!ids.empty()) {  // an upload of new ids: leased inside a group, waited for outside
+            if (open) ++leases;
+            else ++waits;
+        }
         return ids.size();
     }
     Draft draft(std::uint32_t anchor, bool, const void*, std::uint32_t depth) {
@@ -2088,8 +2113,20 @@ struct FakeContextTaps {
         staged.push_back({first, count});
     }
     void flush(std::uint32_t at) {
+        check(!device.open, "a one-slot flush runs outside a preparation group");
+        if (pending.at(at).empty()) return;
         for (const auto& s : pending.at(at)) device.contexts.at(at).next += s.count;
         pending.at(at).clear();
+        device.waits += 2U;  // the producer, then the drafter's own stream
+    }
+    void flush_group(std::span<const std::uint32_t> slots) {
+        if (!device.group_open()) device.begin_group();
+        for (const auto at : slots) {
+            if (pending.at(at).empty()) continue;
+            for (const auto& s : pending.at(at)) device.contexts.at(at).next += s.count;
+            pending.at(at).clear();
+            ++device.leases;  // the appended rows' staging is read until the group settles
+        }
     }
 };
 struct FakeSeedRows {
@@ -2233,9 +2270,128 @@ void test_owner_local_drafter() {
     }
 }
 
+// Grouped draft preparation (CohortDraftContexts::prepare_drafts) against prepare_draft per slot: the same context
+// state with one host wait for the batch, and the group closed on every path out.
+void test_grouped_draft_preparation() {
+    using Contexts = ds::CohortDraftContexts<FakeContextDevice, FakeContextTaps>;
+    struct Rig {
+        explicit Rig(std::uint32_t ranks, std::uint32_t rank) : owned(6U, ranks, rank), taps(device, owned.count()) {
+            device.set_sequences(owned.count());
+        }
+        ds::OwnedDraftSlots owned;
+        FakeContextDevice device;
+        FakeContextTaps taps;
+    };
+    for (const std::uint32_t ranks : {1U, 2U}) {
+        for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+            Rig serial(ranks, rank), grouped(ranks, rank);
+            Contexts one(serial.device, serial.taps, serial.owned, "full"), many(grouped.device, grouped.taps, grouped.owned, "full");
+            std::vector<Rows> hist(6U);
+            Rows slots;
+            for (std::uint32_t slot = 0; slot < 6U; ++slot) {
+                if (!one.owns(slot)) continue;
+                slots.push_back(slot);
+                hist[slot].assign(8U + slot, 50U + slot);
+                const FakeSeedRows seed{0, 3U, hist[slot].size() - 3U};
+                one.seed(slot, hist[slot], seed, nullptr);
+                many.seed(slot, hist[slot], seed, nullptr);
+            }
+            for (unsigned round = 0; round < 4U; ++round) {
+                // some lanes kept rows since their last draft, one did not (its context is already at the frontier)
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    const auto slot = slots[i];
+                    const auto kept = static_cast<std::uint32_t>((round + i) % 3U);
+                    for (std::uint32_t k = 0; k < kept; ++k) hist[slot].push_back(100U * (round + 1U) + slot + k);
+                    one.keep(slot, 0, 0U, kept, nullptr);
+                    many.keep(slot, 0, 0U, kept, nullptr);
+                }
+                const auto serial_waits = serial.device.waits, grouped_waits = grouped.device.waits;
+                std::vector<ds::DraftLaneView> lanes;
+                Rows want;
+                for (const auto slot : slots) {
+                    lanes.push_back({slot, hist[slot], 900U + round});
+                    want.push_back(one.prepare_draft(slot, hist[slot], 900U + round));
+                }
+                Rows got(lanes.size());
+                many.prepare_drafts(lanes, got);
+                check(got == want, "grouped preparation: the batch addresses the same contexts");
+                bool equal = true;
+                for (std::size_t c = 0; c < serial.device.contexts.size(); ++c)
+                    equal = equal && serial.device.contexts[c].next == grouped.device.contexts[c].next &&
+                        serial.device.contexts[c].added == grouped.device.contexts[c].added;
+                check(equal, "grouped preparation: every context holds the same rows and the same ids in the same order");
+                check(!grouped.device.group_open() && grouped.device.leases == 0U, "grouped preparation: the group is settled and no lease remains");
+                check(grouped.device.waits - grouped_waits == 1U, "grouped preparation: one host wait for the batch");
+                check(serial.device.waits - serial_waits >= 2U * slots.size(), "per-slot preparation waits for every slot");
+            }
+            check(grouped.device.groups == 4U && grouped.device.settles == 4U, "grouped preparation: one group per batch");
+
+            // a lane behind its frontier: the error leaves, the group is closed, the lanes before it are prepared
+            if (slots.size() >= 2U) {
+                hist[slots[0]].push_back(7U);
+                many.keep(slots[0], 0, 0U, 1U, nullptr);
+                hist[slots[1]].push_back(7U);  // no kept row staged for this one
+                const std::vector<ds::DraftLaneView> lanes{{slots[0], hist[slots[0]], 1U}, {slots[1], hist[slots[1]], 1U}};
+                Rows got(2U);
+                bool refused = false;
+                try {
+                    many.prepare_drafts(lanes, got);
+                } catch (const std::logic_error&) {
+                    refused = true;
+                }
+                check(refused && !grouped.device.group_open() && grouped.device.leases == 0U,
+                      "grouped preparation: a refused lane leaves no open group and no lease");
+                check(grouped.device.contexts[many.context(slots[0])].next == hist[slots[0]].size(),
+                      "grouped preparation: the lanes before the refused one are prepared");
+                // the slot recovers once its row arrives; a failing settle on the error path does not mask anything
+                many.keep(slots[1], 0, 0U, 1U, nullptr);
+                many.prepare_drafts(lanes, got);
+                check(!grouped.device.group_open(), "grouped preparation: the next batch runs");
+                // a slot twice in a batch, or a slot of the other rank, is refused before any device work
+                const auto groups = grouped.device.groups;
+                const std::vector<ds::DraftLaneView> twice{{slots[0], hist[slots[0]], 1U}, {slots[0], hist[slots[0]], 1U}};
+                bool twice_refused = false;
+                try {
+                    many.prepare_drafts(twice, got);
+                } catch (const std::logic_error&) {
+                    twice_refused = true;
+                }
+                check(twice_refused && grouped.device.groups == groups, "grouped preparation: a slot drafts once per batch");
+            }
+            if (ranks == 2U) {
+                const std::uint32_t foreign = rank == 0U ? 1U : 0U;
+                const auto groups = grouped.device.groups;
+                const std::vector<ds::DraftLaneView> lanes{{foreign, hist[foreign], 1U}};
+                Rows got(1U);
+                bool refused = false;
+                try {
+                    many.prepare_drafts(lanes, got);
+                } catch (const std::logic_error&) {
+                    refused = true;
+                }
+                check(refused && grouped.device.groups == groups, "grouped preparation: a slot of the other rank opens no group");
+            }
+            // the settle itself failing is reported
+            grouped.device.fail_settle = true;
+            hist[slots[0]].push_back(3U);
+            many.keep(slots[0], 0, 0U, 1U, nullptr);
+            const std::vector<ds::DraftLaneView> last{{slots[0], hist[slots[0]], 2U}};
+            Rows got(1U);
+            bool reported = false;
+            try {
+                many.prepare_drafts(last, got);
+            } catch (const std::runtime_error&) {
+                reported = true;
+            }
+            check(reported && !grouped.device.group_open(), "grouped preparation: a failed settle is reported and the group is closed");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_grouped_draft_preparation();
     test_owner_local_drafter();
     test_sample_batch();
     test_stream_overlap_scope();

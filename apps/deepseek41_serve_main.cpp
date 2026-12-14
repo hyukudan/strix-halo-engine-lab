@@ -4714,8 +4714,20 @@ struct CohortEngineOps {
         const auto start = Clock::now();
         std::vector<cohort_dspark::DeviceDrafter::DraftRequest> requests;
         requests.reserve(lanes.size());
-        for (const auto& lane : lanes)  // the drafter addresses the slot's rank-local context
-            requests.push_back({drafter->contexts.prepare_draft(lane.slot, hist[lane.slot], lane.anchor), lane.anchor, lane.room});
+        // STRIX_DS41_DSPARK_GROUP_PREP=1: the lanes' kept rows and new ids reach their contexts as one device group
+        // (one dependency on the target stream, one host wait) instead of the waits of prepare_draft per lane.
+        static const bool group_prep = strix::envcfg::flag("STRIX_DS41_DSPARK_GROUP_PREP", false, strix::EnvFlagMatch::exact);
+        if (group_prep) {
+            std::vector<strix::deepseek41::serve::DraftLaneView> views;
+            views.reserve(lanes.size());
+            for (const auto& lane : lanes) views.push_back({lane.slot, hist[lane.slot], lane.anchor});
+            std::vector<std::uint32_t> at(lanes.size());
+            drafter->contexts.prepare_drafts(views, at);
+            for (std::size_t i = 0; i < lanes.size(); ++i) requests.push_back({at[i], lanes[i].anchor, lanes[i].room});
+        } else {
+            for (const auto& lane : lanes)  // the drafter addresses the slot's rank-local context
+                requests.push_back({drafter->contexts.prepare_draft(lane.slot, hist[lane.slot], lane.anchor), lane.anchor, lane.room});
+        }
         out = drafter->device.draft_batch(requests);
         const auto end = Clock::now();
         gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);

@@ -45,6 +45,13 @@ private:
     std::uint32_t slots_, ranks_, rank_, count_;
 };
 
+// One slot of a draft batch: its committed ids and the anchor it drafts from.
+struct DraftLaneView {
+    std::uint32_t slot = 0;
+    std::span<const std::uint32_t> history;
+    std::uint32_t anchor = 0;
+};
+
 // `Device` and `Taps` hold owned.count() contexts (the caller sizes them: Device::set_sequences, Taps' constructor).
 template <class Device, class Taps>
 class CohortDraftContexts {
@@ -92,6 +99,44 @@ public:
         seen = history.size();
         return at;
     }
+    // The slots of one draft batch, prepared as a group: every slot's kept rows and new ids are enqueued inside one
+    // device preparation group (Taps::flush_group, Device::settle_group) -- one dependency on the target stream and
+    // one host wait for the batch, where prepare_draft waits for the target and for the drafter per slot, and again
+    // for each vocabulary addition. Each context ends in the state prepare_draft leaves it in (the same rows, the
+    // same ids in the same order); contexts[i] is the index of lanes[i]. The group is settled on every path out, so
+    // no staged row or leased host buffer is still being read when this returns or throws.
+    void prepare_drafts(std::span<const DraftLaneView> lanes, std::span<std::uint32_t> contexts) {
+        if (contexts.size() != lanes.size()) throw std::invalid_argument("cohort DSpark: one context per draft lane");
+        for (std::size_t i = 0; i < lanes.size(); ++i) {  // before any device work
+            contexts[i] = context(lanes[i].slot);
+            for (std::size_t j = 0; j < i; ++j)
+                if (contexts[j] == contexts[i]) throw std::logic_error("cohort DSpark: a slot drafts once per batch");
+        }
+        if (lanes.empty()) return;
+        struct Settle {
+            Device& device;
+            ~Settle() {
+                if (!device.group_open()) return;
+                try {
+                    device.settle_group();
+                } catch (...) {  // the original error leaves; the group is closed either way
+                }
+            }
+        } settle{device_};
+        taps_.flush_group(std::span<const std::uint32_t>(contexts));
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto at = contexts[i];
+            const auto history = lanes[i].history;
+            device_.select(at);
+            if (device_.next() != history.size()) throw std::logic_error("cohort DSpark: tap rows do not reach the slot frontier");
+            auto& seen = vocab_at_[at];
+            group_ids_.assign(history.begin() + static_cast<std::ptrdiff_t>(seen), history.end());
+            group_ids_.push_back(lanes[i].anchor);  // one addition: the new history, then the anchor, as two calls add them
+            (void)device_.add_vocabulary(std::span<const std::uint32_t>(group_ids_));
+            seen = history.size();
+        }
+        device_.settle_group();
+    }
     auto draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor, std::uint32_t depth) {
         (void)prepare_draft(slot, history, anchor);
         return device_.draft(anchor, false, nullptr, depth);
@@ -103,6 +148,7 @@ private:
     OwnedDraftSlots owned_;
     std::string vocabulary_;
     std::vector<std::size_t> vocab_at_;
+    std::vector<std::uint32_t> group_ids_;
 };
 
 }  // namespace strix::deepseek41::serve

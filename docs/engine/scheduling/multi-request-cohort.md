@@ -608,6 +608,20 @@ Each lane keeps its own rings and vocabulary. The `/stats` response includes
 leader. Set `STRIX_DS41_DSPARK_BATCH_REPLY=0` on both ranks to restore
 per-lane transfers.
 
+Before a grouped draft each lane's kept target rows and new vocabulary ids
+reach its drafter context. By default that waits on the host per lane: for the
+target stream, for the RoPE rows of the append, for the append itself, and for
+each vocabulary addition. `STRIX_DS41_DSPARK_GROUP_PREP=1` (rank-local, default
+off) prepares the lanes of one batch as a group: the drafter's stream depends
+on the target stream through one device event, the lanes' appends and id
+uploads are enqueued back to back with their host buffers leased, and one host
+wait settles the group before the draft. Each context receives the same rows
+and the same ids in the same order. A staged row is not rewritten and a leased
+buffer is not released while the group is open; a refused lane, a reset, the
+next stage or the next draft settles it first. The Markov candidate count read
+stays per lane, because it selects that lane's next kernels. The default stays
+off until a same-build device check records identical drafts and the gain.
+
 The same route decides a sampled row of a step with one logit gather, one
 stream wait, one sampler call and one token publish per row. With
 `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks it uses the forward's batched
