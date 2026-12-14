@@ -129,6 +129,7 @@ NATIVE_HEADERS = {
     "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
     "src/moe_core/cooperative_ep_plan_hip.hpp",  # HIP single-CTA cooperative EP2 expert partitioner and join kernels.
     "src/attn_core/select.hpp",
+    "src/attn_core/select_merge.hpp",  # HIP windowed indexer merge kernel on the shared select policies.
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
     "src/attn_core/selected_exact_mla.hpp",
