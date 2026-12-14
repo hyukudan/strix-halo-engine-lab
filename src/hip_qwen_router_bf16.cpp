@@ -18,16 +18,7 @@ namespace {
 using strix::hip_check;
 
 const ManifestTensor* shared_gate_for(const ModelManifest& manifest, const ManifestTensor& router) {
-    constexpr std::string_view suffix = "ffn_gate_inp.weight";
-    if (!qwen_router_bf16_candidate(router)) return nullptr;
-    const auto name = router.name.substr(0, router.name.size() - suffix.size()) + "ffn_gate_inp_shexp.weight";
-    const auto hidden = router.dimensions[0];
-    const auto gate = std::find_if(manifest.tensors.begin(), manifest.tensors.end(), [&](const ManifestTensor& t) {
-        const auto rank = t.dimensions.size();
-        return t.name == name && t.ggml_type == 0U && (rank == 1U || (rank == 2U && t.dimensions[1] == 1U)) &&
-            t.dimensions[0] == hidden && t.byte_size == hidden * sizeof(float);
-    });
-    return gate == manifest.tensors.end() ? nullptr : &*gate;
+    return qwen_shared_router_gate_for(manifest, router);  // one predicate with the host planner
 }
 
 const void* mapped_tensor(const MappedModelFile& mapped, const ManifestTensor& tensor) {

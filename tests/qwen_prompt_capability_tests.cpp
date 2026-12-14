@@ -431,7 +431,9 @@ void check_expanded_mtp(const ModelContract& model, const ModelManifest& file,
             expect(!compiler.catalog.product_tier_fast && !compiler.catalog.fast_prefill_components &&
                 compiler.catalog.moe_expansion == width.plan && compiler.binding.moe_expansion == width.plan &&
                 compiler.buffers.moe_expansion == width.plan && compiler.buffers.moe_route_validation &&
-                buffers.route_index_bytes == 52U && buffers.route_weight_bytes == 48U &&
+                // 12 slots and the shared router gate slot the runtime arena carries (serial_route_buffers).
+                compiler.buffers.shared_router_gate &&
+                buffers.route_index_bytes == 52U && buffers.route_weight_bytes == 52U &&
                 buffers.mlp_intermediate_bytes == width.workspace.intermediate,
                 label + " prompt and serving estimation retain every slot and the status word");
             const auto receipt = serve::parse_json(effective_config_json(resolved));
@@ -465,6 +467,50 @@ qwen_lever::Capability full_decode() {
     c.gdn_input_q8 = c.gdn_input_wave8 = c.gdn_output_q8 = c.gdn_output_wave8 = true;
     c.qsa_input_prefetch = c.qsa_output_wave8 = c.shared_expert_prefetch = true;
     return c;
+}
+
+// The planner and the runtime take the serial route buffers from one resolver. Before, the decode plan resolved them
+// in the entry point, the planner kept an older rule and the prefill sibling cleared both: the sibling arenas differed
+// ("sibling serial executions differ in arena layout", issue 758) and the planner sized and identified another arena.
+void check_serial_route_buffers(const ModelContract& model, const ModelManifest& file) {
+    Options o;
+    o.parallel_moe_router = true;
+    const auto on = serial_route_buffers(o, file, false);
+    expect(qwen_shared_router_gate_present(file) && on.moe_route_validation && on.shared_router_gate,
+        "route buffers: fused status and the shared gate slot are the default of a gated manifest");
+    auto base = o;
+    base.baseline = true;
+    const auto off = serial_route_buffers(base, file, false);
+    expect(!off.moe_route_validation && !off.shared_router_gate, "route buffers: the baseline keeps both off");
+    expect(serial_route_buffers(base, file, true).moe_route_validation,
+        "route buffers: an expanded route keeps its status word under the baseline");
+    auto serial_router = o;
+    serial_router.parallel_moe_router = false;
+    expect(!serial_route_buffers(serial_router, file, false).shared_router_gate,
+        "route buffers: the gate slot needs the parallel router");
+    auto no_gate = file;
+    std::erase_if(no_gate.tensors, [](const ManifestTensor& t) { return t.name.ends_with("ffn_gate_inp_shexp.weight"); });
+    expect(!qwen_shared_router_gate_present(no_gate) && !serial_route_buffers(o, no_gate, false).shared_router_gate &&
+        serial_route_buffers(o, no_gate, false).moe_route_validation,
+        "route buffers: a manifest without the scalar gate row keeps the separate gate launch");
+
+    ExecutionBufferRequest decode;
+    decode.logical_rows = 1;
+    decode.parallel_moe_router = true;
+    decode.activation_element_bytes = 2;
+    decode.control_element_bytes = decode.index_element_bytes = decode.logit_element_bytes =
+        decode.mlp_intermediate_element_bytes = 4;
+    decode.moe_route_validation = on.moe_route_validation;
+    decode.shared_router_gate = on.shared_router_gate;
+    auto cleared = decode;  // the prefill sibling of issue 758
+    cleared.moe_route_validation = cleared.shared_router_gate = false;
+    const auto a = build_serial_execution_buffer_plan(model, decode);
+    const auto b = build_serial_execution_buffer_plan(model, cleared);
+    expect(a.route_weight_bytes == b.route_weight_bytes + sizeof(float) && a.route_index_bytes > b.route_index_bytes,
+        "route buffers: a sibling that clears either flag has another arena");
+    const auto same = build_serial_execution_buffer_plan(model, decode);
+    expect(same.route_weight_bytes == a.route_weight_bytes && same.route_index_bytes == a.route_index_bytes,
+        "route buffers: a sibling that inherits the request shares the arena");
 }
 
 void check_lockstep_schedule() {
@@ -1298,6 +1344,7 @@ int main() try {
             }
             b.m.layout_identity = model_manifest_layout_identity(b.m);
             const auto a8_file = b.m;
+            check_serial_route_buffers(q4_gated, a8_file);
             check_expanded_mtp(q4_gated, a8_file, caps, memory);
             check_expanded_mtp(q4_gated, a8_file, {false, true, false}, memory);
             for (const std::string_view tier : {"exact", "fast", "turbo"}) {

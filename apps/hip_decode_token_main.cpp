@@ -2754,9 +2754,10 @@ static int run_decode_entry(
     // router declines other widths at launch.
     // Every tier: the gate row runs the scalar projection's gemv_tree body and sigmoid on the same activations, so the
     // 64 gate bytes and the router logits are bitwise those of the separate scalar launch (hip_shared_router_gate_tests).
-    const bool shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", true) &&
-        strix::hip_shared_router_gate_reservation(manifest) != 0U;
+    // One resolution with the host planner (serial_route_buffers): the planner sizes and identifies this arena.
+    const auto route_buffers = strix::decode_cli::serial_route_buffers(options, manifest,
+        binding_request.moe_expansion.active());
+    const bool shared_router_gate = route_buffers.shared_router_gate;
     const auto shared_gate_binding = shared_router_gate ? strix::make_hip_shared_router_gate_binding() : nullptr;
     catalog_config.shared_router_gate = shared_gate_binding;
     strix::kernels::KernelRegistry
@@ -2776,8 +2777,7 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
-    buffer_request.moe_route_validation = (binding_request.moe_expansion.active() && options.parallel_moe_router) ||
-        (!options.baseline && strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true));
+    buffer_request.moe_route_validation = route_buffers.moe_route_validation;
     buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
