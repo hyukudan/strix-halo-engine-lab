@@ -624,8 +624,8 @@ void test_kv_shard_speed_contract() {
     namespace k = strix::glm::kvshard;
     namespace mem = strix::glm::engine::mem;
     static_assert(k::prepare_bytes(0) == 65592);
-    static_assert(k::prepare_bytes(8192 / 4) == 73784);
-    CHECK(k::decode_capacity(65536) == 131128); // larger than eight TP rows
+    static_assert(k::prepare_bytes(8192 / 4) == 69688);  // wire v2: ceil(2048 / 2) owned key words (v1 73784)
+    CHECK(k::decode_capacity(65536) == 98360); // wire v2 owned keys (v1 131128)
     static_assert(k::partial_bytes == 65848);
     CHECK(k::decode_capacity(0) >= k::partial_bytes);
     const auto header = k::decode_header(9, 4, 65535, false, 16384);
