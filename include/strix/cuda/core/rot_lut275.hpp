@@ -9,4 +9,6 @@ namespace strix::cuda::core::rot_lut275 {
 [[nodiscard]] cudaError_t launch(const strix::core::rot_lut275::Launch& args, cudaStream_t stream);
 [[nodiscard]] cudaError_t project_a8(const strix::core::rot_lut275::WalkA8Launch& args, cudaStream_t stream);
 [[nodiscard]] cudaError_t swiglu_a8(const strix::core::rot_lut275::WalkA8Launch& args, cudaStream_t stream);
+[[nodiscard]] cudaError_t swiglu_clamped_a8(const strix::core::rot_lut275::WalkA8Launch& args, float limit,
+                                            cudaStream_t stream);
 }  // namespace strix::cuda::core::rot_lut275

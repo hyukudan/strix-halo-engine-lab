@@ -10,5 +10,9 @@ namespace strix::cuda::core::rot_lut325 {
 [[nodiscard]] cudaError_t stage_a8(const strix::core::rot_lut325::StageA8Launch& args, cudaStream_t stream);
 [[nodiscard]] cudaError_t project_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
 [[nodiscard]] cudaError_t swiglu_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
+// The same walk with the clamped activation moe::declared_math::swiglu_clamped(gate, up, limit). The kernels hold
+// core::rot_lut325::kSwigluClampLimit; any other limit returns cudaErrorInvalidValue before a launch.
+[[nodiscard]] cudaError_t swiglu_clamped_a8(const strix::core::rot_lut325::WalkA8Launch& args, float limit,
+                                            cudaStream_t stream);
 [[nodiscard]] cudaError_t combine_pairs(const strix::core::rot_lut325::CombineLaunch& args, cudaStream_t stream);
 }  // namespace strix::cuda::core::rot_lut325
