@@ -348,7 +348,28 @@ public:
             dopt.packed_blocks = lane_spec == sv::PairLaneSpec::speculate;
             dopt.capacity = opt.capacity;
             if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
+            // STRIX_MM_DSPARK_TP2 (default off): output-split placement of the drafter's dense linears over the pair
+            // (strix/spec/dspark/output_split.hpp). Each rank stores and reads half of the split weights; every block pass
+            // gathers the split activations with device exchanges. Same drafts bit for bit (per-output arithmetic is
+            // unchanged). Needs lockstep block passes (no slot-owner drafts) and the built-in MXFP8 linears (no EXL3
+            // hook). Both ranks agree the placement before the upload, or one would wait in an exchange the other skips.
+            namespace osplit = strix::spec::dspark::output_split;
+            const auto split = osplit::resolve(osplit::parse(::strix::levers::raw("STRIX_MM_DSPARK_TP2"), "STRIX_MM_DSPARK_TP2"),
+                                               opt.world, ds::DeviceDrafter::kSplitWorld, !slot_draft, dspark_exl3.empty(), ms::serve_baseline(lookup));
+            const auto split_peer = eng.peer2(osplit::agreement_word(split.set), 0U);
+            if (split_peer[0] != osplit::agreement_word(split.set)) {
+                eng.abort("dspark tp2 placement mismatch");
+                throw std::runtime_error("STRIX_MM_DSPARK_TP2 resolves differently on the two ranks");
+            }
+            dopt.split = split.set;
+            dopt.split_rank = opt.rank;
             drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
+            if (split.set != osplit::Set::none)
+                drafter->set_output_gather([&eng](const void* local, void* remote, std::size_t bytes, hipStream_t stream) {
+                    eng.exchange_device(local, remote, bytes, stream);
+                });
+            std::printf("rank %u: dspark tp2 %s (%s), %u exchanges per layer and block pass\n", opt.rank, osplit::name(split.set),
+                        split.reason, osplit::exchanges_per_layer(split.set));
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
             run.dd = drafter.get();
@@ -361,15 +382,20 @@ public:
                 run.cand_markov = std::make_unique<ds::CandMarkov>(w.markov_w1, w.markov_w2, ds::vocab, v0, vn,
                                                                    markov.candidates, markov.high_norm);
                 run.cand = {run.cand_markov.get(), markov.device_exchange, markov.check};
+                // STRIX_MM_MARKOV_DEVICE_GATE=1: admission on the device, one host wait per block (same picks; no
+                // protocol change: both forms issue the same exchanges, so it needs no pair agreement).
+                run.cand_markov->set_device_gate(ds::markov_gate_form(markov).form == strix::spec::dspark::markov_gate::Form::device);
             }
             const auto markov_peer = eng.peer2(ds::markov_agreement_word(markov), ds::markov_agreement_sets(markov));
             if (markov_peer[0] != ds::markov_agreement_word(markov) || markov_peer[1] != ds::markov_agreement_sets(markov)) {
                 eng.abort("dspark markov form mismatch");
                 throw std::runtime_error("STRIX_MM_MARKOV / _C / _H / _XCHG / _CHECK differ between the ranks");
             }
-            std::printf("rank %u: dspark markov %s (C %u, |H| %u, exchange %s, check %u)\n", opt.rank,
+            const auto markov_gate = ds::markov_gate_form(markov);
+            std::printf("rank %u: dspark markov %s (C %u, |H| %u, exchange %s, check %u, gate %s (%s))\n", opt.rank,
                         ds::markov_form_name(markov.form), markov.candidates, markov.high_norm,
-                        markov.device_exchange ? "device" : "host", markov.check ? 1U : 0U);
+                        markov.device_exchange ? "device" : "host", markov.check ? 1U : 0U,
+                        strix::spec::dspark::markov_gate::name(markov_gate.form), markov_gate.reason);
             std::printf("rank %u: dspark %s%s loaded in %.1f s (%.2f GB device, rings %.0f MB, %u slots)\n", opt.rank, dspark_dir.c_str(),
                         dspark_exl3.empty() ? "" : (" + EXL3 " + dspark_exl3).c_str(), secs(t0, Clock::now()),
                         static_cast<double>(drafter->weight_bytes()) / 1e9, static_cast<double>(drafter->ring_bytes()) / 1e6, opt.slots);

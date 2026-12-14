@@ -16,6 +16,7 @@
 // Everything is enqueued on the given stream; only sample() and the candidate reads synchronize.
 
 #include "minimax_dspark.hpp"
+#include "strix/spec/dspark/output_split.hpp"
 
 // hipStream_t without the HIP headers (the same declaration as hip_runtime_api.h), so plain C++ callers stay HIP-free.
 struct ihipStream_t;
@@ -58,7 +59,15 @@ public:
         // 3: one ctx-300 triplet 1.004 -> not default
         std::uint32_t attn_variant = 2;
         bool packed_blocks = false;      // four independent seven-row blocks in one 32-row projection
+        // Output-split placement over the pair (strix/spec/dspark/output_split.hpp, STRIX_MM_DSPARK_TP2): this rank
+        // stores and reads only its output half of the split kinds; the block pass gathers each split activation with
+        // set_output_gather()'s exchange. Same activations bit for bit as none. Fixed at construction (the upload).
+        ::strix::spec::dspark::output_split::Set split = ::strix::spec::dspark::output_split::Set::none;
+        std::uint32_t split_rank = 0;    // 0 or 1 with a split set
     };
+    // The split placement's gather: one pair exchange of two halves (gather_halves). output_split::resolve admits the
+    // split only on a group of this size.
+    static constexpr std::uint32_t kSplitWorld = 2;
     DeviceDrafter(const Weights& host, Options options);
 
     // Draft linears through another implementation (e.g. the engine's strix-trellis gemv on an EXL3 requant of the draft,
@@ -68,12 +77,21 @@ public:
     enum LinearKind : std::uint32_t { lin_q = 0, lin_k, lin_v, lin_o, lin_gate, lin_up, lin_down, lin_fc };
     using LinearHook = std::function<bool(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* out,
                                           hipStream_t stream)>;
-    void set_linear_hook(LinearHook hook) { hook_ = std::move(hook); }
+    // A hook replaces whole matrices: refused (invalid_argument) when the drafter holds output halves.
+    void set_linear_hook(LinearHook hook);
     // Several linears of one layer that read the same x in one call (q + k + v, gate + up; k + v in append): outs[i]
     // receives kinds[i]. Returning false (or unset) runs each kind through linear() as before. Same contract as the hook.
     using LinearGroupHook = std::function<bool(std::uint32_t layer, const std::uint32_t* kinds, std::uint32_t count, const float* x,
                                                std::size_t rows, float* const* outs, hipStream_t stream)>;
-    void set_linear_group_hook(LinearGroupHook hook) { group_hook_ = std::move(hook); }
+    void set_linear_group_hook(LinearGroupHook hook);
+    // The pair exchange of the split placement: `bytes` of device buffer `local` to the peer, the peer's `bytes` into
+    // device buffer `remote`, ordered on `stream` (both ranks, same calls in the same order). Required before the first
+    // block pass when options.split is not none.
+    using OutputGather = std::function<void(const void* local, void* remote, std::size_t bytes, hipStream_t stream)>;
+    void set_output_gather(OutputGather gather) { gather_ = std::move(gather); }
+    [[nodiscard]] ::strix::spec::dspark::output_split::Set split() const noexcept { return opt_.split; }
+    // Exchanges issued by block passes of the split placement (4 or 2 per layer and pass).
+    [[nodiscard]] std::uint64_t split_exchanges() const noexcept { return split_exchanges_; }
     // hipDeviceSynchronize for callers without HIP headers (draft-cycle attribution).
     static void device_synchronize();
     static std::string runtime_identity();
@@ -161,6 +179,13 @@ private:
     bool in_append_ = false;
     mutable std::array<std::size_t, 8> lin_n_{};
     void linear_impl(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* out, hipStream_t stream) const;
+    // Split placement: this rank's [rows][n] half of `kind` into `local`, the exchange into `remote`, both halves into
+    // `full` [rows][2n] at their owners' column offsets.
+    void split_linear(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* local, float* remote, float* full,
+                      hipStream_t stream);
+    void gather_halves(float* local, float* remote, float* full, std::size_t rows, std::uint32_t n, hipStream_t stream);
+    OutputGather gather_;
+    std::uint64_t split_exchanges_ = 0;
     Options opt_;
     Weights dev_;                                   // the same views, device pointers
     std::vector<void*> allocations_;

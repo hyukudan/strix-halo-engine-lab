@@ -10,6 +10,7 @@
 //   ab:   rank CLI only, alternates full and cand per spec session (in-load ABA).
 // STRIX_MM_MARKOV unset: cand, or full under the baseline master (the mm_defaults table exports the same values).
 #include "strix/levers.hpp"
+#include "strix/spec/dspark/markov_cand_gate.hpp"
 
 #include <charconv>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct MarkovConfig {
     unsigned high_norm = 8192;    // |H|: rows of largest W2 norm (STRIX_MM_MARKOV_H)
     bool device_exchange = true;  // STRIX_MM_MARKOV_XCHG=device (default) | host (64 KiB control chunks)
     bool check = true;            // STRIX_MM_MARKOV_CHECK=0 skips the cross-rank chain hash
+    bool device_gate = false;     // STRIX_MM_MARKOV_DEVICE_GATE=1: admission tested on the device (markov_gate_form)
 };
 
 inline constexpr unsigned kMarkovSetLimit = 1U << 20U;
@@ -65,20 +67,49 @@ template <class Env>
     c.device_exchange = x == "device";
     const char* check = env("STRIX_MM_MARKOV_CHECK");
     c.check = check == nullptr || check[0] != '0';
+    c.device_gate = ::strix::spec::dspark::markov_gate::parse_switch(env("STRIX_MM_MARKOV_DEVICE_GATE"),
+                                                                     "STRIX_MM_MARKOV_DEVICE_GATE");
     return c;
 }
 
-// The process values of the five switches (startup reads, after the mm_defaults table exported its values).
+// Where the candidate chain's admission (every row of both payloads holds C candidates) is decided, per process.
+//   host   (incumbent): select, host wait, payload exchange, counts D2H + host wait, chain, picks D2H + host wait;
+//   device (STRIX_MM_MARKOV_DEVICE_GATE=1): select, payload exchange, the gated chain (shared gated_cand_kernel /
+//          gated_pick_kernel test both payloads' counts before any id is read; refused -> no write), then ONE D2H of
+//          counts + picks and ONE host wait. A refused chain returns false exactly where the host form does, after the
+//          reply wait, and the caller runs the full chain over the still resident logits on both ranks alike.
+// Admitted, the picks are the host form's picks bit for bit (same kernel bodies, same payload, same order). The
+// device form needs the device payload exchange: with the host exchange (STRIX_MM_MARKOV_XCHG=host) the payload
+// is already on the host when the counts are tested, so the host form has no extra wait to remove.
+// Both forms issue the same exchanges in the same order (one payload exchange per block), so the ranks need no
+// agreement on it: the decision is a function of the exchanged counts, identical on both ranks.
+[[nodiscard]] inline ::strix::spec::dspark::markov_gate::Resolution markov_gate_form(const MarkovConfig& c) noexcept {
+    using ::strix::spec::dspark::markov_gate::Form;
+    if (!c.device_gate) return {Form::host, "off"};
+    if (c.form == MarkovForm::full) return {Form::host, "full-chain"};
+    if (!c.device_exchange) return {Form::host, "host-exchange"};
+    return {Form::device, "device"};
+}
+
+// Host waits inside one candidate-chain block (the reply wait the caller needs for the ids is counted).
+[[nodiscard]] constexpr unsigned markov_block_waits(::strix::spec::dspark::markov_gate::Form f, bool device_exchange) noexcept {
+    if (f == ::strix::spec::dspark::markov_gate::Form::device) return 1U;
+    return device_exchange ? 3U : 2U;
+}
+
+// The process values of the six switches (startup reads, after the mm_defaults table exported its values).
 [[nodiscard]] inline MarkovConfig process_markov(bool baseline, bool allow_ab) {
     const char* const form = ::strix::levers::raw("STRIX_MM_MARKOV");
     const char* const candidates = ::strix::levers::raw("STRIX_MM_MARKOV_C");
     const char* const high_norm = ::strix::levers::raw("STRIX_MM_MARKOV_H");
     const char* const exchange = ::strix::levers::raw("STRIX_MM_MARKOV_XCHG");
     const char* const check = ::strix::levers::raw("STRIX_MM_MARKOV_CHECK");
+    const char* const gate = ::strix::levers::raw("STRIX_MM_MARKOV_DEVICE_GATE");
     return resolve_markov([&](const char* name) -> const char* {
         const std::string_view n(name);
         return n == "STRIX_MM_MARKOV" ? form : n == "STRIX_MM_MARKOV_C" ? candidates : n == "STRIX_MM_MARKOV_H" ? high_norm :
-               n == "STRIX_MM_MARKOV_XCHG" ? exchange : n == "STRIX_MM_MARKOV_CHECK" ? check : nullptr;
+               n == "STRIX_MM_MARKOV_XCHG" ? exchange : n == "STRIX_MM_MARKOV_CHECK" ? check :
+               n == "STRIX_MM_MARKOV_DEVICE_GATE" ? gate : nullptr;
     }, baseline, allow_ab);
 }
 

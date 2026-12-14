@@ -107,6 +107,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
     "include/strix/spec/dspark/markov_cand_gate.hpp",  // included by markov_cand_kernels.hpp
+    "include/strix/spec/dspark/output_split.hpp",      // included by src/minimax/dspark/hip_minimax_dspark.hpp
     "src/spec/dspark/markov_wave_dot.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",

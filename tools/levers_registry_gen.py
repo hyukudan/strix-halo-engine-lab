@@ -66,6 +66,12 @@ SITE_TIERS = {
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # docs/optimizations.md#mm-markov-device-gate: where the MiniMax candidate Markov chain's admission is decided (host
+    # waits or a device test of the same counts); the same drafts bit for bit (tests/minimax_dspark_tp2_tests.cpp).
+    "STRIX_MM_MARKOV_DEVICE_GATE": "exact",
+    # docs/optimizations.md#mm-dspark-tp2: output-split placement of the MiniMax drafter's dense linears over the pair;
+    # every output is still one rank's whole dot product in the kernel's order, so the drafts are unchanged bit for bit.
+    "STRIX_MM_DSPARK_TP2": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
     # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.

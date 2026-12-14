@@ -739,9 +739,13 @@ void ensure_cand(mm::Engine& eng, ds::DeviceDrafter& dd) {
     const auto& w = dd.device_weights();
     const unsigned C = markov_config().candidates, nh = markov_config().high_norm;
     g_cand = std::make_unique<ds::CandMarkov>(w.markov_w1, w.markov_w2, ds::vocab, v0, vn, C, nh);
-    std::printf("rank %u: markov cand ready (C %u, |H| %u, exchange %s, topc %s, %u candidates, payload %.1f KB, setup %.1f ms)\n",
-                eng.rank(), C, nh, markov_xchg_device() ? "device" : "host",
-                g_cand->topc() == ds::CandMarkov::TopC::v2 ? "v2" : "v1", g_cand->candidates(),
+    // STRIX_MM_MARKOV_DEVICE_GATE=1: admission on the device (same picks; one host wait per block instead of three).
+    const auto gate = ds::markov_gate_form(markov_config());
+    g_cand->set_device_gate(gate.form == strix::spec::dspark::markov_gate::Form::device);
+    std::printf("rank %u: markov cand ready (C %u, |H| %u, exchange %s, gate %s (%s), topc %s, %u candidates, payload %.1f KB, "
+                "setup %.1f ms)\n",
+                eng.rank(), C, nh, markov_xchg_device() ? "device" : "host", strix::spec::dspark::markov_gate::name(gate.form),
+                gate.reason, g_cand->topc() == ds::CandMarkov::TopC::v2 ? "v2" : "v1", g_cand->candidates(),
                 static_cast<double>(g_cand->payload_bytes()) / 1024.0, secs(t0, Clock::now()) * 1e3);
 }
 
@@ -1103,12 +1107,13 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
         const std::size_t cd = cs1.drafts - cs0.drafts, fd = std::max<std::size_t>(1, st.n_full_drafts);
         const double cn = static_cast<double>(std::max<std::size_t>(1, cd)) / 1e3;
         std::printf("rank %u spec %s: markov detail: cand drafts %zu (ms each) select %.3f exchange %.3f (%.2f chunks, payload %zu B) "
-                    "chain %.3f hash %.3f | full drafts %zu steps %.2f each, step %.3f exchange %.3f ms each draft\n",
+                    "chain %.3f hash %.3f | full drafts %zu steps %.2f each, step %.3f exchange %.3f ms each draft | "
+                    "cand host waits %zu refused %zu\n",
                     eng.rank(), name.c_str(), cd, (cs1.select - cs0.select) / cn, (cs1.exchange - cs0.exchange) / cn,
                     static_cast<double>(cs1.exchanges - cs0.exchanges) / static_cast<double>(std::max<std::size_t>(1, cd)),
                     g_cand ? g_cand->payload_bytes() : std::size_t{0}, (cs1.chain - cs0.chain) / cn, st.t_hash / cn, st.n_full_drafts,
                     static_cast<double>(st.n_full_steps) / static_cast<double>(fd), st.t_fstep * 1e3 / static_cast<double>(fd),
-                    st.t_fx * 1e3 / static_cast<double>(fd));
+                    st.t_fx * 1e3 / static_cast<double>(fd), cs1.waits - cs0.waits, cs1.refused - cs0.refused);
     }
     if (profile && st.n_neural > 0) {
         const double n = static_cast<double>(st.n_neural) / 1e3;
@@ -2553,7 +2558,23 @@ int main(int argc, char** argv) {
                 dopt.capacity = opt.capacity;
                 // drafter attention kernels (1..3 gated bit-identical to 0, 4 / 5 not gated): STRIX_MM_DSPARK_ATTN=0..5 (DeviceDrafter::Options::attn_variant, default 2; 0 = the d4 kernels)
                 if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
+                // STRIX_MM_DSPARK_TP2 (default off): output-split drafter over the pair, as strix-minimax-serve binds it
+                // (strix/spec/dspark/output_split.hpp; same drafts bit for bit). Spec sessions run their block passes on
+                // both ranks in lockstep; the ranks agree the placement before the upload.
+                namespace osplit = strix::spec::dspark::output_split;
+                const auto split = osplit::resolve(osplit::parse(::strix::levers::raw("STRIX_MM_DSPARK_TP2"), "STRIX_MM_DSPARK_TP2"),
+                                                   opt.world, ds::DeviceDrafter::kSplitWorld, true, dspark_exl3.empty(), mm_baseline());
+                const auto split_peer = eng.peer2(osplit::agreement_word(split.set), 0U);
+                if (split_peer[0] != osplit::agreement_word(split.set))
+                    throw std::runtime_error("STRIX_MM_DSPARK_TP2 resolves differently on the two ranks");
+                dopt.split = split.set;
+                dopt.split_rank = opt.rank;
                 drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
+                if (split.set != osplit::Set::none)
+                    drafter->set_output_gather([&eng](const void* local, void* remote, std::size_t bytes, hipStream_t stream) {
+                        eng.exchange_device(local, remote, bytes, stream);
+                    });
+                std::printf("rank %u: dspark tp2 %s (%s)\n", opt.rank, osplit::name(split.set), split.reason);
                 if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
                 for (const std::string& h : dspark_heads) eng.attach_draft_head(h);
                 drafter->set_profile(::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr);

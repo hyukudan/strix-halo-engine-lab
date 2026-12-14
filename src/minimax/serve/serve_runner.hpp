@@ -290,9 +290,17 @@ struct Runner {
                     static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max,
                     grouped_draft ? 1U : 0U, static_cast<unsigned long long>(packed_pick_fences),
                     static_cast<unsigned long long>(packed_depth_exchanges));
-        std::printf("rank %u: MiniMax dspark markov %s blocks=%llu fallbacks=%llu checks=%llu\n", eng.rank(),
+        const auto markov_stats = cand.markov != nullptr ? cand.markov->stats() : ds::CandMarkov::Stats{};
+        std::printf("rank %u: MiniMax dspark markov %s blocks=%llu fallbacks=%llu checks=%llu gate=%s host-waits=%llu "
+                    "refused=%llu\n", eng.rank(),
                     cand.markov != nullptr ? "cand" : "full", static_cast<unsigned long long>(cand.blocks),
-                    static_cast<unsigned long long>(cand.fallbacks), static_cast<unsigned long long>(cand.checks));
+                    static_cast<unsigned long long>(cand.fallbacks), static_cast<unsigned long long>(cand.checks),
+                    cand.markov != nullptr && cand.markov->device_gate() ? "device" : "host",
+                    static_cast<unsigned long long>(markov_stats.waits), static_cast<unsigned long long>(markov_stats.refused));
+        if (dd != nullptr)
+            std::printf("rank %u: MiniMax dspark tp2 %s exchanges=%llu\n", eng.rank(),
+                        strix::spec::dspark::output_split::name(dd->split()),
+                        static_cast<unsigned long long>(dd->split_exchanges()));
     }
     std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
     std::uint64_t packed_pick_fences = 0, packed_depth_exchanges = 0;
