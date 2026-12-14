@@ -2968,6 +2968,79 @@ void preset_members_admitted(bool plain) {
     }
 }
 
+// strix-serve --backend reaches the adapter wherever it is written. Matrix: backends built (HIP, CUDA, both) x
+// the shell's --backend before `--` x the family's --backend after `--`. The selected backend is the one named; a
+// contradiction and a backend this build lacks are refused during validation (inspection: no device, no weights).
+void backend_selection(const std::string& root) {
+    const auto unreachable = [](const mini::MiniServeOptions&) -> mini::MiniServeCohort {
+        throw std::logic_error("backend inspection constructed a cohort");
+    };
+    struct Built { const char* name; bool hip, cuda; };
+    for (const Built built : {Built{"hip", true, false}, Built{"cuda", false, true}, Built{"both", true, true}}) {
+        sv::ServiceFactories factories;
+        mini::MiniServeBackends backends;
+        if (built.hip) backends.hip = unreachable;
+        if (built.cuda) backends.cuda = unreachable;
+        mini::install_mini_service(factories, std::move(backends));
+        for (const std::string shell : {"", "hip", "cuda"}) {
+            for (const std::string family : {"", "hip", "cuda"}) {
+                std::vector<std::string> args{"strix-serve", "--registry-root", root, "--model", "inkling2-mini"};
+                if (!shell.empty()) args.insert(args.end(), {"--backend", shell});
+                args.insert(args.end(), {"--family-inspect", "--", "--checkpoint", "MODEL.safetensors", "--speculation", "off"});
+                if (!family.empty()) args.insert(args.end(), {"--backend", family});
+                std::vector<char*> argv;
+                for (auto& arg : args) argv.push_back(arg.data());
+                std::ostringstream out, error;
+                const int rc = isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error);
+                const std::string what = std::string("built=") + built.name + " shell=" + (shell.empty() ? "-" : shell) +
+                                         " family=" + (family.empty() ? "-" : family) + ": ";
+                const auto fail = [&](const std::string& why) {
+                    std::cerr << what << why << " (rc " << rc << ", error: " << error.str() << ")\n";
+                    require(false, "strix-serve --backend selection matrix");
+                };
+                if (!shell.empty() && !family.empty() && shell != family) {
+                    if (rc != 2 || error.str().find("contradicts") == std::string::npos) fail("a contradiction is refused");
+                    continue;
+                }
+                const std::string requested = !shell.empty() ? shell : family;
+                const std::string selected = !requested.empty() ? requested : built.hip ? "hip" : "cuda";
+                if (!(selected == "hip" ? built.hip : built.cuda)) {
+                    // Never the other backend: the shell has no CUDA launcher here, the adapter has no such cohort.
+                    if (rc != 2 || (error.str().find("Inkling backend " + selected + " is not built") == std::string::npos &&
+                                    error.str().find("no CUDA launcher in this build") == std::string::npos))
+                        fail("a backend this build lacks is refused");
+                    continue;
+                }
+                if (rc != 0) fail("the selected backend is admitted");
+                else if (out.str().find("backend " + selected + " context ") == std::string::npos)
+                    fail("the adapter resolves backend " + selected);
+            }
+        }
+    }
+    // The adapter's own duplicate is held to the same rule as the shell's.
+    const auto refuses = [](const auto& action, std::string_view diagnostic) {
+        try { action(); }
+        catch (const std::invalid_argument& error) {
+            return std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+        }
+        return false;
+    };
+    sv::ServiceFactories factories;
+    mini::MiniServeBackends backends;
+    backends.hip = unreachable;
+    backends.cuda = unreachable;
+    mini::install_mini_service(factories, std::move(backends));
+    sv::ServiceSelection selection;
+    selection.model.name = "inkling2-mini";
+    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--backend", "cuda"};
+    require(refuses([&] { factories.find("inkling2")->validate(selection); }, "contradicts --backend cuda"),
+            "two family --backend values that differ are refused");
+    selection.arguments = {"--checkpoint", "MODEL.safetensors"};
+    selection.backend = "vulkan";
+    require(refuses([&] { factories.find("inkling2")->validate(selection); }, "Inkling --backend requires hip or cuda"),
+            "an unknown typed backend is refused");
+}
+
 void small_specification_does_not_bind_mini(const std::string& root) {
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {});
@@ -3014,6 +3087,7 @@ int main(int argc, char** argv) try {
     }
     require(argc == 2, "expected repository root");
     small_specification_does_not_bind_mini(argv[1]);
+    backend_selection(argv[1]);
     set_image_env(nullptr);
     // The wiring matrix pins the round fold off (its own switch); its default (on) is checked below.
     set_round_fold_env("0");

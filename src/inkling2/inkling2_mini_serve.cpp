@@ -51,6 +51,13 @@ struct ResolvedService {
     std::string_view backend;
 };
 
+// The static spelling of a backend word, so ResolvedService::backend never views a request string.
+std::string_view mini_serve_backend_word(std::string_view value) {
+    if (value == "hip") return "hip";
+    if (value == "cuda") return "cuda";
+    throw std::invalid_argument("Inkling --backend requires hip or cuda");
+}
+
 ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServeBackends& backends) {
     if (selection.model.name == model_data::inkling2_small::name)
         throw std::invalid_argument("Inkling 2 Small provides host inspection and planning only");
@@ -93,9 +100,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         if (name == "--checkpoint") out.checkpoint = value;
         else if (name == "--tokenizer") out.tokenizer = value;
         else if (name == "--backend") {
-            if (value == "hip") resolved.backend = "hip";
-            else if (value == "cuda") resolved.backend = "cuda";
-            else throw std::invalid_argument("Inkling --backend requires hip or cuda");
+            const auto chosen = mini_serve_backend_word(value);
+            if (!resolved.backend.empty() && resolved.backend != chosen)
+                throw std::invalid_argument("Inkling --backend " + std::string(resolved.backend) +
+                                            " contradicts --backend " + std::string(chosen));
+            resolved.backend = chosen;
         } else if (name == "--devices") out.devices_path = value;
         else if (name == "--device-id") out.device_id = value;
         else if (name == "--device-profile") out.device_profile = value;
@@ -135,7 +144,20 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--scl") scl_text = value;
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
+    // The shell's --backend (strix-serve consumes it before `--`) arrives typed in the selection. It selects exactly
+    // as the family option does and must agree with one given after `--`.
+    if (!selection.backend.empty()) {
+        const auto shell = mini_serve_backend_word(selection.backend);
+        if (!resolved.backend.empty() && resolved.backend != shell)
+            throw std::invalid_argument("Inkling --backend " + std::string(resolved.backend) +
+                                        " contradicts the server's --backend " + std::string(shell));
+        resolved.backend = shell;
+    }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
+    // A requested backend this build does not contain is refused here, before any preset, checkpoint or weight work:
+    // it never falls back to the other one.
+    if (!(resolved.backend == "hip" ? backends.hip : backends.cuda))
+        throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     out.weight_options.tier.backend = resolved.backend;
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
     // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
@@ -281,8 +303,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();
     if (out.context < 3U) throw std::invalid_argument("Inkling context must hold a prompt and a reply");
-    if (!(resolved.backend == "hip" ? backends.hip : backends.cuda))
-        throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     if (out.weight_options.qualify_decode_only && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD: the SP4 decode arms are qualified on HIP only");
     // One speculation rule for the command line and the server (mini_speculation_policy: an explicit --speculation

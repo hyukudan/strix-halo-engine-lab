@@ -158,7 +158,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 request.prefix_intermediate_limit = parse_prefix_intermediate_limit(value(i));
             }
             else if (arg == "--backend") {
+                const auto previous = std::move(request.backend);
                 request.backend = value(i);
+                if (!previous.empty() && previous != request.backend)
+                    throw std::invalid_argument("--backend " + previous + " contradicts --backend " + request.backend);
                 if (request.backend == "intel")
                     throw std::invalid_argument("--backend intel is a family reference option. Pass it after -- for a family that supports it "
                                                 "or use a dedicated model reference executable. strix-serve supports hip or cuda at the shell level.");
@@ -225,6 +228,13 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             } else family_args.push_back(arg);
         }
         request.moe_expansion.extract(family_args);
+        // The shell consumed its own --backend; the same option after `--` is the family's. Both may be given only
+        // when they agree: a silent winner would start the other backend than one of them names.
+        if (!request.backend.empty())
+            for (std::size_t i = 0; i + 1 < family_args.size(); ++i)
+                if (family_args[i] == "--backend" && family_args[i + 1] != request.backend)
+                    throw std::invalid_argument("--backend " + request.backend + " contradicts the family argument "
+                                                "--backend " + family_args[i + 1] + " after --");
         namespace fs = std::filesystem;
         const auto entries = model_registry::load((fs::path(root) / registry).string());
         std::set<std::string> names;
@@ -431,6 +441,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             }
         }
         selection.sampler_options = validate_sampling_startup_environment(factory->sampling_default);
+        // Typed, not re-spelled into the family arguments: an adapter with one backend ignores it, one that serves
+        // several in process (serves_cuda) selects with it and refuses a backend it was not built with.
+        selection.backend = request.backend;
         const PrefixIntermediateScope prefix_scope(request.prefix_intermediate_limit);
         factory->validate(selection);
         if(factory->early_exit) if(auto result=factory->early_exit(selection,out)) return *result;
