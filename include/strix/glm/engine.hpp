@@ -278,8 +278,9 @@ public:
         return 0;
     }
     virtual void warm(const MoeLayerWeights& w) { (void)w; }
-    // True when forward() honours CallCtx::publish (the partial is published by the seam's last kernel).
-    virtual bool publishes() const { return false; }
+    // True when forward() of these weights honours CallCtx::publish (the partial is published by the seam's last
+    // kernel). Asked per layer: a wrapping seam may publish on some layers and not on others.
+    virtual bool publishes(const MoeLayerWeights&) const { return false; }
     // True when forward() of these weights honours CallCtx::split_cols (the down projection as two column-half launches).
     virtual bool publishes_split(const MoeLayerWeights&) const { return false; }
 };
@@ -430,6 +431,12 @@ struct Options {
     std::uint32_t decode_wire_format = 0;
     std::string decode_wire_identity;
     bool pair_run_ahead = false;
+    // The tier admits the FAST sharded KV layout (rank_defaults::Effective::kv_shard_fast: --profile fast or turbo,
+    // baseline off). false: STRIX_GLM_KV_SHARD=1 is refused and `auto` admits only the replicated layouts.
+    bool kv_shard_fast = false;
+    // Qualification of the BF16 prefill wire as the resolver derived it (rank_defaults::Effective::
+    // wire_bf16_qualification); printed by the sequence-parallel exchange when it runs the wire.
+    std::string prefill_wire_qualification = "unresolved";
     bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).

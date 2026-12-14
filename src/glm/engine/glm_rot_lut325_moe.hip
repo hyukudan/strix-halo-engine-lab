@@ -108,9 +108,12 @@ public:
     void warm(const MoeLayerWeights& w) override {
         if (!w.r325.on()) inner_->warm(w);
     }
-    // A replaced layer's partial is not published by a kernel, and publishes() is asked per run, not per layer.
-    bool publishes() const override { return false; }
-    bool publishes_split(const MoeLayerWeights&) const override { return false; }
+    // Per layer: an intact EXL3 layer keeps the wrapped seam's direct publication and split overlap (forward() delegates
+    // it with c.publish / split_cols untouched); a rot-lut325 layer's partial is not published by a kernel (the engine's
+    // exchange carries it) until a combine-publish form exists. Both ranks replace the same layers (routed325.tag in
+    // the pair vote), so the decision is identical on both ranks.
+    bool publishes(const MoeLayerWeights& w) const override { return !w.r325.on() && inner_->publishes(w); }
+    bool publishes_split(const MoeLayerWeights& w) const override { return !w.r325.on() && inner_->publishes_split(w); }
 
 private:
     std::shared_ptr<MoePath> inner_;

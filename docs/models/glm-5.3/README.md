@@ -69,7 +69,8 @@ published). Files and revisions: [reproduce](../../reproduce.md#models-and-prove
 Optional GLM token sharding is a qualified FAST memory profile. It is off by default; `STRIX_GLM_KV_SHARD=auto`
 (with `STRIX_GLM_PF_PIPELINE=1`) selects sharding only after all permitted replicated scratch/window candidates
 fail startup admission on either rank;
-`=1` forces sharding and `=0` forces replication. It requires one request,
+`=1` forces sharding and `=0` forces replication. Only `--profile fast` or `turbo` admit the sharded layout:
+under EXACT, QUALITY or `--baseline`, `=1` is refused and `auto` keeps the replicated layouts. It requires one request,
 `STRIX_GLM_PF_PIPELINE=1`, chunked prefill and no MTP or speculation. FAST sharding changes
 the summation order, so it is not bitwise equal to the default replicated exact profile.
 See the [KV storage and token-sharding guide](../../engine/kv-sharding.md) for the layout,

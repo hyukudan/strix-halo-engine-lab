@@ -477,6 +477,8 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     kv_shard_auto = shard_policy == "auto";
     const bool shard_requested = shard_policy == "1";
+    if (shard_requested && !opt.kv_shard_fast)
+        throw std::invalid_argument("STRIX_GLM_KV_SHARD=1 is a FAST identity: the tier (Options::kv_shard_fast) does not admit it");
     if (shard_requested || kv_shard_auto) {
         if (resident.grouped || opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
             opt.external_exchange || c == nullptr || opt.pf_pipeline != 1)
@@ -509,6 +511,13 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
                 std::string(::strix::levers::raw("STRIX_GLM_LOAD_TEST")) == "1";
     if (opt.world == 2 && comm == nullptr && !load_test && !opt.external_exchange)
         throw std::invalid_argument("world 2 needs a communicator (or Options::external_exchange + set_exchange)");
+    // The BF16 prefill wire exists only inside the sequence-parallel exchange: a process that can never install it
+    // refuses the switch instead of running FP32 under a BF16 receipt (rank_defaults::prefill_seqpar_decline is the
+    // resolver's form of the same rule; a single prefill path without the pipeline declines per install, logged).
+    if (prefill_wire_bf16() && !load_test && (!(pf_seqpar || pf_seqpar_auto_eligible) || opt.max_rows < 2))
+        throw std::invalid_argument(std::string("STRIX_GLM_PF_WIRE_BF16=1 needs the TP2 sequence-parallel prefill exchange (") +
+            (opt.max_rows < 2 ? "max_rows < 2" : opt.world != 2 ? "requires TP2" : opt.external_exchange ? "external exchange" :
+             kv_shard || kv_shard_auto ? "kv-shard policy" : c == nullptr ? "no TP2 communicator" : "STRIX_GLM_PF_SEQPAR=0") + ")");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
     if (const char* env = ::strix::levers::raw("STRIX_GLM_IDENTITY")) {
         const std::string mode(env);
@@ -1411,7 +1420,9 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && !load_test) {
         // All policies participate, so mismatched auto/explicit peers fail
         // before only one rank can enter the memory-plan vote.
-        const std::array<std::uint32_t, 5> policy{kv_shard_auto ? 2U : kv_shard ? 1U : 0U,
+        // `auto` carries the tier's shard admission (3 = replicated layouts only): an auto pair whose ranks disagree on
+        // it would walk different capacity candidate lists and wait on a vote the peer never sends.
+        const std::array<std::uint32_t, 5> policy{pf::kv_shard_policy_word(kv_shard_auto, kv_shard != nullptr, opt.kv_shard_fast),
             static_cast<std::uint32_t>(pf_policy.scratch), static_cast<std::uint32_t>(pf_policy.query_window + 1),
             pf_seqpar ? 4U | (opt.pf_pipeline << 3U) | (pf_streams == 1 ? 1U << 5U : 0U) : 0U,
             model_fast_i4 ? 0x46493400U ^ i4_policy.tag(static_cast<unsigned>(i4_scale_rule))
@@ -1423,7 +1434,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         if (peer_policy != policy)
             throw std::runtime_error(peer_policy[4] != policy[4]
                                          ? "glm: rank routed-weight or prefill IU4 policy mismatch"
-                                         : "glm: rank policy mismatch (KV_SHARD/PF_SCRATCH/PF_ATTN_QWIN/PF_SEQPAR)");
+                                         : "glm: rank policy mismatch (KV_SHARD and its tier/PF_SCRATCH/PF_ATTN_QWIN/PF_SEQPAR)");
         if (model_fast_i4) std::printf("rank %u model format agreed: fast_i4 on both ranks\n", opt.rank);
     }
     // STRIX_GLM_SMOKE_HEAD=1 (test only): the head on a truncated stack, allowed only for a synthetic model
@@ -1516,7 +1527,9 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         unsigned phase = capacity_skip;
         pf::CapacityLayout selected;
         const bool initial_sharded = kv_shard != nullptr;
-        const bool admitted = pf::select_capacity_layout(pf_policy, initial_sharded, kv_shard_auto,
+        // `auto` reaches the sharded (FAST) pass only when the tier admits it; otherwise it chooses among the
+        // replicated layouts and refuses cleanly when none fits.
+        const bool admitted = pf::select_capacity_layout(pf_policy, initial_sharded, kv_shard_auto && opt.kv_shard_fast,
             [&](pf::CapacityLayout layout) {
                 last_votes = {};
                 std::exception_ptr install_error;
@@ -1718,8 +1731,9 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
     if (pf_seqpar_auto_eligible) {
         pf_seqpar = p.supports_pipeline() && opt.max_rows >= 2;
         if (!pf_seqpar)
-            std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
-                         !p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2");
+            std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path%s\n",
+                         !p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2",
+                         prefill_wire_bf16() ? " (prefill wire fp32 on this path)" : "");
     }
     const auto need = prefill_install_bytes(p.needs_prepared_shared());
     if (need != 0) {
@@ -1744,7 +1758,8 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
         Lib::admit(xfer::SeqparExchange::workspace_bytes(opt.max_rows), p.admission_margin(), "prefill seqpar channel");
         xch->complete(stream);
         hip_ok(hipStreamSynchronize(stream), "seqpar install");
-        seqpar_xch = std::make_unique<xfer::SeqparExchange>(comm->transport(), opt.rank, opt.max_rows, stream, pf_streams);
+        seqpar_xch = std::make_unique<xfer::SeqparExchange>(comm->transport(), opt.rank, opt.max_rows, stream, pf_streams,
+                                                            opt.prefill_wire_qualification);
         std::fprintf(stderr, "glm prefill seqpar: on even chunks=owner-mhc-norm odd/singleton=legacy pipeline=%u\n",
                      opt.pf_pipeline);
     }

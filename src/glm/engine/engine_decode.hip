@@ -427,7 +427,7 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                     moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
                 });
             } else {
-                if (boundary_fused && xb_publish_on() && moe->publishes()) {
+                if (boundary_fused && xb_publish_on() && moe->publishes(w.moew)) {  // per layer: a rot-lut325 layer does not publish
                     // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).
                     if (split_on && moe->publishes_split(w.moew)) {  // head + tail parts, down_kernel on the group halves
                         const auto split_slot = xch->producer_slot_split(R, kSplitHead, stream);
@@ -516,7 +516,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
     if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
     const auto R = static_cast<unsigned>(rows.size());
-    pair::check_tp_step(stage, resident, R, kHc * kHidden, seam.size());
+    pair::check_tp_step(stage, resident, R, kSeamFloatsPerRow, seam.size());  // == partition seam_bytes_per_row / 4
     if (stage) {
         if (units.paused || layer_dump || null_layer >= 0)
             throw std::invalid_argument("grouped step needs reference TP, plain decode and an idle engine");

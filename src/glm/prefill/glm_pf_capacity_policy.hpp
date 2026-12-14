@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -58,6 +59,13 @@ inline std::vector<CapacityLayout> capacity_candidates(CapacityPolicy policy, bo
     if (policy.query_window < 0)
         candidates.push_back({policy.scratch != ScratchPolicy::full, 2048, sharded});
     return candidates;
+}
+
+// The KV-shard word of the two-rank startup policy vote: 0 replicated, 1 explicit sharding, 2 `auto` with the sharded
+// (FAST) pass admitted by the tier, 3 `auto` limited to the replicated layouts. select_capacity_layout walks a longer
+// candidate list for 2 than for 3, so ranks that differ there must fail the vote instead of waiting on each other.
+[[nodiscard]] constexpr std::uint32_t kv_shard_policy_word(bool shard_auto, bool shard_explicit, bool tier_admits_shard) noexcept {
+    return shard_auto ? (tier_admits_shard ? 2U : 3U) : shard_explicit ? 1U : 0U;
 }
 
 // Both ranks must admit the SAME candidate. In particular, independent rank-local

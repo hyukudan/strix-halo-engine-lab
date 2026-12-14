@@ -2680,13 +2680,17 @@ unsigned kda_scan_version() {
 }
 }  // namespace
 void set_kda_scan_version(unsigned v) { g_kda_scan_v = v; }
+unsigned kda_scan_active_version() { return g_kda_scan_v ? g_kda_scan_v : kda_scan_version(); }
 
 void kda_prefill(const KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
                  float* conv_state, float* scratch, float* beta, float* o, float* y, unsigned* flag, unsigned C,
                  hipStream_t s) {
     if (C == 0) return;
     const unsigned channels = 3 * k.heads * kKdaDim;
-    const unsigned sv = g_kda_scan_v ? g_kda_scan_v : kda_scan_version();
+    const unsigned sv = kda_scan_active_version();
+    // A path sized for the fused scan owns no prep scratch: refuse the unfused versions before any launch.
+    if (sv != 6 && (scratch == nullptr || beta == nullptr))
+        throw std::logic_error("glm pf kda: scan v" + std::to_string(sv) + " needs the prep scratch and beta, none was passed");
     kda_mark(0, s);
     if (sv == 6) {  // prep fused into the scan (scratch / beta unused); the conv state is committed after the scan read it
         kda_mark(1, s);

@@ -14,8 +14,9 @@ namespace strix::glm::engine {
 //            (strix/hip_rot_lut325_launcher.hpp, core::rot_lut325::kIntegerIdentity)
 //   shared   the layer's shared expert on its EXL3 image through the engine's LinearRunner and dev::swiglu
 //   combine  dev::moe_combine (R16: the row's eight experts in ascending id by FMA, then + shared)
-// Every row's bits depend on that row only. The seam does not publish (publishes() is false while it wraps): the
-// engine's exchange carries the partial.
+// Every row's bits depend on that row only. A replaced layer does not publish (publishes(w) / publishes_split(w) are
+// false for it): the engine's exchange carries its partial. Every other layer delegates both queries and forward() to
+// the wrapped seam, so intact EXL3 layers keep direct publication and the split-producer overlap.
 std::shared_ptr<MoePath> rot_lut325_moe(std::shared_ptr<MoePath> incumbent);
 
 }  // namespace strix::glm::engine

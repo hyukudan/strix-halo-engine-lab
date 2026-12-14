@@ -147,8 +147,11 @@ GLM-5.3 is the first family with a routed launch site
   R16 combine. The shared expert stays on its EXL3 arithmetic.
 - Prefill rows of a replaced layer take the same seam in blocks of
   8 rows. The planned prefill MoE of the other layers is unchanged.
-- The seam does not publish the partial from a kernel, so the pair
-  exchange carries it for every layer of such a run.
+- A replaced layer does not publish its partial from a kernel, so the
+  pair exchange carries it for that layer. The publication query is per
+  layer: every layer that keeps its EXL3 routed slices keeps the direct
+  publication and split-frame overlap of the incumbent seam, with the
+  same kernels as a run without the overlay.
 - Both ranks must replace the same layers from the same pack. The
   rank policy handshake refuses a mismatch.
 - The fast_i4 model format, the 4-bit integer prefill and the

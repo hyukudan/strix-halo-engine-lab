@@ -330,8 +330,16 @@ struct Effective {
     // receipt source of the effective value: default, profile, explicit, baseline or route-declined.
     bool wire_bf16_on = false, wire_bf16_profile = false;
     std::string wire_bf16_source = "default";
+    // Qualification of the effective wire, derived from the pair table (glm_pair_profile_table.hpp kFastGatePfWireBf16
+    // and its startup row): "none" with FP32 messages, "fast-gate-v2-pass" on the measured pair (two ranks of the
+    // row's device), "unmeasured-device" for an explicit 1 elsewhere. Receipts and the engine's wire line print it.
+    std::string wire_bf16_qualification = "none";
     std::uint32_t world = 2;
     bool kv_shard = false, kv_shard_auto = false;
+    // The sharded KV layout is a FAST identity (kvshard::numerical_identity: the rank merge changes the reduction
+    // order). kv_shard_fast: the request's tier admits it (--profile fast or turbo, baseline off). Under EXACT and
+    // QUALITY an explicit 1 is refused and `auto` only chooses among the replicated (contract-preserving) layouts.
+    bool kv_shard_fast = false;
     Value identity, prefill_requested, mtp, mtp_spec, spec, decode_xch, max_rows;
     Value prefill_units;  // STRIX_GLM_SERVE_PREFILL_UNITS (serving-only)
     // Split-producer chunk frames of the decode exchanges (xport/split_frame.hpp; STRIX_XPORT_SPLIT_ROWS = 0 | 1 | unset).
@@ -631,6 +639,29 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
         product->find("attn_wmma")->value == "1";
 }
 
+// The one eligibility rule of the TP2 sequence-parallel prefill exchange (Engine::Impl seqpar_eligible + install_prefill
+// -> xfer::SeqparExchange): nullptr when the route can install it, else the reason it cannot. The BF16 prefill wire
+// rides on that exchange only, so its resolver (explicit refusal, tier decline) and the pf-seqpar receipt use this
+// predicate, and the engine refuses STRIX_GLM_PF_WIRE_BF16=1 when it does not install the exchange.
+[[nodiscard]] inline const char* prefill_seqpar_decline(std::uint32_t world, std::string_view xch, bool kv_shard_any,
+                                                        std::string_view prefill, unsigned max_rows,
+                                                        std::string_view seqpar) noexcept {
+    if (seqpar == "0") return "disabled (STRIX_GLM_PF_SEQPAR=0)";
+    if (world != 2) return "requires TP2";
+    if (xch != "comm") return "external exchange";
+    if (kv_shard_any) return "kv-shard policy";
+    if (prefill != "gemv") return "prefill path does not support pipeline";
+    if (max_rows < 2) return "max_rows < 2";
+    return nullptr;
+}
+
+// Numerical tier rule of the sharded KV layout (a FAST identity): only a lossy tier of a non-baseline run admits it.
+// EXACT (no tier word or --profile exact), QUALITY (its arithmetic base is EXACT) and --baseline do not.
+[[nodiscard]] inline bool kv_shard_tier_admits(const Effective& e) noexcept {
+    if (e.baseline || !e.product) return false;
+    return e.product->profile == strix::profile::Name::fast || e.product->profile == strix::profile::Name::turbo;
+}
+
 inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& facts = {}, const PrefillWork& work = {}) {
     Effective e;
     e.baseline = baseline_requested(r, env);
@@ -776,6 +807,10 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     e.kv_shard = shard_policy == "1";
     e.kv_shard_auto = shard_policy == "auto";
+    e.kv_shard_fast = kv_shard_tier_admits(e);
+    if (e.kv_shard && !e.kv_shard_fast)
+        throw std::invalid_argument(std::string("STRIX_GLM_KV_SHARD=1 selects the FAST identity ") + kvshard::numerical_identity +
+                                    ": requires --profile fast or turbo and baseline off (auto keeps the replicated layouts)");
     if (e.kv_shard || e.kv_shard_auto) {
         if (e.mtp.value != "0" || e.spec.value != "0" || e.prefill == "ref" || r.xch == "xfer")
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft requires --mtp 0 --mtp-spec 0 --spec 0, chunked prefill and internal transport");
@@ -795,8 +830,11 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     // ladder (resolve_product names the backend and the pair device). Its route is the unsharded TP2 sequence-parallel
     // gemv prefill: elsewhere the tier default declines to the FP32 messages, and an explicit 1 is refused. EXACT, 0
     // and --baseline keep FP32.
-    const bool wire_route = !e.baseline && r.world == 2 && !e.kv_shard && e.prefill == "gemv" &&
-        !env_is(env, "STRIX_GLM_PF_SEQPAR", "0");
+    const char* seqpar_decline = prefill_seqpar_decline(r.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), e.env.at("STRIX_GLM_PF_SEQPAR").value);
+    const bool wire_route = !e.baseline && seqpar_decline == nullptr;
+    const std::string wire_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
+    const char* wire_qualification = r.world == 2 && wire_device == kWireStartupDevice ? "fast-gate-v2-pass" : "unmeasured-device";
     if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
         const std::string_view value(raw);
         if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16 must be 0 or 1");
@@ -804,10 +842,12 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (value == "1") {
             if (!wire_route)
                 throw std::invalid_argument(
-                    "STRIX_GLM_PF_WIRE_BF16=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off");
+                    std::string("STRIX_GLM_PF_WIRE_BF16=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off (") +
+                    (e.baseline ? "baseline" : seqpar_decline) + ")");
             if (!e.product || (e.product->profile != strix::profile::Name::fast && e.product->profile != strix::profile::Name::turbo))
                 throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16=1 changes bits: requires --profile fast or turbo");
             e.wire_bf16_on = true;
+            e.wire_bf16_qualification = wire_qualification;
         }
     } else if (e.baseline) {
         e.wire_bf16_source = "baseline";
@@ -816,9 +856,10 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
             using strix::profile::Status;
             if (entry.lever->name != "pf_wire_bf16") continue;
             const bool selected = strix::profile::applied(entry.status) && entry.value == "1";
-            if (selected && wire_route && !e.kv_shard_auto) {
+            if (selected && wire_route) {
                 e.wire_bf16_on = e.wire_bf16_profile = true;
                 e.wire_bf16_source = "profile";
+                e.wire_bf16_qualification = wire_qualification;
                 continue;
             }
             // Off this route the tier's cell declines to the builtin with the route as its reason (a recorded decline),
@@ -828,7 +869,8 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
             entry.value = std::string(entry.lever->builtin);
             entry.status = Status::builtin;
             entry.target.clear();
-            entry.reason = "route: the BF16 wire needs the unsharded TP2 sequence-parallel gemv prefill";
+            entry.reason = std::string("route: the BF16 wire needs the unsharded TP2 sequence-parallel gemv prefill (") +
+                           (seqpar_decline != nullptr ? seqpar_decline : "unmeasured on this route") + ")";
             entry.ladder.clear();
             entry.ladder_lowered = false;
             e.wire_bf16_source = "route-declined";
@@ -948,10 +990,15 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
                                                          : "exl3 (default)") + "\n";
         s += "effective " + lowprec::iu4::describe(kIu4StoredI4) + (i4 ? " (selected)" : " (not selected)") + "\n";
     }
-    if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
+    if (e.kv_shard_auto)
+        s += std::string("effective kv-shard-policy=auto (") +
+             (e.kv_shard_fast ? "pending calibrated load + unified prefill admission and rank vote"
+                              : "replicated layouts only: the sharded layout is FAST and this tier is not; refused when none fits") +
+             ")\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
-    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32)" : "fp32", e.wire_bf16_source});
+    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification " +
+                                               e.wire_bf16_qualification + ")" : "fp32", e.wire_bf16_source});
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
     if (e.prefill_hc_bank)
         line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});
@@ -966,9 +1013,9 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += "effective mtp-bootstrap=" + std::string(e.mtp_spec.value == "1" ? (e.prefill == "gemv" ? "chunked" : "ref") : "plain") + "\n";
     s += "effective prefill=" + e.prefill + " (requested " + e.prefill_requested.value + ", " + e.prefill_requested.source + ")\n";
     const auto& seqpar = e.env.at("STRIX_GLM_PF_SEQPAR").value;
-    const std::string seqpar_reason = e.world != 2 ? "requires TP2" : e.xch != "comm" ? "external exchange" :
-        e.kv_shard || e.kv_shard_auto ? "kv-shard policy" : e.prefill != "gemv" ? "prefill path does not support pipeline" :
-        std::stoul(e.max_rows.value) < 2 ? "max_rows < 2" : "eligible; channel admission and rank vote pending";
+    const char* seqpar_decline = prefill_seqpar_decline(e.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), "auto");
+    const std::string seqpar_reason = seqpar_decline != nullptr ? seqpar_decline : "eligible; channel admission and rank vote pending";
     s += "effective pf-seqpar=" + std::string(seqpar == "0" ? "off" : seqpar == "1" ? "on" :
         seqpar_reason == "eligible; channel admission and rank vote pending" ? "on" : "declined") +
         " (requested " + seqpar + "; " + (seqpar == "0" ? "disabled" : seqpar_reason) + ")\n";

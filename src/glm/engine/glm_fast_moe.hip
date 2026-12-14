@@ -35,7 +35,7 @@ public:
         (void)hipFree(ws_.base);
         for (auto& [k, p] : experts_) (void)hipFree(p);
     }
-    bool publishes() const override { return true; }
+    bool publishes(const MoeLayerWeights&) const override { return true; }
     // Split-producer chunk frames: the default down_kernel only (not the pipe path, not stored INT4, not the R1 core path).
     bool publishes_split(const MoeLayerWeights& w) const override { return !w.i4.on() && !M::pipe_enabled(); }
     void forward(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts,
