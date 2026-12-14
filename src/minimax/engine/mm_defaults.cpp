@@ -750,9 +750,20 @@ std::uint16_t transport_capabilities(const std::string& transport, const Lookup&
     return bits;
 }
 
+namespace {
+bool pfx_baseline(const Lookup& env) {
+    return baseline(env) || envcfg::parse_flag(env("STRIX_BASELINE"), false, EnvFlagMatch::exact);
+}
+} // namespace
+
+bool rank_pfx_default(std::string_view transport, const Lookup& inspection) {
+    const Lookup env = inspection ? inspection : process_env;
+    return transport.starts_with("usb4") && !pfx_baseline(env);
+}
+
 bool serve_pfx_default(const Cli& cli, const Lookup& inspection) {
     const Lookup env = inspection ? inspection : process_env;
-    if (baseline(env) || envcfg::parse_flag(env("STRIX_BASELINE"), false, EnvFlagMatch::exact)) return false;
+    if (pfx_baseline(env)) return false;
     // The single-slot USB4 HTTP schedule interleaves FP32 partials through the communicator.
     // Explicit packed wires still need the module. Keep the multi-slot USB4 default.
     const bool usb = std::string_view(cli.transport).starts_with("usb4");
