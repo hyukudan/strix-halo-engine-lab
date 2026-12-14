@@ -260,9 +260,14 @@ struct PreparedBf16StepEpiloguePolicy : Policy {
         return small_row_key_splits(args.first_position, args.rows, args.window);
     }
     __host__ __device__ static unsigned* merge_tickets(const Args& args) { return args.tickets; }
-    __device__ static void output_epilogue(const Args& args, unsigned row, unsigned head, unsigned channel,
-                                           float value) {
+    static constexpr bool kPointwiseOutputEpilogue = true;
+    __device__ __forceinline__ static void output_epilogue(const Args& args, unsigned row, unsigned head,
+                                                           unsigned channel, float value) {
         const auto at = static_cast<std::size_t>(Policy::out(args, row, head) - args.output) + channel;
+        args.gated[at] = core::row_transforms::Bf16SigmoidProduct::of(value, args.gate_logits[at]);
+    }
+    __device__ __forceinline__ static void output_epilogue_at(const Args& args, const float* out_ptr, float value) {
+        const auto at = static_cast<std::size_t>(out_ptr - args.output);
         args.gated[at] = core::row_transforms::Bf16SigmoidProduct::of(value, args.gate_logits[at]);
     }
 };

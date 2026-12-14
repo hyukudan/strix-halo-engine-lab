@@ -52,6 +52,35 @@ typedef float SVec16 __attribute__((ext_vector_type(16)));
 using ConstV16 = const __attribute__((address_space(4))) SVec16;
 
 __device__ __forceinline__ float widen_bf16(std::uint16_t b) { return __builtin_bit_cast(float, static_cast<std::uint32_t>(b) << 16U); }
+// Halving tree over 256 lanes: cross-wave levels 128, 64, 32 via LDS and intra-wave levels 16..1 via __shfl_down in
+// wave 0, broadcast through `root` (distinct from `s` so `s` is reusable immediately after the broadcast barrier).
+// Preserves the exact pairing order of the 8-level LDS halving tree: combine(left = lane l, right = lane l + h).
+template <class Combine>
+__device__ __forceinline__ float lane_tree_256(float* s, float* root, float part, Combine combine) {
+    const unsigned l = threadIdx.x;
+    s[l] = part;
+    __syncthreads();
+    if (l < 128U) {
+        part = combine(part, s[l + 128U]);
+        s[l] = part;
+    }
+    __syncthreads();
+    if (l < 64U) {
+        part = combine(part, s[l + 64U]);
+        s[l] = part;
+    }
+    __syncthreads();
+    if (l < 32U) {
+        part = combine(part, s[l + 32U]);
+#pragma unroll
+        for (unsigned h = 16U; h > 0U; h >>= 1U) {
+            part = combine(part, __shfl_down(part, h, 32));
+        }
+        if (l == 0U) *root = part;
+    }
+    __syncthreads();
+    return *root;
+}
 // Halving tree over L lanes in LDS: s[l] = s[l] + s[l + h], h = L/2 .. 1; every lane returns the root.
 template <unsigned L> __device__ __forceinline__ float lane_tree(float* s, float part) {
     const unsigned l = threadIdx.x;
@@ -72,34 +101,46 @@ template <class S, bool kLane>
 __global__ __launch_bounds__(256) void softmax_kernel(const std::uint32_t* n_all, unsigned heads, float* e_all) {
     static_assert(kSpecOk<S>, "selected_exact: kLat a multiple of 128, kListCap <= 2304");
     __shared__ float s[256];
+    __shared__ float root_m;
+    __shared__ float root_sum;
     const unsigned h = blockIdx.x, r = blockIdx.y, l = threadIdx.x, n = n_all[r];
     float* e = e_all + (static_cast<std::size_t>(r) * heads + h) * kEStride<S>;
+    // Keep per-lane scores / exponentials in registers across max and sum (kRounds <= 9 from kSpecOk):
+    // eliminates the intermediate global exp write and reload while preserving exact IEEE-754 order.
+    float q[kRounds<S>];
     float mx = -__builtin_huge_valf();
-    for (unsigned t = l; t < n; t += 256) mx = e[t] > mx ? e[t] : mx;
-    s[l] = mx;
-    __syncthreads();
-    for (unsigned hh = 128; hh > 0; hh >>= 1U) {
-        if (l < hh) s[l] = s[l + hh] > s[l] ? s[l + hh] : s[l];
-        __syncthreads();
-    }
-    const float m = s[0];
-    __syncthreads();
-    float a = 0.0F;
-    for (unsigned t = l; t < n; t += 256) {
-        e[t] = S::exp(e[t] - m);
-        a = a + e[t];
-    }
-    const float sum = lane_tree<256>(s, a);
-    if constexpr (!kLane) {
-        for (unsigned t = l; t < n; t += 256) e[t] = e[t] / sum;
-    } else {
-        float q[kRounds<S>];
 #pragma unroll
-        for (unsigned i = 0; i < kRounds<S>; ++i) q[i] = l + 256 * i < n ? e[l + 256 * i] / sum : 0.0F;
-        __syncthreads();  // every thread's reads of e are done
+    for (unsigned i = 0; i < kRounds<S>; ++i) {
+        const unsigned t = l + 256U * i;
+        if (t < n) {
+            const float v = e[t];
+            q[i] = v;
+            mx = v > mx ? v : mx;
+        }
+    }
+    const float m = lane_tree_256(s, &root_m, mx, [](float left, float right) { return right > left ? right : left; });
+    float a = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < kRounds<S>; ++i) {
+        if (l + 256U * i < n) {
+            const float w = S::exp(q[i] - m);
+            q[i] = w;
+            a = a + w;
+        }
+    }
+    const float sum = lane_tree_256(s, &root_sum, a, [](float left, float right) { return left + right; });
+    if constexpr (!kLane) {
+#pragma unroll
+        for (unsigned i = 0; i < kRounds<S>; ++i) {
+            const unsigned t = l + 256U * i;
+            if (t < n) e[t] = q[i] / sum;
+        }
+    } else {
+        // Every lane finished reading e before the first barrier of lane_tree_256, so the in-place
+        // lane-major permutation requires no additional barrier.
         float* lane = e + kRounds<S> * bitrev8(l);
 #pragma unroll
-        for (unsigned i = 0; i < kRounds<S>; ++i) lane[i] = q[i];
+        for (unsigned i = 0; i < kRounds<S>; ++i) lane[i] = l + 256U * i < n ? q[i] / sum : 0.0F;
     }
 }
 
