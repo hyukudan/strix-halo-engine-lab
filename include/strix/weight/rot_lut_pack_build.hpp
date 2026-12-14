@@ -30,8 +30,8 @@
 // feedback, refit and cd_sweeps. Its factor is make_pair_factor (the H64 basis of the pair formats, not the H256 one
 // of make_factor); cone_moments is the same statement for both. calibration_identity covers a pair entry through
 // recipe.bits and the pair coder's generation word. The overload that takes a cuda_pack::PairCalibDevice codes on that
-// device (strix/weight/rot_lut_pack_cuda.hpp) with the same bytes and the same CodedMatrix numbers; so do the plain
-// CUDA and HIP coders, whose error sums pair_coded_matrix_of_sums (pair_coded_matrix_of_result)
+// device (strix/weight/rot_lut_pack_cuda.hpp) with the same bytes, the same CodedMatrix numbers and the same
+// exceptions; so do the plain CUDA and HIP coders, whose error sums pair_coded_matrix_of_sums (pair_coded_matrix_of_result)
 // takes instead of decoding the image again.
 // Home: shared (host packing).
 #include "core/iu4r.hpp"
@@ -394,6 +394,8 @@ inline CodedMatrix code_pair_matrix(cuda_pack::PairCalibDevice& device, std::spa
     namespace pair = core::rot_lut_pair;
     if (!factor) throw std::invalid_argument(std::string(P::kName) + " pack: no factor");
     const auto shape = detail::calibrated_pair_shape<P>(w, rows, columns, *factor);
+    for (const float v : w)  // the host overload's first refusal, before any device work
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
     cuda_pack::PairCalibRows coded;
     device.code_rows(P::kDevice, w, rows, factor, recipe.options.feedback, recipe.options.refit, recipe.options.cd_sweeps, coded,
                      recipe.threads);

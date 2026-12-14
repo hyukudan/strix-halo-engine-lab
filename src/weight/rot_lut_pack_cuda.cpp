@@ -3,7 +3,6 @@
 #include "strix/weight/host_rot_lut_pair_calib.hpp"
 #include "weight/rot_lut_pack_cuda_device.hpp"
 
-#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -28,9 +27,9 @@ void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t co
                       const PairCoderOptions& options, PairCoderResult& out, unsigned bits) {
     const std::string name = device_pack::pair_format_name(bits);
     const auto shape = device_pack::pair_matrix_shape(w, rows, columns, bits, "CUDA coder");
-    for (const float v : w)
-        if (!std::isfinite(v)) throw std::invalid_argument(name + ": nonfinite input or rotation");
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
+    // A non-finite weight is the non-finite rotation of its group on the device, so the first failing group in
+    // [row, group] order decides between it and an overflow, as on the CPU.
     out = PairCoderResult{};
     out.payload.assign(shape.bytes, 0U);
     std::vector<double> row_error(rows), row_energy(rows);
@@ -126,6 +125,8 @@ void PairCalibDevice::code_rows(PairDeviceFormat format, std::span<const float> 
     const int status = device::calib_code(impl_->session, static_cast<device::PairFormat>(format), request, result, detail);
     out.slabs = result.slabs;
     out.peak_device_bytes = result.peak_device_bytes;
+    // pair_calib::code_rows refuses a non-finite rotated weight anywhere in the matrix before it codes a group, then
+    // the format's plain search throws its overflow (the run reports them in that order over all slabs).
     switch (status) {
     case device::kOk: break;
     case device::kNonFinite: throw std::invalid_argument("rot-lut pair calib: non-finite weight");

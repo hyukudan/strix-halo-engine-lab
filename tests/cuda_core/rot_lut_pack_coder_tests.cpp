@@ -1,12 +1,13 @@
 // The CUDA coders of the H64 pair formats, rot-lut325 and rot-lut275 (strix/weight/rot_lut_pack_cuda.hpp), against the
 // CPU coders of each (rot_lut_pack_build.hpp):
 //   plain        byte-identical payloads, the same relative weight error from the device's own error sums (bit for
-//                bit), the same exception types, the same bytes for every streamed slab size;
+//                bit), the same exceptions (type and text) for the same first failing group in [row, group] order, the
+//                same bytes for every streamed slab size;
 //   calibrated   code_pair_matrix<P>(device, ...) against code_pair_matrix<P>(..., factor, recipe) for P =
 //                PairFormat325 and PairFormat275: byte-identical payloads and every CodedMatrix number equal bit for
 //                bit, over the option combinations (feedback, refit, sweeps), several widths and lane layouts, multi-slab
 //                runs, a resident factor reused and replaced, zero rows, inputs that never fired, and the same
-//                exception types.
+//                exceptions in the host's order of refusals.
 // Exit 77 (skip) without a CUDA build or device.
 //
 //   strix-cuda-rot-lut-pack-coder-tests [--device N] [--bench [ROWSxCOLUMNS]...] [--bench-calib [ROWSxCOLUMNS]...]
@@ -152,6 +153,34 @@ void check_errors() {
     std::vector<float> huge(32U * 64U, 3.0e38F);
     check_throws<std::invalid_argument>("cpu rotation overflow", [&] { (void)cpu_code(huge, 32, 64); }, nonfinite);
     check_throws<std::invalid_argument>("gpu rotation overflow", [&] { (void)gpu_code(huge, 32, 64); }, nonfinite);
+    // A non-finite weight.
+    std::vector<float> nan(32U * 64U, 0.5F);
+    nan[700] = std::numeric_limits<float>::quiet_NaN();
+    check_throws<std::invalid_argument>("cpu nan weight", [&] { (void)cpu_code(nan, 32, 64); }, nonfinite);
+    check_throws<std::invalid_argument>("gpu nan weight", [&] { (void)gpu_code(nan, 32, 64); }, nonfinite);
+    // Both failures in one matrix: the first failing group in [row, group] order decides, on both coders and for any
+    // slab size (chunk 1: one tile row per slab, so the later failure sits in a later slab; otherwise the same slab).
+    // The non-finite group holds an infinite source weight, a non-finite rotation the other.
+    for (const bool overflow_first : {true, false})
+        for (const bool infinite_weight : {true, false}) {
+            std::vector<float> both(64U * 64U, 0.01F);
+            const std::size_t early = 5U * 64U, late = 50U * 64U, bad = overflow_first ? late : early;
+            std::fill_n(both.begin() + static_cast<std::ptrdiff_t>(overflow_first ? early : late), 64, 1.0e7F);
+            if (infinite_weight) both[bad + 3U] = std::numeric_limits<float>::infinity();
+            else std::fill_n(both.begin() + static_cast<std::ptrdiff_t>(bad), 64, 3.0e38F);
+            const std::string tag = std::string(overflow_first ? "overflow before nonfinite" : "nonfinite before overflow") +
+                                    (infinite_weight ? ", inf weight" : ", inf rotation");
+            for (const std::size_t chunk : {std::size_t{1}, std::size_t{256} << 20U}) {
+                const std::string name = "first failure (" + tag + ", chunk=" + std::to_string(chunk) + ")";
+                if (overflow_first) {
+                    check_throws<std::overflow_error>("cpu " + name, [&] { (void)cpu_code(both, 64, 64); }, overflow);
+                    check_throws<std::overflow_error>("gpu " + name, [&] { (void)gpu_code(both, 64, 64, chunk); }, overflow);
+                } else {
+                    check_throws<std::invalid_argument>("cpu " + name, [&] { (void)cpu_code(both, 64, 64); }, nonfinite);
+                    check_throws<std::invalid_argument>("gpu " + name, [&] { (void)gpu_code(both, 64, 64, chunk); }, nonfinite);
+                }
+            }
+        }
     std::vector<float> odd(32U * 96U, 1.0F);
     check_throws<std::invalid_argument>("gpu bad shape", [&] { (void)gpu_code(odd, 32, 96); });
     rl::cuda_pack::PairCoderOptions options;
@@ -434,6 +463,33 @@ void check_calibrated_cases() {
         check_throws<std::invalid_argument>(name + " gpu calib factor width", [&] {
             (void)rl::build::code_pair_matrix<P>(device, wide, 32, 128, factor, recipe);
         });
+        // A non-finite source weight: the host overload's first refusal.
+        std::vector<float> nan(32U * columns, 0.5F);
+        nan[700] = std::numeric_limits<float>::quiet_NaN();
+        check_throws<std::invalid_argument>(name + " cpu calib nan weight", [&] {
+            (void)rl::build::code_pair_matrix<P>(nan, 32, columns, *factor, recipe);
+        }, name + " pack: non-finite source weight");
+        check_throws<std::invalid_argument>(name + " gpu calib nan weight", [&] {
+            (void)rl::build::code_pair_matrix<P>(device, nan, 32, columns, factor, recipe);
+        }, name + " pack: non-finite source weight");
+        // An overflowing group in an early row and a non-finite rotation in a later one: the host refuses every
+        // non-finite rotation before it codes a group, also when the device runs them in different slabs.
+        std::vector<float> mixed(64U * columns, 0.01F);
+        std::fill_n(mixed.begin() + 2 * static_cast<std::ptrdiff_t>(columns), columns, 1.0e7F);
+        std::fill_n(mixed.begin() + 60 * static_cast<std::ptrdiff_t>(columns), columns, 3.0e38F);
+        rl::cuda_pack::PairCalibOptions one = {};
+        one.device = g_device;
+        one.max_slab_bytes = 1U;  // one row per slab
+        rl::cuda_pack::PairCalibDevice single(one);
+        check_throws<std::invalid_argument>(name + " cpu calib overflow then nonfinite rotation", [&] {
+            (void)rl::build::code_pair_matrix<P>(mixed, 64, columns, *factor, recipe);
+        }, "rot-lut pair calib: non-finite weight");
+        check_throws<std::invalid_argument>(name + " gpu calib overflow then nonfinite rotation (1-row slabs)", [&] {
+            (void)rl::build::code_pair_matrix<P>(single, mixed, 64, columns, factor, recipe);
+        }, "rot-lut pair calib: non-finite weight");
+        check_throws<std::invalid_argument>(name + " gpu calib overflow then nonfinite rotation (one slab)", [&] {
+            (void)rl::build::code_pair_matrix<P>(device, mixed, 64, columns, factor, recipe);
+        }, "rot-lut pair calib: non-finite weight");
         // After a refusal the session still codes.
         check_calibrated<P>(device, 32, columns, factor, weights(32, columns, 51U), true, true, 3U, "after refusals");
     }

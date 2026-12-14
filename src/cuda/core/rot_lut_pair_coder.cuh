@@ -14,7 +14,9 @@
 //   - the eager feedback t_F -= (r V) U_BF of the host reaches each t[j] in ascending (group, row of U) order, which is
 //     the order of one gemm_ordered launch per group;
 //   - the descent of a group is one warp per row: lane p owns pair p; the 64 code trials of a pair are spread over
-//     the lanes and the warp argmin keeps the least change and, on ties, the lowest code (the host's first).
+//     the lanes and the warp argmin keeps the least change and, on ties, the lowest code (the host's first);
+//   - a failing plain group is reported as the host reports the first one in [row, group] order: the least of
+//     (group index << 2 | status) over the failing groups of every slab (64-bit atomicMin).
 // The calibrated coder advances every row of a slab one group at a time, so the rows share the factor through L2.
 // Home: shared (CUDA kernel bodies of the pair formats' host packers).
 #include "strix/core/rot_lut_pair.hpp"
@@ -37,6 +39,7 @@ using device::kDeviceError, device::kNonFinite, device::kOk, device::kOverflow;
 
 inline constexpr unsigned kGroup = rp::kGroup, kPairs = rp::kPairs, kWarp = 32U, kFull = 0xffffffffU;
 inline constexpr unsigned kNone = 0xffffffffU;
+inline constexpr unsigned long long kNoFailure = ~0ULL;
 
 // One group as its pair codes in group order and its scale bits (rot_lut_pair::Pairs).
 struct Codes {
@@ -306,11 +309,12 @@ __device__ bool descend_warp(unsigned lane, unsigned& code, std::uint16_t& scale
 // ---------------------------------------------------------------------------------------------------------------------
 // Kernels.
 
-// The plain coder: one slab of `slab_rows` rows starting at a multiple of the tile row span, written to the slab's
-// own tiles; the codes of every group also go to codes / scales for group_error.
+// The plain coder: one slab of `slab_rows` rows starting at row `first_row`, a multiple of the tile row span, written to
+// the slab's own tiles; the codes of every group also go to codes / scales for group_error. A failing group lowers
+// *failure to its (matrix group index << 2 | status).
 template <class F>
-__global__ void pack_slab(const float* source, unsigned slab_rows, unsigned rows, unsigned columns, std::uint8_t* tiles,
-                          std::uint8_t* codes, std::uint16_t* scales, int* status) {
+__global__ void pack_slab(const float* source, unsigned slab_rows, unsigned first_row, unsigned rows, unsigned columns,
+                          std::uint8_t* tiles, std::uint8_t* codes, std::uint16_t* scales, unsigned long long* failure) {
     const rp::Shape<F::kTileBytes> shape{rows, columns, 1U};
     const unsigned groups = shape.groups();
     const std::size_t index = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -325,7 +329,12 @@ __global__ void pack_slab(const float* source, unsigned slab_rows, unsigned rows
     fwht64(x);
     Codes group{};
     if (const int s = quantize_rotated<F>(x, group); s != kOk) {
-        atomicMax(status, s);
+        const auto key = ((static_cast<unsigned long long>(first_row + row) * groups + g) << 2U) | static_cast<unsigned>(s);
+        atomicMin(failure, key);
+        // The group sums read the codes of every group: a failed one is zero (the whole result is refused).
+#pragma unroll
+        for (unsigned p = 0U; p < kPairs; ++p) codes[index * kPairs + p] = 0U;
+        scales[index] = 0U;
         return;
     }
 
@@ -734,17 +743,18 @@ int run_plain(const device::PlainRequest& rq, device::PlainResult& out, std::str
                 if (stream) (void)cudaStreamDestroy(stream);
         }
     } streams;
-    Buffer source[2], tiles[2], sums[2], row_sums, status;
+    Buffer source[2], tiles[2], sums[2], row_sums, failure;
     out.chunks = 0;
-    out.peak_device_bytes = buffers * (slab_source_bytes + slab_tile_bytes + slab_sum_bytes) + 2U * rows * sizeof(double) + sizeof(int);
+    out.peak_device_bytes =
+        buffers * (slab_source_bytes + slab_tile_bytes + slab_sum_bytes) + 2U * rows * sizeof(double) + sizeof(unsigned long long);
     for (unsigned i = 0; i < buffers; ++i) {
         if (!ok(cudaStreamCreateWithFlags(&streams.s[i], cudaStreamNonBlocking), "cudaStreamCreate", detail) ||
             !source[i].reserve(slab_source_bytes, detail) || !tiles[i].reserve(slab_tile_bytes, detail) ||
             !sums[i].reserve(slab_sum_bytes, detail))
             return kDeviceError;
     }
-    if (!row_sums.reserve(2U * rows * sizeof(double), detail) || !status.reserve(sizeof(int), detail) ||
-        !ok(cudaMemset(status.p, 0, sizeof(int)), "cudaMemset(status)", detail))
+    if (!row_sums.reserve(2U * rows * sizeof(double), detail) || !failure.reserve(sizeof(unsigned long long), detail) ||
+        !ok(cudaMemset(failure.p, 0xff, sizeof(unsigned long long)), "cudaMemset(failure)", detail))
         return kDeviceError;
     double* row_error = row_sums.as<double>();
     double* row_energy = row_error + rows;
@@ -764,8 +774,9 @@ int run_plain(const device::PlainRequest& rq, device::PlainResult& out, std::str
         auto* group_sums = sums[b].as<double>();
         auto* codes = reinterpret_cast<std::uint8_t*>(group_sums + 2U * threads);
         auto* scales = reinterpret_cast<std::uint16_t*>(codes + threads * kPairs);
-        pack_slab<F><<<blocks(threads, kBlock), kBlock, 0, stream>>>(source[b].as<const float>(), count_rows, rows, rq.columns,
-                                                                    tiles[b].as<std::uint8_t>(), codes, scales, status.as<int>());
+        pack_slab<F><<<blocks(threads, kBlock), kBlock, 0, stream>>>(source[b].as<const float>(), count_rows, first, rows, rq.columns,
+                                                                    tiles[b].as<std::uint8_t>(), codes, scales,
+                                                                    failure.as<unsigned long long>());
         group_error<F><<<blocks(threads, kBlock), kBlock, 0, stream>>>(source[b].as<const float>(), codes, scales, threads, group_sums);
         row_group_sums<<<blocks(count_rows, kBlock), kBlock, 0, stream>>>(sums[b].as<const double>(), count_rows, groups,
                                                                          row_error + first, row_energy + first);
@@ -778,12 +789,14 @@ int run_plain(const device::PlainRequest& rq, device::PlainResult& out, std::str
     }
     for (unsigned i = 0; i < buffers; ++i)
         if (!ok(cudaStreamSynchronize(streams.s[i]), "pack_slab", detail)) return kDeviceError;
-    int code = 0;
-    if (!ok(cudaMemcpy(&code, status.p, sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(status)", detail) ||
-        !ok(cudaMemcpy(out.row_error, row_error, rows * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(row sums)", detail) ||
+    unsigned long long first_failure = kNoFailure;
+    if (!ok(cudaMemcpy(&first_failure, failure.p, sizeof(first_failure), cudaMemcpyDeviceToHost), "cudaMemcpy(failure)", detail))
+        return kDeviceError;
+    if (first_failure != kNoFailure) return static_cast<int>(first_failure & 3U);
+    if (!ok(cudaMemcpy(out.row_error, row_error, rows * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(row sums)", detail) ||
         !ok(cudaMemcpy(out.row_energy, row_energy, rows * sizeof(double), cudaMemcpyDeviceToHost), "cudaMemcpy(row sums)", detail))
         return kDeviceError;
-    return code;
+    return kOk;
 }
 
 }  // namespace strix::weight::rot_lut::cuda_pack::pair_device
@@ -875,6 +888,9 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
     };
     const auto launched = [&](const char* what) { return ok(cudaGetLastError(), what, detail); };
 
+    // pair_calib::code_rows refuses a non-finite rotated weight anywhere before it codes a group: after an overflow in
+    // one slab, the later slabs are only rotated and checked, so a later non-finite weight still decides.
+    int overflow = kOk;
     for (unsigned first = 0; first < n; first += slab) {
         const unsigned ns = std::min(slab, n - first);
         const std::size_t count = std::size_t{ns} * k, gcount = std::size_t{ns} * groups;
@@ -883,6 +899,16 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
                 "cudaMemcpyAsync(rows)", detail))
             return kDeviceError;
         rotate_groups<<<blocks(gcount, kBlock), kBlock, 0, stream>>>(w, gcount, status);
+        if (overflow != kOk) {
+            int rotated_status = kOk;
+            if (!launched("rotate stage") ||
+                !ok(cudaMemcpyAsync(&rotated_status, status, sizeof(int), cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync(status)",
+                    detail) ||
+                !ok(cudaStreamSynchronize(stream), "calibrated coder", detail))
+                return kDeviceError;
+            if (rotated_status != kOk) return rotated_status;
+            continue;
+        }
         plain_codes<F><<<blocks(gcount, kBlock), kBlock, 0, stream>>>(w, gcount, pc, ps, status + 1);
         // |w|^2 and w H' w^T of every row.
         widen<<<blocks(count, kElementBlock), kElementBlock, 0, stream>>>(w, count, a0);
@@ -954,9 +980,9 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
         ++out.slabs;
         // The host's order of refusals: a non-finite weight or rotation before any coding.
         if (codes_status[0] != kOk) return codes_status[0];
-        if (codes_status[1] != kOk) return codes_status[1];
+        if (codes_status[1] != kOk) overflow = codes_status[1];
     }
-    return kOk;
+    return overflow;
 }
 
 }  // namespace strix::weight::rot_lut::cuda_pack::pair_device

@@ -6,7 +6,8 @@
 // Plain coder: a bitwise port of the formats' quantize and pack (the same FP32 H64 rotation, the same FP64 scale search
 // without contraction, the same tie rules); its payload equals the CPU payload byte for byte. It also returns the FP64
 // error sums of the decoded weights (has_error_sums), so the host does not decode the image again
-// (build::pair_coded_matrix_of_sums).
+// (build::pair_coded_matrix_of_sums). A failure is the CPU coder's for the same first failing group in [row, group]
+// order.
 //
 // Calibrated coder (PairCalibDevice): pair_calib::code_rows of strix/weight/host_rot_lut_pair_calib.hpp on the device,
 // with the same codes and the same per-row numbers: every sum that reaches a decision keeps the host's order and
@@ -38,9 +39,9 @@ using device_pack::PairCoderResult;
 [[nodiscard]] bool compiled() noexcept;
 
 // Plain coder on CUDA for one [rows, columns] matrix; `bits` is the width word of the format, 325 or 275 (the pack
-// tools' spelling, strix/weight/rot_lut_pack.hpp). Shape and input errors throw what the CPU coder throws
-// (std::invalid_argument for a bad shape, a non-finite weight or rotation; std::overflow_error for a group whose
-// scale leaves the finite binary16 range); device failures throw std::runtime_error.
+// tools' spelling, strix/weight/rot_lut_pack.hpp). Errors are the CPU coder's, for the same first failing group in
+// [row, group] order: std::invalid_argument for a bad shape or a non-finite weight or rotation, std::overflow_error
+// for a group whose scale leaves the finite binary16 range. Device failures throw std::runtime_error.
 void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns,
                       const PairCoderOptions& options, PairCoderResult& out, unsigned bits = 325U);
 
@@ -74,8 +75,9 @@ public:
     // w: rows x factor->k in the source basis (rotated on the device). The codes and sums of
     // pair_calib::code_rows<P>(rotated rows, factor, {feedback, refit, sweeps}). The factor is kept (and stays on the
     // device) until another one is passed; its block metrics are computed on `threads` host threads, which never
-    // changes them. Throws std::invalid_argument for a non-finite weight or rotation, std::overflow_error for a plain
-    // group scale outside the finite binary16 range, std::runtime_error for a device failure.
+    // changes them. Throws what the host coder throws: std::invalid_argument for a non-finite weight or rotation,
+    // std::overflow_error for a plain group scale outside the finite binary16 range; std::runtime_error for a device
+    // failure.
     void code_rows(PairDeviceFormat format, std::span<const float> w, std::size_t rows, const std::shared_ptr<const calib::Factor>& factor,
                    bool feedback, bool refit, unsigned sweeps, PairCalibRows& out, unsigned threads = 1U);
 
