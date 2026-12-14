@@ -66,6 +66,10 @@ SITE_TIERS = {
     "STRIX_F16_Q8A8_STAGE_A": "exact",
     "STRIX_F16_Q8A8_ROWS4": "exact",
     "STRIX_F16_Q8A8_COLFAST": "exact",
+    # docs/engine/shared-cores.md: the 32-k weight and A stages of the staged forms (30,720 bytes of LDS; value 2 issues
+    # the next stage's loads after the WMMAs) and the per-launch grid rule; the same loads, decodes and chains. Default off.
+    "STRIX_F16_Q8A8_STAGE32": "exact",
+    "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
     # docs/engine/prefill/routed-moe-organizations.md: the pinned core2 down values run the same body without the
     # occupancy pin (one include, same bits; register allocation and residency only). Default off.
     "STRIX_QPF2K_MOE_UNPIN": "exact",

@@ -87,7 +87,14 @@ as `kStageA` (`STRIX_F16_Q8A8_STAGE_A`), `kStageA | kRows2` and `kRows4` (`STRIX
 stage) on 128-row CTAs (55,296 bytes of LDS, 208-228 VGPRs, no scratch), and `kColFast`
 (`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches, default off until
 their device receipt (`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times
-the Hy4 shapes). The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
+the Hy4 shapes). The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
+(`StorageA<TC, rows, 32>`, a `ColsStageHalf` policy) holds two k units per stage instead of four, so each thread stages
+one weight block and one A fragment and the CTA takes 30,720 bytes. The policy binds it as `kStage32`
+(`STRIX_F16_Q8A8_STAGE32=1`, with `kRows4`: 220 VGPRs, three CTAs per work group) and with the core's `kStageLate`
+trait as `kLate` (`STRIX_F16_Q8A8_STAGE32=2`: the next stage's loads are issued after the WMMAs; 181-189 VGPRs, four
+CTAs per work group; the `kStageA | kRows2` geometry runs this form only). `STRIX_F16_Q8A8_COLFAST_AUTO` chooses the
+grid per launch (column-fast when the weights are smaller than the A8 rows, so the smaller operand is the one read
+again). All three are EXACT schedule switches, default off, without a device receipt yet. The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
 of one row block share x in L2 (same bits). MiniMax's FAST index projection `minimax-index-proj-wmma-v1`
 ([`src/minimax/attn/index_proj.hpp`](../../src/minimax/attn/index_proj.hpp)) binds the core with `stage()` reading its
 packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles. That x16 tile form is shared

@@ -1,13 +1,15 @@
 // Schedule forms of the shared Q8_0 x A8 dense core (core/f16_dense_q8a8.hpp): kRows2 (core's kWaveRowTiles = 2),
 // kStageA (core's kStageA: the A fragments staged once per CTA stage in LDS), kStageA | kRows2, kRows4 (kWaveRowTiles = 4
-// on the A stage) and their column-fast twins (kColFast). Every output of every form must have the bits of the one-row-
+// on the A stage), their column-fast twins (kColFast), and the 32-k stage forms (kStage32: 30,720 bytes of LDS instead of
+// 55,296; kLate: the next stage's loads after the WMMAs). Every output of every form must have the bits of the one-row-
 // tile form. Same binary, explicit forms (enqueue's `form` argument), synthetic Q8_0 weights and A8 rows on the Hy4
 // prompt-window shapes: full and partial row blocks (dead waves, a wave whose later row tiles are past the last row),
 // 16-tile CTA columns with remainder launches, 8- and 16-wave CTAs (kStageA forms run 8-wave CTAs), both stager forms
 // (the kStageA forms bind the packed stagers only and fall back otherwise), the Linear epilogue (bias), accumulation,
 // the operand-image store and the batched form. Negative controls: one changed weight byte and one changed A8 code
-// byte must be detected by every form. Prints per-shape ms of every form on the six Hy4 2048-row shapes (scheduling
-// information for the device receipt, not a speed claim).
+// byte must be detected by every form. Prints per-shape ms of every form on the six Hy4 2048-row shapes and on 8192-row
+// shapes of a hidden-2048 contract (scheduling information for the device receipt, not a speed claim), with the grid
+// kColAuto would pick (col_fast_rule).
 // Device test: GPU required (no ctest registration).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -49,6 +51,7 @@ template <class T> struct Buffer {
 
 struct Shape {
     unsigned in, outputs, rows, batch, waves;
+    bool light = false;  // large shapes: packed stagers, raw and Linear stores only (the other stores run on the small shapes)
 };
 
 // The candidate schedules (each combined with the stager bit of the incumbent it is compared with).
@@ -64,6 +67,12 @@ constexpr Schedule kSchedules[] = {
     {q8::kStageA | q8::kColFast, "stageA_colfast"},
     {q8::kStageA | q8::kRows2 | q8::kColFast, "stageA_rows2_colfast"},
     {q8::kRows4 | q8::kColFast, "rows4_colfast"},
+    {q8::kRows4 | q8::kStage32, "rows4_s32"},
+    {q8::kRows4 | q8::kStage32 | q8::kColFast, "rows4_s32_colfast"},
+    {q8::kRows4 | q8::kStage32 | q8::kLate, "rows4_s32_late"},
+    {q8::kRows4 | q8::kStage32 | q8::kLate | q8::kColFast, "rows4_s32_late_colfast"},
+    {q8::kStageA | q8::kRows2 | q8::kStage32 | q8::kLate, "stageA_rows2_s32_late"},
+    {q8::kStageA | q8::kRows2 | q8::kStage32 | q8::kLate | q8::kColFast, "stageA_rows2_s32_late_colfast"},
 };
 
 std::uint32_t mix(std::uint64_t i) {
@@ -102,12 +111,12 @@ bool run(const Shape& sh, bool timing) {
     std::vector<float> bias(sh.outputs), init(std::size_t{sh.rows} * out_stride);
     for (std::size_t j = 0; j < bias.size(); ++j) bias[j] = static_cast<float>(int(mix(j + 3U) % 2001U) - 1000) / 4096.0F;
     for (std::size_t j = 0; j < init.size(); ++j) init[j] = static_cast<float>(int(mix(j + 5U) % 2001U) - 1000) / 1024.0F;
-    const std::vector<std::uint16_t> image_init(init.size(), 0xa5a5U);
+    const std::vector<std::uint16_t> image_init(sh.light ? 0U : init.size(), 0xa5a5U);
 
     Buffer<std::uint8_t> dw(weights.size());
     Buffer<std::int8_t> da(codes.size());
     Buffer<float> dd(deltas.size()), db(bias.size()), out(init.size());
-    Buffer<std::uint16_t> image(init.size());
+    Buffer<std::uint16_t> image(std::max<std::size_t>(image_init.size(), 2U));
     dw.upload(weights);
     da.upload(codes);
     dd.upload(deltas);
@@ -135,6 +144,7 @@ bool run(const Shape& sh, bool timing) {
         passed &= ok;
     };
     for (unsigned form : {0U, q8::kWPacked}) {
+        if (sh.light && form == 0U) continue;
         if (!q8::supported(v)) {
             expect(false, "shape not admitted", form, "-");
             continue;
@@ -143,15 +153,17 @@ bool run(const Shape& sh, bool timing) {
         for (const Schedule& sc : kSchedules) {
             const unsigned candidate = form | sc.bits;
             expect(same(out, init, form, candidate, plain), "raw store", form, sc.name);
-            v.accumulate = 1U;
-            expect(same(out, init, form, candidate, plain), "accumulate", form, sc.name);
-            v.accumulate = 0U;
+            if (!sh.light) {
+                v.accumulate = 1U;
+                expect(same(out, init, form, candidate, plain), "accumulate", form, sc.name);
+                v.accumulate = 0U;
+            }
             v.round_bf16 = 1U;
             v.bias = sh.batch > 1U ? nullptr : db.pointer;  // a bias is one product's (supported())
             expect(q8::supported(v) && same(out, init, form, candidate, plain), "linear epilogue", form, sc.name);
             v.round_bf16 = 0U;
             v.bias = nullptr;
-            if (q8::supported_image(v, image.pointer)) {
+            if (!sh.light && q8::supported_image(v, image.pointer)) {
                 expect(same(image, image_init, form, candidate, [&](unsigned f) {
                            q8::enqueue_image<Image>(v, image.pointer, nullptr, nullptr, sh.waves, f);
                        }), "operand image", form, sc.name);
@@ -180,7 +192,8 @@ bool run(const Shape& sh, bool timing) {
         double ms[kForms] = {};
         for (unsigned i = 0; i < kForms; ++i) ms[i] += elapsed(form_of(i));            // forward pass
         for (unsigned i = kForms; i-- > 0U;) ms[i] += elapsed(form_of(i));             // reverse pass (ABBA over forms)
-        std::printf("time in=%u outputs=%u rows=%u waves=%u one_row_ms=%.4f", sh.in, sh.outputs, sh.rows, sh.waves, ms[0] / 2.0);
+        std::printf("time in=%u outputs=%u rows=%u waves=%u colauto=%s one_row_ms=%.4f", sh.in, sh.outputs, sh.rows, sh.waves,
+                    q8::col_fast_rule(v) ? "colfast" : "rowfast", ms[0] / 2.0);
         for (unsigned i = 1; i < kForms; ++i)
             std::printf(" %s_ms=%.4f(%+.1f%%)", kSchedules[i - 1U].name, ms[i] / 2.0, 100.0 * (ms[i] / ms[0] - 1.0));
         std::printf(" (median of 9, forward+reverse mean)\n");
@@ -266,6 +279,16 @@ int main() {
         {256U, 512U, 40U, 1U, 16U},     {512U, 256U, 300U, 4U, 8U},     {512U, 768U, 100U, 3U, 16U},
     };
     for (const auto& sh : shapes) ok &= run(sh, sh.rows == 2048U);
+    // 8192-row windows of a hidden-2048 contract (the Qwen4-35B-A3B dimensions: hidden 2048, expert / shared intermediate
+    // 512, GDN key 16 x 128 and value 32 x 128, QSA 16 x 256 with 2 KV heads), and the wide 6144 / 8192 outputs. That
+    // model's HIP route does not bind this core today: the lines say what the forms would do on its shapes (64 row blocks;
+    // 2 to 32 column blocks).
+    const Shape tall[] = {
+        {2048U, 512U, 8192U, 1U, 8U, true},  {512U, 2048U, 8192U, 1U, 8U, true},  {2048U, 2048U, 8192U, 1U, 8U, true},
+        {2048U, 4096U, 8192U, 1U, 8U, true}, {4096U, 2048U, 8192U, 1U, 8U, true}, {2048U, 6144U, 8192U, 1U, 8U, true},
+        {2048U, 8192U, 8192U, 1U, 8U, true},
+    };
+    for (const auto& sh : tall) ok &= run(sh, true);
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }
