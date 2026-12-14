@@ -6,6 +6,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/rot_lut_pair.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/rot_lut325.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut275.cpp
     ${STRIX_WEIGHT_ROOT}/src/moe_core/rot_lut325.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/lowbit_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_pack.cpp

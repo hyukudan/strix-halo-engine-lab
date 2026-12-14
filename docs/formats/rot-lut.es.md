@@ -275,7 +275,9 @@ GGUF y safetensors. Una matriz que el codificador no admite se lista como omitid
 pack se escribe como `<raíz del checkpoint>.rotlut-pack` junto al checkpoint, el primer nombre que busca el
 descubrimiento de packs hermanos (`STRIX_ROT_LUT_PACK=auto`). `--dflash` codifica también el checkpoint del
 borrador por bloques en su propio pack, para `--dflash-rot-lut`. Un plan automático es codificación simple
-(sin `--moments`): un punto de partida para la puerta de calidad, no una colocación cualificada.
+(sin `--moments`): un punto de partida para la puerta de calidad, no una colocación cualificada. `325+6` y `275+6` codifican los bancos de
+expertos enrutados como [entradas de pares H64](../engine/rot-lut325.md#pack-entries) a 3,25 o 2,75 bits por peso y
+mantienen las proyecciones densas y la cabeza a 6 bits; un plan puede mezclar ambas anchuras de pares línea a línea.
 
 ### 1. Escribir el plan
 

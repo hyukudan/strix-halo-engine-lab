@@ -2,7 +2,7 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
-//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6                (one command, any family)
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6          (one command, any family)
 //       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
 //       [--cuda|--cuda-device N]
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
@@ -12,8 +12,8 @@
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
-// 325+6 codes routed expert banks rot-lut325 (3.25-bit), and both keep dense projections and the vocabulary head
-// 6-bit; 6 or 4 code every matrix at that width. --family names the
+// 325+6 codes routed expert banks rot-lut325 (3.25-bit), 275+6 codes them rot-lut275 (2.75-bit), and all three keep
+// dense projections and the vocabulary head 6-bit; 6 or 4 code every matrix at that width. --family names the
 // tensor naming map (the family's own, so the pack names what that family's binding admits; generic: the common GGUF
 // and safetensors layer names). Without --out the pack is written as <checkpoint stem>.rotlut-pack beside the
 // checkpoint, where an engine's sibling discovery finds it (strix/weight/rot_lut_family.hpp). --print-plan writes
@@ -27,8 +27,8 @@
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
-//   BITS 4, 6 or 325 (rot-lut325-h64-pair-v1, 3.25 bit per weight: the routed-expert form, one line per expert
-//   matrix; without INPUT it is the plain fixed-table coder and such lines code side by side under --jobs, with INPUT
+//   BITS 4, 6, 325 or 275 (rot-lut325-h64-pair-v1 at 3.25 bit per weight and rot-lut275-h64-pair-v1 at 2.75: the
+//   routed-expert forms, one line per expert matrix, and one pack may hold both; without INPUT it is the plain fixed-table coder and such lines code side by side under --jobs, with INPUT
 //   and optionally cone= it is the calibrated pair coder of strix/weight/host_rot_lut_pair_calib.hpp: block feedback,
 //   scale refit and --sweeps descent sweeps under the input's moments, never above the plain coder's output error;
 //   iso-var does not apply); ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
@@ -133,7 +133,7 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
     "[--jobs N] [--cuda|--cuda-device N] [--report TSV]\n"
@@ -180,7 +180,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 325+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes 4+6, 325+6, 275+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -243,8 +243,9 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
-        if (f[1] != "4" && f[1] != "6" && f[1] != "325") bad("BITS must be 4, 6 or 325 (rot-lut325, 3.25 bit per weight)");
-        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : rl::kPairBits;
+        if (f[1] != "4" && f[1] != "6" && f[1] != "325" && f[1] != "275")
+            bad("BITS must be 4, 6, 325 (rot-lut325, 3.25 bit per weight) or 275 (rot-lut275, 2.75 bit per weight)");
+        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : f[1] == "325" ? rl::kPairBits : rl::kPair275Bits;
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
@@ -393,6 +394,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
             continue;
         }
+        if (wei::is_rot_lut275_storage(e.storage)) {
+            rl::PackTiles275 tiles;
+            if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
+            continue;
+        }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
@@ -400,11 +406,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
-                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"weights\":%llu,"
+                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"lut275_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
                 json(path).c_str(), summary.identity.c_str(), summary.tag.c_str(), hex(pack.identity()).c_str(),
                 hex(pack.checkpoint()).c_str(), checkpoint ? "true" : "false", std::string(summary.first_gate).c_str(),
-                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries,
+                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries, summary.lut275_entries,
                 static_cast<unsigned long long>(summary.weights),
                 static_cast<unsigned long long>(summary.payload_bytes), summary.bits_per_weight());
     return 0;
@@ -451,7 +457,7 @@ int build(const Args& a, const Job& job) {
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
     auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
     if (a.cuda)
-        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
+        std::fprintf(stderr, "cuda coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use CUDA; others stay on CPU\n", a.cuda_device);
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
@@ -461,10 +467,10 @@ int build(const Args& a, const Job& job) {
             throw std::runtime_error(line.tensor + ": " + status.detail);
         line.weights = static_cast<std::uint64_t>(source.rows) * source.columns;
         std::uint64_t bytes = 0;
-        if (line.bits == rl::kPairBits) {
-            if (strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(source.rows), static_cast<std::uint32_t>(source.columns), 1U}
-                    .bytes() == 0U)
-                throw std::runtime_error(line.tensor + ": a rot-lut325 matrix needs complete 64-column groups and tiles");
+        if (rl::pair_width(line.bits)) {
+            if (rl::pair_payload_bytes(line.bits, source.rows, source.columns) == 0U)
+                throw std::runtime_error(line.tensor + ": a " + std::string(rl::pair_name(line.bits)) +
+                                         " matrix needs complete 64-column groups and tiles");
         } else if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
@@ -511,10 +517,14 @@ int build(const Args& a, const Job& job) {
                 rl::cuda_pack::PairCoderOptions options;
                 options.device = a.cuda_device;
                 rl::cuda_pack::PairCoderResult cuda_pair;
-                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair);
-                out.coded = rl::build::pair_coded_matrix(w, source.rows, source.columns, std::move(cuda_pair.payload));
+                rl::cuda_pack::code_pair_matrix(w, source.rows, source.columns, options, cuda_pair, line.bits);
+                out.coded = line.bits == rl::kPair275Bits
+                    ? rl::build::pair_coded_matrix_of<rl::build::PairFormat275>(w, source.rows, source.columns, std::move(cuda_pair.payload))
+                    : rl::build::pair_coded_matrix_of<rl::build::PairFormat325>(w, source.rows, source.columns, std::move(cuda_pair.payload));
             } else {
-                out.coded = rl::build::code_pair_matrix(w, source.rows, source.columns);
+                out.coded = line.bits == rl::kPair275Bits
+                    ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns)
+                    : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns);
             }
             out.seconds = seconds_since(pair_started);
             return out;
@@ -572,7 +582,9 @@ int build(const Args& a, const Job& job) {
             }
         }
         const auto code_started = Clock::now();
-        if (pair) out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
+        if (line.bits == rl::kPair275Bits)
+            out.coded = rl::build::code_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns, *factor, recipe);
+        else if (pair) out.coded = rl::build::code_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns, *factor, recipe);
         else out.coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
         out.seconds = seconds_since(code_started);
         return out;
@@ -645,7 +657,7 @@ int build(const Args& a, const Job& job) {
     };
     for (auto& line : plan) {
         if (line.done) continue;
-        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !(a.cuda && line.bits == rl::kPairBits);
+        const bool pooled = jobs > 1U && line.input.empty() && line.weights <= kPooledWeights && !(a.cuda && rl::pair_width(line.bits));
         while (!pending.empty() && (!pooled || pending.size() >= jobs)) commit_oldest();
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
         if (!pooled) {

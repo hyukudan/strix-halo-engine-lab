@@ -21,8 +21,11 @@ struct Plan {
     [[nodiscard]] explicit constexpr operator bool() const noexcept { return steps != 0; }
 };
 
-[[nodiscard]] constexpr Plan plan(Shape s, unsigned inputs, unsigned top_k = 0,
-                                  bool slot_inputs = false, bool combine = false) noexcept {
+// S is the Shape of an H64 pair format (strix/core/rot_lut_pair.hpp): the plans, launch structs and device
+// schedules are those of every such format, and rot-lut325 names its own through the aliases below.
+template <class S>
+[[nodiscard]] constexpr Plan plan_for(S s, unsigned inputs, unsigned top_k = 0,
+                                      bool slot_inputs = false, bool combine = false) noexcept {
     if (!s.bytes() || !inputs || inputs > kMaxInputs || top_k > s.experts ||
         (!top_k && (s.experts != 1 || slot_inputs || combine)) ||
         top_k > 65535U / inputs) return {};  // grid.y
@@ -37,18 +40,27 @@ struct Plan {
             static_cast<std::size_t>(scratch)};
 }
 
-[[nodiscard]] constexpr Plan plan(Shape shape, unsigned inputs, Routes routes) noexcept {
+template <class S>
+[[nodiscard]] constexpr Plan plan_for(S shape, unsigned inputs, Routes routes) noexcept {
     if (!inputs || routes.ids.size() > 65535U || routes.ids.size() % inputs ||
         (!routes.coefficients.empty() && routes.coefficients.size() != routes.ids.size())) return {};
-    return plan(shape, inputs, static_cast<unsigned>(routes.ids.size() / inputs),
-                routes.slot_inputs, !routes.coefficients.empty());
+    return plan_for(shape, inputs, static_cast<unsigned>(routes.ids.size() / inputs),
+                    routes.slot_inputs, !routes.coefficients.empty());
+}
+[[nodiscard]] constexpr Plan plan(Shape s, unsigned inputs, unsigned top_k = 0,
+                                  bool slot_inputs = false, bool combine = false) noexcept {
+    return plan_for(s, inputs, top_k, slot_inputs, combine);
+}
+[[nodiscard]] constexpr Plan plan(Shape shape, unsigned inputs, Routes routes) noexcept {
+    return plan_for(shape, inputs, routes);
 }
 
 // All spans here refer to device memory. Upload an admitted View's bytes
 // unchanged. The caller retains the buffers through stream completion.
 // scratch holds the rotated inputs and, for combine, the slot projections.
-struct Launch {
-    Shape shape;
+template <class S>
+struct BasicLaunch {
+    S shape;
     unsigned inputs;
     std::span<const std::uint8_t> image;
     std::span<const float> x;
@@ -57,7 +69,7 @@ struct Launch {
     Routes routes{};
 
     [[nodiscard]] Plan checked_plan() const noexcept {
-        const auto p = plan(shape, inputs, routes);
+        const auto p = plan_for(shape, inputs, routes);
         if (!p || image.size() != shape.bytes() || x.size() != p.x_floats ||
             output.size() != p.output_floats || scratch.size() < p.scratch_floats) return {};
         const auto aligned = [](const void* ptr, unsigned n) {
@@ -79,6 +91,7 @@ struct Launch {
         return overlaps(output, scratch.first(p.scratch_floats)) ? Plan{} : p;
     }
 };
+using Launch = BasicLaunch<Shape>;
 
 // Default gated activation of the integer walk: silu(gate) * up through
 // the declared exponential, the same bits on the host and both devices.
@@ -124,8 +137,9 @@ struct PairList {
 // an up bank of the same shape (matrices == 2: the family's activation of
 // both). out is [pairs, shape.rows]. chunk is 1 or 4 and never changes
 // a bit: 1 when most experts hold one pair, 4 for grouped prompt rows.
-struct WalkA8Launch {
-    Shape shape;
+template <class S>
+struct BasicWalkA8Launch {
+    S shape;
     std::span<const std::uint8_t> tiles[2];
     unsigned input_rows{};
     std::span<const std::int8_t> codes;
@@ -150,6 +164,7 @@ struct WalkA8Launch {
         return pairs.rows || (pairs.pair_inputs ? input_rows >= pairs.pairs : input_rows == 1);
     }
 };
+using WalkA8Launch = BasicWalkA8Launch<Shape>;
 
 // Ordered fold of a row's top_k pairs: out[r] = sum over k in slot order of
 // coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA. inverse

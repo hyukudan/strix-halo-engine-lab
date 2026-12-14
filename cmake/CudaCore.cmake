@@ -43,7 +43,8 @@ target_compile_options(strix_cuda_core_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--
 if(MSVC)
     target_compile_options(strix_cuda_core_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
-add_library(strix_cuda_rot_lut325 STATIC ${_cc_root}/src/cuda/core/rot_lut325_cuda.cu)
+# The H64 pair formats on the shared warp32 walks: rot-lut325 and rot-lut275.
+add_library(strix_cuda_rot_lut325 STATIC ${_cc_root}/src/cuda/core/rot_lut325_cuda.cu ${_cc_root}/src/cuda/core/rot_lut275_cuda.cu)
 target_include_directories(strix_cuda_rot_lut325 PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 target_compile_options(strix_cuda_rot_lut325 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
@@ -55,6 +56,10 @@ if(BUILD_TESTING)
     target_link_libraries(strix-cuda-rot-lut325-tests PRIVATE strix_cuda_rot_lut325 strix-weight)
     add_test(NAME strix-cuda-rot-lut325-tests COMMAND strix-cuda-rot-lut325-tests)
     set_tests_properties(strix-cuda-rot-lut325-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda")
+    add_executable(strix-cuda-rot-lut275-tests ${_cc_root}/tests/cuda_core/rot_lut275_tests.cu)
+    target_link_libraries(strix-cuda-rot-lut275-tests PRIVATE strix_cuda_rot_lut325 strix-weight)
+    add_test(NAME strix-cuda-rot-lut275-tests COMMAND strix-cuda-rot-lut275-tests)
+    set_tests_properties(strix-cuda-rot-lut275-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda")
 endif()
 
 add_library(strix_cuda_core_kernels STATIC

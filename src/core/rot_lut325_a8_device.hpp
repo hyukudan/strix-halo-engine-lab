@@ -109,6 +109,27 @@ __device__ __forceinline__ void half_levels(unsigned a, unsigned b, unsigned c, 
     }
 }
 
+// rot-lut325 as the walks read it: 16 + 8 code bytes and the field of a lane, six bits per pair.
+struct Pair325 {
+    using Shape = rot_lut325::Shape;
+    using Words = TileWords;
+    static constexpr unsigned kTileBytes = rot_lut325::kTileBytes;
+    __device__ static __forceinline__ Words load(const std::uint8_t* t, unsigned lane) { return load_words(t, lane); }
+    // FP32 products of one group for the live rows.
+    template <class Ops, unsigned Rows>
+    __device__ static __forceinline__ void group(const Ops& ops, float (&sum)[Rows], const Words& w, float scale,
+                                                 const float4* v, unsigned lanes, unsigned stride, unsigned active) {
+        half_group(ops, sum, w.a.x, w.a.y, w.a.z, scale, v, lanes, stride, active);
+        half_group(ops, sum, w.a.w, w.b.x, w.b.y, scale, v + 8 * lanes, lanes, stride, active);
+    }
+    // The 64 signed level bytes of one group as sixteen words.
+    template <class Ops>
+    __device__ static __forceinline__ void levels(const Words& w, unsigned* level) {
+        half_levels<Ops>(w.a.x, w.a.y, w.a.z, level);
+        half_levels<Ops>(w.a.w, w.b.x, w.b.y, level + 8);
+    }
+};
+
 template <class Ops>
 __device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
     int dot = 0;
@@ -131,6 +152,8 @@ __device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
 // An expert outside the bank poisons its pairs without a weight read.
 template <class Ops, class Epilogue, unsigned Chunk>
 __global__ void walk_a8(WalkA8 w) {
+    using Format = typename Ops::Format;
+    constexpr unsigned kTileBytes = Format::kTileBytes;
     constexpr unsigned M = Epilogue::kMatrices;
     const unsigned panel0 = Ops::uniform_panel((blockIdx.x * kWaves + threadIdx.x / kLanes) * w.burst);
     if (panel0 >= w.panels) return;
@@ -175,9 +198,8 @@ __global__ void walk_a8(WalkA8 w) {
                 float scale[M];
                 #pragma unroll
                 for (unsigned m = 0; m < M; ++m) {
-                    const auto t = load_words(w.tiles[m] + tile, lane);
-                    half_levels<Ops>(t.a.x, t.a.y, t.a.z, level[m]);
-                    half_levels<Ops>(t.a.w, t.b.x, t.b.y, level[m] + 8);
+                    const auto t = Format::load(w.tiles[m] + tile, lane);
+                    Format::template levels<Ops>(t, level[m]);
                     scale[m] = Ops::widen(half_bits(t.f)) * kUnit;
                 }
                 const unsigned g = step * lanes + within;
@@ -221,7 +243,7 @@ typename Runtime::Error launch_stage_a8(const StageA8Launch& a, typename Runtime
 // Chunk 1 for a step of a few rows, where almost every expert holds one
 // pair. Chunk 4 once experts hold several (grouped prompt rows).
 template <class Ops, class Runtime, class Epilogue>
-typename Runtime::Error launch_walk_a8(const WalkA8Launch& a, typename Runtime::Stream stream) {
+typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::Format::Shape>& a, typename Runtime::Stream stream) {
     if (!a.valid(Epilogue::kMatrices)) return Runtime::invalid;
     const auto s = a.shape;
     const unsigned panels = s.rows / (kLanes / s.lanes());

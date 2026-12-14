@@ -6,9 +6,18 @@
 //       1024 x 4096 gate / up and 4096 x 1024 down over 288 experts, top 8), integer walk against the FP32 walk of
 //       the same image, for a decode step, a verify window and grouped prompt rows. Synthetic codes; a number from
 //       here is a kernel receipt, not a model speed.
+// tests/hip_rot_lut275_moe_tests.hip includes this file with STRIX_PAIR_TEST_FORMAT rot_lut275: the same cases on the
+// 2.75-bit format (its walks; the input stage and the combine are shared).
 #include <hip/hip_runtime.h>
 
+#include "strix/hip_rot_lut275_launcher.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
+
+#ifndef STRIX_PAIR_TEST_FORMAT
+#define STRIX_PAIR_TEST_FORMAT rot_lut325
+#define STRIX_PAIR_TEST_HIP hip_rot_lut325
+#define STRIX_PAIR_TEST_NAME "rot-lut325"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -25,8 +34,11 @@
 #include <vector>
 
 namespace {
-namespace rl = strix::core::rot_lut325;
-namespace gpu = strix::hip_rot_lut325;
+namespace rl = strix::core::STRIX_PAIR_TEST_FORMAT;
+namespace gpu {
+using strix::STRIX_PAIR_TEST_HIP::launch, strix::STRIX_PAIR_TEST_HIP::project_a8, strix::STRIX_PAIR_TEST_HIP::swiglu_a8;
+using strix::hip_rot_lut325::combine_pairs, strix::hip_rot_lut325::stage_a8;
+}  // namespace gpu
 
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
@@ -423,8 +435,8 @@ double median_us(std::vector<double> v) {
 int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsigned samples) {
     const rl::Shape wide{inter, hidden, experts}, down{hidden, inter, experts};
     check(wide.bytes() && down.bytes() && top && top <= experts && samples >= 3, "bench shape");
-    std::printf("bench shape: gate/up %u x %u, down %u x %u, %u experts, top %u; bank %.3f GiB (3.25 bit / weight)\n", inter, hidden,
-                hidden, inter, experts, top, static_cast<double>(2 * wide.bytes() + down.bytes()) / double(1ULL << 30));
+    std::printf("bench shape: gate/up %u x %u, down %u x %u, %u experts, top %u; bank %.3f GiB (%.2f bit / weight)\n", inter, hidden,
+                hidden, inter, experts, top, static_cast<double>(2 * wide.bytes() + down.bytes()) / double(1ULL << 30), rl::kBitsPerWeight);
     DeviceBlock d(wide, down);
     {
         std::vector<std::uint8_t> host(wide.bytes());
@@ -512,7 +524,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
     }
     (void)hipEventDestroy(t0);
     (void)hipEventDestroy(t1);
-    std::puts("rot-lut325 moe bench: synthetic codes, median of the samples after one discarded; state the power state and the "
+    std::puts(STRIX_PAIR_TEST_NAME " moe bench: synthetic codes, median of the samples after one discarded; state the power state and the "
               "kernel with any use of these numbers");
     return 0;
 }
@@ -525,13 +537,13 @@ int main(int argc, char** argv) try {
     if (status == hipErrorNoDevice || status == hipErrorInsufficientDriver || (status == hipSuccess && devices == 0)) return 77;
     ok(status);
     if (devices != 1) {
-        std::puts("Select one visible device for RotLUT-3.25 MoE parity");
+        std::puts("Select one visible device for " STRIX_PAIR_TEST_NAME " MoE parity");
         return 77;
     }
     hipDeviceProp_t prop{};
     ok(hipGetDeviceProperties(&prop, 0));
     if (prop.warpSize != 32) return 77;
-    std::printf("rot-lut325 moe device=%s wave=%d identity=%s\n", prop.name, prop.warpSize, std::string(rl::kIntegerIdentity).c_str());
+    std::printf(STRIX_PAIR_TEST_NAME " moe device=%s wave=%d identity=%s\n", prop.name, prop.warpSize, std::string(rl::kIntegerIdentity).c_str());
     if (argc >= 2 && std::string(argv[1]) == "--bench") {
         const auto arg = [&](int i, unsigned fallback) { return argc > i ? static_cast<unsigned>(std::strtoul(argv[i], nullptr, 10)) : fallback; };
         return bench(arg(2, 1024), arg(3, 4096), arg(4, 288), arg(5, 8), arg(6, 9));
@@ -556,9 +568,9 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
     window_case();
-    std::printf("rot-lut325 moe PASS stage=4 walks=%u blocks=4 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=4 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
-    std::fprintf(stderr, "rot-lut325 moe test: %s\n", e.what());
+    std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());
     return 1;
 }

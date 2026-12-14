@@ -48,8 +48,9 @@ inline constexpr std::array<std::int8_t, 16> kY{
     34, 35, 12, 13, 89, 124, 60, 64, -34, -35, -12, -13, -89, -124, -60, -64};
 // A pair code is the six bits themselves: 64 points, signs included.
 inline constexpr unsigned kPairCodes = 64;
-STRIX_R325_HD constexpr int level_x(unsigned code) { return kX[code & 15U]; }
-STRIX_R325_HD constexpr int level_y(unsigned code) { return kY[code >> 2U]; }
+// Host tables (the device walks read their own register copies of kX / kY).
+constexpr int level_x(unsigned code) { return kX[code & 15U]; }
+constexpr int level_y(unsigned code) { return kY[code >> 2U]; }
 
 // Four pairs in parallel. Each byte of a,b,c holds one six-bit pair and
 // two bits of a fourth. The result has four six-bit selectors in byte lanes.

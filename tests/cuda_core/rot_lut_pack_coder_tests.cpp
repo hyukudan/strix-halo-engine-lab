@@ -1,5 +1,5 @@
-// The CUDA rot-lut325 plain coder (strix/weight/rot_lut_pack_cuda.hpp) against the CPU coder
-// (rot_lut_pack_build.hpp code_pair_matrix): byte-identical payloads, the same relative weight error, the same
+// The CUDA plain coder of the H64 pair formats, rot-lut325 and rot-lut275 (strix/weight/rot_lut_pack_cuda.hpp), against
+// the CPU coder of each (rot_lut_pack_build.hpp code_plain_pair_matrix): byte-identical payloads, the same relative weight error, the same
 // exception types, and the same bytes for every streamed slab size. Exit 77 (skip) without a CUDA build or device.
 //
 //   strix-cuda-rot-lut-pack-coder-tests [--device N] [--bench [ROWSxCOLUMNS]...]
@@ -32,6 +32,22 @@ namespace {
 
 int g_device = 0;
 int g_failures = 0;
+unsigned g_bits = rl::kPairBits;  // the format under test, by its width word
+
+// The CPU side of the format under test.
+rl::build::CodedMatrix cpu_code(std::span<const float> w, std::size_t rows, std::size_t columns) {
+    return g_bits == rl::kPair275Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, rows, columns)
+                                      : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, rows, columns);
+}
+rl::build::CodedMatrix cpu_finish(std::span<const float> w, std::size_t rows, std::size_t columns, std::vector<std::uint8_t> payload) {
+    return g_bits == rl::kPair275Bits ? rl::build::pair_coded_matrix_of<rl::build::PairFormat275>(w, rows, columns, std::move(payload))
+                                      : rl::build::pair_coded_matrix_of<rl::build::PairFormat325>(w, rows, columns, std::move(payload));
+}
+std::vector<std::uint8_t> cpu_pack(std::span<const float> w, std::size_t rows, std::size_t columns) {
+    const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
+    return g_bits == rl::kPair275Bits ? rl::build::PairFormat275::plain({r, k, 1U}, w) : rl::build::PairFormat325::plain({r, k, 1U}, w);
+}
+std::string format_name() { return std::string(rl::pair_name(g_bits)); }
 
 void fail(const std::string& what) {
     std::fprintf(stderr, "FAIL %s\n", what.c_str());
@@ -64,15 +80,15 @@ rl::cuda_pack::PairCoderResult gpu_code(std::span<const float> w, std::size_t ro
     options.device = g_device;
     options.max_chunk_bytes = chunk_bytes;
     rl::cuda_pack::PairCoderResult out;
-    rl::cuda_pack::code_pair_matrix(w, rows, columns, options, out);
+    rl::cuda_pack::code_pair_matrix(w, rows, columns, options, out, g_bits);
     return out;
 }
 
 void check_case(std::size_t rows, std::size_t columns, unsigned seed, std::size_t chunk_bytes = std::size_t{256} << 20U) {
     const auto w = matrix(rows, columns, seed);
-    const auto cpu = rl::build::code_pair_matrix(w, rows, columns);
+    const auto cpu = cpu_code(w, rows, columns);
     auto gpu = gpu_code(w, rows, columns, chunk_bytes);
-    const std::string name = std::to_string(rows) + "x" + std::to_string(columns) + " chunk=" + std::to_string(chunk_bytes);
+    const std::string name = format_name() + " " + std::to_string(rows) + "x" + std::to_string(columns) + " chunk=" + std::to_string(chunk_bytes);
     if (gpu.payload != cpu.entry.payload) {
         std::size_t first = 0;
         while (first < cpu.entry.payload.size() && first < gpu.payload.size() && cpu.entry.payload[first] == gpu.payload[first])
@@ -80,9 +96,9 @@ void check_case(std::size_t rows, std::size_t columns, unsigned seed, std::size_
         fail(name + ": payload differs (first byte " + std::to_string(first) + " of " + std::to_string(cpu.entry.payload.size()) + ")");
         return;
     }
-    const auto coded = rl::build::pair_coded_matrix(w, rows, columns, std::move(gpu.payload));
+    const auto coded = cpu_finish(w, rows, columns, std::move(gpu.payload));
     if (coded.relative_weight_error != cpu.relative_weight_error) fail(name + ": relative weight error differs");
-    std::printf("ok   %-28s bytes=%zu slabs=%zu rel_err=%.6e\n", name.c_str(), cpu.entry.payload.size(), gpu.chunks,
+    std::printf("ok   %-39s bytes=%zu slabs=%zu rel_err=%.6e\n", name.c_str(), cpu.entry.payload.size(), gpu.chunks,
                 cpu.relative_weight_error);
 }
 
@@ -103,11 +119,11 @@ void check_throws(const char* name, const std::function<void()>& f) {
 void check_errors() {
     // A scale beyond the finite binary16 range: every seed fails, the CPU throws overflow_error.
     std::vector<float> big(32U * 64U, 1.0e7F);
-    check_throws<std::overflow_error>("cpu scale overflow", [&] { (void)rl::build::code_pair_matrix(big, 32, 64); });
+    check_throws<std::overflow_error>("cpu scale overflow", [&] { (void)cpu_code(big, 32, 64); });
     check_throws<std::overflow_error>("gpu scale overflow", [&] { (void)gpu_code(big, 32, 64); });
     // Finite weights whose rotation overflows FP32.
     std::vector<float> huge(32U * 64U, 3.0e38F);
-    check_throws<std::invalid_argument>("cpu rotation overflow", [&] { (void)rl::build::code_pair_matrix(huge, 32, 64); });
+    check_throws<std::invalid_argument>("cpu rotation overflow", [&] { (void)cpu_code(huge, 32, 64); });
     check_throws<std::invalid_argument>("gpu rotation overflow", [&] { (void)gpu_code(huge, 32, 64); });
     std::vector<float> odd(32U * 96U, 1.0F);
     check_throws<std::invalid_argument>("gpu bad shape", [&] { (void)gpu_code(odd, 32, 96); });
@@ -115,7 +131,8 @@ void check_errors() {
     options.device = 1 << 20;
     rl::cuda_pack::PairCoderResult out;
     std::vector<float> w(32U * 64U, 1.0F);
-    check_throws<std::runtime_error>("gpu bad device", [&] { rl::cuda_pack::code_pair_matrix(w, 32, 64, options, out); });
+    check_throws<std::runtime_error>("gpu bad device", [&] { rl::cuda_pack::code_pair_matrix(w, 32, 64, options, out, g_bits); });
+    check_throws<std::invalid_argument>("gpu unknown width word", [&] { rl::cuda_pack::code_pair_matrix(w, 32, 64, {}, out, 300U); });
 }
 
 double seconds(const std::function<void()>& f) {
@@ -133,21 +150,13 @@ void bench(std::size_t rows, std::size_t columns) {
     const auto w = matrix(rows, columns, 99U);
     const double weights = static_cast<double>(rows * columns);
     std::vector<std::uint8_t> cpu_payload;
-    const double cpu1 = seconds([&] {
-        const auto shape = strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
-        const auto image = strix::core::rot_lut325::pack(shape, w);
-        const auto bytes = strix::core::rot_lut325::bytes(image);
-        cpu_payload.assign(bytes.begin(), bytes.end());
-    });
+    const double cpu1 = seconds([&] { cpu_payload = cpu_pack(w, rows, columns); });
     // Throughput of the CPU tool path: one matrix per hardware thread (what --jobs does), the time of one batch.
     const unsigned threads = std::max(1U, std::thread::hardware_concurrency());
     const double cpu_all = seconds([&] {
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < threads; ++t)
-            pool.emplace_back([&] {
-                const auto shape = strix::core::rot_lut325::Shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
-                (void)strix::core::rot_lut325::pack(shape, w);
-            });
+            pool.emplace_back([&] { (void)cpu_pack(w, rows, columns); });
         for (auto& t : pool) t.join();
     });
     const double cpu_all_per_matrix = cpu_all / threads;
@@ -161,10 +170,10 @@ void bench(std::size_t rows, std::size_t columns) {
     }
     const double gpu = median(runs);
     // Host-side finishing the tool adds per matrix (decode + relative weight error), on either coder.
-    const double finish = seconds([&] { (void)rl::build::pair_coded_matrix(w, rows, columns, cpu_payload); });
-    std::printf("bench %zux%zu: cpu 1 thread %.3f s (%.2f Mw/s) | cpu %u threads %.3f s/matrix (%.2f Mw/s) | "
+    const double finish = seconds([&] { (void)cpu_finish(w, rows, columns, cpu_payload); });
+    std::printf("bench %s %zux%zu: cpu 1 thread %.3f s (%.2f Mw/s) | cpu %u threads %.3f s/matrix (%.2f Mw/s) | "
                 "gpu %.4f s (%.1f Mw/s, min %.4f) | speedup vs 1 thread %.1fx, vs %u threads %.1fx | host finish %.3f s | payload %s\n",
-                rows, columns, cpu1, weights / cpu1 / 1e6, threads, cpu_all_per_matrix, weights / cpu_all_per_matrix / 1e6, gpu,
+                format_name().c_str(), rows, columns, cpu1, weights / cpu1 / 1e6, threads, cpu_all_per_matrix, weights / cpu_all_per_matrix / 1e6, gpu,
                 weights / gpu / 1e6, *std::min_element(runs.begin(), runs.end()), cpu1 / gpu, threads, cpu_all_per_matrix / gpu,
                 finish, same ? "bitwise equal" : "DIFFERENT");
     if (!same) fail("bench payload differs");
@@ -193,22 +202,25 @@ int main(int argc, char** argv) {
     std::printf("device %d: %s (sm_%d%d)\n", g_device, prop.name, prop.major, prop.minor);
 
     try {
-        check_case(32, 64, 1U);      // one group per row: L=1, 32 rows per tile
-        check_case(32, 256, 2U);     // L=4
-        check_case(64, 320, 3U);     // G=5, L=1
-        check_case(128, 512, 4U);    // L=8
-        check_case(16, 2048, 5U);    // L=32, one row per tile
-        check_case(96, 384, 6U);     // G=6, L=2
-        check_case(256, 2048, 7U);
-        check_case(512, 1536, 8U);
-        // Streamed slabs: one tile row per slab (the minimum), an uneven slab count, and an odd budget.
-        check_case(256, 2048, 7U, 1U);
-        check_case(512, 1536, 8U, 37U * 1536U * 4U);
-        check_case(2304, 512, 9U, 1000003U);
-        check_errors();
-        if (run_bench) {
-            if (shapes.empty()) shapes = {{2304, 5120}, {5120, 2304}};
-            for (const auto& [r, c] : shapes) bench(r, c);
+        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits}) {
+            g_bits = bits;
+            check_case(32, 64, 1U);      // one group per row: L=1, 32 rows per tile
+            check_case(32, 256, 2U);     // L=4
+            check_case(64, 320, 3U);     // G=5, L=1
+            check_case(128, 512, 4U);    // L=8
+            check_case(16, 2048, 5U);    // L=32, one row per tile
+            check_case(96, 384, 6U);     // G=6, L=2
+            check_case(256, 2048, 7U);
+            check_case(512, 1536, 8U);
+            // Streamed slabs: one tile row per slab (the minimum), an uneven slab count, and an odd budget.
+            check_case(256, 2048, 7U, 1U);
+            check_case(512, 1536, 8U, 37U * 1536U * 4U);
+            check_case(2304, 512, 9U, 1000003U);
+            check_errors();
+            if (run_bench) {
+                if (shapes.empty()) shapes = {{2304, 5120}, {5120, 2304}};
+                for (const auto& [r, c] : shapes) bench(r, c);
+            }
         }
     } catch (const std::exception& e) {
         fail(std::string("unexpected exception: ") + e.what());
@@ -217,6 +229,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("rot-lut325 CUDA coder: all checks passed\n");
+    std::printf("rot-lut325 / rot-lut275 CUDA coder: all checks passed\n");
     return 0;
 }

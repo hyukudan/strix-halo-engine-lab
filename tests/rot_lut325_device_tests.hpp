@@ -1,6 +1,12 @@
 #pragma once
 
-// Same checks and data on both backends. Run with one visible device.
+// Same checks and data on both backends and for every H64 pair format. Run with one visible device. The including
+// file names the backend (namespace test_gpu) and may select the format: STRIX_PAIR_TEST_FORMAT is its namespace under
+// strix::core and STRIX_PAIR_TEST_NAME its printed name; the default is rot-lut325.
+#ifndef STRIX_PAIR_TEST_FORMAT
+#define STRIX_PAIR_TEST_FORMAT rot_lut325
+#define STRIX_PAIR_TEST_NAME "rot-lut325"
+#endif
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -10,7 +16,7 @@
 #include <vector>
 
 namespace test_gpu {
-namespace rl = strix::core::rot_lut325;
+namespace rl = strix::core::STRIX_PAIR_TEST_FORMAT;
 
 inline void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
@@ -110,13 +116,13 @@ int main() try {
     if (status == no_device || status == no_driver || (status == success && devices == 0)) return 77;
     gpu(status);
     if (devices != 1) {
-        std::puts("Select one visible device for RotLUT-3.25 parity");
+        std::puts("Select one visible device for " STRIX_PAIR_TEST_NAME " parity");
         return 77;
     }
     Properties prop{};
     gpu(properties(&prop));
     if (prop.warpSize != 32) return 77;
-    std::printf("rot-lut325 device=%s wave=%d\n", prop.name, prop.warpSize);
+    std::printf(STRIX_PAIR_TEST_NAME " device=%s wave=%d\n", prop.name, prop.warpSize);
     for (unsigned r = 1; r <= 16; ++r) exercise({5, 2048}, r, 0, false, false);
     for (unsigned l : {1U, 2U, 4U, 8U, 16U, 32U})
         exercise({96 / l, 64 * l * 3}, 4, 0, false, false);
@@ -130,9 +136,9 @@ int main() try {
         exercise({12, 512, 7}, r, 3, true, false);
         exercise({5, 2048, 7}, r, 3, true, true);
     }
-    std::puts("rot-lut325 PASS dense=26 routed=16 exact-fp32 guard/refusal checks");
+    std::puts(STRIX_PAIR_TEST_NAME " PASS dense=26 routed=16 exact-fp32 guard/refusal checks");
     return 0;
 } catch (const std::exception& e) {
-    std::fprintf(stderr, "rot-lut325 device test: %s\n", e.what());
+    std::fprintf(stderr, STRIX_PAIR_TEST_NAME " device test: %s\n", e.what());
     return 1;
 }

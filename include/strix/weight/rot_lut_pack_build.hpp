@@ -23,7 +23,8 @@
 // recipe value that reaches the bytes. Its tag names the coder generation: @2 is the coder with the start-scale
 // search, the nearest-level guard, the joint tier refit, the weighted table fit and the bounded iso-var correction.
 //
-// Pair entries (rot-lut325, width word kPairBits). code_pair_matrix(w, rows, columns) is the plain fixed-table coder.
+// Pair entries (rot-lut325, width word kPairBits; rot-lut275, kPair275Bits; the PairFormat traits below).
+// code_plain_pair_matrix<P>(w, rows, columns) is the plain fixed-table coder (code_pair_matrix: the rot-lut325 one).
 // The overload that takes a factor is the calibrated one (strix/weight/host_rot_lut_pair_calib.hpp): the same bytes
 // layout and decoder, the codes chosen against the output error under the input's moments, with the recipe's
 // feedback, refit and cd_sweeps. Its factor is make_pair_factor (the H64 basis of the pair formats, not the H256 one
@@ -238,6 +239,29 @@ struct PairFormat325 {
         return {bytes.begin(), bytes.end()};
     }
     static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut325::View::open(payload).unpack(out); }
+};
+struct PairFormat275 {
+    using Shape = core::rot_lut275::Shape;
+    using Group = core::rot_lut275::Group;
+    static constexpr unsigned kBits = kPair275Bits, kPairCodes = core::rot_lut275::kPairCodes;
+    static constexpr std::string_view kName = "rot-lut275";
+    static constexpr int level_x(unsigned code) { return core::rot_lut275::level_x(code); }
+    static constexpr int level_y(unsigned code) { return core::rot_lut275::level_y(code); }
+    static Group quantize_rotated(std::span<const float, core::rot_lut_pair::kGroup> x) { return core::rot_lut275::quantize_rotated(x); }
+    static Group encode(const core::rot_lut_pair::Pairs& pairs) { return core::rot_lut275::encode(pairs); }
+    static core::rot_lut_pair::Pairs decode(const Group& group) { return core::rot_lut275::decode(group); }
+    static std::vector<std::uint8_t> image(Shape shape, std::span<const Group> groups) {
+        const auto tiles = core::rot_lut275::pack_groups(shape, groups);
+        const auto bytes = core::rot_lut275::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    // The plain fixed-table image of a matrix in the source basis.
+    static std::vector<std::uint8_t> plain(Shape shape, std::span<const float> w) {
+        const auto tiles = core::rot_lut275::pack(shape, w);
+        const auto bytes = core::rot_lut275::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut275::View::open(payload).unpack(out); }
 };
 
 // The CodedMatrix of a finished pair image of w (the format's pack bytes from any coder, e.g. the optional CUDA coder

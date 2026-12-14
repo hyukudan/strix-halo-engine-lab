@@ -259,7 +259,9 @@ strix-rot-lut-pack-build --weights MODEL.gguf --auto 4+6 [--family generic|hy4|i
 
 `--auto` writes the plan from a tensor naming map (`strix/weight/rot_lut_auto_plan.hpp`) and builds the
 pack in the same run. `4+6` codes routed expert banks 4-bit and dense projections and the vocabulary head
-6-bit (`rot-lut4+6-g32-v1`); `6` or `4` code every matrix at that width. `--family` selects the family's
+6-bit (`rot-lut4+6-g32-v1`); `6` or `4` code every matrix at that width. `325+6` and `275+6` code the routed
+expert banks as [H64 pair entries](../engine/rot-lut325.md#pack-entries) at 3.25 or 2.75 bits per weight and keep
+dense projections and the head 6-bit; a plan may mix both pair widths line by line. `--family` selects the family's
 own naming map, so the pack names exactly what that family's binding admits; `generic` (the default)
 classes the common GGUF and safetensors layer names. A rank-3 GGUF bank is planned as its `BANK#EXPERT`
 entries. Any container the pack reader accepts works (safetensors, GGUF, a checkpoint directory or its
