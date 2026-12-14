@@ -67,6 +67,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm_auto_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm_pair_hello.hpp"
@@ -1914,10 +1915,12 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
             const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
             cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
-            if (lookup_asked)
-                std::fprintf(stderr, "glm cohort lookup: %s\n", cc.context_lookup ? "on" :
-                             !eff.spec_arbiter ? "declined (STRIX_SPEC_ARBITER=0)" :
-                             cc.kmax == 0U ? "declined (no drafts)" : "declined (rejection-sampled windows)");
+            if (lookup_asked && cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
+            else if (lookup_asked)
+                static_cast<void>(strix::profile::record_decline(
+                    {"STRIX_GLM_COHORT_LOOKUP", "1", "0", strix::profile::DeclineOrigin::conflict, {},
+                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0" : cc.kmax == 0U ? "no drafts" : "rejection-sampled windows"},
+                    std::cerr));
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,

@@ -1731,9 +1731,11 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
     if (pf_seqpar_auto_eligible) {
         pf_seqpar = p.supports_pipeline() && opt.max_rows >= 2;
         if (!pf_seqpar)
-            std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path%s\n",
-                         !p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2",
-                         prefill_wire_bf16() ? " (prefill wire fp32 on this path)" : "");
+            static_cast<void>(::strix::profile::record_decline(
+                {"STRIX_GLM_PF_SEQPAR", "auto", "0", ::strix::profile::DeclineOrigin::load, {},
+                 std::string(!p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2") +
+                     "; legacy path" + (prefill_wire_bf16() ? " (prefill wire fp32 on this path)" : "")},
+                std::cerr));
     }
     const auto need = prefill_install_bytes(p.needs_prepared_shared());
     if (need != 0) {
