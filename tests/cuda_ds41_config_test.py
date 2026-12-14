@@ -209,9 +209,9 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                     q8_r1=False, q8_r1_pad=False, draft_keep=0, draft_keep_ids=[], controller_prior='none',
                     controller_costs='none', wb_defer=False, controller_scope='run', host_spares=96,
                     arena_gib=71.5, draft_vocab='full', warmup_graphs='none', residency_seed='none',
-                    residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=6, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
+                    residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=1, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
                     file_tier=False, disk_queue=1, drafter='on',
-                    drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on'))
+                    drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on; not loaded: no speculative phase'))
     for key, value in expected.items():
         assert old[key] == value, (key, old[key], value)
     for key in ('decode_fuse_hc', 'decode_fuse_shared', 'decode_router_v2', 'decode_ob_one',
@@ -373,11 +373,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     # --drafter auto|on|off: default auto, env, CLI over env, --baseline = on (in order), bad values refused
     assert default['drafter'] == 'auto'
     ds = default['drafter_select']
-    # A supplied drafter enables speculative chat by default. Keep the
-    # one-row plain baseline contract covered with explicit target phases.
+    # call() pins a non-speculative phase list, so the drafter is selected but not loaded. Keep the
+    # one-row plain baseline contract covered with explicit target phases too.
     plain = call(['--baseline', '--phases', 'exact0,chats0'])
     assert plain['max_rows'] == 1 and not plain['drafter_select']['loaded']
-    assert ds['mode'] == 'auto' and ds['loaded'] is True and ds['file_tier_expected'] is False and ds['room_bytes'] is None, ds
+    assert ds['mode'] == 'auto' and ds['loaded'] is False and ds['file_tier_expected'] is False and ds['room_bytes'] is None, ds
     assert ds['read_locations'] == 1 and ds['reason'].startswith('auto: no file tier certain'), ds
     assert call(['--drafter', 'auto']) == call()
     assert call(['--drafter', 'off'])['drafter'] == 'off' and call(['--drafter', 'off'])['drafter_select']['reason'].startswith('--drafter off')
