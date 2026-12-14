@@ -598,24 +598,39 @@ struct DeviceDrafter::Impl {
     };
     std::vector<Context> parked;
     std::uint32_t active = 0;
-    // Chained windows (set_chain_capture): per-stage scratch rings = the committed ring plus block 1's entries at
-    // positions chain_at .. chain_at + 4 of context chain_seq; valid until the next reset / import / skip_to / capture.
-    bool chain_capture = false, chain_valid = false;
+    // Chained windows (set_chain_capture): a capturing block-1 draft writes each stage's kv entries straight into
+    // chain_block (stage si at [si][block_size][entry_bytes]; its attention reads them there, so the capture costs no
+    // copy). The per-stage scratch rings (the committed ring plus block 1's entries at positions chain_at .. chain_at + 4
+    // of context chain_seq) are built from them only when a tail block 2 is drafted (chain_build_rings), so a window
+    // without a second block pays nothing; the committed rings do not change in between (append, reset, import and
+    // skip_to move next or clear chain_valid). Valid until the next reset / import / skip_to / capture.
+    bool chain_capture = false, chain_valid = false, chain_built = false;
     std::uint64_t chain_at = 0;
     std::uint32_t chain_seq = 0;
     Buffer<std::uint8_t> chain_ring[stages];
-    void chain_capture_stage(std::uint32_t si, std::uint64_t first) {
+    Buffer<std::uint8_t> chain_block;
+    [[nodiscard]] std::uint8_t* chain_entries(std::uint32_t si) {
+        constexpr std::size_t block_bytes = std::size_t{stages} * block_size * entry_bytes;
+        if (chain_block.count != block_bytes) chain_block = Buffer<std::uint8_t>(block_bytes);
+        return chain_block.data + std::size_t{si} * block_size * entry_bytes;
+    }
+    void chain_build_rings() {
+        if (chain_built) return;
         constexpr std::size_t ring_bytes = std::size_t{window} * entry_bytes;
-        if (chain_ring[si].count != ring_bytes) chain_ring[si] = Buffer<std::uint8_t>(ring_bytes);
-        check(hipMemcpyAsync(chain_ring[si].data, stage[si].ring.data, ring_bytes, hipMemcpyDeviceToDevice, stream), "chain ring copy");
-        // block 1's entries at slots first % 128 .., in at most two contiguous runs
-        const auto slot = static_cast<std::uint32_t>(first % window);
+        const auto slot = static_cast<std::uint32_t>(chain_at % window);
         const std::uint32_t run = std::min(block_size, window - slot);
-        check(hipMemcpyAsync(chain_ring[si].data + std::size_t{slot} * entry_bytes, block_entries.data, std::size_t{run} * entry_bytes,
-                             hipMemcpyDeviceToDevice, stream), "chain tail copy");
-        if (run < block_size)
-            check(hipMemcpyAsync(chain_ring[si].data, block_entries.data + std::size_t{run} * entry_bytes, std::size_t{block_size - run} * entry_bytes,
+        for (std::uint32_t si = 0; si < stages; ++si) {
+            if (chain_ring[si].count != ring_bytes) chain_ring[si] = Buffer<std::uint8_t>(ring_bytes);
+            const std::uint8_t* entries = chain_entries(si);
+            check(hipMemcpyAsync(chain_ring[si].data, stage[si].ring.data, ring_bytes, hipMemcpyDeviceToDevice, stream), "chain ring copy");
+            // block 1's entries at slots chain_at % 128 .., in at most two contiguous runs
+            check(hipMemcpyAsync(chain_ring[si].data + std::size_t{slot} * entry_bytes, entries, std::size_t{run} * entry_bytes,
                                  hipMemcpyDeviceToDevice, stream), "chain tail copy");
+            if (run < block_size)
+                check(hipMemcpyAsync(chain_ring[si].data, entries + std::size_t{run} * entry_bytes, std::size_t{block_size - run} * entry_bytes,
+                                     hipMemcpyDeviceToDevice, stream), "chain tail copy");
+        }
+        chain_built = true;
     }
     void swap_context(Context& other) {
         for (std::uint32_t si = 0; si < stages; ++si) std::swap(stage[si].ring, other.ring[si]);
@@ -1397,6 +1412,7 @@ Draft DeviceDrafter::draft_next_block(std::uint32_t token, ChainContext context,
     const bool tail = context == ChainContext::tail;
     if (tail && !(m.chain_capture && m.chain_valid && m.chain_at == m.next && m.chain_seq == m.active))
         throw std::logic_error("ds41 dspark chain: the tail context needs block 1 drafted at next() with set_chain_capture(true)");
+    if (tail) m.chain_build_rings();
     return draft_impl(token, false, times, block_size, nullptr, nullptr, nullptr, block_size, tail);
 }
 std::vector<std::uint8_t> DeviceDrafter::ring(std::uint32_t s) const { return impl_->stage[s].ring.download(impl_->stream); }
@@ -1638,7 +1654,10 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
     const std::uint64_t first = m.next + offset, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
     const auto ring_keys = static_cast<std::uint32_t>(tail ? first - oldest : (m.next > oldest ? m.next - oldest : 0U));
     const bool capture = m.chain_capture && offset == 0U && !batch_reply;
-    if (capture) m.chain_valid = false;
+    if (capture) {
+        m.chain_valid = false;
+        m.chain_built = false;
+    }
     std::uint32_t block_tokens[block_size + 1U] = {token, noise_token, noise_token, noise_token, noise_token, 0U};
     if (batch_reply) {
         check(hipMemcpyAsync(m.tokens.data, batch_tokens, sizeof(block_tokens), hipMemcpyDeviceToDevice, m.stream),
@@ -1663,9 +1682,9 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         enqueue_rms_norm(m.qa.data, rows, q_rank, s.q_norm.data, m.qan.data, m.stream);
         m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
         enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
-        m.kv_entries(s, m.xn.data, rows, first, m.block_entries.data);
-        if (capture) m.chain_capture_stage(si, first);
-        enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, m.block_entries.data, s.sinks.data,
+        std::uint8_t* const entries = capture ? m.chain_entries(si) : m.block_entries.data;  // capture: kept for block 2
+        m.kv_entries(s, m.xn.data, rows, first, entries);
+        enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, entries, s.sinks.data,
                                 m.key_scratch.data, m.o.data, m.stream);
         enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
         m.output_projection(s, m.y.data);

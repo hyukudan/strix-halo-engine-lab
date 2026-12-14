@@ -84,13 +84,14 @@ public:
     [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr,
                               std::uint32_t depth = block_size);
     // Chained windows (STRIX_DS41_DSPARK_CHAIN2, ds41_dspark.hpp ChainContext). set_chain_capture(true): every later
-    // single draft() at offset 0 also copies each stage's committed ring into a scratch ring and writes block 1's own
-    // kv entries into the scratch slots of positions next() .. next() + 4 (chain_scratch_bytes, allocated on first
-    // use; the committed rings are never written). draft_next_block(token, context): block 2 from `token` at positions
+    // single draft() at offset 0 keeps block 1's own kv entries of every stage (written there directly, no copy); a
+    // tail block 2 then builds each stage's scratch ring = its committed ring with those entries in the slots of
+    // positions next() .. next() + 4 (chain_scratch_bytes, allocated on first use; the committed rings are never
+    // written), so a window without a second block copies nothing. draft_next_block(token, context): block 2 from `token` at positions
     // next() + 5 .. next() + 9; ring = the committed rings with a gap at next() .. next() + 4, tail = the scratch rings
     // (needs the capture of the last draft at this next() and context). Nothing is appended; host-reference bits
     // (draft_block). Off (the default) adds no work to draft().
-    static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * window * entry_bytes;
+    static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * (window + block_size) * entry_bytes;
     void set_chain_capture(bool on);
     [[nodiscard]] Draft draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times = nullptr);
     struct DraftRequest {
