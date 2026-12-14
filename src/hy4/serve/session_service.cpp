@@ -206,8 +206,8 @@ PackFacts read_pack_facts(const Options& options) {
 
 PackFacts pack_facts(const Options& options, const gguf::FileInfo& info) {
     PackFacts facts;
-    const auto* arch = info.find_metadata("general.architecture");
-    if (!arch || arch->string_value.value_or("") != kArchitecture)
+    const weight::GgufMetadata fields{info};
+    if (!fields.architecture_is(kArchitecture))
         throw std::invalid_argument(options.gguf + ": not a " + std::string(kArchitecture) + " pack");
     const auto tmpl = fields.text("tokenizer.chat_template");
     if (!tmpl) throw std::invalid_argument(options.gguf + ": the pack carries no tokenizer.chat_template");

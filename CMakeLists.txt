@@ -3316,6 +3316,7 @@ if(BUILD_TESTING)
     # 32-pair passes that tile any row count, grids and scratch of a step.
     add_executable(strix-moe-rot-lut-rows-plan-tests tests/moe_rot_lut_rows_plan_tests.cpp)
     target_include_directories(strix-moe-rot-lut-rows-plan-tests PRIVATE include)
+    target_compile_features(strix-moe-rot-lut-rows-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-moe-rot-lut-rows-plan-tests)
     add_test(NAME strix-moe-rot-lut-rows-plan-tests COMMAND strix-moe-rot-lut-rows-plan-tests)
     set_tests_properties(strix-moe-rot-lut-rows-plan-tests PROPERTIES LABELS "cpu")

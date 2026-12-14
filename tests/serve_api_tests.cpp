@@ -41,6 +41,7 @@
 namespace {
 #ifdef _WIN32
 using TestSocket = SOCKET;
+constexpr TestSocket invalid_socket = INVALID_SOCKET;
 void close_socket(TestSocket fd) { (void)::closesocket(fd); }
 int socket_option(TestSocket fd,int level,int option,const void* value,int size) {
     return ::setsockopt(fd,level,option,static_cast<const char*>(value),size);
@@ -51,6 +52,7 @@ struct SocketRuntime {
 };
 #else
 using TestSocket = int;
+constexpr TestSocket invalid_socket = -1;
 void close_socket(TestSocket fd) { (void)::close(fd); }
 int socket_option(TestSocket fd,int level,int option,const void* value,socklen_t size) {
     return ::setsockopt(fd,level,option,value,size);
