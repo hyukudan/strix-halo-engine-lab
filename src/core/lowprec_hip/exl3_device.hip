@@ -42,60 +42,99 @@ struct Flagged {
 __device__ void transform(float (&values)[4], unsigned* failure) {
     core::hadamard128(values, threadIdx.x % 32U, Flagged{failure});
 }
-bool input_preload();
-// panels = false: rows x inputs; true: the prefill GEMMs' [K16][row][16] input panels.
-template <bool Preload = true>
-__device__ __forceinline__ void input_body(LinearView w, const float* x, unsigned rows, _Float16* out,
-                                           unsigned* failure, unsigned* maximum, std::size_t group, bool panels = false) {
-    if (group >= std::size_t(rows) * (w.inputs / 128)) return;
-    const auto row = unsigned(group / (w.inputs / 128)), begin = unsigned(group % (w.inputs / 128)) * 128;
-    const auto lane = threadIdx.x % 32;
-    float v[4];
-    if constexpr (Preload) {
-        float a[4]; std::uint16_t suh[4];
+// Block-level reduction (wave32 shuffle + 4-wave LDS) of unsigned abs-bit maxima:
+// unsigned integer max is associative/commutative with identity 0U across all IEEE 754 bit patterns
+// (including signed zero, subnormals, infinities and NaN payloads), so one atomicMax per CTA is bit-identical
+// to per-element atomicMax(maximum, bit_cast<unsigned>(v) & 0x7fffffffU).
+__device__ __forceinline__ void block_atomic_max(unsigned* maximum, unsigned local_max) {
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const auto i = begin + lane + 32 * j;
-            a[j] = x[std::size_t(row) * w.inputs + i]; suh[j] = load16(w.data + 2ULL * i);
-        }
-        // Consume all eight loads before the first volatile rounding boundary.
-        asm volatile("" : : "v"(a[0]), "v"(a[1]), "v"(a[2]), "v"(a[3]),
-                            "v"(suh[0]), "v"(suh[1]), "v"(suh[2]), "v"(suh[3]));
-#pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-            if (maximum) atomicMax(maximum, bit_cast<unsigned>(a[j]) & 0x7fffffffU);
-#pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const float scaled = materialize(a[j] * fp16_value(suh[j]));
-            v[j] = float(half(scaled, failure));
-        }
-    } else {
-#pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const auto i = begin + lane + 32 * j;
-            const float a = x[std::size_t(row) * w.inputs + i];
-            if (maximum) atomicMax(maximum, bit_cast<unsigned>(a) & 0x7fffffffU);
-            const float scaled = materialize(a * fp16_value(load16(w.data + 2ULL * i)));
-            v[j] = float(half(scaled, failure));
-        }
+    for (unsigned offset = 16U; offset >= 1U; offset >>= 1U) {
+        const unsigned peer = bit_cast<unsigned>(__shfl_xor(bit_cast<int>(local_max), static_cast<int>(offset), 32));
+        if (peer > local_max) local_max = peer;
     }
-    transform(v, failure);
-#pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const auto i = begin + lane + 32 * j;
-        out[panels ? std::size_t(i / 16) * rows * 16 + row * 16 + i % 16 : std::size_t(row) * w.inputs + i] = half(v[j], failure);
+    __shared__ unsigned wave_max[4];
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned wave = threadIdx.x >> 5U;
+    if (lane == 0U) wave_max[wave] = local_max;
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        unsigned block_max = wave_max[0];
+        if (wave_max[1] > block_max) block_max = wave_max[1];
+        if (wave_max[2] > block_max) block_max = wave_max[2];
+        if (wave_max[3] > block_max) block_max = wave_max[3];
+        if (block_max != 0U) atomicMax(maximum, block_max);
     }
 }
-template <bool Panels = false, bool Preload = true>
+bool input_preload();
+// panels = false: rows x inputs; true: the prefill GEMMs' [K16][row][16] input panels.
+template <bool Preload = true, bool TrackMax = false>
+__device__ __forceinline__ void input_body(LinearView w, const float* x, unsigned rows, _Float16* out,
+                                           unsigned* failure, [[maybe_unused]] unsigned* maximum, std::size_t group,
+                                           bool panels = false) {
+    unsigned local_max = 0U;
+    if (group < std::size_t(rows) * (w.inputs / 128)) {
+        const auto row = unsigned(group / (w.inputs / 128)), begin = unsigned(group % (w.inputs / 128)) * 128;
+        const auto lane = threadIdx.x % 32;
+        float v[4];
+        if constexpr (Preload) {
+            float a[4]; std::uint16_t suh[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const auto i = begin + lane + 32 * j;
+                a[j] = x[std::size_t(row) * w.inputs + i]; suh[j] = load16(w.data + 2ULL * i);
+            }
+            // Consume all eight loads before the first volatile rounding boundary.
+            asm volatile("" : : "v"(a[0]), "v"(a[1]), "v"(a[2]), "v"(a[3]),
+                                "v"(suh[0]), "v"(suh[1]), "v"(suh[2]), "v"(suh[3]));
+            if constexpr (TrackMax) {
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned abs_bits = bit_cast<unsigned>(a[j]) & 0x7fffffffU;
+                    if (abs_bits > local_max) local_max = abs_bits;
+                }
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const float scaled = materialize(a[j] * fp16_value(suh[j]));
+                v[j] = float(half(scaled, failure));
+            }
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const auto i = begin + lane + 32 * j;
+                const float a = x[std::size_t(row) * w.inputs + i];
+                if constexpr (TrackMax) {
+                    const unsigned abs_bits = bit_cast<unsigned>(a) & 0x7fffffffU;
+                    if (abs_bits > local_max) local_max = abs_bits;
+                }
+                const float scaled = materialize(a * fp16_value(load16(w.data + 2ULL * i)));
+                v[j] = float(half(scaled, failure));
+            }
+        }
+        transform(v, failure);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto i = begin + lane + 32 * j;
+            out[panels ? std::size_t(i / 16) * rows * 16 + row * 16 + i % 16 : std::size_t(row) * w.inputs + i] = half(v[j], failure);
+        }
+    }
+    if constexpr (TrackMax) block_atomic_max(maximum, local_max);
+}
+template <bool Panels = false, bool Preload = true, bool TrackMax = false>
 __global__ void input_kernel(LinearView w, const float* x, unsigned rows, _Float16* out,
                              unsigned* failure, unsigned* maximum) {
-    input_body<Preload>(w, x, rows, out, failure, maximum, std::size_t(blockIdx.x) * 4 + threadIdx.x / 32, Panels);
+    input_body<Preload, TrackMax>(w, x, rows, out, failure, maximum, std::size_t(blockIdx.x) * 4 + threadIdx.x / 32, Panels);
 }
 template <bool Panels = false>
 void launch_input(LinearView w, const float* x, unsigned rows, _Float16* out, unsigned* failure, unsigned* maximum, hipStream_t q) {
     const dim3 grid((rows * (w.inputs / 128) + 3) / 4);
-    if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, true>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, false>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
+    if (maximum) {
+        if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, true, true>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, false, true>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
+    } else {
+        if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, true, false>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (input_kernel<Panels, false, false>), grid, dim3(128), 0, q, w, x, rows, out, failure, maximum);
+    }
 }
 // Output transform and scale of one row's 128 core values v[j] (output begin + lane + 32j).
 __device__ __forceinline__ void output_values(LinearView w, unsigned begin, float (&v)[4], unsigned* failure) {
@@ -1344,47 +1383,60 @@ __device__ __forceinline__ void core_values(LinearView w, const float* source, u
 }
 // Panels/maximum: down's input as the prefill GEMMs' [K16][row][16] panels and
 // the product's abs-bits maximum (input_kernel's record of an FP32 product).
-template <bool Panels = false, bool Preload = true>
+template <bool Panels = false, bool Preload = true, bool TrackMax = false>
 __global__ void ffn_middle_kernel(LinearView gate, LinearView up, LinearView down, const float* g, unsigned gate_splits,
                                   const float* u, unsigned up_splits, unsigned rows, _Float16* out, unsigned* failure,
-                                  unsigned* maximum = nullptr) {
+                                  [[maybe_unused]] unsigned* maximum = nullptr) {
     const auto group = std::size_t(blockIdx.x) * 4 + threadIdx.x / 32;
-    if (group >= std::size_t(rows) * (down.inputs / 128)) return;
-    const auto row = unsigned(group / (down.inputs / 128)), begin = unsigned(group % (down.inputs / 128)) * 128;
-    const auto lane = threadIdx.x % 32;
-    float a[4], b[4], v[4];
-    core_values(gate, g, gate_splits, rows, row, begin, a, failure);
-    core_values(up, u, up_splits, rows, row, begin, b, failure);
-    std::uint16_t suh[4];
-    if constexpr (Preload) {
+    unsigned local_max = 0U;
+    if (group < std::size_t(rows) * (down.inputs / 128)) {
+        const auto row = unsigned(group / (down.inputs / 128)), begin = unsigned(group % (down.inputs / 128)) * 128;
+        const auto lane = threadIdx.x % 32;
+        float a[4], b[4], v[4];
+        core_values(gate, g, gate_splits, rows, row, begin, a, failure);
+        core_values(up, u, up_splits, rows, row, begin, b, failure);
+        std::uint16_t suh[4];
+        if constexpr (Preload) {
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) suh[j] = load16(down.data + 2ULL * (begin + lane + 32 * j));
-        asm volatile("" : : "v"(suh[0]), "v"(suh[1]), "v"(suh[2]), "v"(suh[3]));
-    }
+            for (unsigned j = 0; j < 4; ++j) suh[j] = load16(down.data + 2ULL * (begin + lane + 32 * j));
+            asm volatile("" : : "v"(suh[0]), "v"(suh[1]), "v"(suh[2]), "v"(suh[3]));
+        }
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const auto i = begin + lane + 32 * j;
-        const float product = gelu_tanh(a[j]) * b[j];
-        if (maximum) atomicMax(maximum, bit_cast<unsigned>(product) & 0x7fffffffU);
-        const std::uint16_t scale = Preload ? suh[j] : load16(down.data + 2ULL * i);
-        v[j] = float(half(materialize(product * fp16_value(scale)), failure));
-    }
-    transform(v, failure);
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto i = begin + lane + 32 * j;
+            const float product = gelu_tanh(a[j]) * b[j];
+            if constexpr (TrackMax) {
+                const unsigned abs_bits = bit_cast<unsigned>(product) & 0x7fffffffU;
+                if (abs_bits > local_max) local_max = abs_bits;
+            }
+            const std::uint16_t scale = Preload ? suh[j] : load16(down.data + 2ULL * i);
+            v[j] = float(half(materialize(product * fp16_value(scale)), failure));
+        }
+        transform(v, failure);
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const auto i = begin + lane + 32 * j;
-        out[Panels ? std::size_t(i / 16) * rows * 16 + row * 16 + i % 16 : std::size_t(row) * down.inputs + i] = half(v[j], failure);
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto i = begin + lane + 32 * j;
+            out[Panels ? std::size_t(i / 16) * rows * 16 + row * 16 + i % 16 : std::size_t(row) * down.inputs + i] = half(v[j], failure);
+        }
     }
+    if constexpr (TrackMax) block_atomic_max(maximum, local_max);
 }
 template <bool Panels = false>
 void launch_ffn_middle(LinearView gate, LinearView up, LinearView down, const float* g, unsigned gate_splits,
                        const float* u, unsigned up_splits, unsigned rows, _Float16* out, unsigned* failure,
                        unsigned* maximum, hipStream_t q) {
     const dim3 grid((rows * (down.inputs / 128) + 3) / 4);
-    if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, true>), grid, dim3(128), 0, q, gate, up, down,
-                                           g, gate_splits, u, up_splits, rows, out, failure, maximum);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, false>), grid, dim3(128), 0, q, gate, up, down,
-                            g, gate_splits, u, up_splits, rows, out, failure, maximum);
+    if (maximum) {
+        if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, true, true>), grid, dim3(128), 0, q, gate, up, down,
+                                               g, gate_splits, u, up_splits, rows, out, failure, maximum);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, false, true>), grid, dim3(128), 0, q, gate, up, down,
+                                g, gate_splits, u, up_splits, rows, out, failure, maximum);
+    } else {
+        if (input_preload()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, true, false>), grid, dim3(128), 0, q, gate, up, down,
+                                               g, gate_splits, u, up_splits, rows, out, failure, maximum);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ffn_middle_kernel<Panels, false, false>), grid, dim3(128), 0, q, gate, up, down,
+                                g, gate_splits, u, up_splits, rows, out, failure, maximum);
+    }
 }
 std::size_t transformed_bytes(LinearView w, unsigned rows) {
     return (std::size_t(rows) * w.inputs * sizeof(_Float16) + 255) / 256 * 256;
