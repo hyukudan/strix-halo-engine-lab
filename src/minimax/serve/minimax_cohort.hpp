@@ -857,9 +857,7 @@ struct DrafterPolicy {
     bool live_gate = false;       // the route picks each round's drafts from observed acceptance (probe-v1 prose)
     std::uint64_t chunk_rows = 0; // the engine's prefill chunk: a longer prompt's context yields to a resident prefix
                                   // (so does every prompt of at least kPrefixYieldRows rows)
-    std::uint64_t max_rows = 0;   // longest prompt that may hold a context: the context capacity by default (the prefill
-                                  // streams each chunk's taps), the engine's prefill chunk with
-                                  // STRIX_MM_SERVE_DSPARK_LONG=0 (longer prompts then keep the grouped prefill, no taps)
+    std::uint64_t max_rows = 0;   // one engine chunk or the context capacity when streaming taps are admitted
     std::function<std::string(const std::vector<std::uint32_t>&)> prompt_text;
 };
 

@@ -32,6 +32,9 @@ inline std::uint32_t route_row_status(const std::uint32_t* indices, const float*
     return status;
 }
 
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
 inline constexpr std::uint64_t route_status_offset(std::uint64_t slots) noexcept {
     // The existing Q4K A8 status binding requires 16-byte alignment.
     return (slots * sizeof(std::uint32_t) + 15U) & ~std::uint64_t{15U};

@@ -411,6 +411,30 @@ prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
 cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
 pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
 
+### Solo-prefill parity (served prompt = CLI geometry)
+
+An engine whose served prefill had one interleave chunk for every prompt binds
+the shared `serve::SoloPrefill` policy (`strix/serve/solo_prefill.hpp`,
+`serve::bind_solo_prefill`). The unbounded slice is then the whole slot, and
+the interleave chunk is used only for pieces beside decoding lanes. The
+decoder picks the geometry once per prompt, from the call that opens it (or
+the first call after a prefix restore):
+
+- **Solo**: the opening call holds every row, which happens only while no
+  other lane decodes. The engine gets the whole prompt and cuts it into its own
+  max-rows calls, as the rank CLI does. Its FAST admission (the ladder regime:
+  prompt, lanes, call rows) gets the CLI's inputs, so the same levers apply.
+- **Interleaved**: the opening call is shorter. The prompt keeps the chunk
+  geometry until it ends, even if the decoders finish in the meantime.
+
+EXACT keeps its bits: on an engine whose EXACT cores give the same bits at any
+call size (GLM X3 vs TM16), only the schedule changes.
+`STRIX_SERVE_SOLO_WHOLE_PROMPT=0` restores the incumbent: every prompt runs in
+chunks. Both ranks of a pair must agree, and the GLM pair hello carries the
+switch. The GLM cohort route binds the policy and prints
+`solo-prefill=whole|chunked` on its `cohort route` line. DeepSeek V4.1 and
+MiniMax already bind the whole slot as their unbounded slice.
+
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.
 It prints the joiner's time to first token, the decoding chats' largest gap and
@@ -1389,8 +1413,9 @@ report cold load time, rings, nested tap banks and peak memory separately from g
 The frozen prior is **structural-v1**: eligible C1 prompts with JSON/code markers
 or at least 6551 tokens enter the legacy automatic controller. Ordinary prose of every
 language stays plain without neural probes. The server defaults to **probe-v1**, which adds
-prose on routes that gate drafts on observed acceptance and keeps contexts for prompts above
-one prefill chunk ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
+prose on routes that gate drafts on observed acceptance. With one slot, prompts above one
+prefill chunk keep interleaved prefill by default. Set `STRIX_MM_SERVE_DSPARK_LONG=1` to admit
+streamed contexts for them ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
 or `--dspark-prior unqualified-v1` for conservative plain admission; CLI overrides env.
 The [frozen feature definitions and thresholds](dspark-auto-qualification.md#frozen-structural-v1-features)
 are host-only and evaluated on rank 0. Context-bearing prompts use chunk-serial tap
@@ -1411,9 +1436,13 @@ Target calls, original row shapes and split policies stay fixed. Runtime mode, p
 context count and concurrency eligibility are reported by `/admin/sched`; request timings report
 `dspark_mode`, `dspark_reason`, `dspark_context`. Status snapshots can lag one returned boundary.
 
-MiniMax HTTP loads and enables its prefill exchange module by default on USB4, matching
-the rank route. `STRIX_MM_SERVE_PFX=0` restores the communicator route; `STRIX_MM_PFX`
-retains its explicit on/load/off control. Baseline mode keeps the previous default.
+MiniMax HTTP with one slot uses the communicator for FP32 prefill. USB4 with multiple slots
+or an admitted packed wire defaults to the prefill exchange module (PFX). Outside baseline
+mode, `STRIX_MM_SERVE_PFX=1` requests PFX and `0` requests the communicator. The rank-level
+`STRIX_MM_PFX=on|load|off` override and packed wire requirements still apply.
+`--print-effective-config` reports `serve.pfx_default` before the rank override and
+`serve.dspark_long` before request admission. For multi-chunk prompts the rank log records
+the actual exchange, first unit width and whether a tap sink requires serial execution.
 The cohort route orders tap appends on the target/drafter null stream;
 `STRIX_MM_SERVE_APPEND_SYNC=1` restores the extra device-wide append fence.
 Long-context and append-fence native qualification remains pending.

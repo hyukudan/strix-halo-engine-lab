@@ -6,6 +6,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/engine.hpp"

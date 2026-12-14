@@ -337,7 +337,17 @@ void check_spec_mtp() {
     const auto anchor = seeded.prefill(prompt);
     source.finish_prompt(anchor);
     const auto seeds = hb::rows::parse_verify_seeds("44.6,52.4,60,67.5,74.9,82.3,89.6,97");
-    hb::rows::seed_spec_options(oo, 0, 2, 0, 0, seeds);
+    struct Probe {
+        unsigned steps = 0, rewinds = 0;
+        std::uint32_t token = 0;
+        void step_greedy(std::uint32_t id) { ++steps; token = id; }
+        void rewind() { ++rewinds; }
+    } probe;
+    const auto skipped = strix::spec::probe_verify_step(probe, anchor, seeds);
+    CHECK(!skipped && probe.steps == 0U && probe.rewinds == 0U);
+    CHECK(strix::spec::probe_verify_step(probe, anchor).has_value());
+    CHECK(probe.steps == 2U && probe.rewinds == 2U && probe.token == anchor);
+    hb::rows::seed_spec_options(oo, skipped.value_or(0.0), 2, 0, 0, seeds);
     CHECK(oo.verify_ms == seeds);
     const auto result = hb::rows::spec_decode(seeded, prompt, anchor, n, oo, source);
     CHECK(result.ids == plain);

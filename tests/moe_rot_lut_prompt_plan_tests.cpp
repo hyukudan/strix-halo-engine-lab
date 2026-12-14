@@ -208,6 +208,12 @@ void qwen4_q4k_route() {
     check(!plan::lookup_open(undeclared) && !plan::lookup_open(golden) && !plan::lookup_open(tap) &&
               !plan::lookup_open({2, -1, false}) && !plan::lookup_open({1, 0, false}),
           "an undeclared or nested reference scope and a tap stay closed");
+    // A closed-lookup decline names the scope that held the rows; an open scope adds nothing to its decline rows.
+    check(plan::scope_suffix(walk).empty() && plan::scope_suffix(open).empty(), "an open scope adds no suffix");
+    check(plan::scope_suffix(undeclared) == " (suspend_depth=1 walk_depth=-1 tap=0)" &&
+              plan::scope_suffix(golden) == " (suspend_depth=2 walk_depth=1 tap=0)" &&
+              plan::scope_suffix(tap) == " (suspend_depth=1 walk_depth=1 tap=1)",
+          "a closed scope names its depths and tap");
 
     // 32K prompt (32,768 tokens, T 16384) and the 11.7K prompt, in the pack's width pairs (lut4+6: 4-bit gate / up with a
     // 4-bit or 6-bit down, and 6-bit gate / up).

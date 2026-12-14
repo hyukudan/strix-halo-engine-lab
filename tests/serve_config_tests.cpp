@@ -52,6 +52,24 @@ int main() try {
         b.prefill_exact_fp16 && a.prefill_exact_fp16 == b.prefill_exact_fp16 && a.prefill_disabled != 0U && a.prefill_disabled == b.prefill_disabled,
         "argv and TOML resolve to the same effective options");
 #endif
+    const std::string moe = "moe_topk = 12\nmoe_norm_scale = \"eq4\"\n";
+    const auto width = cf::expand_text(moe, "/cfg/serve.toml", {"decoder", "model.gguf", "1", "--no-mtp"}, table);
+    check(join(width.argv).find("--moe-topk 12 ") != std::string::npos &&
+          join(width.argv).find("--moe-norm-scale eq4 ") != std::string::npos, "MoE config uses the shared switches");
+    for (const auto& args : {std::vector<std::string>{"decoder","model.gguf","1","--moe-topk","off"},
+                             std::vector<std::string>{"decoder","model.gguf","1","--moe-topk=off"}}) {
+        const auto off = cf::expand_text(moe, "/cfg/serve.toml", args, table);
+        check(off.argv == args && off.effective.find("eq4") == std::string::npos, "CLI off cancels the inherited scale");
+    }
+    const auto plain = cf::expand_text(moe, "/cfg/serve.toml",
+        {"decoder", "model.gguf", "1", "--moe-norm-scale", "none"}, table);
+    check(join(plain.argv).find("--moe-topk 12 ") != std::string::npos &&
+          join(plain.argv).find("eq4") == std::string::npos, "plain CLI override retains the configured width");
+#if !defined(STRIX_TEST_CONFIG_EXPANSION_ONLY)
+    const auto file_options = parse(width.argv);
+    check(file_options.moe_request.width == 12U && file_options.moe_request.scale == strix::moe::NormScale::eq4 &&
+          file_options.target_only_requested, "file expansion reaches the target-only decoder");
+#endif
     const auto pair_file = cf::expand_text("pair_form = \"layer-pair-serve\"\ncontext = 8192\n[http]\nserve = true\n",
         "/cfg/serve.toml", {"decoder", "model.gguf", "--profile", "exact"}, table);
     check(join(pair_file.argv).find("--pair-form layer-pair-serve ") != std::string::npos,

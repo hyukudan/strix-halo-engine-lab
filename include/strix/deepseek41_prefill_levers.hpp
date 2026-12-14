@@ -256,6 +256,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_W4A4_A8_LAYERS", PrefillLeverClass::runtime},  // extra A8 layers, effective mask voted per request
     {"STRIX_DS41_W4A4_CACHE_LAYERS", PrefillLeverClass::runtime},  // read per admission (two ranks: per D1 vote)
     {"STRIX_DS41_W4A4_MIN_ROWS", PrefillLeverClass::runtime},  // read per run (two ranks: voted per D1 request)
+    {"STRIX_DS41_W4A4_WEIGHT", PrefillLeverClass::reload},  // read once per process (the step tables are searched once)
     {"STRIX_LOAD_HASH_OUT", PrefillLeverClass::reload},
     {"STRIX_SESSION_CACHE", PrefillLeverClass::reload},
     {"STRIX_SESSION_DIR", PrefillLeverClass::reload},

@@ -12,6 +12,7 @@
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hy4_speculation.hpp"
+#include "strix/decode_head_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
@@ -41,9 +42,9 @@
 
 namespace strix::hy4::hipbind::rows {
 
-// Rows of one verify pass: the q8_rows direct / stepped forms keep the single-row arithmetic up to 8 rows and the shared
-// device greedy selects 1..8 rows (strix::hip_greedy_rows_max).
-inline constexpr std::uint32_t kMaxVerifyRows = 8;
+// One slot's list and verification window. A packed pass may hold more rows:
+// the Q8 projections and device greedy each run in narrow windows.
+inline constexpr std::uint32_t kMaxVerifyRows = ::strix::decode::kQ8WindowRows;
 inline constexpr std::uint32_t kMaxServeSlots = 32;
 // Keep at least one full window beyond the live anchors.
 [[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
@@ -193,6 +194,7 @@ using MtpDrafter = spec::MtpChain<MtpEngine<Fwd>, spec::EngineChainDev>;
 template <class Fwd>
 class SlotEngine {
 public:
+    static constexpr std::uint32_t kMaxSlotWindow = kMaxVerifyRows;
     struct Cfg { std::uint32_t hidden = 0, vocab = 0; };
     using Rows = typename MtpEngine<Fwd>::Rows;
     using MtpOut = Rows;

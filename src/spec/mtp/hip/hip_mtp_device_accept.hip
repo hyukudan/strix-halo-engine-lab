@@ -5,7 +5,7 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/host_phase_timing.hpp"
 
 #include <algorithm>

@@ -56,8 +56,21 @@ SITE_TIERS = {
     "STRIX_H3_TE_GEMM_PIPE": "exact",
     "STRIX_H3_TE_VISION_GROUP": "exact",
     "STRIX_H3_TE_UPLOAD_BATCH": "exact",
+    # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
+    "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # Only a scheduling choice inside the existing BF16 rowgroup identity.
+    "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
+    "STRIX_INTEL_REFERENCE_BATCH": "exact",
+    "STRIX_INTEL_REFERENCE_REUSE": "exact",
+    "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
+    # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
+    "STRIX_QPF2K_MOE_H_FP16": "fast",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
@@ -147,6 +160,8 @@ SITE_TIERS = {
     "STRIX_DIST_GPU_WEIGHTED": "exact",
     "STRIX_DIST_GPU_SPREAD_CABLES": "exact",
     "STRIX_DIST_GPU_CABLE_SHARES": "exact",
+    # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
+    "STRIX_DIST_GPU_FUSED_PAIR": "exact",
     "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
@@ -165,6 +180,8 @@ SITE_TIERS = {
     "STRIX_DS41_W4A4_A8_LAYERS": "fast",
     # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
     "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
+    # Same document: the weight image rule of that body (mse_s16 = contract dense-iu4a4-rot-v3; FAST MoE only).
+    "STRIX_DS41_W4A4_WEIGHT": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
     # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
     # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.

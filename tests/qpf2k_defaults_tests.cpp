@@ -62,10 +62,26 @@ void policy_tests() {
         const auto put = [](Environment& e) { return [&e](const char* name, const char* value) {
             e.emplace(name, value); return true; }; };
         Environment served;
-        expect(qpf2k::apply_organization(server, get(served), put(served)) == qpf2k::prefill_organization_items &&
+        expect(qpf2k::apply_organization(server, get(served), put(served)) ==
+                (qpf2k::prefill_organization_items | qpf2k::window_step_items) &&
             served.at("STRIX_PREFILL_PIPE") == "255" && qpf2k::serving_pipe_mask == 0xffU && served.at("STRIX_PREFILL_PLE_BATCH") == "1" &&
-            !served.contains("STRIX_PLE_RECLAIMABLE") && !served.contains("STRIX_DISPATCH_FUSE") &&
-            !served.contains("STRIX_QPF2K_SCHED"), "server organisation carries no reclamation, decoding or startup item");
+            !served.contains("STRIX_PLE_RECLAIMABLE") && !served.contains("STRIX_QPF2K_SCHED"),
+            "server organisation carries no reclamation or startup item");
+        // The decoder's window-step organisation rides with it: the values of the single-request owner.
+        expect(served.at("STRIX_DISPATCH_FUSE") == "1" && served.at("STRIX_LM_HEAD_ROWS_LEAN") == "2" &&
+            served.at("STRIX_LM_HEAD_COHORT_LEAN") == "1", "server organisation takes the window-step items");
+        Environment switched{{"STRIX_DISPATCH_FUSE", "0"}, {"STRIX_LM_HEAD_ROWS_LEAN", "0"}};
+        expect(!(qpf2k::apply_organization(server, get(switched), put(switched)) &
+                 (qpf2k::bit(qpf2k::Item::dispatch_fuse) | qpf2k::bit(qpf2k::Item::rows_lean))) &&
+            switched.at("STRIX_DISPATCH_FUSE") == "0" && switched.at("STRIX_LM_HEAD_ROWS_LEAN") == "0" &&
+            switched.at("STRIX_LM_HEAD_COHORT_LEAN") == "1", "each window-step item keeps its own off switch on the server");
+        Environment rotary;
+        const auto yarn = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server, false, false);
+        expect(qpf2k::apply_organization(yarn, get(rotary), put(rotary)) == qpf2k::prefill_organization_items &&
+            !rotary.contains("STRIX_DISPATCH_FUSE") && !rotary.contains("STRIX_LM_HEAD_ROWS_LEAN") &&
+            !rotary.contains("STRIX_LM_HEAD_COHORT_LEAN"), "the YaRN server organisation leaves the window-step items out");
+        for (const auto item : {qpf2k::Item::cohort_lean, qpf2k::Item::rows_lean, qpf2k::Item::dispatch_fuse})
+            expect(qpf2k::serving_exclusion_reason(item) != nullptr, "an excluded window-step item states its reason");
         Environment single;
         expect(qpf2k::apply_organization(qpf2k::admitted_organization(qpf2k::PrefillOwner::single_request),
             get(single), put(single)) == all && single.at("STRIX_PREFILL_PIPE") == "255",

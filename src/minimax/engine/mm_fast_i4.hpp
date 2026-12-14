@@ -1,6 +1,8 @@
 #pragma once
 // Host-only model scheduling glue. All conversion and arithmetic stay in the library.
 #include "moe_core/int4_layer_policy.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 
 #include <array>
 #include <cstddef>
@@ -10,6 +12,20 @@
 #include <string_view>
 
 namespace strix::minimax::engine::fast_i4 {
+// The rotated g32 path uses the model's policy, independent of the transient g64 layer mask.
+struct RotatedW4a4 {
+    bool enabled = false;
+    static constexpr auto policy = STRIX_A4_POLICY(::strix::model_data::minimax_m3_1_flash::moe);
+    constexpr bool layer(unsigned l) const {
+        namespace a4 = ::strix::lowprec::a4;
+        namespace model = ::strix::model_data::minimax_m3_1_flash;
+        return enabled && l >= model::moe::first_layer && l < model::dims::layers &&
+               policy.act_class(l, a4::Projection::gate_up) == a4::ActClass::a4 &&
+               policy.act_class(l, a4::Projection::down) == a4::ActClass::a4;
+    }
+    constexpr bool runs(unsigned l, std::size_t rows) const { return rows > 8 && layer(l); }
+};
+
 enum class Scope { all, gate_up };
 // The shared IU4 projection-scope words (moe_core::parse_int4_scope); this engine's default is all.
 inline Scope scope(const char* value) {

@@ -38,6 +38,16 @@ inline constexpr unsigned kExperts = 384U, kTopK = 6U, kHidden = 5120U, kInter =
 using ::strix::ds41::w4a4_cache::kPolicy;
 
 using ::strix::ds41::w4a4_cache::policy_layer;
+// The weight rule of each projection's image: the policy's, or the 16-level rule (STRIX_DS41_W4A4_WEIGHT=mse_s16). The step
+// search and the code encode take the same rule (the encode reads only its code range).
+[[nodiscard]] inline csr::rot::WeightRule weight_rule(::strix::lowprec::a4::Projection p) {
+    return ::strix::ds41::w4a4_cache::weight_s16() ? csr::rot::WeightRule::mse_s16 : csr::weight_rule(kPolicy.of(p).weight);
+}
+// The summary's name of that rule (gate / up and down share the policy's word).
+[[nodiscard]] inline const char* weight_rule_name() {
+    if (::strix::ds41::w4a4_cache::weight_s16()) return "mse_s16";
+    return kPolicy.gate_up.weight == ::strix::lowprec::a4::WeightRule::mse_clip ? "mse_clip" : "amax";
+}
 static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 shape");
 
 // FAST / TURBO class and the explicit opt-in. nullptr: selected; else the decline reason (printed once per reason). Two
@@ -50,15 +60,16 @@ static_assert(csr::supported(kHidden, kInter), "DS41 routed geometry is a W4A4 s
     if (expert_tp) return "expert tensor parallel runs a half expert set";
     return nullptr;
 }
-[[nodiscard]] inline std::optional<std::uint64_t> extra_a8() {
+[[nodiscard]] inline std::optional<::strix::ds41::w4a4_cache::A8Override> extra_a8() {
     const char* text = ::strix::envcfg::text("STRIX_DS41_W4A4_A8_LAYERS");
     return ::strix::ds41::w4a4_cache::a8_layers(text ? text : "");
 }
-inline constexpr const char* kBadA8 = "invalid STRIX_DS41_W4A4_A8_LAYERS (expected none or comma-separated layers/ranges in 0..39)";
+inline constexpr const char* kBadA8 = "invalid STRIX_DS41_W4A4_A8_LAYERS (expected none or comma-separated layers/ranges in 0..39, each optionally :all or :down)";
 // Per layer: nullptr = this layer runs on the shared body; "" = the policy keeps it at A8 (not a decline); else the reason.
 [[nodiscard]] inline const char* layer_reason(std::uint32_t layer, std::uint32_t top_k, std::uint32_t experts, std::uint32_t hidden,
                                               std::uint32_t inter) {
     if (top_k != kTopK || experts != kExperts || hidden != kHidden || inter != kInter) return "geometry is not the DS41 routed shape";
+    if (const char* why = ::strix::ds41::w4a4_cache::policy_reason()) return why;
     return policy_layer(layer) ? nullptr : "";
 }
 inline void decline_once(const char* reason) {
@@ -200,12 +211,15 @@ public:
     // same bytes). A layer with resident codes (allocate) is encoded into its own buffer the first time and reads it with
     // no encode while its key stands; the first pass of the prompt still clears its status word.
     // A layer with no rows on this rank never gets past the first line: no table, no encode.
+    // full = false (route kRouteGateUp, a ":down" A8 fallback): gate / up only. `slots` takes the activated rows h
+    // ([row * K + slot][kInter] FP32, held experts only) for the engine's incumbent A8 down (PrefillMoe::down_from_slots);
+    // only the gate / up codes are encoded (the key carries the form, so a later full pass of the layer encodes again).
     void run(std::uint32_t layer, const std::uint8_t* gate, const std::uint8_t* up, const std::uint8_t* down, const std::uint32_t* ids,
-             unsigned rows, const std::int8_t* codes, const float* deltas, float limit, float* slots, hipStream_t st) {
+             unsigned rows, const std::int8_t* codes, const float* deltas, float limit, float* slots, hipStream_t st, bool full = true) {
         if (rows == 0U) return;
         if (window_ == 0U || !holds(layer)) throw std::logic_error("deepseek41 prefill: W4A4 pass before allocate");
         mc_ = window_;
-        const Prepared key{layer, gate, up, down};
+        const Prepared key{layer, gate, up, down, full};
         const bool resident = cache_on_[layer] != 0U;
         if (!resident) {
             if (!(prepared_ == key)) prepare(key, scratch_.p, st);
@@ -218,15 +232,21 @@ public:
             ++hits_;
         }
         std::uint8_t* const codes_image = resident ? cache_[layer].p : scratch_.p;
-        const csr::Image image = csr::stream_image(codes_image, layers_[layer].p, owned_.count(), kHidden, kInter, true);
+        // The full layout in both forms: the gate / up codes sit at the same offset, the down part is unused when !full.
+        const csr::Image image = csr::stream_image(codes_image, layers_[layer].p, owned_.count(), kHidden, kInter, full);
+        const std::size_t unit = full ? kHidden : kInter;  // floats per slot row: down outputs, or h
         // A retained A8 slot buffer can be wider than this admission. Reuse the
         // bounded CSR workspace in stream order, preserving every raw slot offset.
         for (std::size_t row = 0; row < rows; row += window_) {
             const auto n = std::min(window_, rows - static_cast<unsigned>(row));
-            const routed::Buffers b{plan_.p, workspace_.p, slots + row * kTopK * kHidden, status_.p + layer};
+            const routed::Buffers b{plan_.p, workspace_.p, slots + row * kTopK * unit, status_.p + layer};
             const routed::A8Rows input{codes + row * kHidden, deltas + row * (kHidden / 32U), kHidden};
-            check(routed::enqueue_owned<kExperts, kTopK>(ids + row * kTopK, n, window_, owned_, input, Act{limit}, image, b, st),
-                  "w4a4 owned routed pass");
+            if (full)
+                check(routed::enqueue_owned<kExperts, kTopK>(ids + row * kTopK, n, window_, owned_, input, Act{limit}, image, b, st),
+                      "w4a4 owned routed pass");
+            else
+                check(routed::enqueue_owned_gate_up<kExperts, kTopK>(ids + row * kTopK, n, window_, owned_, input, Act{limit}, image, b, st),
+                      "w4a4 owned gate/up pass");
         }
     }
     // A new prompt: settle reads the status words of the layers this prompt prepares. Resident codes an earlier prompt
@@ -284,6 +304,7 @@ private:
         const std::uint8_t* gate = nullptr;
         const std::uint8_t* up = nullptr;
         const std::uint8_t* down = nullptr;
+        bool full = true;  // down codes encoded too (false: gate / up only, route kRouteGateUp)
         bool operator==(const Prepared&) const = default;
     };
     [[nodiscard]] std::size_t table_floats() const { return csr::step_table_floats(owned_.count(), kHidden, kInter, true); }
@@ -317,15 +338,18 @@ private:
         const auto& ev = events_[timed_++];
         check(hipEventRecord(ev[0], st), "w4a4 timing");
         if (built_[layer] == 0U) {
-            check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, kInter, true, csr::weight_rule(kPolicy.gate_up.weight),
-                                                      csr::weight_rule(kPolicy.down.weight), layers_[layer].p, st),
+            check(csr::hip::enqueue_stream_gguf_steps(w, owned_.count(), kHidden, kInter, true, weight_rule(::strix::lowprec::a4::Projection::gate_up),
+                                                      weight_rule(::strix::lowprec::a4::Projection::down), layers_[layer].p, st),
                   "w4a4 step table");
             built_[layer] = 1U;
             ++built_now_;
         }
         check(hipEventRecord(ev[1], st), "w4a4 timing");
         check(hipMemsetAsync(status_.p + layer, 0, 4U, st), "w4a4 status clear");
-        check(csr::hip::enqueue_stream_gguf(w, owned_.count(), kHidden, kInter, true, layers_[layer].p, codes, st), "w4a4 stream codes");
+        check(csr::hip::enqueue_stream_gguf(w, owned_.count(), kHidden, kInter, key.full, layers_[layer].p, codes, st,
+                                            weight_rule(::strix::lowprec::a4::Projection::gate_up),
+                                            weight_rule(::strix::lowprec::a4::Projection::down)),
+              "w4a4 stream codes");
         check(hipEventRecord(ev[2], st), "w4a4 timing");
         if (codes == scratch_.p) prepared_ = key;
         else {

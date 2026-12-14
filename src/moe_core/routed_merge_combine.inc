@@ -36,7 +36,7 @@ __global__ __launch_bounds__(256) void moe_routed_merge_combine_kernel(const Dot
             const auto* slot = raw + static_cast<std::uint64_t>(k) * hidden;
             float2 v;
             if constexpr (std::is_same_v<Dot, std::uint16_t>)
-                v = make_float2(strix::moe_route_bf16_load(slot, 0U), strix::moe_route_bf16_load(slot, 1U));
+                v = strix::moe_route_bf16_load_pair(slot, 0U);
             else v = *reinterpret_cast<const float2*>(slot);
             a = fmaf(w[k], v.x, a);
             b = fmaf(w[k], v.y, b);

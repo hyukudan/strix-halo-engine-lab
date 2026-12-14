@@ -65,6 +65,7 @@
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/spec/mtp/mtp_draft_activation.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/linux_uma_observation.hpp"
@@ -342,7 +343,15 @@ inline std::string batch_service_receipt(const BatchServiceStats& s) {
 using MtpServeRunner = std::function<MtpServeResult(const MtpServeRequest&)>;
 using MtpDecodeServe = std::function<void(const MtpServeRunner&,bool selection_mtp_available)>;
 class MtpBatchRunner;
-struct MtpBatchSlotSetup;
+// Complete the slot type before instantiating the target owner's vector.
+struct MtpDecodeTargetParents;
+using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
+struct MtpBatchSlotSetup {
+    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
+    SerialSessionContext* session = nullptr;
+    DirectLaunchDispatcher* dispatcher = nullptr;
+    MtpDecodeWindowFactory make_window;
+};
 // Batched decoding (--http-batch, cohort requests on the tiled prompt): after the calibration replay the
 // bridge builds one slot per request it can hold and hands the runner to this hook.
 using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
@@ -516,7 +525,6 @@ inline std::string mtp_sampling_receipt(const MtpCliOptions& m,const TokenSample
     out<<"}";
     return out.str();
 }
-using MtpDecodeWindowFactory=std::function<std::shared_ptr<HipMtpWindowVerifier>(std::shared_ptr<HipMtpTargetHidden>)>;
 struct MtpDecodeQualificationContext {
     const Options& options;
     std::shared_ptr<MtpDecodeTargetParents> parents;
@@ -938,6 +946,7 @@ public:
         // This unit's tap rows: after any stashed tail rows (drain_priming primes those and clears the count).
         std::byte* const tap=block_hidden_+static_cast<std::size_t>(tail_stash_rows_)*width_;
         if(stash_tail_rows(block,grouped)) return;
+        if(block.owner==tiled_.block_owner.get())++block_owner_units_;
         drain_priming();
         check_yarn_memory();
         if(block.capture && rows!=tiled_.rows)++small_units_;      // STRIX_BATCH_PROMPT_SMALL: a T block run as tail-size units
@@ -978,6 +987,7 @@ public:
             // block (the predictor, its stream, the held row and this block's tap buffer are the worker's until the drain).
             if(pipe_worker()) {submitter_=std::async(std::launch::async,submit);priming_=true;}
             else priming_=submit();
+            priming_block_owner_=block.owner==tiled_.block_owner.get();   // whose chain is in flight (stash_tail_rows)
             std::swap(block_hidden_,spare_hidden_);
             pos_+=rows;
             if(!priming_) report_progress();
@@ -1289,17 +1299,22 @@ private:
         if(hipStreamQuery(static_cast<hipStream_t>(runtime_.resources().stream()))==hipErrorNotReady) {(void)hipGetLastError();return false;}
         return true;
     }
-    // STRIX_MTP_PRIME_TAIL_STASH (default on): a tail unit that finishes while the previous block's predictor rows still
-    // run on the MTP stream does not wait for them. Its tap rows stay in the free tap buffer after the rows stashed before
-    // it, and drain_priming primes the stash as one chain behind them: the same rows, next tokens and order as unit by
-    // unit, so the predictor state is unchanged (priming batch composition does not change it: docs/measured-gains.md,
+    // STRIX_MTP_PRIME_TAIL_STASH (default 1): a tail unit that finishes while the predictor rows of a single-pass block
+    // still run on the MTP stream does not wait for them. Its tap rows stay in the free tap buffer after the rows stashed
+    // before it, and drain_priming primes the stash as one chain behind them: the same rows, next tokens and order as unit
+    // by unit, so the predictor state is unchanged (priming batch composition does not change it: docs/measured-gains.md,
     // "Qwen MTP priming in 64-row groups"). The long chain of a single-pass block (STRIX_QPF2K_T16K_SINGLE_PASS) then
-    // runs under every tail unit instead of being waited for after the first. Not for T blocks, the final unit, prompt
-    // groups, batch certification, the prefix cache, deferred staging or state export.
+    // runs under every tail unit instead of being waited for after the first. Scope (spec::mtp_defer::tail_stash_admit):
+    // only units of a tail owner, and by default only behind the chain of a prompt whose block part was one unit; 2 adds
+    // the last block of a multi-block prompt, 0 is off. A unit of the block owner (a T block, or a partial / merged block
+    // shorter than T) never stashes: its own rows are a long chain that must build behind the units after it. Not for the
+    // final unit, prompt groups, batch certification, the prefix cache, deferred staging or state export.
     bool stash_tail_rows(const Block& block,bool grouped) {
-        static const bool on=strix::envcfg::flag("STRIX_MTP_PRIME_TAIL_STASH",true);
-        if(!on || !priming_ || !pipe_mtp() || block.final || block.capture || grouped || batch_ || tiled_.cache || capture_ ||
-           deferred_.stash || rtx_state_export_request() || block.rows>=tiled_.rows || !pos_ || priming_settled()) return false;
+        static const auto mode=strix::spec::mtp_defer::tail_stash_mode(strix::envcfg::integer("STRIX_MTP_PRIME_TAIL_STASH",1));
+        if(!priming_ || !pipe_mtp() || block.final || block.capture || grouped || batch_ || tiled_.cache || capture_ ||
+           deferred_.stash || rtx_state_export_request() || block.rows>=tiled_.rows || !pos_ ||
+           !strix::spec::mtp_defer::tail_stash_admit(mode,block.owner==tiled_.block_owner.get(),priming_block_owner_,block_owner_units_) ||
+           priming_settled()) return false;
         if(!tail_stash_rows_) tail_stash_pos_=pos_;
         if(tail_stash_pos_+tail_stash_rows_!=pos_) throw std::logic_error("tiled MTP tail stash is not contiguous");
         tail_stash_rows_+=block.rows;
@@ -1567,6 +1582,8 @@ private:
     bool adopted_=false,window_refused_=false,priming_=false;
     std::uint32_t tail_stash_rows_=0;  // tail rows whose priming waits behind the previous block's (stash_tail_rows)
     std::uint64_t tail_stash_pos_=0,tail_stash_units_=0;
+    std::uint64_t block_owner_units_=0;  // units this prompt ran on the block (T) owner
+    bool priming_block_owner_=false;     // the in-flight async predictor chain was submitted by a block-owner unit
     const char* row_class_note_="";   // the row-class capture at this prompt's class point: "captured" or why not
     int balanced_=-1;
     HipPrefixStateCacheSession::Capture capture_;
@@ -1707,12 +1724,6 @@ struct MtpBatchRequest {
 struct MtpCacheConversation {
     std::string id;
     serve::CacheRetention retention=serve::CacheRetention::server_policy;
-};
-struct MtpBatchSlotSetup {
-    std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
-    SerialSessionContext* session = nullptr;
-    DirectLaunchDispatcher* dispatcher = nullptr;
-    MtpDecodeWindowFactory make_window;
 };
 // One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
 // decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served
@@ -3652,8 +3663,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         return model.attention_kv_storage==AttentionKvStorage::bf16 ? identity :
             (identity^0x4b564938544f4b31ULL)*0x100000001b3ULL+static_cast<std::uint32_t>(model.attention_kv_storage);
     };
-    const auto prefill_profile_identity=kv_bound(numerical_profile_identity(pair.prefill));
-    const auto decode_profile_identity=kv_bound(numerical_profile_identity(pair.decode));
+    const auto expansion=options.product_profile.moe_expansion.plan;
+    const auto prefill_profile_identity=kv_bound(mtp_target_profile_identity(pair.prefill,expansion));
+    const auto decode_profile_identity=kv_bound(mtp_target_profile_identity(pair.decode,expansion));
     const bool split=pair.split();
     const bool tiled_prompt=parents && parents->tiled.blocks;
     // Under a split pair the serial MTP prompt runs every prompt row on the sibling prompt execution and
@@ -3693,12 +3705,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     validate_mtp_forward_golden_rotary(golden,model.rotary_identity(),options.context_tokens,
         prefill_profile_identity,golden_prefill_identity,decode_profile_identity);
     // A golden records the target prefill/decode pair whose prefill produced its prompt rows. A
-    // version-1 golden records none and is admitted only for a single-profile run, as before.
+    // version-1 golden records none and cannot identify an expanded target.
     if(golden.target_decode_profile_identity ?
            golden.target_prefill_profile_identity!=golden_prefill_identity || golden.target_decode_profile_identity!=decode_profile_identity :
-           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16)
+           serial_split || model.attention_kv_storage!=AttentionKvStorage::bf16 || expansion.active())
         throw std::invalid_argument("MTP golden was dumped under another target prefill/decode numerical profile pair "
-            "or KV identity (a version-1 golden records none and requires one profile for both and the BF16 KV); dump a golden with this pair");
+            "or KV or MoE identity (a version-1 golden requires one profile, BF16 KV and native width); dump a golden with this pair");
     if(tiled_prompt ? golden.rows.size()!=calibration_rows :
        golden.rows.size()+1U!=options.tokens.size())
         throw std::invalid_argument(tiled_prompt ? "MTP golden of a tiled prompt must cover exactly its calibration rows" :
@@ -3962,9 +3974,18 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
-            if (parents->draft_selector && draft_sampler)
-                throw std::invalid_argument("the split MTP selector requires greedy generation");
-            draft.selector=parents->draft_selector;
+            if (auto* exchange = parents->draft_selector) {
+                if (draft_sampler) throw std::invalid_argument("the split MTP selector requires greedy generation");
+                const auto* top2 = ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2");
+                const bool copies = top2 && top2[0] != '0';
+                const std::uint32_t contract[]{draft.full, draft.q4, unsigned(draft.iu4), unsigned(draft.projections),
+                    draft.context_capacity, draft.runner_up, copies};
+                exchange->agree(std::as_bytes(std::span(contract)));
+                const auto ids = sha256_bytes(std::as_bytes(std::span(draft.base_tokens)));
+                exchange->agree(std::as_bytes(std::span(ids.bytes)));
+                if (copies) throw std::invalid_argument("the split MTP selector excludes runner-up logit copies");
+                draft.selector = exchange;
+            }
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };

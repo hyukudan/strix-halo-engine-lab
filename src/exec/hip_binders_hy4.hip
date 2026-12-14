@@ -35,7 +35,7 @@
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_embedding_launcher.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_moe_a8_down.hpp"

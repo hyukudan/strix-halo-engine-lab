@@ -20,7 +20,7 @@
 #include "inkling2/inkling2_mini_weight_device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
-#include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/inkling2_chat_input.hpp"
 #include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/kv_form_matrix.hpp"

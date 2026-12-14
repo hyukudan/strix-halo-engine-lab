@@ -98,16 +98,16 @@ struct LeadDevice {
     void rewind(unsigned position) { rewinds.push_back(position); }
     void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
     std::shared_ptr<strix::pair::PipeStaging> make_staging(std::size_t) { return nullptr; }
-    Layers stage_ops(unsigned) {
+    Layers stage_ops(unsigned, unsigned base = 0U) {
         Layers ops;
         ops.row_bytes = kFakeRowBytes;
-        ops.forward = [this](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
+        ops.forward = [this, base](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
             check(!head, "rank 0 never runs the head");
-            window_starts.push_back(w.start);
+            window_starts.push_back(base + w.start);
             window_rows.assign(std::size_t{w.rows} * 2U, 0.0F);
             for (unsigned r = 0; r < w.rows; ++r) {
                 window_rows[std::size_t{r} * 2U] = static_cast<float>(ids[r]);
-                window_rows[std::size_t{r} * 2U + 1U] = static_cast<float>(w.start + r);
+                window_rows[std::size_t{r} * 2U + 1U] = static_cast<float>(base + w.start + r);
             }
         };
         ops.seam = [this](strix::pair::PipeFrame& f, bool save, std::size_t bytes) {
@@ -188,16 +188,18 @@ struct FollowDevice {
         logits[best] = 10.0F;
         logits[(best + 1U) % kVocab] = 9.0F;  // the runner-up the sampled test picks
     }
-    Layers stage_ops(unsigned) {
+    Layers stage_ops(unsigned, unsigned base = 0U) {
         Layers ops;
         ops.row_bytes = kFakeRowBytes;
-        ops.forward = [this](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
-            positions.push_back(w.start);
+        ops.forward = [this, base](std::span<const std::uint32_t> ids, const strix::pair::layers::Window& w, bool head) {
+            positions.push_back(base + w.start);
             prompt_seen.insert(prompt_seen.end(), ids.begin(), ids.end());
             check(in_rows.size() == std::size_t{w.rows} * 2U, "the window's rows were loaded before the forward");
+            check(!period || state.size() == base + w.start, "a prompt window starts at the lane's frontier");
             for (unsigned r = 0; r < w.rows; ++r)
                 check(in_rows[std::size_t{r} * 2U] == static_cast<float>(ids[r]) &&
-                      in_rows[std::size_t{r} * 2U + 1U] == static_cast<float>(w.start + r), "seam row = token and position");
+                      in_rows[std::size_t{r} * 2U + 1U] == static_cast<float>(base + w.start + r),
+                      "seam row = token and position");
             if (head) {
                 ++heads;
                 const auto last = std::size_t{w.rows - 1U} * 2U;
@@ -284,16 +286,17 @@ struct Pair {
     std::exception_ptr peer_error;
     explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U, bool grouped = false,
                   std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false,
-                  pr::FollowerDraftLanes draft_lanes = {})
+                  pr::FollowerDraftLanes draft_lanes = {}, bool resume = false)
         : lead(a, b, verified), follower(b, a, verified), follow_device(period),
           thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts),
-                  lanes = std::move(draft_lanes)] {
+                  lanes = std::move(draft_lanes), resume] {
               try {
                   if (slots) {
                       const bool together = static_cast<bool>(lanes);
-                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty(), 0U, together);
+                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty(), 0U, together,
+                                       resume);
                       served = pr::follow_cohort(follow_device, follower, slots, draft, pr::kContextLimit,
-                                                 grouped, !each.empty(), each, lanes);
+                                                 grouped, !each.empty(), each, lanes, resume);
                   } else {
                       served = pr::follow(follow_device, follower, draft);
                   }
@@ -903,6 +906,191 @@ void grouped_verify_identity() {
         }
         check(pair.lead_device.grouped_calls == width && pair.follow_device.grouped_calls == width,
               "each grouped verify used one target pass per rank");
+    }
+}
+
+// ---- prefix reuse of the layer pair (CohortOp::resume) ---------------------------------------------------------------
+std::string peer_message(const std::exception_ptr& error) {
+    if (!error) return {};
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
+// The certified prefix rule shared by one node and the pair: common prefix, the last prompt row left to the prefill,
+// cut to the compressor group.
+void retained_prefix_rule() {
+    const auto k = pr::kPoolRows;
+    std::vector<std::uint32_t> retained(3U * k + 5U);
+    for (std::size_t i = 0; i < retained.size(); ++i) retained[i] = static_cast<std::uint32_t>(i * 7U + 1U);
+    auto prompt = retained;
+    prompt.push_back(9U);
+    check(pr::retained_prefix_rows(retained, prompt) == 3U * k, "a longer prompt keeps the aligned retained rows");
+    check(pr::retained_prefix_rows(retained, std::span(prompt).first(3U * k)) == 2U * k,
+          "the last prompt row is always prefilled (an exact group boundary drops one group)");
+    check(pr::retained_prefix_rows(retained, std::span(prompt).first(3U * k + 1U)) == 3U * k,
+          "a prompt one row past a group keeps the whole group");
+    prompt[k + 3U] ^= 1U;
+    check(pr::retained_prefix_rows(retained, prompt) == k, "a divergent row cuts to the group below it");
+    prompt[2U] ^= 1U;
+    check(pr::retained_prefix_rows(retained, prompt) == 0U, "a divergence in the first group keeps nothing");
+    check(pr::retained_prefix_rows({}, prompt) == 0U && pr::retained_prefix_rows(retained, {}) == 0U,
+          "an empty record or prompt keeps nothing");
+    // A drafting lane leaves the drafter's window (the last kDraftWindowRows prompt rows) to the suffix.
+    const auto w = pr::kDraftWindowRows;
+    check(pr::draft_preserving_rows(3U * k, 3U * k + w + 1U) == 3U * k, "a suffix longer than the draft window keeps all");
+    check(pr::draft_preserving_rows(3U * k, 3U * k + 5U) == (3U * k + 5U - w) / k * k,
+          "a short suffix gives back the groups the draft window needs");
+    check(pr::draft_preserving_rows(3U * k, w) == 0U, "a prompt within the draft window keeps nothing");
+    for (std::uint64_t rows = 1U; rows < 6U * k; rows += 7U) {
+        const auto kept = pr::draft_preserving_rows(4U * k, rows);
+        check(kept % k == 0U && kept <= 4U * k && (kept == 0U || rows - kept >= w), "draft-preserving rows stay aligned");
+    }
+}
+
+// Lane 1 serves a prompt and a reply, then the next turn (the prompt, the reply and new rows) resumes on both ranks at the
+// aligned retained prefix: only the suffix crosses the link and runs the pipeline, the follower rewinds instead of
+// resetting, its lane history equals the cold history of the new prompt, and the ids are the cold ids.
+void pair_prefix_resume() {
+    constexpr std::uint32_t lanes = 2U, period = 31U, lane = 1U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    Pair p({}, period, lanes, false, {}, false, {}, true);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, true);
+    std::vector<std::uint32_t> first_prompt(2U * pr::kPoolRows + 44U);
+    for (std::size_t i = 0; i < first_prompt.size(); ++i) first_prompt[i] = static_cast<std::uint32_t>((i * 5U + 2U) % period);
+    pr::LeadRequest request;
+    request.max_tokens = 64U;
+    std::vector<std::uint32_t> committed = first_prompt;
+    {
+        Slot slot(p.lead_device, p.lead, request, false, lane);
+        std::uint32_t id = slot.prefill_slot_first(lane, first_prompt, true);
+        check(id == (first_prompt.back() + 1U) % period, "cold prompt: the follower's first id");
+        for (int step = 0; step < 6; ++step) {
+            std::array<std::uint32_t, 1> in{id}, top{};
+            slot.decode_slots({}, in, top);
+            committed.push_back(id);
+            id = top[0];
+        }
+        check(slot.committed_rows() == committed.size(), "the lead's lane frontier counts the prompt and decode rows");
+        slot.release_slot(lane);
+    }
+    const auto resets = p.follow_device.resets, lead_resets = p.lead_device.resets;
+    // The next turn: the whole conversation so far, then new rows.
+    auto next = committed;
+    for (std::uint32_t i = 0; i < 40U; ++i) next.push_back((i * 3U + 1U) % period);
+    const auto base = static_cast<std::uint32_t>(pr::retained_prefix_rows(committed, next));
+    check(base == 2U * pr::kPoolRows, "the next turn keeps the aligned rows of the prompt and reply");
+    const auto starts = p.lead_device.window_starts.size();
+    std::uint32_t id = 0U;
+    {
+        Slot slot(p.lead_device, p.lead, request, false, lane);
+        id = slot.resume_slot_first(std::span(next).subspan(base), base);
+        check(id == (next.back() + 1U) % period, "resumed prompt: the cold first id");
+        check(slot.committed_rows() == next.size(), "the resumed lane's frontier is the whole prompt");
+        std::array<std::uint32_t, 1> in{id}, top{};
+        slot.decode_slots({}, in, top);
+        check(top[0] == (id + 1U) % period, "a decode after the resume continues the cold ids");
+        slot.release_slot(lane);
+    }
+    p.finish(true);
+    check(p.follow_device.resets == resets && p.lead_device.resets == lead_resets, "a resume resets neither rank");
+    check(!p.lead_device.rewinds.empty() && p.lead_device.rewinds.back() == base &&
+          std::ranges::find(p.follow_device.rewinds, base) != p.follow_device.rewinds.end(),
+          "both ranks rewind the lane to the retained rows");
+    check(p.lead_device.window_starts.size() == starts + 1U && p.lead_device.window_starts.back() == base,
+          "only the suffix runs the prompt pipeline, from the retained position");
+    check(p.follow_device.state.size() >= next.size() &&
+          std::equal(next.begin(), next.end(), p.follow_device.state.begin()),
+          "the follower's lane history is the new prompt (retained rows + suffix)");
+}
+
+// The follower refuses a resume it cannot certify (more rows than the lane kept, or a launch that did not negotiate it).
+void pair_prefix_resume_refused(bool negotiated) {
+    constexpr std::uint32_t lanes = 2U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    Pair p({}, 31U, lanes, false, {}, false, {}, negotiated);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, negotiated);
+    pr::LeadRequest request;
+    request.max_tokens = 4U;
+    const std::vector<std::uint32_t> prompt(pr::kPoolRows + 9U, 3U);
+    bool lead_failed = false;
+    try {
+        Slot slot(p.lead_device, p.lead, request, false, 0U);
+        (void)slot.resume_slot_first(std::span(prompt).subspan(pr::kPoolRows), pr::kPoolRows);
+    } catch (const std::exception&) {
+        lead_failed = true;
+    }
+    if (p.thread.joinable()) p.thread.join();
+    const auto message = peer_message(p.peer_error);
+    p.peer_error = {};
+    check(lead_failed, "the lead's resume fails when the follower refuses it");
+    check(negotiated ? message.find("retained") != std::string::npos : message.find("not negotiated") != std::string::npos,
+          "the follower names the refused resume: " + message);
+}
+
+// A launch where only one rank keeps prefixes is refused at the hello.
+void pair_prefix_resume_hello() {
+    auto a = std::make_shared<Channel>(), b = std::make_shared<Channel>();
+    MemLink lead(a, b), follower(b, a);
+    std::exception_ptr peer;
+    std::thread t([&] {
+        try {
+            pr::agree_cohort(follower, 1U, 2U, pr::kContextLimit, false, false, 0U, false, false);
+        } catch (...) {
+            peer = std::current_exception();
+        }
+    });
+    bool refused = false;
+    try {
+        pr::agree_cohort(lead, 0U, 2U, pr::kContextLimit, false, false, 0U, false, true);
+    } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("--prefix-cache") != std::string::npos;
+    }
+    t.join();
+    check(refused && peer, "a prefix-cache mismatch between the ranks is refused by both");
+}
+
+// The model drafter of a resumed lane: the resume hook (not start) decides, and only the suffix rows are kept.
+void pair_prefix_resume_drafter(bool hook) {
+    constexpr std::uint32_t lanes = 2U, period = 31U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> starts, resumes, keeps;
+    pr::FollowerDraft draft;
+    draft.start = [&](std::uint32_t rows) { starts.emplace_back(rows, 0U); return rows != 0U; };
+    draft.keep = [&](std::uint32_t at, std::uint32_t rows) { keeps.emplace_back(at, rows); };
+    if (hook) draft.resume = [&](std::uint32_t rows, std::uint32_t base) { resumes.emplace_back(rows, base); return true; };
+    Pair p(std::move(draft), period, lanes, false, {}, false, {}, true);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, false, false, 0U, false, true);
+    pr::LeadRequest request;
+    request.max_tokens = 4U;
+    std::vector<std::uint32_t> prompt(pr::kPoolRows + 20U);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::uint32_t>(i % period);
+    {
+        Slot slot(p.lead_device, p.lead, request, true, 0U);
+        (void)slot.prefill_slot_first(0U, prompt, true);
+        check(slot.model_ready(), "the cold request starts the model drafter");
+        slot.set_live(false);
+        slot.release_slot(0U);
+    }
+    prompt.push_back(5U);
+    bool ready = false;
+    {
+        Slot slot(p.lead_device, p.lead, request, true, 0U);
+        (void)slot.resume_slot_first(std::span(prompt).subspan(pr::kPoolRows), pr::kPoolRows);
+        ready = slot.model_ready();
+        slot.set_live(false);
+        slot.release_slot(0U);
+    }
+    p.finish(true);
+    const auto rows = static_cast<std::uint32_t>(prompt.size());
+    if (hook) {
+        check(ready && resumes == std::vector<std::pair<std::uint32_t, std::uint32_t>>{{rows, pr::kPoolRows}} &&
+                  !keeps.empty() && keeps.back() == std::pair<std::uint32_t, std::uint32_t>{pr::kPoolRows, rows - pr::kPoolRows},
+              "a resumed lane starts its drafter through the resume hook and keeps the suffix rows");
+    } else {
+        check(!ready && resumes.empty(), "a drafter without a resume hook stays off for a resumed lane");
     }
 }
 
@@ -2070,6 +2258,13 @@ int main() {
         served_local_groups();
         prefill_group_geometry();
         served_concurrency();
+        retained_prefix_rule();
+        pair_prefix_resume();
+        pair_prefix_resume_refused(true);
+        pair_prefix_resume_refused(false);
+        pair_prefix_resume_hello();
+        pair_prefix_resume_drafter(true);
+        pair_prefix_resume_drafter(false);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

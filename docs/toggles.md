@@ -419,6 +419,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QPF2K_INDEX_BATCH` | qwen | ON | [exact-indexer-projection-batching](optimizations.md#exact-indexer-projection-batching) |
 | `STRIX_QPF2K_MOE_DA16` | qwen | 1 | [qwen-moe](optimizations.md#qwen-moe) |
 | `STRIX_QPF2K_MOE_DIRECT_B` | qwen | OFF; explicit candidate only | [qwen-moe-compressed-planes](optimizations.md#qwen-moe-compressed-planes) |
+| `STRIX_QPF2K_MOE_H_FP16` | qwen | OFF; FAST candidate (FP16 SwiGLU h with tile exponents) | [moe-swiglu-h](engine/prefill/moe-swiglu-h.md) |
 | `STRIX_QPF2K_MOE_HDR` | qwen | 1 | [qwen-moe-header-reuse](optimizations.md#qwen-moe-header-reuse) |
 | `STRIX_QPF2K_MOE_MC` | qwen | 1 (mode 1; mode 2 needs an explicit v... | [qwen-moe-merge-commit](optimizations.md#qwen-moe-merge-commit) |
 | `STRIX_QPF2K_MOE_ROUTE` | qwen | 14 | [qwen-moe](optimizations.md#qwen-moe) |
@@ -514,7 +515,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 rows (clamped to 8..128; 8 restores original batches) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 output rows per wave (1: one row per wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: disable) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
-| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | ON: a tail unit that finishes while the previous block's async predictor rows still run defers its own rows behind them (same rows, tokens and order; hides the single-pass T16K priming chain under every tail). 0: wait at the first tail | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
+| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | 1: a tail unit that finishes while the predictor rows of a single-pass block (the prompt's only block-owner unit) still run defers its own rows behind them (same rows, tokens and order; hides the single-pass T16K priming chain under every tail). A block-owner unit never defers. 2: also behind the last block of a multi-block prompt (no device receipt). 0: wait at the first tail | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
 ### Exact vs FAST (10)

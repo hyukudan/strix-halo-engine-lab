@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.24)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixHipArchs.cmake")
 
 project(strix_basic_kernel_lab LANGUAGES CXX HIP)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixHipCcache.cmake")
+strix_guard_hip_ccache()
 
 
 function(configure_strix_basic_kernel_target target wave_size)

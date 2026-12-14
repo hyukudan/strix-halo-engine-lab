@@ -38,8 +38,10 @@ Decision resolve(const core::LoopSpec& spec, Name tier, const char* option, cons
                  std::string_view profile_cell) {
     // The preset cell belongs to the quality profile only; another tier never reads it.
     Decision d;
-    // Under the quality profile an absent cell is "auto" (the model's passes_default).
-    const std::string_view cell = tier != Name::quality ? std::string_view{} : profile_cell.empty() ? "auto" : profile_cell;
+    // Only a model with a loop can supply a default pass count. A width-only
+    // quality request leaves the depth control at its builtin value.
+    const std::string_view cell = tier != Name::quality ? std::string_view{} :
+        profile_cell.empty() && spec.declared ? "auto" : profile_cell;
     d.value = lever::resolve_value(kLever, option, env, cell);
     d.native = spec.declared ? spec.passes_native : 1U;
     if (d.value.numeric) {

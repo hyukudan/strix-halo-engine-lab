@@ -10,10 +10,30 @@
 // neither counts nor converts. Rows: the caller's batch table (rows.row / rows.slot written before its K loop, never
 // overwritten); Batch: its capacity (count <= Batch <= blockDim.x). last / scale_of: the caller's LDS words (its own
 // variables, or its K-loop stage, dead once the epilogue has run: every use below follows a barrier of this CTA).
+// TileOutputs != 0 (FAST, STRIX_QPF2K_MOE_H_FP16): the (row, slot) holds FP16 h of each gate/up tile of TileOutputs
+// columns scaled by 2^e_t, then the tile exponents (moe_core/swiglu_h_tiles.hpp). Each word is restored exactly to FP32
+// (h16 * 2^-e_t) and converted by the same f16_from_f32 with the same row scale: one more FP16 rounding, which changes
+// the word only below the FP16 normal range.
+__device__ __forceinline__ uint4 da16_h16_as_f32(unsigned w,float restore) {
+    const float lo=__half2float(__ushort_as_half(static_cast<unsigned short>(w&65535U)))*restore;
+    const float hi=__half2float(__ushort_as_half(static_cast<unsigned short>(w>>16U)))*restore;
+    return {__float_as_uint(lo),__float_as_uint(hi),0U,0U};
+}
+template<unsigned TileOutputs>
+__device__ __forceinline__ uint4 da16_h16_image_word(const PrefillRows& view,unsigned row,unsigned slot,unsigned outputs,unsigned c,
+    float scale) {
+    static_assert(TileOutputs%8U==0U,"eight h words never straddle two tiles");
+    const float* const h=at(view.output,row)+2ULL*slot*outputs;
+    const uint4 w=*reinterpret_cast<const uint4*>(reinterpret_cast<const std::uint16_t*>(h)+8U*c);
+    const float restore=strix::moe_core::swiglu_h::pow2(
+        -reinterpret_cast<const int*>(h)[strix::moe_core::swiglu_h::h16_exponent_word(outputs,8U*c/TileOutputs)]);
+    const uint4 x=da16_h16_as_f32(w.x,restore),y=da16_h16_as_f32(w.y,restore),z=da16_h16_as_f32(w.z,restore),v=da16_h16_as_f32(w.w,restore);
+    return f16_from_f32(uint4{x.x,x.y,y.x,y.y},uint4{z.x,z.y,v.x,v.y},scale);
+}
 // Bf16H (moe-kquant-bf16-activation-da16-v2): h is stored packed, BF16 [slot][output] per prompt row (gate/up's compact
 // epilogue), and the slot maximum is the maximum of those BF16 values. The image word is f16_from_bf16 of the 8 stored
 // values with the same scale: one 16-byte load per image word instead of two, half the h bytes written and read back.
-template<unsigned Batch,bool Bf16H=false,class Rows>
+template<unsigned Batch,unsigned TileOutputs=0U,bool Bf16H=false,class Rows>
 __device__ __forceinline__ void da16_write_batch_image(const PrefillRows& view,unsigned batch,const Rows& rows,unsigned outputs,
     unsigned* arrive,uint4* image,unsigned& last,float* scale_of) {
     const unsigned t=threadIdx.x;
@@ -30,6 +50,14 @@ __device__ __forceinline__ void da16_write_batch_image(const PrefillRows& view,u
     // The down's a_scale of each (row, slot): ldexpf(1, f16_exponent(final max |h|)) (its rows.exponent, then ldexpf).
     if(t<count)scale_of[t]=ldexpf(1.0F,f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,rows.row[t])[rows.slot[t]]))));
     __syncthreads();
+    if constexpr(TileOutputs!=0U) {
+        for(unsigned i=t;i<total;i+=blockDim.x) {
+            const unsigned a=i/per,c=i%per;
+            image[static_cast<std::size_t>(begin+a)*per+c]=da16_h16_image_word<TileOutputs>(view,rows.row[a],rows.slot[a],outputs,c,
+                scale_of[a]);
+        }
+        return;
+    }
     // Two words per thread and trip, both loads issued before either store.
     for(unsigned i=t;i<total;i+=2U*blockDim.x) {
         const unsigned j=i+blockDim.x;

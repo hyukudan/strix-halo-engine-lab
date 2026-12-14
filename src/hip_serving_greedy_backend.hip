@@ -3,7 +3,7 @@
 #include "strix/deferred_moe_status.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/generation_output_dispatch.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_serving_prefix_cache.hpp"
 #include "core/hip_screened_head.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -253,7 +253,8 @@ struct HipServingGreedyBackend::Impl {
         {
             static const bool screen_on=core::screened_head_plan::enabled() &&
                 strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
-            if(screen_on && config.product_tier_fast && config.prefetch_q8_lm_head &&
+            const bool tiered = core::tiered_head::resolve().enabled;
+            if((tiered || (screen_on && config.product_tier_fast)) && config.prefetch_q8_lm_head &&
                 config.activation==HipActivationStorage::bf16 &&
                 serial.io.steps.back().reads.size()>=1) {
                 screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
@@ -265,12 +266,16 @@ struct HipServingGreedyBackend::Impl {
                     const auto& rt=resources.model_weights->tensors[ti];
                     if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
                     const auto q8_stride=mt.byte_size/model.vocab_size;
+                    if (tiered && !core::hip_screened_head::tiered_prefetch_supported(
+                            reinterpret_cast<const void*>(rt.address), mt.byte_size,
+                            static_cast<unsigned>(model.hidden_size), static_cast<unsigned>(model.vocab_size))) break;
                     try {
                         auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
                             reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
                             static_cast<unsigned>(model.vocab_size),
                             static_cast<unsigned>(model.hidden_size),
-                            0.0F,scope.stream);
+                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,1U,
+                            tiered ? core::tiered_head::Order::q8_prefetch8 : core::tiered_head::Order::dense16);
                         if(scr && scr->usable()) {
                             serving_check(hipMalloc(reinterpret_cast<void**>(&screened_fp32),
                                 model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
@@ -534,6 +539,8 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
             if (rc != hipSuccess)
                 throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
             serving_check(hipStreamSynchronize(impl_->scope.stream), "complete screened head");
+            if (impl_->screened_head->tiered())
+                serving_require(!impl_->screened_reply_host->status, "tiered head found non-finite logits");
             result = impl_->screened_reply_host->token;
             ++impl_->epoch;
         });

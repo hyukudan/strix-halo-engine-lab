@@ -32,16 +32,38 @@ public:
 
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("ernie pair: prompt must use the layer pipeline as one call");
-        device_.reset();
-        position_ = static_cast<std::uint32_t>(prompt.size());
+        return open_prompt(prompt, 0U);
+    }
+    // Prefix reuse of a cohort lane (CohortOp::resume, negotiated in agree_cohort): both ranks still hold the first
+    // `retained` rows of this lane from its previous request (the same tokens, ResidentSlots certifies them); the lead
+    // rewinds its lane there, the follower checks the rows against its own record and rewinds, and only `suffix` (the
+    // prompt rows from `retained` on) runs through the prompt pipeline, at position `retained`.
+    std::uint32_t resume_slot_first(std::span<const std::uint32_t> suffix, std::uint32_t retained) {
+        if (!cohort_lane_ || retained == 0U || retained % kPoolRows != 0U || suffix.empty())
+            throw std::logic_error("ernie pair: invalid prefix resume");
+        return open_prompt(suffix, retained);
+    }
+    // KV rows this lane holds on both ranks (the prompt, then every committed decode row).
+    [[nodiscard]] std::uint32_t committed_rows() const noexcept { return opened_ ? position_ : 0U; }
+
+private:
+    std::uint32_t open_prompt(std::span<const std::uint32_t> prompt, std::uint32_t base) {
+        if (base != 0U) device_.rewind(base);
+        else device_.reset();
+        position_ = base + static_cast<std::uint32_t>(prompt.size());
         const auto limit = std::min(request_.max_tokens, request_.context - position_);
         end_ = position_ + limit;
         const auto flags = kSpeculate | (model_requested_ ? kModel : 0U) | (scores_ ? kSample : 0U);
         started_ = true;
-        if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        if (base != 0U) {
+            send_value(link_, CohortCommand{CohortOp::resume, *cohort_lane_});
+            send_value(link_, ResumeHeader{base});
+        } else if (cohort_lane_) {
+            send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
+        }
         send_value(link_, RequestHeader{kRequestProtocol, position_, limit, request_.chat, flags, request_.window});
         link_.send(std::as_bytes(prompt));
-        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat);
+        (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat, base);
         std::uint32_t id = 0;
         receive_value(link_, id);
         if (model_requested_) {
@@ -58,6 +80,7 @@ public:
         return id;
     }
 
+public:
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
                            bool read_scores = false) {
         if (ids.size() != top.size()) throw std::logic_error("ernie pair: verify ids and top differ");

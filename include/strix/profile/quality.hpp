@@ -1,19 +1,10 @@
 #pragma once
 
+#include "strix/core/profile_name.hpp"
+
 #include <string>
 
 namespace strix::profile {
-
-enum class Name : unsigned { standard = 0, fast = 1, quality = 2, turbo = 3 };  // `standard` prints as "default"
-inline const char* name(Name value) {
-    switch (value) {
-    case Name::standard: return "default";
-    case Name::fast: return "fast";
-    case Name::quality: return "quality";
-    case Name::turbo: return "turbo";
-    }
-    return "unknown";
-}
 
 // A native quality column can carry a distinct pack. A fallback has EXACT
 // arithmetic. A model preset has already projected its exact/fast base.
@@ -26,6 +17,7 @@ struct ProfileContract {
     Name base;
     enum class Depth { none, native, unbound, adapter };
     Depth depth = Depth::none;
+    bool expanded_width = false;
 
     [[nodiscard]] const char* requested_word() const {
         return requested == Name::standard ? "exact" : name(requested);
@@ -34,9 +26,11 @@ struct ProfileContract {
         return base == Name::standard ? "exact" : name(base);
     }
     [[nodiscard]] bool reports_quality() const {
-        return requested == Name::quality || depth != Depth::none;
+        return requested == Name::quality || depth != Depth::none || expanded_width;
     }
     [[nodiscard]] const char* quality_json() const {
+        if (expanded_width)
+            return R"({"intervention":"moe-width","effective":true,"reason":"explicit-width","qualification":"pending"})";
         if (depth == Depth::adapter)
             return R"({"intervention":"loop","effective":true,"reason":"depth-adapter","qualification":"pending"})";
         if (depth == Depth::unbound)

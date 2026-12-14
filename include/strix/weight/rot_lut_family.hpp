@@ -41,7 +41,7 @@
 // Identity. A consumer states Binding::summary.tag in its receipts and keys its caches with it; a rot-lut evaluation
 // is its own numerical identity, never the incumbent's.
 // Home: shared (backend-neutral loading).
-#include "strix/engine_profile.hpp"
+#include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/pack_source.hpp"
@@ -58,6 +58,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::weight::rot_lut::family {

@@ -1,4 +1,5 @@
 #include "../apps/qwen_effective_config.hpp"
+#include <algorithm>
 #include <iostream>
 #include "strix/levers.hpp"
 
@@ -248,17 +249,25 @@ int main(int argc,char** argv) try {
                 try { (void)parse_deferred(args); } catch(const std::invalid_argument& error) { refusal=error.what(); }
                 require(refusal.find("drafter=qwen4-1207")!=std::string::npos &&
                         refusal.find(draft.source_path)!=std::string::npos,"missing Qwen4 sidecar refuses CLI and served routes");
+                auto expanded=args;
+                expanded.insert(expanded.end(),{"--moe-topk","12","--moe-norm-scale=eq4"});
+                routes.push_back(std::move(expanded));
                 routes.push_back(std::move(args));
             }
         }
         cli.push_back("--no-mtp");
         require(!parse_deferred(cli).mtp.enabled,"Qwen4 target-only opt-out needs no sidecar");
+        cli.insert(cli.end(),{"--moe-topk=12","--moe-norm-scale","eq4"});
+        require(!parse_deferred(cli).mtp.enabled,"expanded target-only reference needs no sidecar");
         write(qwen_sidecar,"fixture");
         std::filesystem::resize_file(qwen_sidecar,draft.sidecar_bytes);
         for (const auto& args:routes) {
             const auto picked=parse_deferred(args);
             require(picked.mtp.enabled && picked.mtp.sidecar==qwen_sidecar.string() &&
                     picked.mtp.sidecar_sha256==draft.sidecar_sha256,"all routes and tiers resolve the 1207 pin");
+            if (std::ranges::find(args,"--moe-topk")!=args.end())
+                require(picked.moe_request.width==12U && picked.moe_request.scale==moe::NormScale::eq4 &&
+                        picked.mtp_native_bundle,"adjacent bundle discovery preserves expansion");
         }
     }
     {

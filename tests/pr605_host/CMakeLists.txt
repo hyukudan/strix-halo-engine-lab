@@ -5,12 +5,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 include("${ROOT}/cmake/StrixCpuIsa.cmake")
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/ExtractFixture.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/extract.py" "${ROOT}/src/hip_deepseek41_prefill.hip"
+    "${ROOT}/src/hip_deepseek41_prefill.hip"
     "${ROOT}/src/hip_ds41_prefill.hip")
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/extract.py"
-    "${ROOT}" "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+strix_extract_fixture("${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/extract.py" "${ROOT}")
 add_executable(pr605-host regression.cpp "${ROOT}/src/model_content_hash.cpp"
     "${ROOT}/src/model_runtime_binding.cpp")
 target_include_directories(pr605-host PRIVATE "${ROOT}/include" "${ROOT}/apps" "${CMAKE_CURRENT_BINARY_DIR}")

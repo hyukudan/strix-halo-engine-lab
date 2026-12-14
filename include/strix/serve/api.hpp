@@ -255,7 +255,8 @@ struct ApiConfig {
     std::function<std::optional<Json>(const HttpRequest&)> route_data = {};
     // Media input: see ApiVisionConfig. Default: no adapter, nothing changes.
     ApiVisionConfig vision = {};
-
+    // Must match the family parser, including any suffix supplied by the template.
+    std::string reasoning_end_marker = "</think>";
 };
 
 // OpenAI-compatible (/v1/chat/completions, /v1/completions, /v1/responses, /v1/models) and Anthropic-compatible

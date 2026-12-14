@@ -75,6 +75,16 @@ struct Nvfp4Job {
     const float* residual;
 };
 cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const float* x, std::uint32_t rows, cudaStream_t stream);
+// nvfp4_dense_rows(w, x, y, rows, residual) followed by rmsnorm(y -> yn, gain, eps) (one group of w.out per row), with the
+// norm carried by the split-K finish: the last block of each row normalises it with the rmsnorm schedule (same thread
+// mapping, square-sum order and block tree), so y and yn are bitwise those of the two calls with one launch fewer.
+// cudaErrorNotSupported, nothing launched: not admitted (lever STRIX_CUDA_NVFP4_NORM_TAIL=0, no split, out % 256 != 0,
+// out > 8192, yn aliasing y, or a capture before nvfp4_reserve_workspace on this stream); run the two calls instead.
+cudaError_t nvfp4_dense_rows_norm(const DenseWeight& w, const float* x, float* y, std::uint32_t rows, const float* residual,
+                                  const float* gain, float* yn, float eps, cudaStream_t stream);
+// Lever state of the norm tail; test hook: -1 = follow the lever (default on), 0 = off, 1 = on.
+bool nvfp4_norm_tail_enabled();
+void nvfp4_set_norm_tail(int mode);
 // y = silu(gate x) * (up x), same format/shape.
 cudaError_t nvfp4_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
                                     std::uint32_t rows, cudaStream_t stream);

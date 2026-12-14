@@ -93,10 +93,9 @@ __global__ void merge_lockstep_candidates_kernel(const Candidate* part0, const C
     const auto r = threadIdx.x;
     if (r >= rows) return;
     const auto a = part0[r], b = part1[r];
-    const bool drift = a.ticket != b.ticket;
-    if (drift) atomicAdd(traps, 1U);
-    const bool bad = drift || a.id == pair::kNonFiniteId || b.id == pair::kNonFiniteId;
-    replies[r] = {bad ? pair::kNonFiniteId : winner(a, b).id, unsigned(bad)};
+    const unsigned status = merge_status(a, b, pair::kNonFiniteId);
+    if (status & kMergeTicketDrift) atomicAdd(traps, 1U);
+    replies[r] = {status ? pair::kNonFiniteId : winner(a, b).id, status};
 }
 
 // The first word of each row carries (digest, message number). The
@@ -160,7 +159,7 @@ struct LockstepHead::State {
     core::dense_linear::View matrix{};
     float cap = 0;
     State(LockstepLink& l, unsigned v, unsigned bytes, Greedy g)
-        : link(l), slice{l.rank() ? v / 2U : 0U, l.rank() ? v - v / 2U : v / 2U},
+        : link(l), slice(head_slice(v, l.rank())),
           words(bytes / 4U), greedy(std::move(g)),
           scratch(coop::max_rows * hip_greedy_rows_scratch_bytes(1U, slice.count)) {
         hip_check(hipMemset(traps.data(), 0, sizeof(unsigned)));
@@ -313,6 +312,9 @@ struct LockstepSelector::State {
     Buffer<std::byte> tx, rx;
     Buffer<unsigned> traps{1U};
     LockstepGraph graph;
+    spec::DraftTrunk trunk;
+    std::unique_ptr<HybridJoin> columns;
+    std::unique_ptr<LockstepGraph> joins;
     struct Edge {
         hipEvent_t event = nullptr;
         Edge() { hip_check(hipEventCreateWithFlags(&event, hipEventDisableTiming)); }
@@ -327,17 +329,21 @@ struct LockstepSelector::State {
         }
     } ready, consumed;
 
-    State(LockstepLink& owner, unsigned vocabulary)
+    State(LockstepLink& owner, unsigned vocabulary, spec::DraftTrunk mode)
         : link(owner), tx(spec::MtpSelectorSplit::make(vocabulary, owner.rank()).bytes()),
-          rx(tx.span().size()), graph(owner) {
+          rx(tx.span().size()), graph(owner), trunk(mode) {
+        if (trunk != spec::DraftTrunk::replicated) {
+            columns = std::make_unique<HybridJoin>(link, link.capacity());
+            joins = std::make_unique<LockstepGraph>(link);
+        }
         if (tx.span().size() > link.capacity()) throw std::invalid_argument("selector exceeds lockstep capacity");
         hip_check(hipMemset(tx.data(), 0, tx.span().size()));
         hip_check(hipMemset(traps.data(), 0, sizeof(unsigned)));
     }
 };
 
-LockstepSelector::LockstepSelector(LockstepLink& link, unsigned vocabulary)
-    : state_(std::make_unique<State>(link, vocabulary)) {}
+LockstepSelector::LockstepSelector(LockstepLink& link, unsigned vocabulary, spec::DraftTrunk trunk)
+    : state_(std::make_unique<State>(link, vocabulary, trunk)) {}
 LockstepSelector::~LockstepSelector() = default;
 unsigned LockstepSelector::rank() const noexcept { return state_->link.rank(); }
 std::uint64_t LockstepSelector::launches() const noexcept { return state_->graph.launches(); }
@@ -345,6 +351,21 @@ unsigned LockstepSelector::divergence_traps() const {
     unsigned result = 0;
     hip_check(hipMemcpy(&result, state_->traps.data(), sizeof(result), hipMemcpyDeviceToHost));
     return result;
+}
+spec::DraftTrunk LockstepSelector::trunk() const noexcept { return state_->trunk; }
+void LockstepSelector::agree(std::span<const std::byte> contract) {
+    state_->link.agree(contract, "MTP draft vocabulary and arithmetic");
+}
+void LockstepSelector::gather(std::initializer_list<spec::DraftPlane> planes, void* stream) {
+    auto& s = *state_;
+    if (!stream || !s.columns || !planes.size()) throw std::invalid_argument("invalid MTP draft join");
+    ColumnGroup group;
+    group.resident = true;
+    for (const auto& plane : planes) group.append(plane.output, 1U, plane.half_words);
+    const auto producer = static_cast<hipStream_t>(stream);
+    s.ready.order(producer, s.link.stream());
+    s.columns->gather(group, {}, s.joins.get());
+    s.consumed.order(s.link.stream(), producer);
 }
 LockstepSelector::Views LockstepSelector::views(std::size_t bytes) {
     auto& s = *state_;

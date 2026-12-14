@@ -28,6 +28,7 @@ struct Capabilities {
     bool integrated = false;         // host-unified memory
     bool xmx = false;                // required FP16/FP32 joint-matrix tile and subgroup queried
     bool device_usm = false;
+    std::uint64_t max_allocation_bytes = 0; // zero when unreported
 };
 
 struct Queue {

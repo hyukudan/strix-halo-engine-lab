@@ -4,7 +4,7 @@
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
-#include "strix/core/mtp_launchers.hpp"
+#include "strix/core/mtp_draft_launchers.hpp"
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/q8_0_rule.hpp"
@@ -249,27 +249,15 @@ template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_
     if (!threadIdx.x) reinterpret_cast<Partial*>(packet + 1)[blockIdx.x] = value;
 }
 
-struct OrderedParts {
-    const Partial* left;
-    const Partial* right;
-    unsigned split;
-    bool drift;
-    __device__ Partial operator[](unsigned i) const {
-        auto value = i < split ? left[i] : right[i - split];
-        if (drift) value.bad = 1U;
-        return value;
-    }
-};
-
 template<bool Second> __global__ __launch_bounds__(threads) void draft_selector_finish(
     const uint4* left, const uint4* right, unsigned* traps, unsigned split, unsigned count,
     unsigned step, unsigned* slots, Reply* reply) {
     static_assert(sizeof(uint4) == spec::MtpSelectorSplit::stamp_bytes);
     const uint4 a = *left, b = *right;
-    const bool drift = a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w;
+    const bool drift = spec::mtp_selector_drift(a, b);
     if (drift && !threadIdx.x) atomicAdd(traps, 1U);
-    const OrderedParts all{reinterpret_cast<const Partial*>(left + 1),
-                           reinterpret_cast<const Partial*>(right + 1), split, drift};
+    const spec::MtpOrderedParts<Partial> all{reinterpret_cast<const Partial*>(left + 1),
+        reinterpret_cast<const Partial*>(right + 1), split, drift};
     mtp_draft_selector::draft_argmax_finish_body<Second>(all, count, step, slots, reply, nullptr, {}, nullptr);
 }
 
@@ -363,8 +351,8 @@ HipMtpDraftHead::HipMtpDraftHead(const void* head,HipMtpDraftHeadConfig config,v
     auto& p=*impl_;
     require(head && stream && config.hidden_size && config.hidden_size%32U==0U && config.hidden_size<=10240U &&
         config.vocab_size && config.max_depth && config.max_depth<=max_slots,"MTP draft head geometry is invalid");
-    require(!config.selector || (!config.full && config.q4 && config.iu4 == HipMtpDraftHeadIu4::off),
-        "paired MTP selector requires a compact Q4_0 head");
+    require(!config.selector || (!config.full && config.iu4 == HipMtpDraftHeadIu4::off),
+        "paired MTP selector requires a compact Q8_0 or Q4_0 head");
     p.head=static_cast<const std::uint8_t*>(head);p.stream=static_cast<hipStream_t>(stream);
     p.row_bytes=config.hidden_size/32U*34U;
     require(config.source!=HipMtpDraftHeadSource::ggml || (hip_mtp_draft_head_ggml_type(config.source_type) &&
@@ -449,10 +437,14 @@ void HipMtpDraftHead::launch(const std::uint16_t* hidden,std::uint32_t step,void
         const auto slice = spec::MtpSelectorSplit::make(p.rows, rank);
         const auto v = pair->views(slice.bytes());
         const auto blocks = p.config.hidden_size / 32U;
-        const auto* bank = p.compact + std::size_t{slice.first} * blocks * 18U;
-        hipLaunchKernelGGL(draft_q4_head,dim3((slice.rows+7U)/8U),dim3(256),0,p.stream,
-            hidden,bank,blocks,slice.rows,p.logits,static_cast<const std::uint32_t*>(nullptr));
-        hip_check(hipGetLastError(), "MTP draft Q4 slice");
+        const auto* bank = p.compact + std::size_t{slice.first} * (p.config.q4 ? blocks * 18U : p.row_bytes);
+        if (p.config.q4) {
+            hipLaunchKernelGGL(draft_q4_head,dim3((slice.rows+7U)/8U),dim3(256),0,p.stream,
+                hidden,bank,blocks,slice.rows,p.logits,static_cast<const std::uint32_t*>(nullptr));
+            hip_check(hipGetLastError(), "MTP draft Q4 slice");
+        } else {
+            launch_hip_q8_head_rows(hidden, bank, p.config.hidden_size, slice.rows, p.logits, stream);
+        }
         const auto select = [&]<bool Second>() {
             auto* local = static_cast<uint4*>(v.local);
             const auto* remote = static_cast<const uint4*>(v.remote);

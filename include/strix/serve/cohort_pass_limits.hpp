@@ -1,6 +1,7 @@
 #pragma once
 
-#include "strix/engine_profile.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/exec/descriptor.hpp"
@@ -10,6 +11,7 @@
 #include <bit>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 namespace strix::serve {

@@ -243,6 +243,17 @@ public:
 
     // rows 1..32 (cuda_core::kMaxShortRows). tokens: host array. Async on stream(); read outputs after synchronizing.
     RowsOut forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
+    // One-step-ahead greedy feed: forward_rows of ONE row whose token id is the argmax the previous main-session window
+    // left in its top[src_row] (src_row < that window's top rows: rows for LogitRows::all, 1 for last), read on the device
+    // by the same FedRows input scatter as forward_rows_fed. The window's device inputs (ids, position, padding) and graph
+    // key are byte-identical to forward_rows(&id, 1, want), so its outputs are bitwise those of the host-fed window. The
+    // host enqueues step i + 1 (after commit(1) of step i) before it waits for token i (read_top_async / read_top_wait).
+    RowsOut forward_top_fed(std::uint32_t src_row = 0, LogitRows want = LogitRows::last);
+    // Async top read-back: read_top_async queues the copy of o.top[0..rows) to pinned staging `stage` (< kTopStages) and
+    // returns; read_top_wait(stage, rows, host) waits for THAT copy only (not for work queued after it) and fills host.
+    static constexpr std::uint32_t kTopStages = 2;
+    void read_top_async(const RowsOut& o, std::uint32_t rows, std::uint32_t stage);
+    void read_top_wait(std::uint32_t stage, std::uint32_t rows, std::uint32_t* host);
     // Opt-in fixed-key CUDA Program for one linear MMA3/BF16-KV decode row.
     void prepare_step_program();
     RowsOut forward_step_program(std::uint32_t token);

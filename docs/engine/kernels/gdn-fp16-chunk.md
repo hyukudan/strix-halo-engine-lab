@@ -51,6 +51,22 @@ q = k = v = 0, beta = 0 and carry the prefix of row `m - 1`.
 
 **Persistent scratch** grows per (device, stream) and is never shrunk. It holds Q16/K16 and v rows, T'16/P16 and (e, f).
 
+### Raw output spans
+
+The optional output prologue (`STRIX_QPF2K_GDN_OUT_PROLOGUE=1` with a declared
+`STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` budget) hands off FP32 rows in whole chunks.
+On gfx1151 with Clang 23 or later, the BF16-input, FP32-state span scan finishes packing
+each Y panel before scheduling the next and forms its output row offsets at the store.
+C32 forms multiples of the uniform stride at output. C64 computes its staging
+row as the wave index plus eight rows per iteration and reconstructs the
+key-major state store from the lane indices after the loop.
+The input addresses, ascending WMMA chains, state layouts and span boundaries are unchanged.
+
+Schedule parity uses the ordinary raw scan of the **same revision** as its reference.
+The host output-prologue test checks C64 staging, pitched stores and tails. The HIP chunk fixture
+compares raw rows, recurrent state and convolution history byte for byte in both layouts.
+The chunk option retains its existing numerical identity and admission rules.
+
 ## Test
 
 `strix-hip-gdn-fp16-chunk-tests` exits with 77 when no GPU is present.
@@ -126,6 +142,25 @@ C64 joins two wave32 gate prefixes, keeps the unfactored decay expression and so
 The state-cast and update boundaries are at multiples of 64. T/P stores only the ten causal 16×16 panels per matrix.
 The scan consumes V and Z where used and reuses the Q/K region for T/P and then O. The optional
 `STRIX_QPF2K_GDN_PROJECTION_CONV=1` projection epilogue uses the same padded scratch geometry as preparation and scan.
+
+## Projection-tile convolution (`STRIX_QPF2K_GDN_PROJECTION_CONV=1`)
+
+The tiled q | k | v projection (128-row tiles, one head per 128-column tile) convolves its own rows in LDS
+(`gdn_fp16_chunk::projection_conv_tile`) and stores Q16 / K16 / BF16 V into the scratch rows preparation would
+store, so the BF16 q | k | v rows are neither written nor re-read; only z rows and seven edge rows per tile
+(`ops/recur/gated_delta_projection_tile.hpp`: the first three, whose halo is in the preceding tile, and the last
+four, which the next tile and the conv history read) go to memory. Preparation convolves the first three rows of
+each tile from the edges or the saved history (`prep_conv_rows`) and skips V segments the tile stored
+(`prep_skips_segment`). Same statements as preparation (`conv_channel`, `normalize_qk`, the FP16 / BF16 stores),
+so the route is bitwise the BF16-row route. The form takes whole calls only; a call whose tiled prefix stops short
+of its count (off the 32-row grid) keeps the plain BF16-row form and its tail copy, as with the switch unset.
+
+Checks: `strix-recur-gdn-row-span-tests` emulates the split with the shared helpers (every row once, written
+operands only, untiled values, padded rows stored, history from the edges; C 32 / 64, segments 8 / 16, tile
+borders and tails); `strix-hip-gdn-fp16-chunk-tests` runs the tile epilogue on poisoned scratch and edges and
+compares rows, state and conv history bitwise with the BF16-row route at tile borders 1..6, 127..132, 256, 291 and
+385 rows (C32 and C64). Device qualification is pending: registers and spills of the projection kernel with the
+tile epilogue, the fixture on gfx1151, then 32K bitwise (`=1` against unset) and timing.
 
 The `strix-hip-gdn-fp16-chunk-c64-tests` CTest case covers the FP64 recurrence screen, all 64 tail lengths, reset
 and tiny-decay boundaries, both state layouts, a BF16 matrix, FP32 and BF16 input rows, and 64-aligned split identity.

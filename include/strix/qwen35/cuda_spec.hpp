@@ -9,7 +9,8 @@
 //   verify(tokens)  -> forward_rows(R, all logits) + host argmax of every row           (strix::spec::VerifyTarget)
 //   verify_launch_fed(host rows, feed) / verify_collect(tokens)  -> verify pre-launch: forward_rows_fed behind the draft
 //                      (drafted ids gathered from the chain's feed slots on the device), then the same read as verify()
-//   commit(k)       -> engine commit(k) (+ host sync so the step wall is complete)
+//   commit(k)       -> engine commit(k), stream-ordered (no host wait: the next draft is enqueued behind it, and every
+//                      later host read synchronizes the stream itself)
 //   make_chain()    -> native MTP drafter (strix::spec::ChainDrafter = shared MtpChain)
 #include <chrono>
 #include <cstdint>
@@ -79,10 +80,11 @@ public:
         e_.read_top(pending_, rows, greedy.data());  // synchronizes
         if (chain_) chain_->observe_verify(pending_, rows);
     }
-    void commit(std::uint32_t k) override {
-        e_.commit(k);
-        e_.sync();
-    }
+    // No host wait after the commit: it only queues the GDN commit kernel (host bookkeeping is already done), and
+    // everything that consumes it (the next draft's MTP rows, the next verify) is stream-ordered behind it. Waiting
+    // here only parked the host for one more round trip before it could enqueue the next draft. Same kernels, same
+    // order: the emitted ids are bitwise unchanged; the commit's device time is now counted in the next draft wall.
+    void commit(std::uint32_t k) override { e_.commit(k); }
     // Token tree (strix/spec/tree_window.hpp): sibling rows verified in the same window, EXACT (each row = the linear window of
     // its path). Opt-in until measured on the device (set_tree); off = tree_rows() 0, every block linear (bitwise as before)
     // and the draft head computes no runner-ups (plain argmax launches, the pre-tree draft path).
@@ -102,9 +104,8 @@ public:
         e_.read_top(o, tw_.rows, greedy.data());  // synchronizes
         if (chain_) chain_->observe_verify(o, tw_.rows);
     }
-    void commit_path(std::span<const std::uint32_t> path) override {
+    void commit_path(std::span<const std::uint32_t> path) override {  // stream-ordered, as commit(k)
         e_.commit_path(strix::spec::path_commit(tw_, path));
-        e_.sync();
     }
     // Prefill chunk (not a drafting step): rows at positions committed().. ; next_first = the token after the chunk when
     // it is not the last one. The last chunk returns the greedy token after the prompt (the anchor) in *top_out.

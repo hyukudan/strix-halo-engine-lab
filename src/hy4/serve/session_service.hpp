@@ -19,6 +19,8 @@
 #include <span>
 #include <string>
 
+namespace strix::gguf { struct FileInfo; }
+
 namespace strix::hy4::serve {
 
 namespace sv = strix::serve;
@@ -74,12 +76,27 @@ struct PackFacts {
     std::int64_t card_top_k = -1;
     bool card_from_pack = false;
 };
+[[nodiscard]] PackFacts pack_facts(const Options& options, const gguf::FileInfo& info);
 [[nodiscard]] PackFacts read_pack_facts(const Options& options);
 
 // The served decode route of a whole-model lane (one node, or a --tp2 rank): the native rank's shared speculation
 // decision (--no-mtp / STRIX_MTP=0 opt out), plus the tensor pair's own switch (source "tp-serve-opt-out"). The layer
 // pair holds no whole model and reports the CLI opt-out source. The effective configuration and the loader read this.
 [[nodiscard]] ::strix::session::SpeculationDecision served_speculation(const Options& options, const PackFacts& pack);
+
+// Inspection and the device loader use the same physical capacity and draft
+// policy. Only the HTTP tensor leader runs drafts, even with both ranks verifying.
+struct ServedDecode {
+    ::strix::session::SpeculationDecision speculation;
+    std::uint32_t verify_rows;
+    bool wide_cohort, mtp, drafts_here;
+    [[nodiscard]] bool load_mtp() const { return mtp && drafts_here; }
+    [[nodiscard]] std::uint64_t tensor_contract() const {
+        return (speculation.enabled ? 1ULL : 0ULL) | (mtp ? 2ULL : 0ULL);
+    }
+};
+[[nodiscard]] ServedDecode served_decode(const Options& options, const PackFacts& pack);
+inline constexpr bool kSerialSamples = true;
 
 // The effective values, each with its origin, plus every lever where serving differs from the CLI and why.
 [[nodiscard]] sv::Json effective_config(const Options& options, const PackFacts& pack);

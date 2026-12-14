@@ -23,7 +23,8 @@
 //   so d*sc and dm*mn are exact in FP32, and sc*r (< 2^23), mn*s (< 2^18) are exact too: both sides are the exact product
 //   d*sc*r rounded once (same for zero signs, infinities and NaN). Every other operation is HIP's, in HIP's order.
 #include "strix/env_flags.hpp"
-#include "../../core/moe_a8.cuh"
+#include "../../core/moe_commit.cuh"
+#include "strix/deferred_moe_status.hpp"
 #include "../../core/moe_turbo_i8.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_moe.hpp"
@@ -245,6 +246,8 @@ __device__ __forceinline__ void project_activation_tile(const float* Gt, const f
 struct MoeBinding {
  using Rows=qwen_moe::Rows; using Csr=qwen_moe::Csr; using Tables=amdmath::Tables;
  static constexpr unsigned hidden=qwen_moe::hidden,ffn=qwen_moe::ffn,projection_nonfinite=qwen_moe::projection_nonfinite;
+ static constexpr unsigned top_k=qwen_moe::top_k,experts=qwen_moe::experts,streams=qwen_exp::kShape.hc_streams;
+ static constexpr auto error_domain=static_cast<std::uint32_t>(DeferredMoeDomain::q4k_a8);
  template<unsigned OUTS,unsigned THREADS>
  __device__ static void activation_tile(const float* g,const float* u,const Rows& v,const Tables& tables,
                                        const unsigned* rows,const unsigned* slots,unsigned count,unsigned out) {
@@ -298,60 +301,6 @@ void validate_expert_arithmetic(const Weights& w,bool moe_mma) {
     if(!gsq_types(w)) throw std::invalid_argument(name+": unsupported expert storage");
     if(moe_mma) throw std::invalid_argument(name+": single-chain moe_mma composition unqualified");
 }
-// Generic expert kernels live once in the backend core.
-// merge / commit (hip_moe_experts_launcher.hip:2660-2708).
-template <bool RouteBF16 = false>
-__global__ __launch_bounds__(256) void merge_kernel(Rows v) {
-    const unsigned row = blockIdx.y;
-    std::uint32_t* status = at(v.status, row);
-    std::uint32_t* header = v.csr.summary;
-    if (header[0] || *status) return;
-    const unsigned out = blockIdx.x * blockDim.x + threadIdx.x;
-    if (out >= hidden) return;
-    const std::uint32_t* routes = at(v.routes, row);
-    for (unsigned slot = 0; slot < top_k; ++slot) if (routes[slot] >= experts) return;
-    const float* rawdots = at(v.rawdots, row);
-    const float* w = at(v.route_weights, row);
-    float current = 0.0F;
-    if constexpr (RouteBF16) {
-#pragma unroll
-        for (unsigned slot = 0; slot < top_k; ++slot)
-            current = __fmaf_rn(w[slot], moe_route_load<true>(rawdots,
-                static_cast<std::uint64_t>(slot) * hidden + out), current);
-    } else {
-#pragma unroll
-    for (unsigned slot = 0; slot < top_k; ++slot) current = __fmaf_rn(w[slot], rawdots[slot * hidden + out], current);
-    }
-    at(v.accumulation, row)[out] = canon(current);
-    if ((__float_as_uint(current) & 0x7fffffffU) >= 0x7f7f8000U) { atomicOr(status, 8U); atomicOr(header, 8U); }
-}
-
-__global__ __launch_bounds__(256) void commit_kernel(Rows v, std::uint32_t rows, std::uint32_t* record) {
-    std::uint32_t* header = v.csr.summary;
-    const std::uint32_t failure = header[0];
-    if (blockIdx.x == 0U && blockIdx.y == 0U) {
-        __shared__ std::uint32_t first_bad;
-        if (threadIdx.x == 0U) first_bad = rows;
-        __syncthreads();
-        for (std::uint32_t r = threadIdx.x; r < rows; r += blockDim.x)
-            if (*at(v.status, r)) { atomicMin(&first_bad, r); break; }
-        __syncthreads();
-        if (threadIdx.x == 0U) {
-            if (failure & 7U) { for (const unsigned word : {1U, 2U, 4U, 5U}) header[word] = 0U; for (unsigned word = 8U; word < 24U; ++word) header[word] = 0U; }
-            if (first_bad < rows && record) {
-                const std::uint32_t bits = *at(v.status, first_bad);
-                if (bits != 0U && record[0] == 0U) { record[1] = bits; record[0] = 2U; }  // DeferredMoeDomain::q4k_a8
-            }
-        }
-    }
-    if (failure) return;
-    const unsigned out = blockIdx.x * blockDim.x + threadIdx.x;
-    if (out < hidden) {
-        const std::uint32_t bits = __float_as_uint(at(v.accumulation, blockIdx.y)[out]);
-        at(v.output, blockIdx.y)[out] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
-    }
-}
-
 template <class K> void set_smem(K kernel, unsigned bytes) {
     check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)), "MoE smem attribute");
 }
@@ -491,13 +440,11 @@ void enqueue_down(const Rows& v, std::uint32_t rows, const Weights& w, cudaStrea
 }
 void enqueue_merge(const Rows& v, std::uint32_t rows, cudaStream_t s) {
     validate_route_storage(v, rows);
-    if (v.route_bf16) merge_kernel<true><<<dim3((hidden + 255U) / 256U, rows), 256, 0, s>>>(v);
-    else merge_kernel<false><<<dim3((hidden + 255U) / 256U, rows), 256, 0, s>>>(v);
-    check(cudaGetLastError(), "MoE merge");
+    check(launch_merge<MoeBinding>(v, rows, s), "MoE merge");
 }
-void enqueue_commit(const Rows& v, std::uint32_t rows, std::uint32_t* record, cudaStream_t s) {
-    commit_kernel<<<dim3((hidden + 255U) / 256U, rows), 256, 0, s>>>(v, rows, record);
-    check(cudaGetLastError(), "MoE commit");
+void enqueue_commit(const Rows& v, std::uint32_t rows, std::uint32_t* record, cudaStream_t s,
+                    const moe_slot_merge::CommitInjection* injection) {
+    check(launch_commit<MoeBinding>(v, rows, record, s, injection), "MoE commit");
 }
 bool gsq_types(const Weights& w) {
     const bool gate=w.gate_type==18 || w.gate_type==21 || w.gate_type==22 || w.gate_type==23 || w.gate_type==42;
@@ -656,15 +603,18 @@ void enqueue_combine(const Rows& v, std::uint32_t rows, std::uint32_t* record, c
     enqueue_commit(v, rows, record, s);
 }
 
+bool commit_injection_requested() { return commit_injection_enabled(); }
+
 bool enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, const Weights& w, const amdmath::Tables& tables,
-             std::uint32_t* record, cudaStream_t s, bool moe_mma) {
+             std::uint32_t* record, cudaStream_t s, bool moe_mma, const moe_slot_merge::CommitInjection* injection) {
     validate_expert_arithmetic(w,moe_mma);
     validate_route_storage(v, rows);
     if (v.route_bf16 && (native_types(w) || w.arithmetic==ExpertArithmetic::gsq_a8_dot4))
         qwen_route::require_composition(true, qwen_route::Composition::other_weight_pack);
     enqueue_prologue(v, rows, clear_words, s);
     const bool dispatched = enqueue_routed(v, rows, w, tables, s, moe_mma);
-    enqueue_combine(v, rows, record, s);
+    enqueue_merge(v, rows, s);
+    enqueue_commit(v, rows, record, s, injection);
     return dispatched;
 }
 

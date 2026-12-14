@@ -105,6 +105,39 @@ struct HipEngineOptions {
     return wide_exact && requested > 16U && !all_large_iu4 ? 16U : requested;
 }
 
+// Rows of a lone prompt window on one slot (HipEngine::slot_prompt_rows). Linear slot K/V runs the session's wide
+// prefill kernels. Paged slot K/V has no such kernel: its wide window is the grouped prompt pass with one member, so
+// it takes prefill_rows where the engine admits that pass (group_rows above the packed width: EXACT wide windows over
+// IU4 dense projections and exact K/V, HipEngineOptions::slot_group_rows) and the packed width everywhere else.
+[[nodiscard]] constexpr std::uint32_t resolve_slot_prompt_rows(std::uint32_t packed_rows, std::uint32_t prefill_rows,
+                                                               std::uint32_t group_rows, bool paged_kv) noexcept {
+    if (!paged_kv) return packed_rows > prefill_rows ? packed_rows : prefill_rows;
+    if (group_rows <= packed_rows || prefill_rows <= packed_rows) return packed_rows;
+    return prefill_rows < group_rows ? prefill_rows : group_rows;
+}
+
+// Route of one forward_slots call. A fully eager pass above the packed width is a prompt pass: one member on linear
+// K/V takes the session prefill (lone); every other one, a lone paged member included, is the grouped pass.
+enum class SlotForward : std::uint8_t { packed, lone, grouped };
+[[nodiscard]] constexpr SlotForward resolve_slot_forward(std::size_t rows, std::uint32_t packed_rows, std::size_t groups,
+                                                         std::size_t eager, bool paged_kv) noexcept {
+    if (rows <= packed_rows || eager != groups) return SlotForward::packed;
+    return groups == 1U && !paged_kv ? SlotForward::lone : SlotForward::grouped;
+}
+
+// Window options a slot server asks the engine for. Linear K/V keeps both requests. Paged K/V with wide_paged keeps
+// prefill_rows and, when no multi-slot group width is requested, asks for a grouped pass of that width so a prompt
+// that runs alone takes it; without wide_paged it is the packed width (the incumbent paged geometry).
+struct SlotPromptWindows {
+    std::uint32_t prefill_rows = 0, group_rows = 0;
+};
+[[nodiscard]] constexpr SlotPromptWindows resolve_slot_prompt_windows(std::uint32_t prefill_rows, std::uint32_t packed_rows,
+    std::uint32_t group_rows, bool paged_kv, bool wide_paged) noexcept {
+    if (!paged_kv) return {prefill_rows, group_rows};
+    if (!wide_paged || prefill_rows <= packed_rows) return {packed_rows, group_rows};
+    return {prefill_rows, group_rows != 0U ? group_rows : prefill_rows};
+}
+
 struct HipRowsOut {
     const float* logits = nullptr;       // device [rows][vocab] (all) or [1][vocab] (last); null for none
     const std::uint32_t* top = nullptr;  // device [rows] argmax (lowest index on ties) (all) or [1] (last)
@@ -234,7 +267,8 @@ public:
     [[nodiscard]] HipRowsOut slot_rows() const;
     // Rows of a lone prompt window on one slot (forward_slots with ONE eager group): up to max(max_rows(), prefill_rows)
     // on linear slot K/V (the session's wide prefill kernels on the slot's state; only the last row is scored: its pick
-    // and read_slot_logits(rows - 1)), max_rows() on paged slot K/V.
+    // and read_slot_logits(rows - 1)). On paged slot K/V: prefill_rows through the grouped pass where slot_group_rows()
+    // admits it (same scoring), the packed width otherwise (resolve_slot_prompt_rows).
     [[nodiscard]] std::uint32_t slot_prompt_rows() const;
     // A fully eager wide pass of multiple slots scores only the last packed row of each group.
     // Zero when the model or precision does not admit the wide grouped route.

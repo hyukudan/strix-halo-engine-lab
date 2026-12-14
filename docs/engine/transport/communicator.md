@@ -158,6 +158,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_GPU_SPREAD_CABLES` | 0 | `1` spreads the ring order across controllers and cables before applying the stream limit. |
 | `STRIX_DIST_GPU_CABLE_SHARES` | 0 | `1` divides each cable's weight among its active rings. Enables weighting unless explicitly disabled. |
 | `STRIX_DIST_GPU_SCATTER_FENCE` | `release` | Wave-level release fences in the scatter kernel. `seq_cst`: the block-level fence. |
+| `STRIX_DIST_GPU_FUSED_PAIR` | 0 | Direct replay (graph) only. `1` records a pair with no work between its scatter and gather, disjoint source and destination, and a grid of at most the device's compute-unit count as one launch instead of two (`gpu_direct_pair_plan.hpp`). Same words, checksums, headers and failure codes: an EXACT schedule change. Local to the rank; the wire is unchanged. |
 | `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | Required for cached TX under both scatter forms. Explicit `0` is refused. |
 | `STRIX_DIST_LOCKSTEP_CHANNEL_BYTES` | 0 | Lockstep only. Positive values route payloads up to and including the byte limit through Channel. Both peers must have host streams and Direct rings. |
 | `STRIX_DIST_GPU_GAP_PREPOST` | 0 | With preposting enabled, `1` prepares the next RX while the current producer runs. Both ranks agree before use. |

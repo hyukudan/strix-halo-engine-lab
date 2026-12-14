@@ -54,6 +54,14 @@ a mainline, por lo que la versión de Linux por sí sola no determina la compati
 [tabla de compatibilidad](pair.md#usb4-kernel-support) y la [receta DKMS](usb4-dkms.md) para kernels de distribución.
 `ds41-pair check` (también `doctor`) comprueba los canales existentes. Use la misma disposición en ambos ranks.
 
+Si el par ejecuta sus colectivas de host sobre interfaces `thunderbolt_net` en lugar de los dispositivos de stream,
+`ds41-pair check` también informa de cada interfaz `thunderbolt*`: más de un 0,1% de errores de recepción es un
+WARN (cable o retimer marginal), y un vecino que resuelve por ARP pero no devuelve respuestas de eco es un FAIL.
+Ese estado de enlace muerto en un sentido se notificó tras la caída de un rank en #1437; allí no lo recuperaron
+reiniciar el motor, el servicio de streams ni `ip link down/up`, sí reiniciar ambos nodos o reconectar ambos cables.
+Ejecute `check` en ambos nodos antes de arrancar: solo lo detecta el nodo que pierde las respuestas.
+`check --no-peer` omite la sonda de eco.
+
 La configuración del kernel/IOMMU corresponde al propietario de la máquina. Mantenga traducidos los controladores USB4; nunca desactive
 el IOMMU para ganar velocidad. Registre el kernel en ejecución y `amdgpu.iommu_perfopt` en los recibos de tiempos y compare
 PerfOpt activado/desactivado solo con el mismo kernel.

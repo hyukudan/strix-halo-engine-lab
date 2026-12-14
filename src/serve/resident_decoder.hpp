@@ -236,8 +236,13 @@ public:
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+            if (const auto* tiered = screen_->tiered()) {
+                const auto& layout = tiered->image().layout;
+                std::cerr << " greedy_plane " << core::tiered_head::identity << " hot_rows " << layout.hot
+                          << " shortlist " << layout.shortlist;
+            }
 #if defined(__HIPCC__)
-            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
+            else if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
 #endif
             if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
@@ -315,6 +320,10 @@ public:
 
     // Greedy picks that ran screened so far (both routes; the CUDA step program counts its screened steps here).
     [[nodiscard]] std::uint64_t screened_picks() const noexcept { return screened_picks_; }
+    // Explicit reporting only, outside graph capture and after the last requested step.
+    [[nodiscard]] core::tiered_head::Stats tiered_head_stats() const {
+        return screen_ && screen_->tiered() ? screen_->tiered()->stats(stream_.get()) : core::tiered_head::Stats{};
+    }
     // Verify rows level 2: multi-row picks that ran through the lanes screened head (cohorts and verify windows), and the
     // most rows one such pick screens (0 when the lanes pick is not admitted); wider ones keep the full head.
     [[nodiscard]] std::uint64_t lanes_picks() const noexcept { return lanes_picks_; }
@@ -770,10 +779,16 @@ public:
 
     void set_sampling_profile(profile::Name tier) {
         device_cdf_rows_ = Backend::kBackendHip || resident_device_cdf_candidate(tier);
-        device_cdf_windows_ = device_sampled_windows_candidate(tier);
+        // HIP decides one-row sampled turns with the device CDF in every tier, so its coupled windows keep each
+        // request's sampled tokens and are admitted by default under FAST and TURBO (sampled_windows_admission).
+        const auto windows = sampled_windows_admission(tier, Backend::kBackendHip);
+        device_cdf_windows_ = windows.enabled();
+        device_rejection_windows_ = windows.rejection();
+        std::fprintf(stderr, "strix-sampled-windows/v1 engine=%s mode=%s reason=%s\n", Model::short_name,
+                     windows.name(), windows.reason);
     }
     [[nodiscard]] bool samples_windows_in_round() const noexcept { return device_cdf_windows_; }
-    [[nodiscard]] bool samples_rejection_windows() const noexcept { return samples_windows_in_round(); }
+    [[nodiscard]] bool samples_rejection_windows() const noexcept { return device_rejection_windows_; }
     [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept { return samples_windows_in_round(); }
     [[nodiscard]] std::uint32_t max_mixed_score_rows() const noexcept {
         return mixed_window_scores_ ? mixed_window_score_rows_ : max_mixed_rows();
@@ -797,7 +812,7 @@ public:
         const auto rows = mixed ? last_logit_rows_ : staged_window_score_rows_;
         window_sampler_.template sample<std::logic_error>(windows, rows, [&](std::uint32_t row) {
             return scores + ::strix::head::logit_row_offset(row, kLogitPitch);
-        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, true, stream_.get(),
+        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, device_rejection_windows_, stream_.get(),
            "invalid resident sampled window score row");
     }
 
@@ -3291,6 +3306,7 @@ private:
     unsigned staged_window_score_rows_ = 0U;
     bool device_cdf_rows_ = Backend::kBackendHip;
     bool device_cdf_windows_ = false;
+    bool device_rejection_windows_ = false;
     bool batch_sample_rows_declined_ = false;
     DeviceWindowSampler<resident_detail::NativeSampler> window_sampler_;
     std::optional<device::native::Buffer<float>> mixed_window_scores_;

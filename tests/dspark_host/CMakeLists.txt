@@ -2,7 +2,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(dspark_plan_host_tests LANGUAGES CXX)
 enable_testing()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
 get_filename_component(STRIX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 # An existing build may still have the default from before the source moved.
 if(PLAN_SOURCE STREQUAL "${STRIX_ROOT}/src/hip_deepseek41_batch_dspark.hip" AND NOT EXISTS "${PLAN_SOURCE}")

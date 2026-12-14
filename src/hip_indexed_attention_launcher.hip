@@ -57,6 +57,7 @@
 #include "strix/qpersist.hpp"
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
@@ -6827,18 +6828,82 @@ void qsa_fast_batch_flush(hipStream_t stream) {
         b.groups.clear();
         b.release();
     };
+    // Block-tiled KV source: the batch's KV prefix (tokens [0, max visible)) tiled once per call into the page layout of
+    // the paged KV pool (one layer, consecutive pages), then the attend with the image in place of the rows. Stream-ordered
+    // like the shadow (allocated before the build, freed after the attend): it never lives into decode and the BF16 cache
+    // is unchanged. Taken only while kImageReserveBytes of device memory stay free. Without the image the BF16 form runs
+    // the row attend (same bits); the FP16-V form is an identity and is refused instead. Null: no image (row source).
+    namespace kvs = strix::attn_core::selected_flash_kv;
+    const auto kv_request = qsa_attend_kv_source();
+    const auto build_kv_image = [&](kvs::Image& tiled_image) -> void* {
+        void* tiled = nullptr;
+        std::uint64_t tokens = 0;
+        for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
+        const auto layout = kvs::image_layout(kv_request, b.kv_heads, qsa_fast::kDim);
+        const std::uint64_t bytes = kvs::image_bytes(layout, tokens);
+        // Earlier launches are checked first: only this block's own recoverable probe / allocation failure is cleared.
+        check_hip(hipGetLastError(), "QSA attend batch union launch");
+        bool fits = false;
+        if (tokens) {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) fits = kvs::image_fits(bytes, free_bytes);
+            else (void)hipGetLastError(); // the memory query failed: no image
+        }
+        if (fits && hipMallocAsync(&tiled, bytes, stream) != hipSuccess) { (void)hipGetLastError(); tiled = nullptr; }
+        if (!tiled && !kvs::falls_back_to_rows(kv_request))
+            throw std::runtime_error("STRIX_PREFILL_QSA_KV_F16V=1 refused: the block-tiled FP16-V attend image of " +
+                std::to_string(bytes) + " bytes does not fit device memory; use --prefill-disable qsa_kv_f16v");
+        if (tiled) {
+            tiled_image = kvs::make_image(static_cast<const std::uint8_t*>(tiled), layout);
+            const auto grid = static_cast<std::uint32_t>((kvs::tile_tasks(tiled_image, tokens) + 255U) / 256U);
+            if (kv_request == kvs::Source::tiled_f16v)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_f16v>), dim3(grid), dim3(256), 0, stream,
+                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_bf16>), dim3(grid), dim3(256), 0, stream,
+                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
+            qpf2k_kv_tiled_peak_bytes.store(std::max<std::uint64_t>(qpf2k_kv_tiled_peak_bytes.load(), bytes));
+        } else {
+            qpf2k_kv_tiled_skipped.fetch_add(1U, std::memory_order_relaxed);
+        }
+        return tiled;
+    };
     using EightRow = QsaAttendEightRowTile;
     if (b.tile_rows == EightRow::rows) {
+        // The eight-row ordered tile (qsa-tr8-v1) reads the image like the four-row forms (kvs::attend_plan): the same
+        // body, grid and compute waves with the image loaders, so the bits are the eight-row row attend's own (tiled
+        // BF16) or its composition with the FP16-V identity. One chunk's K / V tiles serve eight rows, not four.
+        static_assert(EightRow::rows == kvs::kAttendEightTileRows && EightRow::wave_groups == kvs::kAttendEightRowWaveGroups &&
+            EightRow::threads == (2U * kvs::kAttendEightRowWaveGroups + 4U) * 32U, "the eight-row tile of the plan is the launched one");
+        static_assert(kvs::attend_lds_bytes(EightRow::wave_groups) <= kvs::kAttendLdsLimit, "the eight-row attend fits 64 KiB of LDS");
         constexpr unsigned tiles = 64U / EightRow::rows;
-        STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kernel,
-            (64U, EightRow::rows, EightRow::wave_groups), dim3(n * tiles * b.kv_heads), dim3(EightRow::threads),
-            0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
+        const bool eight_heads = qsa_shape::prefill_eight_heads(b.heads, b.kv_heads, qsa_fast::kDim);
+        const auto kv_plan = kvs::attend_plan(kv_request, eight_heads, b.heads, b.kv_heads, EightRow::rows, qpf2k_qsa_mask(), false);
+        if (kvs::tiled(kv_request) && !kv_plan.tiled()) qsa_attend_kv_declined(kv_request, kv_plan.decline);
+        kvs::Image tiled_image{};
+        void* tiled = kv_plan.tiled() ? build_kv_image(tiled_image) : nullptr;
+        const bool f16v = kv_request == kvs::Source::tiled_f16v;
+        if (tiled) {
+            const std::uint32_t ys = kv_plan.ys;
+            if (f16v)
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_order_kernel,
+                    (64U, EightRow::rows, EightRow::wave_groups, kvs::Source::tiled_f16v), dim3(n * tiles * ys), dim3(EightRow::threads),
+                    0, stream, slot.views, tiled_image, b.heads, b.union_at, ys);
+            else
+                STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_tiled_order_kernel,
+                    (64U, EightRow::rows, EightRow::wave_groups, kvs::Source::tiled_bf16), dim3(n * tiles * ys), dim3(EightRow::threads),
+                    0, stream, slot.views, tiled_image, b.heads, b.union_at, ys);
+            check_hip(hipFreeAsync(tiled, stream), "QSA attend block-tiled KV image free");
+            qpf2k_launch_kv_tiled.fetch_add(1U, std::memory_order_relaxed);
+        } else
+            STRIX_QSA_STORAGE_LAUNCH(STRIX_HIP_LAUNCH_GGL, compact_query, qsa_fast::attend_order_kernel,
+                (64U, EightRow::rows, EightRow::wave_groups), dim3(n * tiles * b.kv_heads), dim3(EightRow::threads),
+                0, stream, slot.views, b.kv, b.kv_heads, b.heads, b.union_at, b.kv_heads);
         qpf2k_launch_order.fetch_add(1U, std::memory_order_relaxed);
         finish();
-        if (const auto request = qsa_attend_kv_source(); strix::attn_core::selected_flash_kv::tiled(request))
-            qsa_attend_kv_declined(request, strix::attn_core::selected_flash_kv::AttendDecline::eight_row_tile);
-        static const bool witnessed = [] {
-            std::fprintf(stderr, "qpf2k qsa attend ordered TR=8 active (eight query heads per KV head)\n");
+        static const bool witnessed = [&] {
+            std::fprintf(stderr, "qpf2k qsa attend ordered TR=8 active (eight query heads per KV head, kv source %s)\n",
+                !tiled ? "token-major BF16 rows" : f16v ? "block-tiled FP16-V image qsa-kvf16v-v1" : "block-tiled BF16 image (row-source bits)");
             return true;
         }();
         (void)witnessed;
@@ -6890,50 +6955,13 @@ void qsa_fast_batch_flush(hipStream_t stream) {
         }();
         (void)noted;
     }
-    // Block-tiled KV source: the batch's KV prefix (tokens [0, max visible)) tiled once per call into the page layout of
-    // the paged KV pool (one layer, consecutive pages), then the attend with the image in place of the rows. Stream-ordered
-    // like the shadow (allocated before the build, freed after the attend): it never lives into decode and the BF16 cache
-    // is unchanged. Taken only while kImageReserveBytes of device memory stay free. Without the image the BF16 form runs
-    // the row attend (same bits); the FP16-V form is an identity and is refused instead.
-    // kvs::attend_plan binds the image to the wave form this batch runs: three wave pairs per head group, or the
-    // eight-head form (two wave pairs per KV head, 16 / 2: the default prefill attend of such a model).
-    namespace kvs = strix::attn_core::selected_flash_kv;
-    const auto kv_request = qsa_attend_kv_source();
+    // Block-tiled KV source (build_kv_image above). kvs::attend_plan binds the image to the wave form this batch runs:
+    // three wave pairs per head group, or the eight-head form (two wave pairs per KV head, 16 / 2: the default prefill
+    // attend of such a model).
     const auto kv_plan = kvs::attend_plan(kv_request, eight_heads, b.heads, b.kv_heads, b.tile_rows, qpf2k_qsa_mask(), shadow != nullptr);
     if (kvs::tiled(kv_request) && !kv_plan.tiled()) qsa_attend_kv_declined(kv_request, kv_plan.decline);
-    void* tiled = nullptr;
     kvs::Image tiled_image{};
-    if (kv_plan.tiled()) {
-        std::uint64_t tokens = 0;
-        for (const auto& g : b.groups) for (unsigned r = 0; r < 64U; ++r) tokens = std::max<std::uint64_t>(tokens, g.visible[r]);
-        const auto layout = kvs::image_layout(kv_request, b.kv_heads, qsa_fast::kDim);
-        const std::uint64_t bytes = kvs::image_bytes(layout, tokens);
-        // Earlier launches are checked first: only this block's own recoverable probe / allocation failure is cleared.
-        check_hip(hipGetLastError(), "QSA attend batch union launch");
-        bool fits = false;
-        if (tokens) {
-            std::size_t free_bytes = 0, total_bytes = 0;
-            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) fits = kvs::image_fits(bytes, free_bytes);
-            else (void)hipGetLastError(); // the memory query failed: no image
-        }
-        if (fits && hipMallocAsync(&tiled, bytes, stream) != hipSuccess) { (void)hipGetLastError(); tiled = nullptr; }
-        if (!tiled && !kvs::falls_back_to_rows(kv_request))
-            throw std::runtime_error("STRIX_PREFILL_QSA_KV_F16V=1 refused: the block-tiled FP16-V attend image of " +
-                std::to_string(bytes) + " bytes does not fit device memory; use --prefill-disable qsa_kv_f16v");
-        if (tiled) {
-            tiled_image = kvs::make_image(static_cast<const std::uint8_t*>(tiled), layout);
-            const auto grid = static_cast<std::uint32_t>((kvs::tile_tasks(tiled_image, tokens) + 255U) / 256U);
-            if (kv_request == kvs::Source::tiled_f16v)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_f16v>), dim3(grid), dim3(256), 0, stream,
-                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
-            else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::kv_tile_kernel<kvs::Source::tiled_bf16>), dim3(grid), dim3(256), 0, stream,
-                    b.kv, static_cast<std::uint8_t*>(tiled), tiled_image, tokens);
-            qpf2k_kv_tiled_peak_bytes.store(std::max<std::uint64_t>(qpf2k_kv_tiled_peak_bytes.load(), bytes));
-        } else {
-            qpf2k_kv_tiled_skipped.fetch_add(1U, std::memory_order_relaxed);
-        }
-    }
+    void* tiled = kv_plan.tiled() ? build_kv_image(tiled_image) : nullptr;
     if (tiled) {
         // The grid of the row attend of this wave form (kvs::attend_plan): group-major or (tile, kv head x head group).
         const std::uint32_t ys = kv_plan.ys;
@@ -10954,20 +10982,28 @@ void enqueue_hip_mtp_attention_bf16_linear(const std::uint16_t* input,const void
     check_hip(hipGetLastError(),"MTP attention BF16 projection enqueue");
 }
 namespace {
-void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft) {
+void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft,spec::MtpSelectorExchange* pair=nullptr) {
     const auto p=prepare_mtp_attention(c);require_mtp_attention_stream(c,raw_stream);
     const std::uint32_t* halt=c.halt; // stage gate (cut word); nullptr = ungated
     const auto stream=static_cast<hipStream_t>(raw_stream);const auto& m=*c.model;const auto& w=p.workspace;
     // Draft any-order: k and v read the same input as q and write their own buffers; the q
     // finite check is barrier-ordered after both norms, the k/v checks only OR the status word.
-    const bool unordered=draft && strix_any_order_enabled();
+    const bool unordered=draft && !pair && strix_any_order_enabled();
+    const auto partition=[&](unsigned outputs) {
+        return pair ? spec::draft_slice(outputs,pair->rank()) : spec::DraftSlice{0U,outputs};
+    };
     const auto project=[&](const TensorPair& tensor,std::uint32_t outputs,float* output,bool after_q) {
+        const auto slice=partition(outputs);
         if(draft) launch_hip_mtp_draft_q8_gemv(reinterpret_cast<const void*>(p.input.address),true,
-            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,outputs,output,false,stream,unordered && after_q,halt);
+            reinterpret_cast<const void*>(tensor.runtime->address),p.hidden,slice.count,output+slice.first,false,
+            stream,unordered && after_q,halt,slice.first);
         else mtp_project<WeightKind::q8_0>(p.input,tensor,p.hidden,outputs,output,stream,halt);
     };
     project(p.tensors.q,p.q_width,w.q_gate,false);project(p.tensors.k,p.kv_width,w.current_k,true);
     project(p.tensors.v,p.kv_width,w.current_v,true);
+    // Gather the raw FP32 dots before normalization, RoPE and KV publication.
+    if(pair) pair->gather({spec::DraftPlane::split(w.q_gate,p.q_width),
+        spec::DraftPlane::split(w.current_k,p.kv_width),spec::DraftPlane::split(w.current_v,p.kv_width)},stream);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.q_gate,p.heads,p.dim,p.dim*2U,*p.tensors.q_norm.runtime,m,c.position,{},stream,halt);
     launch_norm_rope_typed<SmallWeightKind::f32>(w.current_k,p.kv_heads,p.dim,p.dim,*p.tensors.k_norm.runtime,m,c.position,{},stream,halt);
     mtp_attention_finite(p,w.q_gate,p.q_width,stream,false,halt);
@@ -11061,8 +11097,11 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
     } // incumbent score + tail
     mtp_attention_finite(p,w.attention_output,p.attention_width,stream,false,halt);
     if(draft) {
+        const auto slice=partition(p.hidden);
+        auto* output=reinterpret_cast<std::uint16_t*>(p.output.address);
         launch_hip_mtp_draft_q8_gemv(w.attention_output,false,reinterpret_cast<const void*>(p.tensors.out.runtime->address),
-            p.attention_width,p.hidden,reinterpret_cast<void*>(p.output.address),true,stream,false,halt);
+            p.attention_width,slice.count,output+slice.first,true,stream,false,halt,slice.first);
+        if(pair) pair->gather({spec::DraftPlane::split(output,p.hidden)},stream);
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::gated_rows_kernel<LinearFloatToBf16<WeightKind::q8_0>>),dim3(p.hidden),dim3(kThreads),0,stream,
@@ -11072,7 +11111,9 @@ void mtp_sparse_attention(const MtpNativeContext& c,void* raw_stream,bool draft)
 }
 }
 void launch_hip_mtp_sparse_attention(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,false);}
-void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream) {mtp_sparse_attention(c,stream,true);}
+void launch_hip_mtp_sparse_attention_draft(const MtpNativeContext& c,void* stream,spec::MtpSelectorExchange* pair) {
+    mtp_sparse_attention(c,stream,true,pair);
+}
 namespace {
 // Multi-session draft batch kernels: row r of every table is one session's own one-token launch (its own
 // buffers, position, counts, caches and status word); bodies are the one-token kernels' bodies.

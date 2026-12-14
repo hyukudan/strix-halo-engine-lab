@@ -84,7 +84,7 @@ above. Model adapters and complete-workload qualification remain pending.
 
 | Backend | Model entry points | Current operator and device scope |
 |---|---|---|
-| Intel SYCL / Level Zero | The Gemma 4 E4B Q8_0 GGUF reference accepts `--backend intel` in `strix-gemma4-decode`, `strix-gemma4-serve` (with `STRIX_LEGACY_MAINS`) and the Gemma family arguments after `--` in `strix-serve`. The route requires RoPE tables, Q8_0 matrices and F32 or BF16 vectors, and runs without a drafter. `strix-hy4-ref` has a hybrid Intel reference for routing and FP32 projections while the host owns the rest of the forward pass. | An opt-in oneAPI SYCL build, a discrete Xe2 Arc card visible at Level Zero ordinal 0 and device USM are required by the reference. The shared operator interface covers Q8_0 gather and linear, FP32 linear, routing, RMSNorm, RoPE and dense attention. Calls synchronously stage operator inputs and outputs. Q8_0 weights can stay resident. The opt-in XMX FP16-input linear policy is a separate operator path. Both model references await native qualification. |
+| Intel SYCL / Level Zero | The Gemma 4 E4B Q8_0 GGUF reference accepts `--backend intel` in `strix-gemma4-decode`, `strix-gemma4-serve` (with `STRIX_LEGACY_MAINS`) and the Gemma family arguments after `--` in `strix-serve`. The route requires RoPE tables, Q8_0 matrices and F32 or BF16 vectors, and runs without a drafter. `strix-hy4-ref` has a hybrid Intel reference for routing and FP32 projections while the host owns the rest of the forward pass. | An opt-in oneAPI SYCL build, a [declared discrete Xe2 Arc card visible to Level Zero](backend-intel.md#device-selection) and device USM are required by the reference. The shared operator interface covers Q8_0 gather and linear, FP32 linear, routing, RMSNorm, RoPE and dense attention. Calls synchronously stage operator inputs and outputs. Q8_0 weights can stay resident. The opt-in XMX FP16-input linear policy is a separate operator path. Both model references await native qualification. |
 | Vulkan | RMSNorm operator fixtures only. | Opt-in Linux build with Vulkan headers, a Vulkan 1.1 loader and compute device, and SPIR-V produced from the checked shader. FP32 RMSNorm accepts a per-channel scale or runs unscaled. Dispatch stages buffers and waits for completion. A build without the GLSL compiler refuses dispatch. |
 | Metal | Operator fixtures only. | Opt-in macOS build with Metal and Foundation. The span adapter stages FP32 RMSNorm. [Resident operator batches](#metal-operator-batches) support RMSNorm, gather, dense projection and RoPE. |
 
@@ -139,8 +139,8 @@ library paths. `Options::use_metallib` strictly selects that artifact. The
 1. Freeze a single-device Gemma 4 E4B Q8_0 GGUF, its RoPE tables, tokenizer,
    prompt IDs and host reference logits as the common bring-up target.
 2. Build and run each native operator fixture on its target platform. On Intel,
-   qualify the existing E4B reference route and bind the selected Level Zero GPU
-   through the shared device gate. Qualify FP32 RMSNorm on Vulkan and Metal.
+   qualify the E4B reference route and verify the shared device gate on machines
+   with multiple Level Zero GPUs. Qualify FP32 RMSNorm on Vulkan and Metal.
    Verify Metal gather, projection and RoPE against the host oracle and add those
    operations on Vulkan. Implement attention through the shared core contracts.
 3. Add device-owned weight and KV lifetimes, ordered queue batches and a common

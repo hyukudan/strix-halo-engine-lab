@@ -14,6 +14,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/solo_prefill.hpp"
 #include "strix/session/slot_rows.hpp"
 #include "strix/session/prompt_leaf.hpp"
 #include "strix/session/embed_rows.hpp"
@@ -747,6 +748,10 @@ public:
     // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
     // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
     virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // A host selector may own sampling itself. Retain the final prompt scores for its first
+    // decision even when there is no separate sampler. Like bind_sampler, this is local to
+    // the deciding rank, before restore / prefill, and ends at release.
+    virtual void bind_score_selection(std::uint32_t /*lane*/) {}
     // The lane's output selection (requests with a selection that does not read logits). At admission, after
     // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
     // single-request route does (the prompt's final row through the engine's row selector, each verify window through
@@ -1312,6 +1317,11 @@ struct CohortConfig {
     // arithmetic (deterministic_mixed_rounds as bound, before its env override) on a backend whose mixed arithmetic
     // does not follow the row count: only then are the ids of both routes the same.
     bool wide_route_arbiter = false;
+    // A selection lane (constraint, penalty, bias, logprobs) rides a wide round as a one-row anchor next to at least
+    // one drafted greedy lane, as a sampled lane does, instead of sending every lane of the round to the narrow plan.
+    // Schedule only: the lane's rows are decided by the same host policy. STRIX_SERVE_WIDE_SELECTION_ANCHOR=0/1
+    // overrides at construction; false restores the round that any selection lane makes narrow.
+    bool wide_selection_anchors = true;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
@@ -1414,6 +1424,11 @@ void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.
 // STRIX_SERVE_PROMPT_PIECES=0 binds no pieces (whole prompt calls beside decoding lanes, the off switch of every binder).
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk);
+// Solo-prefill parity (strix/serve/solo_prefill.hpp): while the policy binds, the unbounded slice is the whole slot (a
+// prompt read with no other lane decoding runs in the CLI geometry) and a prompt read beside decoding lanes runs in
+// pieces of policy.interleave_rows (bind_mixed_service, its STRIX_SERVE_PROMPT_PIECES=0 off switch included); else the
+// incumbent: every slice is policy.interleave_rows rows (the whole slot when 0). Sets prompt_slice and the pieces.
+void bind_solo_prefill(CohortConfig& config, const SoloPrefill& policy);
 
 // Rows of the next prompt slice of a lane with `left` prompt rows unread. `want` is the planner's grant, `unit` the
 // configured slice. A full grant on the final slice absorbs a remainder of up to `tail` rows (the backend's

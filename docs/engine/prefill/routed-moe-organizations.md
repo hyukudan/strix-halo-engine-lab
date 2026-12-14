@@ -42,3 +42,43 @@ comparison, complete native byte gates and interleaved complete-call timing.
 Select a qualified organization by the actual batch regime; a geometric mean
 cannot justify a regression in a particular regime. No timing improvement or
 default change is claimed here.
+
+## CUDA ordered commit and HC injection
+
+`STRIX_CUDA_MOE_COMMIT_INJECT=1` opts into a feature-owned prefill epilogue.
+Unset or `0` keeps separate commit, combine and injection launches. The
+binding requires a full padded block, FP32 slots and distinct contiguous BF16
+activation buffers. Tiered gather, observed blocks, decode windows and their
+sticky status and side-stream joins keep the separate launches.
+
+The merge consumes each slot in ascending order with one FP32 FMA starting
+from positive zero. It checks BF16 overflow before any block commits. On
+success the epilogue rounds the routed value to BF16 and stores it. A failure
+leaves the routed image intact. The epilogue uses the corresponding new or
+retained word, adds shared first, rounds to BF16 again, and injects with one
+FMA per HC stream and the original BF16 store. This bypasses the routed reload
+and the private combined image. The retained routed store preserves the next
+failed pass. The first bad row and an existing deferred error follow the
+same publication rule on both paths.
+
+`strix-moe-slot-merge-tests` checks both model geometries on the host. The
+CUDA fixture `qwen_route_bf16_operator --commit-inject` compares the stream
+and routed bytes, status, summary and deferred record without model assets.
+
+## HIP Q4_K scale reuse
+
+`STRIX_QPF2K_MOE_REUSE_SCALES=1` permits the 128-row tune 82 DA16 gate/up
+projection to widen two FP16 header scales once per K256 block. All four K64
+steps use those exact values. The per-group factors, short dequantization
+certificate, FP32 fallback, K16 WMMA order, DA16 completion and down projection
+are unchanged. This option only applies inside the existing FP16 operation
+with header reuse and FP32 route slots. Other weight formats, alternative
+projection schedules, scratch use or a reduction in resident blocks retain
+the incumbent. Unset or `0` disables the option.
+
+`strix-kquant-header-scales-test` covers all binary16 scale encodings and
+dispatch guards. With the switch enabled, the HIP prefill fixture's
+`decoded-scale-reuse` mode also requires production dispatch and checks
+complete views through the down projection on partial and full batches.
+Restart after changing either cached setting. Both schedules still require
+native byte comparisons and workload measurements before default admission.

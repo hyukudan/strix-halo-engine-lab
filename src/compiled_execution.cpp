@@ -331,6 +331,14 @@ CompiledSerialExecution compile_serial_execution(
             "compiled execution buffer rows must match binding rows");
     }
 
+    const auto expansion = binding_request.moe_expansion;
+    if (expansion != buffer_request.moe_expansion)
+        throw std::invalid_argument("MoE expansion differs between kernel binding and buffer plan");
+    (void)moe::execution_top_k(expansion, model.num_experts_per_token, model.num_experts);
+    if (expansion.active() && (binding_request.device_graph_inputs || binding_request.require_graph_safe ||
+        binding_request.request_concurrency != 1U || binding_request.logical_rows != 1U ||
+        binding_request.prefill_arithmetic_identity || binding_request.q4k_a8g32_gate_up))
+        throw std::invalid_argument("MoE expansion requires eager serial execution for every target row");
     if (binding_request.wave8_q8_lm_head && !binding_request.prefetch_q8_lm_head)
         throw std::invalid_argument("wave8 Q8 LM head requires prefetch organization");
     if (binding_request.prefetch_hc_projection_next_tile &&
@@ -427,6 +435,7 @@ CompiledSerialExecution compile_serial_execution(
         throw std::invalid_argument("device graph topology requires explicit graph-safe C1 selection");
     }
     compiled.device_graph_inputs = binding_request.device_graph_inputs;
+    compiled.moe_expansion = expansion;
     compiled.qsa_split_partials = buffer_request.qsa_split_partials;
     compiled.logical_rows =
         binding_request.logical_rows;
@@ -539,6 +548,9 @@ CompiledSerialExecution compile_serial_execution(
             if(binding.kernel_id && binding.kernel_id->ends_with(lane_chain_hyper_output_suffix)!=expected)
                 throw std::invalid_argument("bound lane-chain HC output differs from admitted topology");
         }
+        if ((binding.op == SerialOp::moe_route || binding.op == SerialOp::moe_experts) && binding.kernel_id &&
+            !moe::expansion_kernel_matches(*binding.kernel_id, expansion))
+            throw std::invalid_argument("selected MoE kernel differs from the expansion policy");
         if (binding.op == SerialOp::moe_experts && binding.kernel_id &&
             (binding.kernel_id->find(".batched-slot-activation-v1") != std::string::npos) != binding_request.batched_moe_activation)
             throw std::invalid_argument("bound batched MoE activation differs from request");
@@ -663,8 +675,8 @@ CompiledSerialExecution compile_serial_execution(
         hash_u64(hash, binding_request.prefill_arithmetic_identity);
         compiled.kernel_plan_identity = hash;
     }
-    compiled.whole_plan_graph_safe =
-        graph_safe;
+    if (expansion.active()) hash_u64(compiled.kernel_plan_identity, moe::expansion_identity(expansion));
+    compiled.whole_plan_graph_safe = graph_safe && !expansion.active();
     compiled.execution_identity =
         build_execution_identity(
             model,

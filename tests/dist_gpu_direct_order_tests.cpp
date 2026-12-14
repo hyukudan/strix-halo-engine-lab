@@ -396,7 +396,7 @@ namespace strix::dist {
 void enqueue_direct_epoch(std::uint64_t*, const std::uint64_t*, hipStream_t) { ++::test->epoch_loads; }
 void enqueue_direct_pair(const GpuDirectParts&, const GpuDirectParts&, const void*, void*, GpuDirectIdentity, GpuDirectScratch*,
                          std::uint64_t* produced, const std::uint64_t*, GpuDirectError*, GpuReplayView, hipStream_t,
-                         const std::function<void()>& independent) {
+                         const std::function<void()>& independent, unsigned int) {
     ::test->produced = produced;
     ++::test->recorded;
     if (independent) independent();

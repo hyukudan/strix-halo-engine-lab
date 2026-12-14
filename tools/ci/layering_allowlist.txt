@@ -63,7 +63,7 @@ model-kernel src/cuda/models/glm/dsa.cu 7
 model-kernel src/cuda/models/glm/producer/runtime.cu 8
 model-kernel src/cuda/models/qwen/qwen_dense.cu 2
 model-kernel src/cuda/models/qwen/qwen_hc.cu 6
-model-kernel src/cuda/models/qwen/qwen_moe.cu 4
+model-kernel src/cuda/models/qwen/qwen_moe.cu 2
 model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
@@ -176,7 +176,6 @@ raw-getenv apps/glm_serve_main.cpp 1
 raw-getenv apps/hip_decode_options.hpp 4
 raw-getenv apps/hip_decode_token_main.cpp 6
 raw-getenv apps/hip_mtp_decode_bridge.hpp 1
-raw-getenv apps/hy4_rank_main.cpp 2
 raw-getenv apps/minimax_rank_main.cpp 5
 raw-getenv apps/qwen_effective_config.hpp 2
 raw-getenv apps/qwen_mtp_bundle.hpp 2

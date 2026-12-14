@@ -358,8 +358,10 @@ constexpr unsigned pass1_groups(unsigned lanes, unsigned per_group) noexcept {
 // Row tile: plane rows one warp carries at once. The activations a thread reads from shared memory for one unit serve
 // all of them, so shared-memory traffic per weight is per_group / tile_rows activations instead of per_group (the
 // limit of a group of 8 lanes with one row per warp: 32 B of LDS per lane per 8 weights).
-STRIX_SHP_HD constexpr unsigned pass1_tile_rows(unsigned per_group) noexcept {
-    return per_group >= 2U ? per_group / 2U : 1U;
+// An explicit backend cap can reduce the live accumulator set. Zero leaves the default intact.
+STRIX_SHP_HD constexpr unsigned pass1_tile_rows(unsigned per_group, unsigned max_tile = 0U) noexcept {
+    const unsigned rows = per_group >= 2U ? per_group / 2U : 1U;
+    return max_tile && rows > max_tile ? max_tile : rows;
 }
 
 // Pass-1 blocks: one wave of the instantiation (resident = blocks the device holds at once, 0 when unknown) capped by

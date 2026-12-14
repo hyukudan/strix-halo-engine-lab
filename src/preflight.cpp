@@ -285,13 +285,16 @@ std::string render_preflight(const PreflightObservation& o,const PreflightAssess
     codes(a.warnings);s<<"],\"advisories\":[";codes(a.advisories);
     s<<"]}";return s.str();
 }
+std::string_view configured_build_info() noexcept {
+    return build_info_json();
+}
 std::optional<StartupPreflight> emit_qwen_startup_diagnostics(bool inspection,const PreflightPaths& paths,const PreflightFactProvider& facts) noexcept {
     if(inspection) return {};
     try {
         const auto enabled=[](const char* key){const auto* v=std::getenv(key);return !v || std::string_view(v)!="0";};
         // Preserve the startup off switch: without events, collection remains disabled.
         if(!enabled("STRIX_RELEASE_EVENTS")) return {};
-        std::cerr<<"strix-build-info "<<build_info_json()<<'\n';
+        std::cerr<<"strix-build-info "<<configured_build_info()<<'\n';
         if(enabled("STRIX_PREFLIGHT")) {auto o=collect_preflight(paths,facts);auto a=assess_preflight(o);
             std::cerr<<"strix-startup-event "<<render_preflight(o,a)<<'\n';
             return StartupPreflight{std::move(o),std::move(a)};}

@@ -205,6 +205,60 @@ __device__ __forceinline__ float in_z(const GdnPrefillRows& rows, const Conv& co
 }
 #include "core/gdn_chunk_prep.hpp"
 
+// Projection tile epilogue (STRIX_QPF2K_GDN_PROJECTION_CONV): `image` is the LDS tile of BF16 projection values of call
+// rows [first, first + rows) and channels [col0, col0 + Cols) (one q, k or v head), rows past `count` unused. Stores the
+// tile's edge rows (projection_tile::edge_row) to `edges` (row pitch edge_stride channels) and the convolved rows
+// projection_tile::wave_rows of each wave, with preparation's statements (conv_channel, normalize_qk, Q16 / K16 / BF16
+// V), to the scratch rows preparation would store. The tile's first carry rows are left to preparation.
+template <unsigned Cols, unsigned Threads>
+__device__ __forceinline__ void projection_conv_tile(const std::uint16_t* image, unsigned first, unsigned col0, unsigned count,
+    const Scratch& scratch, std::uint16_t* edges, std::uint64_t edge_stride, const void* weights, SmallWeightKind kind,
+    std::uint32_t key_heads, float epsilon) {
+    static_assert(Cols == kD && Threads % 32U == 0U && projection_tile::rows % (Threads / 32U) == 0U);
+    const unsigned tile_rows = projection_tile::size(count, first);
+    for (unsigned i = threadIdx.x; i < projection_tile::slots * Cols; i += Threads) {
+        const unsigned row = projection_tile::edge_row(tile_rows, i / Cols), col = i % Cols;
+        if (row < tile_rows)
+            edges[projection_tile::edge_index(count, first + row) * edge_stride + col0 + col] = image[row * Cols + col];
+    }
+
+    const unsigned lane = threadIdx.x % 32U;
+    const auto span = projection_tile::wave_rows(tile_rows, threadIdx.x / 32U, Threads / 32U);
+    if (span.begin >= span.end) return;
+    const unsigned head = col0 / kD;
+    const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
+    const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
+    const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
+    const auto row_base = (head_index * rows_p + first) * kD;
+    float w4[4][kGdnRowSpanKernel], x[3][4];
+#pragma unroll
+    for (unsigned p = 0; p < 4U; ++p) {
+        const unsigned col = p * 32U + lane;
+#pragma unroll
+        for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
+            w4[p][j] = load_small(weights, kind, static_cast<std::uint64_t>(col0 + col) * kGdnRowSpanKernel + j);
+#pragma unroll
+        for (unsigned j = 0; j < projection_tile::carry; ++j)
+            x[j][p] = bf16_to_float(image[(span.begin - projection_tile::carry + j) * Cols + col]);
+    }
+    for (unsigned row = span.begin; row < span.end; ++row) {
+        float v[4];
+#pragma unroll
+        for (unsigned p = 0; p < 4U; ++p) {
+            const float now = bf16_to_float(image[row * Cols + p * 32U + lane]);
+            v[p] = conv_channel(x[0][p], x[1][p], x[2][p], now, w4[p]);
+            x[0][p] = x[1][p]; x[1][p] = x[2][p]; x[2][p] = now;
+        }
+        if (!is_v) normalize_qk(v, epsilon, is_q);
+        const auto o = row_base + row * kD + lane;
+#pragma unroll
+        for (unsigned p = 0; p < 4U; ++p) {
+            if (is_v) scratch.v16[o + p * 32U] = float_to_bf16(v[p]);
+            else (is_q ? scratch.q16 : scratch.k16)[o + p * 32U] = static_cast<_Float16>(v[p]);
+        }
+    }
+}
+
 // Core epilogues. RawCore (kRows = false) stores the raw FP32 core rows. A row epilogue (kRows = true) gets each valid
 // row's 128 values of the head in the gated-norm lane layout (channel p * 32 + lane) with that row's z and its own
 // per-lane constants (weights(w) once per CTA): epilogue(row, value_head, value, z, w).

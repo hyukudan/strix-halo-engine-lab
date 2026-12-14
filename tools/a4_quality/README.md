@@ -60,3 +60,24 @@ the TICKET, which uses `STRIX_IU4_TAP_DIR` rows, `strix-calib-moments-from-rows 
 `--acts`. The Qwen 27B dense case shows the risk. H128 g32 on only layers 48-63 failed gate v2 (prose KL 0.21,
 `docs/models/qwen3.8-27b/README.md`) even though its per-layer error is near this anchor. Per-layer error does not
 predict the end metric, so only the gate qualifies a policy.
+
+## DS41: re-quantising stored 2-bit experts
+
+`ds41_requant_budget.py` covers the case the oracle above leaves out: the W4A4 body re-quantises weights that are
+already stored at 2 bits (IQ2_XXS gate/up, Q2_K down), so its weight image adds an error the reference does not have.
+It uses numpy only and synthetic experts in the stored formats (the IQ2_XXS grid of the tree). The run at its
+defaults gives these readings:
+
+- After `fwht128` the stored weights are near-Gaussian whatever their grid. The rotated 4-bit image with one step per
+  128 inputs costs about 10.6 % relative weight error (`mse_clip`) on gate/up and on down alike.
+- Weights cause about 58 % of the expert output error power of the body today and activations about 42 %. The gate/up
+  projection is the larger share on both sides because its error passes through SwiGLU.
+- Integer relative activation scales (`u`, `kUMax = 255`) are not a cause. FP32 group scales change the error power
+  by less than 2 %.
+- `mse_s16` (contract `dense-iu4a4-rot-v3`, `STRIX_DS41_W4A4_WEIGHT=mse_s16`) uses the 16th level of the signed nibble
+  with a signed block step. It lowers the weight error to about 9.7 %, about 16 % less in squared terms, and costs
+  nothing at run time. The expert output error power falls by 5-10 %.
+- Keeping the down projection on the stored weights with A8 rows, while gate/up stays W4A4, removes about 30-40 % of
+  the error power.
+
+These are synthetic relative errors. Only a gate v2 receipt qualifies a layer set or a rule.

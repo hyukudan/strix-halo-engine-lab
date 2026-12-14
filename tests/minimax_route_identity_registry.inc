@@ -138,7 +138,9 @@
 {"draft-auto", 'a', "target identity+unchanged OFF prefill plan+greedy verify; frozen structural-v1 or unqualified-v1", "CPU features/admission and Lead traces: prose == OFF, structural C1 uses legacy controller, C2 retires; GPU tokens/logits/committed-state and paired json/code/long/story/prose-es receipts pending", ""},
 // src/minimax/session/runtime.cpp; src/minimax/serve/minimax_lead.hpp
 {"session-producer", 'b', "model+numerical environment+geometry+single-row suffix+fixed-width-one verification", "session_cache_gate.sh A/L/B IDs, every FP32 row and complete-state digest on both ranks; UNCOVERED native and complete-workload qualification", ""},
-// serve defaults to direct transport, which the session resolver refuses pending its own route qualification.
+// src/minimax/serve/serve_runtime.cpp, minimax_dspark_policy.hpp and src/minimax/engine/mm_defaults.cpp
+{"serve-prefill-schedule", 'a', "slot count, transport, wire format, PFX and long-context switches, tap sink and unit width", "minimax_defaults_tests and minimax_cohort_tests cover admission; UNCOVERED native paired state and workload checks", ""},
+// The session resolver refuses direct transport pending its own route qualification.
 {"session-direct-transport", 'b', "Cli{app=serve,transport=usb4gpu}; negotiated transport is the construction input", "route_identity_tests.cpp session_direct_transport_boundary; session_cache_gate.sh A/L/B currently covers usb4-auto only; UNCOVERED direct-route native state and complete-workload gate", ""},
 // src/minimax/session/session_cache.cpp; include/strix/file_snapshot.hpp
 {"session-restore", 'b', "loader-fd asset identities+executable+runtime+schema+frontier+rank-group digest", "minimax_session_cache_tests.cpp envelope/transaction/retarget negatives; session_cache_gate.sh fresh restore and never-saved control; UNCOVERED GPU state equality", ""},
