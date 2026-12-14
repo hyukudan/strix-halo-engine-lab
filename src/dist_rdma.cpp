@@ -652,15 +652,33 @@ public:
             if (!direct_[static_cast<std::size_t>(i)].active) { slot = i; break; }
         DirectRegion r;
         bool ok = direct_enabled_ && slot >= 0 && !tx.empty() && !rx.empty() && inline_limit_ >= 8;
-        if (ok && grant_page_ == nullptr) {
-            grant_page_ = static_cast<std::uint64_t*>(allocate(4096));
-            std::memset(grant_page_, 0, 4096);
-            grant_mr_ = ibv_reg_mr(pd_, grant_page_, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-            ok = grant_mr_ != nullptr;
-        }
         const char* failed_call = "";
         int failed_errno = 0;
-        if (!ok && grant_page_ != nullptr && grant_mr_ == nullptr) { failed_call = "grant"; failed_errno = errno; }
+        // The grant page and its registration are a pair (rp::acquire_registered): a registration that fails frees the
+        // page too, so a later attempt registers again instead of finding a page and assuming its registration.
+        if (ok && !rp::acquire_registered(
+                      grant_page_, grant_mr_,
+                      [] {
+                          auto* page = static_cast<std::uint64_t*>(allocate(4096));
+                          std::memset(page, 0, 4096);
+                          return page;
+                      },
+                      [&](std::uint64_t* page) {
+                          ibv_mr* mr = ibv_reg_mr(pd_, page, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+                          if (mr == nullptr) failed_errno = errno;
+                          return mr;
+                      },
+                      [](std::uint64_t* page) { std::free(page); })) {
+            ok = false;
+            failed_call = "grant";
+        }
+        // Until both ranks agreed, the two registrations below belong to this attempt: a pair that declines, and an
+        // agreement exchange that throws (a failed transport), release them.
+        rp::Rollback attempt([&r] {
+            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
+            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+            r.tx_mr = r.rx_mr = nullptr;
+        });
         if (ok) {
             // LOCAL_WRITE on the send region too: some providers refuse a zero-access user MR.
             r.tx_mr = ibv_reg_mr(pd_, const_cast<std::byte*>(tx.data()), tx.size(), IBV_ACCESS_LOCAL_WRITE);
@@ -678,9 +696,7 @@ public:
         exchange(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&peer, 1)));
         const bool agreed = ok && peer.magic == kDirectMagic && peer.ok == 1U && peer.slot == mine.slot &&
                             peer.rx_bytes == rx.size() && peer.tx_bytes == tx.size();
-        if (!agreed) {
-            if (r.tx_mr) (void)ibv_dereg_mr(r.tx_mr);
-            if (r.rx_mr) (void)ibv_dereg_mr(r.rx_mr);
+        if (!agreed) {  // `attempt` releases the registrations on the way out
             if (*failed_call)
                 std::fprintf(stderr, "rdma: zero-copy %s registration failed: %s (tx %p + %zu: %s, rx %p + %zu: %s)\n",
                              failed_call, std::strerror(failed_errno), static_cast<const void*>(tx.data()), tx.size(),
@@ -697,6 +713,7 @@ public:
                          reason, ok ? "ready" : "not ready", peer.ok == 1U ? "ready" : "not ready");
             return -1;
         }
+        attempt.commit();
         r.active = true;
         r.tx = tx.data();
         r.tx_bytes = tx.size();

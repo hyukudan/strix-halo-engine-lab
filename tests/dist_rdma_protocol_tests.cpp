@@ -26,6 +26,7 @@
 #include <exception>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -302,6 +303,93 @@ void test_direct_calls() {
 
 } // namespace
 
+// The zero-copy registration's resources (RdmaTransport::register_direct), over a counting stand-in for the
+// allocator and the NIC. The grant page and its registration exist as a pair or not at all: a registration that
+// fails rolls the page back and the next attempt succeeds from scratch. The per-attempt registrations are released
+// when the agreement with the peer declines or throws, and kept when it commits.
+void test_direct_registration_rollback() {
+    struct Nic {
+        int pages = 0, registrations = 0, allocations = 0, attempts = 0;
+        int fail_registrations = 0;  // the next n registrations fail
+    } nic;
+    struct Page {};
+    struct Mr { Page* page; };
+    Page* page = nullptr;
+    Mr* mr = nullptr;
+    const auto acquire = [&] {
+        return rp::acquire_registered(
+            page, mr,
+            [&] {
+                ++nic.pages;
+                ++nic.allocations;
+                return new Page;
+            },
+            [&](Page* p) -> Mr* {
+                ++nic.attempts;
+                if (nic.fail_registrations > 0) {
+                    --nic.fail_registrations;
+                    return nullptr;
+                }
+                ++nic.registrations;
+                return new Mr{p};
+            },
+            [&](Page* p) {
+                --nic.pages;
+                delete p;
+            });
+    };
+    nic.fail_registrations = 1;
+    expect(!acquire(), "a failed registration fails the acquisition");
+    expect(page == nullptr && mr == nullptr && nic.pages == 0, "the page of a failed registration is rolled back");
+    expect(acquire() && page != nullptr && mr != nullptr && mr->page == page, "the retry allocates and registers again");
+    expect(nic.allocations == 2 && nic.attempts == 2 && nic.pages == 1 && nic.registrations == 1, "one page, one registration live");
+    Page* const kept_page = page;
+    Mr* const kept_mr = mr;
+    expect(acquire() && page == kept_page && mr == kept_mr && nic.allocations == 2 && nic.attempts == 2,
+           "a held pair is reused without touching the allocator or the NIC");
+    // The state the old code could be left in, a page without a registration: it is registered before it is used ...
+    delete mr;
+    mr = nullptr;
+    --nic.registrations;
+    expect(acquire() && page == kept_page && mr != nullptr && nic.allocations == 2 && nic.attempts == 3,
+           "a page found without a registration is registered, not assumed registered");
+    // ... and released when that registration fails as well.
+    delete mr;
+    mr = nullptr;
+    --nic.registrations;
+    nic.fail_registrations = 1;
+    expect(!acquire() && page == nullptr && mr == nullptr && nic.pages == 0 && nic.registrations == 0,
+           "a page whose registration fails again is released");
+    expect(acquire() && nic.pages == 1 && nic.registrations == 1, "and the next attempt holds a full pair");
+    delete mr;
+    delete page;
+
+    // The attempt's own registrations (the caller's TX and RX regions).
+    int live = 0;
+    const auto attempt = [&](bool agree, bool exchange_throws) {
+        int tx = 0, rx = 0;
+        rp::Rollback rollback([&] {
+            live -= tx + rx;
+            tx = rx = 0;
+        });
+        tx = rx = 1;
+        live += 2;
+        if (exchange_throws) throw std::runtime_error("transport failed during the agreement");
+        if (!agree) return false;
+        rollback.commit();
+        return true;
+    };
+    expect(!attempt(false, false) && live == 0, "a declined agreement releases the attempt's registrations");
+    bool threw = false;
+    try {
+        (void)attempt(true, true);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    expect(threw && live == 0, "an agreement exchange that throws releases them as well");
+    expect(attempt(true, false) && live == 2, "an agreed registration keeps them");
+}
+
 // The two-phase cancellation of the GPU-direct exchange (RdmaGpuDirect: signal_cancel / retire_cancelled), on the
 // pieces it is built from. A progress word poisoned by a cancellation from another thread stays poisoned whatever
 // the progress thread publishes around it, and the progress thread is joined once, by whoever asks first, with every
@@ -375,6 +463,7 @@ int main() try {
     test_channel_grant();
     test_direct_calls();
     test_gpu_cancellation();
+    test_direct_registration_rollback();
     if (failures != 0) {
         std::cerr << failures << " RDMA protocol check(s) failed\n";
         return 1;

@@ -193,6 +193,38 @@ constexpr bool gpu_imm_expected(std::uint32_t imm, std::uint64_t sequence, std::
     return f.sequence24 == static_cast<std::uint32_t>(sequence & 0xffffffU) && f.part == part;
 }
 
+// A page and its registration, held as a pair or not at all. A page whose registration fails is freed again, so the
+// next attempt allocates and registers anew; a page found without a registration is registered before it is used.
+// True: both exist. `registration_of(page)` returns null on failure, `free_page(page)` releases a page.
+template <class Page, class Registration, class Allocate, class Register, class Free>
+[[nodiscard]] bool acquire_registered(Page*& page, Registration*& registration, Allocate&& allocate, Register&& registration_of,
+                                      Free&& free_page) {
+    if (page != nullptr && registration != nullptr) return true;
+    if (page == nullptr) page = allocate();
+    registration = page != nullptr ? registration_of(page) : nullptr;
+    if (registration != nullptr) return true;
+    if (page != nullptr) free_page(page);
+    page = nullptr;
+    return false;
+}
+
+// Undoes what an attempt acquired unless the attempt commits: a return or an exception on the way (a peer that
+// declines, a transport that fails during the agreement) runs `undo` once.
+template <class Undo> class Rollback {
+public:
+    explicit Rollback(Undo undo) : undo_(std::move(undo)) {}
+    ~Rollback() {
+        if (armed_) undo_();
+    }
+    Rollback(const Rollback&) = delete;
+    Rollback& operator=(const Rollback&) = delete;
+    void commit() noexcept { armed_ = false; }
+
+private:
+    Undo undo_;
+    bool armed_ = true;
+};
+
 // The progress words a device stream waits on (rx_flag, tx_done, the published parts) only rise, and a failure
 // raises them to the top value so every wait ends. A cancellation is signalled from another thread while the progress
 // thread may be publishing: raise_flag keeps whichever is larger, so a word that was poisoned stays poisoned.
