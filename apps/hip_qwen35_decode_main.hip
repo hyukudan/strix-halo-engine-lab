@@ -379,6 +379,7 @@ int main(int argc, char** argv) try {
             hello.model_sha256 = hip_loop_assets(model, loaded, loop_spec).bytes;
             bind_hip_loop_pair(hello, loop_setup, arithmetic,
                                {tp_rates, E->prefill_rows(), opt.wide_exact, channel, full_logits, !loop_spec.speculation_off});
+            const auto sampling_policy = sampling.policy();
             bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
                                           tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
         } else {
