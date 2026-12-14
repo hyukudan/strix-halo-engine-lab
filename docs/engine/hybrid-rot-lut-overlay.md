@@ -67,7 +67,7 @@ Decode and verify always use the integer evaluation, so a verify window reproduc
 | Family | Naming map | Launch site today |
 |---|---|---|
 | DeepSeek-V4.1 | [ds41_hybrid_rot_lut.hpp](../../include/strix/ds41_hybrid_rot_lut.hpp) | head, in the device forward (one rank and the pair) and in the serving batch forward (one lane and a cohort) |
-| GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes |
+| GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes; routed expert banks of completely coded layers |
 | MiniMax-M3.1 | [mm_hybrid_rot_lut.hpp](../../src/minimax/engine/mm_hybrid_rot_lut.hpp) | head, target tiles, draft logits and prefill logits |
 
 Each rank launches its vocabulary slice as a row window of the one resident head. The dense and shared-expert roles
@@ -132,7 +132,32 @@ the routed banks are untouched.
 - **Evaluation.** The family's routed launch on the shared integer
   walk (`rot-lut325-h64-pair-a8g64-v1`), for every pass.
 
-No family binds a routed launch site yet, so a pack with routed entries is still refused as a whole.
+GLM-5.3 is the first family with a routed launch site
+(`src/glm/load/glm_hybrid_rot_lut.hpp`,
+`src/glm/engine/glm_rot_lut325_moe.hip`).
+
+- A MoE layer is replaced when the pack codes all 288 x 3 routed
+  matrices of that layer. A layer coded in part, and the MTP layer,
+  keep their EXL3 routed slices, each with one decline record.
+- A rank holds its window of every expert: the rank's output rows of
+  gate and up, the rank's input groups of down. One allocation per
+  layer, 1,472,200,704 bytes per rank at world 2.
+- Decode and verify rows run one input stage per row, the gated walk
+  with the R15 activation, the activation stage, the down walk and the
+  R16 combine. The shared expert stays on its EXL3 arithmetic.
+- Prefill rows of a replaced layer take the same seam in blocks of
+  8 rows. The planned prefill MoE of the other layers is unchanged.
+- The seam does not publish the partial from a kernel, so the pair
+  exchange carries it for every layer of such a run.
+- Both ranks must replace the same layers from the same pack. The
+  rank policy handshake refuses a mismatch.
+- The fast_i4 model format, the 4-bit integer prefill and the
+  reference MoE seam are refused together with the switch.
+
+The run identity is `glm-routed-rot-lut325-a8g64-v1`. It has no gate
+receipt yet: device parity of the walk, the FAST / TURBO gate against
+the EXL3 path and complete-workload receipts are owed before any
+default.
 
 ## Qualification still owed
 

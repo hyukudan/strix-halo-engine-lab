@@ -112,6 +112,18 @@ struct I4Routed {
     std::uint64_t bytes = 0;
     bool on() const { return wq[0] != nullptr; }
 };
+// The routed replacement (STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325, glm/load/glm_hybrid_rot_lut.hpp): this rank's routed
+// experts of one layer as three contiguous rot-lut325 banks (strix/core/rot_lut325.hpp) in one device allocation,
+// gate / up [288][inter][4096] and down [288][4096][inter]. The layer then has no EXL3 routed slice (its `experts`
+// are empty) and runs on the rot-lut325 MoE seam.
+struct RotLut325Routed {
+    const std::uint8_t* gate = nullptr;
+    const std::uint8_t* up = nullptr;
+    const std::uint8_t* down = nullptr;
+    std::uint32_t inter = 0;   // the rank slice of the expert width
+    std::uint64_t bytes = 0;
+    bool on() const { return gate != nullptr; }
+};
 struct MoeLayerWeights {
     const std::uint16_t* router = nullptr;  // F16 [288][4096] replicated
     const float* bias = nullptr;            // [288] e_score_correction_bias
@@ -121,6 +133,7 @@ struct MoeLayerWeights {
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
     I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
+    RotLut325Routed r325;                          // routed replacement only (else empty)
     std::uint32_t layer = ~0U;                     // layer index (the W4A4 policy's layer set)
 };
 

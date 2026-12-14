@@ -10626,6 +10626,7 @@ if(STRIX_FAMILY_GLM5)
                 src/glm/engine/engine.hip src/glm/engine/engine_decode.hip
                 src/glm/engine/engine_prefill.hip src/glm/engine/engine_verify.hip
                 src/glm/engine/glm_fast_attn.hip src/glm/engine/glm_fast_moe.hip
+                src/glm/engine/glm_rot_lut325_moe.hip
                 src/glm/engine/glm_kvshard.hip
                 src/glm/engine/glm_pack.cpp src/glm/engine/glm_mem.cpp
                 src/glm/xfer/glm_xfer.hip src/glm/xfer/glm_xfer_exchange.hip src/glm/xfer/glm_post_exchange.hip

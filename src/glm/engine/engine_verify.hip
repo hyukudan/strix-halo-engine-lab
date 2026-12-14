@@ -99,8 +99,8 @@ void Engine::Impl::mtp_cache_rows(const float* h, std::span<const std::uint32_t>
     if (pfc) {
         pf_router(xn, w.moew, rlog, R, 0, stream);
         D::route(rlog, w.moew.bias, ids, wts, R, stream);
-        if (pf->moe_by_row()) {
-            const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
+        if (moe_rows_by_seam(w)) {
+            const unsigned B = moe_seam_block(w);
             for (unsigned q = 0; q < R; q += B) {
                 const CallCtx cq{&lib, c.rows.subspan(q, std::min(B, R - q)), slot_d + q, pos_d + q,
                                  mtp_flag, stream, false, nullptr};

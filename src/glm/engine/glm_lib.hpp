@@ -120,6 +120,14 @@ public:
         pack_.read(svh, 0, svh.bytes, t + tr_bytes + n * 2);
         return {t, t + tr_bytes, t + tr_bytes + n * 2, tr_bytes, n * 2, svh.bytes, svh.shape[0], n, tr.shape[2] / 16};
     }
+    // Arena bytes a raw-only slice of `n` outputs (output) or `n` inputs of `prefix` takes (copy_raw), from the tensor
+    // index alone: the receipt of a matrix the load does not allocate.
+    std::uint64_t raw_slice_bytes(const std::string& prefix, bool output, std::uint64_t n) const {
+        const TensorInfo &tr = pack_.info(prefix + ".trellis"), &suh = pack_.info(prefix + ".suh"), &svh = pack_.info(prefix + ".svh");
+        const std::uint64_t tr_bytes = output ? tr.shape[0] * (n / 16) * tr.shape[2] * 2 : (n / 16) * tr.shape[1] * tr.shape[2] * 2;
+        const std::uint64_t suh_bytes = output ? suh.bytes : n * 2, svh_bytes = output ? n * 2 : svh.bytes;
+        return (tr_bytes + 256 + suh_bytes + 256 + svh_bytes + 255) & ~std::uint64_t{255};
+    }
     Linear out_slice(const std::string& p, std::uint64_t o0, std::uint64_t n) { return linear(p, stage_out(p, o0, n)); }
     Linear in_slice(const std::string& p, std::uint64_t i0, std::uint64_t n) { return linear(p, stage_in(p, i0, n)); }
     Linear whole(const std::string& p) { return out_slice(p, 0, pack_.info(p + ".svh").shape[0]); }

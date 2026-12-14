@@ -781,6 +781,82 @@ void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
     }
 }
 
+// GLM routed plan: which layers a pack replaces, and the rank bank geometry (host rule of the engine's plan-time skip).
+void test_glm_routed_plan() {
+    namespace glm = strix::glm::hybrid_rot_lut;
+    check(glm::kFamily.routed_site, "glm: the family has a routed launch site");
+    const auto name = glm::parse_routed("model.language_model.layers.9.mlp.experts.17.down_proj.weight");
+    check(name && name->layer == 9U && name->expert == 17U && name->matrix == 2U, "glm routed name: layer, expert, matrix");
+    const auto bare = glm::parse_routed("model.layers.44.mlp.experts.0.gate_proj");
+    check(bare && bare->layer == 44U && bare->expert == 0U && bare->matrix == 0U, "glm routed name without .weight");
+    check(!glm::parse_routed("model.layers.9.mlp.shared_experts.gate_proj.weight") && !glm::parse_routed("model.layers.9.mlp.experts.x.up_proj") &&
+              !glm::parse_routed("model.layers.9.mlp.experts.3.q_proj.weight") && !glm::parse_routed("lm_head.weight"),
+          "glm routed name: other tensors are not routed matrices");
+
+    // GLM-5.3 TP2: 1.371 GiB per layer and rank, 57.6 GiB for the 42 routed layers (3.25 bit per weight, no padding).
+    const auto g = glm::routed_geometry(4096U, 2048U, 288U, 2U);
+    check(g.valid() && g.wide == strix::core::rot_lut325::Shape{1024U, 4096U, 288U} &&
+              g.down == strix::core::rot_lut325::Shape{4096U, 1024U, 288U} && g.bank_bytes() == 1472200704ULL &&
+              42ULL * g.bank_bytes() == 61832429568ULL,
+          "glm routed geometry: rank banks and exact bytes");
+    check(!glm::routed_geometry(4096U, 2048U, 288U, 0U).valid() && !glm::routed_geometry(4096U, 2048U, 288U, 3U).valid() &&
+              glm::routed_geometry(4096U, 2048U, 288U, 1U).bank_bytes() == 2ULL * g.bank_bytes(),
+          "glm routed geometry: world 1 holds whole experts; an uneven split is no bank");
+
+    // Small scale: 2 experts, hidden 256, expert width 128. Layer 3 complete, 4 partial, 5 wrong shape, 45 (MTP) complete.
+    const unsigned experts = 2U, hidden = 256U, width = 128U;
+    std::vector<hy::AdmittedSite> sites;
+    const auto add = [&](unsigned layer, unsigned expert, unsigned matrix, bool bound = true, std::uint32_t rows = 0U) {
+        hy::AdmittedSite s;
+        s.tensor = "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + "." +
+                   std::string(glm::kRoutedMatrixNames[matrix]) + ".weight";
+        s.role = s.family_role = hy::Role::routed_expert;
+        s.bits = hy::kRoutedBits;
+        s.rows = rows != 0U ? rows : matrix != 2U ? width : hidden;
+        s.columns = matrix != 2U ? hidden : width;
+        s.bound = bound;
+        sites.push_back(std::move(s));
+    };
+    for (const unsigned layer : {3U, 45U})
+        for (unsigned e = 0; e < experts; ++e)
+            for (unsigned m = 0; m < 3U; ++m) add(layer, e, m);
+    for (unsigned m = 0; m < 3U; ++m) add(4U, 0U, m);
+    add(4U, 1U, 0U);
+    add(4U, 1U, 1U);  // layer 4 lacks expert 1's down
+    for (unsigned e = 0; e < experts; ++e)
+        for (unsigned m = 0; m < 3U; ++m) add(5U, e, m, true, m == 0U && e == 1U ? 64U : 0U);
+    hy::AdmittedSite head;
+    head.tensor = "lm_head.weight";
+    head.role = head.family_role = hy::Role::head;
+    head.bound = true;
+    sites.push_back(head);
+    const auto plan = glm::plan_routed(sites, 3U, 45U, 45U, experts, hidden, width);
+    check(plan.replaced == 1U && plan.replaces(3U) && !plan.replaces(4U) && !plan.replaces(5U) && !plan.replaces(45U) && !plan.replaces(6U) &&
+              !plan.replaces(1000U),
+          "glm routed plan: only a completely coded resident MoE layer is replaced");
+    check(plan.declines.size() == 3U, "glm routed plan: one decline line per layer the pack codes but cannot replace");
+    bool complete = plan.replaces(3U) && plan.layers[3].size() == std::size_t{experts} * 3U;
+    for (unsigned e = 0; complete && e < experts; ++e)
+        for (unsigned m = 0; m < 3U; ++m) {
+            const hy::AdmittedSite* s = plan.layers[3][e * 3U + m];
+            const auto parsed = s ? glm::parse_routed(s->tensor) : std::nullopt;
+            complete = parsed && parsed->layer == 3U && parsed->expert == e && parsed->matrix == m;
+        }
+    check(complete, "glm routed plan: a replaced layer lists its sites by (expert, matrix)");
+    // Every site the plan replaces is one the shared rule skips at plan time; the unreplaced layers keep theirs by plan.
+    bool skipped = true;
+    if (plan.replaces(3U))
+        for (const hy::AdmittedSite* s : plan.layers[3]) skipped = skipped && !hy::keeps_incumbent(sites, s->tensor);
+    check(skipped, "glm routed plan: a replaced matrix is not kept by keeps_incumbent");
+    // The switch off: the same sites unbound replace nothing.
+    for (auto& s : sites) s.bound = false;
+    const auto off = glm::plan_routed(sites, 3U, 45U, 45U, experts, hidden, width);
+    check(off.replaced == 0U && !off.replaces(3U), "glm routed plan: unbound routed sites replace no layer");
+    // A layer outside the resident range of the run is not replaced.
+    for (auto& s : sites) s.bound = true;
+    check(!glm::plan_routed(sites, 3U, 3U, 45U, experts, hidden, width).replaces(3U), "glm routed plan: a layer the run does not hold");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -813,6 +889,7 @@ int main() {
         test_row_windows();
         test_residency(dir.string(), checkpoint);
         test_routed(dir.string(), checkpoint);
+        test_glm_routed_plan();
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

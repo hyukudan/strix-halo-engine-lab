@@ -407,8 +407,8 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                 pf_router(xn, w.moew, rlog, R, 0, stream);
                 D::route(rlog, w.moew.bias, ids, wts, R, stream);
                 strix::moe_core::route_tap(w.index, R, kTopE, kExperts, ids, wts, stream);
-                if (pf->moe_by_row()) {  // the engine's MoE seam, blocks of <= 8 rows: the decode identity (batch invariant)
-                    const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
+                if (moe_rows_by_seam(w)) {  // the engine's MoE seam, blocks of <= 8 rows: the decode identity (batch invariant)
+                    const unsigned B = moe_seam_block(w);
                     ::strix::serve::for_each_row_tile(R, B, [&](unsigned q, unsigned n) {
                         const CallCtx cq{&lib, c.rows.subspan(q, n), slot_d + q, pos_d + q, flag, stream, false, nullptr};
                         moe->forward(w.moew, cq, xn + static_cast<std::size_t>(q) * kHidden, ids + static_cast<std::size_t>(q) * kTopE,
