@@ -1,4 +1,4 @@
-"""CPU-only resolved configuration contract; no models or CUDA devices required.
+"""Resolved configuration contract with a declared CUDA device. No model required.
 
 Optional STRIX_DS41_CONFIG_PRIOR / STRIX_DS41_CONFIG_KEEP supply private measured
 inputs. Otherwise equivalent synthetic parser fixtures are made in a temp directory.
@@ -16,11 +16,13 @@ exe = sys.argv[1]
 baseline_exe = os.environ.get("STRIX_DS41_CONFIG_BASELINE_EXE")
 baseline_comparisons = 0
 env = os.environ.copy()
-env["CUDA_VISIBLE_DEVICES"] = "-1"
 for key in ('STRIX_DS41_RTX_BASELINE', 'DG_LOAD_SERIAL', 'STRIX_SESSION_CACHE', 'STRIX_SESSION_DISK', 'STRIX_DS41_FILE_TIER',
             'STRIX_DS41_CE_PACING', 'STRIX_DS41_VRAM_TOTAL_GIB', 'STRIX_DS41_RAM_TOTAL_GIB', 'STRIX_DS41_WB_STREAM',
             'STRIX_DS41_PROFILE', 'STRIX_DS41_PROFILE_ALLOW_PENDING', 'STRIX_DS41_DRAFTER', 'STRIX_WEIGHT_DIRS'):
     env.pop(key, None)
+for key in list(env):
+    if key.startswith("STRIX_DS41_TIER_"):
+        env.pop(key)
 
 
 def call(args=(), extra=None, base=None, ok=True, profile=False, raw=False):
@@ -124,6 +126,13 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--disk-prefetch', '--baseline'])['disk_prefetch'] is False
     assert diff(default, call(['--disk-staging', '4'])) == {'disk_staging'}
     # file reads in flight: default 4 (measured), env / flag, --baseline = one at a time
+    for knob in ('hits_first', 'disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
+        key = 'tier_' + knob
+        override = {'STRIX_DS41_' + key.upper(): '1'}
+        assert not default[key] and call(extra=override)[key] == 1
+        assert not call(['--baseline'], extra=override)[key]
+    assert call(extra={'STRIX_DS41_TIER_BANK_KEEP': '2'})['tier_bank_keep'] == 2
+    call(extra={'STRIX_DS41_TIER_BANK_KEEP': '3'}, ok=False)
     assert default['disk_queue'] == 'auto'
     assert call(extra={'STRIX_DS41_DISK_QUEUE': 'auto'})['disk_queue'] == 'auto'
     assert call(['--disk-queue', '4'])['disk_queue'] == 4
@@ -174,9 +183,9 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                     q8_r1=False, q8_r1_pad=False, draft_keep=0, draft_keep_ids=[], controller_prior='none',
                     controller_costs='none', wb_defer=False, controller_scope='run', host_spares=96,
                     arena_gib=71.5, draft_vocab='full', warmup_graphs='none', residency_seed='none',
-                    residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=1, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
+                    residency_save='none', engram_cache_mb=0, load_serial=True, attn_warps=0, max_rows=6, pressure_spares=4, lean_state=False, arena_auto=False, evict='lru', ce_pacing=False, wb_stream=False,
                     file_tier=False, disk_queue=1, drafter='on',
-                    drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on; not loaded: no speculative phase'))
+                    drafter_select=dict(default['drafter_select'], mode='on', reason='--drafter on'))
     for key, value in expected.items():
         assert old[key] == value, (key, old[key], value)
     for key in ('decode_fuse_hc', 'decode_fuse_shared', 'decode_router_v2', 'decode_ob_one',
@@ -338,7 +347,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     # --drafter auto|on|off: default auto, env, CLI over env, --baseline = on (in order), bad values refused
     assert default['drafter'] == 'auto'
     ds = default['drafter_select']
-    assert ds['mode'] == 'auto' and ds['loaded'] is False and ds['file_tier_expected'] is False and ds['room_bytes'] is None, ds
+    # A supplied drafter enables speculative chat by default. Keep the
+    # one-row plain baseline contract covered with explicit target phases.
+    plain = call(['--baseline', '--phases', 'exact0,chats0'])
+    assert plain['max_rows'] == 1 and not plain['drafter_select']['loaded']
+    assert ds['mode'] == 'auto' and ds['loaded'] is True and ds['file_tier_expected'] is False and ds['room_bytes'] is None, ds
     assert ds['read_locations'] == 1 and ds['reason'].startswith('auto: no file tier certain'), ds
     assert call(['--drafter', 'auto']) == call()
     assert call(['--drafter', 'off'])['drafter'] == 'off' and call(['--drafter', 'off'])['drafter_select']['reason'].startswith('--drafter off')

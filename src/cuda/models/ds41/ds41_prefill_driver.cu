@@ -4692,10 +4692,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     if (use_graphs)  // capture + instantiate before anything of the step runs (nothing of the gated step spins yet)
         for (std::size_t j = 0; j < nseg; ++j) capture_segment(j);
     STRIX_CUDA_CHECK(cudaEventRecord(D.start->e, st));
+    if (io.before_segments) io.before_segments(st);
     for (std::size_t j = 0; j < nseg; ++j) {
         wait_engram(cuts[j]);
         run_segment(j);
     }
+    if (io.after_segments) io.after_segments(st);
     STRIX_CUDA_CHECK(cudaEventRecord(D.done->e, st));
     result.enqueue_seconds = seconds_since(t_step);
     if (io.after_launch) io.after_launch();  // the caller's host work while the step runs

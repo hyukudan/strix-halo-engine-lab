@@ -87,6 +87,14 @@ public:
         return file;
     }
     ~FileSource() override { std::fclose(file_); }
+    std::uint64_t mtime_ns() const {
+        if (snapshot() != snapshot_) throw std::runtime_error("source changed after indexing");
+#ifdef _WIN32
+        return (snapshot_.words[1] - 116444736000000000ULL) * 100ULL;
+#else
+        return snapshot_.words[1] * 1000000000ULL + snapshot_.words[2];
+#endif
+    }
     FileKey key() const {
 #ifdef _WIN32
         BY_HANDLE_FILE_INFORMATION info{};
@@ -253,7 +261,8 @@ public:
     Status read(ByteRange range,std::span<Byte> out) const override {
         if(!owner_)return {Error::stale_source,"borrowed view has no owner"};
         if(range.offset>bytes_.size() || range.bytes>bytes_.size()-range.offset || range.bytes!=out.size())return {Error::malformed,"view read outside bounds"};
-        if(!out.empty())std::memcpy(out.data(),bytes_.data()+range.offset,out.size());return {Error::ok,{}};
+        if (!out.empty()) std::memcpy(out.data(), bytes_.data() + range.offset, out.size());
+        return {Error::ok, {}};
     }
 };
 class SourceBuffer : public std::streambuf {
@@ -408,6 +417,11 @@ struct PinnedSource {
 };
 PinnedSource& pinned_source() { static PinnedSource pin; return pin; }
 }  // namespace
+std::uint64_t source_mtime_ns(const Source& source) {
+    const auto* file = dynamic_cast<const FileSource*>(&source);
+    if (!file) throw std::runtime_error("expected a file source");
+    return file->mtime_ns();
+}
 std::optional<FileKey> source_file_key(const Source& source) {
     const auto* file = dynamic_cast<const FileSource*>(&source);
     if (!file) return std::nullopt;

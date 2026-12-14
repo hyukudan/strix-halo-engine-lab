@@ -26,10 +26,11 @@ for the library side.
 Use an x64 MSVC developer PowerShell with CMake (3.24 or newer), Ninja, and
 a CUDA toolkit supporting architecture 120. Build tierstream's CUDA static
 library first, using a compatible toolchain.
-This replica is built and tested against tierstream `main` at commit
-`4c823b4` (#14); the three-tier placement, whole-device budgets and file-read
-queue use its device-gated file tier and budget planner. The schedule and
-budget CPU tests link its CPU library (`build-cpu`) when that build exists.
+The replica uses tierstream's device-gated file tier and budget planner.
+The schedule and budget tests use the same archive as the replica.
+Configuration checks ABI 1,
+`SS_MFILE`, linked symbols and native option sizes. Set `STRIX_TIERSTREAM_LIBRARY`
+for an out-of-tree archive. Changing the tree or backend clears a stale override.
 
 From the repository root, with a tierstream checkout at the relative
 placeholder `TIERSTREAM`:
@@ -50,6 +51,19 @@ tree: CMake imports `build-cuda/tierstream.lib` and its `include` directory,
 then links the CUDA runtime/driver and Windows `avrt`/`winmm` libraries.
 Leaving that variable empty omits the replica target. The executable links
 `strix_ds41_cuda_tier`, `strix_ds41_cuda_prefill`, and `strix_ds41_cuda_dspark`.
+
+## Admission and integrity
+
+Full-model startup reads the entire open file for SHA-256 on every admission.
+The receipt must contain matching string fields `sha256` and `admitted_sha256`,
+integer `bytes` and `mtime_ns`, and boolean `match` set to true. Duplicate keys
+are refused. Tierstream must open the same file by volume, file number and size.
+`--weight-verify always` also builds per-expert XXH64 values from the held
+primary and checks initial loads and deferred FILE reads, even on one disk.
+This adds a second pass over expert payloads. With N greater than zero,
+`--verify N` independently rehashes the full admitted file after the run
+and samples N units for cached-copy checks. A FILE-only unit has no cached
+copy to compare.
 
 ## Run and persistent worker
 
@@ -127,6 +141,11 @@ staging buffers):
 | `--ram-inclusive-gib G\|auto\|0` | Pinned blocks that device experts keep as clean copies after a promotion; evicting such an expert is a drop, not a device-to-host copy. Only RAM left after the pinned homes is used (`auto`: up to 16 GiB) | `0` (exclusive, as before) until measured |
 | `--disk-prefetch` | Predictions may also read file-tier experts (a synchronous read on the library's service thread) | off: demand reads only |
 | `--disk-staging N` | Pinned staging buffers of the file reads | 8 |
+| `STRIX_DS41_TIER_HITS_FIRST=1` | Mixed windows compute resident gate/up and down before waiting for transfers. The GPU freezes each distinct expert once. Both passes write the original slots for one ordered combine. Requires the slot acquire helper. | off |
+| `STRIX_DS41_TIER_DISK_QUEUE_ADAPT=1` | Calibrate demand depth between one and the allocated AUTO queue. Requires AUTO. The tier3 record reports disk_depth_adapt (0 off, 1 active, 2 declined for prefetch or a single reader) and active depth. | off |
+| `STRIX_DS41_TIER_BANK_KEEP=1` | Keep bank-served FILE misses in pinned RAM at the head of the recency list. Value 2 inserts at the midpoint on supporting builds. | 0 |
+| `STRIX_DS41_TIER_CLEAN_EVICT=1` | Drop file-backed victims when no pinned block is free, avoiding a write-back. | off |
+| `STRIX_DS41_TIER_REVERT_UNUSED=1` | Return unused predictions to their source at the boundary. Already issued reads still drain. | off |
 | `--disk-queue auto\|N` | File reads in flight at once (at most `--disk-staging`). `auto` = tierstream's clamp(3 x read locations, 4, 8): one drive 4, two 6, three or more 8. Measured at 24+32 on one drive: 4 in flight +20 % plain / +26 % DSpark vs one at a time, 16 = 4 (one drive saturates), same bytes | auto; `STRIX_DS41_DISK_QUEUE=auto\|N`; `--disk-queue 1` / `--baseline` = one at a time |
 
 Which experts go where: the seed priority (the saved residency, then the

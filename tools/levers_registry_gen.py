@@ -42,6 +42,12 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # DS41 device-gated FILE placement and scheduling, opt-in at open.
+    "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
+    "STRIX_DS41_TIER_HITS_FIRST": "exact",
+    "STRIX_DS41_TIER_BANK_KEEP": "exact",
+    "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
+    "STRIX_DS41_TIER_REVERT_UNUSED": "exact",
     # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
     "STRIX_VISION_PACK_TILED": "exact",
     "STRIX_VISION_STAGE_F16": "exact",

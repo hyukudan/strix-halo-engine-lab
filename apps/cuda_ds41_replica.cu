@@ -102,8 +102,10 @@
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/spec/selector/cohort_arms.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
 #include "cuda_ds41_replica_budget.hpp"
 
@@ -113,6 +115,7 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -259,37 +262,6 @@ std::vector<std::uint32_t> seed_order(const std::string& routes, const std::stri
     return idx;
 }
 
-// The model receipt (one full SHA-256 of this file) must bind the file being
-// loaded (size, modification time) to the admitted hash of the pinned target; otherwise nothing is loaded.
-std::string json_field(const std::string& j, const std::string& key) {
-    const auto k = j.find("\"" + key + "\"");
-    if (k == std::string::npos) return {};
-    auto v = j.find(':', k);
-    if (v == std::string::npos) return {};
-    ++v;
-    while (v < j.size() && (j[v] == ' ' || j[v] == '"')) ++v;
-    auto e = v;
-    while (e < j.size() && j[e] != '"' && j[e] != ',' && j[e] != '\n' && j[e] != '}') ++e;
-    return j.substr(v, e - v);
-}
-void check_receipt(const std::string& model, const std::string& receipt) {
-    std::ifstream in(receipt);
-    if (!in) usage("cannot read --receipt");
-    const std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
-    std::uint64_t size = 0, mtime_ns = 0;
-#ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (!GetFileAttributesExA(model.c_str(), GetFileExInfoStandard, &fa)) usage("cannot stat the model file");
-    size = (std::uint64_t{fa.nFileSizeHigh} << 32U) | fa.nFileSizeLow;
-    const std::uint64_t ticks = (std::uint64_t{fa.ftLastWriteTime.dwHighDateTime} << 32U) | fa.ftLastWriteTime.dwLowDateTime;
-    mtime_ns = (ticks - 116444736000000000ULL) * 100ULL;
-#endif
-    const bool ok = json_field(j, "sha256") == pin.sha256_hex && json_field(j, "admitted_sha256") == pin.sha256_hex && json_field(j, "match") == "true" &&
-                    json_field(j, "bytes") == std::to_string(pin.bytes) && size == pin.bytes && json_field(j, "mtime_ns") == std::to_string(mtime_ns);
-    if (!ok) usage("the model receipt does not bind this file to the admitted SHA-256 (size / mtime / hash)");
-}
-
 constexpr std::uint32_t dspark_rows() { return strix::ds41::dspark::block_size + 1U; }  // t + 5 drafts
 
 // The rows of the next window: (rows, kept) pairs R = 2..max_rows, kept = 1..R sequentially (wforce / wsmoke).
@@ -392,6 +364,13 @@ int main(int argc, char** argv) {
     double ram_expert_gib = -1.0, ram_inclusive_gib = 0.0;
     const char* file_tier_env = ::strix::levers::raw("STRIX_DS41_FILE_TIER");
     bool file_tier = !(file_tier_env && std::string(file_tier_env) == "0");
+    bool hits_first = strix::envcfg::flag("STRIX_DS41_TIER_HITS_FIRST", false);
+    bool disk_queue_adapt = strix::envcfg::flag("STRIX_DS41_TIER_DISK_QUEUE_ADAPT", false);
+    bool clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", false);
+    bool revert_unused = strix::envcfg::flag("STRIX_DS41_TIER_REVERT_UNUSED", false);
+    std::uint32_t bank_keep = 0;
+    try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
+    catch (const std::exception& e) { usage(e.what()); }
     bool disk_prefetch = false;       // --disk-prefetch: predictions may read file-tier experts (default: demand only)
     std::uint32_t disk_staging = 8;   // --disk-staging N: pinned staging buffers of the file reads
     // --disk-queue auto|N: file reads in flight (0 = library default, 1 = one at a time). Default auto = the library's
@@ -506,6 +485,9 @@ int main(int argc, char** argv) {
         disk_prefetch = false;
         disk_staging = 8;
         disk_queue = 1;
+        hits_first = false;
+        disk_queue_adapt = clean_evict = revert_unused = false;
+        bank_keep = 0;
         evict = "lru";
         controller_scope = "run";
         host_spares = 96;
@@ -1079,6 +1061,9 @@ int main(int argc, char** argv) {
         };
         str("ram_expert_gib", gib_str(ram_expert_gib));
         str("ram_inclusive_gib", gib_str(ram_inclusive_gib));
+        field("tier_hits_first", hits_first);
+        field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
+        field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
         field("disk_prefetch", disk_prefetch); field("disk_staging", disk_staging); if (disk_queue == strix::ds41::cuda::kDiskQueueAuto) str("disk_queue", "auto"); else field("disk_queue", disk_queue);
         str("vram_total_gib", caps.device_capped() ? gib_str(caps.vram_total_gib) : std::string("none"));
         str("ram_total_gib", caps.host_capped() ? gib_str(caps.ram_total_gib) : std::string("none"));
@@ -1326,10 +1311,13 @@ int main(int argc, char** argv) {
     prepare_request();
     if (!drafter_plain.empty())
         std::fprintf(stderr, "drafter: not loaded (%s); running the plain phases %s\n", drafter_sel.reason.c_str(), drafter_plain.c_str());
-    if (layers_arg == 40U) {
+    std::shared_ptr<const strix::weight::Source> admitted;
+    if (layers_arg == 40U || !receipt.empty()) {
         if (receipt.empty()) usage("the full model needs --receipt (admitted SHA-256 of this file)");
-        check_receipt(model, receipt);
-        o.weight_read.primary_sha256 = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex;
+        const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
+        try { admitted = strix::weight::admit_file(model, receipt, pin.bytes, pin.sha256_hex); }
+        catch (const std::exception& e) { usage(e.what()); }
+        o.weight_read.primary_sha256 = pin.sha256_hex;
     }
     std::ofstream js, tl;
     // a step's record (JSON line + timeline lines) is formatted and written while the next step runs (CudaStepIo::
@@ -1613,6 +1601,8 @@ int main(int argc, char** argv) {
             TierSiteOptions to;
             to.model = model;
             to.weight_read = o.weight_read;
+            to.source = admitted;
+            to.verify_hash = o.weight_read.weight_verify == "always";
             to.layers = L;
             to.slots = slots;
             to.spare_slots = spare_reserve;                       // slots - spare_slots experts start resident
@@ -1623,6 +1613,11 @@ int main(int argc, char** argv) {
             to.disk_prefetch = disk_prefetch;
             to.disk_staging = disk_staging;
             to.disk_queue = disk_queue;
+            to.hits_first = hits_first;
+            to.disk_queue_adapt = disk_queue_adapt;
+            to.bank_keep = bank_keep;
+            to.clean_evict = clean_evict;
+            to.revert_unused = revert_unused;
             if (!routes.empty()) to.seed = seed_order(routes, seqmod, L, E);
             if (!residency_seed.empty()) {  // the last session's residency first (validated), then the routes' order
                 std::vector<std::uint32_t> keys;
@@ -1867,6 +1862,23 @@ int main(int argc, char** argv) {
         };
 
         CudaStepIo io;
+        struct TokenGuard {
+            TierSite& site;
+            CudaPrefill& driver;
+            int exceptions = std::uncaught_exceptions();
+            bool ended = false;
+            ~TokenGuard() {
+                if (ended && std::uncaught_exceptions() == exceptions) return;
+                site.abort_token();
+                try { driver.wait_io(); } catch (...) {}  // preserve the initiating error
+            }
+            void end(std::uint32_t rows) {
+                site.end_token(rows);
+                ended = true;
+            }
+        };
+        io.before_segments = [&](cudaStream_t st) { tier->begin_token(st); };
+        io.after_segments = [&](cudaStream_t st) { tier->finish_segments(st); };
         io.moe_site_graphs = true;
         io.after_launch = [&]() { flush_deferred(); };
         std::vector<float> stream_out;
@@ -1914,16 +1926,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Engram re-read check: " + std::to_string(s.engram_check_mismatches) + " mismatches of " + std::to_string(s.engram_checked));
         };
         // Optional qualification observer; empty in production requests.
-        std::ofstream ordinary_logits,ordinary_tokens,ordinary_greedy;
-        const auto ordinary_rows=[&](const std::vector<std::uint32_t>& rows,const CudaStepResult& result) {
-            if(!ordinary_logits.is_open())return;
-            if(result.logits.size()!=rows.size()*129280 || result.tokens.size()!=rows.size())
-                throw std::runtime_error("qualification dump needs full raw logits");
-            ordinary_logits.write(reinterpret_cast<const char*>(result.logits.data()),static_cast<std::streamsize>(result.logits.size()*sizeof(float)));
-            ordinary_tokens.write(reinterpret_cast<const char*>(rows.data()),static_cast<std::streamsize>(rows.size()*sizeof(std::uint32_t)));
-            ordinary_greedy.write(reinterpret_cast<const char*>(result.tokens.data()),static_cast<std::streamsize>(result.tokens.size()*sizeof(std::uint32_t)));
-            if(!ordinary_logits||!ordinary_tokens||!ordinary_greedy)throw std::runtime_error("qualification dump write failed");
-        };
+        rs::QualificationRows ordinary_rows;
         const auto do_step = [&](const std::vector<std::uint32_t>& fed, const std::string& phase, std::uint32_t k, bool count,
                                  bool compare, strix::TokenSampler* sampler = nullptr) {
             const std::uint32_t pos = p.position();
@@ -1934,19 +1937,16 @@ int main(int argc, char** argv) {
             census_last_t0 = t0;
             last_t0 = t0;
             have_last = true;
-            tier->begin_token();
+            TokenGuard transaction{*tier, p};
             const auto s = p.step(fed, io);
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto t2 = ordinary_rows.accept(transaction, fed, s, engram_gate);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
                 next_token = rs::sample_final_row(*sampler, s.logits, s.rows, std::uint64_t{pos} + s.rows);
                 p.commit_window(s.rows, next_token);
             }
-            ordinary_rows(fed,s);
-            engram_gate(s);
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
-            const auto t1 = std::chrono::steady_clock::now();
-            tier->end_token(static_cast<std::uint32_t>(fed.size()));  // completed rows; service + boundary
-            const auto t2 = std::chrono::steady_clock::now();
             // the token's stats and timeline, outside the timed boundary
             const std::vector<TierLayer> layers = tier->collect();
             const TierTokenStats st = tier->stats();
@@ -2090,12 +2090,10 @@ int main(int argc, char** argv) {
             // winpf: the rows not hinted yet (all of them outside the speculative loop); no-op when off
             if (rows.size() > hinted_rows) hint_rows(rows.data() + hinted_rows, static_cast<std::uint32_t>(rows.size()) - hinted_rows);
             hinted_rows = 0;
-            tier->begin_token();
+            TokenGuard transaction{*tier, p};
             auto s = p.step(rows, io);
-            ordinary_rows(rows,s);
             const auto t1 = std::chrono::steady_clock::now();
-            tier->end_token(static_cast<std::uint32_t>(rows.size()));  // completed verify rows; service + boundary
-            const auto t2 = std::chrono::steady_clock::now();
+            const auto t2 = ordinary_rows.accept(transaction, rows, s, engram_gate);
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
             for (const auto& l : layers)
                 if (l.fetched == 1U && l.dma_ms > 0 && (wt.copy_ms < 0 || l.dma_ms < wt.copy_ms)) wt.copy_ms = l.dma_ms;
@@ -2113,7 +2111,6 @@ int main(int argc, char** argv) {
             ph_bank += wt.st.ring;
             ph_res += wt.st.resurrected;
             ph_mid += wt.st.collected_mid;
-            engram_gate(s);
             return s;
         };
         // The committed rows' drafter input (captured by the step in hidden_dev) appended to the drafter.
@@ -2664,10 +2661,7 @@ int main(int argc, char** argv) {
         }
         if(!qual_dump.empty()) {
             if(!qual||!chat_logits)throw std::runtime_error("--qual-dump requires --qual --chat-logits");
-            ordinary_logits.open(qual_dump+".logits.f32",std::ios::binary|std::ios::trunc);
-            ordinary_tokens.open(qual_dump+".tokens.u32",std::ios::binary|std::ios::trunc);
-            ordinary_greedy.open(qual_dump+".greedy.u32",std::ios::binary|std::ios::trunc);
-            if(!ordinary_logits||!ordinary_tokens||!ordinary_greedy)throw std::runtime_error("cannot open qualification dump");
+            ordinary_rows.open(qual_dump);
         }
         for (const auto& ph : phases) {
             census_phase = ph;
@@ -3258,6 +3252,7 @@ int main(int argc, char** argv) {
             emit("{\"event\":\"drain\",\"ms\":" + std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()) + "}");
         }
         if (verify_n) {
+            if (admitted) strix::weight::verify_admitted_file(admitted);
             const std::uint32_t bad = tier->verify(verify_n, 12345);
             emit("{\"event\":\"verify\",\"checked\":" + std::to_string(verify_n) + ",\"mismatches\":" + std::to_string(bad) + "}");
             if (bad) ++failures;
@@ -3284,9 +3279,7 @@ int main(int argc, char** argv) {
                 draft_bytes=d.encode();
             }
             qs::write_file(qual_dump+".drafter.bin",draft_bytes);
-            ordinary_logits.flush();ordinary_tokens.flush();ordinary_greedy.flush();
-            qs::require(bool(ordinary_logits)&&bool(ordinary_tokens)&&bool(ordinary_greedy),"qualification dump flush failed");
-            ordinary_logits.close();ordinary_tokens.close();ordinary_greedy.close();
+            ordinary_rows.close();
         }
         if (const std::string t3 = tier->tier3_json(); !t3.empty()) emit("{\"event\":\"tier3\"," + t3 + "}");  // file tier / clean copies on
         };  // run_request
@@ -4002,6 +3995,7 @@ int main(int argc, char** argv) {
                 if (trace_out.is_open()) trace_out.flush();
                 spool.finish(*name, os.str());
                 idle_from = std::chrono::steady_clock::now();
+                if (fatal) residency_save.clear();  // the failed step may have closed the tier
                 if (fatal || quit || (serve_max != 0U && served >= serve_max)) break;
             }
             g_serving = false;
