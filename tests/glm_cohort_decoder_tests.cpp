@@ -833,6 +833,64 @@ void deferred_context_sampled_pair() {
     check(lead.retained_rows > 0U && lead.reseed_rows > 0U, "greedy lanes deferred and replayed beside sampled capability");
 }
 
+// Opt-in per-request lookup in the GLM cohort (G09a): the shared lane drafter continues or replaces the MTP chain's
+// proposal; ids stay the target's greedy picks, both ranks replay the same windows, each lane indexes only its own
+// request. Returns the drafted / accepted totals.
+std::pair<std::uint64_t, std::uint64_t> run_lookup_pair(bool lookup) {
+    const std::string name = std::string("lookup pair ") + (lookup ? "on" : "off");
+    auto cc = config(3U, 4U);
+    cc.context_lookup = lookup;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    check(schedule.context_draft == lookup, name + ": scheduling binds the lookup switch");
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    Engine e0(8U, 4U), e1(8U, 4U);
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    auto reqs = requests(6U);
+    std::vector<sv::CohortResult> res;
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        res = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check_results(res, reqs, name);
+    check(e0.log == e1.log && e0.ctx == e1.ctx, name + ": both ranks made the same calls and commits");
+    std::pair<std::uint64_t, std::uint64_t> totals{};
+    for (const auto& r : res) {
+        totals.first += r.drafted;
+        totals.second += r.accepted;
+    }
+    return totals;
+}
+
+void cohort_lookup() {
+    const auto off = run_lookup_pair(false);
+    const auto on = run_lookup_pair(true);
+    check(off != on, "the lookup drafter changes the proposed windows (and only them)");
+    std::cerr << "lookup pair drafted/accepted off " << off.first << "/" << off.second << " on " << on.first << "/"
+              << on.second << '\n';
+}
+
 void deferred_draft_context() {
     constexpr auto admitted = sv::DraftContextPolicy::resolve(4U, true, true, false, 8U, 4096U, 16384U);
     static_assert(admitted.rows_per_slot == 256U && admitted.defers(5U) && !admitted.defers(4U));
@@ -847,6 +905,7 @@ void deferred_draft_context() {
           "GLM draft-context OFF executes the incumbent call trace byte for byte");
     (void)run_deferred_context_pair<DeferredEngine>(admitted);
     deferred_context_sampled_pair();
+    cohort_lookup();
 
     // Check bounded storage without making the engine fixture generate beyond the context.
     sv::DraftContextTape tape(2U, {1U, 1U, "admitted"});
