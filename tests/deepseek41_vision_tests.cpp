@@ -253,6 +253,7 @@ void test_validate() {
     CHECK(bad([&](File& f) { f.set(a + "patch_size", 2.0F); }, "must be unsigned"));
     CHECK(bad([&](File& f) { f.set(a + "rope.freq_base", std::uint32_t{10000}); }, "must be a float"));
     CHECK(bad([&](File& f) { f.set(a + "checkpoint_variant", std::string("v4.1-pro")); }, "variant"));
+    CHECK(!bad([&](File& f) { f.set("general.source.revision", std::string(ds::pinned_source_revision_1214)); }, "source revision"));
     CHECK(bad([&](File& f) { f.set("general.source.revision", std::string("0000")); }, "source revision"));
     CHECK(bad([&](File& f) { f.set(a + "attention.head_count", std::uint32_t{3}); }, "head count"));
     CHECK(bad([&](File& f) { f.set(a + "attention.head_count", std::uint32_t{16}); }, "multiple of 4"));
