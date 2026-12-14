@@ -4,6 +4,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/ds41_pipeline_export.hpp"
+#include "strix/ds41_stage_state.hpp"
 #include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
@@ -849,18 +850,28 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.roles = attn::released_plan();  // the host forward's AttentionHost checks these roles against the model
     std::uint32_t max_count = 1, source_ratio = 0;
     constexpr std::size_t W = max_window_rows;  // every activation buffer holds a verify window
+    // A pipeline TAIL holds its own layers' state and, of the layers before first_layer, only the live-in state of its
+    // cut: the caches of the KV sources its layers read (mirrors) and the selections the boundary carries
+    // (strix/ds41_stage_state.hpp). The table keeps the absolute layer index; the rest stays unallocated (null).
+    const auto uses = ds41::pipe::layer_state_uses(m.roles, m.first, options.layers, m.cut);
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
+        const auto& use = uses[l];
         Impl::LayerState L;
-        L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
-        check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
-        if (r.owns_kv) {
-            const std::size_t entries = options.max_positions / r.ratio + 1U;
-            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
+        if (use.ring) {
+            L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
+            check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
+        }
+        if (r.owns_kv)  // the scratch below is sized by the longest source of the plan, held here or not (as before)
+            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(ds41::pipe::kv_cache_entries(options.max_positions, r.ratio)));
+        if (use.kv) {
+            const std::size_t entries = ds41::pipe::kv_cache_entries(options.max_positions, r.ratio);
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
             check(hipMemsetAsync(L.kv_cache.p, 0, L.kv_cache.n, m.stream), "kv cache");
             check(hipMemsetAsync(L.idx_cache.p, 0, L.idx_cache.n, m.stream), "index cache");
+        }
+        if (use.compressor) {
             L.ckv = Dev<float>(W * attn::kHeadDim);
             L.cscore = Dev<float>(W * attn::kHeadDim);
             for (int k = 0; k < 2; ++k) {
@@ -870,7 +881,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 check(hipMemsetAsync(L.carry_valid[k].p, 0, 4U, m.stream), "carry");
             }
         }
-        if (r.owns_index) {
+        if (use.topk) {
             L.idx = Dev<std::uint32_t>(W * attn::kTopK);
             L.idx_count = Dev<std::uint32_t>(W);
             check(hipMemsetAsync(L.idx.p, 0, W * attn::kTopK * 4U, m.stream), "top-k");

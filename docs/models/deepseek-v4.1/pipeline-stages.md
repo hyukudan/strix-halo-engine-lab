@@ -118,6 +118,15 @@ bytes in memory (the `STATE` message). The FRONT's `--export-at N --state-out FI
 `--handoff HOST:PORT` moves the TAIL's state to a second TAIL over TCP mid-run (a TAIL's export carries its mirrors of
 the KV sources before K as absent layers, so another TAIL imports it alone).
 
+Device state of a TAIL (`DeviceForward` with `first_layer = K`, `include/strix/ds41_stage_state.hpp`): the rings, caches,
+carries and selections of its layers `[K, n)`, and of the layers before K only the live-in state of the cut: the caches
+of the KV sources its layers read (the mirrors) and the selections the `topk@s` sections fill. The rest of `[0, K)` is
+not allocated; the table keeps the absolute layer index. At K = 20 nothing before layer 20 is held (layer 20 owns its
+KV, index and candidates); at K = 23 the caches and the selection of layer 20 are, without its ring or carry.
+Calculated against holding every layer, K = 20: 68.3 MiB less at 131 072 positions and 535.5 MiB less at 1 048 576
+(20 rings and the caches, compressor inputs and selections of sources 2 / 8 / 14). The scratch sized by the longest
+source and the candidate pool are unchanged. A whole forward and a FRONT hold what they held.
+
 ## `--describe-json`
 
 `strix-deepseek41-rank MODEL.gguf --describe-json` and `strix-deepseek41-serve MODEL.gguf --describe-json` print one
@@ -135,7 +144,8 @@ is required (the descriptor needs it). The serve's previous launch description (
 - CPU: `strix-ds41-pipeline-wire-tests` (cut of the released model per K, every message round trip, rejections, token
   file, loopback TCP), `strix-deepseek41-describe-tests`, `strix-deepseek41-attention-state-tests` (serialize == file,
   split/merge at K = 1/20/21/23), `strix-ds41-pipeline-seam-tests` (the planner's seam == `step_bytes` for every cut),
-  `strix-ds41-pipeline-export-tests` (packed export == the piece-by-piece STEP bytes for every cut).
+  `strix-ds41-pipeline-export-tests` (packed export == the piece-by-piece STEP bytes for every cut),
+  `strix-ds41-stage-state-tests` (every access of a stage lands on held state for every cut; cut 20 and cut 23).
 - Device (one node, world 1, experts streamed): FRONT `[0, K)` + TAIL `[K, 40)` over TCP loopback == the whole run
   (tokens, logits FNV, op hashes of the TAIL's layers and of the FRONT's) for K in {1, 5, 20, 21, 23}; windows of 8 rows
   on a trimmed model; state handoff between TAIL processes and the merged state imported by a whole forward == the
