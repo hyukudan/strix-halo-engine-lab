@@ -3,6 +3,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_pipeline_export.hpp"
 #include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
@@ -326,6 +327,8 @@ struct DeviceForward::Impl {
     Dev<std::uint8_t> slot_gate, slot_up, slot_down;
     std::uint8_t* slot_pinned = nullptr;
     std::uint8_t* receive_pinned = nullptr;  // receive_buffer(): a pipeline TAIL's message payloads
+    std::uint8_t* export_pinned = nullptr;   // export_boundary(): a FRONT's packed step (ds41_pipeline_export.hpp), reused
+    std::size_t export_bytes = 0;
     std::size_t receive_bytes = 0;
     double stream_seconds = 0.0;  // last step: host time copying expert bytes (file -> pinned)
     Dev<std::uint8_t> index_qprep;       // index scores scratch: R x kIdxPrepBytes
@@ -1057,6 +1060,7 @@ DeviceForward::~DeviceForward() {
     }
     if (impl_ && impl_->slot_pinned != nullptr) (void)strix::host_pin::release(impl_->slot_pinned);
     if (impl_ && impl_->receive_pinned != nullptr) (void)strix::host_pin::release(impl_->receive_pinned);
+    if (impl_ && impl_->export_pinned != nullptr) (void)strix::host_pin::release(impl_->export_pinned);
     if (impl_ && impl_->erows_pinned != nullptr) (void)strix::host_pin::release(impl_->erows_pinned);
     if (impl_)
         for (auto e : impl_->op_events) (void)hipEventDestroy(e);
@@ -1272,64 +1276,44 @@ const ds41::pipe::BoundaryPlan& DeviceForward::boundary_plan() const {
 }
 
 ds41::pipe::Boundary DeviceForward::export_boundary() const {
-    const auto& m = *impl_;
+    auto& m = *impl_;  // the packed staging buffer is the forward's scratch (one caller: the forward is not concurrent)
     namespace pipe = ds41::pipe;
     namespace attn = ds41::attn;
     if (m.first != 0U || m.options.head || m.cut.cut != m.options.layers) throw std::logic_error("deepseek41 device forward: export_boundary needs a FRONT (layers < the model's, head off)");
     const std::uint32_t R = m.rows, p = m.last_position;
     if (m.position != p + R || m.history.size() < m.position) throw std::logic_error("deepseek41 device forward: export_boundary before a step");
-    const std::uint32_t H = m.model.config.hidden_size, hc = m.model.config.hc_mult;
-    pipe::Boundary b;
-    b.position = p;
-    b.rows = R;
-    b.tokens.assign(m.history.end() - static_cast<std::ptrdiff_t>(R), m.history.end());
-    b.stream = download(m.streams[m.cur].p, std::size_t{R} * hc * H, m.stream);
-    const auto mixes = download(m.mix_ffn.p, R, m.stream);
-    pipe::Section mix{pipe::SectionKind::mix_ffn, m.cut.cut - 1U, 0U, R, {}};
-    mix.bytes.resize(std::size_t{R} * sizeof(ds41::HcMix));
-    std::memcpy(mix.bytes.data(), mixes.data(), mix.bytes.size());
-    b.sections.push_back(std::move(mix));
-    for (const auto& src : m.cut.kv_sources) {
-        const auto& L = m.attn[src.layer];
-        const std::uint32_t first = p / src.ratio, end = (p + R) / src.ratio, n = end - first;
-        pipe::Section k{pipe::SectionKind::kv_entries, src.layer, first, n, {}};
-        if (n != 0U) {
-            const auto kv = download(L.kv_cache.p + std::size_t{first} * attn::kKvEntryBytes, std::size_t{n} * attn::kKvEntryBytes, m.stream);
-            const auto ix = download(L.idx_cache.p + std::size_t{first} * attn::kIdxEntryBytes, std::size_t{n} * attn::kIdxEntryBytes, m.stream);
-            k.bytes = kv;
-            k.bytes.insert(k.bytes.end(), ix.begin(), ix.end());
-        }
-        b.sections.push_back(std::move(k));
+    if (m.geo.mix_floats() * 4U != sizeof(ds41::HcMix) || m.geo.kv_entry_bytes != attn::kKvEntryBytes || m.geo.idx_entry_bytes != attn::kIdxEntryBytes ||
+        m.geo.topk != attn::kTopK)
+        throw std::logic_error("deepseek41 device forward: the boundary geometry is not the device state's");
+    // Every piece of the cut into ONE reusable pinned buffer, one copy each on the model stream, and one wait for all
+    // of them (a wait per piece cost 2 to 7 round trips to the device per step). The boundary copies out of the
+    // buffer, so it owns its bytes and the buffer is free for the next step.
+    const auto layout = pipe::export_layout(m.cut, m.geo, p, R);
+    if (layout.bytes > m.export_bytes) {
+        if (m.export_pinned != nullptr) (void)strix::host_pin::release(m.export_pinned);  // no copy is queued into it
+        m.export_pinned = nullptr;
+        m.export_bytes = 0;
+        const std::size_t n = std::max<std::size_t>(static_cast<std::size_t>(layout.bytes), std::size_t{1} << 20U);
+        check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.export_pinned), n, hipHostMallocDefault), "export buffer");
+        m.export_bytes = n;
     }
-    for (const auto& src : m.cut.topk_sources) {
-        const auto& L = m.attn[src.layer];
-        const auto counts = download(L.idx_count.p, R, m.stream);
-        const auto ids = download(L.idx.p, std::size_t{R} * attn::kTopK, m.stream);
-        pipe::Section k{pipe::SectionKind::topk, src.layer, 0U, R, {}};
-        const auto put = [&](std::uint32_t v) {
-            for (int i = 0; i < 4; ++i) k.bytes.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
-        };
-        for (std::uint32_t r = 0; r < R; ++r) {
-            put(counts[r]);
-            for (std::uint32_t j = 0; j < counts[r]; ++j) put(ids[std::size_t{r} * attn::kTopK + j]);
+    for (const auto& piece : layout.pieces) {
+        if (piece.bytes == 0U) continue;
+        const void* src = nullptr;
+        switch (piece.kind) {
+        case pipe::ExportKind::stream: src = m.streams[m.cur].p; break;
+        case pipe::ExportKind::mix: src = m.mix_ffn.p; break;
+        case pipe::ExportKind::kv: src = m.attn[piece.layer].kv_cache.p + std::size_t{piece.first} * attn::kKvEntryBytes; break;
+        case pipe::ExportKind::idx_keys: src = m.attn[piece.layer].idx_cache.p + std::size_t{piece.first} * attn::kIdxEntryBytes; break;
+        case pipe::ExportKind::topk_counts: src = m.attn[piece.layer].idx_count.p; break;
+        case pipe::ExportKind::topk_ids: src = m.attn[piece.layer].idx.p; break;
+        case pipe::ExportKind::candidates: src = m.candidates.p; break;
         }
-        b.sections.push_back(std::move(k));
+        check(hipMemcpyAsync(m.export_pinned + piece.offset, src, static_cast<std::size_t>(piece.bytes), hipMemcpyDeviceToHost, m.stream), "export boundary");
     }
-    if (m.cut.candidate_source >= 0) {
-        const std::uint32_t count = (p + R) / m.cut.candidate_ratio;
-        const std::uint32_t stride = (count + m.geo.candidate_block - 1U) / m.geo.candidate_block;
-        pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source), stride, R, {}};
-        if (stride != 0U) {  // the wire bytes (one per block) from the pool's bit rows; a row's blocks past its own count are 0
-            namespace bits = ::strix::attn::candidate_bits;
-            const auto words = download(m.candidates.p, std::size_t{R} * static_cast<std::size_t>(bits::words(stride)), m.stream);
-            k.bytes.resize(std::size_t{R} * stride);
-            bits::unpack_rows(words.data(), R, stride, [&](std::size_t r) {
-                return bits::blocks((std::uint64_t{p} + r + 1U) / m.cut.candidate_ratio, m.geo.candidate_block);
-            }, k.bytes.data());
-        }
-        b.sections.push_back(std::move(k));
-    }
-    return b;
+    check(hipStreamSynchronize(m.stream), "export boundary");
+    const std::span<const std::uint32_t> tokens(m.history.data() + (m.history.size() - R), R);
+    return pipe::unpack_export(layout, m.cut, m.geo, tokens, {m.export_pinned, static_cast<std::size_t>(layout.bytes)});
 }
 
 void DeviceForward::exchange_host(std::span<const std::byte> out, std::span<std::byte> in) {

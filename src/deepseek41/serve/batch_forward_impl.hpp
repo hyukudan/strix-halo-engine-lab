@@ -303,6 +303,7 @@ struct BatchForward::Impl {
     Dev<float> head_rows;  // STRIX_DS41_TRELLIS_HEADOUT (see headout)
     Dev<std::uint8_t> erows, image_row;
     Pinned<std::uint8_t> erows_pinned;
+    Pinned<std::uint8_t> front_pinned;  // a FRONT step's packed boundaries (ds41_pipeline_export.hpp), reused
     Pinned<std::uint32_t> token_pinned, pos_pinned;
     Pinned<std::uint64_t> pos64_pinned;
     Pinned<ds41::attn::RopeRow> rope_pinned;

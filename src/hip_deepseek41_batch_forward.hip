@@ -1,4 +1,5 @@
 #include "deepseek41/serve/batch_forward_impl.hpp"
+#include "strix/ds41_pipeline_export.hpp"
 #include "strix/levers.hpp"
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
@@ -2176,66 +2177,47 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         const auto fcut = pipe::plan_boundary(m.model.layers, front_cut);
         const auto geo = pipe::boundary_geometry(c);
         const std::size_t row_floats = std::size_t{hc} * H;
-        const auto download = [&](const void* src, std::size_t bytes) {  // synchronous (a gate path)
-            std::vector<std::uint8_t> v(bytes);
-            if (bytes) {
-                check(hipMemcpyAsync(v.data(), src, bytes, hipMemcpyDeviceToHost, st), "front boundary");
-                check(hipStreamSynchronize(st), "front boundary");
-            }
-            return v;
-        };
         check(hipStreamSynchronize(st), "front step");
         front_out->clear();
+        // Every piece of every segment's cut into ONE reusable pinned buffer, one copy each, and one wait for all of
+        // them below (a wait per piece cost 2 to 7 round trips to the device per segment).
+        std::vector<pipe::ExportLayout> layouts;
+        std::vector<std::size_t> base;
+        std::size_t packed = 0;
         for (const auto& g : segments) {
-            pipe::Boundary b;
-            b.position = g.position;
-            b.rows = g.count;
-            for (std::uint32_t k = 0; k < g.count; ++k) b.tokens.push_back(rows[g.first + k].token);
-            b.stream.resize(std::size_t{g.count} * row_floats);
-            check(hipMemcpyAsync(b.stream.data(), m.streams[m.cur].p + std::size_t{g.first} * row_floats, b.stream.size() * 4U, hipMemcpyDeviceToHost, st),
-                  "front stream");
-            pipe::Section mix{pipe::SectionKind::mix_ffn, front_cut - 1U, 0U, g.count, download(m.mix_ffn.p + g.first, std::size_t{g.count} * sizeof(ds41::HcMix))};
-            b.sections.push_back(std::move(mix));
-            for (const auto& src : fcut.kv_sources) {
-                const auto& L = m.slots[g.slot].layers[src.layer];
-                const std::uint32_t first = g.position / src.ratio, n = (g.position + g.count) / src.ratio - first;
-                pipe::Section k{pipe::SectionKind::kv_entries, src.layer, first, n, download(L.kv + std::size_t{first} * attn::kKvEntryBytes, std::size_t{n} * attn::kKvEntryBytes)};
-                const auto ix = download(L.idx + std::size_t{first} * attn::kIdxEntryBytes, std::size_t{n} * attn::kIdxEntryBytes);
-                k.bytes.insert(k.bytes.end(), ix.begin(), ix.end());
-                b.sections.push_back(std::move(k));
-            }
-            for (const auto& src : fcut.topk_sources) {
-                const auto& X = m.scratch[src.layer];
-                const auto counts = download(X.idx_count.p + g.first, std::size_t{g.count} * 4U);
-                const auto ids = download(X.idx.p + std::size_t{g.first} * attn::kTopK, std::size_t{g.count} * attn::kTopK * 4U);
-                pipe::Section k{pipe::SectionKind::topk, src.layer, 0U, g.count, {}};
-                for (std::uint32_t r = 0; r < g.count; ++r) {
-                    std::uint32_t n = 0;
-                    std::memcpy(&n, counts.data() + 4U * r, 4);
-                    k.bytes.insert(k.bytes.end(), counts.data() + 4U * r, counts.data() + 4U * r + 4U);
-                    k.bytes.insert(k.bytes.end(), ids.data() + std::size_t{r} * attn::kTopK * 4U, ids.data() + (std::size_t{r} * attn::kTopK + n) * 4U);
+            layouts.push_back(pipe::export_layout(fcut, geo, g.position, g.count));
+            base.push_back(packed);
+            packed += static_cast<std::size_t>(layouts.back().bytes);
+        }
+        if (packed > m.front_pinned.n) m.front_pinned = Pinned<std::uint8_t>(std::max<std::size_t>(packed, std::size_t{1} << 20U));  // the stream is drained
+        if (geo.mix_floats() * 4U != sizeof(ds41::HcMix) || geo.kv_entry_bytes != attn::kKvEntryBytes || geo.idx_entry_bytes != attn::kIdxEntryBytes ||
+            geo.topk != attn::kTopK)
+            throw std::logic_error("deepseek41 batch forward: the boundary geometry is not the device state's");
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& g = segments[i];
+            for (const auto& piece : layouts[i].pieces) {
+                if (piece.bytes == 0U) continue;
+                const void* src = nullptr;
+                switch (piece.kind) {
+                case pipe::ExportKind::stream: src = m.streams[m.cur].p + std::size_t{g.first} * row_floats; break;
+                case pipe::ExportKind::mix: src = m.mix_ffn.p + g.first; break;
+                case pipe::ExportKind::kv: src = m.slots[g.slot].layers[piece.layer].kv + std::size_t{piece.first} * attn::kKvEntryBytes; break;
+                case pipe::ExportKind::idx_keys: src = m.slots[g.slot].layers[piece.layer].idx + std::size_t{piece.first} * attn::kIdxEntryBytes; break;
+                case pipe::ExportKind::topk_counts: src = m.scratch[piece.layer].idx_count.p + g.first; break;
+                case pipe::ExportKind::topk_ids: src = m.scratch[piece.layer].idx.p + std::size_t{g.first} * attn::kTopK; break;
+                case pipe::ExportKind::candidates: src = m.candidates.p + std::size_t{g.first} * m.cand_words; break;
                 }
-                b.sections.push_back(std::move(k));
+                check(hipMemcpyAsync(m.front_pinned.p + base[i] + piece.offset, src, static_cast<std::size_t>(piece.bytes), hipMemcpyDeviceToHost, st),
+                      "front boundary");
             }
-            if (fcut.candidate_source >= 0) {
-                const std::uint32_t count = (g.position + g.count) / fcut.candidate_ratio;
-                const std::uint32_t stride = (count + geo.candidate_block - 1U) / geo.candidate_block;
-                // the wire bytes (one per block) from the pool's bit rows; a row's blocks past its own count are 0
-                namespace bits = ::strix::attn::candidate_bits;
-                const auto row_words = static_cast<std::size_t>(bits::words(stride));
-                const auto raw = download(m.candidates.p + std::size_t{g.first} * m.cand_words, std::size_t{g.count} * row_words * sizeof(bits::Word));
-                std::vector<bits::Word> words(std::size_t{g.count} * row_words);
-                if (!raw.empty()) std::memcpy(words.data(), raw.data(), raw.size());
-                pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(fcut.candidate_source), stride, g.count, {}};
-                k.bytes.resize(std::size_t{g.count} * stride);
-                bits::unpack_rows(words.data(), g.count, stride, [&](std::size_t r) {
-                    return bits::blocks((std::uint64_t{g.position} + r + 1U) / fcut.candidate_ratio, geo.candidate_block);
-                }, k.bytes.data());
-                b.sections.push_back(std::move(k));
-            }
-            front_out->push_back(std::move(b));
         }
         check(hipStreamSynchronize(st), "front boundary");
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& g = segments[i];
+            std::vector<std::uint32_t> tokens;
+            for (std::uint32_t k = 0; k < g.count; ++k) tokens.push_back(rows[g.first + k].token);
+            front_out->push_back(pipe::unpack_export(layouts[i], fcut, geo, tokens, {m.front_pinned.p + base[i], static_cast<std::size_t>(layouts[i].bytes)}));
+        }
         // the slots' positions and Engram histories stay where they were: the TAIL half of the step (step_boundary) moves them
         for (const auto& g : segments) m.slots[g.slot].hasher->truncate(g.position);
         m.front_segments.clear();

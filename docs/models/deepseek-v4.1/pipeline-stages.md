@@ -74,6 +74,22 @@ At the default K = 23 one row at 8K context carries 81 920 + 96 + 356 + <= 2 052
 Engram rows never cross: the TAIL reads its own tables from the token ids. The TAIL keeps mirrors of the KV sources'
 caches it reads, filled by the `kv@s` sections, so a step carries only the entries it completed.
 
+The shared partition planner prices a layer cut with these bytes. `[multi_device.partition]` of
+`models/deepseek-v4.1-flash.toml` declares the row (`seam_bytes_per_row` = 81 920 + 4 + 96), the framing of a step
+(`seam_fixed_bytes`) and one `seam_state_*` entry per live-in state: its producer layer, the last layer that reads it and
+its bytes per row, per row and context position, and per step. A cut K carries the entries with `producer < K <=
+last_reader` (`split::Costs::hop_bytes`), so the layer forms (line, chain, grouped, rotated) price the cut they place:
+cut 20 carries rows only at any context, cut 23 also layer 20's entry, selection and candidate blocks, which grow with
+the context (calculated: 82 092 bytes for one row at cut 20; 85 572 at cut 23 and 8 192 positions, 215 620 at 1 048 576).
+A model without `seam_state_*` rows keeps `rows x seam_bytes_per_row`. `strix-ds41-pipeline-seam-tests` compares the
+declared rows with `step_bytes` for every cut.
+
+A FRONT reads its cut from the device in one pass: `export_layout` (`include/strix/ds41_pipeline_export.hpp`) places
+every piece of the cut (2 at cut 20, 7 at cut 23) in one pinned staging buffer that the forward keeps, the backend
+queues one device-to-host copy per piece and waits for the stream once, and `unpack_export` builds the boundary, which
+owns its bytes. The STEP message is the same bytes as before (`strix-ds41-pipeline-export-tests`). `DeviceForward::
+export_boundary` and the batch forward's FRONT step (all segments of a step in one buffer, one wait) use it.
+
 ## Messages
 
 32-byte little-endian header: magic `DS4P`, version 1, type, request id, payload bytes, flags, header check (FNV-32
@@ -118,7 +134,8 @@ is required (the descriptor needs it). The serve's previous launch description (
 
 - CPU: `strix-ds41-pipeline-wire-tests` (cut of the released model per K, every message round trip, rejections, token
   file, loopback TCP), `strix-deepseek41-describe-tests`, `strix-deepseek41-attention-state-tests` (serialize == file,
-  split/merge at K = 1/20/21/23).
+  split/merge at K = 1/20/21/23), `strix-ds41-pipeline-seam-tests` (the planner's seam == `step_bytes` for every cut),
+  `strix-ds41-pipeline-export-tests` (packed export == the piece-by-piece STEP bytes for every cut).
 - Device (one node, world 1, experts streamed): FRONT `[0, K)` + TAIL `[K, 40)` over TCP loopback == the whole run
   (tokens, logits FNV, op hashes of the TAIL's layers and of the FRONT's) for K in {1, 5, 20, 21, 23}; windows of 8 rows
   on a trimmed model; state handoff between TAIL processes and the merged state imported by a whole forward == the
