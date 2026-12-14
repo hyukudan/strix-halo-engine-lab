@@ -775,7 +775,7 @@ VisionModel validate_vision(const gguf::FileInfo& info) {
     c.rms_norm_eps = meta_f64(info, a + ".attention.layer_norm_rms_epsilon");
 
     require(c.checkpoint_variant == "v4.1-flash", "vision checkpoint variant must be v4.1-flash");
-    require(c.source_revision == pinned_source_revision, "vision file comes from another source revision");
+    require(admitted_source_revision(c.source_revision), "vision file comes from another source revision");
     require(c.num_hidden_layers > 0 && c.num_hidden_layers <= 256, "vision block_count is out of range");
     require(c.num_attention_heads > 0 && c.hidden_size > 0 && c.hidden_size <= 16384 &&
                 c.hidden_size % c.num_attention_heads == 0,
@@ -808,6 +808,12 @@ const PinnedFile& pinned_file(PinnedFileKind kind) noexcept {
     for (const auto& file : pinned_files)
         if (file.kind == kind) return file;
     return pinned_files[0];
+}
+
+bool admitted_source_revision(std::string_view revision) noexcept {
+    for (const auto admitted : admitted_source_revisions)
+        if (revision == admitted) return true;
+    return false;
 }
 
 void admit_file(PinnedFileKind kind, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256) {
