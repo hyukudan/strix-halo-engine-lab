@@ -3,6 +3,21 @@
 #include "gemma4/contracts/g4_types.hpp"
 #include <stdexcept>
 
+namespace strix::gemma4::kv {
+// Both dense bindings store a physical FP32 K/V pair and an absolute tag
+// per slot. The caller supplies a validated model and the global capacity.
+inline std::size_t array_bytes(const ModelConfig& c, std::uint32_t admitted) {
+    std::size_t bytes = 0;
+    for (std::uint32_t l = 0; l < c.layers; ++l)
+        if (c.layer[l].producer == l) {
+            const auto slots = c.layer[l].attention == AttentionKind::global ? admitted : c.window;
+            bytes +=
+                std::size_t(slots) * (2ULL * c.kv_heads * c.layer[l].head_dim * sizeof(float) + sizeof(std::uint64_t));
+        }
+    return bytes;
+}
+} // namespace strix::gemma4::kv
+
 namespace strix::gemma4::gpu {
 inline void validate_config(const ModelConfig& c) {
     if (!c.hidden || c.hidden > hidden || !c.layers || c.layers > layers || c.layer.size() != c.layers || !c.inter ||
@@ -42,13 +57,6 @@ inline std::size_t cache_bytes(const ModelConfig& c, std::uint32_t admitted) {
     validate_config(c);
     if (!admitted || admitted > c.max_positions)
         throw std::runtime_error("invalid admitted device context");
-    std::size_t bytes = 0;
-    for (std::uint32_t l = 0; l < c.layers; ++l)
-        if (c.layer[l].producer == l) {
-            const auto slots = c.layer[l].attention == AttentionKind::global ? admitted : c.window;
-            bytes +=
-                std::size_t(slots) * (2ULL * c.kv_heads * c.layer[l].head_dim * sizeof(float) + sizeof(std::uint64_t));
-        }
-    return bytes;
+    return kv::array_bytes(c, admitted);
 }
 } // namespace strix::gemma4::gpu

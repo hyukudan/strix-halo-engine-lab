@@ -474,12 +474,32 @@ int main() {
             FakeEngine e; sv::GenerationQueue q;
             auto level = strix::host_memory::Pressure::critical;
             auto h = runtime_hooks(e); h.memory_pressure = [&level] { return level; };
+            unsigned attempts = 0;
+            h.checkpoint = [&](const sv::SessionView&) { ++attempts; return true; };
             sv::SessionRuntime r(q, e, e.store, {}, h);
             const auto hot = execute(r, q, job());
             CHECK(hot.error.empty() && hot.ids == std::vector<std::uint32_t>({65, 66, 0}));
-            CHECK(r.cache_entries() == 0 && e.captures == 0 && r.cache_stats().pressure_refused == 1);
+            CHECK(r.cache_entries() == 0 && e.captures == 0 && r.cache_stats().pressure_refused == 1 && attempts == 0);
             level = strix::host_memory::Pressure::warning;
             CHECK(execute(r, q, job()).ids == hot.ids && r.cache_entries() == 1 && r.cache_stats().pressure_refused == 1);
+            CHECK(attempts == 1);
+        }
+        {
+            // A prompt predicate may already fork a complete device stream.
+            // Critical pressure must win before that work or its exceptions.
+            FakeEngine e; sv::GenerationQueue q;
+            auto h = runtime_hooks(e);
+            h.memory_pressure = [] { return strix::host_memory::Pressure::critical; };
+            h.prompt_restart_cache = true;
+            unsigned attempts = 0;
+            h.prompt_checkpoint = [&](const sv::SessionView&, sv::SessionCheckpoint) -> bool {
+                ++attempts;
+                throw std::runtime_error("unexpected physical prefix fork");
+            };
+            sv::SessionRuntime r(q, e, e.store, {}, h);
+            const auto response = execute(r, q, job());
+            CHECK(response.error.empty() && response.ids == std::vector<std::uint32_t>({65, 66, 0}));
+            CHECK(attempts == 0U && e.captures == 0 && r.cache_entries() == 0 && r.cache_stats().pressure_refused > 0);
         }
         {
             // Non-finite logits on a lane purge every cached state on its prompt path (the entry it restored from and

@@ -4,6 +4,7 @@
 // remain resident. Full eight-row blocks are temporary; only committed target
 // taps enter the independent 1024-position rings. No target KV is owned here.
 #include "dflash.hpp"
+#include "strix/spec/prompt_taps.hpp"
 #include "gemma4/kernels/ops.hpp"
 
 namespace strix::gemma4::dflash {
@@ -52,6 +53,7 @@ public:
     // Stage before target commit, publish after it. Failure/discard leaves ring
     // bytes/tags/frontier unchanged. Publication failure poisons this instance.
     void stage_append(std::span<const float> taps, std::span<const std::uint64_t> positions);
+    void stage_device(const spec::PromptGroup& group);
     void publish_append();
     void discard_append() noexcept;
     std::array<std::uint32_t, max_drafts> draft(std::uint32_t anchor, std::uint64_t position);

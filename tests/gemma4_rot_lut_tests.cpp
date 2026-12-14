@@ -253,6 +253,12 @@ void test_binding(const std::string& dir) {
     }
     {   // The launch hook (the command line and the HTTP server share it).
         std::ostringstream out;
+        for(const auto* off:{"0","off","false","NO","None"}) {
+            check(!g4::rot_lut_requested(off),"off must bypass backend and pair admission");
+            check(!g4::bind_rot_lut_pack("/no/such/model.gguf",true,Name::turbo,out,off).enabled(),
+                  "off bypasses EXL3 and file access");
+        }
+        check(g4::rot_lut_requested("auto") && g4::rot_lut_requested(lut6),"auto and explicit packs use the binding");
         check(fam::pack_from_environment().empty(), "STRIX_ROT_LUT_PACK is unset by default");
         check(!g4::bind_rot_lut_pack("/no/such/model.gguf", false, Name::turbo, out).enabled() &&
                   !g4::bind_rot_lut_pack("/no/such/model.gguf", true, Name::turbo, out).enabled() && out.str().empty(),

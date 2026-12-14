@@ -13,6 +13,8 @@ enum hipStreamCaptureMode { hipStreamCaptureModeThreadLocal = 1 };
 enum hipStreamCaptureStatus { hipStreamCaptureStatusNone = 0, hipStreamCaptureStatusActive = 1 };
 constexpr unsigned hipStreamNonBlocking = 1U;
 using hipStream_t = void*;
+using hipEvent_t = void*;
+constexpr unsigned hipEventDisableTiming = 2U;
 using hipGraph_t = void*;
 using hipGraphExec_t = void*;
 
@@ -89,6 +91,14 @@ inline hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned) {
 }
 inline hipError_t hipStreamDestroy(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
+inline hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned) {
+    *event = nullptr;
+    return hipSuccess;
+}
+inline hipError_t hipEventDestroy(hipEvent_t) { return hipSuccess; }
+inline hipError_t hipEventRecord(hipEvent_t, hipStream_t) { return hipSuccess; }
+inline hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned) { return hipSuccess; }
+inline hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
 inline hipError_t hipStreamBeginCapture(hipStream_t, hipStreamCaptureMode) { return hipSuccess; }
 inline hipError_t hipStreamIsCapturing(hipStream_t, hipStreamCaptureStatus* status) {
     *status = hipStreamCaptureStatusNone;

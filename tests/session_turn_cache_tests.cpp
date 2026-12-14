@@ -347,7 +347,7 @@ void runtime_reuse() {
     CHECK(e.events[e.events.size() - 1] == "release");
 }
 void runtime_boundaries() {
-    for (unsigned mode = 0; mode < 28; ++mode) {
+    for (unsigned mode = 0; mode < 29; ++mode) {
         TurnEngine e; sv::GenerationQueue q; auto p = turn_policy(); auto h = turn_hooks(e); auto j = request();
         if (mode == 0) p.completed_turns = false;
         if (mode == 1) j.cache_retention = sv::CacheRetention::no_store;
@@ -378,6 +378,7 @@ void runtime_boundaries() {
         if (mode == 25) h.turn_cache = {};
         if (mode == 26) h.turn_checkpoint = {};
         if (mode == 27) h.receipt = [](const auto&, auto&) { throw std::runtime_error("receipt fault"); };
+        if (mode == 28) h.memory_pressure = [] { return strix::host_memory::Pressure::critical; };
         bool hook_cancelled = false;
         unsigned snapshot_calls = 0;
         h.turn_snapshot = [&snapshot_calls](const auto&) { ++snapshot_calls; return true; };
@@ -396,7 +397,8 @@ void runtime_boundaries() {
             CHECK(result.stats.engine_extra.back().second == "3"); // pre-seal receipt
         }
         if (mode == 22) CHECK(e.seals == 1 && e.captures == 2); // Nonzero underestimated bound.
-        if (mode == 16) {
+        if (mode == 28) CHECK(r.cache_stats().pressure_refused == 1 && result.ids.size() == 2U);
+        if (mode == 16 || mode == 28) {
             CHECK(e.seals == 0 && e.captures == 0 && r.cache_stats().turn_refused == 1);
             CHECK(std::find(e.events.begin(), e.events.end(), "admit-final") == e.events.end());
         }

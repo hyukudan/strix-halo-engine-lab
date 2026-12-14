@@ -13,6 +13,7 @@
 #endif
 
 #include <array>
+#include <exception>
 #include <chrono>
 #include <cstddef>
 #include <utility>
@@ -227,6 +228,53 @@ public:
     [[nodiscard]] Stream get() const { return stream_; }
 private:
     Stream stream_{};
+};
+
+// Borrowed upload sources (including stack arrays) must outlive queued
+// reads even if a later launch fails before the normal validation fence.
+// Construct this guard after the source and before its first transfer.
+class StreamDrainOnError {
+public:
+    StreamDrainOnError(Stream stream, bool& poisoned) noexcept
+        : stream_(stream), poisoned_(poisoned), exceptions_(std::uncaught_exceptions()) {}
+    StreamDrainOnError(const StreamDrainOnError&) = delete;
+    StreamDrainOnError& operator=(const StreamDrainOnError&) = delete;
+    ~StreamDrainOnError() noexcept {
+        if (std::uncaught_exceptions() > exceptions_ &&
+            STRIX_DEVICE_RT(StreamSynchronize)(stream_) != STRIX_DEVICE_RT(Success)) poisoned_ = true;
+    }
+
+private:
+    Stream stream_;
+    bool& poisoned_;
+    int exceptions_;
+};
+
+// A stream dependency is an ordered queue edge. Host waits are explicit and
+// used only where an error must be observed before publishing host state.
+class StreamEvent {
+public:
+    using Handle = STRIX_DEVICE_RT(Event_t);
+    explicit StreamEvent(bool timed = false) {
+        check(STRIX_DEVICE_RT(EventCreateWithFlags)(&event_, timed ? 0U : STRIX_DEVICE_RT(EventDisableTiming)),
+              "create stream event");
+    }
+    ~StreamEvent() { (void)STRIX_DEVICE_RT(EventDestroy)(event_); }
+    StreamEvent(const StreamEvent&) = delete;
+    StreamEvent& operator=(const StreamEvent&) = delete;
+    [[nodiscard]] Handle get() const noexcept { return event_; }
+    void record(Stream producer) const {
+        check(STRIX_DEVICE_RT(EventRecord)(event_, producer), "record stream event");
+    }
+    static void depend(Stream consumer, Handle ready) {
+        check(STRIX_DEVICE_RT(StreamWaitEvent)(consumer, ready, 0), "enqueue stream dependency");
+    }
+    void wait() const {
+        const TransferWait wait;
+        check(STRIX_DEVICE_RT(EventSynchronize)(event_), "wait for stream event");
+    }
+private:
+    Handle event_{};
 };
 
 inline void synchronize(Stream stream) {

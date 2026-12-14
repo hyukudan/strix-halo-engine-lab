@@ -30,34 +30,33 @@ struct Policy {
 // The target's g4-v1 primitives (dense rows, norms, head norm + table RoPE, residual, embedding boundary, argmax).
 struct Ops {
     using Matrix = LinearView;
+    using Candidate = gpu::Candidate;
+    gpu::Queue queue = nullptr;
+    void bind_stream(hipStream_t stream) { queue = stream; }
     LinearView embedding;
     const float* rope = nullptr;
     bool shared = true;
     Buffer format_scratch, candidates, winner_rows;
     void linear(const LinearView& w, const float* in, unsigned rows, float* out, unsigned* failure) {
-        gpu::linear(w, in, rows, out, shared, nullptr, failure, format_scratch.data());
+        gpu::linear(w, in, rows, out, shared, queue, failure, format_scratch.data());
     }
     void norm(const float* in, const LinearView& w, float* out, unsigned rows, unsigned width) {
-        gpu::norm(in, w, out, rows, width);
+        gpu::norm(in, w, out, rows, width, queue);
     }
     void rotate(float* values, const LinearView& w, unsigned rows, unsigned heads, unsigned dim, const std::uint64_t* positions) {
-        gpu::normalize_and_rotate_heads(values, w, rows, heads, dim, positions, rope, false);
+        gpu::normalize_and_rotate_heads(values, w, rows, heads, dim, positions, rope, false, queue);
     }
     void residual(float* x, const float* branch, std::size_t count) {
-        gpu::residual(x, branch, static_cast<std::uint32_t>(count));
+        gpu::residual(x, branch, static_cast<std::uint32_t>(count), {}, queue);
     }
-    void finite(const float* values, std::size_t count, unsigned* failure) { gpu::check_finite(values, count, failure); }
+    void finite(const float* values, std::size_t count, unsigned* failure) { gpu::check_finite(values, count, failure, queue); }
     void embed(const std::uint32_t* tokens, unsigned rows, float* out) {
-        gpu::embedding(embedding, tokens, rows, out, embedding_scale);
+        gpu::embedding(embedding, tokens, rows, out, embedding_scale, queue);
     }
     void argmax(const float* logits, unsigned rows, unsigned width) {
-        gpu::argmax(logits, rows, width, candidates.as<gpu::Candidate>(), winner_rows.as<gpu::Candidate>());
+        gpu::argmax(logits, rows, width, candidates.as<gpu::Candidate>(), winner_rows.as<gpu::Candidate>(), queue);
     }
-    void winners(std::span<std::uint32_t> ids) {
-        std::array<gpu::Candidate, max_drafts> chosen;
-        winner_rows.download(chosen.data(), sizeof(chosen));
-        for (std::size_t d = 0; d < ids.size(); ++d) ids[d] = chosen[d].id;
-    }
+    const Candidate* winner_data() const { return winner_rows.as<Candidate>(); }
 };
 using Resident = spec::dflash::F32Resident<Policy, Ops>;
 static_assert(Resident::kDrafts == max_drafts, "draft rows");
@@ -159,6 +158,7 @@ void DeviceDrafter::reset() { impl_->resident->reset(); }
 void DeviceDrafter::stage_append(std::span<const float> taps, std::span<const std::uint64_t> positions) {
     impl_->resident->stage_append(taps, positions);
 }
+void DeviceDrafter::stage_device(const spec::PromptGroup& group) { impl_->resident->stage_device(group); }
 void DeviceDrafter::publish_append() { impl_->resident->publish_append(); }
 void DeviceDrafter::discard_append() noexcept { impl_->resident->discard_append(); }
 void DeviceDrafter::append(std::span<const float> taps, std::span<const std::uint64_t> positions) {

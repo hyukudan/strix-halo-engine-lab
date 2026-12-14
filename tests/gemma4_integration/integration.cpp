@@ -423,9 +423,9 @@ public:
     std::size_t prefill_chunk_rows() const override { return chunk; }
     bool prefill_matches_decode() const override { return matches; }
     bool prefill_batch_supported() const override { return supported; }
-    e::PrefillRows prefill_rows(g4::KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand demand, bool taps) override {
+    e::PrefillRows prefill_rows(g4::KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand demand, strix::spec::TapRequest taps) override {
         const bool hidden = demand != g4::HiddenDemand::none;
-        requested.push_back(taps);
+        requested.push_back(taps != strix::spec::TapRequest::none);
         std::vector<g4::RowPlan> rows;
         for (std::size_t i = 0; i < tokens.size(); ++i) rows.push_back({0,0,tx.frontier()+i,tokens[i],&tx,i,true,hidden});
         auto pass = host.forward_rows(rows);
@@ -435,11 +435,11 @@ public:
         if (demand == g4::HiddenDemand::last_committed) out.hidden.erase(out.hidden.begin(), out.hidden.end()-std::ptrdiff_t(out.hidden.size()/tokens.size()));
         if (!g4::prefill::lever_enabled(g4::prefill::lever_pinned_taps)) { out.taps = std::move(pass.taps); return out; }
         out.levers = g4::prefill::lever_pinned_taps;
-        if (taps) { held = std::move(pass.taps); out.tap_view = held; }
+        if (taps != strix::spec::TapRequest::none) { held = std::move(pass.taps); out.tap_view = held; }
         return out;
     }
     // Batched calls as the device backend makes them: one result per stream, views valid until the next call.
-    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g4::HiddenDemand hidden, bool taps) override {
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g4::HiddenDemand hidden, strix::spec::TapRequest taps) override {
         ++batch_calls; batch_width = std::max(batch_width,items.size());
         std::size_t total = 0;
         for (const auto& item : items) total += item.tokens.size();

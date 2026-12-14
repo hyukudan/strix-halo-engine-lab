@@ -312,6 +312,7 @@ public:
     g::HiddenDemand hidden_demand() const override {return hidden_?g::HiddenDemand::last_committed:g::HiddenDemand::none;}
     bool wants_taps() const override {return false;}
     void append(std::span<const float>,std::span<const std::uint64_t>) override {}
+    [[nodiscard]] bool can_seed_prompt() const override { return true; }
     bool seed(std::span<const std::uint32_t> tokens,std::span<const float> hidden) override {
         if(!seedable_) return false;
         ++log_->seeded;log_->seed_tokens.assign(tokens.begin(),tokens.end());log_->seed_hidden.assign(hidden.begin(),hidden.end());

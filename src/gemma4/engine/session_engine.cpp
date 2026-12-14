@@ -16,11 +16,11 @@ public:
     ForwardResult forward_rows(std::span<const RowPlan> rows) override {
         ForwardPlan plan(*this,rows); execute(plan); return std::move(plan.result);
     }
-    PrefillRows prefill_rows(KvTxn& tx,std::span<const std::uint32_t> tokens,HiddenDemand export_hidden,bool taps) override {
+    PrefillRows prefill_rows(KvTxn& tx,std::span<const std::uint32_t> tokens,HiddenDemand export_hidden,spec::TapRequest taps) override {
         const PrefillItem item{&tx,tokens}; PrefillPlan plan(*this,{&item,1},export_hidden,taps,false);
         execute(plan); return std::move(plan.result.at(0));
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items,HiddenDemand export_hidden,bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items,HiddenDemand export_hidden,spec::TapRequest taps) override {
         PrefillPlan plan(*this,items,export_hidden,taps,true);execute(plan);return std::move(plan.result);
     }
     std::size_t prefill_chunk_rows() const override {return target_.prefill_chunk_rows();}
@@ -295,7 +295,8 @@ void SessionEngine::prefill(std::span<const std::uint32_t> tokens,session::KvHan
         impl_->compute.stage_input(h.slot,tokens);
         const Coordinator::LaneAdvance lane{h.slot,{}};
         do {
-            impl_->compute.advance({&lane,1},true);
+            // One checkpoint covers all passes, or release the fresh lane on failure.
+            impl_->compute.advance_staged({&lane,1});
             const auto& r=impl_->compute.result(h.slot);
             if(!r.error.empty()) throw std::runtime_error(r.error);
         } while(impl_->compute.input_remaining(h.slot));
@@ -396,7 +397,7 @@ std::vector<session::AdvanceResult> SessionEngine::advance(std::span<const sessi
             }
         }
         // One planner invocation across ready input and output lanes, including legacy requests.
-        impl_->compute.advance(lanes,true);
+        impl_->compute.advance_staged(lanes);
     } catch(...) {
         for(std::size_t i=0;i<checkpoints.size();++i) if(checkpoints[i]) {
             try {impl_->compute.restore_lane(items[i].state.slot,checkpoints[i]);impl_->lane(items[i].state)=before[i];}

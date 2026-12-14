@@ -555,15 +555,24 @@ void rare_stress_cases() {
         constexpr unsigned hidden = 32U;
         Model model(g, hidden, 99U);
         std::vector<float> hidden_rows(std::size_t{kRare} * hidden);
-        for (unsigned i = 0U; i < kRare; ++i)
-            for (unsigned c = 0U; c < hidden; ++c)
-                hidden_rows[std::size_t{i} * hidden + c] =
-                    row_ops::decode_bf16(model.table[std::size_t{rare[i]} * hidden + c]);
-        // The rare rows dominate their own direction: scale them so |w|^2 beats any other row's projection.
+        // Scaling all random rows equally does not make each row win in
+        // its own direction. A larger-norm rare neighbor can still beat it,
+        // and normal_distribution is implementation-defined. Use distinct
+        // equal-norm sign vectors above every background coefficient. Every
+        // competing rare row disagrees in at least one of the first 7 signs.
+        static_assert(kRare <= (1U << 7U));
+        float magnitude = 1.0F;
+        for (const auto w : model.table) {
+            const auto abs_weight = std::abs(row_ops::decode_bf16(w));
+            if (abs_weight >= magnitude) magnitude = 2.0F * abs_weight;
+        }
         for (unsigned i = 0U; i < kRare; ++i)
             for (unsigned c = 0U; c < hidden; ++c) {
                 auto& w = model.table[std::size_t{rare[i]} * hidden + c];
-                w = to_bf16(3.0F * row_ops::decode_bf16(w));
+                const bool negative = c < 7U ? (i & (1U << c)) != 0U : row_ops::decode_bf16(w) < 0.0F;
+                const float sign = negative ? -1.0F : 1.0F;
+                hidden_rows[std::size_t{i} * hidden + c] = sign;
+                w = to_bf16(sign * magnitude);
             }
 
         sl::Head head(g, 1U, pressure);

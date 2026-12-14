@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "host_backend.hpp"
+#include "gemma4/kv/layout.hpp"
 #include <algorithm>
 #include <cstdlib>
 
@@ -57,6 +58,15 @@ HostBackend::HostBackend(const ModelManifest& manifest, RopeTables tables, std::
       workers_(std::clamp(workers,1U,16U)), name_(name), packed_serve_(packed_serve) {
     const auto* setting = strix::envcfg::lookup_unrecorded("STRIX_G4_HOST_PARALLEL");
     if (setting && std::string(setting) == "0") workers_ = 1;
+}
+bool HostBackend::input_continuation_supported() const {
+    return name_ == "host-reference" && manifest_.identity == arithmetic_id && manifest_.cache_dtype == "F32" &&
+        std::none_of(manifest_.tensors.begin(), manifest_.tensors.end(), [](const auto& t) {
+            return t.view.format == WeightFormat::exl3_mul1;
+        });
+}
+std::uint64_t HostBackend::prefix_payload_floor(std::uint32_t rows) const {
+    return kv::array_bytes(manifest_.config, rows);
 }
 std::unique_ptr<StreamState> HostBackend::create_stream() { return std::make_unique<HostState>(manifest_.config); }
 ForwardResult HostBackend::forward_rows(std::span<const RowPlan> rows) { return target_.forward_rows(rows); }

@@ -203,7 +203,7 @@ void test_families() {
         "ERNIE: the draft switches are declined by record");
     strix::profile::process_declines().clear();
 
-    // Gemma4 / Nemotron: only the rot-lut pack is unbound here.
+    // The unbound route refuses a pack. A route that ran pack admission already owns the decision.
     namespace gm = strix::gemma4::engine::multipliers;
     std::ostringstream g4log;
     gm::require_unbound_levers(Name::fast, g4log, lookup(none));
@@ -214,6 +214,10 @@ void test_families() {
     const auto refusal = refusal_of([&] { gm::require_unbound_levers(Name::turbo, g4log, lookup(pack)); });
     check(contains(refusal, "STRIX_ROT_LUT_PACK=/packs/x.pack refused") && contains(refusal, "nemotron-3.5-bolt-e4b"),
         "Gemma4: a rot-lut pack is refused by name");
+    gm::require_unbound_levers(Name::turbo,g4log,lookup(pack),true);
+    gm::require_unbound_levers(Name::fast,g4log,lookup(Env{{"STRIX_ROT_LUT_PACK","auto"}}),true);
+    check(g4log.str().empty() && strix::profile::process_declines().snapshot().empty(),
+          "Gemma4: neither refuse a bound pack nor contradict discovery");
 }
 
 }  // namespace

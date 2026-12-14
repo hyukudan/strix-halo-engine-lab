@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
             g4::Adapter adapter(tok);
             const auto prompt = adapter.prepare(g4::chat_input(strix::serve::parse_json(R"([{"role":"user","content":"Hi"}])")));
             const auto job = prompt.job(64);
-            check(job.prompt == prompt.ids && job.stop_tokens == std::vector<std::uint32_t>{1, 106} && job.max_tokens == 64,
+            check(job.prompt == prompt.ids && job.stop_tokens == std::vector<std::uint32_t>{1, 106, tok->find("<|tool_response>")} && job.max_tokens == 64,
                 "shared job preserves IDs and model stop tokens");
             check(!prompt.starts_in_reasoning && prompt.rendered.starts_with("<bos>"), "adapter prompt state");
         } else { parser_tests(); chat_tests(); }
