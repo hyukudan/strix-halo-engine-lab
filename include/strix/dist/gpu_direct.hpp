@@ -107,11 +107,17 @@ class DeviceExchange {
 public:
     virtual ~DeviceExchange() = default;
     [[nodiscard]] virtual DeviceReplay* replay(hipStream_t) { return nullptr; }
-    void signal_cancel(const char* reason) noexcept {
-        if (auto* impl = dynamic_cast<DeviceCancellation*>(this)) impl->signal_cancel(reason);
+    // False: this engine does not implement DeviceCancellation. Nothing was signalled or joined, so its worker may
+    // still be running: the caller must not report the exchange as retired.
+    bool signal_cancel(const char* reason) noexcept {
+        auto* impl = dynamic_cast<DeviceCancellation*>(this);
+        if (impl != nullptr) impl->signal_cancel(reason);
+        return impl != nullptr;
     }
-    void retire_cancelled() noexcept {
-        if (auto* impl = dynamic_cast<DeviceCancellation*>(this)) impl->retire_cancelled();
+    bool retire_cancelled() noexcept {
+        auto* impl = dynamic_cast<DeviceCancellation*>(this);
+        if (impl != nullptr) impl->retire_cancelled();
+        return impl != nullptr;
     }
     [[nodiscard]] virtual std::size_t capacity() const noexcept = 0;
     virtual void start(hipStream_t stream, const void* local, std::size_t bytes, const ExchangeIdentity& identity) = 0;

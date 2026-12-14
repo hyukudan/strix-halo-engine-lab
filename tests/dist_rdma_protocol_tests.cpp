@@ -19,12 +19,15 @@
 #include "strix/dist/transport.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -299,6 +302,69 @@ void test_direct_calls() {
 
 } // namespace
 
+// The two-phase cancellation of the GPU-direct exchange (RdmaGpuDirect: signal_cancel / retire_cancelled), on the
+// pieces it is built from. A progress word poisoned by a cancellation from another thread stays poisoned whatever
+// the progress thread publishes around it, and the progress thread is joined once, by whoever asks first, with every
+// caller returning only after it ended.
+void test_gpu_cancellation() {
+    std::uint64_t word = 0;
+    rp::raise_flag(word, 7U);
+    rp::raise_flag(word, 5U);
+    expect(word == 7U, "a progress word only rises");
+    rp::raise_flag(word, rp::kGpuFlagPoison);
+    rp::raise_flag(word, 9U);
+    expect(word == rp::kGpuFlagPoison, "a poisoned word stays poisoned under a later publication");
+    for (unsigned round = 0; round < 200U; ++round) {  // the same against a publisher that is running
+        alignas(8) std::uint64_t shared = 0;
+        std::atomic<bool> go{false};
+        std::thread publisher([&] {
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (std::uint64_t s = 1; s <= 2000U; ++s) rp::raise_flag(shared, s);
+        });
+        go.store(true, std::memory_order_release);
+        rp::raise_flag(shared, rp::kGpuFlagPoison);  // signal_cancel on another thread
+        const bool poisoned_at_once = std::atomic_ref<std::uint64_t>(shared).load() == rp::kGpuFlagPoison;
+        publisher.join();
+        if (!poisoned_at_once || shared != rp::kGpuFlagPoison) {
+            expect(false, "a cancellation raced by the publisher left the word at " + std::to_string(shared));
+            break;
+        }
+    }
+
+    {   // retirement: the worker leaves only when woken, and is joined when join() returns
+        rp::JoinOnce worker;
+        std::atomic<bool> stop{false}, ended{false};
+        std::atomic<unsigned> wakes{0};
+        const auto wake = [&] {
+            ++wakes;
+            stop.store(true, std::memory_order_release);
+        };
+        expect(!worker.join(wake) && wakes.load() == 0U, "nothing to join before the worker started");
+        worker.start([&] {
+            while (!stop.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));  // work still in hand when it is asked to stop
+            ended.store(true, std::memory_order_release);
+        });
+        // retire_cancelled() and the destructor at the same time: one of them joins, both return after the end.
+        std::atomic<unsigned> joined{0}, returned_early{0};
+        const auto retire = [&] {
+            if (worker.join(wake)) ++joined;
+            if (!ended.load(std::memory_order_acquire)) ++returned_early;
+        };
+        std::thread first(retire), second(retire);
+        first.join();
+        second.join();
+        expect(joined.load() == 1U && wakes.load() == 1U, "the worker is woken and joined exactly once");
+        expect(returned_early.load() == 0U, "every retirement returns only after the worker ended");
+        expect(!worker.join(wake) && wakes.load() == 1U, "a later retirement (the destructor's) is a no-op");
+    }
+    {   // an owner that never started its worker (a declined setup) retires without one
+        rp::JoinOnce idle;
+        bool woke = false;
+        expect(!idle.join([&] { woke = true; }) && !woke, "no worker: nothing woken, nothing joined");
+    }
+}
+
 int main() try {
     test_gid();
     test_host_immediate();
@@ -308,6 +374,7 @@ int main() try {
     test_gpu_header_and_setup();
     test_channel_grant();
     test_direct_calls();
+    test_gpu_cancellation();
     if (failures != 0) {
         std::cerr << failures << " RDMA protocol check(s) failed\n";
         return 1;

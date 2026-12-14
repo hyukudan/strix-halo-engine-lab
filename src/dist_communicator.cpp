@@ -2967,7 +2967,9 @@ void Communicator::retire_cancelled() noexcept {
     // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
     // wakes with the cancellation; a later post() refuses. The communicator releases it.
     if (progress_) progress_->worker.retire_cancelled();
-    if (direct_) direct_->retire_cancelled();
+    // An engine without DeviceCancellation joined nothing: its worker may still submit device work, so this
+    // communicator does not report the retirement.
+    const bool direct_retired = !direct_ || direct_->retire_cancelled();
     // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
     // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {
@@ -2975,7 +2977,7 @@ void Communicator::retire_cancelled() noexcept {
         if (pipeline_->crc_receive) pipeline_->crc_receive->retire_cancelled();
     }
     started_ = pipeline_started_ = false;
-    retired_.store(true, std::memory_order_release);
+    if (direct_retired) retired_.store(true, std::memory_order_release);
 }
 
 void Communicator::cancel_pending(const std::string& reason) noexcept {

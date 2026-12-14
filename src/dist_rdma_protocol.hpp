@@ -7,13 +7,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 namespace strix::dist::rdma_protocol {
 
@@ -188,6 +192,42 @@ constexpr bool gpu_imm_expected(std::uint32_t imm, std::uint64_t sequence, std::
     const GpuImm f = gpu_imm_fields(imm);
     return f.sequence24 == static_cast<std::uint32_t>(sequence & 0xffffffU) && f.part == part;
 }
+
+// The progress words a device stream waits on (rx_flag, tx_done, the published parts) only rise, and a failure
+// raises them to the top value so every wait ends. A cancellation is signalled from another thread while the progress
+// thread may be publishing: raise_flag keeps whichever is larger, so a word that was poisoned stays poisoned.
+inline constexpr std::uint64_t kGpuFlagPoison = ~std::uint64_t{0};
+inline void raise_flag(std::uint64_t& word, std::uint64_t value) noexcept {
+    std::atomic_ref<std::uint64_t> shared(word);
+    std::uint64_t seen = shared.load(std::memory_order_acquire);
+    while (seen < value && !shared.compare_exchange_weak(seen, value, std::memory_order_release, std::memory_order_acquire)) {}
+}
+
+// A progress thread that is joined exactly once, whoever asks first: the retirement of a cancelled exchange or the
+// owner's destructor, possibly on different threads. `wake` makes the thread's body return; it runs before the join
+// under the same lock, so every caller returns only after the thread has ended.
+class JoinOnce {
+public:
+    JoinOnce() = default;
+    JoinOnce(const JoinOnce&) = delete;
+    JoinOnce& operator=(const JoinOnce&) = delete;
+    template <class Body> void start(Body&& body) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        thread_ = std::thread(std::forward<Body>(body));
+    }
+    // True: this call ended the thread. False: it had already ended, or never started.
+    template <class Wake> bool join(Wake&& wake) noexcept {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!thread_.joinable()) return false;
+        wake();
+        thread_.join();
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::thread thread_;
+};
 
 // The receiver's published part count: finish() copies part k of the stream of parts out once the count reaches
 // k. A message's last part is held back until its header has been checked, so work that waits for the last part

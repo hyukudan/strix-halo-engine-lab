@@ -202,6 +202,16 @@ std::array<Rank, 2> make_pair(const PairOptions& o) {
     }
     return ranks;
 }
+// A device exchange without DeviceCancellation: it can be neither signalled nor retired.
+class UncancellableDirect final : public DeviceExchange {
+public:
+    std::size_t capacity() const noexcept override { return std::size_t{1} << 20U; }
+    void start(hipStream_t, const void*, std::size_t, const ExchangeIdentity&) override {}
+    void finish(hipStream_t, void*) override {}
+    std::string name() const override { return "uncancellable-direct"; }
+    DeviceExchangeStats stats() const override { return {}; }
+    std::string failure() const override { return {}; }
+};
 // Runs one body per rank on two threads; returns each rank's error ("" = passed).
 std::array<std::string, 2> run(std::array<Rank, 2>& ranks, const std::function<void(unsigned, Rank&)>& body) {
     std::array<std::string, 2> errors;
@@ -1052,8 +1062,28 @@ int main() {
         auto& rank = peers[0];
         rank.comm->signal_cancel("test Direct wake");
         expect(rank.direct->cancelled && !rank.direct->retired, "Direct phase one must only signal");
+        expect(!rank.comm->cancel_retired(), "nothing is retired before phase two");
         rank.comm->retire_cancelled();
         expect(rank.direct->retired, "Direct phase two did not retire the worker");
+        expect(rank.comm->cancel_retired(), "a cancellable engine that retired lets the communicator report it");
+        FakeDirect cancellable(std::make_shared<DeviceWire>(), 0U, true, 4096U);
+        DeviceExchange& engine = cancellable;
+        expect(engine.signal_cancel("wrapper") && engine.retire_cancelled() && cancellable.retired,
+               "the wrappers report an engine that implements cancellation");
+    }
+    {   // An engine without DeviceCancellation joined no worker: the communicator must not claim the retirement.
+        UncancellableDirect bare;
+        DeviceExchange& engine = bare;
+        expect(!engine.signal_cancel("wrapper") && !engine.retire_cancelled(),
+               "the wrappers report an engine without cancellation");
+        setenv("STRIX_DIST_ROUTE", "gpu", 1);  // no calibration exchange in the constructor
+        auto p = memory_pair();
+        const Group group{0U, 2U, 1U, 0x7465737400000001ULL};
+        Communicator comm(group, std::make_unique<Counting>(std::move(p.first), -1L, true), std::make_unique<UncancellableDirect>(),
+                          std::size_t{1} << 20U);
+        unsetenv("STRIX_DIST_ROUTE");
+        comm.cancel_pending("test uncancellable engine");
+        expect(!comm.cancel_retired(), "an engine without cancellation is not reported as retired");
     }
     // HIP's pinned allocations must support the alignas(64) staged readiness control lines. A CPU stub
     // based on calloc's max_align_t guarantee is insufficient even when most ordinary tests happen to pass.

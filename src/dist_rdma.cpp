@@ -1468,7 +1468,10 @@ private:
 // CRC. Failure: an error status or a deadline (no progress within the timeout) poisons the exchange: rx_flag and
 // tx_done jump to ~0 so every stream wait ends, the host transport is aborted so the peer's waits end, and failure()
 // names the cause; start() and finish() throw from then on.
-class RdmaGpuDirect final : public DeviceExchange {
+// Cancellation (DeviceCancellation): signal_cancel poisons the exchange the same way from any thread and frees
+// nothing; retire_cancelled joins the progress thread. The arenas, the registrations and the queue pair stay until
+// the destructor, so a caller still inside start() or finish() reads live storage.
+class RdmaGpuDirect final : public DeviceExchange, public DeviceCancellation {
 public:
     using Header = rp::GpuHeader;
     static constexpr std::uint32_t kInfoMagic = 0x44475244U;               // "DRGD"
@@ -1496,20 +1499,37 @@ public:
             release();
             throw;
         }
-        thread_ = std::thread([this] { run(); });
+        try {
+            thread_.start([this] { run(); });
+        } catch (...) {
+            release();
+            throw;
+        }
     }
     ~RdmaGpuDirect() override {
         if (tx_direct_count_ != 0 || tx_copy_count_ != 0)
             std::fprintf(stderr, "rdma gpu-direct: sends from the caller's buffer %llu, through the TX slot %llu (%zu registered regions)\n",
                          static_cast<unsigned long long>(tx_direct_count_), static_cast<unsigned long long>(tx_copy_count_),
                          tx_regions_.size());
-        {
-            std::lock_guard lock(mutex_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
+        stop_and_join();  // a no-op after retire_cancelled()
         release();
+    }
+
+    // Phase 1, any thread: no new exchange starts (start() and finish() throw), every stream wait and wait_retired()
+    // ends, the host transport is aborted so the peer's waits end, and the progress thread leaves its loop. Nothing
+    // is freed.
+    void signal_cancel(const char* reason) noexcept override {
+        try {
+            fail(std::string("cancelled: ") + (reason != nullptr && *reason != '\0' ? reason : "no reason given"));
+        } catch (...) {
+            fail_flags();  // no memory for the text: the waits still end
+        }
+    }
+    // Phase 2: the progress thread has ended when this returns, so it posts nothing more and queries no caller event.
+    // Storage stays until the destructor. Nothing to retire unless the exchange was cancelled or has failed.
+    void retire_cancelled() noexcept override {
+        if (!failed_.load(std::memory_order_acquire)) return;
+        stop_and_join();
     }
 
     [[nodiscard]] std::size_t capacity() const noexcept override { return setup_.slot_bytes; }
@@ -1868,17 +1888,34 @@ private:
             std::lock_guard lock(failure_mutex_);
             if (failure_.empty()) { failure_ = why; first = true; }
         }
-        failed_.store(true, std::memory_order_release);
-        if (flags_host_ != nullptr) {
-            __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            __atomic_store_n(&flags_host_[kTxDone], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            __atomic_store_n(&flags_host_[kRxParts], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-        }
+        fail_flags();
         if (first) {
             std::fprintf(stderr, "rdma gpu-direct: %s\n", why.c_str());
             try { host_.abort("rdma gpu-direct: " + why); } catch (...) {}
         }
         cv_.notify_all();
+    }
+
+    // Poisons the exchange without a cause text: failed_, then the stream-visible words at their top value. The
+    // progress thread publishes with raise_flag as well, so a word poisoned here is never lowered again.
+    void fail_flags() noexcept {
+        failed_.store(true, std::memory_order_release);
+        if (flags_host_ != nullptr) {
+            rp::raise_flag(flags_host_[kRxFlag], rp::kGpuFlagPoison);
+            rp::raise_flag(flags_host_[kTxDone], rp::kGpuFlagPoison);
+            rp::raise_flag(flags_host_[kRxParts], rp::kGpuFlagPoison);
+        }
+        cv_.notify_all();
+    }
+    // Ends the progress thread and joins it, once (rp::JoinOnce): the destructor and retire_cancelled() share it.
+    void stop_and_join() noexcept {
+        (void)thread_.join([this] {
+            {
+                const std::lock_guard lock(mutex_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+        });
     }
 
     // The progress thread: one exchange at a time in sequence order, with receive and send completions, consumer
@@ -1890,6 +1927,8 @@ private:
         std::chrono::steady_clock::time_point popped{}, submitted{};
         try {
             for (;;) {
+                // Cancelled or failed from another thread (signal_cancel): post and query nothing more.
+                if (failed_.load(std::memory_order_acquire)) break;
                 bool did = false;
                 ibv_wc wcs[16];
                 // Arrivals: the peer's payload writes, in order (RC); each consumed one receive.
@@ -1921,7 +1960,7 @@ private:
                     if (wcs[i].status != IBV_WC_SUCCESS) throw std::runtime_error(std::string("send completion: ") + ibv_wc_status_str(wcs[i].status));
                     if (wcs[i].wr_id > tx_done_) {
                         tx_done_ = wcs[i].wr_id;
-                        __atomic_store_n(&flags_host_[kTxDone], tx_done_, __ATOMIC_RELEASE);
+                        rp::raise_flag(flags_host_[kTxDone], tx_done_);
                     }
                     did = true;
                 }
@@ -1977,7 +2016,7 @@ private:
                                                      ", layer " + std::to_string(cur.header.layer) + ")");
                         if (!parts_.checked()) throw std::runtime_error("internal: a header check without an arrived message");
                         publish_parts();  // header checked: its last part may be published
-                        __atomic_store_n(&flags_host_[kRxFlag], s, __ATOMIC_RELEASE);
+                        rp::raise_flag(flags_host_[kRxFlag], s);
                         const auto now = std::chrono::steady_clock::now();
                         {
                             std::lock_guard lock(stats_mutex_);
@@ -2077,12 +2116,12 @@ private:
         const std::uint64_t cap = parts_.published();
         if (cap > parts_published_) {
             parts_published_ = cap;
-            __atomic_store_n(&flags_host_[kRxParts], cap, __ATOMIC_RELEASE);
+            rp::raise_flag(flags_host_[kRxParts], cap);
         }
     }
     std::atomic<std::uint64_t> published_{0};
     std::atomic<std::uint64_t> retired_{0};  // the last exchange whose copy-out completed (its ring entry is free)
-    std::thread thread_;
+    rp::JoinOnce thread_;  // the progress thread: joined by retire_cancelled() or the destructor, whichever is first
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;

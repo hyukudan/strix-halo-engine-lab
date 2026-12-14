@@ -97,6 +97,8 @@ public:
     // the progress worker and retires its storage, and only runs after that thread was joined.
     void signal_cancel(const std::string& reason) noexcept;
     void retire_cancelled() noexcept;
+    // True once retire_cancelled() joined every worker. It stays false over a device exchange that has no
+    // cancellation (DeviceExchange::retire_cancelled): that engine's worker was not joined.
     [[nodiscard]] bool cancel_retired() const noexcept { return retired_.load(std::memory_order_acquire); }
     // STRIX_DIST_ASYNC_START=1 or enable_async_start(): full-host chunked path only. Publish remote at start;
     // destination_last_use must already be recorded after its last reader. Records

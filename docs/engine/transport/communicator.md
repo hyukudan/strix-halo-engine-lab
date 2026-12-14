@@ -147,6 +147,9 @@ way as the other backends.
     ranks use the same depth, slot size and part size: if either rank cannot set it up (no dma-buf export or
     registration), both decline, and with `STRIX_RDMA_GPU_DIRECT` unset the pair keeps the host path with a
     receipt line. `STRIX_RDMA_INJECT=gpu-decline` makes one rank's setup fail (test fault).
+  - Cancellation has two phases, as for the USB4 exchange: `signal_cancel` poisons the exchange from any thread and
+    frees nothing; `retire_cancelled` joins the progress thread. The arenas, registrations and queue pair stay until
+    the exchange is destroyed. `Communicator::cancel_retired()` is true only when the device exchange retired.
 
   Measured 2026-12-13, 25G pair (`strix-dist-gpu-probe`, `STRIX_PROBE_PATH=rdma-gpu`, pair-maximum p50, 3 rounds,
   every exchange verified word by word): 64 B 20.7 us, 20 KB 33.5, 87 KiB 61.2, 160 KB 93.0, 1 MB 389.6, 21 MB
