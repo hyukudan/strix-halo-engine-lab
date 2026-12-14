@@ -141,6 +141,10 @@ staging buffers):
 | `--ram-inclusive-gib G\|auto\|0` | Pinned blocks that device experts keep as clean copies after a promotion; evicting such an expert is a drop, not a device-to-host copy. Only RAM left after the pinned homes is used (`auto`: up to 16 GiB) | `0` (exclusive, as before) until measured |
 | `--disk-prefetch` | Predictions may also read file-tier experts (a synchronous read on the library's service thread) | off: demand reads only |
 | `--disk-staging N` | Pinned staging buffers of the file reads | 8 |
+| `STRIX_DS41_TIER_DISK_QUEUE_ADAPT=1` | Calibrate demand depth between one and the allocated AUTO queue. Requires AUTO. The tier3 record reports disk_depth_adapt (0 off, 1 active, 2 declined for prefetch or a single reader) and active depth. | off |
+| `STRIX_DS41_TIER_BANK_KEEP=1` | Keep bank-served FILE misses in pinned RAM at the head of the recency list. Value 2 inserts at the midpoint on supporting builds. | 0 |
+| `STRIX_DS41_TIER_CLEAN_EVICT=1` | Drop file-backed victims when no pinned block is free, avoiding a write-back. | off |
+| `STRIX_DS41_TIER_REVERT_UNUSED=1` | Return unused predictions to their source at the boundary. Already issued reads still drain. | off |
 | `--disk-queue auto\|N` | File reads in flight at once (at most `--disk-staging`). `auto` = tierstream's clamp(3 x read locations, 4, 8): one drive 4, two 6, three or more 8. Measured at 24+32 on one drive: 4 in flight +20 % plain / +26 % DSpark vs one at a time, 16 = 4 (one drive saturates), same bytes | auto; `STRIX_DS41_DISK_QUEUE=auto\|N`; `--disk-queue 1` / `--baseline` = one at a time |
 
 Which experts go where: the seed priority (the saved residency, then the

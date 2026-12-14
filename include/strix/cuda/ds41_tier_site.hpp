@@ -77,6 +77,8 @@ struct TierSiteOptions {
     // keys by seed priority (then key order) take the pinned tier and the rest stay in the model file (read on demand,
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
+    bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
+    std::uint32_t bank_keep = 0;
     bool disk_prefetch = false;            // predictions may read file-tier experts too (off: demand reads only)
     std::uint32_t disk_staging = 8;        // pinned staging buffers of the file reads
     std::uint32_t disk_queue = 0;          // file reads in flight at once (0 = the library default, 1 = one at a time,

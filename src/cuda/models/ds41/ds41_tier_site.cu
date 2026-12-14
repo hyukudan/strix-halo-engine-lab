@@ -228,6 +228,31 @@ struct TierSite::Impl {
             so.dg_disk_tier = 1U;
             so.dg_disk_prefetch = o.disk_prefetch ? 1U : 0U;
             so.dg_disk_staging = o.disk_staging;
+#if defined(SS_DG_DISK_QUEUE_ADAPT) && defined(SS_DG_DISK_QUEUE_AUTO)
+            if (o.disk_queue_adapt && o.disk_queue != kDiskQueueAuto)
+                throw std::invalid_argument("adaptive FILE depth requires --disk-queue auto");
+            so.dg_disk_queue_adapt = o.disk_queue_adapt;
+#else
+            if (o.disk_queue_adapt) throw std::invalid_argument("tierstream lacks adaptive FILE depth");
+#endif
+#ifdef SS_DG_BANK_KEEP
+#ifndef SS_DG_BANK_KEEP_MID
+            if (o.bank_keep > 1) throw std::invalid_argument("tierstream lacks midpoint bank retention");
+#endif
+            so.dg_bank_keep = o.bank_keep;
+#else
+            if (o.bank_keep) throw std::invalid_argument("tierstream lacks bank retention");
+#endif
+#ifdef SS_DG_CLEAN_EVICT
+            so.dg_clean_evict = o.clean_evict;
+#else
+            if (o.clean_evict) throw std::invalid_argument("tierstream lacks clean eviction");
+#endif
+#ifdef SS_DG_PF_REVERT
+            so.dg_pf_revert_unused = o.revert_unused;
+#else
+            if (o.revert_unused) throw std::invalid_argument("tierstream lacks unused prefetch reversion");
+#endif
 #ifdef SS_DG_DISK_QUEUE
 #ifdef SS_DG_DISK_QUEUE_AUTO
             so.dg_disk_queue = o.disk_queue == kDiskQueueAuto ? SS_DG_DISK_QUEUE_AUTO : o.disk_queue;
@@ -567,6 +592,20 @@ std::string TierSite::tier3_json() const {
       << ",\"disk_drops\":" << s.disk_drops << ",\"disk_discards\":" << s.disk_discards << ",\"inclusive_kept\":" << s.inclusive_kept
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
       << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
+    j << ",\"bank_keep\":" << (m.three_tier ? m.o.bank_keep : 0U);
+#ifdef SS_DG_DISK_QUEUE_ADAPT
+    j << ",\"disk_depth_adapt\":" << s.disk_depth_adapt << ",\"disk_depth_active\":" << s.disk_depth_active
+      << ",\"disk_depth_changes\":" << s.disk_depth_changes;
+#endif
+#ifdef SS_DG_BANK_KEEP
+    j << ",\"bank_kept\":" << s.bank_kept;
+#endif
+#ifdef SS_DG_CLEAN_EVICT
+    j << ",\"clean_drops\":" << s.clean_drops;
+#endif
+#ifdef SS_DG_PF_REVERT
+    j << ",\"pf_reverted\":" << s.pf_reverted;
+#endif
     return j.str();
 #else
     return {};

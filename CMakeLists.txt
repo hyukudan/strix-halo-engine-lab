@@ -10078,7 +10078,9 @@ if(STRIX_ENABLE_CUDA_DS41)
             add_test(NAME strix-cuda-ds41-config-tests
                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tests/cuda_ds41_config_test.py
                     $<TARGET_FILE:strix-cuda-ds41-replica>)
-            set_tests_properties(strix-cuda-ds41-config-tests PROPERTIES LABELS "cpu;config" TIMEOUT 60)
+            # The inspection matrix launches the executable for each switch and
+            # each launch resolves the device declaration on this host.
+            set_tests_properties(strix-cuda-ds41-config-tests PROPERTIES LABELS "config" TIMEOUT 300)
         endif()
 
     endif()
