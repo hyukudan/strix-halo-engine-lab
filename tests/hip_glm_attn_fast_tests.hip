@@ -325,6 +325,52 @@ void test_kda(const std::string& cases, std::mt19937& g) {
         fr(flag);
         fr(oflag);
     }
+    // (a2) gapped distinct slots (G09c): kda_step_slots on R = 2..8 rows whose state lives at slots 2r+1 (descending row
+    //      order, so neither consecutive nor sorted) of 2R+2; even slots are NaN-poisoned and must stay untouched. Every
+    //      step, outputs and final S / conv are bitwise those of one batch-1 kda_step per row on its own copy.
+    for (unsigned R = 2; R <= 8; ++R) {
+        const unsigned NS = 2 * R + 2;
+        std::vector<float> S0(static_cast<std::size_t>(NS) * SZ, std::nanf("")), c0(static_cast<std::size_t>(NS) * CZ, std::nanf(""));
+        std::vector<std::uint32_t> slots(R);
+        for (unsigned r = 0; r < R; ++r) {
+            slots[r] = 2 * (R - 1 - r) + 1;
+            const auto s0 = rnd(SZ, g, 0.05F), cc = rnd(CZ, g, 0.5F);
+            std::copy(s0.begin(), s0.end(), S0.begin() + static_cast<std::size_t>(slots[r]) * SZ);
+            std::copy(cc.begin(), cc.end(), c0.begin() + static_cast<std::size_t>(slots[r]) * CZ);
+        }
+        float *gS = up(S0), *gconv = up(c0), *pS = up(S0), *pconv = up(c0);
+        std::uint32_t* dslots = up(slots);
+        float *gY = zalloc<float>(static_cast<std::size_t>(R) * C), *pY = zalloc<float>(static_cast<std::size_t>(R) * C);
+        unsigned *gflag = new_flag(), *pflag = new_flag();
+        bool same = true, launched = true;
+        for (unsigned t = 0; t < 64; ++t) {
+            std::vector<float> iq, ifv, ig, ib;
+            kda_inputs(kc, t, R, g, iq, ifv, ig, ib);
+            float *dq = up(iq), *df = up(ifv), *dg = up(ig), *db = up(ib);
+            launched &= F::kda_step_slots(kd, dq, df, dg, db, gS, gconv, gY, gflag, R, dslots, nullptr);
+            for (unsigned r = 0; r < R; ++r)
+                F::kda_step(kd, dq + static_cast<std::size_t>(r) * 3 * C, df + static_cast<std::size_t>(r) * C, dg + static_cast<std::size_t>(r) * C,
+                            db + r * Hh, pS + static_cast<std::size_t>(slots[r]) * SZ, pconv + static_cast<std::size_t>(slots[r]) * CZ,
+                            pY + static_cast<std::size_t>(r) * C, pflag, 1, nullptr);
+            same &= same_n(down(gY, static_cast<std::size_t>(R) * C).data(), down(pY, static_cast<std::size_t>(R) * C).data(),
+                           static_cast<std::size_t>(R) * C);
+            for (float* p : {dq, df, dg, db}) fr(p);
+        }
+        // Whole buffers: live slots equal the per-row path, poisoned even slots keep their NaN bytes in both.
+        same &= same_n(down(gS, NS * SZ).data(), down(pS, NS * SZ).data(), NS * SZ) &&
+                same_n(down(gconv, NS * CZ).data(), down(pconv, NS * CZ).data(), NS * CZ);
+        const auto Sg = down(gS, NS * SZ);
+        bool pad = true;
+        for (unsigned sl = 0; sl < NS; sl += 2) pad &= same_n(Sg.data() + static_cast<std::size_t>(sl) * SZ, S0.data() + static_cast<std::size_t>(sl) * SZ, SZ);
+        // A forced STRIX_GLM_KDA_LANES form without a gathered launch declines (nothing launched): nothing to compare.
+        check(!launched || (same && pad && read_flag(gflag) == read_flag(pflag)),
+              "G09c gathered KDA (gapped slots 2r+1, descending) == per-row kda_step, R=" + std::to_string(R) +
+                  ", 64 steps: outputs every step, S, conv bitwise; even slots untouched");
+        for (float* p : {gS, gconv, pS, pconv, gY, pY}) fr(p);
+        fr(dslots);
+        fr(gflag);
+        fr(pflag);
+    }
     // (b) sequential positions of one slot (speculative verify): npos = 1..8 from a non-zero state, with snapshots.
     //     Then rollback: restore the snapshot after position a (S + conv), re-advance one position with the rows kernel
     //     and compare with a host run that never speculated past a.

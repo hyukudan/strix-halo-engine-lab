@@ -2,7 +2,8 @@
 // 40/40 bitwise vs the Tier A host emulation and the P1 kernels). Same op sequence per row as DefaultAttn (engine.hip):
 // Tier B linears through the engine's LinearRunner, Tier A through glm::fast; rows go in chunks of <= 8 sharing every
 // weight read. KDA: one launch when the chunk's slots are consecutive and distinct, kda_steps_seq for consecutive
-// positions of one slot, otherwise one launch per row in row order (the default's sequential semantics). DSA row
+// positions of one slot, a gathered launch for distinct gapped slots when STRIX_GLM_KDA_GATHER admits the chunk
+// (opt-in, glm_kda_gather.hpp), otherwise one launch per row in row order (the default's sequential semantics). DSA row
 // descriptors are built on the device from CallCtx::slot_d / pos_d (no host copies). STRIX_GLM_ATTN=ref keeps DefaultAttn.
 #include "glm/engine/glm_fast_attn.hpp"
 #include "glm/engine/glm_r1b.hpp"
@@ -12,6 +13,7 @@
 #include "strix/levers.hpp"
 
 #include "glm/attn/glm_attn_fast.hpp"
+#include "glm/attn/glm_kda_gather.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_* and STRIX_HIP_LAUNCH: core/resident_q8_rows.hpp expands them
 #include "strix/hip/legacy_launch.hpp"
 #include "core/resident_q8_rows.hpp"
@@ -218,6 +220,15 @@ private:
         return key;
     }
 
+    [[nodiscard]] static bool gather_rows(std::span<const Row> rows) {
+        const unsigned min_rows = F::kda_gather_min_rows();
+        if (min_rows == 0U) return false;
+        std::array<std::uint32_t, F::kMaxRows> slots{};
+        if (rows.size() > slots.size()) return false;
+        for (std::size_t r = 0; r < rows.size(); ++r) slots[r] = rows[r].slot;
+        return F::kda_gather_admits(std::span<const std::uint32_t>(slots.data(), rows.size()), min_rows, F::kMaxRows);
+    }
+
     void kda_run(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) {
         if (w.heads != Hk_) throw std::invalid_argument("fast attention: KDA heads");
         const std::size_t SZ = static_cast<std::size_t>(Hk_) * kKdaDim * kKdaDim, CZ = static_cast<std::size_t>(3) * C_ * 3;
@@ -249,6 +260,9 @@ private:
                 } else if (one_slot_seq) {
                     F::kda_steps_seq(kd, qkv_, f_, g_, bb_, st.S + rows[0].slot * SZ, st.conv + rows[0].slot * CZ, ky_, nullptr, nullptr,
                                      c.flag, n, c.stream);
+                } else if (c.slot_d != nullptr && gather_rows(rows) &&
+                           F::kda_step_slots(kd, qkv_, f_, g_, bb_, st.S, st.conv, ky_, c.flag, n, c.slot_d + r0, c.stream)) {
+                    // gapped distinct slots: one gathered launch (STRIX_GLM_KDA_GATHER, glm_kda_gather.hpp)
                 } else {
                     for (unsigned r = 0; r < n; ++r)
                         F::kda_step(kd, qkv_ + static_cast<std::size_t>(r) * 3 * C_, f_ + static_cast<std::size_t>(r) * C_,
