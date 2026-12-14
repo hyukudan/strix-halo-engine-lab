@@ -714,7 +714,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_DECODE_ATTN` | text | site | profile | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_DECODE_EXPORT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_DFLASH` | text | site | profile | `docs/engine/speculative/dflash-gemma4.md` |
-| `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/measured-gains.es.md` |
+| `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/engine/gemma4-continuation.md` |
 | `STRIX_G4_DRAFT` | text | site | profile | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_DRAFT_KIND` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_DRAFT_MULTI` | flag | on | unclassified | `docs/engine/gemma4-parity-bindings.md` |
@@ -840,7 +840,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_SERVE_PREFILL_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_SERVE_PREFIX` | flag | on | unclassified | `docs/engine/gemma4-continuation.md` |
 | `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
-| `STRIX_G4_SERVE_SLOTS` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
+| `STRIX_G4_SERVE_SLOTS` | number | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_SERVE_STRICT_FIELDS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SHARED_WEIGHTS` | text | site | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
 | `STRIX_G4_STAGED_INPUT` | text | site | unclassified | `docs/measured-gains.es.md` |
@@ -1853,8 +1853,8 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_QSA_INDEX_SHAPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_QSA_MASK` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_QSA_TRACE` | flag | off | diagnostic | `docs/engine/prefill/hc-output-wmma-qualification.md` |
-| `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/models/qwen3.8/allon.md` |
-| `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
+| `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_QPF2K_ROUTER_OVERLAP` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_QPF2K_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SCORE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
