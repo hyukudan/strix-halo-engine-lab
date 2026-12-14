@@ -117,6 +117,12 @@ constexpr bool a4_layer(std::uint32_t layer) {
     return layer != ~0U && kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
            kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
 }
+constexpr unsigned kA4LayerCount = [] {
+    unsigned n = 0U;
+    for (std::uint32_t l = kFirstMoe; l < kLayers; ++l)
+        if (a4_layer(l)) ++n;
+    return n;
+}();
 struct A4Swiglu {  // glm_pf_exact_moe.hip I4Binding::activation: silu(min(g, 10)) * clamp(u, +-10)
     __device__ __forceinline__ float operator()(float g, float u) const {
         const float gg = g > kClamp ? kClamp : g, uu = u > kClamp ? kClamp : (u < -kClamp ? -kClamp : u);
@@ -782,7 +788,15 @@ private:
                "w4a4 layer steps");
             it = a4_layers_.emplace(&w, l).first;
         }
-        if (a4_pass_.base == nullptr) ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+        if (a4_pass_.base == nullptr) {
+            ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+            std::size_t free_b = 0, total_b = 0;
+            if (kA4LayerCount != 0U && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                const std::uint64_t reserve = er::cache_reserve_default(total_b);
+                const unsigned slots = er::cache_slots(er::kCacheAuto, kA4LayerCount, a4_pass_.codes_bytes(), free_b, reserve);
+                if (slots != 0U) (void)a4_pass_.reserve_slots(slots);  // fail closed: keeps single-layer scratch
+            }
+        }
         ok(a4_pass_.run(it->second, ids, R, strix::moe_core::routed_iu4a4::F32Rows{x, kHidden}, A4Swiglu{}, c.flag, 1U, c.stream),
            "w4a4 routed pass");
         D::moe_combine(wts, a4_pass_.eo(), sh_, y, R, c.stream);

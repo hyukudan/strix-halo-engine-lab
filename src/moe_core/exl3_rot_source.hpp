@@ -154,16 +154,29 @@ __device__ __forceinline__ void pass1_runs(const Matrix& m, unsigned out, unsign
     }(std::make_integer_sequence<int, 16>{});
 }
 
-// One workgroup: expert blockIdx.y, output block ob and input block b from blockIdx.x. kind: 0 gate, 1 up (rows of the
-// paired image, rot columns paired_index), 2 down (rot column = row). Build = true: search the block's step under `rule`
-// and store it; false: encode the codes at the stored step. n_total = outputs of the rotated image (2 inter or hidden).
-template <bool Build>
-__global__ __launch_bounds__(256) void exl3_rot_kernel(const Matrix* __restrict__ mats, unsigned in, unsigned out, unsigned kind,
-                                                       unsigned n_total, std::uint8_t* __restrict__ codes, std::size_t code_stride,
-                                                       float* __restrict__ steps, std::size_t step_stride, rot::WeightRule rule) {
+// One workgroup: expert blockIdx.y (or touched_list[blockIdx.y] when Touched == true), output block ob and input block b
+// from blockIdx.x. kind: 0 gate, 1 up (rows of the paired image, rot columns paired_index), 2 down (rot column = row).
+// Build = true: search the block's step under `rule` and store it; false: encode the codes at the stored step.
+// n_total = outputs of the rotated image (2 inter or hidden).
+template <bool Build, bool Touched = false>
+__global__ __launch_bounds__(256) void exl3_rot_kernel(const Matrix* __restrict__ mats, unsigned experts, unsigned in, unsigned out,
+                                                       unsigned kind, unsigned n_total, std::uint8_t* __restrict__ codes,
+                                                       std::size_t code_stride, float* __restrict__ steps, std::size_t step_stride,
+                                                       rot::WeightRule rule,
+                                                       [[maybe_unused]] const unsigned* __restrict__ touched_list = nullptr,
+                                                       [[maybe_unused]] const unsigned* __restrict__ touched_count = nullptr) {
 #pragma clang fp contract(off)
+    unsigned e = blockIdx.y;
+    if constexpr (Touched) {
+        static_assert(!Build, "touched encode is stream mode only");
+        if (blockIdx.y >= *touched_count) return;
+        e = touched_list[blockIdx.y];
+        if (e >= experts) return;
+    } else {
+        (void)experts;
+    }
     __shared__ float tile[kRows * 128U];  // [output row][input], column index xor (row & 31): conflict-free for both passes
-    const unsigned e = blockIdx.y, blocks_in = in / 128U;
+    const unsigned blocks_in = in / 128U;
     const unsigned ob = blockIdx.x / blocks_in, b = blockIdx.x % blocks_in;
     const Matrix m = mats[e];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
@@ -263,21 +276,27 @@ __global__ __launch_bounds__(256) void exl3_rot_kernel(const Matrix* __restrict_
     }
 }
 
-template <bool Build>
+template <bool Build, bool Touched = false>
 inline hipError_t launch_matrix(const Matrix* mats, unsigned experts, unsigned in, unsigned out, unsigned kind, unsigned n_total,
-                                std::uint8_t* codes, float* steps, rot::WeightRule rule, hipStream_t s) {
-    if (!mats || experts == 0U || experts > 65535U || !steps || (!Build && !codes) || in % 128U != 0U || out % 128U != 0U ||
-        !rot::dense_shape(in, n_total) || reinterpret_cast<std::uintptr_t>(codes) % 4U != 0U)
+                                std::uint8_t* codes, float* steps, rot::WeightRule rule, hipStream_t s,
+                                unsigned grid_experts = 0U, const unsigned* touched_list = nullptr,
+                                const unsigned* touched_count = nullptr) {
+    const unsigned y_blocks = Touched ? grid_experts : experts;
+    if (!mats || experts == 0U || experts > 65535U || y_blocks == 0U || y_blocks > 65535U || !steps || (!Build && !codes) ||
+        in % 128U != 0U || out % 128U != 0U || !rot::dense_shape(in, n_total) || reinterpret_cast<std::uintptr_t>(codes) % 4U != 0U ||
+        (Touched && (!touched_list || !touched_count)))
         return hipErrorInvalidValue;
     const unsigned grid = (out / 128U) * (in / 128U);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (exl3_rot_kernel<Build>), dim3(grid, experts), dim3(256), 0, s, mats, in, out, kind, n_total, codes,
-                         grouped_iu4_g64::code_bytes(in, n_total), steps, grouped_iu4_g64::rot_step_count(in, n_total), rule);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (exl3_rot_kernel<Build, Touched>), dim3(grid, y_blocks), dim3(256), 0, s, mats, experts, in, out,
+                         kind, n_total, codes, grouped_iu4_g64::code_bytes(in, n_total), steps,
+                         grouped_iu4_g64::rot_step_count(in, n_total), rule, touched_list, touched_count);
     return hipGetLastError();
 }
 
-template <bool Build>
+template <bool Build, bool Touched = false>
 inline hipError_t run_layer(const Bank& w, unsigned experts, unsigned hidden, unsigned inter, bool down, std::uint8_t* scratch,
-                            float* steps, rot::WeightRule rule, hipStream_t s) {
+                            float* steps, rot::WeightRule rule, hipStream_t s, unsigned max_touched = 0U,
+                            const unsigned* touched_list = nullptr, const unsigned* touched_count = nullptr) {
     // The 16-level rule (rot::WeightRule::mse_s16) is not bound here: this source searches amax / mse_clip only.
     if (!supported(hidden, inter) || !w.gate || !w.up || (down && !w.down) || (!Build && (!scratch || reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U)) ||
         rule == rot::WeightRule::mse_s16)
@@ -286,10 +305,17 @@ inline hipError_t run_layer(const Bank& w, unsigned experts, unsigned hidden, un
     std::uint8_t* gu = Build ? nullptr : scratch + l.gate_up_codes;
     std::uint8_t* dn = Build || !down ? nullptr : scratch + l.down_codes;
     float* down_steps = steps + std::size_t{experts} * grouped_iu4_g64::rot_step_count(hidden, 2U * inter);
-    if (const hipError_t r = launch_matrix<Build>(w.gate, experts, hidden, inter, 0U, 2U * inter, gu, steps, rule, s); r != hipSuccess) return r;
-    if (const hipError_t r = launch_matrix<Build>(w.up, experts, hidden, inter, 1U, 2U * inter, gu, steps, rule, s); r != hipSuccess) return r;
+    if (const hipError_t r = launch_matrix<Build, Touched>(w.gate, experts, hidden, inter, 0U, 2U * inter, gu, steps, rule, s,
+                                                           max_touched, touched_list, touched_count);
+        r != hipSuccess)
+        return r;
+    if (const hipError_t r = launch_matrix<Build, Touched>(w.up, experts, hidden, inter, 1U, 2U * inter, gu, steps, rule, s,
+                                                           max_touched, touched_list, touched_count);
+        r != hipSuccess)
+        return r;
     if (!down) return hipSuccess;
-    return launch_matrix<Build>(w.down, experts, inter, hidden, 2U, hidden, dn, down_steps, rule, s);
+    return launch_matrix<Build, Touched>(w.down, experts, inter, hidden, 2U, hidden, dn, down_steps, rule, s,
+                                         max_touched, touched_list, touched_count);
 }
 
 }  // namespace detail
@@ -305,6 +331,14 @@ inline hipError_t enqueue_codes(const Bank& w, unsigned experts, unsigned hidden
                                 std::uint8_t* scratch, hipStream_t s) {
     return detail::run_layer<false>(w, experts, hidden, inter, down, scratch, const_cast<float*>(steps),  // read only in this mode
                                      rot::WeightRule::amax, s);
+}
+// Sparse pass: encode only the experts listed in `touched_list[0..*touched_count - 1]` into their original offsets
+// in `scratch`, launching at most `max_touched` expert planes. Caller must not mark `scratch` as holding the full layer.
+inline hipError_t enqueue_touched_codes(const Bank& w, unsigned experts, unsigned hidden, unsigned inter, bool down, const float* steps,
+                                        std::uint8_t* scratch, unsigned max_touched, const unsigned* touched_list,
+                                        const unsigned* touched_count, hipStream_t s) {
+    return detail::run_layer<false, true>(w, experts, hidden, inter, down, scratch, const_cast<float*>(steps),
+                                          rot::WeightRule::amax, s, max_touched, touched_list, touched_count);
 }
 
 
@@ -456,19 +490,45 @@ struct Pass {
         const int slot = slots.find(layer.serial, s);
         return slot >= 0 ? slot_codes[static_cast<std::size_t>(slot)] : base + off_codes;
     }
-    // Encode the layer's codes (encode: once per layer and stream), run the routed pass over `rows` prompt rows (ids device
-    // [rows][TopK]) and publish a bad status as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
+    // Sparse scratch encode: encode only the experts touched by a CSR plan into their original scratch offsets.
+    // Clears `held` so a partial scratch image is never treated as a complete layer image on a later call.
+    hipError_t encode_touched(const Layer& layer, unsigned max_touched, const unsigned* touched_list,
+                              const unsigned* touched_count, hipStream_t s) const {
+        if (!admits(layer) || max_touched == 0U || !touched_list || !touched_count) return hipErrorInvalidValue;
+        held.clear();
+        return enqueue_touched_codes(layer.bank(), Experts, hidden, inter, true, layer.steps, base + off_codes,
+                                     max_touched, touched_list, touched_count, s);
+    }
+    // Encode the layer's codes (resident slot / full scratch reuse, or CSR-planned touched-only scratch encode on
+    // sparse misses), run the routed pass over `rows` prompt rows (ids device [rows][TopK]) and publish a bad status
+    // as `mask` in `flag`. Input / Act as routed_iu4a4::enqueue.
     template <class Input, class Act>
     hipError_t run(const Layer& layer, const std::uint32_t* ids, unsigned rows, const Input& input, const Act& act, unsigned* flag,
                    unsigned mask, hipStream_t s) const {
         if (!admits(layer) || rows == 0U || rows > capacity) return hipErrorInvalidValue;
         auto* status = reinterpret_cast<unsigned*>(base + off_status);
-        if (const hipError_t e = encode(layer, s); e != hipSuccess) return e;
-        auto* codes = codes_of(layer, s);
-        if (const hipError_t e = hipMemsetAsync(status, 0, sizeof(unsigned), s); e != hipSuccess) return e;
-        const csr::Image image = csr::stream_image(codes, layer.steps, Experts, hidden, inter, true);
         const routed_iu4a4::Buffers b{reinterpret_cast<unsigned*>(base), base + off_ws, reinterpret_cast<float*>(base + off_eo), status};
-        if (const hipError_t e = routed_iu4a4::enqueue<Experts, TopK>(ids, rows, capacity, input, act, image, b, s); e != hipSuccess) return e;
+        const bool resident_or_slot = slots.find(layer.serial, s) >= 0 || held.holds(layer.serial, s) || slots.can_claim(layer.serial);
+        const unsigned assignments = rows * TopK;
+        if (!resident_or_slot && assignments < Experts) {
+            if (const hipError_t e = hipMemsetAsync(status, 0, sizeof(unsigned), s); e != hipSuccess) return e;
+            expert_rows::Tables tables{};
+            if (const hipError_t e = routed_iu4a4::enqueue_plan<Experts, TopK>(ids, rows, capacity, b.plan, b.status, tables, s);
+                e != hipSuccess)
+                return e;
+            if (const hipError_t e = encode_touched(layer, assignments, tables.touched, tables.touched_count, s); e != hipSuccess)
+                return e;
+            const csr::Image image = csr::stream_image(base + off_codes, layer.steps, Experts, hidden, inter, true);
+            if (const hipError_t e = routed_iu4a4::enqueue_planned<Experts, TopK>(tables, rows, input, act, image, b, s); e != hipSuccess)
+                return e;
+        } else {
+            if (const hipError_t e = encode(layer, s); e != hipSuccess) return e;
+            auto* codes = codes_of(layer, s);
+            if (const hipError_t e = hipMemsetAsync(status, 0, sizeof(unsigned), s); e != hipSuccess) return e;
+            const csr::Image image = csr::stream_image(codes, layer.steps, Experts, hidden, inter, true);
+            if (const hipError_t e = routed_iu4a4::enqueue<Experts, TopK>(ids, rows, capacity, input, act, image, b, s); e != hipSuccess)
+                return e;
+        }
         if (flag) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (status_flag_kernel<0U>), dim3(1), dim3(32), 0, s, static_cast<const unsigned*>(status), flag, mask);
             return hipGetLastError();

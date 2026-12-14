@@ -64,6 +64,16 @@ struct CodesSlots {
             if (layer[i] == serial && stream[i] == s) return static_cast<int>(i);
         return -1;
     }
+    // Whether a free slot exists and `serial` does not already occupy a slot on any stream.
+    [[nodiscard]] bool can_claim(std::uint64_t serial) const noexcept {
+        if (serial == 0U) return false;
+        bool has_free = false;
+        for (const std::uint64_t l : layer) {
+            if (l == serial) return false;
+            if (l == 0U) has_free = true;
+        }
+        return has_free;
+    }
     // A free slot for layer `serial` on stream s (held from now on), or -1 when every slot is taken or the layer already
     // holds a slot (of another stream: that pass takes the scratch path).
     [[nodiscard]] int claim(std::uint64_t serial, const void* s) noexcept {

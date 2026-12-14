@@ -34,7 +34,7 @@ template <unsigned Experts, unsigned TopK>
 constexpr std::size_t table_words(unsigned rows, unsigned min_rows_per_tile) {
     const std::size_t assignments = std::size_t{rows} * TopK;
     const std::size_t tiles = tile_capacity(rows, TopK, Experts, min_rows_per_tile);
-    return (Experts + 1U) + Experts + tiles + (tiles + 1U) + 2U * assignments + 2U;
+    return (Experts + 1U) + Experts + tiles + (tiles + 1U) + 2U * assignments + 3U;
 }
 
 // Host trace analysis uses expert_tile_plan.hpp through strix::plan_tiles when the
@@ -71,7 +71,7 @@ struct OwnerRange {
 [[nodiscard]] constexpr bool admits(OwnerRange o, unsigned experts) noexcept { return o.first < o.end && o.end <= experts; }
 
 struct Tables {
-    unsigned *offsets, *touched, *experts, *begins, *rows, *slots, *tile_count, *failure;
+    unsigned *offsets, *touched, *experts, *begins, *rows, *slots, *tile_count, *failure, *touched_count;
 };
 
 }  // namespace strix::moe_core::expert_rows
@@ -105,14 +105,16 @@ struct Policy {
         if (tid == 0U) {
             *v.tables.failure = bits;
             *v.tables.tile_count = 0U;
+            *v.tables.touched_count = 0U;
         }
     }
-    __device__ static void summary(const View& v, unsigned tid, unsigned status_bits, unsigned, unsigned tiles, unsigned,
+    __device__ static void summary(const View& v, unsigned tid, unsigned status_bits, unsigned touched, unsigned tiles, unsigned,
                                    unsigned duplicates, unsigned, unsigned, const unsigned*) {
         if (tid == 0U) {
             const unsigned bits = duplicates == 0U ? status_bits : status_bits | kInvalid;
             *v.tables.failure = bits;
             *v.tables.tile_count = bits == 0U ? tiles : 0U;
+            *v.tables.touched_count = bits == 0U ? touched : 0U;
         }
     }
 };
@@ -179,6 +181,7 @@ inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capa
     out.slots = at; at += assignments;
     out.tile_count = at++;
     out.failure = at++;
+    out.touched_count = at++;
     if constexpr (Bank < Experts) {
         if (owner) {
             using Banked = BankOwnedPolicy<Experts, TopK>;
