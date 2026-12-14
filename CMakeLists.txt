@@ -6153,6 +6153,20 @@ if(STRIX_ENABLE_HIP_RUNTIME)
                  COMMAND strix-hip-w4a4-stream-codes-bench --experts 2 --hidden 512 --inter 256 --repeats 2)
         set_tests_properties(strix-hip-w4a4-stream-codes-bench-smoke PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
     endif()
+    # No-model probe of the operand-class question for EXL3 prefill GEMMs: the production folded FP16 core against
+    # an INT8 WMMA body of the same CTA (best case of the integer class), cycled production-sized matrices.
+    add_executable(strix-hip-exl3-iu8-probe tools/bench/hip_exl3_iu8_probe.hip)
+    set_target_properties(strix-hip-exl3-iu8-probe PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_include_directories(strix-hip-exl3-iu8-probe PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix-hip-exl3-iu8-probe PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
+        -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+    strix_target_warnings(strix-hip-exl3-iu8-probe)
+    if(BUILD_TESTING)
+        add_test(NAME strix-hip-exl3-iu8-probe-smoke
+                 COMMAND strix-hip-exl3-iu8-probe --rows 128 --in 256 --out 256 --mats 1 --repeats 1)
+        set_tests_properties(strix-hip-exl3-iu8-probe-smoke PROPERTIES SKIP_RETURN_CODE 77 LABELS "hip;moe")
+    endif()
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip
