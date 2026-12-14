@@ -85,6 +85,12 @@ the window reads the same bytes as the same launch on that window of a whole upl
 `saved_vs_additive_bytes`, and `double_resident_bytes`, a superseded incumbent left resident. The receipt counts
 that last case as a defect.
 
+GLM-5.3 binds both rules. Each rank uploads its vocabulary rows `[vocab0, +vocab_n)` of the pack head, which is the
+trellis head's own out-slice. A head labelled `head` then releases the prepared trellis head (`Lib::release_prepared`).
+The load line prints `hybrid_rot_lut residency ...`. DeepSeek-V4.1 and MiniMax-M3.1 still upload the whole head
+and keep their incumbent heads. Adopting the window and the release there is a per-family binding of the same
+calls.
+
 The DeepSeek-V4.1 rank command line and the HTTP server open the overlay through the same call
 (`HybridDevice::open`, `head_window`) and launch the head through the same one (`HybridDevice::launch`, decode
 pass). A step of one row writes each slice in place in the logit row; a step of more rows (a verify window, a

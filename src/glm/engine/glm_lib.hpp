@@ -466,6 +466,27 @@ public:
         device_bytes_ -= i4_temp_bytes_;
         return i4_temp_bytes_;
     }
+    // After the load: destroys the prepared strix_weights of `l` (a matrix a replacement now serves on every pass, e.g. a
+    // superseding hybrid rot-lut head) and returns its device bytes as the load planned them; `l` is left empty
+    // (prepared == nullptr). Raw arena copies (keep_raw) stay: the arena is not per tensor. Never during a plan.
+    std::uint64_t release_prepared(Linear& l) {
+        if (plan_) throw std::logic_error("release_prepared during a load plan");
+        auto* w = static_cast<strix_weights>(l.prepared);
+        if (w == nullptr) return 0;
+        const auto it = std::find(all_.begin(), all_.end(), w);
+        if (it == all_.end()) throw std::logic_error("release_prepared: not a linear of this library");
+        const std::uint64_t tr = raw_trellis_bytes(l.raw), suh = std::uint64_t{l.raw.input} * 2, svh = std::uint64_t{l.raw.output} * 2;
+        const std::uint64_t bytes = mem::prepared_bytes(tr, suh, svh, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);
+        hip_ok(hipDeviceSynchronize(), "release prepared sync");
+        all_.erase(it);
+        dims_.erase(w);  // the GEMV workspace bound queries every live handle: a destroyed one must not stay listed
+        bound_rows_ = 0;
+        lib_ok(strix_weights_destroy(w), "release prepared");
+        allocated_ -= std::min(allocated_, bytes);
+        device_bytes_ -= std::min(device_bytes_, tr + suh + svh);
+        l.prepared = nullptr;
+        return bytes;
+    }
     bool i4_skip_trellis() const { return i4_mode_ == 2; }
     PackReader& pack() { return pack_; }
     std::uint8_t* staging(std::uint64_t bytes) { return stage(bytes); }

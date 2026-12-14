@@ -499,8 +499,9 @@ struct Engine::Impl {
     void load_hc(LayerW& w, unsigned l);
     void bind_sp4_decode();
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, glm/load/glm_hybrid_rot_lut.hpp): this rank's
-    // vocabulary slice of a rot-lut head next to the EXL3 image. Off (the default): hybrid_head is empty and run_head is
-    // the trellis head call, unchanged. The routed experts are never in the overlay.
+    // vocabulary slice of a rot-lut head in place of the trellis head (released when the pack head serves every pass;
+    // kept for a drafter-labelled head). Off (the default): hybrid_head is empty and run_head is the trellis head call,
+    // unchanged. The routed experts are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
     void bind_hybrid_rot_lut();
@@ -508,6 +509,10 @@ struct Engine::Impl {
     void run_head(const float* in, float* out, unsigned count, hipStream_t s,
                   ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode) {
         if (hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, in, count, out, s)) return;
+        if (head.prepared == nullptr) {  // released for an overlay head that serves every non-empty pass
+            if (count == 0U) return;
+            throw std::logic_error("glm head: the trellis head was released for an overlay head that serves every pass");
+        }
         lib.run(head, in, out, count, s);
     }
     void bind_hc_bank();

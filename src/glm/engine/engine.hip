@@ -672,18 +672,34 @@ void Engine::Impl::bind_hc_bank() {
 // planned load (its parity check covers the trellis allocations only).
 // ---- STRIX_HYBRID_ROT_LUT_PACK: this rank's vocabulary slice of the overlay's head (shared contract and launch) --------
 // Every refusal is a strix-decline/v1 record of the shared contract; the trellis head then serves every pass.
+// Residency (weight::hybrid_rot_lut::Residency): only this rank's vocabulary rows [vocab0, +vocab_n) of the pack head
+// are uploaded (the trellis head is the same out-slice), and a head labelled `head` serves every pass, so the trellis
+// head is released once the overlay window is verified: the overlay replaces it instead of sitting next to it. A
+// drafter-labelled head serves the draft pass only and the trellis head stays for the target passes.
 void Engine::Impl::bind_hybrid_rot_lut() {
     namespace hy = ::strix::weight::hybrid_rot_lut;
     const hy::Request& request = hy::process_request();
     if (!request.on() || head.prepared == nullptr || lib.planning()) return;
     const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
     hybrid = ::strix::hip_rot_lut::HybridDevice::open(glm::hybrid_rot_lut::kFamily, request, regime,
-                                                      hy::kIntegerRows, std::cerr);
+                                                      hy::kIntegerRows, std::cerr, hy::RowWindow{vocab0, vocab_n});
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab0, vocab_n, std::cerr);
-    if (!hybrid_head) return;
-    std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, +%.3f GiB resident next to the trellis "
-                "image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(), vocab0, vocab_n,
-                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0);
+    if (!hybrid_head) {
+        hybrid = {};  // declined (its record is written): no overlay bytes stay resident next to the trellis head
+        return;
+    }
+    const bool release = hy::supersedes(hybrid_head.role);
+    const std::uint64_t base_bytes = mem::prepared_bytes(Lib::raw_trellis_bytes(head.raw), std::uint64_t{head.raw.input} * 2U,
+                                                         std::uint64_t{head.raw.output} * 2U, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);
+    const std::uint64_t released = release ? lib.release_prepared(head) : 0U;
+    if (release && released != base_bytes) throw std::logic_error("glm hybrid head: released bytes differ from the trellis head's");
+    hy::Residency residency;
+    residency.add(hybrid_head.role, base_bytes, hybrid.device_bytes(), hybrid.device_bytes() + hybrid.trimmed_bytes(), release);
+    if (residency.double_resident()) throw std::logic_error("glm hybrid head: a superseded trellis head stayed resident");
+    std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, %.3f GiB resident, trellis head %s; "
+                "routed experts unchanged) hybrid_rot_lut residency %s\n", opt.rank, hybrid.tag().c_str(), vocab0, vocab_n,
+                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0,
+                release ? "released" : "kept for the target passes", residency.describe().c_str());
     std::fflush(stdout);
 }
 
