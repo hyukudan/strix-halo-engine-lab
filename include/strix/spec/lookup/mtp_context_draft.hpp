@@ -80,6 +80,9 @@ public:
     // skips the predictor only when its expected accepted rows are higher, otherwise MTP drafts as usual.
     std::vector<std::uint32_t> begin_copy_cycle(std::uint32_t pending, std::size_t room,
         std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
+    // Borrow the selected copy-first rows until the next drafter mutation (zero allocation).
+    std::span<const std::uint32_t> begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
+        std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
     // room is the total bounded candidate capacity, including any kept MTP prefix.
     // Also probes from pending alone, so a rejected MTP prefix cannot prevent learning.
     // copy/edit replaces the confident MTP prefix with a longer context span only when the span's expected

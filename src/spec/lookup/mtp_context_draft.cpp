@@ -129,7 +129,7 @@ void MtpContextDraft::lookup_into(std::span<const std::uint32_t> extra, std::siz
     }
     suffix = n;
 }
-std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pending, std::size_t room,
+std::span<const std::uint32_t> MtpContextDraft::begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
     std::vector<double>& acceptance_out, double min_probability, double mtp_expected) {
     acceptance_out.clear();
     if (!config_.copy_edit || !room) return {};
@@ -144,8 +144,14 @@ std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pendi
         acceptance(suffix, true, 0) < std::max(config_.floor, min_probability))
         return {};
     const auto saved = stats_;
-    auto tokens = begin_cycle(pending, {}, 0, room, acceptance_out, min_probability);
-    if (!tokens.empty() && mtp_expected >= 0.0) {
+    const auto tokens = begin_cycle_view(pending, {}, 0, room, acceptance_out, min_probability);
+    if (tokens.empty()) {
+        // Restore counters and scratch if the span was cut to empty (e.g., edited transition or gate).
+        stats_ = saved;
+        shadow_.clear(); pending_probe_.clear(); selected_rows_ = 0; acceptance_out.clear();
+        return {};
+    }
+    if (mtp_expected >= 0.0) {
         double expected = 0.0, run = 1.0;
         for (const auto p : acceptance_out) { run *= p; expected += run; }
         if (expected <= mtp_expected) {
@@ -155,8 +161,13 @@ std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pendi
             return {};
         }
     }
-    if (!tokens.empty()) ++stats_.copy_first_cycles;
+    ++stats_.copy_first_cycles;
     return tokens;
+}
+std::vector<std::uint32_t> MtpContextDraft::begin_copy_cycle(std::uint32_t pending, std::size_t room,
+    std::vector<double>& acceptance_out, double min_probability, double mtp_expected) {
+    const auto tokens = begin_copy_cycle_view(pending, room, acceptance_out, min_probability, mtp_expected);
+    return {tokens.begin(), tokens.end()};
 }
 std::vector<std::uint32_t> MtpContextDraft::begin_cycle(std::uint32_t pending, std::span<const std::uint32_t> drafts,
     std::size_t confident, std::size_t room, std::vector<double>& acceptance_out, double min_probability,

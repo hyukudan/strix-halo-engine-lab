@@ -776,6 +776,26 @@ int main() {
         check(!first.empty() && first == plain && acc_a == acc_b, "copy-first reuses its eligibility search bit for bit");
         check(a.stats().selected_rows == b.stats().selected_rows && a.stats().cycles == b.stats().cycles &&
               a.stats().copy_first_cycles == 1, "copy-first keeps the cycle counters");
+        // begin_copy_cycle_view: zero-allocation view matches begin_copy_cycle, and an edit-cut empty span
+        // restores stats so the fallback begin_cycle_view does not double-count.
+        {
+            MtpContextDraft v(c);
+            v.reset(prompt);
+            std::vector<double> acc_v;
+            const auto span = v.begin_copy_cycle_view(text[9], 7, acc_v, 0.5);
+            check(V(span.begin(), span.end()) == first && acc_v == acc_a && v.stats().copy_first_cycles == 1,
+                  "begin_copy_cycle_view matches begin_copy_cycle");
+            // Trigger an edit at row 0 of the unanimous span (109 -> 110 edited to 777), then retry copy-first.
+            v.finish_cycle(V{777}, 7, 0);
+            V prompt2 = text; prompt2.push_back(999); prompt2.insert(prompt2.end(), text.begin(), text.begin() + 9);
+            v.finish_cycle(V{999, text[0], text[1], text[2], text[3], text[4], text[5], text[6], text[7], text[8]});
+            const auto stats_before = v.stats();
+            const auto cut_span = v.begin_copy_cycle_view(text[9], 7, acc_v, 0.5);
+            check(cut_span.empty() && acc_v.empty() && v.stats().cycles == stats_before.cycles &&
+                  v.stats().edit_cuts == stats_before.edit_cuts &&
+                  v.stats().copy_first_cycles == stats_before.copy_first_cycles,
+                  "edit-cut empty copy-first probe restores stats cleanly for fallback");
+        }
     }
     {
         // Hot path: lookup_into and begin_cycle_view allocate nothing once their vectors have grown, and the kept

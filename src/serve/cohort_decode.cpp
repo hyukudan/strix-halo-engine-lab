@@ -796,6 +796,8 @@ struct CohortDecoder::StepScratch {
         spec::Block offered_block;
         std::string refused;
         std::size_t device_rows = 0;  // leading device-draft rows (context rows follow them)
+        bool copy_first = false;      // unanimous lookup copy won before device drafting
+        std::vector<double> copy_acc;
     };
     struct Receipts {
         std::vector<std::unique_ptr<MtpSelectionReceipt>>& storage;
@@ -5577,11 +5579,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             ++tail_trimmed_;
         }
     }
+    for (std::size_t k = 0; k < n; ++k) {
+        round.decode[k].copy_first = false;
+        round.decode[k].copy_acc.clear();
+    }
     const auto grant_proposals = [&] {
         if (!drafts_on_device) return;
         for (std::size_t k = 0; k < n; ++k) {
             auto& lane = *run[k];
-            if (rooms[k] == 0U || (lane.sampler && !lane.sampled_drafts)) continue;
+            if (rooms[k] == 0U || round.decode[k].copy_first || (lane.sampler && !lane.sampled_drafts)) continue;
             if (lazy_round_binding) {
                 if (!lane.round_draft_bound) {
                     backend_.admit_round_draft_lane(decode_ids[k]);
@@ -5657,6 +5663,44 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         proposals.clear();
         std::ranges::fill(rooms, 0U);
     }
+    // Check unanimous long-anchor lookup copies BEFORE invoking the device drafter (propose_round / propose)
+    // so lanes already satisfied by a stronger context copy do not pay a device drafter forward.
+    // Excluded: resident rounds, forced model rounds, block speculator offers, and sampled lanes.
+    bool any_copy_first = false;
+    if (drafts_on_device && !resident_drafts && !model_round && !block_offers) {
+        for (std::size_t k = 0; k < n; ++k) {
+            Lane& l = *run[k];
+            const auto room = rooms[k];
+            if (!l.drafter || l.sampler || room == 0U) continue;
+            const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
+                              (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
+            if (cold) continue;
+            double mtp_expected = 0.0, chain_p = 1.0;
+            const double w = config_.accept_weight;
+            for (std::uint32_t d = 0; d < room; ++d) {
+                const double p = w > 0.0 && d < l.tried.size()
+                    ? (l.kept[d] + w * config_.accept_prior) / (l.tried[d] + w)
+                    : config_.accept_prior;
+                mtp_expected += chain_p *= p;
+            }
+            auto& temp = round.decode[k];
+            const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
+                                                               mtp_expected);
+            if (!copy.empty()) {
+                temp.copy_first = true;
+                temp.drafts.assign(copy.begin(), copy.end());
+                l.empty_lookups = 0U;
+                any_copy_first = true;
+            }
+        }
+        if (any_copy_first && !proposals.empty()) {
+            std::erase_if(proposals, [&](const CohortProposal& proposal) {
+                for (std::size_t k = 0; k < n; ++k)
+                    if (decode_ids[k] == proposal.lane) return round.decode[k].copy_first;
+                return false;
+            });
+        }
+    }
     const auto prepare_drafts = [&] {
         for (std::size_t k = 0; block_offers && k < n; ++k) {
             auto& temp = round.decode[k];
@@ -5688,7 +5732,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // natural round boundary and do not read a device timer or wait for it.
     const auto sample_mixed = mixed_costs && prompt_rows == 0U &&
         (mixed_costs->rounds < 8U || mixed_costs->rounds % 8U == 0U);
-    const auto sample_proposal = sample_mixed && !resident_drafts &&
+    const auto sample_proposal = sample_mixed && !resident_drafts && !any_copy_first &&
         std::ranges::any_of(rooms, [](auto room) { return room != 0U; });
     const double proposal_begin_ms = sample_proposal ? now_ms() : 0.0;
     const bool time_model_round = startup_trial || (startup_policy && draft_cap != 0U) ||
@@ -5722,7 +5766,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         auto& drafts = temp.drafts;
         auto& accept = temp.accept;
         auto& device_rows = temp.device_rows;
-        drafts.clear();
+        if (!temp.copy_first) drafts.clear();
         accept.clear();
         device_rows = 0;
         const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
@@ -5746,6 +5790,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         } else if (temp.offer) {
             temp.offered_block = l.speculator->complete(*temp.offer, acc);
             drafts = temp.offered_block.drafts;
+        } else if (temp.copy_first) {
+            probabilities = &temp.copy_acc;
         } else {
             if (drafts_on_device && (!l.sampler || l.sampled_drafts) && room != 0) {
                 backend_.propose({decode_ids[k], static_cast<std::uint32_t>(room), l.order + 1U,

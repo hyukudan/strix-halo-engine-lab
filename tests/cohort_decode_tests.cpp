@@ -4761,6 +4761,102 @@ void test_lagged_commit() {
     }
 }
 
+void test_lookup_copy_first_skips_device_drafter() {
+    class CopyFirstDeviceFixture final : public FakeBackend {
+    public:
+        CopyFirstDeviceFixture(std::uint32_t lanes, std::uint32_t rows, std::uint32_t vocab)
+            : FakeBackend(lanes, rows, vocab), proposed_for_lane(lanes, 0U) {}
+        [[nodiscard]] bool device_drafts() const override { return true; }
+        [[nodiscard]] bool proposes_in_round() const override { return true; }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            if (first && !tokens.empty()) is_prose_lane.at(lane) = tokens.front() >= vocab_;
+            FakeBackend::prefill(lane, tokens, first);
+        }
+        void propose_round(std::span<const CohortProposal> lanes) override {
+            ++round_calls;
+            for (const auto& p : lanes) {
+                ++round_lanes;
+                ++proposed_for_lane.at(p.lane);
+            }
+        }
+        void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
+                     std::vector<double>& probability) override {
+            ++propose_calls;
+            tokens.assign(room, 0U);
+            probability.assign(room, 0.5);
+            (void)lane;
+        }
+        std::size_t round_calls = 0U, round_lanes = 0U, propose_calls = 0U;
+        std::vector<std::size_t> proposed_for_lane;
+        std::vector<bool> is_prose_lane = std::vector<bool>(proposed_for_lane.size(), false);
+    };
+
+    constexpr std::uint32_t kVocab = 23U;
+    // Build a prompt from the deterministic periodic stream so its tail repeats a unanimous anchor.
+    const auto seed_seq = solo({0U, {1U}, 64U, {}}, kVocab);
+    std::vector<std::uint32_t> copy_prompt{1U};
+    copy_prompt.insert(copy_prompt.end(), seed_seq.begin(), seed_seq.end());
+    const CohortRequest copy_req{0U, copy_prompt, 24U, {}};
+    const CohortRequest prose_req{1U, {kVocab + 5U, kVocab + 9U, kVocab + 13U}, 24U, {}};
+
+    // 1. Lone copying lane: unanimous lookup copy wins before propose_round / propose, skipping device drafting.
+    {
+        CopyFirstDeviceFixture backend(1U, 16U, kVocab);
+        CohortConfig cfg;
+        cfg.context_draft = true;
+        cfg.draft.copy_edit = true;
+        cfg.draft.copy_anchor = 4U;
+        cfg.draft.prior = 0.9;
+        cfg.accept_prior = 0.5;
+        cfg.learn_cost = false;
+        cfg.draft_premium = false;
+        cfg.round_arms.enabled = false;
+        cfg.prior = {10.0, 0.5, 0.0, 0.0};
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(copy_req);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results[0].error.empty() && results[0].ids == solo(copy_req, kVocab),
+              "E03 lone copy-first preserves exact target IDs");
+        check(backend.round_calls == 0U && backend.propose_calls == 0U,
+              "E03 lone copy-first skips device drafter completely");
+    }
+
+    // 2. Mixed 2-lane cohort (copying lane + cold prose lane): copying lane is removed from propose_round
+    //    while the cold prose lane still gets device drafts.
+    {
+        CopyFirstDeviceFixture backend(2U, 16U, kVocab);
+        CohortConfig cfg;
+        cfg.context_draft = true;
+        cfg.draft.copy_edit = true;
+        cfg.draft.copy_anchor = 4U;
+        cfg.draft.prior = 0.9;
+        cfg.accept_prior = 0.5;
+        cfg.learn_cost = false;
+        cfg.draft_premium = false;
+        cfg.round_arms.enabled = false;
+        cfg.prior = {10.0, 0.5, 0.0, 0.0};
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(copy_req);
+        decoder.submit(prose_req);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U, "E03 mixed cohort completes both lanes");
+        for (const auto& r : results) {
+            const auto& req = r.id == 0U ? copy_req : prose_req;
+            check(r.error.empty() && r.ids == solo(req, kVocab),
+                  "E03 mixed cohort preserves exact target IDs for lane " + std::to_string(r.id));
+        }
+        std::size_t copy_proposals = 0U, prose_proposals = 0U;
+        for (std::size_t lane = 0; lane < backend.proposed_for_lane.size(); ++lane) {
+            if (backend.is_prose_lane[lane]) prose_proposals += backend.proposed_for_lane[lane];
+            else copy_proposals += backend.proposed_for_lane[lane];
+        }
+        check(copy_proposals == 0U && prose_proposals > 0U,
+              "E03 mixed cohort skips device drafting on copying lane while drafting cold prose lane");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--rolling-prefill-replay") {
         test_recorded_prefill_replay(argv[2]);
@@ -4831,6 +4927,7 @@ int main(int argc, char** argv) {
     test_piece_validation();
     test_chunk_ladder();
     test_round_arms();
+    test_lookup_copy_first_skips_device_drafter();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;
