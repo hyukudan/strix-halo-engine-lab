@@ -592,17 +592,17 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         st.draft_seconds += since(t0);
         std::uint32_t k = policy.choose(d);
         // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
-        ChainDraft window = chain_draft(d, nullptr);
+        ChainDraft proposal = chain_draft(d, nullptr);
         bool chained = false;
         if (chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
             t0 = clock::now();
             const auto second = drafter.draft_next_block(d.tokens[block_size], chain->context);
             st.draft_seconds += since(t0);
-            window = chain_draft(d, &second);
+            proposal = chain_draft(d, &second);
             chained = true;
             const std::uint32_t cap = std::min(chain->max_drafts, chain_drafts);
             k = chain->policy.mode == spec::chain::Mode::forced ? cap
-                                                                : choose_chain_drafts(window, chain->cost, std::min(k, cap), cap);
+                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, cap), cap);
         }
         ++st.windows;
         st.verified += k;
@@ -615,12 +615,12 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         target.main_hidden(row);
         rows.insert(rows.end(), row.begin(), row.end());
         std::uint32_t accepted = 0;
-        while (accepted < k && window.tokens[accepted + 1U] == g && out.size() < count) {
+        while (accepted < k && proposal.tokens[accepted + 1U] == g && out.size() < count) {
             out.push_back(g);
             if (accepted < block_size) ++st.accepted_at_depth[accepted];
             ++accepted;
             if (out.size() >= count) break;
-            g = target.step(window.tokens[accepted]);
+            g = target.step(proposal.tokens[accepted]);
             ++st.target_steps;
             target.main_hidden(row);
             rows.insert(rows.end(), row.begin(), row.end());
