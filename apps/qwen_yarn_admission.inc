@@ -289,7 +289,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
     // Opt-in schedule forms of the HC out16 kernel (barrier kind, packed up operand, 64-row block, input preload): no
     // rotary site.
-    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3|4|5"},
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_FORM", YarnEnvironmentClass::nonrotary, "0|1|2|3|4"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Opt-in grid admission of the fused GDN core (how many value heads run at once); recurrence only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_CORE_PAIRWISE", YarnEnvironmentClass::nonrotary, "0|1"},
