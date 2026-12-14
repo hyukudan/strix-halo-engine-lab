@@ -12,12 +12,29 @@
 
 namespace strix::moe_core::expert_rows {
 
+// A row sweep reuses one scratch slice. Tensor-parallel joins and grouped
+// experts (including a requantized image) may consume the whole pass. Use the
+// union of eligible routes at allocation and the actual route at dispatch.
+[[nodiscard]] constexpr unsigned chunk_rows(unsigned capacity, unsigned sweep, bool tensor_parallel,
+                                             bool grouped, bool requantized = false) noexcept {
+    return tensor_parallel || grouped || requantized || capacity <= sweep ? capacity : sweep;
+}
+
 // Largest number of tiles any routing of `rows` rows can need at the smallest tile size `min_rows_per_tile`.
 constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts, unsigned min_rows_per_tile) {
     const std::uint64_t assignments = std::uint64_t{rows} * top_k;
     if (assignments == 0U || min_rows_per_tile == 0U) return 0U;
     const std::uint64_t bound = experts + (assignments - 1U) / min_rows_per_tile;
     return static_cast<unsigned>(assignments < bound ? assignments : bound);
+}
+
+// Shared by the device allocator and the host capacity check. The packed
+// planner has its own scratch preceding these output tables.
+template <unsigned Experts, unsigned TopK>
+constexpr std::size_t table_words(unsigned rows, unsigned min_rows_per_tile) {
+    const std::size_t assignments = std::size_t{rows} * TopK;
+    const std::size_t tiles = tile_capacity(rows, TopK, Experts, min_rows_per_tile);
+    return (Experts + 1U) + Experts + tiles + (tiles + 1U) + 2U * assignments + 2U;
 }
 
 // Host trace analysis uses expert_tile_plan.hpp through strix::plan_tiles when the
@@ -134,9 +151,8 @@ using Planner = device_plan::PackedPlan<Policy<Experts, TopK>>;
 // `min_rows_per_tile` rows.
 template <unsigned Experts, unsigned TopK>
 constexpr std::size_t words(unsigned rows, unsigned min_rows_per_tile) {
-    const std::size_t assignments = std::size_t{rows} * TopK, tiles = tile_capacity(rows, TopK, Experts, min_rows_per_tile);
-    return Planner<Experts, TopK>::scratch_bytes(rows) / sizeof(unsigned) + (Experts + 1U) + Experts + tiles + (tiles + 1U) +
-           2U * assignments + 2U;
+    return Planner<Experts, TopK>::scratch_bytes(rows) / sizeof(unsigned) +
+           table_words<Experts, TopK>(rows, min_rows_per_tile);
 }
 
 // Slices `buffer` (words<Experts, TopK>(capacity, min_rows_per_tile) words), plans `rows` <= capacity rows of ids and

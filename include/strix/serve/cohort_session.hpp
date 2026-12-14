@@ -95,6 +95,9 @@ struct CohortSessionHooks {
     // committed decisions and before the next admission, including at idle.
     std::function<bool()> ownership_pending{};
     std::function<void(std::uint32_t)> service_ownership{};
+    // Translate the resolved consumer into engine words after owner and shared
+    // selections are built, before activation, prefix lookup or lane binding.
+    std::function<void(CohortOutput, std::vector<std::uint32_t>& traits)> finalize_scores{};
     // Opt into the session's greedy and sampled thinking-budget-v1 selection, including transforms.
     // The API checks the loaded tokenizer and stop tokens before advertising or accepting it.
     bool shared_thinking_budget = false;

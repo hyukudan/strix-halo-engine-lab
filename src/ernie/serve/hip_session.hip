@@ -96,7 +96,7 @@ SessionAssets load_local_service(const Options& options, const rot_lut_family::B
         assets.leader.arrival_gather = std::chrono::milliseconds(2);
     if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.approximate_prefill()) {
         auto& retention = assets.leader.retention;
-        retention.identity = {options.pair.model, "exact", "ernie-kv-v1-local", 1U};
+        retention.identity = local_state_identity(options, rot_lut_tag(pack));
         if (options.prefix_reuse && !options.session_cli) retention.resident = sv::CohortRetention::Resident::conversation;
         if (options.session_cache_mb != 0U) {
             retention.policy.completed_turns = true;
@@ -169,12 +169,20 @@ public:
     void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
         if (traits.size() > 1U || (!traits.empty() && traits.front() > 2U))
             throw std::logic_error("ernie serve: invalid score policy");
-        lanes_.at(lane).final_logits = traits.empty() || traits.front() != 0U;
+        auto& entry = lanes_.at(lane);
+        if (entry.slot) throw std::logic_error("ernie pair: rebinding an open slot");
+        entry.final_logits = traits.empty() || traits.front() != 0U;
+        std::ranges::replace(score_lanes_, lane, kNoScore);
     }
     [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(draft_data::dims::vocab); }
     [[nodiscard]] sv::CohortVerifyWork decode_slot_work() const { return decode_work_; }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
-        lanes_.at(score_lanes_.at(row)).slot.value().read_slot_logits(0U, out);
+        read_slot_logits(score_lanes_.at(row), row, out);
+    }
+    void read_slot_logits(std::uint32_t lane, std::uint32_t row, std::span<float> out) const {
+        if (failed_ || lane == kNoScore || score_lanes_.at(row) != lane || !lanes_.at(lane).final_logits)
+            throw std::logic_error("ernie pair: no current scores for lane");
+        lanes_.at(lane).slot.value().read_slot_logits(0U, out);
     }
 
     [[nodiscard]] static constexpr const char* prefill_group_refusal() noexcept {
@@ -238,6 +246,8 @@ public:
         lanes_.at(lane).slot.value().stage_slot_window(lane, ids, top, read_scores);
     }
     void read_slot_window_logits(std::uint32_t lane, std::uint32_t row, std::span<float> out) const {
+        if (failed_ || std::ranges::find(score_lanes_, lane) == score_lanes_.end())
+            throw std::logic_error("ernie pair: no current scores for lane");
         lanes_.at(lane).slot.value().read_slot_window_logits(lane, row, out);
     }
     void commit_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::uint32_t keep) {
@@ -250,7 +260,7 @@ public:
         try {
             pair::lead_group_verify(rank_, *link_, payload_, windows_, groups, ids, top,
                                     [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
-            score_lanes_.assign(ids.size(), 0U);
+            score_lanes_.assign(ids.size(), kNoScore);
             for (const auto& group : windows_.pending())
                 score_lanes_[group.row0 + group.rows - 1U] = group.slot;
         } catch (...) {
@@ -304,6 +314,7 @@ public:
         decode_work_ = {.physical_rows = rows, .passes = rows, .max_pass_rows = 1U};
     }
     void release_slot(std::uint32_t lane) {
+        std::ranges::replace(score_lanes_, lane, kNoScore);
         auto& slot = lanes_.at(lane).slot;
         if (slot && !failed_) slot->release_slot(lane);
         slot.reset();
@@ -364,6 +375,7 @@ private:
     pair::Settings settings_;
     std::string mode_;
     std::vector<Lane> lanes_;
+    static constexpr std::uint32_t kNoScore = UINT32_MAX;
     std::vector<std::uint32_t> score_lanes_;
     ::strix::pair::layers::CohortLayers payload_;
     ::strix::pair::layers::LayerDecodeRound round_;

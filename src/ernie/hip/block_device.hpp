@@ -7,14 +7,15 @@
 //                    expansion with the branch output.
 //   Head          == engine.cpp head_input + the CLI head (lm_head BF16 store, MultiMax checkpoint hinges): hc_core head
 //                    site (pre-only mixes, BF16 collapse), BF16 RMS (serial reference), BF16 lm_head on the shared row
-//                    sweep with the BF16 store, core::enqueue_logit_hinges. The greedy pick is the host's rule
-//                    (first maximum) on the downloaded logits.
+//                    sweep with the BF16 store, core::enqueue_logit_hinges. Both compact and full-row picks
+//                    use the shared first-maximum rule.
 #include "core/bf16_lm_head.hpp"
 #include "core/hc_collapse_rms.hpp"
 #include "core/hip_screened_head.hpp"
 #include "core/multimax_reference.hpp"
 #include "ernie/hip/device_weights.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
+#include "strix/core/head_readback.hpp"
 #include "strix/hc/hc_ref.hpp"
 #include "strix/hip_rot_lut_family.hpp"
 
@@ -219,12 +220,6 @@ private:
     HipGreedyRowsReply* reply_device_ = nullptr;
 };
 
-// The host rule of score_next_token: the first maximum.
-inline std::uint32_t first_argmax(const std::vector<float>& logits) {
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < logits.size(); ++i)
-        if (logits[i] > logits[best]) best = i;
-    return static_cast<std::uint32_t>(best);
-}
+using ::strix::core::first_argmax;
 
 } // namespace strix::ernie::device

@@ -29,9 +29,10 @@ prompt through the shared layer pipeline (`strix/pair/layer_pipeline.hpp`): wind
 in prompt order, rank 1 runs window w while rank 0 runs window w + 1, and the
 residual rows of a window cross over one `pair::Pipe` on the same link. Each later
 token is one step: a header of one row and its stream row. After the prompt and
-after every step the follower answers the greedy id (first maximum). A request that samples also receives the vocabulary row, in 64 KiB
-frames, and the lead decides the token with the shared sampler
-(`strix/serve/job_sampling.hpp`); temperature 0 never leaves the follower's id.
+after every step the follower answers the raw greedy ID (first maximum). The
+lead also receives scores in 64 KiB frames for host selection. The shared
+selector applies penalties and bias before choosing a token, including at
+temperature zero. Sampled windows receive each required verification row.
 Every request starts at position 0 on both ranks with fresh attention history.
 
 ## Serving
@@ -70,10 +71,11 @@ run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 
-Greedy HTTP requests use the native ID-only wire by default
-(`--greedy-id-only 1`): rank 1 picks the first maximum of the same score row and
-returns the token id instead of the score row. Sampled requests still receive
-scores. Pass `--greedy-id-only 0` in the family arguments, or set
+Plain greedy HTTP requests use the native ID-only wire by default
+(`--greedy-id-only 1`). The cohort resolves score demand after constructing
+the selection policy. A host transform reads the current final row even on
+the first token. Lane release and speculative discard invalidate old rows.
+Pass `--greedy-id-only 0` in the family arguments, or set
 `STRIX_ERNIE_GREEDY_ID_ONLY=0`, to restore the score wire. The device A/B of
 the two wires is pending. `--draft-depth N` caps draft proposals
 to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
@@ -154,6 +156,40 @@ rank take 504 MiB of device memory (63 MiB at 128) and one join message is 42 Mi
 The served tensor route, the 1,024-row bound and the decode tile default below are covered by host tests and
 compile on the device target. Their two-rank device identity (token ids against the layer pair, prefill
 witness `STRIX_ERNIE_TP_PREFILL_WITNESS=1` at 128 and 1,024 rows) and timing receipts are pending.
+
+A staged TP window accepts any retained prefix from zero to its full length.
+Discard rewinds both targets and the tentative draft cursor. A transport
+failure still retires the pair. The native rank reports agreement on the
+independently computed prompt and verification picks and commits. Only the
+leader samples. Token qualification requires a nonempty reference of exactly
+the generated length and all IDs equal. A smoke run reports `NO-REFERENCE`.
+Use `--seam-witness` on the native layer pair to collect the residual digest.
+Hidden-state tracing also enables this readback.
+
+## Sparse index and exact scheduling
+
+The pair handshake and local state identity include `mla-index-phase-v2`.
+Starting at zero-based position 2,176, a prompt row uses the eight gated
+index heads, including a one-row tail. Decode and target verification use
+all 64 scaled heads. A later prompt can reuse generated rows only up to the
+first sparse position. Rows originally evaluated as prompt remain reusable
+subject to alignment and the cache policy. The reference for the changed
+phase is serial checkpoint decode. Older sparse outputs may differ.
+
+The non-TP expert sweep reuses scratch for at most 128 rows. TP, grouped
+experts and routed integer prefill retain their wider reservation.
+
+Two independent scheduling candidates default to 0 in every profile.
+The rank and service accept the same options and report their settings.
+
+- `--hca-group-sweep 1` groups eligible E4M3 output projections into one
+  dispatch per row bucket with the original projection body and BF16 store.
+- `--compact-head 1` keeps raw picks on the device until readback and
+  copies only the score rows the host policy needs. A rejected compact
+  pick falls back to the full row. Split vocabulary heads keep their join.
+
+Host tests cover allocation sizes, row coverage, score routing and rollback.
+Native HIP compiler, token, logit and state checks remain pending.
 
 ## Limits (labelled)
 

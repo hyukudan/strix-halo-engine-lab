@@ -125,6 +125,7 @@ private:
     [[nodiscard]] std::optional<Staged> select_ranked(std::span<const float>, const State&) const;
     void publish_prefix(const std::shared_ptr<Frontier>&, const std::vector<Staged>&);
     std::shared_ptr<const ConstraintSpec> spec_;
+    TokenPenaltyPlan penalties_;
     std::shared_ptr<const TokenByteTrie> trie_;
     std::shared_ptr<const BpeTokenizer> tokenizer_;
     State state_;

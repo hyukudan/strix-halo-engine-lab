@@ -69,7 +69,8 @@ struct ConstraintMaskAhead {
 
 ConstraintSelection::ConstraintSelection(std::shared_ptr<const ConstraintSpec> spec,
     std::shared_ptr<const TokenByteTrie> trie, std::shared_ptr<const BpeTokenizer> tokenizer)
-    : spec_(std::move(spec)), trie_(std::move(trie)), tokenizer_(std::move(tokenizer)),
+    : spec_(std::move(spec)), penalties_(spec_->transform.penalties(), spec_->prompt_ids),
+      trie_(std::move(trie)), tokenizer_(std::move(tokenizer)),
       state_{{}, {}, ConstraintCursor(spec_->program ? *spec_->program : compile_json_object())} {
     // Set after construction: a partially braced ThinkingState base trips GCC 15 -O3 maybe-uninitialized.
     state_.reasoning = spec_->starts_in_reasoning;
@@ -169,7 +170,7 @@ ConstraintSelection::Staged ConstraintSelection::select_impl(std::span<const flo
     std::vector<float> transformed;
     if (spec_->transform.active()) {
         transformed.assign(logits.begin(), logits.end());
-        apply_logit_transform(transformed, spec_->transform, spec_->prompt_ids, p.state.reply_counts);
+        apply_indexed_logit_transform(transformed, penalties_, spec_->transform.bias, p.state.reply_counts);
         logits = transformed;
     }
     std::uint32_t id = 0;

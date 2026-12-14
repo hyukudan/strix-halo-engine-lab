@@ -106,3 +106,21 @@ else()
     file(WRITE "${OUTPUT}" "#pragma once\n\nnamespace strix::${backend} {\n${metadata}"
         "inline constexpr char ${symbol}[] = R\"strix_shader(${shader})strix_shader\";\n}\n")
 endif()
+
+if(DEFINED VULKAN_COMPILER)
+    file(SHA256 "${INPUT}" shader_sha256)
+    set(compiled false)
+    set(compiler "source")
+    if(MODE STREQUAL "spirv")
+        set(compiled true)
+        get_filename_component(tool "${VULKAN_COMPILER}" NAME)
+        execute_process(COMMAND "${VULKAN_COMPILER}" --version OUTPUT_VARIABLE version
+                        ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+        string(REGEX MATCH "[^\r\n]+" version "${version}")
+        string(REGEX REPLACE "[^A-Za-z0-9._ +:-]" "_" compiler "${tool} ${version}")
+    endif()
+    file(APPEND "${OUTPUT}" "namespace strix::vulkan {\n"
+        "inline constexpr bool rms_norm_compiled = ${compiled};\n"
+        "inline constexpr char rms_norm_compiler[] = \"${compiler}\";\n"
+        "inline constexpr char rms_norm_sha256[] = \"${shader_sha256}\";\n}\n")
+endif()

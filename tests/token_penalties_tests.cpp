@@ -295,6 +295,76 @@ std::vector<std::uint32_t> reference_reply(const sv::LogitTransform& transform, 
     return reply;
 }
 
+// The original vocabulary bitmap is the oracle. Use FP32 deltas which differ
+// from subtracting in double, overlapping histories, and a repeated bias entry.
+void indexed_penalties() {
+    std::vector<std::uint32_t> prompt(8192U, 2U);
+    prompt.insert(prompt.end(), {7U, 2U, 1U, 7U, 0U});
+    sv::LogitTransform t;
+    t.presence = 0.10000003;
+    t.frequency = -0.12345677;
+    t.repetition = 1.10000003;
+    t.bias = {{3U, 0.33333331}, {2U, -0.05}, {3U, 0.12345678}};
+    const auto oracle = [&](auto row, const strix::TokenCounts& reply) {
+        std::vector<bool> seen(row.size());
+        for (auto id : prompt) seen.at(id) = true;
+        for (const auto& entry : reply) seen.at(entry.first) = true;
+        for (std::size_t i = 0; i < row.size(); ++i)
+            if (seen[i]) row[i] = static_cast<float>(row[i] > 0 ? row[i] / t.repetition : row[i] * t.repetition);
+        for (const auto& [id, count] : reply) {
+            row[id] -= static_cast<float>(t.presence);
+            row[id] -= static_cast<float>(t.frequency * static_cast<double>(count));
+        }
+        for (const auto& [id, bias] : t.bias) row[id] += static_cast<float>(bias);
+        return row;
+    };
+    constexpr std::array input{-0.0F, -2.251F, 2.0F, 0.25F, 0.5F, -1.5F, 0.0F, 1.0F};
+    strix::TokenPenaltyPlan plan(t.penalties(), prompt);
+    strix::TokenCounts counts{{1U, 3U}, {2U, 2U}, {3U, 7U}, {6U, 1U}};
+    auto row = input;
+    const auto expected = oracle(input, counts);
+    expect(allocations_of([&] { sv::apply_indexed_logit_transform(row, plan, t.bias, counts); }) == 0U &&
+               same_bits(row, expected), "indexed penalties allocated or changed FP32 bits");
+    row = input;
+    counts.emplace(8U, 1U);
+    expect(throws<std::out_of_range>([&] { plan.apply(row, counts); }) && same_bits(row, input),
+           "an invalid reply partially applied repetition");
+    counts.clear();
+    expect(throws<std::out_of_range>([&] { plan.apply(std::span(row).first(7U), counts); }) && same_bits(row, input),
+           "a changed vocabulary silently accepted a prompt id");
+
+    // Warm serial selection needs no temporary bitmap, branch map, or prompt copy.
+    sv::LogitTransformSelection greedy(t, prompt);
+    (void)greedy.select(input);
+    greedy.discard();
+    std::uint32_t pick = UINT32_MAX;
+    expect(allocations_of([&] { pick = greedy.select(input); }) == 0U && pick == first_max(oracle(input, counts)),
+           "repeated serial selection allocated or changed the first winner");
+    sv::LogitTransform tie;
+    tie.repetition = 2.0;
+    sv::LogitTransformSelection tied(tie, prompt);
+    expect(tied.select(std::array{0.0F, 0.0F, 4.0F, 2.0F, 1.0F, -1.0F, -1.0F, -1.0F}) == 2U,
+           "repeated prompt membership changed the lowest-id tie");
+
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    policy.seed = 3187U;
+    auto sampler = std::make_shared<strix::TokenSampler>(policy, strix::TokenSamplerOptions{});
+    strix::TokenSampler reference(policy, strix::TokenSamplerOptions{});
+    sv::LogitTransformSelection sampled(t, prompt, sampler);
+    for (unsigned i = 0; i < 32U; ++i) {
+        auto logits = oracle(input, counts);
+        const auto want = reference.decide_uncounted(logits, prompt.size() + i, nullptr).token;
+        expect(sampled.select(input) == want, "sampling lost the original absolute position");
+        (void)sampled.seal();
+        expect(sampled.selected() == i && sampled.reply_counts() == counts && sampled.select(input) == want,
+               "a cancelled seal modified indexed sampling");
+        sampled.seal()->publish();
+        ++counts[want];
+    }
+    expect(sampled.reply_counts() == counts, "indexed publication lost committed counts");
+}
+
 // Compare the FP32 bits before selection for every split between committed and speculative IDs.
 // The same ID can occur in the prompt, committed history and tentative prefix at once.
 void window_penalty_bits() {
@@ -957,6 +1027,7 @@ int main() {
     window_penalty_bits();
     penalties_break_the_greedy_attractor();
     sampling_cli_flags();
+    indexed_penalties();
     transform_selection();
     allocation_free_publication();
     sampled_transform_selection();

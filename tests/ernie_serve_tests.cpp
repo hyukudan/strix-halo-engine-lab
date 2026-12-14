@@ -368,6 +368,8 @@ void shell_tests(const std::filesystem::path& root) {
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},
              {"--max-tokens", "8", "--ctx", "100", "--port", "5000", "--model", "/m", "--rank", "1", "--draft", "off"},
+             {"--profile", "exact", "--hca-group-sweep", "1", "--compact-head", "1"},
+             {"--compact-head", "1", "--hca-group-sweep", "0"},
              {"--draft", "auto"}, {"--profile=fast", "--prefill-window", "1024", "--draft-depth", "2",
                                   "--greedy-id-only", "1"}, {"--profile", "turbo", "--expert-pack", "x.pack"}}) {
         const auto o = e::parse_options(args);
@@ -380,6 +382,8 @@ void shell_tests(const std::filesystem::path& root) {
         check(native.rank == o.pair.rank && native.model == o.pair.model && native.port == o.pair.port &&
                   native.context == o.pair.context && native.draft == o.pair.draft &&
                   native.draft_given == o.pair.draft_given && native.expert_pack == o.pair.expert_pack &&
+                  native.schedule.hca_group_sweep == o.pair.schedule.hca_group_sweep &&
+                  native.schedule.compact_head == o.pair.schedule.compact_head &&
                   native.product.json() == o.pair.product.json(), "native rank parser = service parser (Settings)");
         const auto cli = e::effective_config(o).dump() + "\n";
         std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model, "--"};
@@ -426,26 +430,32 @@ public:
     [[nodiscard]] std::uint32_t logit_width() const { return 11U; }
     void read_slot_logits(std::uint32_t, std::span<float> out) const {
         if (!scores) throw std::logic_error("read without scores");
+        if (finite_rows) {
+            std::ranges::fill(out, -4.0F);
+            out[score_id] = 3.0F;
+            out[2U] = 2.0F;
+            return;
+        }
         std::ranges::fill(out, -1.0F);
         out[score_id] = 100.0F;
     }
     void bind_slot(std::uint32_t, std::uint64_t, std::span<const std::uint32_t> traits) {
         check(traits.size() == 1U, "resident request score trait");
         scores = traits.front() != 0U;
-        score_bindings.push_back(scores);
+        score_bindings.push_back(traits.front());
     }
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("prompt in one call");
         context.assign(prompt.begin(), prompt.end());
         ++prefills;
-        score_id = next(context);
+        score_id = finite_rows ? (prompt.front() == 0U ? 1U : 3U) : next(context);
         return score_id;
     }
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
         auto c = context;
         for (std::size_t r = 0; r < ids.size(); ++r) {
             c.push_back(ids[r]);
-            top[r] = next(c);
+            top[r] = finite_rows ? score_id : next(c);
         }
         score_id = top.back();
         if (ids.size() > 1U) ++windows;
@@ -460,7 +470,8 @@ public:
     void release_slot(std::uint32_t) { context.clear(); }
     void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>& out) { out.clear(); }
     std::vector<std::uint32_t> context;
-    std::vector<bool> score_bindings;
+    std::vector<std::uint32_t> score_bindings;
+    bool finite_rows = false;
     bool scores = false;
     std::uint32_t score_id = 0;
     unsigned prefills = 0, windows = 0;
@@ -521,9 +532,103 @@ std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, 
         all.push_back(std::move(ids));
     }
     check(all.size() == 3U && all[0] == all[1] && all[0] == all[2], "resident lane preserves all ids across score policies");
-    check(slot->score_bindings == std::vector<bool>{false, true, false}, "greedy, sampled, greedy score requests");
+    check(slot->score_bindings == std::vector<std::uint32_t>{0U, 2U, 0U}, "greedy, sampled, greedy score requests");
     windows = slot->windows;
     return all.empty() ? std::vector<std::uint32_t>{} : all[0];
+}
+
+void score_demand() {
+    using Ids = std::vector<std::uint32_t>;
+    struct Case {
+        sv::LogitTransform policy;
+        Ids prompt, expected;
+        bool sample = false;
+    };
+    const Case presence{{1.5, 0, 1, {}}, {0, 2}, {1, 2, 1, 1, 1}};
+    const Case frequency{{0, 0.6, 1, {}}, {0, 2}, {1, 1, 2, 1, 2, 1}};
+    const Case repetition{{0, 0, 2, {}}, {0, 1}, {2, 1, 1, 1}};
+    const Case bias{{0, 0, 1, {{2U, 1.5}}}, {0, 2}, {2, 2, 2}};
+    const Case plain{{}, {0, 2}, {1, 1, 1}};
+    const Case scored{{}, {3, 1}, {3, 3}, true};
+    // An old scored row has its peak on 3. Biasing 1 by 0.5 selects 1
+    // only on the fresh row, and biasing 2 by 1.5 flips its raw winner.
+    const Case fresh{{0, 0, 1, {{1U, 0.5}}}, {0, 2}, {1}};
+    const Case sampled_bias{bias.policy, bias.prompt, bias.expected, true};
+    const auto run = [&](std::initializer_list<Case> cases, bool ids_only) {
+        FakeSlot* slot = nullptr;
+        e::LeaderAssets assets;
+        assets.backend = fake_backend(slot, "off", 4096U);
+        assets.config = pr::cohort_config(4096U, "off", 0U);
+        assets.greedy_id_only = ids_only;
+        assets.arrival_gather = {};
+        slot->finite_rows = true;
+        e::CohortOwner owner(assets);
+        Ids bindings;
+        for (const auto& test : cases) {
+            sv::GenerationJob job;
+            job.prompt = test.prompt;
+            job.max_tokens = static_cast<std::uint32_t>(test.expected.size());
+            if (test.sample) {
+                job.sampling.temperature = 0.5;
+                job.sampling.top_k = 1U;
+                job.sampling.seeded = true;
+            }
+            if (test.policy.active()) {
+                auto spec = std::make_shared<sv::ConstraintSpec>();
+                spec->transform = test.policy;
+                spec->prompt_ids = job.prompt;
+                job.constraint = std::move(spec);
+            }
+            bindings.push_back(test.policy.active() ? 1U : test.sample ? 2U : ids_only ? 0U : 1U);
+            auto ticket = owner.queue().submit(job);
+            if (!ticket) throw std::runtime_error("score policy request refused");
+            for (unsigned step = 0; step < 100U; ++step) {
+                const auto q = owner.queue().snapshot();
+                if (!q.running && !q.queued) break;
+                owner.session().runtime().step(false);
+            }
+            bool done = false;
+            const auto ids = ticket->wait(std::chrono::milliseconds(0), done, false);
+            check(done && ticket->error().empty() && ids == test.expected, "complete full-row selection oracle");
+            const auto verdict = ticket->stats().constraint;
+            check(test.policy.active() ? (verdict && verdict->profile_rows == ids.size()) : !verdict,
+                  "one committed decision per transformed token");
+        }
+        check(slot->score_bindings == bindings, "consumer finalized before binding each reused slot");
+    };
+    for (const auto& cold : {presence, frequency, repetition, bias}) run({cold, plain}, true);
+    for (const bool ids_only : {true, false}) {
+        run({scored, bias, plain, scored, fresh, sampled_bias, plain}, ids_only);
+        run({plain, bias, scored, plain}, ids_only);
+    }
+}
+
+void session_witness(const std::filesystem::path& root) {
+    sv::CohortCliResult result;
+    result.suffix_ids = {1U, 2U};
+    result.restored = pr::kPoolRows;
+    check(!result.suffix_matches_after_restore(pr::kPoolRows), "uncontrolled session is not an identity witness");
+    result.control_ids = result.suffix_ids;
+    check(result.suffix_matches_after_restore(pr::kPoolRows), "aligned hit with a complete matching control");
+    for (const auto rows : {0U, 1U}) {
+        result.restored = rows;
+        check(!result.suffix_matches_after_restore(pr::kPoolRows), "miss or unaligned reuse cannot certify a hit");
+    }
+    const auto model = root / "state-model";
+    std::filesystem::create_directories(model);
+    write(model / "weights", "first");
+    auto options = e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "exact", "--session-cache-mb", "8",
+                                                            "--model", model.string()});
+    const auto original = e::local_state_identity(options, {});
+    write(model / "weights", "updated");
+    const auto replacement = e::local_state_identity(options, {});
+    check(original != replacement, "changed checkpoint at the same path invalidates the saved turn");
+    options.pair.expert_pack = (root / "experts").string();
+    write(options.pair.expert_pack, "a");
+    const auto packed = e::local_state_identity(options, {});
+    write(options.pair.expert_pack, "bb");
+    check(packed != replacement && packed != e::local_state_identity(options, {}) &&
+          packed != e::local_state_identity(options, "changed"), "a changed pack invalidates the saved turn");
 }
 
 void prefill_identity_binding() {
@@ -971,6 +1076,8 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(root, ignored);
         shell_tests(root);
         parity_tests();
+        score_demand();
+        session_witness(root);
         prefill_identity_binding();
         mixed_round_binding();
         draft_lanes_binding();

@@ -48,6 +48,7 @@ public:
 
 private:
     std::uint32_t open_prompt(std::span<const std::uint32_t> prompt, std::uint32_t base) {
+        final_.clear();
         if (base != 0U) device_.rewind(base);
         else device_.reset();
         position_ = base + static_cast<std::uint32_t>(prompt.size());
@@ -114,6 +115,7 @@ public:
         return position_;
     }
     void receive_group_scores() {
+        final_.clear();
         if (scores_) receive_scores(link_, final_);
     }
     void finish_group_decode() {
@@ -121,7 +123,10 @@ public:
         ++position_;
     }
     void commit_group_window(std::uint32_t rows, std::uint32_t keep) {
-        if (keep < rows) device_.rewind(position_ + keep);
+        if (keep < rows) {
+            final_.clear();
+            device_.rewind(position_ + keep);
+        }
         position_ += keep;
     }
 
@@ -130,11 +135,12 @@ private:
         if (ids.empty() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
         if (read_scores && !scores_) throw std::logic_error("ernie pair: verify scores were not enabled");
+        final_.clear();
         send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size()), read_scores ? 1U : 0U});
         // The window in ONE forward of k rows (shared verify window): the rank's rows are batch invariant (bits of every
         // row = the serial one-row step, decode-timing identity of fd5cd0e0f9); one contiguous seam send.
         const auto rows = static_cast<unsigned>(ids.size());
-        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, false});
+        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, exec::Phase::verify});
         if (seam.size() != std::size_t{rows} * kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
         link_.send(std::as_bytes(seam));
     }
@@ -148,12 +154,13 @@ public:
     [[nodiscard]] bool final_logits_supported() const { return scores_; }
     [[nodiscard]] std::uint32_t logit_width() const { return vocab_; }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
-        if (row != 0U || out.size() != final_.size()) throw std::logic_error("ernie pair: final logits row");
+        if (!opened_ || !scores_ || row != 0U || out.empty() || out.size() != vocab_ || out.size() != final_.size())
+            throw std::logic_error("ernie pair: final logits row");
         std::copy(final_.begin(), final_.end(), out.begin());
     }
     void read_slot_window_logits(std::uint32_t, std::uint32_t row, std::span<float> out) const {
         const auto vocab = logit_width();
-        if (out.size() != vocab || std::size_t(row + 1U) * vocab > final_.size())
+        if (!opened_ || !scores_ || !vocab || out.size() != vocab || row >= final_.size() / vocab)
             throw std::logic_error("ernie pair: missing verify logits row");
         std::ranges::copy(std::span(final_).subspan(std::size_t(row) * vocab, vocab), out.begin());
     }
@@ -164,7 +171,10 @@ public:
         live_ = false;
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {
-        if (keep < ids.size()) device_.rewind(position_ + keep);
+        if (keep < ids.size()) {
+            final_.clear();
+            device_.rewind(position_ + keep);
+        }
         send_window(WindowCommand{WindowOp::commit, keep});
         position_ += keep;
     }
@@ -176,6 +186,7 @@ public:
         if (!opened_) return;
         send_window(WindowCommand{WindowOp::end, 0U});
         opened_ = started_ = false;
+        final_.clear();
     }
     void abort() {
         if constexpr (requires { link_.abort(std::string{}); }) {

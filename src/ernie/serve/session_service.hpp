@@ -22,6 +22,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::weight::rot_lut::family { struct Binding; }
 
@@ -94,6 +95,7 @@ struct Options {
 [[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
 [[nodiscard]] std::string tokenizer_path(const Options&);
+[[nodiscard]] session::Identity local_state_identity(const Options&, std::string_view rot_lut_tag);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
 [[nodiscard]] sv::Json effective_config(const Options&);
 // Whether aligned prompt and reply reuse runs on this route, and why not when it does not. One node and the layer pair

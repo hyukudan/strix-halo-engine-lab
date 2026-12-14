@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <optional>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -56,87 +56,99 @@ inline void deduplicate(std::vector<std::uint32_t>& ids) {
 
 // One small overlay per speculative window. The committed map remains untouched until publication.
 using Counts = std::pair<std::uint32_t, std::uint64_t>;
-
-// A caller can supply unordered, repeated prompt IDs. Validate the entire union before changing a
-// logit and visit only touched IDs. Retain the bitmap per worker, never per vocabulary per request.
-struct Membership {
-    std::vector<bool> seen;
-    std::vector<std::uint32_t> ids;
-
-    void start(std::size_t size) {
-        for (auto id : ids) seen[id] = false;
-        ids.clear();
-        if (seen.size() < size) seen.resize(size);
-    }
-    void add(std::uint32_t id, std::size_t size) {
-        if (id >= size) throw std::out_of_range("token penalty outside vocabulary");
-        if (!seen[id]) {
-            ids.push_back(id);
-            seen[id] = true;
-        }
-    }
-};
 }  // namespace penalty_detail
 
-// Applies the penalties to row[token]. Staged IDs are distinct and counts are additional occurrences.
+// The prompt is immutable. Repetition visits each distinct prompt ID once,
+// followed by the reply and staged IDs outside that set. IDs act on independent logits.
+// Keep the original length for sampler positions, including repeated tokens.
+// Staged IDs are distinct and their counts are occurrences in addition to the reply.
+class TokenPenaltyPlan {
+public:
+    TokenPenaltyPlan() = default;
+    TokenPenaltyPlan(TokenPenalties penalties, std::span<const std::uint32_t> prompt)
+        : penalties_(penalties), prompt_size_(prompt.size()) {
+        validate_token_penalties(penalties_);
+        if (penalties_.repetition == 1.0) return;
+        repeated_.assign(prompt.begin(), prompt.end());
+        penalty_detail::deduplicate(repeated_);
+    }
+    [[nodiscard]] const TokenPenalties& penalties() const noexcept { return penalties_; }
+    [[nodiscard]] std::size_t prompt_size() const noexcept { return prompt_size_; }
+
+    void apply(std::span<float> row, const TokenCounts& reply,
+               std::span<const penalty_detail::Counts> staged = {}) const {
+        const auto& p = penalties_;
+        if (p.repetition != 1.0) {
+            // Validate the whole union before touching the first logit.
+            if (!repeated_.empty() && repeated_.back() >= row.size())
+                throw std::out_of_range("token penalty outside vocabulary");
+            for (const auto& entry : reply)
+                if (entry.first >= row.size()) throw std::out_of_range("token penalty outside vocabulary");
+            for (const auto& entry : staged)
+                if (entry.first >= row.size()) throw std::out_of_range("token penalty outside vocabulary");
+            const auto repeat = [&](std::uint32_t id) {
+                auto& v = row[id];
+                v = static_cast<float>(v > 0 ? v / p.repetition : v * p.repetition);
+            };
+            for (const auto token : repeated_) repeat(token);
+            for (const auto& entry : reply)
+                if (!std::ranges::binary_search(repeated_, entry.first)) repeat(entry.first);
+            for (const auto& entry : staged)
+                if (!std::ranges::binary_search(repeated_, entry.first) && !reply.contains(entry.first))
+                    repeat(entry.first);
+        }
+        if (p.presence == 0.0 && p.frequency == 0.0) return;
+        const auto subtract = [&](std::uint32_t token, std::uint64_t count) {
+            if (token >= row.size()) throw std::out_of_range("token penalty outside vocabulary");
+            auto& logit = row[token];
+            logit -= static_cast<float>(p.presence);
+            logit -= static_cast<float>(p.frequency * static_cast<double>(count));
+        };
+        for (const auto& [token, count] : reply) {
+            const auto extra =
+                std::find_if(staged.begin(), staged.end(), [token](auto entry) { return entry.first == token; });
+            subtract(token, count + (extra == staged.end() ? 0U : extra->second));
+        }
+        for (const auto& [token, count] : staged)
+            if (!reply.contains(token)) subtract(token, count);
+    }
+
+private:
+    TokenPenalties penalties_;
+    std::size_t prompt_size_ = 0;
+    std::vector<std::uint32_t> repeated_;
+};
+
+// One-shot callers. Repeated selection owns a single plan per request.
 inline void apply_token_penalties(std::span<float> row, const TokenPenalties& p,
                                   std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts,
                                   std::span<const penalty_detail::Counts> staged = {}) {
-    if (p.repetition != 1.0) {
-        thread_local penalty_detail::Membership members;
-        members.start(row.size());
-        for (const auto token : prompt_ids) members.add(token, row.size());
-        for (const auto& entry : reply_counts) members.add(entry.first, row.size());
-        for (const auto& entry : staged) members.add(entry.first, row.size());
-        for (const auto token : members.ids) {
-            auto& logit = row[token];
-            logit = static_cast<float>(logit > 0 ? logit / p.repetition : logit * p.repetition);
-        }
-    }
-    if (p.presence == 0.0 && p.frequency == 0.0) return;
-    const auto subtract = [&](std::uint32_t token, std::uint64_t count) {
-        if (token >= row.size()) throw std::out_of_range("token penalty outside vocabulary");
-        auto& logit = row[token];
-        logit -= static_cast<float>(p.presence);
-        logit -= static_cast<float>(p.frequency * static_cast<double>(count));
-    };
-    for (const auto& [token, count] : reply_counts) {
-        const auto extra = std::find_if(staged.begin(), staged.end(), [token](auto entry) { return entry.first == token; });
-        subtract(token, count + (extra == staged.end() ? 0U : extra->second));
-    }
-    for (const auto& [token, count] : staged)
-        if (!reply_counts.contains(token)) subtract(token, count);
+    TokenPenaltyPlan(p, prompt_ids).apply(row, reply_counts, staged);
 }
 
-// The history of one request for a serial owner: the prompt, then every accepted reply token in order. A neutral
-// request keeps no history: the prompt is copied only when a penalty is active.
+// A serial owner records accepted reply tokens only for an active penalty.
+// Some standard libraries allocate buckets and a sentinel even for an empty map.
 class TokenPenaltyHistory {
 public:
     TokenPenaltyHistory() = default;
-    TokenPenaltyHistory(const TokenPenalties& penalties, std::span<const std::uint32_t> prompt) : penalties_(penalties) {
-        validate_token_penalties(penalties_);
+    TokenPenaltyHistory(const TokenPenalties& penalties, std::span<const std::uint32_t> prompt)
+        : plan_(penalties, prompt) {
         if (active()) reply_.emplace();
-        if (penalties_.repetition != 1.0) {
-            prompt_.assign(prompt.begin(), prompt.end());
-            penalty_detail::deduplicate(prompt_);
-        }
     }
-    [[nodiscard]] bool active() const noexcept { return penalties_.active(); }
-    [[nodiscard]] const TokenPenalties& penalties() const noexcept { return penalties_; }
+    [[nodiscard]] bool active() const noexcept { return penalties().active(); }
+    [[nodiscard]] const TokenPenalties& penalties() const noexcept { return plan_.penalties(); }
     [[nodiscard]] const TokenCounts& reply_counts() const noexcept { return reply_ ? *reply_ : empty_reply_; }
     [[nodiscard]] std::uint64_t reply_tokens() const noexcept { return accepted_; }
     void apply(std::span<float> row) const {
-        if (active()) apply_token_penalties(row, penalties_, prompt_, *reply_);
+        if (reply_) plan_.apply(row, *reply_);
     }
     void accept(std::uint32_t token) {
-        if (active()) ++(*reply_)[token];
+        if (reply_) ++(*reply_)[token];
         ++accepted_;
     }
 
 private:
-    TokenPenalties penalties_{};
-    std::vector<std::uint32_t> prompt_;
-    // Some standard libraries allocate buckets and a sentinel even for an empty map.
+    TokenPenaltyPlan plan_;
     inline static const TokenCounts empty_reply_{};
     std::optional<TokenCounts> reply_;
     std::uint64_t accepted_ = 0;

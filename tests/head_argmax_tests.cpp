@@ -4,6 +4,7 @@
 // adapters' words follow from one Pick (Qwen: index or none on non-finite; DS41: value / index / finite; GLM: token /
 // nonfinite / logit bits).
 #include "strix/head_argmax.hpp"
+#include "strix/core/head_readback.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/quality/scl.hpp"
 #include "head_argmax_planted_rows.hpp"
@@ -256,9 +257,75 @@ void check_hip_key_order() {
               "HIP-shaped subnormal top-2 across partials");
     }
 }
+// Exercise the scheduling and transfer policy without a device. Reject
+// nonfinite rows exactly as the resident greedy producer does.
+void compact_head_rows() {
+    namespace core = strix::core;
+    constexpr unsigned width = 4U;
+    const auto nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> logits{1, 3, 3, 2, -0.0F, 0.0F, -1, -2, nan, 5, 6, 7, 1, 2, inf, 3,
+                                    1, 2, 4, -1, 0, 3, 2, 9};
+    struct Reader {
+        std::span<const float> data;
+        unsigned reductions = 0, waits = 0;
+        std::size_t copied = 0;
+        void reduce() { ++reductions; }
+        void copy(std::size_t first, std::span<float> out) {
+            copied += out.size();
+            std::ranges::copy(data.subspan(first * width, out.size()), out.begin());
+        }
+        void wait() { ++waits; }
+        std::uint32_t token(std::size_t i) const {
+            check(waits != 0U && reductions == 1U, "readback consumed an unfenced pick");
+            const auto p = ha::reference(data.subspan(i * width, width));
+            return p.nonfinite ? ha::kNone : p.index;
+        }
+    };
+    const std::vector<std::uint32_t> expected{1U, 0U, 0U, 2U, 2U, 3U};
+    std::vector<std::uint32_t> ids(expected.size());
+    Reader plain{logits};
+    core::read_head_rows(plain, width, ids);
+    check(ids == expected && plain.copied == 2U * width && plain.waits == 3U,
+          "id-only readback must replay only rejected rows");
+    Reader all{logits};
+    std::vector<float> full(logits.size());
+    const core::ScoreReadback full_copy[]{{0U, full}};
+    core::read_head_rows(all, width, ids, full_copy);
+    check(ids == expected && all.reductions == 0U && all.waits == 1U &&
+              std::memcmp(full.data(), logits.data(), full.size() * sizeof(float)) == 0,
+          "full-score readback changed raw bits or added a reduction");
+    Reader mixed{logits};
+    std::vector<float> last(width), window(2U * width);
+    const core::ScoreReadback sparse[]{{2U, window}, {5U, last}};
+    core::read_head_rows(mixed, width, ids, sparse);
+    check(ids == expected && mixed.copied == 3U * width && mixed.waits == 1U &&
+              std::memcmp(window.data(), logits.data() + 2U * width, window.size() * sizeof(float)) == 0 &&
+              std::memcmp(last.data(), logits.data() + 5U * width, last.size() * sizeof(float)) == 0,
+          "mixed final and verify rows lost their order or transferred unused logits");
+    Reader baseline{logits};
+    std::vector<float> held, host_last(width), host_window(2U * width);
+    const core::ScoreReadback host_copies[]{{2U, host_window}, {5U, host_last}};
+    std::vector<std::uint32_t> original(ids.size());
+    core::read_head_rows(baseline, width, original, host_copies, &held);
+    check(original == ids && baseline.copied == logits.size() && baseline.waits == 1U && !baseline.reductions &&
+              std::memcmp(host_window.data(), window.data(), window.size() * sizeof(float)) == 0 &&
+              std::memcmp(host_last.data(), last.data(), last.size() * sizeof(float)) == 0,
+          "full and compact schedules disagree on ids or retained score bits");
+    for (const auto& bad : {core::ScoreReadback{3U, last}, core::ScoreReadback{6U, last},
+                            core::ScoreReadback{4U, std::span(last).first(3U)}, core::ScoreReadback{5U, {}}}) {
+        Reader invalid{logits};
+        const core::ScoreReadback wrong[]{{2U, window}, bad};
+        bool rejected = false;
+        try { core::read_head_rows(invalid, width, ids, wrong); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected && !invalid.copied && !invalid.reductions, "bad readback layout published partial work");
+    }
+}
+
 }  // namespace
 
 int main() {
+    compact_head_rows();
     std::mt19937 rng(20261119U);
     const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
     const std::uint32_t chunk_set[] = {1, 2, 3, 7, 64, 121, 128};

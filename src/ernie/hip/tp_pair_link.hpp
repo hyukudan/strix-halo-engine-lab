@@ -64,7 +64,7 @@ public:
             rank_ = std::make_unique<TpRank>(settings.rank, settings.model, settings.context,
                                              ::strix::pair::GatherFn{&late_, &LateGather::fn}, stream_, drafter,
                                              plan_.wide_prefill, plan_.split_head, settings.prompt_e4m3_f16, prefill_rows,
-                                             settings.decoded_tile, settings.index_bf16);
+                                             settings.decoded_tile, settings.index_bf16, settings.schedule);
             gather_ = std::make_unique<xport::tp_gather::HipPairGather>(
                 std::move(opened), settings.rank, TpRank::gather_bytes(plan_.wide_prefill, prefill_rows), stream_,
                 plan_.channel);

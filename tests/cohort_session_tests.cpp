@@ -557,7 +557,12 @@ void exercise_logit_transforms() {
     sv::CohortConfig config;
     config.prompt_share = 0.0;
     config.context_draft = false;
-    sv::CohortSession session(queue, backend, config);
+    sv::CohortSessionHooks hooks;
+    hooks.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) { request.traits = {31U}; };
+    hooks.finalize_scores = [](sv::CohortOutput output, auto& traits) {
+        traits.push_back(static_cast<std::uint32_t>(output));
+    };
+    sv::CohortSession session(queue, backend, config, hooks);
     session.set_fake_clock(1.0);
     auto& runtime = session.runtime();
     sv::ApiConfig api;
@@ -584,8 +589,14 @@ void exercise_logit_transforms() {
         return request;
     };
     const auto run = [&](const sv::GenerationJob& request) {
+        const auto before = backend.bound.size();
         const auto ticket = queue.submit(request);
         drain_owner(runtime, queue);
+        const auto expected = request.constraint ? sv::CohortOutput::scores :
+                              request.sampling.temperature > 0 ? sv::CohortOutput::sampled : sv::CohortOutput::greedy;
+        check(backend.bound.size() == before + 1U &&
+                  backend.bound.back() == std::vector<std::uint32_t>{31U, static_cast<std::uint32_t>(expected)},
+              "finalize the effective consumer after prepare and before binding");
         return ticket;
     };
 

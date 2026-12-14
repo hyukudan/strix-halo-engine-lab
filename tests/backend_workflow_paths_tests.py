@@ -136,6 +136,7 @@ REQUIRED = {
         "apps/gemma4_serve_main.cpp",
         "apps/hy4_ref_main.cpp",
         "tests/wfmt/intel_queue.cpp",
+        "data/catalog/**",
         "src/core/**",
         "src/exec/**",
         "src/attn_core/**",
@@ -173,6 +174,7 @@ REQUIRED = {
         "tests/mtp_profile_data_tests.cpp",
         "tests/gpu_port_host_tests.cpp",
         "tests/vulkan*",
+        "tests/vulkan/**",
         "tests/metal*",
         "tests/metal/**"
     ]

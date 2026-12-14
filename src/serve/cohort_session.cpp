@@ -508,6 +508,10 @@ void CohortSession::turn(SessionRuntime& owner) {
                     request.selection_reads_logits = true;
                     request.sampling = {};  // the selection owns every draw, including on a drafted window
                 }
+                const auto output = request.resolved_output();
+                if (output == CohortOutput::scores && !backend_.supports_final_logits())
+                    throw std::invalid_argument("selection: this cohort backend cannot read final logits");
+                if (owner_.finalize_scores) owner_.finalize_scores(output, request.traits);
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
                 // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default

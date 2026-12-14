@@ -7,7 +7,7 @@
 #include <cstdint>
 #include "mm_dimensions.hpp"
 #include <memory>
-#include "core/weight_file_source.hpp"
+#include "core/weight_load_queue.hpp"
 #include "strix/file_snapshot.hpp"
 #include <map>
 #include <stdexcept>
@@ -49,7 +49,7 @@ private:
     std::string dir_;
     std::vector<int> fds_;
     std::vector<int> direct_;  // 1 if opened with O_DIRECT
-    std::vector<std::unique_ptr<strix::core::FileWeightSource>> sources_;
+    std::vector<std::unique_ptr<strix::core::WeightSource>> sources_;
     std::map<std::string, TensorInfo> tensors_;
     std::uint8_t* bounce_ = nullptr;
     std::uint64_t bytes_read_ = 0;

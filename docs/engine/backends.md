@@ -235,13 +235,50 @@ resource states, then binds the existing whole-operation launch APIs such as
 the Qwen dense/attention launchers. Its public header needs no CUDA types.
 No CUDA implementation or rerouting is introduced here.
 
-A Vulkan implementation can own buffer/memory allocations, staging mappings,
-command submissions and fence/timeline dependencies behind these handles.
-An Intel SYCL/Level Zero implementation can own context allocations, queues,
-copy submissions and events similarly. Both must preserve host-span lifetime,
-explicit unsupported results, batch boundaries and drain behavior. CPU proves
-the contract without a device SDK; it does not prove those device implementations
-or allow unimplemented operations to be reported as supported.
+Backends own their allocations, queues, staging mappings and completion
+objects. Each implementation must preserve host-span lifetime, explicit
+unsupported results, batch boundaries and drain behavior.
+
+## Vulkan RMSNorm
+
+`STRIX_BACKEND_VULKAN=ON` builds an operator reference on Windows and Linux.
+`build_info()` reports native compilation, shader format, compiler and digest.
+A build without headers provides the refusal stub. A build with headers
+but no GLSL compiler can inspect the runtime and refuses dispatch before
+allocating any RMSNorm buffers. A loader or driver is needed only for
+native execution.
+
+`open_reference()` accepts borrowed FP32 spans, including aliased input
+and output, and completes synchronously. `open_runtime()` also supports
+`prepare(tensors, steps)`. The batch owns input and scale copies until
+the caller replaces them. Each intermediate and output has one producer.
+Write every input before the first execution. Read only declared outputs
+after a successful execution. A write invalidates prior results. Use one
+owner thread per runtime and its batches.
+
+The pool leases whole buffers at offset zero. Automatic selection prefers
+host-visible device-local memory and uses transfer buffers for local-only
+storage. Noncoherent mappings are flushed before a submission and invalidated
+after its fence. A batch records one command buffer with a descriptor set
+per step and barriers for data dependencies. A failed submission poisons
+the queue. Unknown completion retains the slot and buffers until a drain can
+establish retirement. Statistics separate host copies from transfer bytes.
+
+With testing enabled, `strix-vulkan-runtime` exercises admission, reuse and
+failure injection without an SDK. `strix-vulkan-build` checks the build
+contract and missing loader. Compiled shaders have a Python interface
+test and a `spirv-val` test when the respective tools are available.
+To run `strix-vulkan-software`, enable `STRIX_VULKAN_SOFTWARE_TESTS` and
+set `STRIX_VULKAN_TEST_LOADER` to an absolute CPU implementation path or
+isolate the system loader to a CPU driver. `STRIX_VULKAN_TEST_VALIDATION`
+requires the validation layer and fails the fixture on reported errors.
+
+The scheduling reference is a single dispatch of the same shader on the
+same implementation. EXACT comparisons check every output bit across
+borrowed, mapped, staged and resident schedules. An independent serial
+FP32 check allows four ULP for finite results and checks exceptional
+classes separately. Software execution establishes functional coverage
+only. Hardware performance, model execution and serving remain unqualified.
 
 ## Build and qualification
 

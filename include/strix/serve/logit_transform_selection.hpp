@@ -22,19 +22,25 @@
 
 namespace strix::serve {
 
-// Apply logit-transform-v1 to a final logits row in place before selection: the shared token penalties
-// (strix/token_penalties.hpp: repetition over prompt and reply ids, presence and frequency over the reply), then
-// logit_bias. Throws ConstraintError when the transformed row is not finite.
-inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
-                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts,
-                                  std::span<const penalty_detail::Counts> staged = {}) {
-    apply_token_penalties(row, t.penalties(), prompt_ids, reply_counts, staged);
-    for (const auto& [token, bias] : t.bias) {
+// Apply logit-transform-v1 before selection. Repetition and the two
+// additive penalties precede the ordered bias entries. Reject nonfinite rows.
+inline void apply_indexed_logit_transform(std::span<float> row, const TokenPenaltyPlan& plan,
+                                          std::span<const std::pair<std::uint32_t, double>> bias,
+                                          const TokenCounts& reply_counts,
+                                          std::span<const penalty_detail::Counts> staged = {}) {
+    plan.apply(row, reply_counts, staged);
+    for (const auto& [token, delta] : bias) {
         if (token >= row.size()) throw std::out_of_range("logit transform token outside vocabulary");
-        row[token] += static_cast<float>(bias);
+        row[token] += static_cast<float>(delta);
     }
     for (const auto value : row)
         if (!std::isfinite(value)) throw ConstraintError("nonfinite transformed logits");
+}
+
+inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
+                                  std::span<const std::uint32_t> prompt_ids, const TokenCounts& reply_counts,
+                                  std::span<const penalty_detail::Counts> staged = {}) {
+    apply_indexed_logit_transform(row, TokenPenaltyPlan(t.penalties(), prompt_ids), t.bias, reply_counts, staged);
 }
 
 // Host row selection for a logit transform and/or a thinking budget. An unforced row selects the lowest-id
@@ -45,16 +51,10 @@ inline void apply_logit_transform(std::span<float> row, const LogitTransform& t,
 // runs after the backend commit and never allocates (seal() stages it), so it cannot fail or publish part of a window.
 class LogitTransformSelection final : public MtpSelectionTransaction {
 public:
-    LogitTransformSelection(LogitTransform transform, std::vector<std::uint32_t> prompt,
+    LogitTransformSelection(LogitTransform transform, const std::vector<std::uint32_t>& prompt,
                             std::shared_ptr<TokenSampler> sampler = {})
-        : transform_(std::move(transform)), prompt_size_(prompt.size()), sampler_(std::move(sampler)),
-          state_(std::make_shared<State>()) {
-        validate_token_penalties(transform_.penalties());
-        if (transform_.repetition != 1.0) {
-            prompt_ = std::move(prompt);
-            penalty_detail::deduplicate(prompt_);
-        }
-    }
+        : transform_(std::move(transform)), prompt_size_(prompt.size()), plan_(transform_.penalties(), prompt),
+          sampler_(std::move(sampler)), state_(std::make_shared<State>()) {}
 
     // Thinking-only requests do not copy the prompt into their ConstraintSpec. Their draws still
     // start at the full prompt length, including any expanded media rows.
@@ -84,7 +84,7 @@ public:
                     else ++it->second;
                 }
             }
-            apply_logit_transform(row_, transform_, prompt_, state_->reply, overlay_);
+            apply_indexed_logit_transform(row_, plan_, transform_.bias, state_->reply, overlay_);
             row = row_;
         }
         std::optional<std::uint32_t> forced;
@@ -213,7 +213,7 @@ private:
 
     LogitTransform transform_;
     std::size_t prompt_size_;  // absolute draw positions include every original prompt ID
-    std::vector<std::uint32_t> prompt_;
+    TokenPenaltyPlan plan_;      // validated penalties and the distinct prompt IDs
     std::vector<penalty_detail::Counts> overlay_;
     std::shared_ptr<TokenSampler> sampler_;
     std::shared_ptr<State> state_;

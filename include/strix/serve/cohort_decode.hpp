@@ -859,6 +859,9 @@ public:
     [[nodiscard]] virtual bool decode_rows_reusable() const { return false; }
     // A read-only upper bound for fixed_prefill_row_bytes. Unknown provenance is a miss.
     [[nodiscard]] virtual std::uint64_t lane_prefill_rows(const session::RankState&) const { return 0U; }
+    // A phase-sensitive decoder may reuse only a leading part of a turn as
+    // prompt input. Bound both the token index and the captured lane image.
+    [[nodiscard]] virtual std::uint64_t lane_reuse_limit(std::uint32_t) const { return UINT64_MAX; }
     // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
     // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
     [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
@@ -956,6 +959,12 @@ struct CohortRequest {
     // A policy refusal (MtpSelectionError) ends the request with that error.
     std::shared_ptr<MtpSelectionTransaction> selection = {};
     bool selection_reads_logits = false;
+    // Resolve only after the policy has taken ownership of any sampler. A
+    // serial selection consumes one final row, including at temperature zero.
+    [[nodiscard]] CohortOutput resolved_output() const noexcept {
+        if (selection) return selection_reads_logits ? CohortOutput::scores : CohortOutput::greedy;
+        return token_sampling_enabled(sampling) ? CohortOutput::sampled : CohortOutput::greedy;
+    }
     // (Appended last, so positional initialisers of the leading fields stay valid.)
     // The engine's context ceiling: the most ids the lane can emit before its context is full (0 = none: a request
     // with prompt + max_tokens > max_positions is refused). When set, the request runs to min(max_tokens,
