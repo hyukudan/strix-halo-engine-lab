@@ -521,6 +521,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ENGRAM_PIECE_READ` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ENGRAM_READY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_DS41_ENGRAM_RN` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_ENGRAM_ROWS_FUSED` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_ENGRAM_SPLIT_READ` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_ENGRAM_THREADS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ENGRAM_TP` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |

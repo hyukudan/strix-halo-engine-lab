@@ -104,6 +104,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_ENGRAM_PIECE_READ", PrefillLeverClass::cached},
     {"STRIX_DS41_ENGRAM_READY", PrefillLeverClass::reload},
     {"STRIX_DS41_ENGRAM_RN", PrefillLeverClass::cached},
+    {"STRIX_DS41_ENGRAM_ROWS_FUSED", PrefillLeverClass::cached},
     {"STRIX_DS41_ENGRAM_SPLIT_READ", PrefillLeverClass::runtime},
     {"STRIX_DS41_ENGRAM_THREADS", PrefillLeverClass::reload},
     {"STRIX_DS41_ENGRAM_TP", PrefillLeverClass::cached},

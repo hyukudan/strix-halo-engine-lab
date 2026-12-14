@@ -204,6 +204,7 @@ int main() {
     using strix::moe::CombineForm;
     std::mt19937 rng(20261118U);
     rows_case<RowPrepForm::decode, RowScale::e8m0_per32, 256U>(rng, 37U, 12U, "decode ds41 e8m0_per32 x 256 == reference");
+    rows_case<RowPrepForm::decode_bf16, RowScale::e8m0_per32, 256U>(rng, 37U, 12U, "decode_bf16 ds41 e8m0_per32 x 256 == reference");
     rows_case<RowPrepForm::head_rms_bf16, RowScale::none, 96U>(rng, 41U, 16U, "head_rms_bf16 hy4 96 x 16 heads == reference");
     route_case<strix::hy4::preset::route>(rng, 64U, "hy4 preset 512 / 16 == route_select_ref");
     route_case<kSigmoid288>(rng, 64U, "sigmoid 288 / 8 x 2.5 (GLM-5 policy) == route_select_ref");
