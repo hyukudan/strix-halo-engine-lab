@@ -110,6 +110,25 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
         const auto actual=generated(response(http(api,request)));
         CHECK(actual==sampled_ids(request));
     }
+    // The serial sampler accepts the full float temperature and uint64 seed
+    // ranges. HTTP must not impose its generic temperature-2 cutoff.
+    for (double temperature : {0.0, 1.0, 3.0, 100.0}) {
+        auto request = body();
+        request.set("temperature",temperature);
+        CHECK(generated(response(http(api,request))) == sampled_ids(request));
+    }
+    auto wide_seed = body();
+    wide_seed.set("seed",Json(UINT64_MAX));
+    CHECK(e::parse_chat_request(wide_seed).generation.sampling.seed == UINT64_MAX);
+    CHECK(http(api,wide_seed).status == 200);
+    for (auto key : {"temperature","top_p","min_p"}) {
+        auto tiny_value = body();
+        tiny_value.set(key, 1e-50);
+        CHECK(http(api,tiny_value).status == 400);
+        bool rejected = false;
+        try { (void)e::parse_chat_request(tiny_value); } catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+    }
     const auto shared=g::serve::api_tokenizer(tok);
     CHECK(shared->encode("<bos> hi")==tok->encode("<bos> hi"));
     CHECK(shared->encode("<bos> hi",false)==tok->encode("<bos> hi",false));
@@ -143,7 +162,7 @@ void invalid(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const 
     for(const auto* path:{"/v1/chat/completions","/v1/messages","/v1/responses"}) {
         for(const auto& field:std::vector<std::pair<std::string,Json>>{{"logprobs",true},{"min_p",1.0},{"presence_penalty",1},
             {"response_format",Json(Json::Object{{"type","json_object"}})},{"ngram_draft",true},{"session","public"},
-            {"dflash","invalid"},{"temperature",-1},{"temperature",1e-50},{"temperature",3.5},
+            {"dflash","invalid"},{"temperature",-1},{"temperature",1e-50},{"temperature",100.01},
             {"stream",1},{"unknown_policy",true},{"max_tokens",1.5}}) {
             auto request=converted(body(),path);request.set(field.first,field.second);
             const auto before=backend.log.calls;const auto w=route(api,path,request);

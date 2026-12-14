@@ -405,7 +405,7 @@ struct PrefillBackend final : en::Backend {
     strix::serve::Json identity() const override { return strix::serve::Json::object(); }
     std::size_t prefill_chunk_rows() const override { return 16; }
     bool defer_prefill_draft_hidden() const override { return defer_hidden; }
-    en::PrefillRows prefill_rows(KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand hidden, bool) override {
+    en::PrefillRows prefill_rows(KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand hidden, strix::spec::TapRequest) override {
         demands.push_back(hidden);
         const auto start = tx.frontier();
         std::vector<RowPlan> plans;

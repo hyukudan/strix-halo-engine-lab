@@ -5,6 +5,7 @@
 // request run alone through the Coordinator (greedy, seeded sampling, drafted), the prompt splits and the decode rows
 // are the solo run's, the drafter sees every committed row once in order, and the shared decoder issues the same rows.
 #include "gemma4/engine/cohort_decoder.hpp"
+#include "gemma4/prefill/prefill.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/greedy_row_selection.hpp"
@@ -69,6 +70,7 @@ private:
 
 class FakeState final : public engine::StreamState {
 public:
+    static inline std::uint64_t forks = 0;
     explicit FakeState(bool banded) : banded_(banded) {}
     std::unique_ptr<KvTxn> begin() override { return std::make_unique<FakeTxn>(*this, rows.size()); }
     [[nodiscard]] std::uint64_t frontier() const override { return rows.size(); }
@@ -78,6 +80,7 @@ public:
         return std::to_string(h);
     }
     [[nodiscard]] std::unique_ptr<engine::StreamState> fork(std::uint32_t) const override {
+        ++forks;
         auto copy = std::make_unique<FakeState>(banded_);
         copy->rows = rows;
         copy->form = form;
@@ -140,9 +143,11 @@ public:
     FakeBackend(std::size_t chunk, bool matches, bool banded) : chunk_(chunk), matches_(matches), banded_(banded) {
         config_.vocab = kVocab;
         config_.hidden = kHidden;
-        config_.max_positions = kContext;
+        config_.max_positions = std::max(kContext, static_cast<std::uint32_t>(4U * chunk));
     }
     [[nodiscard]] std::size_t prefill_chunk_rows() const override { return chunk_; }
+    bool defer_hidden = false;
+    [[nodiscard]] bool defer_prefill_draft_hidden() const override { return defer_hidden; }
     [[nodiscard]] bool prefill_matches_decode() const override { return matches_; }
     bool prefill_batch_supported() const override {
         return !experimental_prefill || strix::serve::prefill_group_auto_requested();
@@ -152,7 +157,7 @@ public:
         return Backend::prefill_batch_class(rows, hidden);
     }
     engine::PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden,
-                                     bool taps) override {
+                                     strix::spec::TapRequest taps) override {
         auto& tx = dynamic_cast<FakeTxn&>(transaction);
         ++prefill_calls;
         prefill_rows_total += tokens.size();
@@ -162,16 +167,33 @@ public:
             const Row row{token, matches_ ? 0U : 1U};
             auto r = evaluate(tx.state(), tx.overlay, row);
             tx.overlay.push_back(row);
-            if (taps) out.taps.insert(out.taps.end(), r.taps.begin(), r.taps.end());
+            if (taps != strix::spec::TapRequest::none) out.taps.insert(out.taps.end(), r.taps.begin(), r.taps.end());
             if (hidden != HiddenDemand::none) out.hidden.insert(out.hidden.end(), r.hidden.begin(), r.hidden.end());
+        }
+        if (taps == strix::spec::TapRequest::resident) {
+            if (scratch.empty()) scratch.resize(chunk_ * out.tap_width);
+            auto* start = scratch.data() + scratch_offset;
+            std::copy(out.taps.begin(), out.taps.end(), start);
+            out.device_taps = {start, tokens.size(), out.tap_width, this, &config_};
+            out.taps.clear();
+            out.levers |= strix::gemma4::prefill::lever_device_finite;
         }
         return out;
     }
+    bool decline_batch = false;
+    std::vector<float> scratch;
+    std::size_t scratch_offset = 0;
     std::vector<engine::PrefillRows> prefill_rows_batch(std::span<const engine::PrefillItem> items, HiddenDemand hidden,
-                                                        bool taps) override {
+                                                        strix::spec::TapRequest taps) override {
         ++batch_calls;
+        if (decline_batch) return {};
         std::vector<engine::PrefillRows> out;
-        for (const auto& item : items) out.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
+        if (taps == strix::spec::TapRequest::resident) scratch.resize(items.size() * chunk_ * 5U * kHidden);
+        for (const auto& item : items) {
+            out.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
+            scratch_offset += item.tokens.size() * 5U * kHidden;
+        }
+        scratch_offset = 0;
         prefill_calls -= items.size() - 1U;  // one call for the whole batch
         return out;
     }
@@ -198,6 +220,9 @@ public:
         }
         return out;
     }
+    [[nodiscard]] std::uint64_t prefix_payload_floor(std::uint32_t rows) const override {
+        return rows * sizeof(Row);
+    }
     std::unique_ptr<engine::StreamState> create_stream() override { return std::make_unique<FakeState>(banded_); }
     [[nodiscard]] const ModelConfig& config() const override { return config_; }
     [[nodiscard]] strix::serve::Json identity() const override {
@@ -219,6 +244,11 @@ struct DraftLog {
     std::uint64_t errors = 0, proposals = 0, rows = 0;
     std::uint32_t queued = 0, peak = 0, seeded = 0;
     bool fail_finish = false;
+    bool capture = false, resident = false;
+    std::size_t device_rows = 0;
+    std::vector<float> prompt_taps, prompt_hidden;
+    std::vector<std::uint32_t> prompt_ids;
+    std::vector<std::uint64_t> prompt_positions;
 };
 class FakeDraft final : public engine::DraftSession {
 public:
@@ -226,6 +256,7 @@ public:
                        bool seedable = false)
         : log_(log), hidden_(hidden), async_(async), seedable_(seedable) {}
     // A restored prefix: tokens = the committed rows and the token after them, hidden = the last row's (on demand).
+    [[nodiscard]] bool can_seed_prompt() const override { return seedable_; }
     bool seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) override {
         if (!seedable_) return false;
         if (tokens.empty() || !staged_.empty() || published_ != 0U) ++log_.errors;
@@ -250,6 +281,25 @@ public:
         return {{propose_window(lane.pending, lane.position, lane.room), lane.room, lane.room, false}, 1.0};
     }
     HiddenDemand hidden_demand() const override { return hidden_; }
+    strix::spec::TapRequest prompt_taps() const override {
+        return log_.resident ? strix::spec::TapRequest::resident : strix::spec::TapRequest::host;
+    }
+    void stage_prompt(const strix::spec::PromptGroup& group) override {
+        auto taps = group.taps;
+        if (group.device) {
+            if (!log_.resident || !group.taps.empty() || !group.device.valid() ||
+                group.device.rows != group.next.size() || group.device.width != 5U * kHidden) ++log_.errors;
+            log_.device_rows += group.device.rows;
+            taps = {group.device.data, group.device.rows * group.device.width};
+        }
+        if (log_.capture) {
+            log_.prompt_taps.insert(log_.prompt_taps.end(), taps.begin(), taps.end());
+            log_.prompt_hidden.insert(log_.prompt_hidden.end(), group.hidden.begin(), group.hidden.end());
+            log_.prompt_ids.insert(log_.prompt_ids.end(), group.next.begin(), group.next.end());
+            log_.prompt_positions.insert(log_.prompt_positions.end(), group.positions.begin(), group.positions.end());
+        }
+        stage_rows(taps, group.hidden, group.next, group.positions);
+    }
     std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t position) override {
         return propose_window(anchor, position, 7U);
     }
@@ -492,6 +542,62 @@ void test_work() {
     check((run.grouped > 0U) == (inc.batch_calls > 0U), "prompts are grouped exactly when the Coordinator batches them");
 }
 
+void test_resident_prefill() {
+    // Equal lengths with different prompt data expose an expired solo view
+    // when the backend refuses a joined call and reuses the same workspace.
+    auto requests = cases(4U, false);
+    requests.erase(requests.begin(), requests.begin() + 2);
+    requests[1].prompt.resize(requests[0].prompt.size());
+    for (bool grouped : {false, true}) {
+        for (bool fallback : {false, true}) {
+            if (!grouped && fallback) continue;
+            const auto run = [&](bool resident) {
+                FakeBackend backend(64U, false, false);
+                backend.decline_batch = fallback;
+                DraftLog log;
+                log.capture = true;
+                log.resident = resident;
+                const engine::DraftFactory draft = [&] { return std::make_unique<FakeDraft>(log, HiddenDemand::all_rows); };
+                std::vector<std::vector<std::uint32_t>> ids;
+                if (grouped) {
+                    const auto result = cohort(backend, draft, requests, {});
+                    check(backend.batch_calls != 0U, "exercise joined prefill");
+                    for (const auto& error : result.errors) check(error.empty(), "resident prefill succeeds");
+                    ids = result.ids;
+                } else {
+                    // Automatic depth uses elapsed cost. Fix the proposal schedule
+                    // while comparing the two tap transports byte for byte.
+                    for (const auto& request : requests) {
+                        auto selected = incumbent_request(request, {});
+                        selected.dflash = engine::DraftMode::on;
+                        engine::Coordinator coordinator(backend, draft);
+                        coordinator.submit(std::move(selected));
+                        coordinator.run();
+                        check(coordinator.result(0).ids.size() == request.max_tokens, "resident solo completion");
+                        ids.push_back(coordinator.result(0).ids);
+                    }
+                }
+                const auto rows = requests.size() * (requests.front().prompt.size() - 1U);
+                check(log.errors == 0U && log.prompt_ids.size() == rows && log.prompt_taps.size() == 5U * kHidden * rows &&
+                      log.prompt_hidden.size() == kHidden * rows && log.device_rows == (resident ? rows : 0U),
+                      "all borrowed groups consumed exactly once");
+                return std::tuple{ids, log.prompt_ids, log.prompt_positions, log.prompt_taps, log.prompt_hidden,
+                                  log.proposals, log.rows};
+            };
+            const auto host = run(false);
+            const auto device = run(true);
+            const std::string label = fallback ? "fallback" : grouped ? "joined" : "solo";
+            check(std::get<0>(host) == std::get<0>(device), label + ": generated ids agree");
+            check(std::get<1>(host) == std::get<1>(device), label + ": prompt anchors agree");
+            check(std::get<2>(host) == std::get<2>(device), label + ": prompt positions agree");
+            check(std::get<3>(host) == std::get<3>(device), label + ": tap rows agree");
+            check(std::get<4>(host) == std::get<4>(device), label + ": hidden rows agree");
+            check(std::get<5>(host) == std::get<5>(device), label + ": proposal counts agree");
+            check(std::get<6>(host) == std::get<6>(device), label + ": published row counts agree");
+        }
+    }
+}
+
 void test_opt_in_prefill() {
     constexpr auto setting = "STRIX_SERVE_PREFILL_GROUP";
     std::string saved;
@@ -722,6 +828,66 @@ Turns turns(FakeBackend& backend, const engine::DraftFactory& drafts, const std:
     return out;
 }
 
+void test_checkpoint_liveness() {
+    namespace windows = strix::session::prompt_windows;
+    constexpr std::size_t chunk = 1024U;
+    static_assert(!windows::last_aligned_checkpoint(0U, 2U, chunk));
+    static_assert(!windows::last_aligned_checkpoint(chunk, chunk, chunk));
+    static_assert(!windows::last_aligned_checkpoint(chunk, 2U * chunk + 1U, chunk));
+    static_assert(!windows::last_aligned_checkpoint(chunk, chunk + 1U, 0U));
+    for (const auto length : {1025U, 1026U, 2049U, 2050U}) {
+        FakeBackend backend(chunk, false, false);
+        backend.defer_hidden = true;
+        DraftLog log;
+        log.capture = true;
+        const engine::DraftFactory draft = [&] {
+            return std::make_unique<FakeDraft>(log, HiddenDemand::last_committed, false, true);
+        };
+        engine::Request request;
+        request.max_tokens = 8U;
+        request.stop_ids.clear();
+        for (std::uint32_t t = 0; t < length; ++t) request.prompt.push_back(t % kVocab);
+        request.retain_prompt_prefix = true;
+        engine::Coordinator cold(backend, draft);
+        cold.submit(request);
+        const auto boundary = (length - 1U) / chunk * chunk;
+        for (std::size_t end = chunk; end <= boundary; end += chunk) {
+            (void)cold.step();
+            if (end < boundary) check(!cold.snapshot(0), "dead intermediate hidden stays deferred");
+        }
+        const auto prefix = cold.snapshot(0);
+        check(prefix && prefix->tokens.size() == boundary && prefix->prefill_written &&
+              prefix->hidden.size() == kHidden && prefix->hidden == log.prompt_hidden,
+              "last aligned checkpoint owns exactly the hidden row needed to seed");
+        cold.run();
+        engine::Coordinator warm(backend, draft);
+        warm.submit(request, prefix);
+        warm.run();
+        check(cold.result(0).ids.size() == request.max_tokens && warm.result(0).cached_tokens == boundary &&
+              cold.result(0).ids == warm.result(0).ids && cold.result(0).digest == warm.result(0).digest &&
+              log.errors == 0U && log.seeded == 1U, "warm and cold generation match across the scalar tail");
+        const auto forks = FakeState::forks;
+        engine::Coordinator incompatible(backend, [&] {
+            return std::make_unique<FakeDraft>(log, HiddenDemand::last_committed);
+        });
+        incompatible.submit(request, prefix);
+        check(FakeState::forks == forks && incompatible.result(0).prefix_decline &&
+              !incompatible.result(0).cached_tokens, "unsupported draft seed declined before copying KV");
+        incompatible.run();
+        check(incompatible.result(0).ids == cold.result(0).ids, "declining a seed preserves cold output");
+        if (length == 1026U) {
+            request.retain_prompt_prefix = false;
+            engine::Coordinator uncached(backend, draft);
+            uncached.submit(request);
+            (void)uncached.step();
+            check(!uncached.snapshot(0), "uncached request defers its hidden before a scalar tail");
+            uncached.run();
+            check(uncached.result(0).ids == cold.result(0).ids && uncached.result(0).digest == cold.result(0).digest,
+                  "retaining a hidden checkpoint changes no target bytes");
+        }
+    }
+}
+
 void test_prefix_cache() {
     using Policy = engine::Gemma4CohortDecoder::PrefixPolicy;
     const Policy on{true, 16U, 1U << 20U};
@@ -744,9 +910,20 @@ void test_prefix_cache() {
             const auto off = turns(backend, {}, requests, Policy{}, true);
             check(off.stats.captured == 0U && off.stats.restored == 0U && off.ids == run.ids,
                   label + ": off keeps nothing and emits the same ids");
+            const auto forks = FakeState::forks;
             const auto tiny = turns(backend, {}, requests, Policy{true, 16U, 8U}, true);
+            check(FakeState::forks == forks, label + ": excess metadata declined before KV fork");
             check(tiny.stats.entries == 0U && tiny.stats.restored == 0U && tiny.ids == run.ids,
                   label + ": a state over the byte budget is not kept");
+            // Metadata fits both budgets. The physical K/V charge makes the first
+            // budget one byte short, and the second admits exactly one copy.
+            const auto total = run.restored.at(1) * (sizeof(std::uint32_t) + sizeof(Row));
+            const auto short_one = turns(backend, {}, {requests.front()}, Policy{true, 1U, total - 1U}, false);
+            check(FakeState::forks == forks && short_one.stats.captured == 0U,
+                  label + ": decline a known excess KV payload before copying");
+            const auto fits = turns(backend, {}, {requests.front()}, Policy{true, 1U, total}, false);
+            check(FakeState::forks == forks + 1U && fits.stats.captured == 1U && fits.ids == short_one.ids,
+                  label + ": exact budget admits one copy with unchanged output");
             const auto one = turns(backend, {}, requests, Policy{true, 1U, 1U << 20U}, true);
             check(one.stats.entries == 1U && one.stats.restored == 3U && one.ids == run.ids,
                   label + ": one entry is enough for a chain of turns");
@@ -766,7 +943,9 @@ void test_prefix_cache() {
                   label + ": a seeded drafter continues from the restored rows");
             DraftLog plain_log;
             const engine::DraftFactory unseedable = [&] { return std::make_unique<FakeDraft>(plain_log, hidden); };
+            const auto forks = FakeState::forks;
             const auto declined = turns(backend, unseedable, requests, on, true);
+            check(FakeState::forks == forks + declined.stats.captured, label + ": no restore fork for an unseedable draft");
             check(declined.stats.restored == 0U && declined.stats.declined == 3U && plain_log.errors == 0U &&
                       declined.ids == run.ids,
                   label + ": a drafter that cannot be seeded starts from row 0");
@@ -830,10 +1009,12 @@ int main() {
     test_round_proposals();
     test_wide_pass();
     test_split_verify();
+    test_checkpoint_liveness();
     test_prefix_cache();
     test_co_forward();
     test_solo_regime();
     test_work();
+    test_resident_prefill();
     test_opt_in_prefill();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

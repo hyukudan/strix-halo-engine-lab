@@ -42,13 +42,23 @@ Adapter::Adapter(std::shared_ptr<const Tokenizer> tokenizer) : tokenizer_(std::m
     if (!tokenizer_ || tokenizer_->find("<bos>") != 2 || tokenizer_->find("<eos>") != 1 || tokenizer_->find("<turn|>") != 106)
         throw std::invalid_argument("gemma4 adapter: incompatible tokenizer boundaries");
 }
+std::vector<std::uint32_t> Adapter::stop_ids() const {
+    return {tokenizer_->find("<eos>"), tokenizer_->find("<turn|>"), tokenizer_->find("<|tool_response>")};
+}
 PreparedPrompt Adapter::prepare(const ChatInput& input) const {
     PreparedPrompt out;
     out.rendered = render_chat(input);
     out.ids = tokenizer_->encode(out.rendered);
-    out.stop_ids = {tokenizer_->find("<eos>"), tokenizer_->find("<turn|>")};
+    out.stop_ids = stop_ids();
     out.starts_in_reasoning = out.rendered.ends_with("<|channel>thought\n");
     return out;
+}
+strix::serve::GenerationOutput::Delta shared_delta(const OutputDelta& delta) {
+    return {delta.content,delta.reasoning,delta.tool_calls.size() ? shared_calls(delta.tool_calls) : Json()};
+}
+std::shared_ptr<strix::serve::GenerationOutput> Adapter::incremental_output(bool starts_in_reasoning) const {
+    return strix::serve::parsed_generation_output(std::make_shared<OutputParser>(starts_in_reasoning),
+        [tokenizer=tokenizer_](std::uint32_t id) { return tokenizer->token_bytes(id); }, shared_delta, shared_output);
 }
 strix::serve::AssistantOutput shared_output(const Output& output) {
     strix::serve::AssistantOutput out;

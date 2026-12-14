@@ -53,6 +53,11 @@ struct Meta {
 STRIX_G4_HD inline bool quantized(WeightFormat f) {
     return f == WeightFormat::q8_0 || f == WeightFormat::q4_k || f == WeightFormat::q6_k;
 }
+// Fused A8 gate/up has one weight decoder. A mixed pair must use the two
+// normal projection dispatches, including when only one projection uses A8.
+inline bool gate_fusion_compatible(bool enabled, WeightFormat gate, WeightFormat up) {
+    return !enabled || gate == up || (!quantized(gate) && !quantized(up));
+}
 STRIX_G4_HD inline float round_even(float x) {
 #if defined(__HIPCC__)
     return __builtin_rintf(x);

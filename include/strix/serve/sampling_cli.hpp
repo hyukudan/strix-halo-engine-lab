@@ -78,11 +78,9 @@ private:
     static float real(std::string_view text, std::string_view flag, double lower, double upper,
                       bool open_lower = false, bool open_upper = false) {
         const auto value = number<double>(text, flag);
-        const auto narrowed = static_cast<float>(value);
-        if (!(value >= lower && value <= upper) || (value > 0.0 && narrowed == 0.0F) ||
-            (open_lower && narrowed <= lower) || (open_upper && narrowed >= upper))
+        if (!sampling_parameter_valid(value, lower, upper, open_lower, open_upper))
             throw std::invalid_argument("invalid " + std::string(flag));
-        return narrowed;
+        return static_cast<float>(value);
     }
 
     TokenSamplingPolicy policy_;

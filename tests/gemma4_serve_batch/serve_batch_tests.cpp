@@ -117,17 +117,17 @@ struct Backend final : e::Backend {
     bool prefill_batch_supported() const override { return grouped_prefill; }
     bool prefill_matches_decode() const override { return same; }
     e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, g::HiddenDemand hidden,
-                                bool taps) override {
+                                strix::spec::TapRequest taps) override {
         auto& tx = static_cast<Txn&>(transaction);
         for (std::size_t i = 0; i < tokens.size(); ++i) (void)row_hash(tx, tx.start + tx.tokens.size(), tokens[i] ^ salt);
         e::PrefillRows rows;
         rows.tap_width = 5 * c.hidden;
-        if (taps) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
+        if (taps != strix::spec::TapRequest::none) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
         if (hidden != g::HiddenDemand::none) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
         return rows;
     }
     std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden,
-                                                  bool taps) override {
+                                                  strix::spec::TapRequest taps) override {
         if (items.size() > 1U) ++grouped_prompt_tiles;
         std::vector<e::PrefillRows> results;
         for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
@@ -277,7 +277,6 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
     CHECK(capability.find("scheduler") && capability.find("scheduler")->as_string() == "cohort");
     const auto* group = capability.find("prefill_group");
     CHECK(group && group->find("effective") && group->find("effective")->as_bool());
-    std::thread owner([&] { service->runtime().run(); });
     std::vector<std::thread> clients;
     for (unsigned i = 0; i < requests; ++i)
         clients.emplace_back([&, i] {
@@ -287,6 +286,21 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
             req.body = bodies[i].dump();
             service->handle(req, writers[i]);
         });
+    // The test requires grouped work. Start the owner after a full wave
+    // has actually entered the queue, independent of OS thread scheduling.
+    inspect.path = "/api/status";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        Writer status;
+        service->handle(inspect, status);
+        if (status.status != 200) break;
+        const auto report = sv::parse_json(status.body);
+        const auto* queue = report.find("queue");
+        if (queue && queue->find("queued") && queue->find("queued")->as_int() >=
+                static_cast<std::int64_t>(settings.deployment_slots)) break;
+        std::this_thread::yield();
+    }
+    std::thread owner([&] { service->runtime().run(); });
     for (auto& client : clients) client.join();
     service->runtime().shutdown();
     owner.join();

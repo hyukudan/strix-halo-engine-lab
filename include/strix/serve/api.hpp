@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+namespace strix { struct TokenSamplingPolicy; }
 namespace strix::dist { class Transport; }
 
 namespace strix::serve {
@@ -226,6 +227,8 @@ struct ApiConfig {
     // selects false process-wide. An explicit seed (0 included) and temperature 0 are never affected.
     bool random_omitted_seed = true;
     double maximum_temperature = 2.0;
+    std::uint64_t maximum_seed = INT64_MAX;
+    std::uint32_t minimum_prompt_tokens = 0; // zero keeps the engine's own admission check
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;
     bool strict_request_json = false;
@@ -258,6 +261,11 @@ struct ApiConfig {
     // Must match the family parser, including any suffix supplied by the template.
     std::string reasoning_end_marker = "</think>";
 };
+
+// Bind the serial CLI sampling contract to a generation service. A temperature
+// inferred from startup filters must be re-evaluated after request overrides.
+[[nodiscard]] std::optional<double> serial_temperature_override(const TokenSamplingPolicy&, bool explicit_temperature);
+void configure_serial_sampling(ApiConfig&, const TokenSamplingPolicy&, bool explicit_temperature);
 
 // OpenAI-compatible (/v1/chat/completions, /v1/completions, /v1/responses, /v1/models) and Anthropic-compatible
 // (/v1/messages) endpoints over one generation queue, plus /health, /metrics (Prometheus text),

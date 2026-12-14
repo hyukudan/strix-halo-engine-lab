@@ -59,6 +59,11 @@ void Tx::commit(std::size_t n) {
 }
 struct Backend final : e::Backend {
     g::ModelConfig c; Json trace = Json::array(); bool same = true, fail = false;
+    std::vector<std::uint32_t> script;
+    std::size_t script_prompt = 0;
+    unsigned attached = 0;
+    bool packed = false, close_pair = false;
+    bool uses_packed_serve() const override { return packed; }
     std::mutex gate_mutex; std::condition_variable gate_changed;
     bool gate = false, entered = false, released = false;
     void rendezvous() {
@@ -91,6 +96,16 @@ struct Backend final : e::Backend {
         if (hidden) out.hidden.assign(out.rows*c.hidden,0.25F);
         for (const auto& p:plans) {
             auto h=row(*static_cast<Tx*>(p.transaction),p.position,p.token);
+            if (script_prompt && p.position + 1 >= script_prompt) {
+                const auto i = p.position + 1 - script_prompt;
+                out.logits[p.output_row*c.vocab + (i < script.size() ? script[i] : 1U)] = 16;
+                continue;
+            }
+            if (close_pair) {
+                out.logits[p.output_row*c.vocab+2097U] = 8.0F;
+                out.logits[p.output_row*c.vocab+2098U] = 7.99F;
+                continue;
+            }
             out.logits[p.output_row*c.vocab+pick(h)]=8;
             out.logits[p.output_row*c.vocab+pick(mix(h,7))]+=7.5F;
         }
@@ -99,17 +114,17 @@ struct Backend final : e::Backend {
     std::size_t prefill_chunk_rows() const override { return 16; }
     bool prefill_matches_decode() const override { return same; }
     bool prefill_batch_supported() const override { return true; }
-    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, g::HiddenDemand hidden, bool taps) override {
+    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, g::HiddenDemand hidden, strix::spec::TapRequest taps) override {
         rendezvous();
         auto& tx=static_cast<Tx&>(transaction); Json tokens=Json::array(); for(auto id:ids) tokens.push(std::uint64_t(id));
         trace.push(Json(Json::Object{{"prefill",tokens},{"position",tx.start},{"same",same}}));
         for(auto id:ids) row(tx,tx.start+tx.rows.size(),id^(same?0U:0x40000000U));
         e::PrefillRows out; out.tap_width=5*c.hidden;
-        if(taps) out.taps.assign(ids.size()*out.tap_width,0.5F);
+        if (taps != strix::spec::TapRequest::none) out.taps.assign(ids.size()*out.tap_width,0.5F);
         if(hidden!=g::HiddenDemand::none) out.hidden.assign(ids.size()*c.hidden,0.25F);
         return out;
     }
-    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden, bool taps) override {
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden, strix::spec::TapRequest taps) override {
         trace.push(Json(Json::Object{{"prefill_batch",std::uint64_t(items.size())}}));
         std::vector<e::PrefillRows> out;
         for(const auto& item:items) out.push_back(prefill_rows(*item.transaction,item.tokens,hidden,taps)); return out;
@@ -119,9 +134,10 @@ struct Backend final : e::Backend {
 };
 struct Draft final : e::DraftSession {
     Backend& b; Stream* s=nullptr;
-    explicit Draft(Backend& backend) : b(backend) {}
+    explicit Draft(Backend& backend) : b(backend) { ++b.attached; }
     void attach(e::StreamState& state) override { s=dynamic_cast<Stream*>(&state); }
     void append(std::span<const float>,std::span<const std::uint64_t>) override {}
+    [[nodiscard]] bool can_seed_prompt() const override { return true; }
     bool seed(std::span<const std::uint32_t>,std::span<const float>) override { return true; }
     std::array<std::uint32_t,7> propose(std::uint32_t anchor,std::uint64_t) override {
         std::array<std::uint32_t,7> out{}; auto h=mix(s->hashes.back(),anchor);
@@ -342,9 +358,11 @@ void adapter_state_tests() {
 void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,const std::string& tokenizer_path) {
     using namespace strix::serve;
     ServiceFactories factories;std::weak_ptr<Backend> loaded;unsigned loads=0,inspection_loads=0;
-    bool attach_draft = false;
+    bool attach_draft = false, packed = false, loaded_bands = false;
     e::install_session_service(factories,[&](const e::Options& options){auto b=std::make_shared<Backend>();
         ++loads;inspection_loads+=options.inspect?1:0;loaded=b;
+        b->packed = packed;
+        loaded_bands = bool(options.decode_bands);
         e::DraftFactory draft;
         if (attach_draft) draft = [target = b.get()] { return std::make_unique<Draft>(*target); };
         return e::SessionAssets{b,b.get(),tokenizer,std::move(draft)};});
@@ -390,6 +408,154 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     check(loads==before_check && plan.find("schema")->as_string()=="strix-deployment-v1",
         "deploy-check sizes headers and exits before loading service assets");
 
+    // logit-transform-v1 narrows the additive operand before FP32 subtraction.
+    std::array<float,1> logits{0.1F};
+    strix::apply_token_penalties(logits,{0.1,0.0,1.0},{},{{0U,1U}});
+    check(logits.front()==0.0F,"presence cast changed");
+
+    // Exercise the real validation, queue, sampler and incremental HTTP drain.
+    const auto send_request = [](HttpHandler& handler, SessionRuntime& runtime, const char* path, const Json& body) {
+        Writer w;
+        HttpRequest req; req.method="POST"; req.path=path; req.body=body.dump();
+        std::atomic<bool> done=false;
+        std::thread client([&]{handler(req,w);done=true;});
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+        while(!done && std::chrono::steady_clock::now()<deadline) {runtime.step();std::this_thread::yield();}
+        if(!done) runtime.shutdown();
+        client.join();
+        check(done, "service request timeout");
+        return w;
+    };
+    const auto caps = [](HttpHandler& handler) {
+        Writer w; HttpRequest r; r.method="GET"; r.path="/v1/capabilities";
+        handler(r,w); check(w.status == 200,"capabilities status");
+        return parse_json_unique(w.body);
+    };
+    const auto raw = parse_json_unique(R"({"prompt":[2,2098,2097],"top_k":2,"seed":41,"max_tokens":5,"return_token_ids":true})");
+    const auto ids = [](const Writer& w) {
+        if(w.status!=200) std::cerr<<w.status<<" "<<w.body<<'\n';
+        check(w.status==200,"raw request failed");
+        const auto j=parse_json_unique(w.body);
+        const auto* receipt=j.find("strix");
+        check(receipt && receipt->find("token_ids"),"missing generated tokens");
+        return receipt->find("token_ids")->dump();
+    };
+    std::array<std::string,3> reference;
+    const auto exercise = [&](bool use_cohort, bool explicit_zero, bool with_draft) {
+        attach_draft = with_draft;
+        ServeShell test;
+        test.serve = [&](const HttpServerConfig&, HttpHandler handler, SessionRuntime& runtime) {
+            const auto capabilities = caps(handler);
+            const auto* minimum=capabilities.find("minimum_prompt_tokens");
+            check(minimum && minimum->as_int()==(use_cohort || packed ? 2 : 1),"minimum prompt capability");
+            const auto& sampling=*capabilities.find("sampling");
+            check(sampling.find("filters")->find("temperature")->find("max")->as_double()==100.0,"temperature range");
+            check(capabilities.find("penalties")->as_bool()==use_cohort &&
+                capabilities.find("logit_bias")->as_bool()==use_cohort &&
+                sampling.find("sampled_transforms")->as_bool()==use_cohort,"transform capabilities disagree");
+            auto target=loaded.lock();
+            target->close_pair=true;
+            const auto run=[&](const Json& j){return send_request(handler,runtime,"/v1/completions",j);};
+            auto one=Json(raw.as_object()); one.set("prompt",Json(Json::Array{2}));
+            const auto single=run(one);
+            check(single.status==(use_cohort || packed ? 400 : 200),"one-token admission");
+            if (use_cohort || packed) check(single.body.find("prompt")!=std::string::npos,"missing minimum field");
+            if (!with_draft) {
+                auto forced=Json(raw.as_object()); forced.set("dflash","on"); forced.set("temperature",0);
+                const auto before=target->trace.size();
+                const auto rejected=run(forced);
+                check(rejected.status==400,"missing forced drafter must be rejected");
+                check(rejected.body.find("dflash")!=std::string::npos,"missing forced drafter error must name dflash");
+                check(target->trace.size()==before,"missing forced drafter executed");
+            }
+            const auto inferred=run(raw);
+            auto same=Json(raw.as_object()); same.set("temperature",explicit_zero ? 0 : 1);
+            check(ids(inferred)==ids(run(same)),"filter-only seed changed the target IDs");
+            if (use_cohort) {
+                const auto result=parse_json_unique(inferred.body);
+                check(result.find("strix")->find("sampling_effective")->as_string()==(explicit_zero?"greedy":"sample"),
+                    "cohort did not resolve filter-only temperature");
+            }
+            std::size_t arm=0;
+            for (double t : {0.0,1.0,3.0}) {
+                same.set("temperature",t);
+                const auto actual=ids(run(same));
+                if (reference[arm].empty()) reference[arm]=actual;
+                check(actual==reference[arm++],"temperature or seed differs across bindings");
+            }
+            check(reference[0]!=reference[1],"filter-only witness must distinguish sample from greedy");
+            auto rounded=Json(raw.as_object()); rounded.set("top_k",0); rounded.set("top_p",0.999999999);
+            const auto rounded_reply=run(rounded);
+            rounded.set("temperature",0);
+            check(ids(rounded_reply)==ids(run(rounded)),"top_p must narrow before temperature inference");
+            for (const char* key:{"temperature","top_p","min_p"}) {
+                auto tiny=Json(raw.as_object()); tiny.set(key,1e-50);
+                check(run(tiny).status==400,"underflow silently changed sampling");
+            }
+            auto neutral=Json(raw.as_object()); neutral.set("presence_penalty",0);
+            neutral.set("temperature",0);
+            check(run(neutral).status==200,"neutral penalty refused");
+            auto active=Json(neutral.as_object());active.set("presence_penalty",1);
+            active.set("prompt",Json(Json::Array{2,2099,2097})); active.set("max_tokens",2);
+            const auto prior=target->attached;
+            const auto transformed=run(active);
+            check(transformed.status==(use_cohort ? 200 : 400),"penalty admission disagrees with capabilities");
+            if (use_cohort) check(ids(transformed)=="[2097,2098]","presence penalty must count reply tokens only");
+            active.set("presence_penalty",0);
+            active.set("frequency_penalty",1);
+            const auto frequency=run(active);
+            if(use_cohort) check(ids(frequency)=="[2097,2098]","frequency penalty must count reply tokens only");
+            else check(frequency.status==400,"unsupported frequency penalty executed");
+            active.set("frequency_penalty",0);
+            active.set("repetition_penalty",2);
+            active.set("max_tokens",1);
+            const auto repetition=run(active);
+            if(use_cohort) check(ids(repetition)=="[2098]","repetition penalty must count prompt tokens");
+            else check(repetition.status==400,"unsupported repetition penalty executed");
+            active.set("repetition_penalty",1);
+            active.set("logit_bias",Json(Json::Object{{"2098",2}}));
+            const auto biased=run(active);
+            if(use_cohort) check(ids(biased)=="[2098]","logit bias must change the selected token");
+            else check(biased.status==400,"unsupported logit bias executed");
+            check(target->attached==prior,"transformed winners must not prime a drafter");
+            if (with_draft) return;
+            auto chat_body=parse_json_unique(R"({"messages":[{"role":"user","content":"Hi"}],"temperature":0,"max_tokens":64,"return_token_ids":true})");
+            target->script_prompt = g::serve::Adapter(tokenizer).prepare(e::parse_chat_request(chat_body).input).ids.size();
+            // The marker spans multiple tokens. Stop at tool_response even if
+            // the next raw token would be invisible in the parsed output.
+            target->script=tokenizer->encode("<|channel>thought\nR<channel|>A<|tool_response>");
+            const auto expected=target->script.size();
+            target->script.push_back(2098);
+            auto answer=send_request(handler,runtime,"/v1/chat/completions",chat_body);
+            check(answer.status==200,"scripted chat failed");
+            const auto response=parse_json_unique(answer.body);
+            const auto& choice=response.find("choices")->as_array().front();
+            check(choice.find("message")->find("content")->as_string()=="A" &&
+                choice.find("finish_reason")->as_string()=="stop","channel parsing");
+            check(response.find("usage")->find("completion_tokens")->as_int()==std::int64_t(expected),"tool stop cursor");
+            chat_body.set("stream",true);
+            answer=send_request(handler,runtime,"/v1/chat/completions",chat_body);
+            check(answer.status==200 && answer.body.find("channel")==std::string::npos &&
+                answer.body.find("\"content\":\"R\"")==std::string::npos &&
+                answer.body.find("\"content\":\"A\"")!=std::string::npos,"raw reasoning leaked into SSE");
+        };
+        auto flags=base;
+        flags.insert(flags.end(),{"--","synthetic.gguf","--rope-tables","tables","--tokenizer",tokenizer_path,
+            "--serve-route",use_cohort?"cohort":"coordinator","--dflash",with_draft?"auto":"off"});
+        if (explicit_zero) flags.insert(flags.end(),{"--temperature","0"});
+        (void)invoke(flags,test);
+    };
+    env("STRIX_G4_SERVE_STRICT_FIELDS","1");
+    exercise(false,false,false);
+    exercise(false,true,false);
+    exercise(true,false,false);
+    exercise(true,true,false);
+    exercise(true,false,true);
+    packed=true;
+    exercise(false,false,false);
+    exercise(false,false,true);
+    env("STRIX_G4_SERVE_STRICT_FIELDS",nullptr);
+    packed=false;
     attach_draft = true;
     auto nemotron = base;
     nemotron.back() = "nemotron-3.5-bolt-e4b";
@@ -433,6 +599,57 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     args = cohort;
     args.insert(args.end(), {"--dflash", "auto", "--prompt-u32", "prompt.u32"});
     check(refuses(args, "requires --serve-route cohort --dflash off"), "token-ID input stays draft-off");
+
+    // Route and width must be immutable by the time the backend loads.
+    const auto inspect=[&](std::vector<std::string> flags) {
+        flags.insert(flags.begin()+std::ptrdiff_t(base.size()),"--family-inspect");
+        return parse_json_unique(invoke(flags));
+    };
+    env("STRIX_G4_SERVE_COHORT","1");
+    packed=true;
+    check(inspect(nemotron).find("serve_route")->as_string()=="cohort" &&
+          inspect(cohort).find("serve_route")->as_string()=="cohort","loaded draft must not redirect a selected cohort");
+    (void)invoke(nemotron,cohort_shell);
+    check(capabilities.find("draft_window_max") && capabilities.find("draft_window_max")->as_int()==7,
+          "environment-selected cohort keeps the packed backend's attached drafter");
+    packed=false;
+    for (const int width : {1,8,9,16,32}) {
+        const auto n=std::to_string(width);
+        env("STRIX_G4_SERVE_SLOTS",n.c_str());
+        const auto implicit=inspect(nemotron);
+        check(implicit.find("streams")->as_int()==width && implicit.find("serve_route")->as_string()=="cohort",
+              "cohort environment width was clamped by inspection");
+        (void)invoke(nemotron,cohort_shell);
+        check(capabilities.find("decode_slots")->as_int()==width,"environment width differs from allocation");
+        env("STRIX_G4_SERVE_SLOTS","33");
+        args=cohort;
+        args.insert(args.end(),{"--slots",n});
+        check(inspect(args).find("streams")->as_int()==width,"CLI width lost precedence");
+        (void)invoke(args,cohort_shell);
+        check(capabilities.find("decode_slots")->as_int()==width,"CLI width differs from allocation");
+    }
+    check(refuses(nemotron,"STRIX_G4_SERVE_SLOTS"),"out-of-range cohort environment width");
+    args=cohort;args.insert(args.end(),{"--slots","33"});
+    check(refuses(args,"--slots"),"out-of-range cohort CLI width");
+    env("STRIX_G4_SERVE_SLOTS","16");
+    env("STRIX_G4_SERVE_BATCH","0");
+    check(inspect(nemotron).find("streams")->as_int()==1,"batch-off inspection");
+    (void)invoke(nemotron,cohort_shell);
+    check(capabilities.find("decode_slots")->as_int()==1,"batch-off allocation");
+    env("STRIX_G4_SERVE_SLOTS","1");
+    env("STRIX_G4_SERVE_BATCH","1");
+    for (const auto* route : {"coordinator","cohort",""}) {
+        env("STRIX_G4_DECODE_ATTN",nullptr);
+        args=nemotron;
+        args.insert(args.end(),{"--profile","turbo","--backend","device"});
+        if (*route) args.insert(args.end(),{"--serve-route",route});
+        const auto config=inspect(args); // injected loader, no device access
+        const bool coordinator=std::string_view(route)=="coordinator";
+        check(loaded_bands==coordinator,"cohort inherited per-request TURBO bands before load");
+        check(config.find("serve_route")->as_string()==(coordinator?"coordinator":"cohort"),
+              "inspected route differs from the selected route");
+    }
+    env("STRIX_G4_SERVE_COHORT",nullptr);
 }
 #endif
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "emulator.hpp"
 #include <functional>
+#include <string>
 
 namespace strix::gemma4::prefill {
 inline constexpr char attention_identity[] = "g4-wmma-attn-v1";
@@ -9,6 +10,11 @@ enum class AttentionMode { canonical, wmma, flash };
 [[nodiscard]] const char* attention_name(AttentionMode mode);
 [[nodiscard]] AttentionMode resolve_attention(std::string_view value);
 [[nodiscard]] AttentionMode attention_mode(); // startup-cached STRIX_G4_PREFILL_ATTN
+[[nodiscard]] bool absolute_segments_enabled();
+[[nodiscard]] inline std::string split_identity(std::string base, AttentionMode mode, bool absolute) {
+    if (mode == AttentionMode::flash && absolute) base += "+dense-flash-absseg-v1/s512";
+    return base;
+}
 [[nodiscard]] bool attention_pack_enabled(); // startup-cached STRIX_G4_PREFILL_ATTN_PACK
 
 // Independent per-query instruction emulator. read(p,value) returns one KV
