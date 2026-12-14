@@ -186,6 +186,14 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The cooperative two-rank draft (`STRIX_DS41_DSPARK_COOP`) belongs to the native
+route (`--serve-route native`) with a drafter on each rank. The cohort route
+drafts every slot on its owner rank, so it reports the switch as not effective:
+the startup line `cohort DSpark coop requested R effective 0 reason=...`,
+`cohort_speculation.cooperative` in `/v1/capabilities` and `dspark_cooperative`
+in `--print-effective-config` carry requested, effective and the reason, an
+explicit `STRIX_DS41_DSPARK_COOP=1` is recorded as a declined setting, and the
+pair hello and worker identity carry the effective value.
 The shared text route accepts up to 64 logical slots. When there are more slots
 than physical rows, the scheduler rotates through the ready lanes in bounded
 passes. The batch CLI uses the same physical limit when splitting a wide cohort.

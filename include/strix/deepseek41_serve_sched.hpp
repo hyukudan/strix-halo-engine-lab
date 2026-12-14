@@ -248,6 +248,30 @@ template <class Predict>
     return t + std::to_string(dspark_bytes) + ":ranks=" + std::to_string(dspark_ranks) + ":window=" + dspark_window + ":vocab=" + dspark_vocab + ";";
 }
 
+// The cooperative two-rank DSpark draft (STRIX_DS41_DSPARK_COOP, BatchSpecOptions::coop) as a launch executes it. Only
+// the native route's BatchSpeculator drafts cooperatively, and only with a drafter on each rank; the shared cohort
+// route drafts every slot on its owner rank alone (a one-rank drafter). The hello, the worker identity and the
+// capabilities state `effective`, never the bare switch: a route that cannot draft cooperatively does not advertise it
+// and says why an explicit request was declined.
+struct DsparkCoop {
+    bool requested = false;          // the switch: on unless STRIX_DS41_DSPARK_COOP=0
+    bool explicit_request = false;   // the environment names a value other than 0
+    bool effective = false;
+    const char* reason = "";         // why it is not effective (empty when it is)
+    [[nodiscard]] constexpr bool declined() const noexcept { return explicit_request && !effective; }
+};
+[[nodiscard]] constexpr DsparkCoop resolve_dspark_coop(const char* raw, bool cohort_route, bool drafter, std::uint32_t drafter_ranks) noexcept {
+    DsparkCoop out;
+    out.requested = raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
+    out.explicit_request = raw != nullptr && raw[0] != '\0' && out.requested;
+    if (!out.requested) out.reason = "STRIX_DS41_DSPARK_COOP=0";
+    else if (!drafter) out.reason = "no drafter is loaded";
+    else if (cohort_route) out.reason = "the cohort route drafts each slot on its owner rank alone; cooperative drafts run on the native route";
+    else if (drafter_ranks != 2U) out.reason = "cooperative drafts need a drafter on both ranks (--dspark-ranks 2)";
+    else out.effective = true;
+    return out;
+}
+
 // The standard identity exposes the tier to the cluster policy. Hash the entire
 // producer and resolved route, including the draft and vocabulary identities.
 [[nodiscard]] inline std::string worker_identity(const ::strix::session::CacheIdentity& assets,

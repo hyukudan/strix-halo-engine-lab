@@ -497,9 +497,19 @@ void log_dspark_memory(std::uint32_t rank, const strix::ds41::dspark::Weights& w
 // DSpark with a drafter on each rank: a request drafting alone in a step is drafted by both ranks, each over half the
 // output head (BatchSpecOptions::coop; exact, the same draft). STRIX_DS41_DSPARK_COOP=0: by its owner rank alone.
 // Both ranks must agree: the hello compares it.
-bool dspark_coop_on() {
-    const char* env = ::strix::levers::raw("STRIX_DS41_DSPARK_COOP");
-    return env == nullptr || std::strcmp(env, "0") != 0;
+// What the launch executes of it (sched::resolve_dspark_coop): only the native route with a drafter on each rank
+// drafts cooperatively. The hello, the worker identity and the capabilities carry this, not the bare switch.
+strix::deepseek41::sched::DsparkCoop dspark_coop(const Args& a) {
+    return strix::deepseek41::sched::resolve_dspark_coop(::strix::levers::raw("STRIX_DS41_DSPARK_COOP"), a.cohort(),
+                                                         !a.dspark.empty(), a.dspark_ranks);
+}
+// The same object in /v1/capabilities and --print-effective-config: requested vs what the launch executes.
+serve::Json dspark_coop_json(const strix::deepseek41::sched::DsparkCoop& coop) {
+    auto out = serve::Json::object();
+    out.set("requested", serve::Json(coop.requested));
+    out.set("effective", serve::Json(coop.effective));
+    if (!coop.effective) out.set("reason", serve::Json(std::string(coop.reason)));
+    return out;
 }
 
 // The DSpark Markov chain form (DeviceDrafter::markov_config): a cooperative draft of the candidate chain exchanges a
@@ -570,7 +580,7 @@ std::string serve_producer(const Args& a, bool expert_tp, const std::string& dra
 
 // Include the actual loaded head as well as the request admitted by both ranks.
 std::string execution_identity(const Args& a, const std::string& hybrid_head) {
-    const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
+    const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop(a).effective ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
         (a.cohort() && a.no_spec ? 8U : 0U) | (a.cohort_lane_spec ? 16U : 0U) |
         (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U);
     const auto route = "ds41-worker-v2|layers=" + std::to_string(a.layers) + "|flags=" + std::to_string(flags) +
@@ -596,7 +606,7 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
     c.context = a.context;
     c.slots = a.slots;
     c.max_rows = a.prefill_rows_auto ? 0U : a.prefill_rows;
-    const std::uint64_t flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.device_prefill ? 4U : 0U) |
+    const std::uint64_t flags = (a.tp ? 1U : 0U) | (dspark_coop(a).effective ? 2U : 0U) | (a.device_prefill ? 4U : 0U) |
         (a.engram_direct ? 8U : 0U) | (direct ? 16U : 0U) | (a.prefix_before_tail ? 32U : 0U) |
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
         (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort() ? 1024U : 0U) |
@@ -1948,7 +1958,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         so.rank = 1U;
         so.world = 2U;
         so.split_started = false;
-        so.coop = dspark_coop_on();
+        so.coop = dspark_coop(a).effective;
         so.exchange = [&](std::span<const std::byte> out, std::span<std::byte> in) { fwd.exchange_host(out, in); };
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
         spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, *drafter, a.slots, so);
@@ -2623,7 +2633,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (a.dspark_ranks == 2U && drafter) {
             so.world = 2U;
             so.split_started = false;  // rank 1 sees a prompt read in rows only row by row
-            so.coop = dspark_coop_on();
+            so.coop = dspark_coop(a).effective;
             so.exchange = [&](std::span<const std::byte> out, std::span<std::byte> in) { fwd.exchange_host(out, in); };
         }
         if (a.dspark_window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.dspark_window.substr(6)));
@@ -2669,9 +2679,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     const bool engine_samples = stage == nullptr;
     configure_pair_http(config, a, tokenizer->eos_token(), fwd.expert_tp(), engine_samples);
     config.sessions_enabled = a.session_ram_bytes != 0;
-    config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason,
+    config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason, coop = dspark_coop(a),
                                  admission = a.prefill_admission](serve::Json& out) {
         admission.record(out, "whole_prompt_prefill");
+        out.set("dspark_cooperative", dspark_coop_json(coop));
         serve::Json policy = serve::Json::object();
         policy.set("effective", serve::Json(strix::deepseek41::sched::mode_name(sched.mode)));
         policy.set("service_target_ms", serve::Json(sched.service_ms));
@@ -5004,6 +5015,14 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         (cc.max_draft != 0U && cc.context_draft ? "lookup" : "off");
     std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, mixed row pricing %u)\n",
                  rank, draft_mode, draft_ranks, cc.draft_live, cc.price_mixed_rows ? 1U : 0U);
+    // The cooperative draft is the native BatchSpeculator's: this route's drafter is each slot's owner rank alone.
+    const auto coop = dspark_coop(a);
+    std::fprintf(stderr, "rank %u: cohort DSpark coop requested %u effective %u%s%s\n", rank, coop.requested ? 1U : 0U,
+                 coop.effective ? 1U : 0U, coop.effective ? "" : " reason=", coop.reason);
+    if (coop.declined())
+        strix::profile::record_decline({"STRIX_DS41_DSPARK_COOP", ::strix::levers::raw("STRIX_DS41_DSPARK_COOP"), "0",
+            strix::profile::DeclineOrigin::conflict,
+            strix::profile::decline_regime("decode", a.context, a.slots, {}, rank), coop.reason}, std::cerr);
     if (rank != 0U) {
         dog.pause(true);  // idle waits for rank 0 are not rounds; the forward's own exchanges keep their deadlines
         serve::Json ready = serve::Json::object();
@@ -5095,7 +5114,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         out->set("dspark", std::move(draft));
         return out;
     };
-    config.capabilities_extra = [existing = std::move(config.capabilities_extra),
+    config.capabilities_extra = [existing = std::move(config.capabilities_extra), coop,
                                  admission = a.prefill_admission, draft_mode, cc, route, pool = a.pool](serve::Json& out) {
         if (existing) existing(out);
         out.set("decode_route", serve::Json(std::string(route)));
@@ -5108,6 +5127,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         draft.set("max_draft", serve::Json(static_cast<std::uint64_t>(cc.max_draft)));
         draft.set("max_inflight", serve::Json(static_cast<std::uint64_t>(cc.draft_live)));
         draft.set("mixed_row_pricing", serve::Json(cc.price_mixed_rows));
+        draft.set("cooperative", dspark_coop_json(coop));  // STRIX_DS41_DSPARK_COOP: requested vs what this route executes
         out.set("cohort_speculation", std::move(draft));
     };
     serve::ApiService api(config, tokenizer, queue, a.context, true);
@@ -5702,6 +5722,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         auto config = serve::Json::object();
         config.set("pair_mode", strix::pair::mode_json(decision));
         if (plan) config.set("deployment", serve::parse_json(plan->to_json()));
+        config.set("dspark_cooperative", dspark_coop_json(dspark_coop(a)));
         std::cout << config.dump() << '\n';
         return strix::pair::inspection_status(decision);  // 0 exactly when run_rank starts a mode
     }
