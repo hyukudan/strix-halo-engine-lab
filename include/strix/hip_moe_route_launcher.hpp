@@ -35,6 +35,10 @@ struct HipMoeRouteLauncherConfig {
     std::shared_ptr<const moe_core::SharedRouterGateBinding> shared_router_gate;
     // fast-prefill-f16wmma-v1, router component: prefill tiles' logits in BF16 WMMA (hip_router_fast_prefill.inc).
     bool router_fast_prefill = false;
+    // router-bf16-wmma-v1 (capability prompt route): the pre-split WMMA logits without the fused select run their
+    // workgroups expert block fastest (the expert blocks of a row block back to back: its activations read from DRAM
+    // once). Same logits bit for bit: only the workgroup order changes.
+    bool router_wmma_raster = false;
     moe::Expansion expansion{};
 };
 

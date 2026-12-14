@@ -2155,6 +2155,12 @@ struct HipKnownPrefixWindow::Impl {
         route_config.wave_manifest_admission=config.wave_router_manifest_admission;
         route_config.shared_router_gate=config.shared_router_gate;
         route_config.router_fast_prefill=(config.fast_prefill_components & kFastPrefillRouter) != 0U;
+        // router-bf16-wmma-v1 (kFastPrefillCapRouter): the capability prompt route's prefill tiles take the same BF16 WMMA
+        // router logits, rows-major-paired raster (both expert blocks of a row block back to back: one A read from DRAM).
+        if (capability_f16(kFastPrefillCapRouter) && route_config.expansion == strix::moe::Expansion{}) {
+            route_config.router_fast_prefill = true;
+            route_config.router_wmma_raster = true;
+        }
         elementwise_config.hidden_size=u32(model.hidden_size); elementwise_config.hc_count=u32(model.hc_count);
         elementwise_config.activation=config.activation;
         rows_entries.push_back({KnownWindowR2Variant::moe_route_rows_v1,this,

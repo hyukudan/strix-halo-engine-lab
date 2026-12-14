@@ -2240,6 +2240,8 @@ Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_tail_mask32_request =
         strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_router_wmma_request =
+        strix::envcfg::flag("STRIX_QPF2K_ROUTER_WMMA", false, strix::EnvFlagMatch::exact);
     {   // Spellings that turn on a pending bit-changing row without naming it pass that row's shared explicit admission
         // (EXACT refuses; FAST/TURBO need --allow-pending unless the row's cell admits it): the BF16 code schedule
         // switches (moe_bf16_code), the Q8 BF16 epoch (q8_bf16), the HC next-layer inject that implies the Q8 x A8 HC

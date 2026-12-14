@@ -11,6 +11,7 @@
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "moe_core/route_validation.hpp"
+#include "moe_core/router_wmma_tiles.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
@@ -2430,7 +2431,19 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
                 return;
             }
             using router_fast::NoTail;
-            if (presplit_n == 128U && one_term)
+            if (config.router_wmma_raster) {
+                // router-bf16-wmma-v1 (capability prompt route): the same kernels on the (expert blocks, row blocks) grid.
+                const auto cells = moe_core::router_wmma::grid(true, total, experts, presplit_n);
+                const dim3 raster(cells.x, cells.y);
+                const auto run = [&]<unsigned N, bool OneTerm>() {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<N, NoTail, OneTerm, true>), raster,
+                        dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, NoTail{});
+                };
+                if (presplit_n == 128U && one_term) run.template operator()<128U, true>();
+                else if (presplit_n == 128U) run.template operator()<128U, false>();
+                else if (one_term) run.template operator()<64U, true>();
+                else run.template operator()<64U, false>();
+            } else if (presplit_n == 128U && one_term)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, NoTail, true>), dim3(grid.x, experts / 128U),
                     dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, NoTail{});
             else if (presplit_n == 128U)

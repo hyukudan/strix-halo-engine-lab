@@ -9,7 +9,7 @@
 
 - **Rows and state** · [Batching](prompt-batch.md), [row layout](row-layout.md), [teacher-forced execution](teacher-forced-tiled-prefill.md), [known input windows](known-input-windows.md) and [state receipt format](prefill-state-receipts.md).
 - **Attention and MoE** · [GLM selected-index row split](glm-index-row-split.md), [GLM BF16 wire](glm-wire-bf16.md), [compact stage images](compact-stage-images.md), [routed MoE organizations](routed-moe-organizations.md), [MiniMax MoE table ring](../../minimax-prefill-table-ring.md) and [MiniMax RTX FP32 core](../../minimax-rtx-fp32-core.md).
-- **Qualification** · [HC output WMMA](hc-output-wmma-qualification.md) and [index-score WMMA](index-score-wmma.md).
+- **Qualification** · [HC output WMMA](hc-output-wmma-qualification.md), [index-score WMMA](index-score-wmma.md) and [Qwen router BF16 WMMA](router-bf16-wmma.md).
 
 ## Historical
 

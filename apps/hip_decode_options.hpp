@@ -602,6 +602,9 @@ struct Options {
     // STRIX_PREFILL_TAIL_MASK32=1 (read once by parse_options): tail-mask32-v1, TURBO only, with the admitted dense FP16
     // families; the incumbent exact-rows tail otherwise (the receipt names the decline).
     bool capability_prompt_tail_mask32_request = false;
+    // STRIX_QPF2K_ROUTER_WMMA=1 (read once by parse_options): router-bf16-wmma-v1, FAST/TURBO explicit opt-in; the FP32
+    // lane-chain router logits otherwise (the receipt names the decline).
+    bool capability_prompt_router_wmma_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
     bool prompt_moe_wmma_bf16 = false;
@@ -3739,6 +3742,18 @@ inline OptimizationProfileResolution resolve_capability_profile(
                 tier != qwen_lever::Tier::turbo ? "prompt_tail=declined-tier" :
                 !pending ? "prompt_tail=declined-pending" :
                 master ? "prompt_tail=declined-master" : "prompt_tail=declined-no-f16";
+        }
+        // router-bf16-wmma-v1: FAST/TURBO explicit opt-in, independent of the FP16 families (BF16 activations and router).
+        if (options.capability_prompt_router_wmma_request) {
+            const bool tier_admits = tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo;
+            // An expanded route keeps the lane chains (the launcher refuses the WMMA router with an expansion).
+            const bool expansion = options.product_profile.moe_expansion.active();
+            const bool admitted = tier_admits && !prefill_master_off && options.prompt_rows_admitted && !expansion;
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapRouter;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "router_wmma=router-bf16-wmma-v1-unqualified" :
+                !tier_admits ? "router_wmma=declined-tier" : expansion ? "router_wmma=declined-moe-expansion" :
+                prefill_master_off ? "router_wmma=declined-master-off" : "router_wmma=declined-prompt-rows";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

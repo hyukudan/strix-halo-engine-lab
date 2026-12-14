@@ -1695,8 +1695,8 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_KV_F16V` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | `docs/engine/prefill/index-score-wmma.md` |
-| `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
-| `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/engine/prefill/router-bf16-wmma.md` |
+| `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | `docs/engine/prefill/router-bf16-wmma.md` |
 | `STRIX_PREFILL_ROUTER_SELECT` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PREFILL_ROUTER_TUNE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_TAIL_MASK32` | flag | off | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
@@ -1854,6 +1854,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/models/qwen3.8/allon.md` |
 | `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_QPF2K_ROUTER_OVERLAP` | flag | off | exact | `docs/optimizations.md` |
+| `STRIX_QPF2K_ROUTER_WMMA` | flag | off | fast | `docs/engine/prefill/router-bf16-wmma.md` |
 | `STRIX_QPF2K_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SCORE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SHADOW_MAX_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |
