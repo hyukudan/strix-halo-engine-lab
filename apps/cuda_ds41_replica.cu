@@ -2155,9 +2155,13 @@ int main(int argc, char** argv) {
         const auto prefetch_ref_row0 = [&]() {  // smokes: the next window feeds the reference's token at p.position()
             if (const auto it = ref.find(p.position()); it != ref.end()) prefetch_row0(it->second.fed);
         };
-        const auto append_committed = [&](std::uint32_t kept) {
-            if (!hidden_map.p) {
-                drafter->append_hidden_device(hidden_dev.get(), kept, nullptr);
+        const auto append_committed = [&](std::uint32_t kept, bool more_prompt = false) {
+            // Only the next target step can rewrite this allocation. The last
+            // append drains KV and reports errors before handing off to decode.
+            if (!hidden_map.p && more_prompt) {
+                drafter->enqueue_hidden_device(hidden_dev.get(), kept, p.step_stream());
+            } else if (!hidden_map.p) {
+                drafter->append_hidden_device(hidden_dev.get(), kept, p.step_stream());
             } else {
                 DeviceScope ds(ddev);
                 drafter->append_hidden_device(hidden_map.p, kept, nullptr);  // the step is complete: its stores are visible
@@ -2207,7 +2211,7 @@ int main(int argc, char** argv) {
                     next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
                     if (census && census_used) census_records[census_used - 1].committed = n;
-                    if (draft) append_committed(n);
+                    if (draft) append_committed(n, at + n < count);
                     at += n;
                     progress(at, count, ++windows);
                 }
@@ -2557,7 +2561,7 @@ int main(int argc, char** argv) {
             }
             hinted_rows = 0;  // (no hint is left for a window that never runs: the bonus is hinted only if one follows)
             if (aborted) return next;  // a failed window is never credited (its gate fails)
-            if (drafter) {
+            if (drafter && ddev != target_device) {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));  // the last window's vocabulary gathers: inside its cycle
             }
@@ -2614,7 +2618,7 @@ int main(int argc, char** argv) {
         const auto drain_request_state = [&]() {
             p.wait_io();
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
-            if (drafter) {
+            if (drafter && ddev != target_device) {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));
             }

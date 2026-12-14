@@ -492,6 +492,8 @@ public:
     void import_state(const deepseek41::AttentionState& state);
     void clear_decode_graphs() noexcept;  // drain before freeing external capture destinations
     void reserve_decode_buffers(bool sections = true);
+    // Producer of draft_hidden. Only chain external dependencies between steps.
+    [[nodiscard]] cudaStream_t step_stream() const noexcept;
     struct StepInventory {
         std::size_t weights, core, attention, driver, sweep, batch, experts;
         [[nodiscard]] std::size_t total() const noexcept {

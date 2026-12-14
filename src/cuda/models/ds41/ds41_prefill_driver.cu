@@ -1278,7 +1278,7 @@ struct CudaPrefill::Impl::Decode {
         }
     };
     std::map<Key, std::unique_ptr<Captured>> graphs;
-    std::unique_ptr<Event> start, done;
+    std::unique_ptr<Event> start, done, logits_ready;
     // boundary sections (io.sections_cut): staging on the device, the pinned copy the step's last segment fills
     DeviceBuffer<std::uint8_t> sec_dev;
     PinnedBuffer sec_host;
@@ -1290,6 +1290,7 @@ struct CudaPrefill::Impl::Decode {
         kvrows.resize(a.bytes("kvrows") / sizeof(float));
         start = std::make_unique<Event>(true);
         done = std::make_unique<Event>(true);
+        logits_ready = std::make_unique<Event>();
     }
 };
 
@@ -3857,6 +3858,8 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
 }
 }  // namespace
 
+cudaStream_t CudaPrefill::step_stream() const noexcept { return impl_->st; }
+
 void CudaPrefill::reserve_decode_buffers(bool sections) {
     auto& m = *impl_;
     require(m.o.pass_rows == 0U, "decode buffers need pass_rows 0");
@@ -4738,9 +4741,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         run_segment(j);
     }
     STRIX_CUDA_CHECK(cudaEventRecord(D.done->e, st));
+    // Outside capture, so the same graph serves either download policy. Keep
+    // device_ms bounded by done and wait once for the last requested output.
+    if (want_logits) {
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), b.logits.get(), std::size_t{R} * V * 4U, cudaMemcpyDeviceToHost, st));
+        STRIX_CUDA_CHECK(cudaEventRecord(D.logits_ready->e, st));
+    }
     result.enqueue_seconds = seconds_since(t_step);
     if (io.after_launch) io.after_launch();  // the caller's host work while the step runs
-    wait_event(D.done->e, o.decode_spin);
+    wait_event(want_logits ? D.logits_ready->e : D.done->e, o.decode_spin);
     if (!use_graphs) ++cap.eager_steps;
     if (file_engram && job_li.size() == step_li.size()) {
         // every layer of the job is in already (the segments waited for each)
@@ -4761,7 +4770,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             D.check_offsets.clear();
         }
     }
-    // prefetch: the rows of the greedy token of a one-row head step, issued before the downloads and the caller's work
+    // Prefetch the greedy row before host result processing and the caller's work.
     if (head && R == 1U && file_engram && o.engram_prefetch && hcand[2] != 0U && P + 1U < o.max_positions) {
         const std::uint32_t next = hcand[1];
         std::vector<std::uint64_t> rows(per);
@@ -4780,8 +4789,6 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             result.tokens[r] = hcand[r * 3U + 1U];
         }
         if (want_logits) {
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), b.logits.get(), std::size_t{R} * V * 4U, cudaMemcpyDeviceToHost, st));
-            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
             const auto* L = reinterpret_cast<const float*>(D.logits.get());
             result.logits.assign(L, L + std::size_t{R} * V);
             for (std::uint32_t r = 0; r < R; ++r) result.logits_fnv.push_back(fnv_bytes(L + std::size_t{r} * V, std::size_t{V} * 4U));

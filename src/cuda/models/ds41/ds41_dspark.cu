@@ -462,7 +462,7 @@ struct CudaDrafter::Impl {
     std::uint32_t* ids_stage = nullptr;
     std::uint32_t ids_stage_capacity = 0;
     cudaEvent_t ids_copied{};
-    cudaEvent_t staged{}, ev_start{}, ev_end{}, producer_done{};
+    cudaEvent_t staged{}, ev_start{}, ev_end{}, producer_done{}, consumed{};
     DeviceBuffer<DraftParams> params_dev{1};
     DraftParams* params_host = nullptr;
     // The draft step as one CUDA graph (STRIX_DS41_CUDA_DSPARK_GRAPH=0: eager launches), captured again when the
@@ -599,6 +599,7 @@ struct CudaDrafter::Impl {
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&staged, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ids_copied, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&producer_done, cudaEventDisableTiming));
+        STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&consumed, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreate(&ev_start));
         STRIX_CUDA_CHECK(cudaEventCreate(&ev_end));
         STRIX_CUDA_CHECK(cudaEventRecord(staged, st));
@@ -614,6 +615,7 @@ struct CudaDrafter::Impl {
         if (ids_stage) cudaFreeHost(ids_stage);
         cudaEventDestroy(staged);
         cudaEventDestroy(ids_copied);
+        cudaEventDestroy(consumed);
         cudaEventDestroy(producer_done);
         cudaEventDestroy(ev_start);
         cudaEventDestroy(ev_end);
@@ -634,11 +636,12 @@ struct CudaDrafter::Impl {
         return out;
     }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row).
-    void q8_linear(const Q8Weights& w, const float* xin, std::uint32_t rows, float* out) {
+    void q8_linear(const Q8Weights& w, const float* xin, std::uint32_t rows, float* out, cudaEvent_t release = nullptr) {
         Q8A8View v;
         v.weight = w;
         v.count = w.rows;
         v.x = quantize(xin, rows, w.width);
+        if (release) STRIX_CUDA_CHECK(cudaEventRecord(release, st));  // only quantize reads xin
         v.out = out;
         enqueue_q8_0_a8(v, st);
     }
@@ -688,9 +691,23 @@ struct CudaDrafter::Impl {
         for (auto& s : stage) kv_entries(s, mx, rows, next, nullptr);
         next += rows;
     }
-    void main_rows_device(const float* hidden_rows, std::uint32_t rows) {
-        q8_linear(main_proj.view(), hidden_rows, rows, proj.get());
+    void main_rows_device(const float* hidden_rows, std::uint32_t rows, cudaEvent_t release = nullptr) {
+        q8_linear(main_proj.view(), hidden_rows, rows, proj.get(), release);
         rms(proj.get(), rows, hidden, main_norm.get(), main_x.get());
+    }
+    void append_from_device(const float* input, std::uint32_t rows, cudaStream_t producer, bool ordered) {
+        if (!rows || rows > max_rows || !input || (ordered && !producer))
+            throw std::invalid_argument("ds41 cuda dspark append geometry or producer");
+        STRIX_CUDA_CHECK(cudaEventRecord(producer_done, producer));
+        STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, producer_done, 0));
+        main_rows_device(input, rows, ordered ? consumed : nullptr);
+        if (ordered) STRIX_CUDA_CHECK(cudaStreamWaitEvent(producer, consumed, 0));
+        append_device(main_x.get(), rows);
+        if (!ordered) {
+            // Blocking callers can free the input or publish the state immediately.
+            STRIX_CUDA_CHECK(cudaEventRecord(consumed, st));
+            STRIX_CUDA_CHECK(cudaEventSynchronize(consumed));
+        }
     }
     void moe(DeviceStage& s, const float* xin, float* out) {
         constexpr std::uint32_t rows = block_size;
@@ -944,13 +961,10 @@ void CudaDrafter::append_hidden(std::span<const float> main_hidden, std::uint32_
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
 }
 void CudaDrafter::append_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer) {
-    auto& m = *impl_;
-    if (rows == 0U || rows > m.max_rows || !main_hidden) throw std::invalid_argument("ds41 cuda dspark append geometry");
-    STRIX_CUDA_CHECK(cudaEventRecord(m.producer_done, producer));
-    STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.st, m.producer_done, 0));
-    m.main_rows_device(main_hidden, rows);
-    m.append_device(m.main_x.get(), rows);
-    STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));  // the input rows are consumed: the caller may overwrite them
+    impl_->append_from_device(main_hidden, rows, producer, false);
+}
+void CudaDrafter::enqueue_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer) {
+    impl_->append_from_device(main_hidden, rows, producer, true);
 }
 
 Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* times) {
@@ -1033,7 +1047,7 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
     }
     if (times) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_end, m.st));
     m.staged_mark();
-    STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
+    m.wait_staging();  // the CPU needs tokens and confidence before verification
     std::copy(m.tokens_host, m.tokens_host + rows + 1U, out.tokens.begin());
     std::copy(m.conf_host, m.conf_host + rows, out.confidence.begin());
     const auto local = m.local_rows();
