@@ -292,10 +292,16 @@ applies.
 
 The request budget covers Engram hashes, row requests and growth of the
 host staging buffer, pending FAST shared projections, status words, code
-storage, step tables and one MoE arena. The arena uses the larger of the
-A8 routing and activation storage and the W4A4 plan and workspace. Both
-producers run on the same stream. The raw slots and packed joint inputs
-stay separate and live through consumption. A cold request allocates the
+storage, step tables and one MoE arena. Planning rounds each pending
+allocation up to a 2 MiB boundary to allow for backing pages. Rounding
+the sum once can miss a page on every step table and cause a decline
+during allocation. After allocation the live counters reflect the actual
+charge. Retained buffers need no additional rounding allowance.
+
+A8 and W4A4 use the same stream. Their shared scratch fits the larger
+of the A8 routing and activation storage and the W4A4 plan and workspace.
+The raw slots and packed joint inputs stay separate and live until the
+last consumer finishes. A cold request allocates the
 agreed window directly. An existing arena can serve a smaller window
 when both its workspace and its slots fit. A replacement must fit while
 the old allocation is still live. If a retained A8 arena prevents even

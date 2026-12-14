@@ -121,8 +121,9 @@ public:
         down_a8_ = down_a8;
     }
     [[nodiscard]] wc::StepTables steps() const {
-        return {static_cast<unsigned>(std::popcount(mask_)), tables_, table_floats(true) * sizeof(float) + 256U,
-                static_cast<unsigned>(std::popcount(down_a8_)), table_floats(false) * sizeof(float) + 256U};
+        const auto charge = [&](bool full) { return wc::allocation_charge(table_floats(full) * sizeof(float) + 256U); };
+        return {static_cast<unsigned>(std::popcount(mask_)), tables_, charge(true),
+                static_cast<unsigned>(std::popcount(down_a8_)), charge(false)};
     }
     // A pressure-only image in the inactive residual. A whole expert's codes
     // are 256-aligned for these dimensions. Keep the same trailing slack.
@@ -132,10 +133,13 @@ public:
     }
     [[nodiscard]] std::size_t missing_bytes(unsigned stripe = 0, bool keep_tail = false) const {
         const auto n = scratch_count(stripe, keep_tail);
-        return (scratch_.n < n ? n + 256U : 0U) + (status_.n == 0U ? layers_.size() * sizeof(unsigned) + 256U : 0U);
+        return (scratch_.n < n ? wc::allocation_charge(n + 256U) : 0U) +
+               (status_.n == 0U ? wc::allocation_charge(layers_.size() * sizeof(unsigned) + 256U) : 0U);
     }
     // A gate/up-only image has no down codes. Include the same slack as Dev.
-    [[nodiscard]] std::size_t cache_bytes(bool full = true) const { return image_count(owned_.count(), full) + 256U; }
+    [[nodiscard]] std::size_t cache_bytes(bool full = true) const {
+        return wc::allocation_charge(image_count(owned_.count(), full) + 256U);
+    }
     // How many of the first `want` layers of `mask` can hold resident codes when `budget` bytes may still be allocated
     // for them (layers that already hold a buffer cost nothing). Nothing is allocated.
     [[nodiscard]] unsigned cache_fit(const std::vector<std::uint8_t>& mask, unsigned want, std::size_t budget) const {

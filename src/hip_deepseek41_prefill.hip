@@ -1089,8 +1089,9 @@ struct DevicePrefill::Impl : LayerTemps {
         const auto requests = engram_requests(w4a4_rank_rows(rows, options.rank));
         const auto payload = requests * ds41::engram_row_bytes;
         const auto held = overlap ? engram_pinned_bytes : 0U;  // released before a larger allocation
-        return hash_count * sizeof(std::uint64_t) + requests * sizeof(ds41::EngramRowRequest) +
-               (payload > held ? payload - held : 0U);
+        using ds41::w4a4_cache::allocation_charge;
+        return allocation_charge(hash_count * sizeof(std::uint64_t)) + allocation_charge(requests * sizeof(ds41::EngramRowRequest)) +
+               allocation_charge(payload > held ? payload - held : 0U);
     }
     // Rank zero owns the first alternating attention window, hence the larger pass.
     [[nodiscard]] unsigned w4a4_capacity(unsigned rows) const {
@@ -1155,7 +1156,8 @@ struct DevicePrefill::Impl : LayerTemps {
     }
     static constexpr auto kSharedElements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * w4a4::kInter;
     [[nodiscard]] std::uint64_t pending_shared_bytes() const {
-        return sh_gate.n < kSharedElements || sh_up.n < kSharedElements ? 2U * (kSharedElements * sizeof(float) + 256U) : 0U;
+        if (sh_gate.n >= kSharedElements && sh_up.n >= kSharedElements) return 0U;
+        return 2U * ds41::w4a4_cache::allocation_charge(kSharedElements * sizeof(float) + 256U);
     }
     [[nodiscard]] std::uint64_t pending_moe_bytes(unsigned rows) const {
         return moe_storage().pending(rows, w4a4::pass_bytes(rows), expert_end - expert_first,

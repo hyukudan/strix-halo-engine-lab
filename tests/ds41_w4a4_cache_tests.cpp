@@ -159,11 +159,19 @@ int main() {
            larger.bytes - larger.o_raw == std::uint64_t{base} * 6U * 5120U * 4U &&
            larger.o_codes == original.o_codes && larger.o_sums == original.o_sums,
            "slot prefix grows only by aligned excess, keeping every A8 offset and raw slot");
+    constexpr auto page = 2U * hm::kMiB;
+    static_assert(cache::allocation_charge(0) == 0 && cache::allocation_charge(1) == page &&
+                  cache::allocation_charge(page) == page && cache::allocation_charge(page + 1U) == 2U * page &&
+                  cache::allocation_charge(5U * kGiB + 1U) == 5U * kGiB + page &&
+                  cache::allocation_charge(UINT64_MAX - 1U) == UINT64_MAX);
     const cache::MoeStorage warm{base, original.o_raw, false};
-    expect(warm.pending(base, 1U, 192U, 6U, 5120U, 2304U, true) == joint(base), "only missing joint inputs charged");
-    expect(warm.pending(base, original.o_raw + 1U, 192U, 6U, 5120U, 2304U, true) == larger.bytes + joint(base),
+    expect(warm.pending(base, 1U, 192U, 6U, 5120U, 2304U, true) == cache::allocation_charge(joint(base)),
+           "only missing joint inputs charged");
+    expect(warm.pending(base, original.o_raw + 1U, 192U, 6U, 5120U, 2304U, true) ==
+               cache::allocation_charge(larger.bytes) + cache::allocation_charge(joint(base)),
            "width alone never admits a too-small prefix, full replacement charged");
-    expect(warm.pending(cap, 0U, 192U, 6U, 5120U, 2304U, false) == layout(cap).bytes, "no joint on single rank");
+    expect(warm.pending(cap, 0U, 192U, 6U, 5120U, 2304U, false) == cache::allocation_charge(layout(cap).bytes),
+           "no joint on single rank");
     expect(cache::MoeStorage{cap, larger.o_raw, true}.pending(base, larger.o_raw, 192U, 6U, 5120U, 2304U, true) == 0U,
            "retained pass and joint have zero new cost");
 

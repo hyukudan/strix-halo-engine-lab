@@ -44,13 +44,17 @@ void require(bool ok, const char* message) {
 struct Memory {
     std::uint64_t device = 0, host = 0, live = 0, peak = 0;
     unsigned attempts = 0, fail = 0, pressure_at = 0;
-    std::uint64_t remaining = 0;
+    std::uint64_t remaining = 0, page = 1;
     bool query_error = false, unknown_device = false;
     int error = 0;
     std::map<void*, std::size_t> allocations;
 
-    void reset(std::uint64_t hip, std::uint64_t available) {
+    // Bound addresses by the request, while free counters track the
+    // independently rounded backing of each live allocation.
+    std::uint64_t backing(std::size_t n) const { return (n + page - 1U) / page * page; }
+    void reset(std::uint64_t hip, std::uint64_t available, std::uint64_t granule = 1U) {
         require(allocations.empty() && !live && !error, "leak or pending error between runs");
+        page = granule;
         device = hip;
         host = available;
         peak = attempts = fail = pressure_at = 0;
@@ -87,8 +91,9 @@ int hipMemGetInfo(std::size_t* room, std::size_t* total) {
 strix::host_memory::Reading snapshot() { return {128U * kGiB, kMiB, pool.free(pool.host), true}; }
 int hipMalloc(void** p, std::size_t bytes) {
     if (++pool.attempts == pool.fail) return pool.error = hipErrorOutOfMemory;
-    require(bytes <= pool.free(std::min(pool.host, pool.device)) &&
-            pool.free(std::min(pool.host, pool.device)) - bytes >= 4U * kGiB, "allocation consumed the UMA reserve");
+    const auto charge = pool.backing(bytes);
+    require(charge <= pool.free(std::min(pool.host, pool.device)) &&
+            pool.free(std::min(pool.host, pool.device)) - charge >= 4U * kGiB, "allocation consumed the UMA reserve");
 #ifdef _WIN32
     *p = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
     require(*p && VirtualAlloc(*p, 1, MEM_COMMIT, PAGE_READWRITE), "test address reservation");
@@ -97,7 +102,7 @@ int hipMalloc(void** p, std::size_t bytes) {
     require(*p != MAP_FAILED, "test address reservation");
 #endif
     pool.allocations.emplace(*p, bytes);
-    pool.live += bytes;
+    pool.live += charge;
     pool.peak = std::max(pool.peak, pool.live);
     if (pool.pressure_at == pool.attempts) pool.host = pool.live + pool.remaining;
     return 0;
@@ -110,7 +115,7 @@ int hipFree(void* p) {
 #else
     munmap(p, bytes);
 #endif
-    pool.live -= bytes;
+    pool.live -= pool.backing(bytes);
     pool.allocations.erase(p);
     return 0;
 }
@@ -303,6 +308,21 @@ struct Admission {
 };
 
 void fit() {
+    // At these boundaries raw byte sums fit. Rounding each allocation
+    // separately used to cause a decline during the second vote.
+    for (auto page : {4096U, 65536U, 2097152U}) {
+        for (auto mib : {12295U, 13312U, 13552U, 14336U, 15360U}) {
+            const auto free = mib * kMiB;
+            pool.reset(free, free, page);
+            Rank rank;
+            Admission a(rank);
+            require(a.commit() && pool.peak + a.w4a4_window.staging + 4U * kGiB <= free,
+                    "rounded cold plan lost W4A4 or consumed reserve");
+            Admission warm(rank);
+            require(warm.commit() && pool.peak + warm.w4a4_window.staging + 4U * kGiB <= free,
+                    "rounded warm plan lost W4A4 or consumed reserve");
+        }
+    }
     // At request entry the model, drafter, KV for ctx 36864 and other
     // service allocations have already reduced MemAvailable.
     constexpr auto initial = 112U * kGiB, model = 80U * kGiB, drafter = 96U * kGiB / 10U;
@@ -313,7 +333,7 @@ void fit() {
         const auto available = initial - model - drafter - kv_and_service;
         require(available == g * kGiB, "incorrect request headroom");
         for (bool hip_limits : {false, true}) {
-            pool.reset(hip_limits ? available : 32U * kGiB, hip_limits ? 32U * kGiB : available);
+            pool.reset(hip_limits ? available : 32U * kGiB, hip_limits ? 32U * kGiB : available, 2U * kMiB);
             Rank rank;
             if (hip_limits) { rank.options.rank = 1; rank.expert_first = 192; rank.expert_end = 384; }
             Admission a(rank);
@@ -326,8 +346,10 @@ void fit() {
             require(rank.moe && rank.moe->chunk_rows() == v.rows && rank.moe->has_joint(), "deferred MoE allocation");
             const auto expected = available - 4U * kGiB - a.w4a4_window.cache_budget + v.codes * routed.cache_bytes();
             const auto payload = std::uint64_t{prompt / 2U} * 48U * 264U;
-            const auto metadata = std::uint64_t{prompt + 1U} * 48U * 8U + prompt / 2U * 48U * sizeof(ds41::EngramRowRequest);
-            require(a.w4a4_window.staging == payload + metadata && pool.live + payload + metadata == expected &&
+            const auto metadata = pool.backing(std::uint64_t{prompt + 1U} * 48U * 8U) +
+                                  pool.backing(prompt / 2U * 48U * sizeof(ds41::EngramRowRequest));
+            const auto staged = pool.backing(payload) + metadata;
+            require(a.w4a4_window.staging == staged && pool.live + staged == expected &&
                     pool.peak == pool.live, "admission missed bytes or allocated a second workspace");
             require(v.rows == (g == 12 ? 6144U : g == 13 ? 11264U : 16384U) &&
                     v.codes == (g < 18 ? 0U : 1U), "unexpected cold capacity");
@@ -378,10 +400,17 @@ void fit() {
         rank.options.cone = false;
         Admission a(rank, excluded);
         require(a.commit() && rank.w4a4_routed->steps().selected == (excluded.all ? 32U : 38U) &&
-                a.w4a4_window.tables == 19 && a.w4a4_vote.rows == 4096U && !a.w4a4_vote.codes,
+                a.w4a4_window.tables == 18 && a.w4a4_vote.rows == 4096U && !a.w4a4_vote.codes,
                 "full-row run cannot fit with a shared tail");
     }
 }
+
+// One 1,024-row chunk with individually rounded backing. Includes the
+// MoE arena, joint input, shared projections, status and Engram staging.
+constexpr auto kFixedMinimum = (204U + 6U + 2U * 20U + 2U + 216U) * kMiB;
+constexpr auto kBorrowMinimum = kFixedMinimum + 204U * kMiB;  // one full step table
+constexpr auto kFullMinimum = kBorrowMinimum + 3242U * kMiB;
+constexpr auto kGateMinimum = kFixedMinimum + (136U + 2162U) * kMiB;
 
 void pressure() {
     cache::Vote small, large;
@@ -439,22 +468,23 @@ void pressure() {
     // Exact threshold of the real one-chunk path, including staging.
     for (unsigned shortfall : {0U, 1U}) {
         Rank rank;
-        const auto bytes = 4U * kGiB + 4092779040ULL - shortfall;
-        pool.reset(bytes, bytes);
+        const auto bytes = 4U * kGiB + kFullMinimum - shortfall;
+        pool.reset(bytes, bytes, 2U * kMiB);
         Admission a(rank);
         require(a.commit() == !shortfall, "one-byte cold admission boundary");
         if (!shortfall) require(a.w4a4_vote.rows == 1024U && a.w4a4_window.tables == 1U, "minimum plan");
     }
     // With both residuals resident, test the actual one-byte boundary
     // of the striped image. Even this path must keep the entire floor.
-    for (const std::uint64_t available : {2U * kGiB, 3U * kGiB, 4U * kGiB + 695392287U, 4U * kGiB + 695392288U}) {
-        pool.reset(12U * kGiB, 12U * kGiB);
+    constexpr auto cutoff = 4U * kGiB + kBorrowMinimum;
+    for (const auto available : {2U * kGiB, 3U * kGiB, cutoff - 1U, cutoff}) {
+        pool.reset(12U * kGiB, 12U * kGiB, 2U * kMiB);
         Rank rank;
         for (auto& s : rank.streams) s = Dev<float>(16400U * 4U * w4a4::kHidden);
         const auto initial = pool.live;
         pool.host = pool.device = initial + available;
         Admission a(rank);
-        const bool fits = available == 4U * kGiB + 695392288U;
+        const bool fits = available == cutoff;
         require(a.commit(large) == fits, "striped admission threshold");
         if (fits)
             require(a.w4a4_window.stripe == 75U && a.w4a4_vote.rows == 1024U && a.w4a4_window.tables == 1U &&
@@ -521,10 +551,15 @@ void reuse() {
         Rank rank;
         rank.options.cone = false;
         Admission a(rank);
-        require(a.commit(), "partial residency");
+        require(a.commit() && a.w4a4_window.tables == 18U, "partial residency");
         run(rank, a.mask, 32, 0);
+        // Finer backing than the cold allowance frees enough room for
+        // one more table. Only its predecessor's shared tail needs work.
         const auto calls = pool.attempts;
-        require(Admission(rank).commit() && pool.attempts == calls, "warm retry allocated again");
+        require(Admission(rank).commit() && pool.attempts == calls + 1U &&
+                rank.w4a4_routed->steps().held == 19U, "actual backing did not admit another table");
+        run(rank, a.mask, 15, 0);
+        require(Admission(rank).commit() && pool.attempts == calls + 1U, "stable warm retry allocated again");
         run(rank, a.mask, 14, 0);
         pool.device = pool.host = 20U * kGiB + 512U * kMiB;
         require(Admission(rank).commit(), "step residency growth");
@@ -821,11 +856,11 @@ void projections() {
     // resident image and table sizes and invalidate every prior key.
     const auto gate = cache::a8_layers("1-3,36-38,4-19:down").value();
     const auto mixed = cache::a8_layers("1-3,36-38,4:down,6-8:down").value();
-    constexpr auto small_step = 135U * kMiB + 256U, full_step = 405U * kMiB / 2U + 256U;
-    constexpr auto small_code = 2160U * kMiB + 512U, full_code = 3240U * kMiB + 512U;
+    constexpr auto small_step = 136U * kMiB, full_step = 204U * kMiB;
+    constexpr auto small_code = 2162U * kMiB, full_code = 3242U * kMiB;
     for (const auto fallback : {gate, mixed}) {
         for (unsigned g = 12; g <= 20; ++g) {
-            pool.reset(g * kGiB, g * kGiB);
+            pool.reset(g * kGiB, g * kGiB, 2U * kMiB);
             Rank rank;
             Admission a(rank, fallback);
             require(a.commit() && a.w4a4_window.tables == 16U, "projection pressure decline");
@@ -851,8 +886,8 @@ void projections() {
         }
     }
     for (unsigned shortfall : {0U, 1U}) {
-        const auto room = 4U * kGiB + 2889538080ULL - shortfall;
-        pool.reset(room, room);
+        const auto room = 4U * kGiB + kGateMinimum - shortfall;
+        pool.reset(room, room, 2U * kMiB);
         Rank rank;
         Admission a(rank, gate);
         require(a.commit() == !shortfall, "gate/up-only minimum");
@@ -860,7 +895,7 @@ void projections() {
     }
     // A gate-only first layer cannot dictate the width of a shared table
     // that will later serve a full layer. Exercise both kinds of shared tail.
-    for (const auto room : {4U * kGiB + 4092779040ULL, 9ULL * kGiB}) {
+    for (const auto room : {4U * kGiB + kFullMinimum, 9U * kGiB}) {
         pool.reset(room, room);
         Rank rank;
         Admission a(rank, cache::a8_layers("1-3,36-38,4:down,6-19:down").value());

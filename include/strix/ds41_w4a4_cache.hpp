@@ -152,6 +152,15 @@ inline constexpr std::uint8_t kRouteA8 = 0U, kRouteFull = 1U, kRouteGateUp = 2U;
     return room - keep - held_back;
 }
 
+// A sum of exact hipMalloc requests can fit even when their individual
+// backing pages do not. Budget up to large-page rounding per pending
+// allocation. This is a conservative planning allowance. Existing buffers
+// are already reflected in the two free counters, at their actual cost.
+[[nodiscard]] constexpr std::uint64_t allocation_charge(std::uint64_t bytes) noexcept {
+    constexpr auto mask = 2U * host_memory::kMiB - 1U;
+    return bytes > UINT64_MAX - mask ? UINT64_MAX : (bytes + mask) & ~mask;
+}
+
 // A warm request that needs zero new bytes must still protect the floor.
 struct Memory {
     std::uint64_t device_free, device_total;
@@ -202,7 +211,7 @@ struct MoeStorage {
         const bool reuse = covers(n, prefix);
         const auto scratch = reuse ? 0U : prefill_moe_layout(n, top_k, owned, hidden, inter, 0U, prefix).bytes;
         const auto packed = need_joint && !(reuse && joint) ? prefill_joint_layout(reuse ? rows : n, top_k, hidden).bytes : 0U;
-        return scratch + packed;
+        return allocation_charge(scratch) + allocation_charge(packed);
     }
 };
 
@@ -229,7 +238,7 @@ struct Window {
     unsigned rows = 0;
     std::uint64_t cache_budget = 0;
     unsigned tables = 0;  // physical tables, including the shared last one if fewer than selected
-    std::uint64_t new_steps = 0;  // exact cost of the new physical tables
+    std::uint64_t new_steps = 0;  // charged backing of the new physical tables
     std::uint64_t staging = 0;  // Engram host work still outstanding after the vote
     unsigned stripe = 0;  // experts in the borrowed image, zero for the dedicated full image
     bool keep_tail = false;  // a separate image for the remaining experts avoids repeated encodes
