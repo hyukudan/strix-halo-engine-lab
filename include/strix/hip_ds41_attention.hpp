@@ -1,6 +1,7 @@
 #pragma once
 // gfx1151 kernels of the deepseek41 decode attention; arithmetic = the host references in ds41_attention.hpp.
 // All pointers are device memory; nothing allocates or synchronizes. Rows of one call are consecutive positions.
+#include "strix/attn/candidate_bits.hpp"
 #include "strix/ds41_attention.hpp"
 
 #include <hip/hip_runtime.h>
@@ -45,6 +46,11 @@ void set_compress_ahead(int mode);
 // the same bytes. Tests: 0 off, 1 on, -1 the environment.
 void set_compress_fast(int mode);
 
+// 32-bit words of one row of a call's candidate blocks (the row stride of SelectView / IndexView::candidates).
+[[nodiscard]] constexpr std::size_t candidate_words(std::uint64_t max_count, std::uint32_t block_size = kCandBlockSize) noexcept {
+    return static_cast<std::size_t>(::strix::attn::candidate_bits::row_words(max_count, block_size));
+}
+
 struct IndexView {
     std::uint32_t rows, ratio, max_count;   // max_count >= every row's (pos + 1) / ratio
     const float* q;               // R x 32 x 128
@@ -54,11 +60,11 @@ struct IndexView {
     const std::uint8_t* idx_cache;
     float* scores;                // R x max_count
     void* qprep = nullptr;        // scratch R x kIdxPrepBytes (required): quantised queries, scales and head weights
-    // candidate-user call with STRIX_DS41_IDX_CAND_FILTER: the rows' candidate blocks (SelectView::candidates, row stride
-    // ceil(max_count / block_size)); only the keys of a block some row takes are read and scored, and a row's score is
+    // candidate-user call with STRIX_DS41_IDX_CAND_FILTER: the rows' candidate blocks (SelectView::candidates, the same
+    // bit rows and row stride); only the keys of a block some row takes are read and scored, and a row's score is
     // stored only where its block is a candidate (select maps every other position to -inf without reading it). Null: all.
     // Callers set it only when the pool is a strict subset (count > cand_blocks x block_size): otherwise every block is one.
-    const std::uint8_t* candidates = nullptr;
+    const std::uint32_t* candidates = nullptr;
     std::uint32_t block_size = 0;
     bool tensor_scores = false;  // FAST BF16 score path, only without a candidate mask
 };
@@ -70,7 +76,9 @@ struct SelectView {
     Pool pool;
     const std::uint64_t* pos;     // R (count = (pos + 1) / ratio)
     const float* scores;          // R x max_count
-    std::uint8_t* candidates;     // R x ceil(max_count / block_size): written by the source, read by users
+    // One BIT per candidate block (strix/attn/candidate_bits.hpp): R rows of candidate_words(max_count, block_size)
+    // 32-bit words, block b = bit b % 32 of word b / 32. Written by the source (each word by one thread), read by users.
+    std::uint32_t* candidates;
     std::uint32_t* keys;          // scratch R x max_count
     std::uint32_t* idx;           // R x topk, ascending
     std::uint32_t* idx_count;     // R

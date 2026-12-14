@@ -13,7 +13,8 @@
 //            true:  wave 0 merges the waves, four full passes, two compaction scans. Same positions either way.
 //   View     the caller's row view (passed through, never copied), fields:
 //              rows, ratio, max_count, topk, cand_blocks, block_size; pool; pos (u64, count = (pos + 1) / ratio);
-//              scores (rows x max_count f32); candidates (rows x ceil(max_count / block_size) u8); keys (u32 scratch);
+//              scores (rows x max_count f32); candidates (u32 words, one BIT per block: rows x
+//              ::strix::attn::candidate_bits::row_words(max_count, block_size), candidate_bits.hpp); keys (u32 scratch);
 //              idx (rows x topk), idx_count (rows); compact (bool).
 //            decltype(v.pool) names the enumerators candidate_source and candidate_user (any other value = plain).
 // Host-neutral statement of the same rule and passes: select_threshold_rule.hpp (scalar, used by the CPU test).
@@ -21,9 +22,25 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strix/attn/candidate_bits.hpp"
+
 namespace strix::attn_core::select::threshold {
 
 inline constexpr unsigned kSlice = 4096;   // positions per level-one slice of the two-level form
+
+// Row r's candidate words of a call (candidate_bits.hpp: one bit per block, rows are word-aligned).
+template <class View>
+__device__ __forceinline__ auto candidate_row(const View& v, unsigned r) {
+    return v.candidates + static_cast<std::size_t>(r) * ::strix::attn::candidate_bits::row_words(v.max_count, v.block_size);
+}
+// Publishes a row's candidate words from per-block flags (member(b) for b < nb). Word ownership: thread t builds and
+// stores words t, t + step, ... whole (step = the block's thread count), so no word is read back or written by two
+// threads. The caller has synchronised the block after the flags were written.
+template <class Member>
+__device__ __forceinline__ void publish_candidates(::strix::attn::candidate_bits::Word* cand, std::uint32_t nb, unsigned step, Member member) {
+    const auto nw = static_cast<std::uint32_t>(::strix::attn::candidate_bits::words(nb));
+    for (std::uint32_t w = threadIdx.x; w < nw; w += step) cand[w] = ::strix::attn::candidate_bits::pack_word(w, nb, member);
+}
 
 // Monotone float -> uint32 (larger float, larger key; -inf below every finite value, NaN by its bits).
 __device__ __forceinline__ std::uint32_t order_key(float x) {
@@ -232,7 +249,7 @@ __device__ __forceinline__ void select_core(const View& v, const uint3 bid, unsi
     const std::uint32_t n = static_cast<std::uint32_t>((v.pos[r] + 1U) / v.ratio);
     const float* scores = v.scores + static_cast<std::size_t>(r) * v.max_count;
     std::uint32_t* keys = v.keys + static_cast<std::size_t>(r) * v.max_count;
-    std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
+    ::strix::attn::candidate_bits::Word* cand = candidate_row(v, r);
     const float ninf = -__builtin_inff();
     if (v.pool == Pool::candidate_source && n != 0U) {
         const std::uint32_t nb = (n + v.block_size - 1) / v.block_size, last = (n - 1) / v.block_size;
@@ -243,19 +260,21 @@ __device__ __forceinline__ void select_core(const View& v, const uint3 bid, unsi
         }
         __syncthreads();
         const std::uint32_t ninf_key = order_key(ninf);
-        if (nb <= v.cand_blocks) {
-            for (std::uint32_t b = threadIdx.x; b < nb; b += Threads) cand[b] = keys[b] > ninf_key ? 1U : 0U;
-        } else {
+        if (nb > v.cand_blocks) {
+            // The block's decision replaces its key (a thread visits each of its blocks once, after reading the key):
+            // the top key for a taken block, 0 (below -inf's key) otherwise, so one membership test serves both cases.
             std::uint32_t thr, need;
             select_threshold<Threads, Legacy>(keys, nb, v.cand_blocks, hist, thr, need);
             select_ordered<Threads, Legacy>(keys, nb, thr, need, warp_tot, [&](std::uint32_t b, bool s, unsigned) {
-                cand[b] = s && keys[b] > ninf_key ? 1U : 0U;
+                keys[b] = s && keys[b] > ninf_key ? 0xFFFFFFFFU : 0U;
             });
+            __syncthreads();
         }
+        publish_candidates(cand, nb, Threads, [&](std::uint32_t b) { return keys[b] > ninf_key; });
         __syncthreads();
     }
     for (std::uint32_t t = threadIdx.x; t < n; t += Threads)
-        keys[t] = order_key(v.pool == Pool::candidate_user && cand[t / v.block_size] == 0U ? ninf : scores[t]);
+        keys[t] = order_key(v.pool == Pool::candidate_user && !::strix::attn::candidate_bits::test(cand, t / v.block_size) ? ninf : scores[t]);
     __syncthreads();
     std::uint32_t* idx = v.idx + static_cast<std::size_t>(r) * v.topk;
     if (n <= v.topk) {
@@ -296,11 +315,11 @@ __device__ __forceinline__ SelScratch sel_scratch(const View& v, unsigned r) {
 // one-block selection over the whole row. Needs a block_size >= 8 dividing kSlice.
 template <unsigned Threads, bool Legacy, class View>
 __device__ void select_slice_compact(const View& v, unsigned s, std::uint32_t n, std::uint32_t t0, std::uint32_t m,
-    const float* scores, const std::uint8_t* cand, const SelScratch& sc, std::uint32_t* skeys, unsigned (*hist)[256], unsigned* warp_tot) {
+    const float* scores, const ::strix::attn::candidate_bits::Word* cand, const SelScratch& sc, std::uint32_t* skeys, unsigned (*hist)[256], unsigned* warp_tot) {
     __shared__ std::uint32_t boff[kSlice / 8U];
     const std::uint32_t bs = v.block_size, b0 = t0 / bs, nsb = (m + bs - 1) / bs, ninf_key = order_key(-__builtin_inff());
     const std::uint32_t b = b0 + threadIdx.x;
-    const unsigned len = threadIdx.x < nsb && cand[b] != 0U ? (n - b * bs < bs ? n - b * bs : bs) : 0U;
+    const unsigned len = threadIdx.x < nsb && ::strix::attn::candidate_bits::test(cand, b) ? (n - b * bs < bs ? n - b * bs : bs) : 0U;
     unsigned ms;
     const unsigned off = block_exclusive_scan<Threads>(len, warp_tot, ms);
     if (threadIdx.x < nsb) boff[threadIdx.x] = off;
@@ -342,7 +361,7 @@ __device__ __forceinline__ void select_slice_body(const View& v, const uint3 bid
     if (t0 >= n) return;
     const std::uint32_t m = n - t0 < kSlice ? n - t0 : kSlice;
     const float* scores = v.scores + static_cast<std::size_t>(r) * v.max_count;
-    const std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
+    const ::strix::attn::candidate_bits::Word* cand = candidate_row(v, r);
     const SelScratch sc = sel_scratch(v, r);
     const float ninf = -__builtin_inff();
     if (v.compact && v.pool == Pool::candidate_user) {
@@ -351,7 +370,7 @@ __device__ __forceinline__ void select_slice_body(const View& v, const uint3 bid
     }
     for (std::uint32_t i = threadIdx.x; i < m; i += Threads) {
         const std::uint32_t t = t0 + i;
-        skeys[i] = order_key(v.pool == Pool::candidate_user && cand[t / v.block_size] == 0U ? ninf : scores[t]);
+        skeys[i] = order_key(v.pool == Pool::candidate_user && !::strix::attn::candidate_bits::test(cand, t / v.block_size) ? ninf : scores[t]);
     }
     if (v.pool == Pool::candidate_source) {
         const std::uint32_t b0 = t0 / v.block_size, b1 = (t0 + m + v.block_size - 1) / v.block_size, last = (n - 1) / v.block_size;
@@ -387,17 +406,17 @@ __device__ __forceinline__ void select_merge_body(const View& v, const uint3 bid
     const SelScratch sc = sel_scratch(v, r);
     if (bid.x == 1U) {
         if (n == 0U) return;
-        std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
+        ::strix::attn::candidate_bits::Word* cand = candidate_row(v, r);
         const std::uint32_t nb = (n + v.block_size - 1) / v.block_size, ninf_key = order_key(-__builtin_inff());
-        if (nb <= v.cand_blocks) {
-            for (std::uint32_t b = threadIdx.x; b < nb; b += Threads) cand[b] = sc.bmax[b] > ninf_key ? 1U : 0U;
-            return;
+        if (nb > v.cand_blocks) {   // the decisions replace the block maxima (this block is their only reader), as select_core
+            std::uint32_t thr, need;
+            select_threshold<Threads, Legacy>(sc.bmax, nb, v.cand_blocks, hist, thr, need);
+            select_ordered<Threads, Legacy>(sc.bmax, nb, thr, need, warp_tot, [&](std::uint32_t b, bool s, unsigned) {
+                sc.bmax[b] = s && sc.bmax[b] > ninf_key ? 0xFFFFFFFFU : 0U;
+            });
+            __syncthreads();
         }
-        std::uint32_t thr, need;
-        select_threshold<Threads, Legacy>(sc.bmax, nb, v.cand_blocks, hist, thr, need);
-        select_ordered<Threads, Legacy>(sc.bmax, nb, thr, need, warp_tot, [&](std::uint32_t b, bool s, unsigned) {
-            cand[b] = s && sc.bmax[b] > ninf_key ? 1U : 0U;
-        });
+        publish_candidates(cand, nb, Threads, [&](std::uint32_t b) { return sc.bmax[b] > ninf_key; });
         return;
     }
     std::uint32_t* idx = v.idx + static_cast<std::size_t>(r) * v.topk;
@@ -435,9 +454,10 @@ __device__ __forceinline__ void select_direct_body(const View& v, const uint3 bi
     for (std::uint32_t t = threadIdx.x; t < n; t += blockDim.x) idx[t] = t;
     if (threadIdx.x == 0U) v.idx_count[r] = n;
     if (v.pool != Pool::candidate_source) return;
-    std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
+    ::strix::attn::candidate_bits::Word* cand = candidate_row(v, r);
     const std::uint32_t nb = (n + v.block_size - 1) / v.block_size;
-    for (std::uint32_t b = threadIdx.x; b < nb; b += blockDim.x) cand[b] = 1U;
+    const auto nw = static_cast<std::uint32_t>(::strix::attn::candidate_bits::words(nb));
+    for (std::uint32_t w = threadIdx.x; w < nw; w += blockDim.x) cand[w] = ::strix::attn::candidate_bits::full_word(w, nb);
 }
 
 } // namespace strix::attn_core::select::threshold

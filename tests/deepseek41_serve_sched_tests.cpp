@@ -387,14 +387,53 @@ void auto_rows() {
     {
         std::map<std::string, std::string> env;
         const auto look = [&](const char* k) { const auto it = env.find(k); return it == env.end() ? std::string() : it->second; };
-        expect(sc::auto_wide_pieces(49152, look), "auto rows: the serve default is inside the envelope");
-        expect(!sc::auto_wide_pieces(131072, look), "auto rows: a larger context is outside");
+        expect(sc::auto_wide_pieces(look), "auto rows: the serve default is inside the envelope");
         for (const char* k : {"STRIX_DS41_PREFILL_WINDOW", "STRIX_DS41_PREFILL_SLABS", "STRIX_DS41_PREFILL_FP16_DENSE", "STRIX_DS41_PREFILL_BF16_ATTN", "STRIX_DS41_PREFILL_EXPERT_TP"}) {
             env = {{k, k == std::string("STRIX_DS41_PREFILL_WINDOW") ? "64" : "1"}};
-            expect(!sc::auto_wide_pieces(49152, look), std::string("auto rows: outside with ") + k);
+            expect(!sc::auto_wide_pieces(look), std::string("auto rows: outside with ") + k);
         }
         env = {{"STRIX_DS41_PREFILL_SLABS", "0"}};
-        expect(sc::auto_wide_pieces(49152, look), "auto rows: SLABS=0 stays inside");
+        expect(sc::auto_wide_pieces(look), "auto rows: SLABS=0 stays inside");
+    }
+    {   // the conversation context is a term of the budget, never a gate: 64K / 128K / 256K / 1M
+        namespace pb = strix::ds41::prefill_budget;
+        std::uint64_t before = 0;
+        for (const std::uint32_t ctx : {65536U, 131072U, 262144U, 1048576U}) {
+            const auto b16 = sc::prefill_piece_budget(16384U, ctx), b32 = sc::prefill_piece_budget(32768U, ctx);
+            expect(b16.total() == sc::prefill_piece_bytes(16384U, ctx), "budget: the estimate is the itemised sum");
+            expect(b16.caches == b32.caches && b16.lanes == b32.lanes, "budget: caches and lanes follow the context alone");
+            expect(b16.rows == sc::prefill_piece_budget(16384U, 65536U).rows, "budget: the row buffers follow the capacity alone");
+            expect(b32.candidates > b16.candidates && b16.context_scaled() > before, "budget: grows with the context and the capacity");
+            before = b16.context_scaled();
+            const std::size_t positions = pb::cache_positions(ctx, 8U);
+            expect(b16.caches == 5U * (positions / 2U) * 356U + 4U * 356U, "budget: three ratio-2 and one ratio-1 KV / index cache pair");
+            expect(b16.lanes == 4U * 8U * (positions + 1U) * 8U, "budget: four lanes of eight rows of scores and keys");
+            // the room that exactly holds a piece admits it, one byte less does not; the context never refuses by itself
+            sc::AutoPrefillRoom room;
+            room.wide_pieces = true;
+            room.margin = gib(3.0);
+            room.device_free = room.margin + b32.total();
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 32768U, "budget: a whole 32768-row prompt is admitted where its budget fits");
+            --room.device_free;
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U, "budget: one byte short keeps the normal 16384-row piece");
+            room.device_free = room.margin + b16.total();
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U && sc::auto_prefill_rows(ctx, room) == 16384U, "budget: the normal piece at its exact budget");
+            --room.device_free;
+            expect(sc::auto_prefill_rows(ctx, room) == 8192U, "budget: one byte short of the normal piece -> 8192");
+            room.wide_pieces = false;  // a prefill form outside the statement keeps the normal piece whatever the room
+            room.device_free = gib(200.0);
+            expect(sc::auto_prefill_rows(ctx, room, 32768U) == 16384U, "budget: unstated prefill forms keep the normal piece");
+            expect(sc::auto_piece_rows(32768U) == 16384U, "budget: the normal piece of a wider capacity stays 16384");
+            std::printf("prefill budget, context %7u: 16384 rows %.2f GiB, 32768 rows %.2f GiB (context-scaled %.0f / %.0f MiB: caches %.0f, lanes %.0f, candidates %.0f / %.0f)\n",
+                        ctx, static_cast<double>(b16.total()) / static_cast<double>(GiB), static_cast<double>(b32.total()) / static_cast<double>(GiB),
+                        static_cast<double>(b16.context_scaled()) / 1048576.0, static_cast<double>(b32.context_scaled()) / 1048576.0,
+                        static_cast<double>(b16.caches) / 1048576.0, static_cast<double>(b16.lanes) / 1048576.0,
+                        static_cast<double>(b16.candidates) / 1048576.0, static_cast<double>(b32.candidates) / 1048576.0);
+        }
+        // 1M positions: the context-scaled buffers are about 1.25 GiB at the normal piece (the byte table alone was 2.0 GiB)
+        const auto m = sc::prefill_piece_budget(16384U, 1048576U);
+        expect(m.context_scaled() > gib(1.2) && m.context_scaled() < gib(1.3), "budget: 1M context-scaled buffers");
+        expect(m.candidates < pb::legacy_candidate_bytes(16416U, 1048608U, 8U) / 15U, "budget: candidate bits of one rank's windows");
     }
     t = r;
     t.device_free = gib(20.0);

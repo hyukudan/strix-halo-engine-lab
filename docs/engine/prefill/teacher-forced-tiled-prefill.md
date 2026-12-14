@@ -283,8 +283,8 @@ The server makes two decisions. At startup, after loading the drafter,
 piece. For an explicit W4A4 request with two ranks, row splitting, no
 expert TP and no group storage, the prefill allocates local and peer
 scratch for one rank's alternating windows, with room for an unsplit
-short run and exchange padding. Global positions, candidate windows and
-persistent KV keep their full bounds. The startup log gives the base
+short run and exchange padding. Global positions and persistent KV keep
+their full bounds; the candidate table holds the windows of one rank. The startup log gives the base
 scratch estimate and a conservative credit for the smaller row buffers.
 Piece selection outside the whole-prompt band keeps its existing estimate.
 

@@ -150,7 +150,20 @@ inline constexpr std::int64_t join_bytes_per_row = 20480;
 inline constexpr std::int64_t layers = 40;
 inline constexpr std::int64_t mixer_units = 64;
 inline constexpr std::int64_t reduce_reference_world = 2;
-inline constexpr std::int64_t seam_bytes_per_row = 10240;
+inline constexpr std::int64_t seam_bytes_per_row = 82020;
+inline constexpr std::int64_t seam_fixed_bytes = 72;
+inline constexpr double seam_state_bytes_per_context_row[] = {0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */,
+    0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */,
+    0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x1p-3 /* 0.125 */};
+inline constexpr double seam_state_bytes_per_row[] = {0x1.64p+7 /* 178 */, 0x1.64p+7 /* 178 */,
+    0x1.64p+7 /* 178 */, 0x1.64p+8 /* 356 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */,
+    0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */,
+    0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x0p+0 /* 0 */};
+inline constexpr double seam_state_fixed_bytes[] = {0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */,
+    0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */,
+    0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */};
+inline constexpr std::int64_t seam_state_last_reader[] = {7, 13, 19, 39, 7, 13, 19, 23, 27, 31, 35, 39, 36};
+inline constexpr std::int64_t seam_state_producer[] = {2, 8, 14, 20, 2, 8, 14, 20, 24, 28, 32, 36, 20};
 inline constexpr std::int64_t top_k = 6;
 inline constexpr std::int64_t vocab_units = 129280;
 inline constexpr std::int64_t width = 5120;

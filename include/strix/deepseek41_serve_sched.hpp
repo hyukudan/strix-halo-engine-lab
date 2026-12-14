@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/ds41_prefill_budget.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/prompt_service.hpp"
 #include "strix/serve/short_first.hpp"
@@ -148,20 +149,24 @@ inline Options options_from_env(bool device_prefill) {
 
 // --prefill-rows auto (serve): the device prefill's piece size. Each piece re-reads every routed expert and replays the
 // decoder cone, so fewer, larger pieces are faster (pieces are bitwise-exact for any size).
-// prefill_piece_bytes: the device prefill's row scratch for pieces of `rows` rows at `context` positions (DevicePrefill's
-// T-sized buffers, deepseek41 shapes, row split: 272 KiB per row + the context's candidate bits per row + 1.2 GiB of
-// row-independent buffers, rounded up; measured 6.37 GiB at 16384 rows and 11.69 GiB at 32768 rows, context 49152, while
-// the two residual streams held every row (80 KiB per row more; they hold one rank's rows since).
+// prefill_piece_bytes: the device prefill's scratch for a capacity of `rows` rows per run at a conversation context of
+// `context` positions, itemised by ds41::prefill_budget::piece_budget (the statements DevicePrefill allocates from):
+// the row buffers (272 KiB per row, measured), the candidate bit rows (rows x context), the KV / index caches and the
+// lanes' score and key rows (context alone) and 1.2 GiB that follow neither. The context is the longest conversation,
+// not a prompt length: at 1,048,576 positions the context-scaled part is 1.25 GiB whatever the piece.
+[[nodiscard]] constexpr ds41::prefill_budget::PieceBudget prefill_piece_budget(std::uint32_t rows, std::uint32_t context) noexcept {
+    return ds41::prefill_budget::piece_budget({.capacity_rows = rows, .context = context});
+}
 [[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context) noexcept {
-    return (std::uint64_t{rows} + 32U) * ((std::uint64_t{272} << 10U) + (std::uint64_t{context} + 8U) / 8U) + (std::uint64_t{1229} << 20U);
+    return prefill_piece_budget(rows, context).total();
 }
 struct AutoPrefillRoom {
     std::uint64_t device_free = 0, mem_available = 0;  // after the batch forward's weights (mem_available 0: unknown)
     std::uint64_t own_weights = 0;                     // DevicePrefill::owned_weight_bytes
     std::uint64_t drafter = 0;                         // a drafter still to load on this rank (its peak: device + host copy); the serve loads it first
     std::uint64_t margin = std::uint64_t{3} << 30U;
-    // candidates above 16384 rows (none in kAutoPrefillRows today): only where prefill_piece_bytes was measured (context
-    // <= 65536, the default attention window rows, no large slabs); elsewhere other row buffers can exceed the estimate
+    // capacities above 16384 rows (the whole-prompt band; none in kAutoPrefillRows): only with the prefill forms
+    // prefill_piece_bytes itemises (auto_wide_pieces); the context is inside the budget, not a condition of it
     bool wide_pieces = false;
     std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
 };
@@ -169,13 +174,14 @@ struct AutoPrefillRoom {
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
 inline constexpr std::uint32_t kAutoPrefillRows[] = {16384U, 8192U, 4096U};
 inline constexpr std::uint32_t kAutoPrefillFallback = 2048U;
-// AutoPrefillRoom::wide_pieces for a serve configuration: the context and prefill switches prefill_piece_bytes was
-// measured with (context <= 65536, the default attention window rows, no large slabs, and none of the opt-in prefill
-// forms that keep their own buffers outside the estimate: FP16 dense, BF16 attention, a prefill expert-TP override that
-// loads its own expert copies). env(name): the value or "".
+// AutoPrefillRoom::wide_pieces for a serve configuration: the prefill forms whose buffers prefill_piece_bytes states
+// (the default attention window rows, no large slabs, and none of the opt-in prefill forms that keep their own buffers
+// outside it: FP16 dense, BF16 attention, a prefill expert-TP override that loads its own expert copies). The
+// conversation context is not a condition: its buffers are itemised in the budget, and auto_prefill_rows decides a
+// capacity against the memory left, at 64K as at 1M positions. env(name): the value or "".
 template <class Env>
-[[nodiscard]] bool auto_wide_pieces(std::uint32_t context, Env env) {
-    return context <= 65536U && env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
+[[nodiscard]] bool auto_wide_pieces(Env env) {
+    return env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
            env("STRIX_DS41_PREFILL_FP16_DENSE") != "1" && env("STRIX_DS41_PREFILL_BF16_ATTN") != "1" && env("STRIX_DS41_PREFILL_EXPERT_TP").empty();
 }
 // The largest candidate (at most the context) whose scratch fits in min(device free, MemAvailable) less the prefill's

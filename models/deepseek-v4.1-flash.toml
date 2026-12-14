@@ -194,7 +194,21 @@ experts = 384
 top_k = 6
 vocab_units = 129280
 join_bytes_per_row = 20480
-seam_bytes_per_row = 10240
+# A layer cut carries the strix/ds41-pipeline-v1 step (ds41_pipeline_wire: plan_boundary / step_bytes; the host test
+# compares these rows with it for every cut). Per row: the 4 residual streams in FP32 (4 x 5120 x 4), the token id (4)
+# and the FFN mix of the layer before the cut (24 floats). Per step: the message header, the step fields and the mix
+# section's header.
+seam_bytes_per_row = 82020
+seam_fixed_bytes = 72
+# Live-in state of the cuts between a producer layer and its last reader; 16 bytes of section header each.
+#   KV sources 2 / 8 / 14 (ratio 2: half a 356-byte KV + index-key entry per row) and 20 (ratio 1);
+#   index sources: count + 512 selected ids per row, read until the next index source;
+#   candidate source 20: one byte per 8 positions of the sequence, per row, until the last candidate user (36).
+seam_state_producer = [2, 8, 14, 20, 2, 8, 14, 20, 24, 28, 32, 36, 20]
+seam_state_last_reader = [7, 13, 19, 39, 7, 13, 19, 23, 27, 31, 35, 39, 36]
+seam_state_bytes_per_row = [178.0, 178.0, 178.0, 356.0, 2052.0, 2052.0, 2052.0, 2052.0, 2052.0, 2052.0, 2052.0, 2052.0, 0.0]
+seam_state_bytes_per_context_row = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.125]
+seam_state_fixed_bytes = [16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0]
 join = "reduce"
 expert_join = "slots"
 reduce_reference_world = 2

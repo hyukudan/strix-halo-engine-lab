@@ -51,14 +51,15 @@ std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row
 #include "../apps/deepseek41_deploy.inc"
 
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
-void fake_memory(const char* value) {
+void set_env(const char* name, const char* value) {  // "": unset
 #ifdef _WIN32
-    _putenv_s("STRIX_DEPLOY_FAKE_MEM_GIB", value);
+    _putenv_s(name, value);
 #else
-    if (*value) setenv("STRIX_DEPLOY_FAKE_MEM_GIB", value, 1);
-    else unsetenv("STRIX_DEPLOY_FAKE_MEM_GIB");
+    if (*value) setenv(name, value, 1);
+    else unsetenv(name);
 #endif
 }
+void fake_memory(const char* value) { set_env("STRIX_DEPLOY_FAKE_MEM_GIB", value); }
 class Peer final : public strix::dist::Transport {
 public:
     bool mismatch = false;
@@ -93,7 +94,18 @@ int main() try {
     a.prefix_cache_mb = 0;
     a.context = 131072;
     prepare_deployment(a);
-    require(strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "unmeasured prefill estimate refused");
+    // Above 65,536 positions the prefill workspace is the itemised budget of the route's buffers (capacity and context
+    // terms), admitted where it fits; a prefill form whose buffers are outside that statement is still refused.
+    plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
+    require(!plan.refused, "itemised prefill estimate admitted at 131072 positions");
+    require(plan.ranks[0].footprint.workspace == (1ULL << 30) + strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U),
+            "prefill workspace = the piece budget at the context");
+    strix::deploy::DeviceFacts tight = d;
+    tight.mem_total_bytes = tight.mem_free_bytes = 44ULL << 30;
+    require(strix::deploy::resolve(*a.deploy_spec, {tight, tight}, Ds41FootprintProvider(a)).refused, "a budget that does not fit is refused");
+    set_env("STRIX_DS41_PREFILL_SLABS", "1");
+    require(strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "a prefill form outside the itemised estimate is refused");
+    set_env("STRIX_DS41_PREFILL_SLABS", "");
     a.device_prefill = false;
     require(!strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "rows route header-only footprint");
     fake_memory("128");

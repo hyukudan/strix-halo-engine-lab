@@ -23,6 +23,7 @@ namespace strix::pair::partition {
     constexpr std::pair<std::string_view, double Spec::*> numbers[] = {
         {"state_bytes_per_context_row", &Spec::state_bytes_per_context_row}, {"state_fixed_bytes", &Spec::state_fixed_bytes},
         {"join_bytes_per_row", &Spec::join_bytes_per_row}, {"seam_bytes_per_row", &Spec::seam_bytes_per_row},
+        {"seam_fixed_bytes", &Spec::seam_fixed_bytes},
         {"state_bytes_per_row", &Spec::state_bytes_per_row}, {"mixer_ms_per_row", &Spec::mixer_ms_per_row},
         {"ffn_ms_per_row", &Spec::ffn_ms_per_row}, {"fixed_ms_per_layer", &Spec::fixed_ms_per_layer}, {"draft_ms", &Spec::draft_ms},
     };
@@ -30,10 +31,31 @@ namespace strix::pair::partition {
         {"drafter", &Spec::drafter}, {"rows_invariant", &Spec::rows_invariant}, {"keys_state_invariant", &Spec::keys_state_invariant},
         {"native_visits", &Spec::native_visits}, {"resident_experts", &Spec::resident_experts},
     };
+    // seam_state_*: parallel columns, one entry per live-in state (split::SeamState); producer and last_reader are
+    // required together, the byte columns default to 0
+    constexpr std::string_view seam_columns[] = {"seam_state_producer", "seam_state_last_reader", "seam_state_bytes_per_row",
+                                                 "seam_state_bytes_per_context_row", "seam_state_fixed_bytes"};
+    std::vector<double> seam[std::size(seam_columns)];
+    bool seam_given[std::size(seam_columns)] = {};
     for (const auto& [key, field] : *fields) {
         const auto bad = [&](std::string_view reason) {
             throw std::invalid_argument("multi_device.partition." + key + ": " + std::string(reason));
         };
+        if (const auto column = std::ranges::find(seam_columns, key); column != std::end(seam_columns)) {
+            const auto at = static_cast<std::size_t>(column - std::begin(seam_columns));
+            const auto* items = std::get_if<model_description::Value::Array>(&field.data);
+            if (!items) bad("expected an array");
+            for (const auto& item : *items) {
+                double value = -1;
+                if (const auto* real = std::get_if<double>(&item.data)) value = *real;
+                else if (const auto* integer = std::get_if<std::int64_t>(&item.data)) value = static_cast<double>(*integer);
+                if (!std::isfinite(value) || value < 0) bad("expected finite nonnegative numbers");
+                if (at < 2U && (value != std::floor(value) || value > std::numeric_limits<std::uint32_t>::max())) bad("expected layer numbers");
+                seam[at].push_back(value);
+            }
+            seam_given[at] = true;
+            continue;
+        }
         const auto count = std::ranges::find(counts, key, [](const auto& entry) { return entry.first; });
         if (count != std::end(counts)) {
             const auto* value = std::get_if<std::int64_t>(&field.data);
@@ -74,6 +96,19 @@ namespace strix::pair::partition {
             continue;
         }
         bad("unknown field (weight sizes come from the tensor table)");
+    }
+    if (seam_given[0] != seam_given[1] || seam[0].size() != seam[1].size())
+        throw std::invalid_argument("multi_device.partition: seam_state_producer and seam_state_last_reader go together, one entry each");
+    for (std::size_t column = 2; column < std::size(seam_columns); ++column) {
+        if (seam_given[column] && seam[column].size() != seam[0].size())
+            throw std::invalid_argument("multi_device.partition." + std::string(seam_columns[column]) + ": one entry per seam state");
+        seam[column].resize(seam[0].size(), 0.0);
+    }
+    for (std::size_t i = 0; i < seam[0].size(); ++i) {
+        split::SeamState state{static_cast<std::uint32_t>(seam[0][i]), static_cast<std::uint32_t>(seam[1][i]), seam[2][i], seam[3][i], seam[4][i]};
+        if (state.last_reader < state.producer || state.last_reader >= spec.layers)
+            throw std::invalid_argument("multi_device.partition: a seam state needs producer <= last_reader < layers");
+        spec.seam_state.push_back(state);
     }
     if (spec.layers == 0 || spec.width == 0 || spec.mixer_units == 0 || spec.dense_units == 0 || spec.vocab_units == 0 ||
         (spec.experts == 0) != (spec.top_k == 0) || spec.top_k > spec.experts || spec.reduce_reference_world == 1 ||

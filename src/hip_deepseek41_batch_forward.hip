@@ -1,5 +1,6 @@
 #include "deepseek41/serve/batch_forward_impl.hpp"
 #include "strix/ds41_a8_readers.hpp"
+#include "strix/ds41_pipeline_export.hpp"
 #include "strix/levers.hpp"
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
@@ -645,6 +646,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // of the source layers, the top-k rows into the scratch of their index sources and the candidate rows into the
     // segment's part of the candidate pool (as the source layer's selection leaves them in a whole step)
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging, alive until the step's synchronisation
+    std::vector<std::vector<std::uint32_t>> boundary_cand;  // the same for the candidate rows (the wire bytes as bit rows)
     if (tail) {
         namespace pipe = ds41::pipe;
         const std::size_t row_floats = std::size_t{hc} * H;
@@ -693,12 +695,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             }
             if (cut.candidate_source >= 0) {
                 const auto* k = b.find(pipe::SectionKind::candidates, static_cast<std::uint32_t>(cut.candidate_source));
-                if (k->bytes.size() > std::size_t{g.count} * m.cand_bytes)
-                    throw std::out_of_range("deepseek41 batch forward: boundary candidates past the segment's pool");
-                if (!k->bytes.empty())
-                    check(hipMemcpyAsync(m.candidates.p + std::size_t{g.first} * m.cand_bytes, k->bytes.data(), k->bytes.size(), hipMemcpyHostToDevice,
-                                         st),
+                // the wire carries one byte per block (k->first per row); the pool holds the same membership as bit rows
+                namespace bits = ::strix::attn::candidate_bits;
+                const std::size_t row_words = static_cast<std::size_t>(bits::words(k->first));
+                if (row_words > m.cand_words) throw std::out_of_range("deepseek41 batch forward: boundary candidates past the segment's pool");
+                if (!k->bytes.empty()) {
+                    auto& host = boundary_cand.emplace_back(std::size_t{g.count} * row_words, 0U);
+                    bits::pack_rows(k->bytes.data(), g.count, k->first, host.data());
+                    check(hipMemcpyAsync(m.candidates.p + std::size_t{g.first} * m.cand_words, host.data(), host.size() * sizeof(bits::Word),
+                                         hipMemcpyHostToDevice, st),
                           "boundary candidates");
+                }
             }
         }
         m.identity_pre = false;  // layer first_layer - 1's FFN ran: its pre collapses layer first_layer's attention input
@@ -1611,7 +1618,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 sv.pool = r.candidate_source ? attn::Pool::candidate_source : r.candidate_user ? attn::Pool::candidate_user : attn::Pool::plain;
                 sv.pos = m.pos64.p + g.first;
                 sv.scores = iv.scores;
-                sv.candidates = m.candidates.p + std::size_t{g.first} * m.cand_bytes;
+                sv.candidates = m.candidates.p + std::size_t{g.first} * m.cand_words;
                 sv.keys = m.select_keys.p + std::size_t{g.first} * m.max_count;
                 sv.idx = X.idx.p + std::size_t{g.first} * attn::kTopK;
                 sv.idx_count = X.idx_count.p + g.first;
@@ -2189,57 +2196,47 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         const auto fcut = pipe::plan_boundary(m.model.layers, front_cut);
         const auto geo = pipe::boundary_geometry(c);
         const std::size_t row_floats = std::size_t{hc} * H;
-        const auto download = [&](const void* src, std::size_t bytes) {  // synchronous (a gate path)
-            std::vector<std::uint8_t> v(bytes);
-            if (bytes) {
-                check(hipMemcpyAsync(v.data(), src, bytes, hipMemcpyDeviceToHost, st), "front boundary");
-                check(hipStreamSynchronize(st), "front boundary");
-            }
-            return v;
-        };
         check(hipStreamSynchronize(st), "front step");
         front_out->clear();
+        // Every piece of every segment's cut into ONE reusable pinned buffer, one copy each, and one wait for all of
+        // them below (a wait per piece cost 2 to 7 round trips to the device per segment).
+        std::vector<pipe::ExportLayout> layouts;
+        std::vector<std::size_t> base;
+        std::size_t packed = 0;
         for (const auto& g : segments) {
-            pipe::Boundary b;
-            b.position = g.position;
-            b.rows = g.count;
-            for (std::uint32_t k = 0; k < g.count; ++k) b.tokens.push_back(rows[g.first + k].token);
-            b.stream.resize(std::size_t{g.count} * row_floats);
-            check(hipMemcpyAsync(b.stream.data(), m.streams[m.cur].p + std::size_t{g.first} * row_floats, b.stream.size() * 4U, hipMemcpyDeviceToHost, st),
-                  "front stream");
-            pipe::Section mix{pipe::SectionKind::mix_ffn, front_cut - 1U, 0U, g.count, download(m.mix_ffn.p + g.first, std::size_t{g.count} * sizeof(ds41::HcMix))};
-            b.sections.push_back(std::move(mix));
-            for (const auto& src : fcut.kv_sources) {
-                const auto& L = m.slots[g.slot].layers[src.layer];
-                const std::uint32_t first = g.position / src.ratio, n = (g.position + g.count) / src.ratio - first;
-                pipe::Section k{pipe::SectionKind::kv_entries, src.layer, first, n, download(L.kv + std::size_t{first} * attn::kKvEntryBytes, std::size_t{n} * attn::kKvEntryBytes)};
-                const auto ix = download(L.idx + std::size_t{first} * attn::kIdxEntryBytes, std::size_t{n} * attn::kIdxEntryBytes);
-                k.bytes.insert(k.bytes.end(), ix.begin(), ix.end());
-                b.sections.push_back(std::move(k));
-            }
-            for (const auto& src : fcut.topk_sources) {
-                const auto& X = m.scratch[src.layer];
-                const auto counts = download(X.idx_count.p + g.first, std::size_t{g.count} * 4U);
-                const auto ids = download(X.idx.p + std::size_t{g.first} * attn::kTopK, std::size_t{g.count} * attn::kTopK * 4U);
-                pipe::Section k{pipe::SectionKind::topk, src.layer, 0U, g.count, {}};
-                for (std::uint32_t r = 0; r < g.count; ++r) {
-                    std::uint32_t n = 0;
-                    std::memcpy(&n, counts.data() + 4U * r, 4);
-                    k.bytes.insert(k.bytes.end(), counts.data() + 4U * r, counts.data() + 4U * r + 4U);
-                    k.bytes.insert(k.bytes.end(), ids.data() + std::size_t{r} * attn::kTopK * 4U, ids.data() + (std::size_t{r} * attn::kTopK + n) * 4U);
+            layouts.push_back(pipe::export_layout(fcut, geo, g.position, g.count));
+            base.push_back(packed);
+            packed += static_cast<std::size_t>(layouts.back().bytes);
+        }
+        if (packed > m.front_pinned.n) m.front_pinned = Pinned<std::uint8_t>(std::max<std::size_t>(packed, std::size_t{1} << 20U));  // the stream is drained
+        if (geo.mix_floats() * 4U != sizeof(ds41::HcMix) || geo.kv_entry_bytes != attn::kKvEntryBytes || geo.idx_entry_bytes != attn::kIdxEntryBytes ||
+            geo.topk != attn::kTopK)
+            throw std::logic_error("deepseek41 batch forward: the boundary geometry is not the device state's");
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& g = segments[i];
+            for (const auto& piece : layouts[i].pieces) {
+                if (piece.bytes == 0U) continue;
+                const void* src = nullptr;
+                switch (piece.kind) {
+                case pipe::ExportKind::stream: src = m.streams[m.cur].p + std::size_t{g.first} * row_floats; break;
+                case pipe::ExportKind::mix: src = m.mix_ffn.p + g.first; break;
+                case pipe::ExportKind::kv: src = m.slots[g.slot].layers[piece.layer].kv + std::size_t{piece.first} * attn::kKvEntryBytes; break;
+                case pipe::ExportKind::idx_keys: src = m.slots[g.slot].layers[piece.layer].idx + std::size_t{piece.first} * attn::kIdxEntryBytes; break;
+                case pipe::ExportKind::topk_counts: src = m.scratch[piece.layer].idx_count.p + g.first; break;
+                case pipe::ExportKind::topk_ids: src = m.scratch[piece.layer].idx.p + std::size_t{g.first} * attn::kTopK; break;
+                case pipe::ExportKind::candidates: src = m.candidates.p + std::size_t{g.first} * m.cand_words; break;
                 }
-                b.sections.push_back(std::move(k));
+                check(hipMemcpyAsync(m.front_pinned.p + base[i] + piece.offset, src, static_cast<std::size_t>(piece.bytes), hipMemcpyDeviceToHost, st),
+                      "front boundary");
             }
-            if (fcut.candidate_source >= 0) {
-                const std::uint32_t count = (g.position + g.count) / fcut.candidate_ratio;
-                const std::uint32_t stride = (count + geo.candidate_block - 1U) / geo.candidate_block;
-                pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(fcut.candidate_source), stride, g.count,
-                                download(m.candidates.p + std::size_t{g.first} * m.cand_bytes, std::size_t{g.count} * stride)};
-                b.sections.push_back(std::move(k));
-            }
-            front_out->push_back(std::move(b));
         }
         check(hipStreamSynchronize(st), "front boundary");
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto& g = segments[i];
+            std::vector<std::uint32_t> tokens;
+            for (std::uint32_t k = 0; k < g.count; ++k) tokens.push_back(rows[g.first + k].token);
+            front_out->push_back(pipe::unpack_export(layouts[i], fcut, geo, tokens, {m.front_pinned.p + base[i], static_cast<std::size_t>(layouts[i].bytes)}));
+        }
         // the slots' positions and Engram histories stay where they were: the TAIL half of the step (step_boundary) moves them
         for (const auto& g : segments) m.slots[g.slot].hasher->truncate(g.position);
         m.front_segments.clear();
