@@ -202,6 +202,11 @@ that owns no slot loads no drafter. The startup line
 admission and `dspark_contexts` in the describe memory rows state the count.
 The native route keeps one context per slot on every drafting rank, because a
 cooperative draft and the peer's commits address any slot there.
+Sampled rows of the cohort route are decided one collective call per row by
+default. `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks batches a round's
+sampled rows and each sampled window into one gather, one sampler call and one
+publish ([details](../../engine/scheduling/multi-request-cohort.md)); it stays
+opt-in until its device check is recorded.
 The shared text route accepts up to 64 logical slots. When there are more slots
 than physical rows, the scheduler rotates through the ready lanes in bounded
 passes. The batch CLI uses the same physical limit when splitting a wide cohort.

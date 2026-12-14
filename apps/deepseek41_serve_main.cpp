@@ -180,6 +180,7 @@
 #include "strix/serve/replicated_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort_dspark.hpp"
+#include "deepseek41/serve/ds41_cohort_samples.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
@@ -288,6 +289,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     serve::DecodeRoute decode_route = serve::DecodeRoute::native;
     [[nodiscard]] bool cohort() const { return decode_route != serve::DecodeRoute::native; }
     bool cohort_lane_spec = false;
+    // Cohort route: the round's sampled rows and each sampled window in one collective forward call
+    // (STRIX_DS41_COHORT_SAMPLE_BATCH=1; default one call per row). Both ranks must agree: the hello compares it.
+    bool cohort_sample_batch = false;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
@@ -589,7 +593,8 @@ std::string serve_producer(const Args& a, bool expert_tp, const std::string& dra
 std::string execution_identity(const Args& a, const std::string& hybrid_head) {
     const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop(a).effective ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
         (a.cohort() && a.no_spec ? 8U : 0U) | (a.cohort_lane_spec ? 16U : 0U) |
-        (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U);
+        (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U) |
+        (a.cohort_sample_batch ? 128U : 0U);
     const auto route = "ds41-worker-v2|layers=" + std::to_string(a.layers) + "|flags=" + std::to_string(flags) +
         "|context=" + std::to_string(a.context) + "|slots=" + std::to_string(a.slots) + "|pool=" + std::to_string(a.pool) +
         "|rows=" + std::to_string(BatchForward::configured_row_limit()) + "|prefill=" + std::to_string(a.device_prefill) +
@@ -618,7 +623,7 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
         (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort() ? 1024U : 0U) |
         (a.cohort() && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U) |
-        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U);
+        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U) | (a.cohort_sample_batch ? 16384U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -4638,7 +4643,8 @@ struct CohortEngineOps {
                     CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
         : fwd(forward), device(prefill), dog(watchdog), context(a.context),
           room(forward, a.pool, pool_rule(a.context)), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots), d1_prefix(a.slots),
-          logits(forward, forward.model().config.vocab_size, a.slots), drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
+          logits(forward, forward.model().config.vocab_size, a.slots), sample_batch(forward, logits, rank_id == 0U),
+          drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
         step_rows.reserve(fwd.row_limit());
         refresh_pool();
     }
@@ -4665,6 +4671,8 @@ struct CohortEngineOps {
     std::vector<bool> active;  // slots reserved and not yet released
     std::size_t active_n = 0;
     serve::FinalLogitRows<BatchForward> logits;
+    // the round's sampled rows and a sampled window in one forward call each (CohortDecoderConfig::sample_batch)
+    strix::deepseek41::serve::CohortSampleBatch<BatchForward, serve::FinalLogitRows<BatchForward>> sample_batch;
     CohortDspark* drafter = nullptr;  // this rank's slots only
     std::uint32_t rank = 0;
     std::uint32_t draft_ranks = 0;
@@ -4728,6 +4736,10 @@ struct CohortEngineOps {
     }
     std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
         return fwd.sample_decode_token(row, position, rank == 0U ? &sampler : nullptr);
+    }
+    void sample_rows(std::span<serve::CohortSample> rows) { sample_batch.rows(rows); }
+    void sample_window_rows(std::uint32_t first, strix::TokenSampler& sampler, std::uint64_t position, std::span<std::uint32_t> picks) {
+        sample_batch.window(first, sampler, position, picks);
     }
 
     void refresh_pool() {
@@ -4952,6 +4964,10 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
     cc.rank = rank;
     cc.draft_ranks = draft_ranks;
+    cc.sample_batch = a.cohort_sample_batch;
+    std::fprintf(stderr, "rank %u: cohort sampled rows %s (STRIX_DS41_COHORT_SAMPLE_BATCH=%u)\n", rank,
+                 a.cohort_sample_batch ? "batched: one gather, decision and publish per round and per window" : "one call per row",
+                 a.cohort_sample_batch ? 1U : 0U);
     cc.local_slot_proposal_rounds = serve::local_slot_proposal_rounds_enabled();
     cc.keep_draft_probes = strix::spec::continuous_draft_probes_enabled();
     cc.decode_route = a.decode_route;
@@ -5104,6 +5120,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         draft.set("rows_per_forward", serve::Json(static_cast<std::uint64_t>(cc.row_limit)));
         draft.set("max_draft", serve::Json(static_cast<std::uint64_t>(cc.max_draft)));
         draft.set("max_inflight", serve::Json(static_cast<std::uint64_t>(cc.draft_live)));
+        out.set("cohort_sample_batch", serve::Json(cc.sample_batch));
         draft.set("mixed_row_pricing", serve::Json(cc.price_mixed_rows));
         draft.set("cooperative", dspark_coop_json(coop));  // STRIX_DS41_DSPARK_COOP: requested vs what this route executes
         out.set("cohort_speculation", std::move(draft));
@@ -5580,6 +5597,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     // Lane speculation follows the shared regime (serve::lane_spec_switch): on by default on the cohort route with a
     // drafter, rounds wider than kLaneSpecRegimeMaxLive stay plain; STRIX_DS41_LANE_SPEC=0 is the off switch.
     a.cohort_lane_spec = a.cohort() && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
+    a.cohort_sample_batch = a.cohort() && strix::envcfg::flag("STRIX_DS41_COHORT_SAMPLE_BATCH", false, strix::EnvFlagMatch::exact);
     if (a.cohort_lane_spec && strix::serve::lane_spec_by_regime("STRIX_DS41_LANE_SPEC") &&
         a.dspark_max_inflight == UINT32_MAX)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
@@ -5702,6 +5720,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         config.set("pair_mode", strix::pair::mode_json(decision));
         if (plan) config.set("deployment", serve::parse_json(plan->to_json()));
         config.set("dspark_cooperative", dspark_coop_json(dspark_coop(a)));
+        config.set("cohort_sample_batch", serve::Json(a.cohort_sample_batch));
         std::cout << config.dump() << '\n';
         return strix::pair::inspection_status(decision);  // 0 exactly when run_rank starts a mode
     }

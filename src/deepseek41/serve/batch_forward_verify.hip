@@ -165,4 +165,79 @@ std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::span
     return token;
 }
 
+void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens, bool count) {
+    auto& m = *impl_;
+    const auto vocab = m.model.config.vocab_size;
+    if (!m.options.sampling || rows.empty() || rows.size() != tokens.size() || rows.size() > batch_rows::sampled_rows_per_step)
+        throw std::invalid_argument("deepseek41 batch forward: invalid sampled row batch");
+    std::array<std::uint32_t, extended_max_rows> indices{};
+    std::uint64_t seen = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto row = rows[i].row;
+        if (row >= stats_.rows || row >= 64U || ((seen >> row) & 1U) != 0U)
+            throw std::invalid_argument("deepseek41 batch forward: invalid target score row");
+        if ((m.options.rank == 0U) != (rows[i].sampler != nullptr))
+            throw std::invalid_argument("deepseek41 batch forward: invalid sampler owner");
+        seen |= std::uint64_t{1} << row;
+        indices[i] = row;
+    }
+    const auto gathered = std::span<const std::uint32_t>(indices).first(rows.size());
+    if (m.head_rows_valid) {  // Projected HEADOUT slices already contain these rows (as gather_target_row reads one).
+        const auto sl = m.head_slice;
+        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
+        for (const auto row : gathered)
+            check(hipMemcpyAsync(m.logits.p + std::size_t{row} * vocab + sl.first, logits + std::size_t{row} * pitch,
+                                 std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
+                  "read HEADOUT rows");
+    }
+    prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
+    m.gather_sampled_logits(wire, gathered);
+    check(hipStreamSynchronize(m.stream), "gather sampled logits");
+    std::array<std::uint32_t, extended_max_rows> decided;
+    decided.fill(vocab);
+    const auto sampled = std::span(decided).first(rows.size());
+    std::exception_ptr error;
+    if (m.options.rank == 0U) {
+        try {
+            std::array<DeviceSampleRow, extended_max_rows> request_rows{};
+            std::array<DeviceSampleGroup, extended_max_rows> device_groups{};
+            std::array<std::size_t, extended_max_rows> device_first{};
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto address = reinterpret_cast<std::uintptr_t>(m.logits.p + std::size_t{rows[i].row} * vocab);
+                request_rows[i] = {{{}, address, std::uint64_t{vocab} * sizeof(float), 0U}, rows[i].position};
+            }
+            std::size_t groups = 0;
+            for (std::size_t first = 0; first < rows.size();) {  // one request = consecutive entries of one sampler
+                auto end = first + 1U;
+                while (end < rows.size() && rows[end].sampler == rows[first].sampler) ++end;
+                const auto request = std::span<const DeviceSampleRow>(request_rows).subspan(first, end - first);
+                if (device_token_sampling_enabled(rows[first].sampler->policy())) {
+                    device_first[groups] = first;
+                    device_groups[groups++] = {rows[first].sampler, request};
+                } else {
+                    m.decide_sampled_logits(*rows[first].sampler, request, sampled.subspan(first, request.size()));
+                }
+                first = end;
+            }
+            if (groups != 0U) {
+                const auto decisions = m.device_sampler->decide(std::span<const DeviceSampleGroup>(device_groups).first(groups), m.stream);
+                std::size_t at = 0;
+                for (std::size_t k = 0; k < groups; ++k)
+                    for (std::size_t r = 0; r < device_groups[k].rows.size(); ++r) sampled[device_first[k] + r] = decisions[at++].token;
+            }
+        } catch (...) {
+            error = std::current_exception();
+            decided.fill(vocab);
+        }
+    }
+    m.publish_sampled_tokens(sampled, 5U);
+    if (error) std::rethrow_exception(error);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sampled[i] >= vocab) throw std::runtime_error("deepseek41 batch forward: rank 0 could not sample a decode row");
+        tokens[i] = sampled[i];
+    }
+    if (count && m.options.rank == 0U)
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i].sampler->count(TokenDecision{tokens[i]});
+}
+
 }  // namespace strix::deepseek41

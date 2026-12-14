@@ -608,6 +608,22 @@ Each lane keeps its own rings and vocabulary. The `/stats` response includes
 leader. Set `STRIX_DS41_DSPARK_BATCH_REPLY=0` on both ranks to restore
 per-lane transfers.
 
+The same route decides a sampled row of a step with one logit gather, one
+stream wait, one sampler call and one token publish per row. With
+`STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks it uses the forward's batched
+call instead: the one-row sampled lanes of a round share one gather, one
+sampler call over request groups and one publish
+(`CohortBackend::sample_round`), and so do the rows of one sampled verify
+window (`CohortBackend::sample_window`). The ids, draws, positions and sampler
+counts are those of the row-by-row calls; a window's rows are decided
+uncounted and the decoder counts the coupled prefix it keeps. A replicated
+backend offers the window call only when its binding sets
+`ReplicaOptions::collective_window_samples`, so rank 1 makes the same call.
+The default is off (one call per row) until a same-build device check records
+identical tokens and the gain; the pair hello, the worker identity,
+`cohort_sample_batch` in `/v1/capabilities` and `--print-effective-config`
+carry the setting. The first token after a prompt keeps the one-row path.
+
 ### Whole-prompt replay
 
 Set `STRIX_SERVE_PROMPT_LEAF=1` to opt in on a cohort backend that certifies

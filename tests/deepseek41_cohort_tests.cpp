@@ -7,6 +7,7 @@
 // prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
 #include "deepseek41/serve/ds41_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort_dspark.hpp"
+#include "deepseek41/serve/ds41_cohort_samples.hpp"
 #include "replica_test_transport.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -1836,6 +1837,202 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_pr
     }
 }
 
+// Batched device sampling (CohortDecoderConfig::sample_batch, ds41_cohort_samples.hpp) against the row-by-row calls.
+// The fake forward decides a batch as the device does: one exchange for every row, uncounted decisions, then the
+// counts the caller asked for.
+struct BatchScoreOps : ScoreOps {
+    explicit BatchScoreOps(std::uint32_t slots, strix::dist::Transport* peer = nullptr, unsigned rank = 0)
+        : ScoreOps(slots, peer, rank), batch(*this, logits, true) {}
+
+    ds::CohortSampleBatch<BatchScoreOps, sv::FinalLogitRows<ScoreOps>> batch;
+    std::uint64_t single_calls = 0, round_calls = 0, round_rows = 0, window_calls = 0, window_rows = 0, exchanges = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> decided;  // every decided row: step row, position
+
+    std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        ++single_calls;
+        exchanges += link ? 1U : 0U;
+        return ScoreOps::sample(row, sampler, position);
+    }
+    std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        ++single_calls;
+        exchanges += link ? 1U : 0U;
+        return ScoreOps::sample_window_row(row, sampler, position);
+    }
+    void sample_decode_rows(std::span<const strix::deepseek41::batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens,
+                            bool count) {
+        check(!rows.empty() && rows.size() == tokens.size(), "a batch names one id per row");
+        const std::size_t half = kVocab / 2U, rest = kVocab - half;
+        std::vector<float> scores(rows.size() * kVocab);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            check(rows[i].sampler != nullptr, "a batch entry carries its sampler");
+            for (std::size_t j = 0; j < i; ++j) check(rows[j].row != rows[i].row, "a batch names a row once");
+            std::ranges::copy(target_row(ids.at(rows[i].row)), scores.begin() + static_cast<std::ptrdiff_t>(i * kVocab));
+        }
+        if (link) {  // one exchange for every row of the batch
+            std::vector<float> mine(rows.size() * (owner ? rest : half)), theirs(rows.size() * (owner ? half : rest));
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto row = std::span(scores).subspan(i * kVocab, kVocab);
+                const auto own = owner ? row.subspan(half) : row.first(half);
+                std::ranges::copy(own, mine.begin() + static_cast<std::ptrdiff_t>(i * own.size()));
+                std::ranges::fill(owner ? row.first(half) : row.subspan(half), -100.0F);
+            }
+            link->exchange(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(theirs)));
+            ++exchanges;
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto row = std::span(scores).subspan(i * kVocab, kVocab);
+                const auto missing = owner ? row.first(half) : row.subspan(half);
+                std::ranges::copy(std::span(theirs).subspan(i * missing.size(), missing.size()), missing.begin());
+            }
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            tokens[i] = rows[i].sampler->decide_uncounted(std::span<const float>(scores).subspan(i * kVocab, kVocab), rows[i].position, nullptr).token;
+            draws.push_back(tokens[i]);
+            decided.emplace_back(rows[i].row, rows[i].position);
+        }
+        if (count)
+            for (std::size_t i = 0; i < rows.size(); ++i) rows[i].sampler->count(strix::TokenDecision{tokens[i]});
+    }
+    void sample_rows(std::span<sv::CohortSample> rows) {
+        ++round_calls;
+        round_rows += rows.size();
+        batch.rows(rows);
+    }
+    void sample_window_rows(std::uint32_t first, strix::TokenSampler& sampler, std::uint64_t position, std::span<std::uint32_t> picks) {
+        ++window_calls;
+        window_rows += picks.size();
+        batch.window(first, sampler, position, picks);
+    }
+};
+
+struct SampleBatchRun {
+    std::vector<CohortResult> results;  // by request id
+    std::uint64_t single_calls = 0, round_calls = 0, round_rows = 0, window_calls = 0, window_rows = 0, exchanges = 0, commits = 0;
+    bool ranks_agree = true;
+};
+enum class SampleBatchArm { rows, round_only, batch };
+
+// One workload on the shared stack (CohortDecoder over the DeepSeek decoder, alone or as a host pair).
+SampleBatchRun run_sample_batch(SampleBatchArm arm, bool paired, std::uint32_t max_draft, unsigned requests, unsigned scenario) {
+    SampleBatchRun out;
+    auto cfg = config(4U, max_draft);
+    cfg.sample_batch = arm != SampleBatchArm::rows;
+    const auto submit_all = [&](CohortDecoder& decoder, unsigned& tick) {
+        for (unsigned i = 0; i < requests; ++i) {
+            CohortRequest request{i + 1U, prompt_of(9U + i % 3U, 2U + i + scenario), 14U + i % 3U, {}};
+            if (i % 3U != 1U) {  // two of three requests sample; the third stays greedy beside them
+                request.sampling.temperature = scenario % 2U == 0U ? 0.35F : 0.9F;
+                request.sampling.top_k = 3U;
+                request.sampling.seed = 1000U + 17U * scenario + i;
+                request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            }
+            if (scenario == 2U && i % 2U == 0U) request.stop = {4U, 7U};                         // a stop id ends the request
+            if (scenario == 3U && i == 0U) request.cancelled = [&tick] { return tick >= 5U; };  // cancelled between rounds
+            decoder.submit(request);
+        }
+        for (tick = 0; tick < 200U && !decoder.idle(); ++tick) decoder.step();
+        check(decoder.idle(), "sample batch: the workload drains");
+        out.results = decoder.take_finished();
+        std::ranges::sort(out.results, {}, &CohortResult::id);
+    };
+    const auto read = [&](const BatchScoreOps& a) {
+        out.single_calls = a.single_calls;
+        out.round_calls = a.round_calls;
+        out.round_rows = a.round_rows;
+        out.window_calls = a.window_calls;
+        out.window_rows = a.window_rows;
+        out.exchanges = a.exchanges;
+        out.commits = a.commits;
+    };
+    unsigned tick = 0;
+    if (!paired) {
+        BatchScoreOps a(4U);
+        auto local = ds::make_ds41_cohort(a, cfg);
+        CohortDecoder decoder(*local, ds::ds41_cohort_scheduling(cfg));
+        submit_all(decoder, tick);
+        read(a);
+        return out;
+    }
+    auto [lead, follow] = host_pair();
+    BatchScoreOps a(4U, lead.get()), b(4U, follow.get(), 1U);
+    auto local = ds::make_ds41_cohort(a, cfg);
+    auto peer_cfg = cfg;
+    peer_cfg.rank = 1U;
+    auto remote = ds::make_ds41_cohort(b, peer_cfg);
+    auto options = ds::ds41_cohort_replica(cfg, 0, *lead, "ds41-host");
+    auto other = ds::ds41_cohort_replica(peer_cfg, 0, *follow, "ds41-host");
+    check(options.collective_window_samples == cfg.sample_batch, "sample batch: the replica offers the window call with the binding");
+    if (arm == SampleBatchArm::round_only) options.collective_window_samples = other.collective_window_samples = false;
+    sv::ReplicatedCohort pair(*local, *lead, options);
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, other); });
+    try {
+        CohortDecoder decoder(pair, ds::ds41_cohort_scheduling(cfg));
+        submit_all(decoder, tick);
+        pair.close();
+    } catch (...) {
+        lead->abort("sample batch fixture");
+        throw;
+    }
+    (void)replica.get();
+    read(a);
+    // rank 1 made the same collective calls on the same rows, with equal samplers
+    out.ranks_agree = a.draws == b.draws && a.decided == b.decided && a.single_calls == b.single_calls &&
+        a.round_calls == b.round_calls && a.round_rows == b.round_rows && a.window_calls == b.window_calls &&
+        a.window_rows == b.window_rows && a.exchanges == b.exchanges && a.steps == b.steps && a.commits == b.commits;
+    return out;
+}
+
+void test_sample_batch() {
+    const auto same = [](const SampleBatchRun& x, const SampleBatchRun& y, const std::string& what) {
+        check(x.results.size() == y.results.size(), what + ": every request finished");
+        for (std::size_t i = 0; i < std::min(x.results.size(), y.results.size()); ++i) {
+            const auto& p = x.results[i];
+            const auto& q = y.results[i];
+            check(p.id == q.id && p.ids == q.ids && p.error == q.error && p.finish == q.finish && p.cancelled == q.cancelled &&
+                      p.sampling == q.sampling && p.sampling_receipt == q.sampling_receipt,
+                  what + ": request " + std::to_string(p.id) + " has the same ids, finish and sampling receipt");
+        }
+    };
+    std::uint64_t windows = 0, rounds = 0, rollbacks = 0, stops = 0, cancels = 0;
+    for (const bool paired : {false, true}) {
+        for (const std::uint32_t max_draft : {0U, 3U}) {
+            for (const unsigned requests : {1U, 4U, 6U}) {  // 6 requests on 4 slots: slots are reused by new samplers
+                for (unsigned scenario = 0; scenario < 4U; ++scenario) {
+                    const auto what = std::string("sample batch ") + (paired ? "pair" : "solo") + " draft " + std::to_string(max_draft) +
+                        " requests " + std::to_string(requests) + " scenario " + std::to_string(scenario);
+                    const auto rows = run_sample_batch(SampleBatchArm::rows, paired, max_draft, requests, scenario);
+                    const auto batch = run_sample_batch(SampleBatchArm::batch, paired, max_draft, requests, scenario);
+                    same(rows, batch, what);
+                    check(rows.ranks_agree && batch.ranks_agree, what + ": rank 1 follows the same calls");
+                    check(rows.round_calls == 0U && rows.window_calls == 0U, what + ": off keeps one call per sampled row");
+                    check(batch.commits == rows.commits, what + ": the same windows roll back");
+                    check(batch.round_calls + batch.window_calls != 0U, what + ": the batched calls serve the sampled rows");
+                    check(batch.single_calls <= rows.single_calls && batch.single_calls + batch.round_rows + batch.window_rows >= rows.single_calls,
+                          what + ": every row the row-by-row path decides is decided");
+                    if (paired) check(batch.exchanges <= rows.exchanges, what + ": no more exchanges than one per row");
+                    if (paired && requests > 1U && max_draft == 0U)
+                        check(batch.exchanges < rows.exchanges, what + ": a round's sampled rows share one exchange");
+                    if (paired) {
+                        // the window call needs the replica's offer: without it the round call alone is used
+                        const auto round_only = run_sample_batch(SampleBatchArm::round_only, true, max_draft, requests, scenario);
+                        same(rows, round_only, what + " (round only)");
+                        check(round_only.ranks_agree && round_only.window_calls == 0U, what + ": no window call without the replica's offer");
+                    }
+                    windows += batch.window_calls;
+                    rounds += batch.round_calls;
+                    rollbacks += batch.commits;
+                    for (const auto& r : batch.results) {
+                        stops += r.finish == "stop" ? 1U : 0U;
+                        cancels += r.cancelled ? 1U : 0U;
+                    }
+                }
+            }
+        }
+    }
+    check(rounds != 0U && windows != 0U, "sample batch: round and window calls were exercised");
+    check(rollbacks != 0U, "sample batch: sampled windows were rejected below their full depth");
+    check(stops != 0U && cancels != 0U, "sample batch: stop ids and cancellation were exercised");
+}
+
 // The cohort route's drafter contexts are owner-local (ds41_cohort_dspark.hpp): a rank allocates one per slot it
 // owns and addresses it by the slot's rank-local index. The fakes are sized like the device objects and refuse any
 // index beyond what was allocated.
@@ -2040,6 +2237,7 @@ void test_owner_local_drafter() {
 
 int main() {
     test_owner_local_drafter();
+    test_sample_batch();
     test_stream_overlap_scope();
     test_decode_overlap(1U, 0U);
     test_decode_overlap(8U, 0U);

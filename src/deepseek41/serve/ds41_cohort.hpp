@@ -90,6 +90,9 @@ struct CohortDecoderConfig {
     ::strix::serve::DecodeRoute decode_route = ::strix::serve::DecodeRoute::cohort;
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
+    // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
+    // the same collective calls. Off = one call per sampled row.
+    bool sample_batch = false;
 };
 
 // A regular DS41 pair owns complementary expert and head slices. Neither
@@ -103,6 +106,7 @@ struct CohortDecoderConfig {
     options.collective_reads = true;  // split head and split-owner proposals
     options.local_proposals = cfg.draft_ranks != 2U;
     options.local_slot_proposal_rounds = cfg.local_slot_proposal_rounds;
+    options.collective_window_samples = cfg.sample_batch;  // a window's rows in one collective call
     if (owner) {
         const bool drafting = cfg.draft_ranks != 0U || (cfg.context_draft && cfg.max_draft != 0U);
         ::strix::serve::bind_cohort_ownership(options, link, std::move(*owner), cfg.rank,
@@ -150,6 +154,32 @@ public:
         const auto token = ops_.sample_window_row(at, sampler, position);
         if (device_drafts()) staged_top_[at] = token;
         return token;
+    }
+
+    // Batched device sampling (CohortDecoderConfig::sample_batch, ds41_cohort_samples.hpp): the round's one-row lanes
+    // in ONE Ops::sample_rows call (ids, draws and counts as sample_slot_row per entry) and one lane's window in ONE
+    // Ops::sample_window_rows call (the ids sample_slot_window_row would return row by row, uncounted: the shared
+    // decoder keeps the coupled prefix and counts the rows it uses). Off: the row-by-row calls above.
+    static constexpr bool batch_samples = stage_whole_round &&
+        requires(Ops& ops, std::span<::strix::serve::CohortSample> rows, TokenSampler& sampler, std::span<std::uint32_t> picks) {
+            ops.sample_rows(rows);
+            ops.sample_window_rows(0U, sampler, std::uint64_t{0}, picks);
+        };
+    [[nodiscard]] bool samples_in_round() const noexcept requires(batch_samples) { return cfg_.sample_batch; }
+    void sample_slot_rows(std::span<::strix::serve::CohortSample> rows) requires(batch_samples) { ops_.sample_rows(rows); }
+    [[nodiscard]] bool samples_slot_windows() const noexcept requires(batch_samples && stage_window_scores) {
+        return cfg_.sample_batch;
+    }
+    bool sample_slot_window(std::uint32_t slot, TokenSampler& sampler, std::uint64_t first, std::span<std::uint32_t> picks)
+        requires(batch_samples && stage_window_scores) {
+        if (!cfg_.sample_batch || picks.empty()) return false;
+        const auto at = window_row(slot, 0U);
+        (void)window_row(slot, static_cast<std::uint32_t>(picks.size() - 1U));  // the whole window is this slot's
+        ops_.sample_window_rows(at, sampler, first, picks);
+        // As sample_slot_window_row records each decided row. Rows past the kept prefix hold ids the caller drops:
+        // commit_slot_rows reads the last kept row only.
+        if (device_drafts()) std::copy(picks.begin(), picks.end(), staged_top_.begin() + at);
+        return true;
     }
 
     Ds41CohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
