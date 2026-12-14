@@ -2,6 +2,7 @@
 // invariance, and a bandwidth microbench on the 27B shapes. Run: cuda_core_nvfp4_test [--bench-only|--test-only].
 // Cross-kernel weight read-ahead (bitwise + cold chain timing): cuda_core_nvfp4_test --readahead [rows] [window us] [reps].
 // Split-K finish with the RMSNorm tail (bitwise vs the two launches, eager and graph replays): --norm-tail.
+// NVFP4 -> f16 prefill operand expansion (bitwise vs the host dequant in k-fragment order): --expand.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -851,12 +852,68 @@ static void test_norm_tail() {
     for (void* q : owned) CK(cudaFree(q));
 }
 
+// nvfp4_expand_f16 (prefill GEMM operand, k-fragment order) vs the host dequant: element (row, 128 c + pos) of the f16 plane
+// must hold dequant(row, 128 c + k) with pos = 32 i + 8 t + 2 b + e for k = 16 j + 8 p + 2 t + e, j = 2 i + (b >> 1),
+// p = b & 1 (the order dense_big's f16 operand loads expect). Bitwise: e2m1 x e4m3 is exact in f16. Negative control: a
+// plane with one flipped element must fail the same comparison.
+static void test_expand() {
+    std::printf("-- nvfp4 -> f16 expansion (prefill operand)\n");
+    std::mt19937 rng(4242);
+    std::vector<void*> owned;
+    bool ok = true, neg = false;
+    struct Shape { std::uint32_t out, in; };
+    for (const Shape sh : {Shape{16, 128}, Shape{256, 512}, Shape{1024, 6144}, Shape{5120, 17408}}) {
+        const cc::DenseWeight W = make_weight(sh.out, sh.in, rng, owned);
+        std::vector<unsigned char> tiles(cc::nvfp4_bytes(sh.out, sh.in));
+        CK(cudaMemcpy(tiles.data(), W.data, tiles.size(), cudaMemcpyDeviceToHost));
+        __half* d = nullptr;
+        const std::size_t n = std::size_t(sh.out) * sh.in;
+        CK(cudaMalloc(&d, n * 2));
+        CK(cudaMemset(d, 0xFF, n * 2));
+        CK(cc::nvfp4_expand_f16(W, d, 0));
+        CK(cudaDeviceSynchronize());
+        std::vector<__half> h(n);
+        CK(cudaMemcpy(h.data(), d, n * 2, cudaMemcpyDeviceToHost));
+        CK(cudaFree(d));
+        std::size_t bad = 0;
+        const auto check = [&](const std::vector<__half>& plane) {
+            std::size_t mism = 0;
+            for (std::uint32_t r = 0; r < sh.out; ++r)
+                for (std::uint32_t c = 0; c < sh.in / 128; ++c)
+                    for (std::uint32_t k = 0; k < 128; ++k) {
+                        const std::uint32_t j = k >> 4, p = (k >> 3) & 1, t = (k >> 1) & 3, e = k & 1;
+                        const std::uint32_t i = j >> 1, b = 2 * (j & 1) + p, pos = 32 * i + 8 * t + 2 * b + e;
+                        const __half want = __float2half_rn(cc::nvfp4_host_dequant(tiles.data(), sh.in, r, 128 * c + k));
+                        const __half got = plane[std::size_t(r) * sh.in + 128 * c + pos];
+                        mism += std::memcmp(&want, &got, 2) != 0 ? 1 : 0;
+                    }
+            return mism;
+        };
+        bad = check(h);
+        std::printf("   %u x %u: %zu of %zu elements differ\n", sh.out, sh.in, bad, n);
+        ok = ok && bad == 0;
+        if (sh.out == 256) {
+            h[777] = __float2half_rn(__half2float(h[777]) + 1.0f);
+            neg = check(h) == 1;
+        }
+    }
+    expect(ok, "expand_f16: f16 plane bitwise == host dequant in k-fragment order");
+    expect(neg, "expand_f16 negative control: one flipped element is caught");
+    for (void* q : owned) CK(cudaFree(q));
+}
+
 int main(int argc, char** argv) {
     const std::string a = argc > 1 ? argv[1] : "";
     if (a == "--ncu-probe") {
         CK(cudaSetDevice(0));
         ncu_probe(argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 8u);
         return 0;
+    }
+    if (a == "--expand") {
+        CK(cudaSetDevice(0));
+        test_expand();
+        std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (a == "--norm-tail") {
         CK(cudaSetDevice(0));
@@ -900,6 +957,7 @@ int main(int argc, char** argv) {
             test_pdl_chain(1, rng2);
             test_readahead(8, 20000ull, 3, false);
             test_norm_tail();
+            test_expand();
         }
         std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     }

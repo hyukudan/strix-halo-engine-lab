@@ -1348,18 +1348,20 @@ __global__ void __launch_bounds__(256) expand_f16_kernel(const unsigned char* w,
     for (int h = 0; h < 2; ++h) {
         const std::uint32_t dw[4] = {d[h].x, d[h].y, d[h].z, d[h].w};
         __half* row = dst + static_cast<std::size_t>(m * 16 + 8 * h + g) * in + (static_cast<std::size_t>(c) << 7);
+        // Word i holds groups j = 2i, 2i + 1: its four f16 pairs b = 0..3 land at row + 32 i + 8 t + 2 b (32 (j >> 1) +
+        // 4 (j & 1) + 2 p with j = 2i + (b >> 1), p = b & 1), i.e. 8 contiguous halves: one 16-byte store per word, so the
+        // 4 lanes of a row write 64 contiguous bytes per instruction (the same values as four 4-byte stores).
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            std::uint32_t o[4];
+            std::uint32_t o[4], v[4];
             e2m1_word(dw[i], o);
 #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                const int j = 2 * i + (b >> 1), p = b & 1;
-                const int sb = 8 * h + j;
+                const int sb = 8 * h + 2 * i + (b >> 1);
                 const std::uint32_t s2 = e4m3x2_to_f16x2((scw[sb >> 2] >> (8 * (sb & 3))) & 0xFFFFu);
-                const std::uint32_t v = hmul2(o[b], prmt(s2, 0x1010));
-                *reinterpret_cast<std::uint32_t*>(row + 32 * (j >> 1) + 8 * t + 4 * (j & 1) + 2 * p) = v;
+                v[b] = hmul2(o[b], prmt(s2, 0x1010));
             }
+            *reinterpret_cast<uint4*>(row + 32 * i + 8 * t) = make_uint4(v[0], v[1], v[2], v[3]);
         }
     }
 }
