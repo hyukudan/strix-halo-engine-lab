@@ -38,9 +38,10 @@ struct CalibSession;
 int calib_open(int device, CalibSession*& session, std::string& detail);
 void calib_close(CalibSession* session) noexcept;
 // The factor in the pair basis: h and u k x k (calib::Factor), v and m the block metrics (k / 64 blocks of 64 x 64,
-// pair_calib::block_metrics). Copied to the device; the pointers are not kept.
+// pair_calib::block_metrics), and optional block-64 permutation group_order (k / 64 entries, or null for identity).
+// Copied to the device; the pointers are not kept.
 int calib_bind_factor(CalibSession* session, std::size_t k, const double* h, const double* u, const double* v, const double* m,
-                      std::string& detail);
+                      const std::uint32_t* group_order, std::string& detail);
 
 struct CalibRequest {
     const float* w = nullptr;  // rows x k, source basis

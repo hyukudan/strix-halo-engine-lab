@@ -418,6 +418,47 @@ static __global__ void rotate_groups(float* w, std::size_t count, int* status) {
     if (!finite) atomicMax(status, kNonFinite);
 }
 
+// Source rows -> rotated & block-64 permuted into solver order (group_order[g] -> g).
+static __global__ void rotate_groups_ordered(const float* src, float* dst, unsigned groups, const std::uint32_t* group_order,
+                                             std::size_t count, int* status) {
+    const std::size_t index = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const std::size_t row = index / groups;
+    const unsigned g = static_cast<unsigned>(index % groups);
+    const unsigned src_g = group_order[g];
+    const float* in = src + (row * groups + src_g) * kGroup;
+    float* out = dst + index * kGroup;
+    float x[kGroup];
+    bool finite = true;
+#pragma unroll
+    for (unsigned i = 0U; i < kGroup; ++i) {
+        x[i] = in[i];
+        finite = finite && isfinite(x[i]);
+    }
+    signs(x);
+    fwht64(x);
+#pragma unroll
+    for (unsigned i = 0U; i < kGroup; ++i) {
+        finite = finite && isfinite(x[i]);
+        out[i] = x[i];
+    }
+    if (!finite) atomicMax(status, kNonFinite);
+}
+
+// Solver order [row, g] -> original column order [row, group_order[g]].
+static __global__ void unpermute_codes(const std::uint8_t* src_codes, const std::uint16_t* src_scales, std::uint8_t* dst_codes,
+                                       std::uint16_t* dst_scales, unsigned groups, const std::uint32_t* group_order,
+                                       std::size_t count) {
+    const std::size_t index = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const std::size_t row = index / groups;
+    const unsigned g = static_cast<unsigned>(index % groups);
+    const std::size_t dst_index = row * groups + group_order[g];
+#pragma unroll
+    for (unsigned p = 0U; p < kPairs; ++p) dst_codes[dst_index * kPairs + p] = src_codes[index * kPairs + p];
+    dst_scales[dst_index] = src_scales[index];
+}
+
 // The plain code (P) of every rotated group.
 template <class F>
 __global__ void plain_codes(const float* w, std::size_t count, std::uint8_t* codes, std::uint16_t* scales, int* status) {
@@ -525,9 +566,8 @@ __global__ void __launch_bounds__(kGemmThreads) gemm_ordered(const double* __res
 
 inline constexpr unsigned kWarpsPerBlock = 4U;
 
-// Feedback (A) at group g of every row: the plain search of the target t_g (or the plain code when the target is not
-// finite or its scale overflows), r = t_g - q, the descent under M_g, and unless g is the last group the fed-forward
-// row -(r V_g) into ffneg (rows x 64) for the update of the later targets.
+// Feedback (A) at group g of every row: weighted multi-scale seed under M_g (matching pair_calib::detail::seed_feedback_group
+// bit for bit), descent under M_g, and unless g is the last group the fed-forward row -(r V_g) into ffneg (rows x 64).
 template <class F>
 __global__ void __launch_bounds__(kWarpsPerBlock* kWarp) feedback_group(const double* t, unsigned k, unsigned rows, unsigned g, unsigned groups,
                                                                        const std::uint8_t* plain_codes_in, const std::uint16_t* plain_scales,
@@ -546,28 +586,100 @@ __global__ void __launch_bounds__(kWarpsPerBlock* kWarp) feedback_group(const do
     const bool finite = __all_sync(kFull, isfinite(x0) && isfinite(x1));
     __syncwarp();
     const std::size_t group = std::size_t{row} * groups + g;
+    const auto eval_cand = [&](unsigned cand_code, std::uint16_t cand_scale, double& crx, double& cry, double& cgx, double& cgy) {
+        const double s = scale_value(cand_scale);
+        crx = target[ox] - s * static_cast<double>(F::level_x(cand_code));
+        cry = target[oy] - s * static_cast<double>(F::level_y(cand_code));
+        w.r[ox] = crx;
+        w.r[oy] = cry;
+        __syncwarp();
+        cgx = 0.0;
+        cgy = 0.0;
+        for (unsigned j = 0U; j < kGroup; ++j) {
+            cgx += mg[ox * kGroup + j] * w.r[j];
+            cgy += mg[oy * kGroup + j] * w.r[j];
+        }
+        w.g[ox] = cgx;
+        w.g[oy] = cgy;
+        __syncwarp();
+        double loss = 0.0;
+        for (unsigned i = 0U; i < kGroup; ++i) loss += w.r[i] * w.g[i];
+        __syncwarp();
+        return loss;
+    };
     unsigned code = plain_codes_in[group * kPairs + lane];
     std::uint16_t scale = plain_scales[group];
+    double rx = 0.0, ry = 0.0, gx = 0.0, gy = 0.0;
+    double best_loss = eval_cand(code, scale, rx, ry, gx, gy);
     if (finite) {
-        unsigned trial = 0U;
-        std::uint16_t bits = 0U;
-        if (quantize_warp<F>(w.x, lane, trial, bits) == kOk) {
-            code = trial;
-            scale = bits;
+        std::uint16_t scales[6]{};
+        unsigned scale_count = 0U;
+        const auto add_scale = [&](std::uint16_t bits) {
+            if (bits == 0U) return;
+            for (unsigned si = 0U; si < scale_count; ++si)
+                if (scales[si] == bits) return;
+            if (scale_count < 6U) scales[scale_count++] = bits;
+        };
+        add_scale(scale);
+        unsigned euc_code = 0U;
+        std::uint16_t euc_scale = 0U;
+        if (quantize_warp<F>(w.x, lane, euc_code, euc_scale) == kOk) {
+            add_scale(euc_scale);
+            double crx = 0.0, cry = 0.0, cgx = 0.0, cgy = 0.0;
+            const double euc_loss = eval_cand(euc_code, euc_scale, crx, cry, cgx, cgy);
+            if (euc_loss < best_loss) {
+                best_loss = euc_loss;
+                code = euc_code;
+                scale = euc_scale;
+                rx = crx;
+                ry = cry;
+                gx = cgx;
+                gy = cgy;
+            }
+        }
+        double w_energy = 0.0, d_sum = 0.0;
+        for (unsigned i = 0U; i < kGroup; ++i) {
+            const double di = mg[i * kGroup + i];
+            w_energy += di * (target[i] * target[i]);
+            d_sum += di;
+        }
+        if (d_sum > 0.0 && w_energy > 0.0) {
+            constexpr double kFactors[4] = {0.7071067811865476, 0.8408964152537145, 1.0, 1.1892071150027210};
+            const double base = sqrt(w_energy / d_sum) * F::kSeedRms;
+            for (unsigned fi = 0U; fi < 4U; ++fi) {
+                std::uint16_t bits = 0U;
+                if (encode_scale(base * kFactors[fi], bits)) add_scale(bits);
+            }
+        }
+        const double tx = target[ox], ty = target[oy];
+        const double mxx = mg[ox * kGroup + ox], mxy = mg[ox * kGroup + oy], myy = mg[oy * kGroup + oy];
+        for (unsigned si = 0U; si < scale_count; ++si) {
+            const std::uint16_t bits = scales[si];
+            const double s = scale_value(bits);
+            double best_q = CUDART_INF;
+            unsigned cand_code = 0U;
+            for (unsigned c = 0U; c < F::kPairCodes; ++c) {
+                const double ex = tx - s * static_cast<double>(F::level_x(c));
+                const double ey = ty - s * static_cast<double>(F::level_y(c));
+                const double q = (ex * ex) * mxx + 2.0 * (ex * ey) * mxy + (ey * ey) * myy;
+                if (q < best_q) {
+                    best_q = q;
+                    cand_code = c;
+                }
+            }
+            double crx = 0.0, cry = 0.0, cgx = 0.0, cgy = 0.0;
+            const double loss = eval_cand(cand_code, bits, crx, cry, cgx, cgy);
+            if (loss < best_loss) {
+                best_loss = loss;
+                code = cand_code;
+                scale = bits;
+                rx = crx;
+                ry = cry;
+                gx = cgx;
+                gy = cgy;
+            }
         }
     }
-    const double s = scale_value(scale);
-    double rx = target[ox] - s * static_cast<double>(F::level_x(code));
-    double ry = target[oy] - s * static_cast<double>(F::level_y(code));
-    w.r[ox] = rx;
-    w.r[oy] = ry;
-    __syncwarp();
-    double gx = 0.0, gy = 0.0;
-    for (unsigned j = 0U; j < kGroup; ++j) {
-        gx += mg[ox * kGroup + j] * w.r[j];
-        gy += mg[oy * kGroup + j] * w.r[j];
-    }
-    __syncwarp();
     (void)descend_warp<F>(lane, code, scale, rx, ry, gx, gy, mg, kGroup, refit, w);
     fed_codes[group * kPairs + lane] = static_cast<std::uint8_t>(code);
     if (lane == 0U) fed_scales[group] = scale;
@@ -808,8 +920,9 @@ struct CalibSession {
     int device = 0;
     cudaStream_t stream = nullptr;
     std::size_t k = 0;
-    pair_device::Buffer h, u, v, m;
-    pair_device::Buffer w, a0, b0, a1, b1, block, plain_codes, plain_scales, fed_codes, fed_scales, codes, scales, row_values, flags,
+    bool has_group_order = false;
+    pair_device::Buffer h, u, v, m, group_order;
+    pair_device::Buffer w_src, w, a0, b0, a1, b1, block, plain_codes, plain_scales, fed_codes, fed_scales, codes, scales, row_values, flags,
         status;
     ~CalibSession() {
         if (stream) (void)cudaStreamDestroy(stream);
@@ -828,11 +941,12 @@ template <class F>
 int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::CalibResult& out, std::string& detail) {
     const std::size_t k = st.k, groups = k / kGroup;
     const unsigned n = rq.rows;
-    const std::size_t per_row = k * sizeof(float) + 4U * k * sizeof(double) + kGroup * sizeof(double) +
+    const std::size_t per_row = (st.has_group_order ? 2U : 1U) * k * sizeof(float) + 4U * k * sizeof(double) + kGroup * sizeof(double) +
                                 3U * groups * (kPairs + sizeof(std::uint16_t)) + 6U * sizeof(double) + 5U;
     const auto slab = static_cast<unsigned>(std::clamp<std::size_t>(rq.max_slab_bytes / per_row, 1U, n));
     const std::size_t cells = std::size_t{slab} * k, slab_groups = std::size_t{slab} * groups;
-    if (!st.w.reserve(cells * sizeof(float), detail) || !st.a0.reserve(cells * sizeof(double), detail) ||
+    if ((st.has_group_order && !st.w_src.reserve(cells * sizeof(float), detail)) || !st.w.reserve(cells * sizeof(float), detail) ||
+        !st.a0.reserve(cells * sizeof(double), detail) ||
         !st.b0.reserve(cells * sizeof(double), detail) || !st.a1.reserve(cells * sizeof(double), detail) ||
         !st.b1.reserve(cells * sizeof(double), detail) || !st.block.reserve(std::size_t{slab} * kGroup * sizeof(double), detail) ||
         !st.plain_codes.reserve(slab_groups * kPairs, detail) || !st.plain_scales.reserve(slab_groups * 2U, detail) ||
@@ -842,9 +956,10 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
         !st.status.reserve(2U * sizeof(int), detail))
         return kDeviceError;
     out.slabs = 0;
-    out.peak_device_bytes = st.h.bytes + st.u.bytes + st.v.bytes + st.m.bytes + st.w.bytes + st.a0.bytes + st.b0.bytes + st.a1.bytes +
-                            st.b1.bytes + st.block.bytes + st.plain_codes.bytes + st.plain_scales.bytes + st.fed_codes.bytes +
-                            st.fed_scales.bytes + st.codes.bytes + st.scales.bytes + st.row_values.bytes + st.flags.bytes + st.status.bytes;
+    out.peak_device_bytes = st.h.bytes + st.u.bytes + st.v.bytes + st.m.bytes + st.group_order.bytes + st.w_src.bytes + st.w.bytes +
+                            st.a0.bytes + st.b0.bytes + st.a1.bytes + st.b1.bytes + st.block.bytes + st.plain_codes.bytes +
+                            st.plain_scales.bytes + st.fed_codes.bytes + st.fed_scales.bytes + st.codes.bytes + st.scales.bytes +
+                            st.row_values.bytes + st.flags.bytes + st.status.bytes;
 
     cudaStream_t stream = st.stream;
     const auto* h = st.h.as<const double>();
@@ -894,11 +1009,19 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
     for (unsigned first = 0; first < n; first += slab) {
         const unsigned ns = std::min(slab, n - first);
         const std::size_t count = std::size_t{ns} * k, gcount = std::size_t{ns} * groups;
-        if (!ok(cudaMemsetAsync(status, 0, 2U * sizeof(int), stream), "cudaMemsetAsync(status)", detail) ||
-            !ok(cudaMemcpyAsync(w, rq.w + std::size_t{first} * k, count * sizeof(float), cudaMemcpyHostToDevice, stream),
-                "cudaMemcpyAsync(rows)", detail))
-            return kDeviceError;
-        rotate_groups<<<blocks(gcount, kBlock), kBlock, 0, stream>>>(w, gcount, status);
+        if (!ok(cudaMemsetAsync(status, 0, 2U * sizeof(int), stream), "cudaMemsetAsync(status)", detail)) return kDeviceError;
+        if (st.has_group_order) {
+            if (!ok(cudaMemcpyAsync(st.w_src.p, rq.w + std::size_t{first} * k, count * sizeof(float), cudaMemcpyHostToDevice, stream),
+                    "cudaMemcpyAsync(rows)", detail))
+                return kDeviceError;
+            rotate_groups_ordered<<<blocks(gcount, kBlock), kBlock, 0, stream>>>(
+                st.w_src.as<const float>(), w, gg, st.group_order.as<const std::uint32_t>(), gcount, status);
+        } else {
+            if (!ok(cudaMemcpyAsync(w, rq.w + std::size_t{first} * k, count * sizeof(float), cudaMemcpyHostToDevice, stream),
+                    "cudaMemcpyAsync(rows)", detail))
+                return kDeviceError;
+            rotate_groups<<<blocks(gcount, kBlock), kBlock, 0, stream>>>(w, gcount, status);
+        }
         if (overflow != kOk) {
             int rotated_status = kOk;
             if (!launched("rotate stage") ||
@@ -949,10 +1072,17 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
             fill_bytes<<<blocks(ns, kBlock), kBlock, 0, stream>>>(sweep_changed, ns, 0U);
             fill_bytes<<<blocks(ns, kBlock), kBlock, 0, stream>>>(changed_any, ns, 0U);
             for (unsigned sweep = 0; sweep < rq.sweeps; ++sweep) {
+                const bool last_sweep = sweep + 1U == rq.sweeps;
                 for (std::size_t g = 0; g < groups; ++g) {
                     sweep_group<F><<<blocks(ns, kWarpsPerBlock), kWarpsPerBlock * kWarp, 0, stream>>>(
                         a0, b0, kk, ns, static_cast<unsigned>(g), gg, cc, cs, h, rq.refit, active, sweep_changed, group_changed, block);
-                    gemm(gemm_ordered<true, true>, block, kGroup, h + g * kGroup * k, b0, ns, k, kGroup, group_changed);
+                    if (!last_sweep) {
+                        gemm(gemm_ordered<true, true>, block, kGroup, h + g * kGroup * k, b0, ns, k, kGroup, group_changed);
+                    } else if (g + 1U < groups) {
+                        const std::size_t next = (g + 1U) * kGroup;
+                        gemm(gemm_ordered<true, true>, block, kGroup, h + g * kGroup * k + next, b0 + next, ns, k - next, kGroup,
+                             group_changed);
+                    }
                 }
                 end_sweep<<<blocks(ns, kBlock), kBlock, 0, stream>>>(ns, active, sweep_changed, changed_any);
             }
@@ -963,13 +1093,22 @@ int run_calib(device::CalibSession& st, const device::CalibRequest& rq, device::
         }
         row_dot<<<blocks(ns, kRowBlock), kRowBlock, 0, stream>>>(a0, b0, ns, kk, output_error);
         row_dot<<<blocks(ns, kRowBlock), kRowBlock, 0, stream>>>(a0, a0, ns, kk, weight_error);
+        const std::uint8_t* out_codes_dev = cc;
+        const std::uint16_t* out_scales_dev = cs;
+        if (st.has_group_order) {
+            unpermute_codes<<<blocks(gcount, kBlock), kBlock, 0, stream>>>(
+                cc, cs, fc, fs, gg, st.group_order.as<const std::uint32_t>(), gcount);
+            out_codes_dev = fc;
+            out_scales_dev = fs;
+        }
         if (!launched("final stage")) return kDeviceError;
         const std::size_t at = first;
         const auto down = [&](void* to, const void* from, std::size_t bytes) {
             return ok(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync(results)", detail);
         };
         int codes_status[2]{};
-        if (!down(out.codes + at * groups * kPairs, cc, gcount * kPairs) || !down(out.scales + at * groups, cs, gcount * 2U) ||
+        if (!down(out.codes + at * groups * kPairs, out_codes_dev, gcount * kPairs) ||
+            !down(out.scales + at * groups, out_scales_dev, gcount * 2U) ||
             !down(out.weight_error + at, weight_error, ns * sizeof(double)) ||
             !down(out.weight_energy + at, weight_energy, ns * sizeof(double)) ||
             !down(out.output_error + at, output_error, ns * sizeof(double)) ||

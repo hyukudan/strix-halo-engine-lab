@@ -179,17 +179,26 @@ void calib_close(CalibSession* session) noexcept {
 }
 
 int calib_bind_factor(CalibSession* s, std::size_t k, const double* h, const double* u, const double* v, const double* m,
-                      std::string& detail) {
+                      const std::uint32_t* group_order, std::string& detail) {
     pd::DeviceScope scope;
     if (!scope.enter(s->device, detail)) return kDeviceError;
-    const std::size_t square = k * k * sizeof(double), blocks = k / pd::kGroup * pd::kGroup * pd::kGroup * sizeof(double);
+    const std::size_t groups = k / pd::kGroup;
+    const std::size_t square = k * k * sizeof(double), blocks = groups * pd::kGroup * pd::kGroup * sizeof(double);
     s->k = 0;
+    s->has_group_order = false;
     if (!s->h.reserve(square, detail) || !s->u.reserve(square, detail) || !s->v.reserve(blocks, detail) || !s->m.reserve(blocks, detail) ||
         !pd::ok(cudaMemcpy(s->h.p, h, square, cudaMemcpyHostToDevice), "cudaMemcpy(h)", detail) ||
         !pd::ok(cudaMemcpy(s->u.p, u, square, cudaMemcpyHostToDevice), "cudaMemcpy(u)", detail) ||
         !pd::ok(cudaMemcpy(s->v.p, v, blocks, cudaMemcpyHostToDevice), "cudaMemcpy(v)", detail) ||
         !pd::ok(cudaMemcpy(s->m.p, m, blocks, cudaMemcpyHostToDevice), "cudaMemcpy(m)", detail))
         return kDeviceError;
+    if (group_order) {
+        if (!s->group_order.reserve(groups * sizeof(std::uint32_t), detail) ||
+            !pd::ok(cudaMemcpy(s->group_order.p, group_order, groups * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
+                    "cudaMemcpy(group_order)", detail))
+            return kDeviceError;
+        s->has_group_order = true;
+    }
     s->k = k;
     return kOk;
 }

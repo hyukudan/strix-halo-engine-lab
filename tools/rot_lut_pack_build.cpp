@@ -191,6 +191,7 @@ Args parse(int argc, char** argv) {
         }
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
+        else if (key == "--no-act-order") a.recipe.act_order = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
         else if (key == "--auto") {
             const auto text = value();
@@ -448,7 +449,7 @@ rl::calib::ConeTarget cone_target_of(const PlanLine& line) noexcept {
 
 // The factor of an input in a statistics file: one per basis (a pair line rotates its moments by H64 blocks),
 // cone target, cone pool, tau and damp.
-std::string factor_key(const PlanLine& line, std::size_t columns, double damp) {
+std::string factor_key(const PlanLine& line, std::size_t columns, double damp, bool act_order) {
     const auto hex64 = [](double v) {
         char buf[17];
         std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(v)));
@@ -456,7 +457,7 @@ std::string factor_key(const PlanLine& line, std::size_t columns, double damp) {
     };
     const auto target = line.cone.empty() ? rl::calib::ConeTarget::pooled : cone_target_of(line);
     const std::string_view pool = target == rl::calib::ConeTarget::own_diagonal ? std::string_view{} : std::string_view(line.cone);
-    std::string key = rl::pair_width(line.bits) ? "pair|" : "g32|";
+    std::string key = rl::pair_width(line.bits) ? (act_order ? "pair_ao|" : "pair|") : "g32|";
     key += std::to_string(line.input.size()) + ":" + line.input + "|";
     key += std::to_string(static_cast<unsigned>(target)) + "|";
     key += std::to_string(pool.size()) + ":" + std::string(pool) + "|";
@@ -598,7 +599,7 @@ int build(const Args& a, const Job& job) {
         double& tau = out.tau;
         // A pair entry reads its moments in the H64 basis of its format, the others in the H256 one.
         const auto make_factor = [&](std::vector<double> moments, double damp) {
-            return pair ? rl::build::make_pair_factor(std::move(moments), source.columns, damp, recipe.threads)
+            return pair ? rl::build::make_pair_factor(std::move(moments), source.columns, damp, recipe.threads, recipe.act_order)
                         : rl::build::make_factor(std::move(moments), source.columns, damp, recipe.threads);
         };
         if (statistics) {
@@ -628,7 +629,7 @@ int build(const Args& a, const Job& job) {
                 factor = std::make_shared<const rl::calib::Factor>(build_factor());
             };
             const auto* input = full(line.input);
-            const std::string key = factor_key(line, source.columns, recipe.damp);
+            const std::string key = factor_key(line, source.columns, recipe.damp, recipe.act_order);
             if (!line.cone.empty()) {
                 // A routed expert: gate/up shrink toward the bank's pooled input moments; down_proj/w2 (or explicit
                 // cone=self-diag) shrinks toward the expert's own diag(H_e) to avoid cross-expert hidden basis mixing.
@@ -727,7 +728,7 @@ int build(const Args& a, const Job& job) {
                 for (const auto& line : plan)
                     if (!line.done && !line.input.empty())
                         if (const auto* input = statistics.set.find(line.input))
-                            ++cache.inputs[factor_key(line, input->width, a.recipe.damp)].uses;
+                            ++cache.inputs[factor_key(line, input->width, a.recipe.damp, a.recipe.act_order)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
             for (auto& line : plan)

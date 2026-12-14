@@ -184,6 +184,31 @@ void test_format(const std::string& name) {
                 name.c_str(), full.plain_output_error, feedback_only.relative_output_error, feedback_refit.relative_output_error,
                 full.relative_output_error, sweeps_only.relative_output_error);
 
+    // Block-64 act_order: sorting blocks by descending tr(H'_gg) before LDLQ lowers output error when high-energy
+    // blocks would otherwise sit at the end (no later blocks to compensate their error), with zero format change.
+    {
+        auto h_skew = h;
+        // Amplify the last 64-col block (block 3) by 16x (energy x256) so fixed order puts the hottest block last.
+        for (std::size_t i = 0; i < kColumns; ++i)
+            for (std::size_t j = 0; j < kColumns; ++j) {
+                const double si = i >= kColumns - 64U ? 16.0 : 1.0;
+                const double sj = j >= kColumns - 64U ? 16.0 : 1.0;
+                h_skew[i * kColumns + j] *= si * sj;
+            }
+        const auto f_fixed = build::make_pair_factor(h_skew, kColumns, kDamp, 2U, false);
+        const auto f_ao = build::make_pair_factor(h_skew, kColumns, kDamp, 2U, true);
+        check(f_fixed.group_order.empty() && !f_ao.group_order.empty() && f_ao.group_order[0] == kColumns / 64U - 1U,
+              name + ": act_order moves highest-trace block first");
+        const auto res_fixed = code(f_fixed, true, true, 3U, 2U);
+        const auto res_ao = code(f_ao, true, true, 3U, 2U);
+        const auto q_fixed = decoded(res_fixed.entry.payload), q_ao = decoded(res_ao.entry.payload);
+        const double err_fixed = output_error(w, q_fixed, h_skew), err_ao = output_error(w, q_ao, h_skew);
+        std::printf("%s  act_order (hot block last): fixed %.6e act_order %.6e (%.1f%% lower)\n", name.c_str(), err_fixed, err_ao,
+                    100.0 * (1.0 - err_ao / err_fixed));
+        check(err_ao < err_fixed * 0.90, name + ": act_order lowers output error by >= 10% when hot block is last");
+        check(res_ao.entry.payload.size() == plain.entry.payload.size(), name + ": act_order keeps exact pack size");
+    }
+
     // Isotropic moments: nothing to gain from the metric, and nothing lost.
     std::vector<double> identity(kColumns * kColumns, 0.0);
     for (std::size_t i = 0; i < kColumns; ++i) identity[i * kColumns + i] = 1.0;

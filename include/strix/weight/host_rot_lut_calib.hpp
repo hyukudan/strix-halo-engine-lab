@@ -192,10 +192,11 @@ inline double softmax_uncertainty(const float* probabilities, std::size_t n) noe
 
 struct Factor {
     std::size_t k = 0;
-    std::vector<double> h;           // damped moments, full and symmetric
-    std::vector<double> u;           // upper, h^-1 = u^T u
-    std::vector<std::uint8_t> dead;  // inputs with a zero diagonal before damping (given the live mean diagonal)
-    double identity_error = 0.0;     // max |u^T u h - I|
+    std::vector<double> h;                   // damped moments, full and symmetric (in group_order when non-empty)
+    std::vector<double> u;                   // upper, h^-1 = u^T u
+    std::vector<std::uint8_t> dead;          // inputs with a zero diagonal before damping (given the live mean diagonal)
+    std::vector<std::uint32_t> group_order;  // optional block-64 act_order: solver block g -> original group group_order[g]
+    double identity_error = 0.0;             // max |u^T u h - I|
 };
 
 // Bytes verified_inverse_factor holds at its peak besides the k x k moments it is passed (moved in): three more k x k

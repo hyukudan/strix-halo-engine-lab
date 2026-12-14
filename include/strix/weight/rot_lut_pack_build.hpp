@@ -62,6 +62,7 @@ struct Recipe {
     double damp = calib::kDefaultDamp;   // relative damping of the moments
     std::optional<double> iso_var{};     // output-variance correction of the row scales (the vocabulary head)
     unsigned threads = 1U;               // never changes the bytes
+    bool act_order = true;               // pair formats: sort 64-col blocks by descending tr(H'_gg) before LDLQ
 };
 
 struct CodedMatrix {
@@ -212,9 +213,11 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMin));
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMax));
     if (pair_width(recipe.bits)) {
-        // A pair entry: the generation of the calibrated pair coder (block feedback, exact group descent, sweeps).
-        constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@1";
+        // A pair entry: the generation of the calibrated pair coder (block-64 act_order, weighted multi-scale feedback seed,
+        // exact group descent, sweeps).
+        constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@2";
         hash.update(pair_tag.data(), pair_tag.size());
+        number(recipe.act_order ? 1U : 0U);
     }
     number(cone ? 1U : 0U);
     if (cone) {
@@ -231,6 +234,7 @@ struct PairFormat325 {
     using Shape = core::rot_lut325::Shape;
     using Group = core::rot_lut325::Group;
     static constexpr unsigned kBits = kPairBits, kPairCodes = core::rot_lut325::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut325::PairCodebook::kSeedRms;
     static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut325;
     static constexpr std::string_view kName = "rot-lut325";
     static constexpr int level_x(unsigned code) { return core::rot_lut325::level_x(code); }
@@ -255,6 +259,7 @@ struct PairFormat275 {
     using Shape = core::rot_lut275::Shape;
     using Group = core::rot_lut275::Group;
     static constexpr unsigned kBits = kPair275Bits, kPairCodes = core::rot_lut275::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut275::PairCodebook::kSeedRms;
     static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut275;
     static constexpr std::string_view kName = "rot-lut275";
     static constexpr int level_x(unsigned code) { return core::rot_lut275::level_x(code); }
@@ -343,9 +348,11 @@ inline CodedMatrix code_pair_matrix(std::span<const float> w, std::size_t rows, 
 }
 
 // The verified inverse factor of an input's moments for a pair entry: the moments (columns x columns, lower triangle
-// filled, source basis) in the H64 basis of the pair formats. damp as make_factor.
-inline calib::Factor make_pair_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U) {
-    return pair_calib::make_factor(std::move(moments), columns, damp, threads);
+// filled, source basis) in the H64 basis of the pair formats. damp as make_factor; act_order sorts 64-col blocks by
+// descending tr(H'_gg) before Reverse-Cholesky.
+inline calib::Factor make_pair_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U,
+                                      bool act_order = true) {
+    return pair_calib::make_factor(std::move(moments), columns, damp, threads, act_order);
 }
 
 // A calibrated pair entry of a [rows, columns] matrix in the source basis, coded against `factor` (make_pair_factor).

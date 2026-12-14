@@ -97,7 +97,10 @@ void PairCalibDevice::code_rows(PairDeviceFormat format, std::span<const float> 
     if (impl_->factor.get() != factor.get()) {
         impl_->factor.reset();
         const pair_calib::BlockMetrics metrics = pair_calib::block_metrics(*factor, threads);
-        if (device::calib_bind_factor(impl_->session, k, factor->h.data(), factor->u.data(), metrics.v.data(), metrics.m.data(), detail) !=
+        const std::uint32_t* order = factor->group_order.empty() ? nullptr : factor->group_order.data();
+        if (!factor->group_order.empty() && factor->group_order.size() != k / core::rot_lut_pair::kGroup)
+            throw std::invalid_argument("rot-lut pair calib: group_order size");
+        if (device::calib_bind_factor(impl_->session, k, factor->h.data(), factor->u.data(), metrics.v.data(), metrics.m.data(), order, detail) !=
             device::kOk)
             throw std::runtime_error("rot-lut pair CUDA calibrated coder: " + detail);
         impl_->factor = factor;

@@ -77,14 +77,52 @@ inline void rotate_moments(std::vector<double>& h, std::size_t k, unsigned threa
 
 // The verified inverse factor of an input's moments in the pair basis. moments: k x k with the lower triangle filled
 // (the layout of a statistics file), source basis. damp: relative to the mean diagonal, 0 for damped moments.
-inline calib::Factor make_factor(std::vector<double> moments, std::size_t k, double damp, unsigned threads = 1U) {
+// When act_order is true, the K / 64 blocks are sorted by descending tr(H'_gg) before Reverse-Cholesky so the highest-
+// energy blocks propagate their error forward while the lowest-energy blocks land last (zero inference format change:
+// code_row permutes w into solver order and unpermutes the encoded groups back to original column order).
+inline calib::Factor make_factor(std::vector<double> moments, std::size_t k, double damp, unsigned threads = 1U, bool act_order = true) {
     if (k == 0U || k % kBlock != 0U || moments.size() != k * k)
         throw std::invalid_argument("rot-lut pair calib: moments must be full, width x width, width % 64 == 0");
     calib::parallel_for(k, threads, [&](std::size_t i) {
         for (std::size_t j = 0; j < i; ++j) moments[j * k + i] = moments[i * k + j];
     });
     rotate_moments(moments, k, threads);
-    return calib::verified_inverse_factor_reverse(std::move(moments), k, damp, threads);
+    std::vector<std::uint32_t> order;
+    if (act_order) {
+        const std::size_t groups = k / kBlock;
+        std::vector<double> traces(groups, 0.0);
+        for (std::size_t b = 0; b < groups; ++b) {
+            double tr = 0.0;
+            for (std::size_t i = 0; i < kBlock; ++i) tr += moments[(b * kBlock + i) * k + b * kBlock + i];
+            traces[b] = tr;
+        }
+        order.resize(groups);
+        for (std::size_t b = 0; b < groups; ++b) order[b] = static_cast<std::uint32_t>(b);
+        std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return traces[a] > traces[b]; });
+        bool identity = true;
+        for (std::size_t g = 0; g < groups; ++g)
+            if (order[g] != g) {
+                identity = false;
+                break;
+            }
+        if (identity) {
+            order.clear();
+        } else {
+            std::vector<double> permuted(k * k);
+            calib::parallel_for(groups, threads, [&](std::size_t g1) {
+                const std::size_t s1 = std::size_t{order[g1]} * kBlock;
+                for (std::size_t g2 = 0; g2 < groups; ++g2) {
+                    const std::size_t s2 = std::size_t{order[g2]} * kBlock;
+                    for (std::size_t r = 0; r < kBlock; ++r)
+                        std::copy_n(moments.data() + (s1 + r) * k + s2, kBlock, permuted.data() + (g1 * kBlock + r) * k + g2 * kBlock);
+                }
+            });
+            moments.swap(permuted);
+        }
+    }
+    calib::Factor factor = calib::verified_inverse_factor_reverse(std::move(moments), k, damp, threads);
+    factor.group_order = std::move(order);
+    return factor;
 }
 
 // Per group of a factor: V = U_BB^-1 (upper) and the block metric M = V V^T, both 64 x 64 row-major.
@@ -214,6 +252,118 @@ inline double descend(pair::Pairs& pairs, double* r, double* g, const double* m,
     return total;
 }
 
+// Multi-scale seed for one feedback group under the exact block metric M_g: evaluates plain[g], the unweighted
+// Euclidean target seed (when finite), and 2x2-metric-optimal pair codings at up to 6 deduplicated scales (plain,
+// Euclidean, and weighted-RMS * {2^-1/2, 2^-1/4, 1, 2^+1/4}), keeping the candidate with the lowest exact r^T M_g r.
+// Outputs chosen `best_pairs`, `r = target - q`, and `gradient = M_g r`.
+inline constexpr double kFeedbackScaleFactors[4] = {
+    0.7071067811865476,  // 2^(-1/2)
+    0.8408964152537145,  // 2^(-1/4)
+    1.0,
+    1.1892071150027210,  // 2^(+1/4)
+};
+
+template <class P>
+inline void seed_feedback_group(const double* target, const pair::Pairs& plain_group, const double* m, pair::Pairs& best_pairs,
+                                double* best_r, double* best_g) noexcept {
+    std::array<float, kBlock> start;
+    bool finite = true;
+    for (std::size_t i = 0; i < kBlock; ++i) {
+        start[i] = static_cast<float>(target[i]);
+        finite = finite && std::isfinite(start[i]);
+    }
+    const auto eval_candidate = [&](const pair::Pairs& cand, double* r, double* g) noexcept {
+        std::array<double, kBlock> c;
+        levels<P>(cand, c.data());
+        const double s = scale_value(cand.scale);
+        for (std::size_t i = 0; i < kBlock; ++i) r[i] = target[i] - s * c[i];
+        double loss = 0.0;
+        for (std::size_t i = 0; i < kBlock; ++i) {
+            double acc = 0.0;
+            const double* row = m + i * kBlock;
+            for (std::size_t j = 0; j < kBlock; ++j) acc += row[j] * r[j];
+            g[i] = acc;
+            loss += r[i] * acc;
+        }
+        return loss;
+    };
+    best_pairs = plain_group;
+    double best_loss = eval_candidate(best_pairs, best_r, best_g);
+    if (!finite) return;
+
+    std::array<double, kBlock> cand_r, cand_g;
+    std::array<std::uint16_t, 6> scales{};
+    unsigned scale_count = 0U;
+    const auto add_scale = [&](std::uint16_t bits) noexcept {
+        if (bits == 0U) return;
+        for (unsigned k = 0U; k < scale_count; ++k)
+            if (scales[k] == bits) return;
+        if (scale_count < scales.size()) scales[scale_count++] = bits;
+    };
+    add_scale(plain_group.scale);
+
+    // Unweighted Euclidean target seed (kept if it lowers r^T M_g r).
+    try {
+        const pair::Pairs euc = P::decode(P::quantize_rotated(start));
+        add_scale(euc.scale);
+        const double euc_loss = eval_candidate(euc, cand_r.data(), cand_g.data());
+        if (euc_loss < best_loss) {
+            best_loss = euc_loss;
+            best_pairs = euc;
+            std::copy(cand_r.begin(), cand_r.end(), best_r);
+            std::copy(cand_g.begin(), cand_g.end(), best_g);
+        }
+    } catch (const std::overflow_error&) {
+    }
+
+    // M_g-diagonal weighted RMS scale candidates: immune to spikes in low-curvature directions of M_g.
+    double w_energy = 0.0, d_sum = 0.0;
+    for (std::size_t i = 0; i < kBlock; ++i) {
+        const double di = m[i * kBlock + i];
+        w_energy += di * (target[i] * target[i]);
+        d_sum += di;
+    }
+    if (d_sum > 0.0 && w_energy > 0.0) {
+        const double base = std::sqrt(w_energy / d_sum) * P::kSeedRms;
+        for (const double f : kFeedbackScaleFactors) {
+            std::uint16_t bits = 0U;
+            if (pair::encode_scale(base * f, bits)) add_scale(bits);
+        }
+    }
+
+    // For each deduplicated scale, pick every pair's optimal code under its 2x2 block of M_g, then score exact r^T M_g r.
+    for (unsigned si = 0U; si < scale_count; ++si) {
+        const std::uint16_t bits = scales[si];
+        const double s = scale_value(bits);
+        pair::Pairs cand{};
+        cand.scale = bits;
+        for (unsigned p = 0U; p < pair::kPairs; ++p) {
+            const unsigned ix = 8U * (p / 4U) + p % 4U, iy = ix + 4U;
+            const double tx = target[ix], ty = target[iy];
+            const double mxx = m[ix * kBlock + ix], mxy = m[ix * kBlock + iy], myy = m[iy * kBlock + iy];
+            double best_q = std::numeric_limits<double>::infinity();
+            unsigned best_code = 0U;
+            for (unsigned code = 0U; code < P::kPairCodes; ++code) {
+                const double ex = tx - s * static_cast<double>(P::level_x(code));
+                const double ey = ty - s * static_cast<double>(P::level_y(code));
+                const double q = (ex * ex) * mxx + 2.0 * (ex * ey) * mxy + (ey * ey) * myy;
+                if (q < best_q) {
+                    best_q = q;
+                    best_code = code;
+                }
+            }
+            cand.code[p] = static_cast<std::uint8_t>(best_code);
+        }
+        const double loss = eval_candidate(cand, cand_r.data(), cand_g.data());
+        if (loss < best_loss) {
+            best_loss = loss;
+            best_pairs = cand;
+            std::copy(cand_r.begin(), cand_r.end(), best_r);
+            std::copy(cand_g.begin(), cand_g.end(), best_g);
+        }
+    }
+}
+
 }  // namespace detail
 
 struct RowResult {
@@ -228,11 +378,21 @@ template <class P>
 inline RowResult code_row(const float* w, const calib::Factor& factor, const BlockMetrics& metrics, const calib::Options& options,
                           typename P::Group* groups) {
     const std::size_t k = factor.k, count = k / kBlock;
+    const bool ordered = !factor.group_order.empty();
+    if (ordered && factor.group_order.size() != count)
+        throw std::invalid_argument("rot-lut pair calib: group_order size");
+    std::vector<float> w_ordered;
+    const float* wr = w;
+    if (ordered) {
+        w_ordered.resize(k);
+        for (std::size_t g = 0; g < count; ++g)
+            std::copy_n(w + std::size_t{factor.group_order[g]} * kBlock, kBlock, w_ordered.data() + g * kBlock);
+        wr = w_ordered.data();
+    }
     const double* h = factor.h.data();
     std::vector<pair::Pairs> plain(count), coded;
-    std::array<float, kBlock> start;
     for (std::size_t g = 0; g < count; ++g)
-        plain[g] = P::decode(P::quantize_rotated(std::span<const float, kBlock>(w + g * kBlock, kBlock)));
+        plain[g] = P::decode(P::quantize_rotated(std::span<const float, kBlock>(wr + g * kBlock, kBlock)));
 
     std::vector<double> e(k), he(k);
     // e = w - q and H' e for a coding; returns e H' e^T.
@@ -241,7 +401,7 @@ inline RowResult code_row(const float* w, const calib::Factor& factor, const Blo
         for (std::size_t g = 0; g < count; ++g) {
             detail::levels<P>(code[g], c.data());
             const double s = detail::scale_value(code[g].scale);
-            for (std::size_t i = 0; i < kBlock; ++i) e[g * kBlock + i] = static_cast<double>(w[g * kBlock + i]) - s * c[i];
+            for (std::size_t i = 0; i < kBlock; ++i) e[g * kBlock + i] = static_cast<double>(wr[g * kBlock + i]) - s * c[i];
         }
         double loss = 0.0;
         for (std::size_t i = 0; i < k; ++i) {
@@ -261,32 +421,12 @@ inline RowResult code_row(const float* w, const calib::Factor& factor, const Blo
     if (options.feedback) {
         std::vector<pair::Pairs> fed(count);
         std::vector<double> t(k);
-        for (std::size_t j = 0; j < k; ++j) t[j] = static_cast<double>(w[j]);
-        std::array<double, kBlock> r, gradient, c, fed_forward;
+        for (std::size_t j = 0; j < k; ++j) t[j] = static_cast<double>(wr[j]);
+        std::array<double, kBlock> r, gradient, fed_forward;
         for (std::size_t g = 0; g < count; ++g) {
             const double* target = t.data() + g * kBlock;
-            bool finite = true;
-            for (std::size_t i = 0; i < kBlock; ++i) {
-                start[i] = static_cast<float>(target[i]);
-                finite = finite && std::isfinite(start[i]);
-            }
-            // A target the plain search cannot code (a scale outside the stored range) starts from the plain code.
-            fed[g] = plain[g];
-            if (finite) {
-                try {
-                    fed[g] = P::decode(P::quantize_rotated(start));
-                } catch (const std::overflow_error&) {
-                }
-            }
-            detail::levels<P>(fed[g], c.data());
-            const double s = detail::scale_value(fed[g].scale);
-            for (std::size_t i = 0; i < kBlock; ++i) r[i] = target[i] - s * c[i];
             const double* m = metrics.m.data() + g * kBlock * kBlock;
-            for (std::size_t i = 0; i < kBlock; ++i) {
-                double acc = 0.0;
-                for (std::size_t j = 0; j < kBlock; ++j) acc += m[i * kBlock + j] * r[j];
-                gradient[i] = acc;
-            }
+            detail::seed_feedback_group<P>(target, plain[g], m, fed[g], r.data(), gradient.data());
             (void)detail::descend<P>(fed[g], r.data(), gradient.data(), m, options.refit);
             if (g + 1U == count) break;
             // fed_forward = r V (V upper), then t_F -= fed_forward U_BF.
@@ -337,15 +477,18 @@ inline RowResult code_row(const float* w, const calib::Factor& factor, const Blo
     out.output_error = residual(coded);
     for (std::size_t j = 0; j < k; ++j) {
         out.weight_error += e[j] * e[j];
-        out.weight_energy += static_cast<double>(w[j]) * static_cast<double>(w[j]);
+        out.weight_energy += static_cast<double>(wr[j]) * static_cast<double>(wr[j]);
     }
     for (std::size_t i = 0; i < k; ++i) {
         double acc = 0.0;
         const double* row = h + i * k;
-        for (std::size_t j = 0; j < k; ++j) acc += row[j] * static_cast<double>(w[j]);
-        out.output_energy += static_cast<double>(w[i]) * acc;
+        for (std::size_t j = 0; j < k; ++j) acc += row[j] * static_cast<double>(wr[j]);
+        out.output_energy += static_cast<double>(wr[i]) * acc;
     }
-    for (std::size_t g = 0; g < count; ++g) groups[g] = P::encode(coded[g]);
+    for (std::size_t g = 0; g < count; ++g) {
+        const std::size_t dst = ordered ? std::size_t{factor.group_order[g]} : g;
+        groups[dst] = P::encode(coded[g]);
+    }
     return out;
 }
 
