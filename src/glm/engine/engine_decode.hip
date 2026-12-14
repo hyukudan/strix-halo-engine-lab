@@ -427,7 +427,7 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                     moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
                 });
             } else {
-                if (boundary_fused && xb_publish_on() && moe->publishes()) {
+                if (boundary_fused && xb_publish_on() && moe->publishes(w.moew)) {  // per layer: a rot-lut325 layer does not publish
                     // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).
                     if (split_on && moe->publishes_split(w.moew)) {  // head + tail parts, down_kernel on the group halves
                         const auto split_slot = xch->producer_slot_split(R, kSplitHead, stream);

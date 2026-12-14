@@ -274,8 +274,9 @@ public:
         return 0;
     }
     virtual void warm(const MoeLayerWeights& w) { (void)w; }
-    // True when forward() honours CallCtx::publish (the partial is published by the seam's last kernel).
-    virtual bool publishes() const { return false; }
+    // True when forward() of these weights honours CallCtx::publish (the partial is published by the seam's last
+    // kernel). Asked per layer: a wrapping seam may publish on some layers and not on others.
+    virtual bool publishes(const MoeLayerWeights&) const { return false; }
     // True when forward() of these weights honours CallCtx::split_cols (the down projection as two column-half launches).
     virtual bool publishes_split(const MoeLayerWeights&) const { return false; }
 };
