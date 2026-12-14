@@ -556,6 +556,74 @@ int main() {
         MtpContextDraft o(off); o.reset(prompt);
         check(o.chain_extend(text[11], {}, 7, acc).empty() && !o.chain_enabled(), "chain copy is off by default");
     }
+    {
+        // Chain copy learns only from copy rows the exact verifier reached. Window: 2 kept predictor drafts, then
+        // 5 copy rows. emitted[k] is the target's selection at candidate k.
+        MtpContextDraftConfig c; c.copy_edit = true; c.chain_fresh = 12; c.chain_resume = 5;
+        V text; for (std::uint32_t t = 300; t < 360; ++t) text.push_back(t);
+        V prompt = text; prompt.push_back(999); prompt.insert(prompt.end(), text.begin(), text.begin() + 11);
+        const V kept{text[12], text[13]};
+        const V rows(text.begin() + 14, text.begin() + 19);
+        const auto close_to = [](double a, double b) { return a > b - 1e-12 && a < b + 1e-12; };
+        struct Case {
+            const char* name;
+            V emitted;
+            std::size_t accepted;
+            double right, tried;                 // added to the prior (0.9 / 1.0)
+            std::uint64_t observed, accepted_rows;
+        };
+        V full = kept; full.insert(full.end(), rows.begin(), rows.end());
+        const auto lead = [&](std::size_t n, const V& tail) {
+            V out(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(n));
+            out.insert(out.end(), tail.begin(), tail.end());
+            return out;
+        };
+        const Case cases[] = {
+            // (a) a kept predictor draft is rejected: no copy row was compared.
+            {"reject at kept draft 0", lead(0, V{777}), 0, 0.0, 0.0, 0, 0},
+            {"reject at kept draft 1", lead(1, V{777}), 1, 0.0, 0.0, 0, 0},
+            // (b) every kept draft accepted, the first copy row rejected: one wrong observation.
+            {"reject at copy row 0", lead(2, V{777}), 2, 0.0, 1.0, 1, 0},
+            // (c) partial and full copy acceptance.
+            {"reject at copy row 3", lead(5, V{777}), 5, 3.0, 4.0, 4, 3},
+            {"all copy rows accepted, bonus row", lead(7, V{text[19]}), 7, 5.0, 5.0, 5, 5},
+            {"all copy rows accepted, no bonus row", lead(7, V{}), 7, 5.0, 5.0, 5, 5},
+            // (d) a budget or EOS stop: the row after the last emitted token was never compared.
+            {"stop after the kept drafts", lead(2, V{}), 2, 0.0, 0.0, 0, 0},
+            {"stop inside the kept drafts", lead(1, V{}), 1, 0.0, 0.0, 0, 0},
+            {"stop after 3 copy rows", lead(5, V{}), 5, 3.0, 3.0, 3, 3},
+        };
+        for (const auto& k : cases) {
+            MtpContextDraft d(c); d.reset(prompt);
+            std::vector<double> acc;
+            check(close_to(d.chain_acceptance(), 0.9), std::string(k.name) + ": the prior is 0.9");
+            const auto copy = d.chain_extend(text[11], kept, 5, acc);
+            check(copy == rows && acc.size() == 5 && close_to(acc[0], 0.9),
+                  std::string(k.name) + ": 5 copy rows after 2 kept drafts");
+            d.finish_cycle(k.emitted, 7, k.accepted);
+            check(close_to(d.chain_acceptance(), (0.9 + k.right) / (1.0 + k.tried)),
+                  std::string(k.name) + ": learned chain acceptance");
+            check(d.stats().chain_observed_rows == k.observed && d.stats().chain_accepted_rows == k.accepted_rows &&
+                  d.stats().chain_rows == 5 && d.stats().chain_cycles == 1,
+                  std::string(k.name) + ": observed and accepted copy rows");
+        }
+        // The audit case: a rejected kept draft must not take an established copy below the copy-first threshold.
+        MtpContextDraft d(c); d.reset(prompt);
+        std::vector<double> acc;
+        (void)d.chain_extend(text[11], kept, 5, acc);
+        d.finish_cycle(lead(0, V{777}), 7, 0);
+        check(d.chain_acceptance() > 0.89, "an unreached copy keeps its confidence (0.9, not 0.45)");
+        // Copy-first (no kept drafts): a rejection at row 0 is an observed wrong row.
+        MtpContextDraft f(c); f.reset(prompt);
+        auto first = f.chain_extend(text[11], {}, 7, acc);
+        V all(first); all.push_back(text[19]);
+        f.finish_cycle(all, 7, 7);                               // 7 of 7: (0.9 + 7) / (1 + 7)
+        check(close_to(f.chain_acceptance(), 7.9 / 8.0), "a fully accepted copy-first window learns 7 right rows");
+        check(f.chain_first(text[19], 7, acc).size() == 7, "the established copy continues copy-first");
+        f.finish_cycle(V{800}, 7, 0);                            // rejected at copy row 0
+        check(close_to(f.chain_acceptance(), 7.9 / 9.0) && f.stats().chain_observed_rows == 8,
+              "a copy-first rejection at row 0 is one wrong observation");
+    }
     std::printf("mtp n-gram/copy draft tests: failures=%d\n", failures);
     {
         // Records share long anchors but differ in their values: copy-first and replacement need a unanimous

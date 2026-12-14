@@ -65,6 +65,9 @@ struct MtpContextDraftStats {
     // rows delivered and accepted.
     std::uint64_t chain_cycles = 0, chain_first_cycles = 0, chain_rows = 0, chain_accepted_rows = 0;
     std::uint64_t chain_established = 0; // cycles after which the output tail matched the history by >= chain_fresh
+    // Chain copy rows the verifier compared with the target (accepted, or the first rejected one). Rows after a
+    // rejected kept draft, a budget stop or an EOS were never compared and are not counted.
+    std::uint64_t chain_observed_rows = 0;
 };
 class MtpContextDraft {
 public:
@@ -118,6 +121,9 @@ public:
         std::vector<double>& acceptance_out);
     std::vector<std::uint32_t> chain_first(std::uint32_t pending, std::size_t rows, std::vector<double>& acceptance_out);
     [[nodiscard]] bool chain_enabled() const noexcept { return config_.chain_fresh != 0; }
+    // Learned chain row acceptance (prior 0.9 with weight 1): right / tried over the copy rows the verifier reached.
+    // finish_cycle reads the reached rows from `emitted`: emitted[k] is the target's selection at candidate k.
+    [[nodiscard]] double chain_acceptance() const noexcept { return chain_right_ / chain_tried_; }
     // Counts come from completed verification, never from proposal construction.
     void finish_cycle(std::span<const std::uint32_t> emitted, std::size_t verified_candidates = 0,
         std::size_t accepted_candidates = 0);
@@ -155,7 +161,7 @@ private:
     std::vector<std::uint32_t> chain_copy(std::span<const std::uint32_t> extra, std::size_t rows, bool resume_only);
     // Longest exact history match (up to 64) of the last 3 tokens of history ++ extra; returns its source position.
     std::size_t chain_match(std::span<const std::uint32_t> extra, std::size_t& source) const;
-    void chain_finish(std::size_t accepted_candidates);
+    void chain_finish(std::size_t emitted_rows, std::size_t accepted_candidates);
     struct Shadow {
         std::vector<std::uint32_t> prefix, tokens;
         std::uint32_t suffix = 0; bool unanimous = false;

@@ -305,12 +305,18 @@ std::vector<std::uint32_t> MtpContextDraft::chain_first(std::uint32_t pending, s
     acceptance_out.assign(out.size(), chain_right_ / chain_tried_);
     return out;
 }
-void MtpContextDraft::chain_finish(std::size_t accepted_candidates) {
+void MtpContextDraft::chain_finish(std::size_t emitted_rows, std::size_t accepted_candidates) {
     if (!chain_open_) return;
-    const auto accepted = accepted_candidates > chain_kept_ ? std::min(chain_rows_, accepted_candidates - chain_kept_) : 0;
-    stats_.chain_accepted_rows += accepted;
-    // Learned per-row acceptance (rows up to and including the first rejected one).
-    chain_tried_ += static_cast<double>(std::min(chain_rows_, accepted + 1)); chain_right_ += static_cast<double>(accepted);
+    // Copy rows the verifier reached. Candidate k was compared with the target exactly when the cycle emitted a token
+    // at index k (the accepted candidate, or the target's own selection where it rejected one). A rejection inside
+    // the kept predictor prefix, a budget stop and an EOS all end the cycle before the following copy rows are
+    // compared: those rows are neither right nor wrong and leave the learned acceptance as it was.
+    const auto observed = emitted_rows > chain_kept_ ? std::min(chain_rows_, emitted_rows - chain_kept_) : 0;
+    const auto accepted =
+        accepted_candidates > chain_kept_ ? std::min(observed, accepted_candidates - chain_kept_) : 0;
+    stats_.chain_observed_rows += observed; stats_.chain_accepted_rows += accepted;
+    // Learned per-row acceptance over the observed rows (the accepted ones and, when reached, the first rejected one).
+    chain_tried_ += static_cast<double>(observed); chain_right_ += static_cast<double>(accepted);
     chain_established_ = accepted == chain_rows_;
     chain_next_ = chain_source_ + accepted;
     chain_open_ = false;
@@ -320,7 +326,7 @@ void MtpContextDraft::finish_cycle(std::span<const std::uint32_t> emitted, std::
     if (accepted_candidates > verified_candidates || accepted_candidates > emitted.size())
         throw std::invalid_argument("MTP n-gram verifier counts are inconsistent");
     const bool chain_was_open = chain_open_;
-    chain_finish(accepted_candidates);
+    chain_finish(emitted.size(), accepted_candidates);
     // While a copy is established, a cycle without copy rows scores the copy it would have proposed against the
     // emitted tokens (rows up to the first wrong one), so copy-first learns its acceptance on every cycle.
     if (config_.chain_fresh && !chain_was_open && chain_established_ && !emitted.empty()) {
