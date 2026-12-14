@@ -480,6 +480,46 @@ void check_profile_regime() {
 
 // pf_mha (environment lever STRIX_HY4_PF_MHA): fast sets it, and strix::profile::apply exports it, exactly where a
 // `qualified` row covers the regime; elsewhere it stays pending and nothing is exported; an explicit value wins.
+// The one-slot server resolves the prompt-window cells at the longest prompt of their gate band (it picks the prompt
+// route per request), instead of the longest prompt of its context, which declined them for every request.
+void check_profile_serve_band() {
+    namespace sp = strix::profile;
+    namespace hp = strix::hy4::profile;
+    const auto g = hp::Device::gfx1151;
+    const auto band = hp::prompt_window_band(g, hp::Topology::one_node);
+    CHECK(band == 32568U && hp::prompt_window_band(g, hp::Topology::pair) == 32568U);
+    CHECK(hp::prompt_window_band(hp::Device::unknown, hp::Topology::one_node) == 0U);  // no gate row: nothing to band
+    CHECK(hp::prompt_window_cell("prompt_rows") && hp::prompt_window_cell("pf_mha") && !hp::prompt_window_cell("head_q8"));
+    const auto resolve = [&](const char* tier, std::uint64_t tokens, std::uint32_t slots = 1U, bool head_off = false) {
+        sp::Inputs in;
+        in.env = [](const char*) -> const char* { return nullptr; };
+        std::vector<std::string> args{"--profile", tier};
+        if (head_off) args.insert(args.end(), {"--head-q8", "0"});
+        sp::take_options(hp::engine(), args, in);
+        hp::Regime r;
+        r.device = g;
+        r.topology = hp::Topology::one_node;
+        r.prompt_tokens = tokens;
+        r.slots = slots;
+        return hp::resolve(r, in);
+    };
+    for (const char* tier : {"fast", "turbo"}) {
+        const auto longest = resolve(tier, 262143U);  // a pack context beyond the band: every window cell pending
+        const auto banded = resolve(tier, band);
+        CHECK(longest->find("prompt_rows")->value == "0" && longest->find("pf_mha")->value != "1");
+        CHECK(banded->find("prompt_rows")->value == "4096" && banded->find("pf_mha")->value == "1");
+        CHECK(hp::differs_only_in_prompt_windows(*longest, *banded));
+        // every other cell is the same decision at both prompt lengths (head_q8 has no prompt bound)
+        CHECK(longest->find("head_q8")->value == banded->find("head_q8")->value);
+        CHECK(!hp::differs_only_in_prompt_windows(*banded, *banded));  // nothing differs: the resolution stands
+        CHECK(!hp::differs_only_in_prompt_windows(*longest, *resolve(tier, band, 1U, true)));  // another cell differs
+    }
+    // EXACT resolves no window cell at either length: the band never replaces its resolution.
+    CHECK(!hp::differs_only_in_prompt_windows(*resolve("exact", 262143U), *resolve("exact", band)));
+    // Inside the band both lengths agree: a context within the band keeps the one resolution.
+    CHECK(!hp::differs_only_in_prompt_windows(*resolve("fast", 4095U), *resolve("fast", band)));
+}
+
 void check_profile_pf_mha() {
     namespace sp = strix::profile;
     namespace hp = strix::hy4::profile;
@@ -615,6 +655,7 @@ int main(int argc, char** argv) {
         check_profile();
         check_profile_regime();
         check_profile_pf_mha();
+    check_profile_serve_band();
         if (argc > 1 && std::filesystem::exists(argv[1])) {
             const auto real = strix::hy4::Config::from_gguf(argv[1]);
             check_config(real, "pack");
