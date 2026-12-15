@@ -702,6 +702,35 @@ void test_refusals() {
         std::ofstream o(p, std::ios::out | std::ios::binary | std::ios::trunc);
         o.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     };
+    {
+        const auto index = dir / "strix-vision-test.index.json";
+        const auto shard = [&](const char* file, const char* key, std::uint16_t value) {
+            std::string header = std::string(R"({")") + key + R"(":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]}})";
+            while (header.size() % 8U) header += ' ';
+            std::string bytes;
+            put<std::uint64_t>(bytes, header.size());
+            bytes += header;
+            put(bytes, value);
+            put(bytes, value);
+            put_file(dir / file, bytes);
+        };
+        shard("strix-vision-a.safetensors", "vision.a", 0x3f80);
+        shard("strix-vision-b.safetensors", "vision.b", 0x4000);
+        put_file(index, R"({"metadata":{"total_size":8},"weight_map":{"vision.b":"strix-vision-b.safetensors","vision.a":"strix-vision-a.safetensors"}})");
+        constexpr std::string_view prefixes[]{"vision."};
+        std::vector<gguf::TensorInfo> table{{"vision.b", {2, 1}, 30}, {"vision.a", {2, 1}, 30}};
+        auto indexed = vision::GgufWeights::from_index(index, table, prefixes);
+        CHECK(indexed.bytes().size() == 8 && indexed.info().tensors.front().name == "vision.a");
+        CHECK(indexed.tensor("vision.a").at(1) == 1.0F && indexed.tensor("vision.b").at(0) == 2.0F);
+        vision::HostBudget cap;
+        cap.max_bytes = 7;
+        CHECK(throws([&] { (void)vision::GgufWeights::from_index(index, table, prefixes, cap); }, "budget"));
+        table[0].dimensions = {1, 2};
+        CHECK(throws([&] { (void)vision::GgufWeights::from_index(index, table, prefixes); }, "shape"));
+        std::filesystem::remove(index);
+        std::filesystem::remove(dir / "strix-vision-a.safetensors");
+        std::filesystem::remove(dir / "strix-vision-b.safetensors");
+    }
     put_file(good_path, good);
     put_file(junk_path, std::string(4096, '\x5a'));
     const gguf::Limits limits = ds::vision_reader_limits();

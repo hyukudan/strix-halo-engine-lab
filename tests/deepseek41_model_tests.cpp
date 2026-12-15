@@ -392,6 +392,12 @@ int main() try {
         expect(draft.manifest.tensors.size() == 2U + 25U + 4U && draft.block_size == 3, "small draft inventory");
     }
 
+    {
+        auto f = small_target();
+        f.set("general.source.revision", std::string(pinned_source_revision_1214));
+        expect(validate_target(f.info()).config.source_revision == pinned_source_revision_1214,
+               "target keeps the declared source revision for vision admission");
+    }
     // Inventory and metadata violations are rejected, naming the first one.
     expect_invalid([] { auto f = small_target(); f.erase_tensor("blk.1.attn_compressor_gate.weight"); (void)validate_target(f.info()); },
                    "missing tensor", "tensor count");
