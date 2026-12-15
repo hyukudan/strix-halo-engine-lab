@@ -183,10 +183,10 @@ int main() {
     // randomized invariants
     std::mt19937 rng(12345);
     for (int t = 0; t < 20000; ++t) {
-        const std::uint32_t n = rng() % 20;
+        const std::uint32_t n = static_cast<std::uint32_t>(rng() % 20U);
         const std::uint32_t budget = 1 + rng() % 16;
         std::vector<std::uint32_t> want(n);
-        for (auto& w : want) w = rng() % 10;
+        for (auto& w : want) w = static_cast<std::uint32_t>(rng() % 10U);
         check_invariants(want, budget);
     }
     // wide copy window rule: measured sm_120 costs (wide 62.5 ms) -> off; a decode-shaped wide form (26 ms) -> on at 16
