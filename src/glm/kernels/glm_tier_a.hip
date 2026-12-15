@@ -6,7 +6,7 @@
 #include "attn_core/recurrent_gated_rms.hpp"
 #include "glm_norm.hpp"
 #include "strix/hip_argmax_core.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "moe_core/route_wave_kernel.hpp"  // shared router + combine kernels
 #include "ops/glu/glu_device.hpp"
 #include "../../ops/norm/norm_device.hpp"

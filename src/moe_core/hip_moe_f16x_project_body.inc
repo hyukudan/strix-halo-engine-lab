@@ -307,7 +307,7 @@ if constexpr(BWords>=4U)
         }
         if (publish_max) {
             float m=fabsf(hv);
-            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
             if constexpr(LdsMax) {
                 if(live&&i==0U)hmax[HMax::index(cg,a)]=__float_as_uint(m);
             } else if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
@@ -317,7 +317,7 @@ if constexpr(BWords>=4U)
         // scale reads is the maximum of the stored values, i.e. of BF16(h) (rounding is monotonic, so it is BF16(max |h|)).
         if constexpr(Compact&&STRIX_F16X_PROJECT_COMPACT_MAX) {
             float m=fabsf(__uint_as_float(bf16_word(hv)<<16U));
-            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
             if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
         }
 #endif

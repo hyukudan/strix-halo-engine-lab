@@ -142,7 +142,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_pref
         const bool bad=!isfinite(g)||!isfinite(u)||!isfinite(hv);
         if(live)at(view.output,r)[slot*2U*outputs+out]=hv;
         float m=fabsf(hv);
-        for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+        for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
         if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
         if(live&&bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
     }

@@ -7,7 +7,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/decline.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
@@ -428,7 +428,7 @@ __global__ __launch_bounds__(strix::dense_rows_wave::kLanes * strix::dense_rows_
     for (std::uint32_t distance = drw::kLanes / 2U; distance > 0; distance >>= 1U) {
 #pragma unroll
         for (std::uint32_t local = 0; local < drw::kLocal; ++local) {
-            const float partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const float partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -526,7 +526,7 @@ __global__ __launch_bounds__(32) void virtual_q8_lm_head_kernel(
     for (std::uint32_t distance = 16; distance > 0; distance >>= 1U) {
 #pragma unroll
         for (std::uint32_t local = 0; local < 8; ++local) {
-            const float partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const float partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -593,7 +593,7 @@ void prefetch8_wave_q8_lm_head_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }

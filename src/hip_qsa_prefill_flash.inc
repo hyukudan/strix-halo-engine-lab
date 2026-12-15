@@ -84,12 +84,12 @@ __device__ __forceinline__ int lo_exponent(unsigned lo) { return lo == 0xfffffff
 __device__ __forceinline__ int hi_exponent(unsigned hi) { return hi == 0U ? -(1 << 20) : exponent_of(hi); }
 __device__ __forceinline__ unsigned wave_min_u(unsigned v) {
 #pragma unroll
-    for (unsigned d = 16U; d > 0U; d >>= 1U) v = min(v, static_cast<unsigned>(strix::qwen_dpp::xor32(static_cast<int>(v), d)));
+    for (unsigned d = 16U; d > 0U; d >>= 1U) v = min(v, static_cast<unsigned>(strix::hip_wave32_dpp::xor32(static_cast<int>(v), d)));
     return v;
 }
 __device__ __forceinline__ unsigned wave_max_u(unsigned v) {
 #pragma unroll
-    for (unsigned d = 16U; d > 0U; d >>= 1U) v = max(v, static_cast<unsigned>(strix::qwen_dpp::xor32(static_cast<int>(v), d)));
+    for (unsigned d = 16U; d > 0U; d >>= 1U) v = max(v, static_cast<unsigned>(strix::hip_wave32_dpp::xor32(static_cast<int>(v), d)));
     return v;
 }
 #if !defined(STRIX_QSA_SCORER_ONLY)
@@ -306,8 +306,8 @@ __global__ __launch_bounds__(W * 32U) void score_kernel(QsaRowsScoreViews<Rows> 
         if (b < blocks) views.block_scores[r][b] = score;
         if (maxima) {
             float m = b < blocks ? score : -INFINITY;
-            m = fmaxf(m, strix::qwen_dpp::xor32<1>(m));
-            m = fmaxf(m, strix::qwen_dpp::xor32<2>(m));
+            m = fmaxf(m, strix::hip_wave32_dpp::xor32<1>(m));
+            m = fmaxf(m, strix::hip_wave32_dpp::xor32<2>(m));
             if ((lane & 3U) == 0U && b < blocks) maxima[static_cast<std::uint64_t>(r) * maxima_stride + b / kGroup] = m;
         }
     }
