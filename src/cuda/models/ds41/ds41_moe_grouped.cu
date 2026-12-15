@@ -720,7 +720,8 @@ void enqueue_rot_lut_stage_input(const MoeShape& s, const float* x_f32, std::uin
 
 void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std::uint32_t bank_experts,
                            const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
-                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt) {
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt,
+                           bool compact) {
     if (!rows || !max_union || !bank_experts) return;
     if (!s.is_rot_lut() || !weights.gate || !weights.up || !weights.down || !ws.x_codes || !ws.pair_out || !raw)
         throw std::invalid_argument("ds41 cuda rot-lut range: invalid format, weights or workspace");
@@ -758,8 +759,16 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
             s.limit, stream));
     }
 
-    STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(
-        {pairs, s.inter, {ws.act, a_n}, {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}}, stream));
+    // A streamed range owns only its compact gate/up output. Across disjoint
+    // ranges each routed pair is rotated and quantized exactly once.
+    const ::strix::core::rot_lut325::StageA8Launch activation{
+        pairs, s.inter, {ws.act, a_n}, {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}};
+    if (compact) {
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_compact_a8(
+            activation, routes.counts, routes.begins, stream));
+    } else {
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(activation, stream));
+    }
 
     const ::strix::core::rot_lut325::PairList down_pairs{
         routes.counts, routes.experts, routes.begins, nullptr, max_union, pairs, true};
@@ -906,7 +915,8 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
         order_built = !r.perm;  // the order / low counts of mapped ids are not the combine's
         const std::uint32_t max_union = std::min(n, g.end - g.first);
         if (s.is_rot_lut()) {
-            enqueue_rot_lut_range(s, g.weights, g.end - g.base, w.routes, max_union, l.rows, w.rot_lut, l.raw, stream);
+            enqueue_rot_lut_range(s, g.weights, g.end - g.base, w.routes, max_union, l.rows, w.rot_lut, l.raw,
+                                  stream, false, r.range_count > 1 && l.rows > 1);
         } else {
             RoutedGateUpView gu;
             gu.shape = s;
