@@ -177,14 +177,14 @@ struct TierSite::Impl {
                 throw std::invalid_argument("invalid pack permutation or early routes");
             physical.resize(o.physical_ids.size());
             STRIX_CUDA_CHECK(cudaMemcpy(physical.get(), o.physical_ids.data(), physical.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
-            exported.resize(o.max_rows * K);
+            exported.resize(std::max(o.max_rows, o.prompt_rows) * K);
             logical_slots.resize(s.experts);
         }
         if (s.is_rot_lut()) {
-            const std::size_t ws_bytes = rot_lut_workspace_bytes(o.max_rows, s);
+            const std::size_t ws_bytes = rot_lut_workspace_bytes(std::max(o.max_rows, o.prompt_rows), s);
             if (!ws_bytes) throw std::invalid_argument("ds41 tier site: unsupported rot-lut shape");
             rot_lut_ws_buf.resize(ws_bytes);
-            rot_lut_ws = rot_lut_workspace_views(rot_lut_ws_buf.get(), o.max_rows, s);
+            rot_lut_ws = rot_lut_workspace_views(rot_lut_ws_buf.get(), std::max(o.max_rows, o.prompt_rows), s);
         }
         if (o.max_rows == 0 || o.max_rows > SS_DG_MAX_IDS / K || o.max_predict > kMaxPred / o.max_rows) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
         const std::uint32_t E = s.experts;
@@ -499,9 +499,12 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
-                       const float* x_f32) {
+                       const float* x_f32, bool prompt) {
     auto& m = *impl_;
-    if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
+    const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
+    if (prompt && (m.in_token || capacity > 256U || (m.groups.empty() && !m.physical.size())))
+        throw std::invalid_argument("invalid tiered pack prompt");
+    if (rows == 0 || rows > capacity || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     if (!m.groups.empty()) {
         const auto [group, index] = m.location[l];
         // A prediction belongs to the next model layer only if it is also
@@ -516,16 +519,16 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             };
         }
         m.groups[group]->enqueue(index, rows, workspace, x, ids, weights, shared, raw, y, shared_expert, next, st,
-                                 shared_join, hc_residual, hc_mixes, hc_out, hc_pre_carry, x_f32);
+                                 shared_join, hc_residual, hc_mixes, hc_out, hc_pre_carry, x_f32, prompt);
         return;
     }
     const auto& s = m.s;
     auto scratch_shape = s;
     // The pair workspace is separately owned by the site.
     if (m.physical.size()) scratch_shape.format = RoutedFormat::gguf_iq2_q2k;
-    if (workspace.size() < moe_layer_workspace_bytes(m.o.max_rows, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
-    const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), m.o.max_rows, scratch_shape);
-    const bool fork = !m.pairs && m.predict && l + 1U < m.L && route_other;
+    if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
+    const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
+    const bool fork = !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
     if (m.pairs) {
         if (shared_expert && !shared_join) shared_expert(st);
         MoeRoutesView routes;
@@ -554,7 +557,34 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             ::strix::cuda::core::gather_indices<<<1, 64, 0, st>>>(permutation, ids, m.exported.get(), rows * m.K, s.experts);
             STRIX_CUDA_CHECK(cudaGetLastError());
         }
-        ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids), static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
+        // Outside a token the demand ring's 64-ID ceiling does not apply.
+        // Hold the physical union once. Route and combine still use logical IDs.
+        struct PromptHold {
+            Impl& site;
+            cudaStream_t stream;
+            int layer = -1;
+            ~PromptHold() {
+                if (layer >= 0) {
+                    (void)cudaStreamSynchronize(stream);
+                    (void)ts_dg_keep(site.c, layer, nullptr, 0);
+                }
+            }
+        } hold{m, st};
+        if (prompt) {
+            std::vector<std::int32_t> demand(rows * m.K);
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(demand.data(), m.exported.get(), demand.size() * sizeof(std::int32_t),
+                                             cudaMemcpyDeviceToHost, st));
+            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+            std::sort(demand.begin(), demand.end());
+            demand.erase(std::unique(demand.begin(), demand.end()), demand.end());
+            if (demand.front() < 0 || static_cast<unsigned>(demand.back()) >= s.experts)
+                throw std::invalid_argument("invalid prompt expert");
+            ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
+            hold.layer = g;
+        } else {
+            ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
+                                          static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
+        }
         // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
         if (shared_expert && !shared_join) shared_expert(st);
         ExpertWeights w;
@@ -610,7 +640,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 routed, [](cudaError_t status) { STRIX_CUDA_CHECK(status); });
         }
 #endif
-        ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
+        if (!prompt) ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
         if (permutation) {
             ::strix::cuda::core::gather_indices<<<1, 256, 0, st>>>(rv.slot_of, permutation, m.logical_slots.get(), s.experts, s.experts);
             STRIX_CUDA_CHECK(cudaGetLastError());
@@ -628,6 +658,11 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             enqueue_resident_routes(rv, st);
         }
         routed(st);
+        if (prompt) {
+            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+            ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release routed prompt");
+            hold.layer = -1;
+        }
     }
     MoeCombineView c;
     c.raw = raw;

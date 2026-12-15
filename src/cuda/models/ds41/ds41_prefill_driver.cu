@@ -1491,8 +1491,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     require(o.decode_rows >= 1U && o.decode_rows <= 8U && o.decode_bucket > 0U, "decode rows 1..8, decode bucket > 0");
     require(!o.share_step_storage || (o.decode_only && !o.expert_tp && !o.pass_rows),
             "shared step storage needs serialized decode-only steps");
-    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= 128U && !o.expert_tp &&
-            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows");
+    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_overlay ? 256U : 128U) && !o.expert_tp &&
+            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs <=256)");
     require(o.window_rows >= 1U && o.window_rows <= at::kMaxCallRows, "window rows 1..64");
     require(o.chunk_rows > 0U && o.chunk_rows % o.window_rows == 0U && o.moe_chunk_rows > 0U && o.max_positions > 0U,
             "positive chunk rows, a multiple of window rows");
@@ -1505,7 +1505,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     m.engram_reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.engram_threads, o.weight_read);
     if (o.routed_overlay) {
         require(o.routed_overlay->on() && o.decode_only && !use_streamer && !o.expert_tp && !o.slots &&
-                    !o.prompt_rows && !o.first_layer && o.end_layer == c.num_hidden_layers &&
+                    !o.first_layer && o.end_layer == c.num_hidden_layers &&
                     o.tiers.size() == o.end_layer &&
                     std::all_of(o.tiers.begin(), o.tiers.end(), [](ExpertTier t) { return t == ExpertTier::file; }),
                 "routed overlay requires a full external expert site");
@@ -1635,7 +1635,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));
     m.moe_ws.resize(decode_alloc.bytes("moe_ws"));
-    if (o.prompt_rows) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
+    if (o.prompt_rows && !o.routed_overlay) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
     if (!o.trellis_shexp.empty()) {
 #ifdef STRIX_DS41_CUDA_TRELLIS
         const std::uint32_t I = c.moe_intermediate_size, HS = c.hidden_size;
@@ -4023,7 +4023,9 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     require(!sweep || (m.sweep && !io.moe_site && !io.sections_cut &&
             (io.prompt_layer_acquire || io.prompt_experts.size() == std::size_t{o.end_layer} * c.n_routed_experts)),
             "invalid prompt sweep binding");
-    require(R >= 1U && R <= (sweep ? o.prompt_rows : o.decode_rows), "step exceeds phase row capacity");
+    require(!io.routed_prompt || (o.routed_overlay && io.moe_site && !io.moe_site_graphs && !io.sections_cut),
+            "invalid routed prompt binding");
+    require(R >= 1U && R <= (sweep || io.routed_prompt ? o.prompt_rows : o.decode_rows), "step exceeds phase row capacity");
     require(P + R <= o.max_positions, "step positions below max_positions");
     for (const auto t : tokens) require(t < c.vocab_size, "token outside the vocabulary");
     release_idle_preload();  // defer_idle_preload: end the run state the last run() left held (as the next run would)

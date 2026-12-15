@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-winpf") winpf_off = true;
         else if (a == "--prompt-rows") {
             const auto pr = u32();
-            if (pr > 128U) usage("--prompt-rows must be in 0..128");
+            if (pr > 256U) usage("--prompt-rows must be in 0..256");
             prompt_rows_override = pr;
         }
         else if (a == "--evict") {
@@ -1050,11 +1050,11 @@ int main(int argc, char** argv) {
     if (pairs) hits_first = false;  // pack slot translation follows the demand fence
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
-    const bool wide_prefill = !pairs && prof.on("prompt_layer_major");
-    if (pairs && prompt_rows_override && *prompt_rows_override > 0U) usage("the routed pair pack excludes the wide prompt tile");
-    if ((wide_prefill || (prompt_rows_override && *prompt_rows_override > 0U)) && layers_arg != 40U)
-        usage("wide prefill needs the full target");
-    o.prompt_rows = prompt_rows_override ? *prompt_rows_override : (wide_prefill ? 128U : 0U);
+    o.prompt_rows = prompt_rows_override.value_or(!stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
+    const bool wide_prefill = o.prompt_rows != 0U;
+    if (stream_pairs && wide_prefill) usage("streamed pairs exclude wide prompts");
+    if (!pairs && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack");
+    if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
         const auto onoff = [](bool b) { return std::string(b ? "on" : "off"); };
@@ -1655,7 +1655,7 @@ int main(int argc, char** argv) {
                 const auto cap = rtx::budget_bytes(caps.vram_total_gib);
                 room = std::min<std::uint64_t>(room, cap > fixed ? cap - fixed : 0U);
             }
-            if (pack_plan->mean_bytes * L * E + rot_lut_workspace_bytes(max_rows, shape) <= room) {
+            if (!o.prompt_rows && pack_plan->mean_bytes * L * E + rot_lut_workspace_bytes(max_rows, shape) <= room) {
                 pack_plan.reset();
                 shape.format = RoutedFormat::gguf_iq2_q2k;
             }
@@ -1674,8 +1674,10 @@ int main(int argc, char** argv) {
         const std::uint64_t graph_reserve = 256ULL << 20U;
         const std::uint64_t bank_reserve = direct_pairs ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * (pack_plan ? pack_plan->bank_bytes : unit_bytes);
         // Predictor runs concurrently. Route scratch already landed in the step owner.
+        const auto pair_rows = std::max(max_rows, o.prompt_rows);
         const std::uint64_t site_reserve = direct_pairs ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
-            (pack_plan ? 4ULL * (L * E + arenas * (max_rows * shape.top_k + E)) + arenas * rot_lut_workspace_bytes(max_rows, shape) : 0ULL);
+            (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
+                         arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto && !direct_pairs) {
             std::size_t free_b = 0, total_b = 0;
@@ -1829,6 +1831,7 @@ int main(int argc, char** argv) {
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(to.seed.size()) + "}");
             }
             to.split = E / 2U;
+            to.prompt_rows = pack_plan ? o.prompt_rows : 0U;
             to.max_rows = max_rows;  // verify windows: banks and dg_max_ids of R rows (R x top_k <= 64)
             to.max_predict = std::max(predict, 8U);
             to.moe_v1b3 = moe_v1b3;
@@ -2127,10 +2130,11 @@ int main(int argc, char** argv) {
             io.stream_out = stream_out.data();
             io.logits = false;
         }
-        io.moe_site = [&](const CudaMoeSite& s) {
+        const auto route_site = [&](const CudaMoeSite& s, bool prompt) {
             tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
-                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32);
+                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt);
         };
+        io.moe_site = [&](const CudaMoeSite& s) { route_site(s, false); };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
         const auto set_predict = [&](std::uint32_t k) {
             tier->set_predict(k);
@@ -2365,7 +2369,18 @@ int main(int argc, char** argv) {
         const auto append_committed = [&](std::uint32_t kept, bool more_prompt = false) {
             // Only the next target step can rewrite this allocation. The last
             // append drains KV and reports errors before handing off to decode.
-            if (!hidden_map.p && more_prompt) {
+            // The drafter consumes at most one 128-row ring per append. Its
+            // input is row-major [row, three layers, hidden] on both devices.
+            if (kept > 128U) {
+                DeviceScope ds(ddev);
+                for (unsigned at = 0; at < kept; at += 128U) {
+                    const auto* part = hidden_cap + std::size_t{at} * 3U * shape.hidden;
+                    const auto n = std::min(128U, kept - at);
+                    if (!hidden_map.p && (more_prompt || at + n < kept))
+                        drafter->enqueue_hidden_device(part, n, p.step_stream());
+                    else drafter->append_hidden_device(part, n, hidden_map.p ? nullptr : p.step_stream());
+                }
+            } else if (!hidden_map.p && more_prompt) {
                 drafter->enqueue_hidden_device(hidden_dev.get(), kept, p.step_stream());
             } else if (!hidden_map.p) {
                 drafter->append_hidden_device(hidden_dev.get(), kept, p.step_stream());
@@ -2403,11 +2418,15 @@ int main(int argc, char** argv) {
                     throw rs::RequestReject(e.what());
                 }
             }
+            const auto prompt_start = std::chrono::steady_clock::now();
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
-                const bool wide = static_cast<bool>(acquire_layer);
+                const bool packed = pack_plan && o.prompt_rows && count > max_rows;
+                const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
-                prompt.moe_site = {};
+                prompt.routed_prompt = packed;
+                if (packed) prompt.moe_site = [&](const CudaMoeSite& s) { route_site(s, true); };
+                else prompt.moe_site = {};
                 prompt.moe_site_graphs = false;
                 prompt.prompt_experts = {};
                 prompt.prompt_layer_acquire = acquire_layer;
@@ -2441,8 +2460,14 @@ int main(int argc, char** argv) {
                 }
             };
             // The diagnostic census requires a TierSite transaction per window.
-            if (o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
+            if (!pack_plan && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
+            if (count && timing) {
+                const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_start).count();
+                emit("{\"event\":\"prompt_timing\",\"rows\":" + std::to_string(count) +
+                     ",\"windows\":" + std::to_string(windows) + ",\"seconds\":" + std::to_string(elapsed) +
+                     ",\"tok_s\":" + std::to_string(count / elapsed) + "}");
+            }
             if (count) prefetch_row0(next);
             return next;
         };

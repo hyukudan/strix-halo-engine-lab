@@ -182,7 +182,7 @@ struct CudaPrefillOptions {
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
     // Separate admission from verify. Both use the same physical step buffers and attention state.
     bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
-    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128
+    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 256)
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph
@@ -364,6 +364,7 @@ struct CudaStepIo {
     using PromptLayerAcquire = std::function<void(std::uint32_t, std::span<const std::uint32_t>,
                                                   std::span<ExpertWeights>, cudaStream_t)>;
     PromptLayerAcquire prompt_layer_acquire;
+    bool routed_prompt = false;
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
     // on site.stream with the one-device combine's bits. Steps with a hook run eagerly (unless moe_site_graphs) and never read
