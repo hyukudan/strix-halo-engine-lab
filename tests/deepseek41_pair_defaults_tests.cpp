@@ -1503,7 +1503,15 @@ static void test_rot_lut_routes() {
     plan = original;
     plan.first = built.first = 1;
     check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");
-    plan.first = built.first = 0;
+    built.base = built.first;
+    for (const unsigned n : {16U, 24U, 32U, 63U}) {
+        built.rows = n;
+        plan.assignments = n * built.top_k;
+        check(bind_rot_lut_routes(plan, built), "untiled verify can borrow rank-local expert IDs");
+    }
+    plan = original;
+    built.rows = 2;
+    built.base = built.first = 0;
     built.slots = nullptr;
     check(!bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.slots == scratch, "incomplete CSR leaves fallback intact");
 }

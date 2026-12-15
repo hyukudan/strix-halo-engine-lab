@@ -880,13 +880,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool router_routes = ds41::r1fuse_routes();  // STRIX_DS41_R1FUSE_ROUTES: default on, =0 off
     bool q_a8 = false, routes_ready = false;
     std::uint32_t* layer_counts = m.built.counts.p;  // this layer's pair of the per-step counts
-    const auto route_view = [&] {
+    const auto route_view = [&](std::uint32_t layer) {
         ds41::BuildRoutesView bv;
         bv.ids = m.ids.p;
         bv.rows = R;
         bv.top_k = K;
         bv.split = m.expert_tp ? c.n_routed_experts : m.plan.expert_split;  // expert TP: every slot in the rank's fold
         bv.first = m.expert_first;
+        // Only a local rot-lut bank consumes rebased IDs. Other layers use global IDs.
+        if (m.reuse_rot_lut_routes && m.routed_rot_lut.replaces(layer)) bv.base = bv.first;
         bv.end = m.expert_end;
         bv.experts = m.built.experts.p;
         bv.begins = m.built.begins.p;
@@ -1777,7 +1779,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             v.ids = m.ids.p;
             v.weights = m.route_w.p;
             v.tickets = m.router_tickets.p;  // STRIX_DS41_ROUTER_FAST=1: the selection in the scores launch
-            routes_ready = router_routes && ds41::enqueue_router_routes(v, route_view(), st);
+            routes_ready = router_routes && ds41::enqueue_router_routes(v, route_view(layer), st);
             if (!routes_ready) ds41::enqueue_router(v, st);
             break;
         }
@@ -1828,7 +1830,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         case Op::routed_experts: {
             // routes of this rank's experts [expert_first, expert_end) from the router's ids: the union of every row's
             // selection, each expert once, its rows in row order
-            const auto bv = route_view();
+            const auto bv = route_view(layer);
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
             if (m.routed_rot_lut.replaces(layer)) {
                 m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st,
