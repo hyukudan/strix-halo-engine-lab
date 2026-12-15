@@ -233,6 +233,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_RANK_BUDGET_MIB", PrefillLeverClass::reload},  // rank residency budget of the load-time admission
     {"STRIX_DS41_RN_SHAPE", PrefillLeverClass::cached},
     {"STRIX_DS41_RN_WIDE", PrefillLeverClass::cached},
+    {"STRIX_DS41_ROT_LUT_DENSE6", PrefillLeverClass::reload},
     {"STRIX_DS41_ROT_LUT_REUSE_ROUTES", PrefillLeverClass::reload},
     {"STRIX_DS41_ROUTER_BF16", PrefillLeverClass::reload},
     {"STRIX_DS41_ROUTER_FAST", PrefillLeverClass::cached},
