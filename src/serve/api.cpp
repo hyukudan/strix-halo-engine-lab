@@ -1,4 +1,5 @@
 #include "strix/serve/api.hpp"
+#include "strix/serve/dashboard_html.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
 #include "strix/levers.hpp"
@@ -3216,6 +3217,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         return out.dump();
     };
     try {
+        if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
+            response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
+            return;
+        }
         if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
@@ -3269,7 +3274,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             return;
         }
         if (request.method == "GET" && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }
-        if (request.method == "GET" && request.path == "/api/status") {
+        if (request.method == "GET" && (request.path == "/api/status" || request.path == "/status")) {
             const bool detail = detail_requested(request.query, bool(impl.config.status_data));
             if (detail) impl.arm();
             // Host power telemetry (the process view below and the receipt of each recent request) is not part of the

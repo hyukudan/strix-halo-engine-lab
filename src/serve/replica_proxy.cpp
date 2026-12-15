@@ -1,5 +1,6 @@
 #include "strix/serve/replica_proxy.hpp"
 
+#include "strix/serve/dashboard_html.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/http_client.hpp"
 
@@ -502,7 +503,11 @@ Json ReplicaProxy::status() const {
 }
 
 void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& response) {
-    if (request.method == "GET" && request.path == "/router/status") {
+    if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
+        response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
+        return;
+    }
+    if (request.method == "GET" && (request.path == "/router/status" || request.path == "/status")) {
         response.send(200, "application/json", status().dump());
         return;
     }
