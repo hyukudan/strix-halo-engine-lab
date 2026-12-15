@@ -317,10 +317,9 @@ struct RoutedLayerBytes {
     std::uint64_t bytes = 0U;
     bytes += std::uint64_t{max_rows} * hidden * sizeof(std::int8_t);                               // x_codes
     bytes += std::uint64_t{max_rows} * (hidden / core::rot_lut_pair::kGroup) * sizeof(float);      // x_steps
-    bytes += pairs * inter * sizeof(float);                                                        // act
+    if (inter > hidden) bytes += pairs * inter * sizeof(float);  // otherwise gate/up borrows raw slots
     bytes += pairs * inter * sizeof(std::int8_t);                                                  // a_codes
     bytes += pairs * (inter / core::rot_lut_pair::kGroup) * sizeof(float);                         // a_steps
-    bytes += pairs * hidden * sizeof(float);                                                       // pair_out
     bytes += (1U + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
     return bytes;
 }
