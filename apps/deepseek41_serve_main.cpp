@@ -5041,6 +5041,17 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         std::fprintf(stderr, "rank %u: cohort DSpark calls %llu total_ms %.2f pair_exchanges %llu pair_ms %.2f\n", rank,
                      static_cast<unsigned long long>(ops.draft_calls.load()), 1e3 * ops.draft_seconds.load(),
                      static_cast<unsigned long long>(ops.draft_exchanges.load()), 1e3 * ops.draft_exchange_seconds.load());
+        if (ops.drafter) {
+            const auto sl = ops.drafter->device.shortlist_stats();
+            const auto bs = ops.drafter->device.batch_stats();
+            std::fprintf(stderr, "rank %u: cohort DSpark shortlist on=%u reason=%s domain=%u drafts=%llu full=%llu; "
+                         "batch one_pass=%llu serial=%llu passes=%llu reason=%s\n", rank, sl.on ? 1U : 0U, sl.reason,
+                         sl.domain, static_cast<unsigned long long>(sl.shortlist_drafts),
+                         static_cast<unsigned long long>(sl.full_drafts),
+                         static_cast<unsigned long long>(bs.batched_calls),
+                         static_cast<unsigned long long>(bs.serial_calls),
+                         static_cast<unsigned long long>(bs.passes), bs.reason);
+        }
     };
     dsv::CohortDecoderConfig cc;
     cc.slots = a.slots;

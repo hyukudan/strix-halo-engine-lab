@@ -900,14 +900,18 @@ struct DeviceDrafter::Impl {
         v.out = out + static_cast<std::size_t>(r0) * outputs;
         enqueue_product(WeightFormat::q8_0, v, stream);
     }
-    // y[rows][outputs] = Q8_0 linear of x (A8 per row), launched in row chunks whose staged rows fit in LDS.
-    void q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
-        enqueue_quantize_a8(xin, w.width, rows, codes.data, deltas.data, sums.data, stream);
+    // y[rows][outputs] = Q8_0 linear from already-quantized A8 activations in codes/deltas.
+    void q8_linear_staged(const DeviceQ8& w, std::uint32_t rows, float* out) {
         const auto chunk = row_chunk(w.width);
         if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U))
             return q8_rows<8>(w.bytes.data, w, w.outputs, codes.data, deltas.data, rows, out);
         for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk)
             q8_product(w.bytes.data, w, w.outputs, codes.data, deltas.data, r0, std::min(chunk, rows - r0), out);
+    }
+    // y[rows][outputs] = Q8_0 linear of x (A8 per row), launched in row chunks whose staged rows fit in LDS.
+    void q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
+        enqueue_quantize_a8(xin, w.width, rows, codes.data, deltas.data, sums.data, stream);
+        q8_linear_staged(w, rows, out);
     }
     // STRIX_DS41_DSPARK_WIDE_ROWS: 0 = LDS-staged product in row chunks, 1 (default) = the wide-row
     // kernel when the staged rows do not fit in LDS, 2 = the wide-row kernel for every multi-row linear.
@@ -949,9 +953,8 @@ struct DeviceDrafter::Impl {
         fill_rope(first, rows, rope_host);
         rope_table.upload(rope_host.data(), rope_host.size(), stream);
     }
-    // kv entries of `rows` rows of xin (stage input) at positions first..: into the ring or `linear`.
-    void kv_entries(const DeviceStage& s, const float* xin, std::uint32_t rows, std::uint64_t first, std::uint8_t* linear) {
-        q8_linear(s.kv, xin, rows, kv.data);
+    // kv entries of `rows` rows whose kv projection is already in kv.data: into the ring or `linear`.
+    void kv_entries_from_kv(const DeviceStage& s, std::uint32_t rows, std::uint64_t first, std::uint8_t* linear) {
         enqueue_rms_norm(kv.data, rows, head_dim, s.kv_norm.data, kv_normed.data, stream);
         enqueue_rope(kv_normed.data, rows, head_dim, head_dim, rope_table.data, false, stream);
         if (linear) enqueue_fp8_entries(kv_normed.data, rows, linear, 0U, 0U, stream);
@@ -959,7 +962,12 @@ struct DeviceDrafter::Impl {
     }
     void append_device(const float* mx, std::uint32_t rows) {
         upload_rope(next, rows);
-        for (auto& s : stage) kv_entries(s, mx, rows, next, nullptr);
+        // Reuse the A8 staging of mx across every stage's kv projection (EXACT: kv_entries_from_kv does not touch codes/deltas).
+        enqueue_quantize_a8(mx, hidden, rows, codes.data, deltas.data, sums.data, stream);
+        for (auto& s : stage) {
+            q8_linear_staged(s.kv, rows, kv.data);
+            kv_entries_from_kv(s, rows, next, nullptr);
+        }
         next += rows;
     }
     void moe(DeviceStage& s, const float* xin, float* out) {
@@ -1375,11 +1383,9 @@ struct DeviceDrafter::Impl {
         swap_context(parked[sequence]);
         active = sequence;
     }
-    // y[rows][outputs] = Q8_0 linear of the rows of a pass (whole blocks): the kernel q8_linear launches for one
-    // block, over parts of the pass's rows.
-    void batch_q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
+    // y[rows][outputs] = Q8_0 linear of the rows of a pass from already-quantized A8 activations in b.codes/b.deltas.
+    void batch_q8_linear_staged(const DeviceQ8& w, std::uint32_t rows, float* out) {
         auto& b = *bs;
-        enqueue_quantize_a8(xin, w.width, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
         if (bcfg.wide_rows == 32U) return q8_rows<32>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
         if (bcfg.wide_rows == 16U) return q8_rows<16>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
         const auto chunk = row_chunk(w.width);
@@ -1392,6 +1398,13 @@ struct DeviceDrafter::Impl {
         for (std::uint32_t lane0 = 0; lane0 < rows; lane0 += block_size)  // the single draft's row chunks, lane by lane
             for (std::uint32_t r0 = 0; r0 < block_size; r0 += chunk)
                 q8_product(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, lane0 + r0, std::min(chunk, block_size - r0), out);
+    }
+    // y[rows][outputs] = Q8_0 linear of the rows of a pass (whole blocks): the kernel q8_linear launches for one
+    // block, over parts of the pass's rows.
+    void batch_q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
+        auto& b = *bs;
+        enqueue_quantize_a8(xin, w.width, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
+        batch_q8_linear_staged(w, rows, out);
     }
     void batch_output_projection(DeviceStage& s, std::uint32_t lanes, float* out) {
         auto& b = *bs;
@@ -1479,22 +1492,25 @@ struct DeviceDrafter::Impl {
         const auto lanes = static_cast<std::uint32_t>(pass.lanes.size());
         const std::uint32_t rows = pass.rows, first_request = pass.lanes.front().request;
         const float* rope = lane_rope + std::size_t{first_request} * block_size * rope_dim;
-        for (const auto& lane : pass.lanes)
-            enqueue_embed_block(token_embd.data, lane_tokens + std::size_t{lane.request} * token_words, block_size,
-                                b.streams.data + std::size_t{lane.row0} * stream_width, stream);
         const float* pre = b.identity.data;
         for (std::uint32_t si = 0; si < stages; ++si) {
             auto& s = stage[si];
             submit(Part::query, rows, lanes, si, first_request, 0U, [&] {
+                if (si == 0U)
+                    for (std::uint32_t li = 0U; li < lanes; ++li)
+                        enqueue_embed_block(token_embd.data, lane_tokens + std::size_t{first_request + li} * token_words, block_size,
+                                            b.streams.data + std::size_t{li} * block_size * stream_width, stream);
                 enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
                                  b.attn_mix.data, stream);
                 enqueue_hc_pre(b.streams.data, rows, pre, mix_count, b.x.data, stream);
                 enqueue_rms_norm(b.x.data, rows, hidden, s.attn_norm.data, b.xn.data, stream);
-                batch_q8_linear(s.q_a, b.xn.data, rows, b.qa.data);
+                // Reuse the A8 staging of b.xn for both q_a and kv (EXACT: identical operands and products).
+                enqueue_quantize_a8(b.xn.data, hidden, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
+                batch_q8_linear_staged(s.q_a, rows, b.qa.data);
+                batch_q8_linear_staged(s.kv, rows, b.kv.data);
                 enqueue_rms_norm(b.qa.data, rows, q_rank, s.q_norm.data, b.qan.data, stream);
                 batch_q8_linear(s.q_b, b.qan.data, rows, b.q.data);
                 enqueue_rope(b.q.data, rows, q_width, head_dim, rope, false, stream);
-                batch_q8_linear(s.kv, b.xn.data, rows, b.kv.data);
                 enqueue_rms_norm(b.kv.data, rows, head_dim, s.kv_norm.data, b.kv_normed.data, stream);
                 enqueue_rope(b.kv_normed.data, rows, head_dim, head_dim, rope, false, stream);
                 enqueue_fp8_entries(b.kv_normed.data, rows, b.block_entries.data, 0U, 0U, stream);
@@ -2084,11 +2100,14 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
                              m.stream);
             enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);
             enqueue_rms_norm(m.x.data, rows, hidden, s.attn_norm.data, m.xn.data, m.stream);
-            m.q8_linear(s.q_a, m.xn.data, rows, m.qa.data);
+            // Reuse the A8 staging of m.xn for both q_a and kv (EXACT: identical operands and products).
+            enqueue_quantize_a8(m.xn.data, hidden, rows, m.codes.data, m.deltas.data, m.sums.data, m.stream);
+            m.q8_linear_staged(s.q_a, rows, m.qa.data);
+            m.q8_linear_staged(s.kv, rows, m.kv.data);
             enqueue_rms_norm(m.qa.data, rows, q_rank, s.q_norm.data, m.qan.data, m.stream);
             m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
             enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
-            m.kv_entries(s, m.xn.data, rows, first, entries);
+            m.kv_entries_from_kv(s, rows, first, entries);
         });
         enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, entries, s.sinks.data,
                                 m.key_scratch.data, m.o.data, m.stream);

@@ -708,6 +708,14 @@ void test_draft_graphs(const Files& f) {
         std::array<DeviceDrafter::DraftRequest, 3> requests{{{0U, 1000U, 5U}, {1U, 2000U, 3U}, {2U, 3000U, 4U}}};
         for (unsigned pass = 0; pass < 2; ++pass) {
             for (auto& result : d.draft_batch(requests)) out.push_back(std::move(result));
+            // Exercise GROUP_PREP (begin_group + add_vocabulary + settle_group) alongside BATCH_1PASS + GRAPHS.
+            d.begin_group(nullptr);
+            for (const auto& req : requests) {
+                d.select(req.sequence);
+                const std::uint32_t rare = 50000U + pass * 17U + req.sequence;
+                (void)d.add_vocabulary(std::span<const std::uint32_t>(&rare, 1U));
+            }
+            d.settle_group();
             std::swap(requests.front(), requests.back());
             ++requests[1].token;
         }
