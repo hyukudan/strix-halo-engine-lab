@@ -1713,7 +1713,33 @@ void test_planned_device_bytes(const std::string& dir, const wei::Digest256& che
           "planned device bytes: DS41 6-bit whole head resident_bytes == 507,296,768 B");
 }
 
+void test_batch_linear6() {
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    using enum hy::Role;
+    static_assert(!ds::batch_family(true, hy::Tier::exact).launches(dense, dense));
+    static_assert(!ds::batch_family(false, hy::Tier::fast).launches(shared_expert, shared_expert));
+    static_assert(ds::batch_family(true, hy::Tier::fast).launches(shared_expert, shared_expert));
+    std::vector<hy::AdmittedSite> sites{
+        {"blk.1.attn_q_a.weight", dense, dense, 6, 1280, 5120, true},
+        {"blk.1.attn_kv.weight", dense, dense, 6, 512, 5120, true},
+        {"blk.1.attn_output_b.weight", dense, dense, 6, 5120, 5120, true},
+        {"blk.1.ffn_gate_shexp.weight", shared_expert, shared_expert, 6, 2304, 5120, true},
+        {"blk.1.ffn_up_shexp.weight", shared_expert, shared_expert, 6, 2304, 5120, true},
+        {"blk.1.ffn_down_shexp.weight", shared_expert, shared_expert, 6, 5120, 2304, true}};
+    const auto select = [&](bool split) { return ds::batch_sites(sites, 1, 2, 5120, 2304, 1280, 512, split); };
+    check(select(false).size() == 5 && !select(false).contains(sites[2].tensor), "replicated sites only");
+    check(select(true).size() == 2, "split shared stays incumbent");
+    sites[0].bits = 4;
+    sites.back().columns = 1152;
+    check(select(false).empty(), "wrong width and partial down decline whole groups");
+    sites[0].bits = 6;
+    sites[1].bound = false;
+    sites.pop_back();
+    check(select(false).empty(), "unselected kv and missing down");
+}
+
 int main() {
+    test_batch_linear6();
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);

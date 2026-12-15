@@ -83,10 +83,11 @@ std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
-           impl_->routed_rot_lut.identity_suffix();
+           impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity;
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
-    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->routed_rot_lut.device_bytes();
+    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->hybrid_scratch.n * sizeof(float) +
+           impl_->routed_rot_lut.device_bytes();
 }
 
 std::string BatchForward::overlay_description() const {
@@ -743,7 +744,23 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool tp = m.distributed() && m.options.tp_attention;
     const std::uint32_t heads_local = tp ? c.num_attention_heads / 2U : c.num_attention_heads;
     const std::size_t D = attn::kHeadDim;
+    const auto linear6 = [&](const std::string& name, const float* input, float* output) {
+        const auto* site = m.hybrid.matrix(name);
+        if (!site || !m.hybrid.launch(site->device.view(), site->role, weight::hybrid_rot_lut::Pass::decode,
+                                     input, R, output, st))
+            throw std::logic_error("deepseek41: missing admitted rot-lut6 projection " + name);
+    };
     const auto enqueue_shared = [&](const auto& s) {
+        if (m.hybrid_scratch.p && m.hybrid.matrix(s.weights[0])) {
+            float* gate = m.hybrid_scratch.p;
+            float* up = gate + std::size_t{R} * I;
+            float* act = up + std::size_t{R} * I;
+            linear6(s.weights[0], m.x.p, gate);
+            linear6(s.weights[1], m.x.p, up);
+            ds41::enqueue_swiglu_f32(gate, up, R, I, static_cast<float>(c.swiglu_limit), act, st);
+            linear6(s.weights[2], act, m.shared.p);
+            return;
+        }
         if (const auto* gate = m.trellis_site(s.weights[0])) {  // trellis (ds41-trellis-k5-v1:shexp): F32 x, no A8
             if (const auto it = m.trellis_shared_halves.find(s.layer); it != m.trellis_shared_halves.end()) {
                 if (ds41::trellis_shared_grouped_enabled() && I == 2304U) {
@@ -991,6 +1008,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // N8 with both read ahead in the o_b window: +3.3 % (p6). STRIX_DS41_PREFETCH_PAST_EXPERTS=1: the old scope.
                 if (w.ends_with("_exps.weight") && !past_experts) { left = 0; break; }
                 if (w.ends_with("_exps.weight") || w.find("engram_embd") != std::string::npos || w == "token_embd.weight") continue;
+                if (!m.hybrid_linear_identity.empty() && m.hybrid.matrix(w)) continue;
                 if (m.shared_mode == 1 && !past_experts && w.find("_shexp.") != std::string::npos) continue;
                 // trellis sites (their own pack, this process's prepared slices): the library allocation of each, when the
                 // linked strix-trellis exposes it (strix_weights_device_span)
@@ -1213,6 +1231,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 break;
             }
             if (s.op == Op::q_a || s.op == Op::kv) {
+                if (!m.hybrid_linear_identity.empty() && m.hybrid.matrix(s.weights[0])) {
+                    linear6(s.weights[0], m.x.p, s.op == Op::q_a ? m.qr.p : m.kv.p);
+                    break;
+                }
                 if (const auto* site = m.trellis_site(s.weights[0])) {
                     const auto* kv_site = m.trellis_site(p + "attn_kv.weight");
                     if (s.op == Op::q_a && kv_site && ds41::trellis_qakv_pair_enabled()) {

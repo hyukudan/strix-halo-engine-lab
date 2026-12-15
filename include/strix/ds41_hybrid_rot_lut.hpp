@@ -3,19 +3,10 @@
 // and the roles this family's forwards (the rank command line's device forward and the server's batch forward) have a
 // launch site for.
 //
-// Launch site today: the vocabulary head (output.weight), each rank's vocabulary slice as a row window, placed by
-// strix/ds41_head_rows.hpp in both forwards. The dense and shared-expert roles are admitted by the contract and stay
-// on their incumbent storage until their sites bind the shared launch (the pair cuts o_b by input columns, which a
-// row window does not express). The DSpark drafter is a checkpoint of its own: a pack bound to the target's
-// checkpoint carries no matrix of it.
-//
-// Routed replacement (kRoutedFamily below): the family's statement of a routed expert window on pair banks
-// (rot-lut325 or rot-lut275, STRIX_HYBRID_ROT_LUT_ROUTED), with its names, rank geometry, layer plan, identities and
-// host reference. kFamily, the family both forwards open, declares no routed site: neither forward has bound the
-// routed launch (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp: stage_a8, swiglu_clamped_a8,
-// project_a8) in place of its routed step yet, so a pack that codes a routed bank is refused by the serving paths as
-// before and every default path keeps its bits. A forward that binds the launch opens kRoutedFamily instead and skips
-// the incumbent bank of a replaced layer at plan time.
+// The vocabulary head uses rank-local row windows. BatchForward can also
+// bind complete replicated projections through the shared integer launcher.
+// Column-split o_b and the separately checkpointed drafter stay incumbent.
+// Routed pair banks use the independent per-layer replacement plan below.
 #include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
@@ -27,6 +18,7 @@
 #include <charconv>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -149,6 +141,52 @@ namespace detail {
 // The family of a forward that has bound the routed launch on all three pair widths (325, 275, 225).
 inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
                                           hy::mask(hy::Role::head), 0, true, true, true};
+
+[[nodiscard]] constexpr hy::Family batch_family(bool enable, hy::Tier tier) {
+    auto family = kRoutedFamily;
+    if (enable && (tier == hy::Tier::fast || tier == hy::Tier::turbo))
+        family.bound = hy::mask(hy::Role::dense) | hy::mask(hy::Role::shared_expert);
+    return family;
+}
+
+// Only full-input, replicated GGUF projections. Match the fused q_a/kv
+// lifetime and require a complete shared expert before replacing any part.
+[[nodiscard]] inline std::set<std::string, std::less<>> batch_sites(
+    std::span<const hy::AdmittedSite> sites, unsigned first, unsigned end, unsigned hidden,
+    unsigned inter, unsigned q_rank, unsigned head_dim, bool split) {
+    std::set<std::string, std::less<>> selected;
+    for (const auto& site : sites) {
+        const bool shared = site.role == hy::Role::shared_expert;
+        if (!site.bound || site.bits != 6U || (shared ? split : site.role != hy::Role::dense)) continue;
+        for (unsigned l = first; l < end; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (!site.tensor.starts_with(prefix)) continue;
+            const auto name = std::string_view(site.tensor).substr(prefix.size());
+            const bool down = shared && name == "ffn_down_shexp.weight";
+            unsigned rows = 0U;
+            if (down) rows = hidden;
+            else if (shared && (name == "ffn_gate_shexp.weight" || name == "ffn_up_shexp.weight")) rows = inter;
+            else if (!shared && name == "attn_q_a.weight") rows = q_rank;
+            else if (!shared && name == "attn_kv.weight") rows = head_dim;
+            if (rows && site.rows == rows && site.columns == (down ? inter : hidden)) selected.insert(site.tensor);
+            break;
+        }
+    }
+    for (unsigned l = first; l < end; ++l) {
+        const auto prefix = "blk." + std::to_string(l) + ".";
+        const auto complete = [&](std::initializer_list<const char*> names) {
+            for (const auto* name : names)
+                if (!selected.contains(prefix + name)) {
+                    for (const auto* member : names) selected.erase(prefix + member);
+                    return;
+                }
+        };
+        complete({"attn_q_a.weight", "attn_kv.weight"});
+        complete({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
+    }
+    return selected;
+}
+
 
 // Partition of a replaced layer's routed banks across ranks:
 // - expert_parallel (EP): each rank owns whole experts [expert_first, expert_end) at full expert_width.

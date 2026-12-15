@@ -10,7 +10,9 @@ Set both ranks identically before startup. Changes to these controls
 require a restart. Native bitwise identity and timing are pending.
 
 - `STRIX_ROT_LUT_WMMA_PIPELINE=1` prefetches the next weight panel and
-  gives four-way walks wave-private activation planes. Default off.
+  gives four-way walks wave-private activation planes. The four waves
+  read adjacent K groups and transpose them in alternating LDS buffers.
+  Default off. Check generated occupancy and spills before device timing.
 - `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
   grouped walks with at least two lane buckets, including verification.
   Groups longer than 16 repeat weight decoding for the next tile.
@@ -30,6 +32,28 @@ private window and the task chunk. Otherwise peer and own rows run separately.
 Both forms write down projections to the original route slots before reduction.
 Below 64 rows the untiled dot4 walk can borrow the batch CSR with
 `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
+
+## Experimental batch decode projections
+
+`STRIX_DS41_ROT_LUT_DENSE6=1` lets the HIP batch server use the integer
+rot-lut6 overlay in FAST or TURBO. Restart both ranks. Default off.
+`STRIX_HYBRID_ROT_LUT_ROLES` selects `dense` and/or `shared-expert`.
+The loader checks the following groups independently per active GGUF layer.
+
+| Role | Required matrices | Input and output |
+| --- | --- | --- |
+| dense | `attn_q_a`, `attn_kv` | Full hidden input to query rank and one KV head |
+| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Full gate and up, model-clamped FP32 SwiGLU, full down |
+
+Missing, non-six-bit or shape-incompatible members keep the whole group
+on its incumbent path. Split shared experts stay incumbent. A trellis
+configuration disables both groups. The grouped or partitioned projections
+`q_b`, `o_a` and `o_b`, compressor, indexer and drafter are unchanged.
+Device prefill keeps its own weights. The overlay increases residency by
+the selected matrices, input packs and three intermediate FP32 buffers
+for shared experts. The server records the effective sites and pack digest
+in rank agreement and cache identity. This changes logits and needs a
+quality gate and measured gain before promotion.
 
 ## Code defaults (unset = on)
 

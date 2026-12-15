@@ -544,7 +544,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         namespace hy = strix::weight::hybrid_rot_lut;
         const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kRoutedFamily, env, r.profile->profile, baseline);
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
-        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kRoutedFamily, hybrid));
+        if (hybrid.request.on() || hybrid.decline) {
+            const char* dense6 = env("STRIX_DS41_ROT_LUT_DENSE6");
+            const auto family = strix::ds41::hybrid_rot_lut::batch_family(
+                app == App::serve && dense6 && std::string_view(dense6) == "1" &&
+                !set(env("STRIX_DS41_TRELLIS")) && !set(env("STRIX_DS41_TRELLIS_MIX")), hybrid.request.tier);
+            notice(hy::describe(family, hybrid));
+        }
     }
     {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
         // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set

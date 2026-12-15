@@ -247,6 +247,25 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
 // Device bytes of an admitted hybrid rot-lut overlay at the configured step limit: the resident HybridDevice
 // head + input packs (`planned_device_bytes`), any `head_rows` buffer not already owned by trellis HEADOUT,
 // and any replaced routed-expert pair banks + pair workspace (`routed`).
+auto batch_overlay(const TargetModel& model, const BatchForwardOptions& options, const std::string* regime = nullptr) {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const auto& request = hy::process_request();
+    if (!request.on()) return hy::Overlay{};
+    static const bool enabled = envcfg::flag("STRIX_DS41_ROT_LUT_DENSE6", false, EnvFlagMatch::exact);
+    const auto family = ds41::hybrid_rot_lut::batch_family(enabled && ds41::trellis_env_spec().empty(), request.tier);
+    auto overlay = regime ? hy::Overlay::open(family, request, *regime, std::cerr) : hy::Overlay::probe(family, request);
+    if (!family.bound || !overlay.on()) return overlay;
+    const auto& c = model.config;
+    const char* mode = envcfg::lookup_unrecorded("STRIX_DS41_BATCH_SHARED");
+    const auto sites = ds41::hybrid_rot_lut::batch_sites(
+        overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
+        c.q_lora_rank, c.head_dim, options.world == 2U && mode && std::string_view(mode) == "split");
+    overlay.retain_bound([&](const auto& site) {
+        return (site.role != hy::Role::dense && site.role != hy::Role::shared_expert) || sites.contains(site.tensor);
+    });
+    return overlay;
+}
+
 struct HybridBytes {
     std::uint64_t device = 0, head_rows = 0, routed = 0;
     [[nodiscard]] std::uint64_t total() const noexcept { return device + head_rows + routed; }
@@ -266,10 +285,15 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
     const std::uint32_t W = BatchForward::configured_row_limit();
     const bool distributed = options.world == 2U;
     HybridBytes out;
+    out.device = hy::planned_device_bytes(overlay, W);
+    for (const auto& site : overlay.sites())
+        if (site.bound && site.role == hy::Role::shared_expert) {
+            out.device += 3ULL * W * c.moe_intermediate_size * sizeof(float);
+            break;
+        }
     if (hy::head_shape_admitted(overlay, c.vocab_size, c.hidden_size)) {
         const std::uint32_t head_slices = distributed ? 1U : 2U;
         const auto first = ds41::vocab_slice(c.vocab_size, 2U, distributed ? options.rank : 0U);
-        out.device = hy::planned_device_bytes(overlay, W);
         out.head_rows = ds41::extra_hybrid_head_rows_bytes(true, trellis_headout, head_slices, W, first.count);
     }
     if (routed_plan != nullptr && routed_plan->replaced != 0U) {
@@ -312,9 +336,7 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     const auto model = validate_target(read_file(gguf));
     const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
     const auto tb = trellis_bytes_for(model, plan, options);
-    const hy::Overlay hybrid_ov = hy::process_request().on()
-                                      ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
-                                      : hy::Overlay{};
+    const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, hybrid_ov, &routed_plan);
     return {resident_weight_bytes(model, plan, options, &routed_plan), slot_state_bytes(model, options),
@@ -343,8 +365,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
     const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
     if (strix::weight::hybrid_rot_lut::process_request().on()) {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request(), hybrid_regime, std::cerr);
+        hybrid_overlay = batch_overlay(m.model, options, &hybrid_regime);
         routed_plan = plan_routed_for(m.model, hybrid_overlay);
     }
     // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
@@ -821,7 +842,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         // process's vocabulary slices. Every refusal is a strix-decline/v1 record of the shared contract; the
         // incumbent head then serves every lane.
         m.hybrid = strix::hip_rot_lut::HybridDevice::load(hybrid_overlay, static_cast<unsigned>(W), std::cerr);
-        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+        for (std::uint32_t r = 0; r < 2U && m.hybrid.head(); ++r) {
             if (m.distributed() && r != options.rank) continue;
             const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
             const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
@@ -831,6 +852,21 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 break;
             }
             m.hybrid_head.emplace_back(sl, window);
+        }
+        if (m.hybrid.on()) {
+            std::string linear_names;
+            for (auto& step : m.plan.steps) {
+                if (step.op != Op::q_a && step.op != Op::kv && step.op != Op::shared_expert) continue;
+                if (!m.hybrid.matrix(step.weights[0])) continue;
+                if (step.op == Op::shared_expert && !m.hybrid_scratch.p)
+                    m.hybrid_scratch = Dev<float>(3U * W * I);
+                step.identity = "ds41-rot-lut6-integer-v1:" + m.hybrid.tag();
+                linear_names += ":" + step.weights[0];
+            }
+            if (!linear_names.empty()) {
+                m.hybrid_linear_identity = ";ds41-rot-lut6-integer-v1=" + m.hybrid.content_hex() + linear_names;
+                std::cerr << "deepseek41 batch forward: " << m.hybrid_linear_identity << '\n';
+            }
         }
         if (!m.hybrid_head.empty()) {
             for (auto& s : m.plan.steps)
@@ -976,7 +1012,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
     const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);
     const bool hybrid_head_ok = m.hybrid.on()
-                                    ? (m.hybrid.device_bytes() + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
+                                    ? (m.hybrid.device_bytes() + m.hybrid_scratch.n * sizeof(float) + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
                                     : (m.hybrid_head_rows_bytes == 0U);
     const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed;
     if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(m.model, options) ||
@@ -1066,9 +1102,7 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     const auto model = validate_target(read_file(gguf));
-    const hy::Overlay hybrid_ov = hy::process_request().on()
-                                      ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
-                                      : hy::Overlay{};
+    const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {
         hybrid_layers->assign(options.layers, false);
