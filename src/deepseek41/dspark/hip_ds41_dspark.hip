@@ -1557,6 +1557,7 @@ struct DeviceDrafter::Impl {
     }
 };
 
+DeviceDrafter::DeviceDrafter(const Weights& weights) : DeviceDrafter(weights, true) {}
 DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs) : impl_(std::make_unique<Impl>(weights)) {
     impl_->graphs &= allow_graphs;
 }
