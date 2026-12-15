@@ -5703,15 +5703,23 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (!a.vision.empty()) {
         if (!a.device_prefill) throw std::invalid_argument("--vision needs --prefill-path device");
         namespace ds = strix::deepseek41;
-        // Header only. Keep the reservation after the follower drops the tower path.
-        const auto header = strix::gguf::read_file(a.vision, ds::vision_reader_limits());
-        const auto cfg = ds::validate_vision(header).config;
-        const auto cache = strix::vision::EmbedCache::budget_from_env();
-        a.vision_peak = [cfg, bytes = header.file_size, cache](std::uint32_t rank, std::uint32_t rows) -> std::uint64_t {
-            const auto m = ds::vision_memory(ds::VisionAdapter(cfg, std::string(64, '0')), rows);
-            if (rank) return m.splice_staging + m.splice_growth + strix::pair::kEmbedFrameLedgerBytes;
-            return m.device_once() + m.pinned_host + bytes + cache;
-        };
+        // A split follower receives rows only. Placement needs the full two-rank
+        // census on each node, since either node can become a replica.
+        if (a.rank != 0 && !a.pair_mode && a.deploy.empty() && a.transport != "emulate") {
+            const auto width = ds::validate_target(ds::read_file(a.model)).config.hidden_size;
+            a.vision_peak = [width](std::uint32_t, std::uint32_t rows) {
+                return ds::vision_splice_peak(rows, width) + strix::pair::kEmbedFrameLedgerBytes;
+            };
+        } else {
+            const auto header = strix::gguf::read_file(a.vision, ds::vision_reader_limits());
+            const auto cfg = ds::validate_vision(header).config;
+            const auto cache = strix::vision::EmbedCache::budget_from_env();
+            a.vision_peak = [cfg, bytes = header.file_size, cache](std::uint32_t rank, std::uint32_t rows) -> std::uint64_t {
+                if (rank) return ds::vision_splice_peak(rows, cfg.projection_size) + strix::pair::kEmbedFrameLedgerBytes;
+                const auto m = ds::vision_memory(ds::VisionAdapter(cfg, std::string(64, '0')), rows);
+                return m.device_once() + m.pinned_host + bytes + cache;
+            };
+        }
     }
     // A served device prefill borrows the batch forward's experts. Resolve the
     // partition before footprint inspection, placement and either rank's load.
@@ -5742,13 +5750,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
             strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter;
     }
-    if (!a.vision.empty()) {
-        if (!a.device_prefill) throw std::invalid_argument("--vision needs --prefill-path device (image rows exist only in the device prefill)");
-        if (a.rank != 0) {  // the tower and its weights live on rank 0 (rank 1 receives the rows in the prefill frame)
-            std::fprintf(stderr, "--vision: ignored on rank %u (rank 0 holds the image tower)\n", a.rank);
-            a.vision.clear();
-        }
-    }
+    // Keep the path on either replica candidate. Only lead() loads the tower.
+    if (a.rank != 0 && !a.pair_mode && a.transport != "emulate") a.vision.clear();
     if (a.deploy_check && !print_pair) {
         // Pair inspection needs the orchestrator's measured peer entry; never invented.
         const auto plan = strix::deploy::resolve(*a.deploy_spec,

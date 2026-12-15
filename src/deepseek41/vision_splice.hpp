@@ -46,6 +46,11 @@ struct VisionMemory {
     }
 };
 
+// The previous allocation can stay live during growth on either rank.
+[[nodiscard]] inline std::uint64_t vision_splice_peak(std::uint32_t rows, std::uint32_t width) noexcept {
+    return 2U * (session::embed_splice_staging_bytes(rows, width) + 256U);
+}
+
 // max_run_rows: rows of the longest prefill run (PrefillOptions::max_rows); the staging never holds more.
 [[nodiscard]] inline VisionMemory vision_memory(const VisionAdapter& adapter, std::uint32_t max_run_rows) {
     const VisionConfig& c = adapter.model();
@@ -59,7 +64,7 @@ struct VisionMemory {
     const std::uint64_t x = c.aligner_inputs(), y = c.projection_size;
     m.projector_workspace = sizeof(float) * c.max_image_tokens * (x + 4U * y + std::max(x, y));
     m.pinned_host = p.pinned_host_bytes;
-    m.splice_staging = session::embed_splice_staging_bytes(max_run_rows, c.projection_size) + 256U;
+    m.splice_staging = vision_splice_peak(max_run_rows, c.projection_size) / 2U;
     m.splice_growth = m.splice_staging;  // conservative peak: both allocations can approach the bound
     m.rows_per_image = std::uint64_t{adapter.max_span_rows()} * c.projection_size * 2U;
     return m;
