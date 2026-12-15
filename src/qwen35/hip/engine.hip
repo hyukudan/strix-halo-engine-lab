@@ -180,8 +180,9 @@ void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipS
 bool loop_lora_group(unsigned rows) {
     // Record the default-on one-row policy in the lever inventory. Wider
     // windows require a user-supplied 1 even when that policy defaults on.
-    static const bool multi = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", false);
     static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
+    // The same value parsed default-off: only an explicit 1 widens grouping past one row.
+    static const bool multi = strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_LOOP_LORA_GROUP"), false);
     return rows == 1U ? on : multi;  // multi-row is explicit until device identity is established
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.
