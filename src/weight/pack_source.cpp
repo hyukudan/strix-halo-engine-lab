@@ -1,3 +1,4 @@
+#include "strix/weight/pack_parallel.hpp"
 #include "strix/weight/pack_source.hpp"
 
 #include "core/iu4_onfly.hpp"
@@ -233,34 +234,25 @@ const RawTensor* PackCheckpoint::find(std::string_view name) const {
     return it != tensors_.end() && it->name == name ? &*it : nullptr;
 }
 
-Status PackCheckpoint::digest(Digest256& out) const {
+Status PackCheckpoint::digest(Digest256& out, unsigned threads) const {
     if (shards_.empty()) return {Error::stale_source, "checkpoint is not open"};
     const auto fingerprint = [](const auto& source, auto& value) {
         return digest_slice({source, {0, source->size()}}, value);
     };
-    if (!manifest_) {
-        if (shards_.size() == 1U) return fingerprint(shards_.front(), out);
-        constexpr std::string_view tag = "strix-pack-sharded-gguf/v1";
-        core::Sha256 hash;
-        hash.update(tag.data(), tag.size());
-        Digest256 shard_digest{};
-        for (const auto& shard : shards_) {
-            if (const auto s = fingerprint(shard, shard_digest); !s) return s;
-            append(hash, shard_digest);
-        }
-        out = {hash.finish()};
-        return ok;
-    }
-    constexpr std::string_view tag = "strix-pack-sharded-checkpoint/v1";
+    if (!manifest_ && shards_.size() == 1U) return fingerprint(shards_.front(), out);
+    const std::size_t first = manifest_ ? 1U : 0U;
+    std::vector<Digest256> digests(first + shards_.size());
+    std::vector<Status> results(digests.size(), ok);
+    detail::parallel_pack_entries(digests.size(), threads, [&](std::size_t i) {
+        results[i] = fingerprint(i < first ? manifest_ : shards_[i - first], digests[i]);
+    });
+    // Preserve the original domain separator, optional manifest and lexicographic shard order.
+    const std::string_view tag = manifest_ ? "strix-pack-sharded-checkpoint/v1" : "strix-pack-sharded-gguf/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());
-    Digest256 digest{};
-    if (const auto s = fingerprint(manifest_, digest); !s) return s;
-    append(hash, digest);
-    // The manifest names every shard. Digest order is lexicographic by name.
-    for (const auto& shard : shards_) {
-        if (const auto s = fingerprint(shard, digest); !s) return s;
-        append(hash, digest);
+    for (std::size_t i = 0; i < digests.size(); ++i) {
+        if (!results[i]) return results[i];
+        append(hash, digests[i]);
     }
     out = {hash.finish()};
     return ok;

@@ -17,7 +17,7 @@ public:
     static Status open_parts(std::span<const std::filesystem::path> parts, PackCheckpoint& out);
     [[nodiscard]] const std::vector<RawTensor>& tensors() const noexcept { return tensors_; }
     [[nodiscard]] const RawTensor* find(std::string_view name) const;
-    Status digest(Digest256& out) const;
+    Status digest(Digest256& out, unsigned threads = 1) const;
 
 private:
     std::shared_ptr<const Source> manifest_;

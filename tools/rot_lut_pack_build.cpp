@@ -9,7 +9,7 @@
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--no-factor-cache] [--threads N] [--jobs N] [--cuda|--cuda-device N|--hip|--hip-device N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--no-verify] [--jobs N] [--cuda|--cuda-device N|--hip|--hip-device N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes routed expert banks 4-bit,
@@ -50,10 +50,10 @@
 // order inside a file (one file resident at a time), then the others in plan order. The pack bytes depend on the
 // checkpoint, the plan, the statistics and the recipe only.
 // Prints one JSON line per matrix and a final one for the pack (identity, tag, content identity, first gate).
-// Every build ends by re-opening the published file against the checkpoint SHA-256 and verifying the whole-file digest
+// Unless --no-verify is set, a build ends by re-opening the published file against the checkpoint SHA-256 and verifying the whole-file digest
 // and every payload digest (the "verified" stderr line); the pack line states the checkpoint and content identities.
 // --inspect prints the pack line of an existing pack; with --weights the pack must be bound to that checkpoint.
-// --threads N (default: the hardware threads) is the work of one matrix; --jobs N (default: --threads) codes up to N
+// --threads N (default: the hardware threads) bounds hashing, verification and coding of one matrix; --jobs N (default: --threads) codes up to N
 // plain matrices (no INPUT) of at most kPooledWeights weights at once, one thread each, so a checkpoint of many small
 // matrices (the experts of a routed bank) keeps every thread busy instead of starting a thread team per matrix; a larger
 // matrix waits for those and runs alone on --threads. Entries, JSON lines and report rows stay in plan order and the
@@ -72,6 +72,7 @@
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/qwen_rot_lut.hpp"
+#include "strix/weight/pack_parallel.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
@@ -122,6 +123,7 @@ struct Args {
     std::vector<std::string> moments, heldout;
     rl::build::Recipe recipe;
     bool factor_cache = true;
+    bool no_verify = false;
     unsigned jobs = 0;  // plain matrices coded at once; 0: --threads
     bool cuda = false;
     bool cuda_fast = false;
@@ -146,7 +148,7 @@ struct Job {
 constexpr const char* kUsage =
     "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|225+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
-    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] "
+    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] [--no-verify] "
     "[--jobs N] [--cuda|--cuda-fast|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
     "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
@@ -178,6 +180,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--heldout") a.heldout.push_back(value());
         else if (key == "--damp") a.recipe.damp = number(key, value(), 0.0, 1.0);
         else if (key == "--sweeps") a.recipe.options.cd_sweeps = static_cast<unsigned>(number(key, value(), 0.0, 64.0));
+        else if (key == "--no-verify") a.no_verify = true;
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--jobs") a.jobs = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--cuda") a.cuda = true;
@@ -215,8 +218,8 @@ Args parse(int argc, char** argv) {
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
-        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda || a.hip)
-            usage("--inspect takes only --weights");
+        if (a.no_verify || !a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty() || a.cuda || a.hip)
+            usage("--inspect takes only --weights and --threads");
         return a;
     }
     if (a.mix) {
@@ -407,33 +410,38 @@ std::vector<PlanLine> generate_plan(const Job& job, const wei::PackCheckpoint& c
     return out;
 }
 
-int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
+int print_pack(const std::string& path, const wei::Digest256* checkpoint, unsigned threads) {
     wei::LowbitPack pack;
     const auto opened = checkpoint ? wei::LowbitPack::open_host(path, *checkpoint, pack) : wei::LowbitPack::inspect(path, pack);
     if (!opened) throw std::runtime_error(opened.detail);
     rl::PackSummary summary;
     if (const auto status = rl::summarise(pack, summary); !status) throw std::runtime_error(status.detail);
-    if (const auto status = pack.verify_identity(); !status) throw std::runtime_error(status.detail);
-    if (const auto status = pack.verify_payloads(); !status) throw std::runtime_error(status.detail);
-    for (const auto& e : pack.entries()) {
+    // Each bind calls map_tensor on this newly opened pack, verifying its payload SHA-256
+    // exactly once. The whole-file SHA-256 is one ordered stream, independent of the binds.
+    wei::detail::parallel_pack_entries(pack.entries().size() + 1U, threads, [&](std::size_t i) {
+        if (i == 0) {
+            if (const auto status = pack.verify_identity(); !status) throw std::runtime_error(status.detail);
+            return;
+        }
+        const auto& e = pack.entries()[i - 1U];
         if (wei::is_rot_lut325_storage(e.storage)) {
             rl::PackTiles tiles;
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
-            continue;
+            return;
         }
         if (wei::is_rot_lut275_storage(e.storage)) {
             rl::PackTiles275 tiles;
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
-            continue;
+            return;
         }
         if (wei::is_rot_lut225_storage(e.storage)) {
             rl::PackTiles225 tiles;
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
-            continue;
+            return;
         }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
-    }
+    });
     std::fprintf(stderr, "verified %s: whole-file SHA-256 and %zu payload SHA-256 digests match%s; identity %s\n", path.c_str(),
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
@@ -549,7 +557,7 @@ int build(const Args& a, const Job& job) {
     std::fprintf(stderr, "hashing the checkpoint (SHA-256)\n");
     const auto hash_started = Clock::now();
     wei::Digest256 checkpoint_digest{};
-    if (const auto status = checkpoint.digest(checkpoint_digest); !status)
+    if (const auto status = checkpoint.digest(checkpoint_digest, a.recipe.threads); !status)
         throw std::runtime_error("checkpoint digest: " + status.detail);
     std::fprintf(stderr, "checkpoint SHA-256 %s (%.1f s)\n", hex(checkpoint_digest).c_str(), seconds_since(hash_started));
     std::vector<std::string_view> names;
@@ -851,9 +859,14 @@ int build(const Args& a, const Job& job) {
         report.close();
         if (!report) throw std::runtime_error("short write of " + job.report);
     }
+    if (a.no_verify) {
+        std::fprintf(stderr, "wrote %s (%zu matrices, %.0f s); verification skipped (--no-verify)\n",
+                     job.out.c_str(), plan.size(), seconds_since(started));
+        return 0;
+    }
     std::fprintf(stderr, "wrote %s (%zu matrices, %.0f s); verifying\n", job.out.c_str(), plan.size(), seconds_since(started));
     // Re-open what was published: the line below describes the file a loader will read.
-    return print_pack(job.out, &checkpoint_digest);
+    return print_pack(job.out, &checkpoint_digest, a.recipe.threads);
 }
 
 }  // namespace
@@ -868,13 +881,13 @@ int main(int argc, char** argv) {
             Job drafter{a.dflash, {}, a.dflash_out, {}, "dflash", a.dflash_bits == 4U ? ap::Mix::lut4 : ap::Mix::lut6, {}, true, false};
             return build(a, drafter);
         }
-        if (a.weights.empty()) return print_pack(a.inspect, nullptr);
+        if (a.weights.empty()) return print_pack(a.inspect, nullptr, a.recipe.threads);
         wei::PackCheckpoint checkpoint;
         if (const auto status = wei::PackCheckpoint::open(a.weights, checkpoint); !status)
             throw std::runtime_error("index " + a.weights + ": " + status.detail);
         wei::Digest256 digest{};
-        if (const auto status = checkpoint.digest(digest); !status) throw std::runtime_error("checkpoint digest: " + status.detail);
-        return print_pack(a.inspect, &digest);
+        if (const auto status = checkpoint.digest(digest, a.recipe.threads); !status) throw std::runtime_error("checkpoint digest: " + status.detail);
+        return print_pack(a.inspect, &digest, a.recipe.threads);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strix-rot-lut-pack-build: %s\n", e.what());
         return 1;

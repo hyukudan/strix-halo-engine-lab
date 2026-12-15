@@ -126,6 +126,35 @@ def run_build(exe: Path, weights: Path, plan: Path, moments: Path, heldout: Path
     return [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
 
 
+def check_parallel(exe: Path, d: Path) -> None:
+    index = d / "model.safetensors.index.json"
+    files = {"first": "z.safetensors", "second": "a.safetensors"}
+    for seed, (name, shard) in enumerate(files.items()):
+        make_safetensors(d / shard, {name: ([32, 256], bf16_matrix(32, 256, seed))})
+    index.write_text(json.dumps({"metadata": {"total_size": 32768}, "weight_map": files}), encoding="ascii")
+    plan = d / "parallel.plan"
+    plan.write_text("first 4 dense\nsecond 6 head\n", encoding="ascii")
+    digest = hashlib.sha256(b"strix-pack-sharded-checkpoint/v1")
+    for path in [index, *(d / name for name in sorted(files.values()))]:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    images = []
+    for threads, skip in [(1, False), (4, False), (4, True)]:
+        out = d / f"parallel-{threads}-{skip}.pack"
+        cmd = [exe, "--weights", index, "--plan", plan, "--out", out, "--threads", str(threads)]
+        result = subprocess.run(cmd + (["--no-verify"] if skip else []), capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert ("verified " in result.stderr) == (not skip), result.stderr
+        assert digest.hexdigest() in result.stderr
+        images.append(out.read_bytes())
+    assert images[0] == images[1] == images[2]
+    # Repair the trailer after tampering so only the payload check can catch it.
+    data = bytearray(images[0][:-32])
+    data[-1] ^= 1
+    out.write_bytes(data + hashlib.sha256(data).digest())
+    result = subprocess.run([exe, "--inspect", out, "--threads", "4"], capture_output=True, text=True)
+    assert result.returncode and "payload digest mismatch" in result.stderr, result.stderr
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(f"usage: {sys.argv[0]} /path/to/strix-rot-lut-pack-build [--cuda]", file=sys.stderr)
@@ -135,6 +164,7 @@ def main() -> int:
     rows = 32
     with tempfile.TemporaryDirectory(prefix="rot_lut_cone_cache_") as tmp:
         d = Path(tmp)
+        check_parallel(exe, d)
         weights = d / "model.safetensors"
         make_safetensors(
             weights,
