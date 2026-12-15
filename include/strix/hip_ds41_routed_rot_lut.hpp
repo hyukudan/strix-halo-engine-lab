@@ -231,19 +231,26 @@ public:
     // read by ds41::enqueue_half_sum / Op::combine.
     void enqueue(unsigned layer, const float* x, const std::uint32_t* ids, float* raw_out, unsigned rows,
                  float swiglu_limit, hipStream_t stream, const BuildRoutesView* built = nullptr) const {
-        if (!replaces(layer)) throw std::logic_error("ds41 routed rot-lut: layer is not replaced");
-        if (rows == 0U || rows > max_rows_) throw std::invalid_argument("ds41 routed rot-lut: rows out of workspace range");
+        if (!rows || rows > max_rows_ || !replaces(layer))
+            throw std::invalid_argument("ds41 routed rot-lut: invalid layer or row count");
+        const std::size_t n = std::size_t{rows} * hidden_;
+        hip_check_prefixed("ds41 routed rot-lut: ",
+            hip_rot_lut325::stage_a8({rows, hidden_, {x, n}, {x_codes_, n}, {x_steps_, n / core::rot_lut_pair::kGroup}}, stream),
+            "input stage_a8");
+        enqueue_staged(layer, x_codes_, x_steps_, ids, raw_out, rows, swiglu_limit, stream, built);
+    }
+
+    // Borrow signed FWHT A8g64 rows through the gate/up launch on this stream.
+    void enqueue_staged(unsigned layer, const std::int8_t* codes, const float* steps, const std::uint32_t* ids,
+                        float* raw_out, unsigned rows, float swiglu_limit, hipStream_t stream,
+                        const BuildRoutesView* built = nullptr) const {
+        if (!replaces(layer) || !codes || !steps || !rows || rows > max_rows_)
+            throw std::invalid_argument("ds41 routed rot-lut: invalid staged input");
         const LayerBank& lb = banks_[layer];
         const unsigned P = rows * top_k_;
         const std::size_t x_n = std::size_t{rows} * hidden_;
         const std::size_t a_n = std::size_t{P} * inter_;
         const std::size_t y_n = std::size_t{P} * hidden_;
-
-        hip_check_prefixed(
-            "ds41 routed rot-lut: ",
-            hip_rot_lut325::stage_a8({rows, hidden_, {x, x_n}, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}},
-                                     stream),
-            "input stage_a8");
 
         // Raw slots are scratch until down. The activation stage consumes every
         // live gate/up value on this stream before down overwrites its slot.
@@ -251,7 +258,7 @@ public:
         const bool direct_all = (rows == 1U && expert_first_ == 0U && expert_end_ == total_experts_);
         if (direct_all) {
             const core::rot_lut325::PairList wide_pairs{nullptr, ids, nullptr, nullptr, P, P, false};
-            launch_gate_up(lb, act, rows, x_n, a_n, wide_pairs, 1U, swiglu_limit, stream);
+            launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, 1U, swiglu_limit, stream);
             hip_check_prefixed(
                 "ds41 routed rot-lut: ",
                 hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
@@ -274,7 +281,7 @@ public:
             hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
 
         const core::rot_lut325::PairList wide_pairs{compact.count, compact.experts, compact.begins, compact.rows, max_groups, P, false};
-        launch_gate_up(lb, act, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
+        launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
         hip_check_prefixed(
             "ds41 routed rot-lut: ",
             hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
@@ -312,27 +319,28 @@ private:
         plan_slots_ = alloc_ws<std::uint32_t>(pairs);
     }
 
-    void launch_gate_up(const LayerBank& lb, float* act, unsigned rows, std::size_t x_n, std::size_t a_n,
+    void launch_gate_up(const LayerBank& lb, const std::int8_t* codes, const float* steps,
+                        float* act, unsigned rows, std::size_t x_n, std::size_t a_n,
                         const core::rot_lut325::PairList& pairs, unsigned chunk, float limit, hipStream_t stream) const {
         if (lb.widths.gate_up == hy::kRoutedBits) {
             const core::rot_lut325::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut325::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut325: ", hip_rot_lut325::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         } else if (lb.widths.gate_up == hy::kRouted275Bits) {
             const core::rot_lut275::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut275::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut275: ", hip_rot_lut275::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         } else {
             const core::rot_lut225::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut225::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut225: ", hip_rot_lut225::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         }

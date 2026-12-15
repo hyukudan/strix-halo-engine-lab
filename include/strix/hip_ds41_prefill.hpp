@@ -179,7 +179,7 @@ struct PrefillMoeInputs {
     const std::uint32_t* ids = nullptr;     // [rows * top_k]
     const float* weights = nullptr;         // [rows * top_k] routing weights
     const std::int8_t* codes = nullptr;     // [rows * hidden] A8 MoE input
-    const float* deltas = nullptr;          // [rows * hidden / 32]
+    const float* deltas = nullptr;          // [rows * hidden / group], group 64 for staged rot-lut, else 32
     const float* shared = nullptr;          // [rows * hidden] shared-expert output (combine only)
     const float* source_rows = nullptr;     // normalized FP32 rows for external slot producers
 };

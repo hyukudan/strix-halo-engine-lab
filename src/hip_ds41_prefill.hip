@@ -1131,7 +1131,7 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
         (own.rows && (!own.ids || !own.weights || !own.codes || !own.deltas || !out_own)))
         throw std::invalid_argument("ds41 prefill MoE joint half: inconsistent inputs or owned range");
     const auto queue = static_cast<hipStream_t>(stream);
-    const std::uint64_t H = w_.hidden, G = w_.hidden / 32U, K = top_k_;
+    const std::uint64_t H = w_.hidden, G = H / (w_.external_slots ? 64U : 32U), K = top_k_;
     const auto [codes_at, deltas_at, ids_at, weights_at, total] = prefill_joint_layout(chunk_rows_, top_k_, w_.hidden);
     reserve_joint();
     auto* base = static_cast<unsigned char*>(joint_);
