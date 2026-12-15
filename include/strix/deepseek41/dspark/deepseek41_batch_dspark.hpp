@@ -5,6 +5,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/spec/lookup/index.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/spec/selector/cohort_arms.hpp"
@@ -180,6 +181,7 @@ private:
     ds41::dspark::Draft coop_draft(std::uint32_t slot, std::uint32_t token);
 
     BatchForward& target_;
+    exec::RouteCounters draft_routes_;
     ds41::dspark::DeviceDrafter* drafter_;
     BatchSpecOptions options_;
     ds41::dspark::BatchWindowController controller_;
