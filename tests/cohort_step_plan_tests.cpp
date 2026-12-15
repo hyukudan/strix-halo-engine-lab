@@ -579,7 +579,10 @@ static void check_priced_budget() {
     static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 8U, 1.0) == 3U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 12U, 1.0) == 2U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 24U, 1.0) == 1U);
-    const auto trial = CohortRegimes::resolve("on", "");
+    const auto trial = CohortRegimes::resolve("on", "", strix::profile::Name::fast);
+    require(CohortRegimes::resolve("on", "").admitted_cap(CohortRegime::wide, 32U) == 1U);
+    require(CohortRegimes::resolve("on", "", strix::profile::Name::turbo)
+                .admitted_cap(CohortRegime::wide, 32U) == 3U);
     const auto measured = CohortRegimes::resolve("auto", "32:2:1");
     require(measured.admitted_cap(measured.select(32U), 32U) == 1U);
     for (unsigned w = 25U; w <= 64U; ++w)

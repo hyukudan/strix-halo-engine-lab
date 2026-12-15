@@ -134,7 +134,7 @@ public:
     }
 
     [[nodiscard]] constexpr unsigned admitted_cap(CohortRegime regime, unsigned width) const noexcept {
-        return draft_cap(regime, width, 1.0, forced_);
+        return draft_cap(regime, width, 1.0, explore_wide_);
     }
 
     [[nodiscard]] static CohortRegimes resolve(std::string_view mode, std::string_view measured,
@@ -143,6 +143,7 @@ public:
         if (mode == "off") return result;
         if (mode == "on") {
             result.forced_ = true;
+            result.explore_wide_ = tier == profile::Name::fast || tier == profile::Name::turbo;
             return result;
         }
         if (!mode.empty() && mode != "auto")
@@ -221,6 +222,7 @@ private:
         return result;
     }
 
+    bool explore_wide_ = false;
     bool forced_ = false;
     bool measured_ = false;
     std::array<Cost, max_wide + 1U> costs_{};
