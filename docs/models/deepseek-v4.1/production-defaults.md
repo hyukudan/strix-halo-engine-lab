@@ -6,7 +6,7 @@ deployment's environment (pack paths), listed below.
 
 ## Experimental routed rot-lut prefill
 
-Set both ranks identically before startup. Changes to either control
+Set both ranks identically before startup. Changes to these controls
 require a restart. Native bitwise identity and timing are pending.
 
 - `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
@@ -19,12 +19,20 @@ require a restart. Native bitwise identity and timing are pending.
   increase peak memory or reduce the admitted prompt capacity. Set to `256`
   to restore the original bound.
 
+Split prefill stages the signed rotated A8 input before the shared expert.
+The gather carries one FP32 step per 64 codes plus route IDs and weights.
+When all layers use external banks, a requested joint pass must fit the
+private window and the task chunk. Otherwise peer and own rows run separately.
+Both forms write down projections to the original route slots before reduction.
+Below 64 rows the untiled dot4 walk can borrow the batch CSR with
+`STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
+
 ## Code defaults (unset = on)
 
 | setting | default | off | effect (P17.1 campaign) |
 |---|---|---|---|
 | `STRIX_DS41_PREPARED_LOAD` | discover exact matching per-node pack ([layout and preparation](prepared-load.md)) | `=0`; explicit directory overrides discovery | R1 tokens identical; default discovery vs `=0` whole-run wall -22.1 s mean (66.0 -> 43.8 s; explicit directory -20.6 s), fresh-process ABBA x2, two Strix Halo nodes, production identity, TP packed accepted on both ranks (72 GiB/node) |
-| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest step | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
+| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest qualified step ([explicit widths](batch-rows16.md)) | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
 | `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
