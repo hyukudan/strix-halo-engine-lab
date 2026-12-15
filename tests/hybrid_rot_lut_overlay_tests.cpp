@@ -851,8 +851,13 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
           "ds41 classify: both namings (engram_kv dense; indexer and attn_compressor protected in BF16)");
     check(ds::routed_identity(hy::kRoutedBits) == ds::kRoutedIdentity325 && ds::routed_identity(hy::kRouted275Bits) == ds::kRoutedIdentity275 &&
-              ds::routed_identity(6U).empty(),
-          "ds41 routed identities by width");
+              ds::routed_identity(6U).empty() &&
+              ds::routed_identity(hy::LayerPairWidths{hy::kRouted275Bits, hy::kRoutedBits}) == ds::kRoutedIdentity275_325 &&
+              ds::routed_identity(hy::LayerPairWidths{hy::kRoutedBits, hy::kRouted275Bits}) == ds::kRoutedIdentity325_275 &&
+              ds::routed_identity(hy::LayerPairWidths{hy::kRoutedBits, hy::kRoutedBits}) == ds::kRoutedIdentity325 &&
+              ds::routed_identity(hy::LayerPairWidths{hy::kRouted275Bits, hy::kRouted275Bits}) == ds::kRoutedIdentity275 &&
+              ds::routed_identity(hy::LayerPairWidths{}).empty(),
+          "ds41 routed identities by uniform and mixed gate/up vs down widths");
 
     // A rank's banks: whole experts of its range. 2048 weights per tile: 832 bytes at 3.25 bit, 704 at 2.75.
     const auto g325 = ds::routed_geometry<strix::core::rot_lut325::Shape>(4096U, 2048U, 128U, 256U);
@@ -944,8 +949,8 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
                       mixed.overlay.describe().find("routed-expert:18 matrices(rot-lut275+325,18 bound)") != std::string::npos &&
                       both.replaced == 2U && both.replaces(0U) && both.width(0U) == hy::kRouted275Bits &&
                       both.replaces(1U) && both.width(1U) == hy::kRoutedBits && !both.replaces(2U) && both.declines.size() == 1U &&
-                      both.declines[0].find("mixes the pair widths") != std::string::npos,
-                  std::string("ds41 routed (") + word + "): mixed pack replaces 275 and 325 layers cleanly and declines mixed-within-layer");
+                      both.declines[0].find("mixes the gate/up pair widths") != std::string::npos,
+                  std::string("ds41 routed (") + word + "): mixed pack replaces 275 and 325 layers cleanly and declines mixed-within-bank");
             check(ds::plan_routed(mixed.overlay.sites(), 1U, experts, hidden, width).replaced == 1U &&
                       ds::plan_routed(mixed.overlay.sites(), layers, experts + 1U, hidden, width).replaced == 0U,
                   "ds41 routed: layers outside the target and incomplete banks are not replaced");
@@ -1103,6 +1108,106 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
     };
     check_tp2_slice(S275{}, "ds41 tp2 rot-lut275");
     check_tp2_slice(S325{}, "ds41 tp2 rot-lut325");
+
+    // Intra-layer asymmetric pair widths (P0.2):
+    //   layer 0: gate/up @ 275 + down @ 325 (admitted)
+    //   layer 1: gate/up @ 325 + down @ 275 (admitted)
+    //   layer 2: gate @ 275, up @ 325, down @ 325 (rejected: w1 != w3)
+    //   layer 3: gate/up @ 275, expert 0 down @ 275, expert 1 down @ 325 (rejected: mixed down bank)
+    {
+        constexpr unsigned kMixLayers = 4U;
+        std::vector<Entry> mix_entries{{"output.weight", "head", 6U, 16U, 512U}};
+        for (unsigned l = 0; l < kMixLayers; ++l)
+            for (unsigned e = 0; e < experts; ++e)
+                for (unsigned m = 0; m < 3U; ++m) {
+                    unsigned bits = rl::kPairBits;
+                    if (l == 0U) bits = (m != 2U) ? rl::kPair275Bits : rl::kPairBits;
+                    else if (l == 1U) bits = (m != 2U) ? rl::kPairBits : rl::kPair275Bits;
+                    else if (l == 2U) bits = (m == 0U) ? rl::kPair275Bits : rl::kPairBits;
+                    else bits = (m != 2U || e == 0U) ? rl::kPair275Bits : rl::kPairBits;
+                    mix_entries.push_back(
+                        {name(l, e, m), "routed-expert", bits, m != 2U ? width : hidden, m != 2U ? hidden : width});
+                }
+        const std::string mix_path = dir + "/ds41-routed-intralayer-mix.rotlut-pack";
+        (void)write_pack(mix_path, checkpoint, mix_entries);
+        hy::Request req = request_for(mix_path, checkpoint, hy::Tier::turbo);
+        req.routed = true;
+        req.routed275 = true;
+        const Opened mo = open(ds::kRoutedFamily, req);
+        const auto mplan = ds::plan_routed(mo.overlay.sites(), kMixLayers, experts, hidden, width);
+        check(mo.overlay.on() && mplan.replaced == 2U && mplan.replaces(0U) && mplan.replaces(1U) &&
+                  !mplan.replaces(2U) && !mplan.replaces(3U),
+              "ds41 intra-layer mix: w2@325+w1/w3@275 and w2@275+w1/w3@325 admitted; w1!=w3 and mixed down rejected");
+        check(mplan.gate_up_width(0U) == hy::kRouted275Bits && mplan.down_width(0U) == hy::kRoutedBits &&
+                  mplan.width(0U) == 0U && mplan.layer_widths(0U).mixed() &&
+                  mplan.gate_up_width(1U) == hy::kRoutedBits && mplan.down_width(1U) == hy::kRouted275Bits &&
+                  mplan.width(1U) == 0U && mplan.layer_widths(1U).mixed(),
+              "ds41 intra-layer mix: gate_up_width / down_width / layer_widths accurately reflect per-bank formats");
+        check(mplan.declines.size() == 2U &&
+                  mplan.declines[0].find("layer 2:") != std::string::npos &&
+                  mplan.declines[0].find("mixes the gate/up pair widths") != std::string::npos &&
+                  mplan.declines[1].find("layer 3:") != std::string::npos &&
+                  mplan.declines[1].find("mixes the down pair widths") != std::string::npos,
+              "ds41 intra-layer mix: distinct decline messages for gate/up mismatch vs down mismatch");
+        // Single-width requests reject mixed layers (because the other width is unbound).
+        hy::Request only275 = request_for(mix_path, checkpoint, hy::Tier::turbo);
+        only275.routed275 = true;
+        const Opened mo275 = open(ds::kRoutedFamily, only275);
+        check(ds::plan_routed(mo275.overlay.sites(), kMixLayers, experts, hidden, width).replaced == 0U,
+              "ds41 intra-layer mix: single-width rot-lut275 request declines mixed layers");
+        // Verify exact bank byte calculation for DS41 TP2 mixed w1/w3@275 + w2@325.
+        const auto mix_bytes = ds::routed_layer_bytes(hy::LayerPairWidths{hy::kRouted275Bits, hy::kRoutedBits},
+                                                      5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true);
+        const std::uint64_t one_mat_weights = 5120ULL * 1152U * 384U;
+        check(mix_bytes.valid() && mix_bytes.gate == one_mat_weights / 2048U * 704U &&
+                  mix_bytes.up == mix_bytes.gate && mix_bytes.down == one_mat_weights / 2048U * 832U &&
+                  mix_bytes.total() == 2U * mix_bytes.gate + mix_bytes.down,
+              "ds41 intra-layer mix: routed_layer_bytes computes exact mixed TP2 bytes");
+        // Mixed-width host routed_reference + TP2 bit-exactness check (w1/w3@275 + w2@325).
+        constexpr unsigned kH = 128U, kI = 128U, kE = 2U, kRows = 2U, kTop = 2U;
+        const auto gf275 = ds::routed_geometry<strix::core::rot_lut275::Shape>(kH, kI, 0U, kE);
+        const auto gf325 = ds::routed_geometry<strix::core::rot_lut325::Shape>(kH, kI, 0U, kE);
+        const auto gr0_275 = ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(kH, kI, kE, 2U, 0U);
+        const auto gr1_275 = ds::routed_geometry_tp<strix::core::rot_lut275::Shape>(kH, kI, kE, 2U, 1U);
+        const auto gr0_325 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(kH, kI, kE, 2U, 0U);
+        const auto gr1_325 = ds::routed_geometry_tp<strix::core::rot_lut325::Shape>(kH, kI, kE, 2U, 1U);
+        std::mt19937 rng(909U);
+        std::normal_distribution<float> dist(0.0F, 1.0F);
+        std::vector<std::uint8_t> g_full(gf275.wide.bytes()), u_full(gf275.wide.bytes()), d_full(gf325.down.bytes());
+        std::vector<std::uint8_t> g_r0(gr0_275.wide.bytes()), u_r0(gr0_275.wide.bytes()), d_r0(gr0_325.down.bytes());
+        std::vector<std::uint8_t> g_r1(gr1_275.wide.bytes()), u_r1(gr1_275.wide.bytes()), d_r1(gr1_325.down.bytes());
+        for (unsigned e = 0; e < kE; ++e) {
+            for (unsigned m = 0; m < 2U; ++m) {
+                std::vector<float> mat_w(std::size_t{kI} * kH);
+                for (auto& v : mat_w) v = dist(rng);
+                const auto img = S275::pack(S275::shape(kI, kH, 1U), mat_w);
+                const auto view = S275::open(S275::bytes(img));
+                auto& bf = (m == 0U ? g_full : u_full);
+                auto& b0 = (m == 0U ? g_r0 : u_r0);
+                auto& b1 = (m == 0U ? g_r1 : u_r1);
+                ds::slice_routed_matrix(view, gf275, m, std::span(bf).subspan(e * (gf275.wide.bytes() / kE), gf275.wide.bytes() / kE));
+                ds::slice_routed_matrix(view, gr0_275, m, std::span(b0).subspan(e * (gr0_275.wide.bytes() / kE), gr0_275.wide.bytes() / kE));
+                ds::slice_routed_matrix(view, gr1_275, m, std::span(b1).subspan(e * (gr1_275.wide.bytes() / kE), gr1_275.wide.bytes() / kE));
+            }
+            std::vector<float> mat_d(std::size_t{kH} * kI);
+            for (auto& v : mat_d) v = dist(rng);
+            const auto img = S325::pack(S325::shape(kH, kI, 1U), mat_d);
+            const auto view = S325::open(S325::bytes(img));
+            ds::slice_routed_matrix(view, gf325, 2U, std::span(d_full).subspan(e * (gf325.down.bytes() / kE), gf325.down.bytes() / kE));
+            ds::slice_routed_matrix(view, gr0_325, 2U, std::span(d_r0).subspan(e * (gr0_325.down.bytes() / kE), gr0_325.down.bytes() / kE));
+            ds::slice_routed_matrix(view, gr1_325, 2U, std::span(d_r1).subspan(e * (gr1_325.down.bytes() / kE), gr1_325.down.bytes() / kE));
+        }
+        std::vector<float> x(std::size_t{kRows} * kH);
+        for (auto& v : x) v = dist(rng) * 8.0F;
+        const std::vector<std::uint32_t> ids{0U, 1U, 1U, 0U};
+        std::vector<float> y_full(ids.size() * kH), y_r0(ids.size() * kH), y_r1(ids.size() * kH), y_sum(ids.size() * kH);
+        ds::routed_reference(S275::open(g_full), S275::open(u_full), S325::open(d_full), x, kRows, ids, kTop, 10.0F, y_full);
+        ds::routed_reference(S275::open(g_r0), S275::open(u_r0), S325::open(d_r0), x, kRows, ids, kTop, 10.0F, y_r0);
+        ds::routed_reference(S275::open(g_r1), S275::open(u_r1), S325::open(d_r1), x, kRows, ids, kTop, 10.0F, y_r1);
+        for (std::size_t i = 0; i < y_sum.size(); ++i) y_sum[i] = y_r0[i] + y_r1[i];
+        check(std::memcmp(y_full.data(), y_sum.data(), y_full.size() * sizeof(float)) == 0,
+              "ds41 intra-layer mix (w1/w3@275 + w2@325): Expert-TP2 rank0 + rank1 partials match full-width bit for bit");
+    }
 }
 
 void test_glm_routed_plan() {

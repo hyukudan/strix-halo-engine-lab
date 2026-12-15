@@ -5,8 +5,10 @@
 // the reason a layer is not one of this run's (a drafter layer, a layer another rank holds).
 //
 // A layer is replaced only as a whole: every one of its experts x matrices is a bound pair site of the checkpoint
-// shape, all of one pair width (a resident bank is contiguous tiles of one format). Anything less keeps the layer's
-// incumbent routed bank, with one decline line that names the first defect.
+// shape. Within a layer, gate (matrix 0) and up (matrix 1) share one pair width because fused SwiGLU reads them
+// together, while down (matrix 2) is an independent resident bank and projection launch so it may use either admitted
+// pair width (e.g. gate/up at rot-lut275 and down at rot-lut325). Anything less keeps the layer's incumbent routed
+// bank, with one decline line that names the first defect.
 // Home: shared (backend-neutral planning).
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
@@ -35,14 +37,30 @@ struct RoutedRule {
     std::string_view switch_name = kRoutedEnv;
 };
 
-// sites[layer][(expert * 3) + matrix] for a replaced layer (empty otherwise) and its pair width.
+// Pair widths of one replaced MoE layer: gate / up share one resident bank format; down has its own independent bank.
+struct LayerPairWidths {
+    unsigned gate_up = 0;  // 325 | 275, 0 when not replaced
+    unsigned down = 0;     // 325 | 275, 0 when not replaced
+    [[nodiscard]] constexpr bool valid() const noexcept { return gate_up != 0U && down != 0U; }
+    [[nodiscard]] constexpr bool uniform() const noexcept { return valid() && gate_up == down; }
+    [[nodiscard]] constexpr bool mixed() const noexcept { return valid() && gate_up != down; }
+    [[nodiscard]] constexpr bool operator==(const LayerPairWidths&) const noexcept = default;
+};
+
+// sites[layer][(expert * 3) + matrix] for a replaced layer (empty otherwise) and its pair widths.
 struct RoutedPlan {
     std::vector<std::vector<const AdmittedSite*>> layers;  // indexed by layer
-    std::vector<unsigned> bits;                            // indexed by layer: 325 | 275, 0 when not replaced
+    std::vector<LayerPairWidths> widths;                   // indexed by layer: {gate_up, down}, {0, 0} when not replaced
     std::vector<std::string> declines;                     // one line per layer the pack codes but cannot replace
     unsigned replaced = 0;
     [[nodiscard]] bool replaces(unsigned layer) const noexcept { return layer < layers.size() && !layers[layer].empty(); }
-    [[nodiscard]] unsigned width(unsigned layer) const noexcept { return replaces(layer) ? bits[layer] : 0U; }
+    [[nodiscard]] LayerPairWidths layer_widths(unsigned layer) const noexcept { return replaces(layer) ? widths[layer] : LayerPairWidths{}; }
+    [[nodiscard]] unsigned gate_up_width(unsigned layer) const noexcept { return replaces(layer) ? widths[layer].gate_up : 0U; }
+    [[nodiscard]] unsigned down_width(unsigned layer) const noexcept { return replaces(layer) ? widths[layer].down : 0U; }
+    // Uniform width of a replaced layer (0 when not replaced or when gate/up and down use different pair widths).
+    [[nodiscard]] unsigned width(unsigned layer) const noexcept {
+        return replaces(layer) && widths[layer].uniform() ? widths[layer].gate_up : 0U;
+    }
 };
 
 // Parse: std::optional<RoutedName>(std::string_view). LayerDefect: std::string(unsigned layer), empty when the layer
@@ -54,12 +72,13 @@ template <class Parse, class LayerDefect>
     const std::size_t per_layer = std::size_t{rule.experts} * kRoutedMatrices;
     std::vector<std::vector<const AdmittedSite*>> found;
     std::vector<std::size_t> count;
-    std::vector<unsigned> width;
+    std::vector<LayerPairWidths> width;
     std::vector<std::string> defect;
     const auto admitted_width = [&](unsigned bits) {
         return (bits == kRoutedBits && rule.lut325) || (bits == kRouted275Bits && rule.lut275);
     };
-    const std::string widths = rule.lut325 && rule.lut275 ? "rot-lut325 or rot-lut275" : rule.lut275 ? "rot-lut275" : "rot-lut325";
+    const std::string widths_text =
+        rule.lut325 && rule.lut275 ? "rot-lut325 or rot-lut275" : rule.lut275 ? "rot-lut275" : "rot-lut325";
     for (const auto& site : sites) {
         if (site.role != Role::routed_expert) continue;
         const std::optional<RoutedName> name = parse(std::string_view(site.tensor));
@@ -67,29 +86,33 @@ template <class Parse, class LayerDefect>
         if (name->layer >= found.size()) {
             found.resize(name->layer + 1U);
             count.resize(name->layer + 1U, 0U);
-            width.resize(name->layer + 1U, 0U);
+            width.resize(name->layer + 1U);
             defect.resize(name->layer + 1U);
         }
         auto& layer = found[name->layer];
         if (layer.empty()) layer.assign(per_layer, nullptr);
         std::string& why = defect[name->layer];
+        const auto fail = [&](std::string msg) {
+            if (why.empty()) why = std::move(msg);
+        };
         const bool wide = name->matrix != 2U;
-        if (name->expert >= rule.experts) why = site.tensor + " names an expert outside the bank";
-        else if (!site.bound) why = "its routed entries are not bound (" + std::string(rule.switch_name) + " is off)";
-        else if (!admitted_width(site.bits)) why = site.tensor + " is not a " + widths + " entry";
-        else if (width[name->layer] != 0U && width[name->layer] != site.bits)
-            why = site.tensor + " mixes the pair widths of the layer";
+        unsigned& bank_width = wide ? width[name->layer].gate_up : width[name->layer].down;
+        if (name->expert >= rule.experts) fail(site.tensor + " names an expert outside the bank");
+        else if (!site.bound) fail("its routed entries are not bound (" + std::string(rule.switch_name) + " is off)");
+        else if (!admitted_width(site.bits)) fail(site.tensor + " is not a " + widths_text + " entry");
+        else if (bank_width != 0U && bank_width != site.bits)
+            fail(site.tensor + (wide ? " mixes the gate/up pair widths of the layer" : " mixes the down pair widths of the layer"));
         else if (site.rows != (wide ? rule.expert_width : rule.hidden) || site.columns != (wide ? rule.hidden : rule.expert_width))
-            why = site.tensor + " is " + std::to_string(site.rows) + " x " + std::to_string(site.columns) + ", not the checkpoint shape";
+            fail(site.tensor + " is " + std::to_string(site.rows) + " x " + std::to_string(site.columns) + ", not the checkpoint shape");
         else {
             auto& slot = layer[std::size_t{name->expert} * kRoutedMatrices + name->matrix];
             count[name->layer] += slot == nullptr ? 1U : 0U;
             slot = &site;
-            width[name->layer] = site.bits;
+            bank_width = site.bits;
         }
     }
     plan.layers.resize(found.size());
-    plan.bits.assign(found.size(), 0U);
+    plan.widths.resize(found.size());
     for (unsigned l = 0; l < found.size(); ++l) {
         if (found[l].empty()) continue;
         std::string why = defect[l];
@@ -102,7 +125,7 @@ template <class Parse, class LayerDefect>
             continue;
         }
         plan.layers[l] = std::move(found[l]);
-        plan.bits[l] = width[l];
+        plan.widths[l] = width[l];
         ++plan.replaced;
     }
     return plan;
