@@ -517,6 +517,8 @@ int main(int argc, char** argv) {
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
+        if (!loop.looped() && tier == strix::profile::Name::quality)
+            throw std::invalid_argument("--profile quality requires --loop-spec MODEL.toml and a non-native --loop depth");
         if (!loop.looped() && options.profile && *options.profile != strix::profile::Name::fast)
             throw std::invalid_argument("--profile: this server resolves only fast at the native depth "
                                         "(a tier is the looped depth's)");

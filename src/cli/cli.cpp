@@ -537,8 +537,18 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     }
     // --loop / STRIX_LOOP: one decision with strix-serve (strix/profile/loop.hpp); printed with the effective config.
     const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
-    if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
+    const bool depth = profile::loop::binds_depth(entry.family, command.backend);
+    if ((!req.print_effective_config && !req.dry_run) || depth) profile::loop::admit(loop, depth);
+    if (depth && loop.reported()) {
+        if (req.verb == Verb::serve && req.profile == profile::Name::quality && !loop.changes_schedule())
+            invalid("--profile quality requires a non-native --loop depth for HIP serving");
+        if (std::ranges::find(command.args, "--loop") != command.args.end() ||
+            std::ranges::find(command.args, "--loop-spec") != command.args.end())
+            invalid("specify --loop before engine arguments; the launcher supplies --loop-spec");
+        command.args.insert(command.args.end(), {"--loop", std::to_string(loop.passes),
+                                                 "--loop-spec", (data / entry.description).string()});
+    }
     profile::rot_lut::Scope rot_lut;
     if (!req.rot_lut.empty() && command.launch_kind != model::LaunchKind::service_shell) {
         if (req.dry_run) out << "# --rot-lut " << req.rot_lut << '\n';

@@ -55,7 +55,7 @@ arms = ["mtp", "lookup"]
 # recalibrated for depth 4. --loop is a quality-profile option, never a default. The adapter data: trained at 4
 # passes (conditioning slots saturate there), LoRA alpha 32, extrapolation omega 0.15 on thinking rows from 3 passes.
 # The Qwen 27B HIP engine executes it (strix-hip-qwen35-decode --loop N --loop-spec this file --loop-adapter FILE);
-# the launchers still refuse a run-time depth (profile::loop::admit) until they forward the adapter to the engine.
+# the HIP run and serve launchers supply this specification and resolve the sidecar beside the model.
 [loop]
 first = 24
 last = 39
@@ -75,6 +75,10 @@ native_kv = "bf16"
 
 [presets.exact]
 levers = "exact"
+
+[presets.quality]
+levers = "exact"
+loop = "auto"
 
 [presets.fast]
 levers = "fast"

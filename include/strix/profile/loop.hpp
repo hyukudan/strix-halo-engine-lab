@@ -86,9 +86,10 @@ void resolve_exit(Decision& d, const core::LoopSpec&, const char* option, const 
 // `exit_option` is the --loop-exit text (empty: unset; STRIX_LOOP_EXIT then).
 [[nodiscard]] Decision launch(const model_description::ModelDescription* description, std::optional<Name> tier,
                               std::string_view option, std::string_view exit_option = {});
-// A launch through the common launchers (not an inspection) is admitted only at the native schedule until they
-// forward a depth adapter: std::invalid_argument naming the depth and the native entry point that executes it
-// otherwise. An engine with its own binding resolves the depth itself (strix/serve/loop_cli.hpp).
-void admit(const Decision&);
+// Only a route that passes the model declaration to a fixed-depth executor can change the schedule.
+[[nodiscard]] constexpr bool binds_depth(std::string_view family, std::string_view backend) {
+    return family == "qwen35" && backend == "hip";
+}
+void admit(const Decision&, bool fixed_depth = false);
 
 }  // namespace strix::profile::loop

@@ -377,7 +377,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         };
         // --loop / STRIX_LOOP: the decision shared with the strix launcher.
         const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop, request.loop_exit);
-        if (!request.print) profile::loop::admit(loop);
+        // An external launcher rechecks admission against the installed route and supplies --loop-spec.
+        const bool external_depth = !factory && shell.launch &&
+            profile::loop::binds_depth(selection.model.family, backend);
+        if (!request.print) profile::loop::admit(loop, external_depth);
         if (request.print && (n_rank_inspection || (request.asset.empty() && selection.arguments.empty()))) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
             auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement, width).config;
@@ -399,7 +402,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                                                   !request.print, selection.arguments));
         width.forward(selection.arguments);
         const bool external_cuda = backend == "cuda" && !(factory && factory->serves_cuda);
-        if ((preset_requested || placement_requested) && (!factory || external_cuda) && shell.launch) {
+        if ((preset_requested || placement_requested || (external_depth && loop.reported())) && (!factory || external_cuda) && shell.launch) {
             // The native handoff carries the whole query (device count, placement) to the backend launcher, which
             // resolves it again; refuse here first so no launch starts for a form one engine does not execute.
             if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);

@@ -54,7 +54,7 @@ value, `--print-effective-config` adds a `loop` member (value, origin, passes, n
 Default configurations print as before.
 
 The generic launchers refuse a schedule change without an executable depth binding and give the
-reason; inspection (`--print-effective-config`, `--dry-run`) still reports the plan. `off` and the native depth
+reason. Model-only inspection (`--print-effective-config`) still reports the plan. `off` and the native depth
 run the same program as before, bit for bit.
 
 ## Profile `quality`
@@ -93,6 +93,11 @@ reports `depth-binding-unavailable` during inspection. These fields describe
 selection and do not establish a quality gain.
 
 ## Qwen3.8-27B on HIP
+
+`strix run`, `strix serve` and the native handoff from `strix-serve` supply
+the registered TOML and resolved pass count. For example, inspect the command
+with `strix serve qwen3.8-27b --backend hip --asset MODEL.gguf --profile quality --dry-run`.
+Quality serving requires a non-native depth. Omit the quality profile for native serving.
 
 `strix-hip-qwen35-decode` and `strix-hip-qwen35-serve` share the depth,
 arithmetic and drafter resolvers. Pass `--loop-spec models/qwen3.8-27b.toml`

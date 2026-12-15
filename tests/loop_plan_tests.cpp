@@ -186,6 +186,7 @@ void resolver() {
     check(loop::resolve(qwen, Name::fast, "auto", nullptr).passes == 1, "auto outside quality");
     check(loop::resolve(ink, Name::quality, nullptr, nullptr).passes == 3, "Inkling quality keeps native");
     check(loop::resolve(qwen, Name::fast, "3", nullptr).plan.order() == "0..7, (8..15)*3, 16..23", "explicit plan");
+    loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr), true);
     refuses("launch admission", "common launchers", [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
     // The refusal names the launcher gap and the native entry point; it never claims that no engine runs the depth.
     refuses("launch admission names the native entry point", "strix-hip-qwen35-decode --loop N --loop-spec",
