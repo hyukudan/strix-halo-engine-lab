@@ -959,6 +959,7 @@ struct CohortRequest {
     // The sampler's options for a sampled request (request identity, acceptance). An engine that replaces its own
     // job sampler passes the options that sampler would have had, so a seeded request keeps its draws.
     TokenSamplerOptions sampler_options{};
+    std::shared_ptr<SamplingHistory> sampling_history{};
     std::function<bool()> cancelled = {};
     std::function<void(std::uint64_t)> prefilled = {}; // completed prompt rows before the anchor
     // Called after the backend commits, with the emitted prefix through stop.

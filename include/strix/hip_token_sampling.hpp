@@ -5,6 +5,9 @@
 #include <span>
 #include <vector>
 namespace strix {
+struct LogitPatch;
+// The caller owns a writable target scratch row. Enqueue only nonempty edits.
+void patch_hip_logits_row(const ExecutionBufferAddress&, std::uint32_t vocabulary, void* stream, const LogitPatch&);
 // Copies one FP32 vocabulary row from device memory into `out` on `stream`
 // and waits for it; the producer of the row must already be ordered before.
 void read_hip_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary, void* stream, std::span<float> out);

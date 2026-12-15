@@ -215,6 +215,21 @@ struct BatchForward::Impl {
     // STRIX_DS41_TRELLIS_HEADOUT (as DeviceForward): a step of R > 1 rows writes the head to head_rows ([slice k][max_rows]
     // [count], in place, R5..7 as 8 rows; not in the workspace bytes, like the trellis weights), R1 writes logits in place
     bool headout = false, head_rows_valid = false;
+    std::array<std::uint32_t, batch_rows::physical_rows> sampling_inputs{};
+    void patch_sample_rows(TokenSampler& sampler, std::span<const DeviceSampleRow> rows) {
+        if (!sampler.history) return;
+        const auto vocab = model.config.vocab_size;
+        auto shadow_state = rows.size() > 1 ? sampler.history->preview() : nullptr;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (i) {
+                // A later row is kept only if the previous pick matched its draft input.
+                const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
+                shadow_state->commit(sampling_inputs.at(offset / (sizeof(float) * vocab)));
+            }
+            patch_hip_logits_row(rows[i].logits, vocab, stream,
+                                 shadow_state ? shadow_state->patch() : sampler.history->patch());
+        }
+    }
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;

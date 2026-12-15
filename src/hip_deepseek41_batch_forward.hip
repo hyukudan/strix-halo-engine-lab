@@ -440,6 +440,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     };
     std::vector<Segment> segments;
     for (std::uint32_t r = 0; r < R; ++r) {
+        if (m.options.sampling) m.sampling_inputs.at(r) = rows[r].token;
         if (rows[r].slot >= m.slots.size()) throw std::invalid_argument("deepseek41 batch forward: no such slot");
         if (rows[r].token >= c.vocab_size) throw std::invalid_argument("deepseek41 batch forward: token outside the vocabulary");
         if ((sampled_rows & wire_row_bit(r)) != 0U) {
@@ -2311,6 +2312,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                     if (used == first) continue;
                     const auto request = std::span(request_rows).subspan(first, used - first);
+                    m.patch_sample_rows(*samplers[g.slot], request);
                     if (device_token_sampling_enabled(samplers[g.slot]->policy())) {
                         device_next[groups] = first;
                         device_groups[groups++] = {samplers[g.slot], request};

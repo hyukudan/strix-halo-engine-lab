@@ -2527,6 +2527,7 @@ void CohortDecoder::admit() {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
             lane->sampler = std::make_shared<TokenSampler>(lane->request.sampling, lane->request.sampler_options);
+            lane->sampler->history = lane->request.sampling_history;
             lane->result.sampling = "sampling-v1";
             if (config_.sampled_drafts && can_sample_round_drafts(backend_, lane->sampler->options().acceptance)) {
                 lane->sampled_drafts = true;

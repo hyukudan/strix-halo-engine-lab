@@ -2612,6 +2612,8 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
         serve::apply_model_sampling_defaults(config, sampling_defaults::temperature,
                                              sampling_defaults::top_p, sampling_defaults::min_p);
         config.infer_filter_temperature = true;
+        const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+        config.thinking_loop_guard = !baseline || !*baseline || baseline[0] == '0';
     }
     config.stop_tokens.clear();
     for (const auto stop : sampling_defaults::stop_tokens)

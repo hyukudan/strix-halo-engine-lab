@@ -1,3 +1,4 @@
+#include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_html.hpp"
 #include "strix/dist/transport.hpp"
@@ -497,6 +498,7 @@ struct ApiService::Impl {
         return TokenMemo::enabled_by_default() ? token_memo.encode(*tokenizer, text, true) : tokenizer->encode(text, true);
     }
     GenerationQueue& queue;
+    std::shared_ptr<LoopMetrics> loop_metrics = std::make_shared<LoopMetrics>();
     std::uint64_t context_tokens;
     bool engine_samples;
     std::mutex mutex;
@@ -1443,6 +1445,8 @@ struct ApiService::Impl {
         const auto* policy = options && options->is_object() ? options->find("thinking_policy") : nullptr;
         const bool fields = options && options->is_object() &&
             (options->find("max_thinking_tokens") || options->find("answer_room_tokens"));
+        if (config.thinking_loop_guard && params.temperature > 0 && prompt.thinking && !policy && fields &&
+            !options->find("answer_room_tokens")) return base;
         if (!policy && !fields) {
             if (base && !base->program && !base->thinking) {
                 auto selection = std::make_shared<ConstraintSpec>(*base);
@@ -1728,7 +1732,7 @@ struct ApiService::Impl {
     std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
         const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
         std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
-        std::uint32_t session_anchor = 0) {
+        std::uint32_t session_anchor = 0, bool thinking = false) {
         const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (prompt.size() < config.minimum_prompt_tokens)
             throw ApiError(400, "invalid_request_error", "prompt requires at least " +
@@ -1779,6 +1783,37 @@ struct ApiService::Impl {
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
+        if (config.thinking_loop_guard && thinking && sampling.temperature > 0) {
+            const auto* options = body.find("strix");
+            const auto* mode = options ? options->find("think_loop_guard") : nullptr;
+            const auto* cap = options ? options->find("max_thinking_tokens") : nullptr;
+            if (mode && (!mode->is_string() || (mode->as_string() != "off" && mode->as_string() != "on")))
+                throw ApiError(400, "invalid_request_error", "expected on or off", "strix.think_loop_guard");
+            const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()) : std::nullopt;
+            if (cap && (!limit || !*limit || *limit > UINT32_MAX || (mode && mode->as_string() == "off")))
+                throw ApiError(400, "invalid_request_error", "expected a positive budget with guard enabled", "strix.max_thinking_tokens");
+            const auto end = tokenizer->find(config.reasoning_end_marker);
+            if ((!mode || mode->as_string() != "off") && end < tokenizer->vocab_size() &&
+                std::find(job.stop_tokens.begin(), job.stop_tokens.end(), end) == job.stop_tokens.end()) {
+                const auto* kwargs = body.find("chat_template_kwargs");
+                const auto* effort = kwargs ? kwargs->find("reasoning_effort") : nullptr;
+                if (!effort) effort = body.find("reasoning_effort");
+                const auto word = effort && effort->is_string() ? effort->as_string() : std::string{};
+                const auto numeric = exact_integer(effort && effort->is_number() ? effort->number_source() : word);
+                const auto level = numeric ? static_cast<unsigned>(*numeric) :
+                    word == "max" ? 100U : word == "low" ? 50U : word == "minimal" ? 25U : 75U;
+                const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit.value_or(0)));
+                std::vector<unsigned> boundaries, breakers;
+                for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
+                    const auto ids = tokenizer->encode(piece, false);
+                    if (ids.size() != 1) continue;
+                    breakers.push_back(ids.front());
+                    if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
+                }
+                job.sampling.history = std::make_shared<ThinkingLoopGuard>(end, budget, loop_metrics,
+                    std::move(boundaries), std::move(breakers));
+            }
+        }
         if (config.session_error_envelope && config.sessions_enabled) {
             if (const auto* session = body.find("session")) {
                 if (!session->is_string()) throw SessionApiError(400,"invalid_request","session must be a string");
@@ -2150,7 +2185,7 @@ struct ApiService::Impl {
         const auto spec = constraint(body, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         queue_headers(response, *ticket);
         const auto id = completion_id(config.chat_id_prefix);
         const auto created = unix_now();
@@ -2525,7 +2560,7 @@ struct ApiService::Impl {
         const auto limit = max_tokens(chat, prompt.tokens.size());
         const auto spec = constraint(body, prompt, params, stops, limit, true);
         auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2912,7 +2947,7 @@ struct ApiService::Impl {
         const auto spec = constraint(chat, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("msg_") : random_id("msg_");
         RecentRequest entry{id, "messages", "ok", unix_now()};
@@ -3091,6 +3126,10 @@ struct ApiService::Impl {
         const auto lat = queue.latency();
         Json out = Json::object();
         out.set("schema", Json("strix-serve-status-v1"));
+        out.set("thinking_tokens", Json(loop_metrics->thinking.load()));
+        out.set("answer_tokens", Json(loop_metrics->answer.load()));
+        out.set("uniq4", Json(static_cast<double>(loop_metrics->uniq4.load())));
+        out.set("loop_interventions", Json(loop_metrics->interventions.load()));
         if (config.capabilities) out.set("capabilities_id", Json(capabilities_id));
         out.set("model", Json(config.model_id));
         out.set("engine", Json(config.engine_description));

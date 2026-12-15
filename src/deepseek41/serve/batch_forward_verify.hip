@@ -164,7 +164,10 @@ std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::span
     std::uint32_t token = vocab;
     std::exception_ptr error;
     if (sampler) {
-        try { m.decide_sampled_logits(*sampler, std::span(&row, 1U), std::span(&token, 1U)); }
+        try {
+            m.patch_sample_rows(*sampler, std::span(&row, 1U));
+            m.decide_sampled_logits(*sampler, std::span(&row, 1U), std::span(&token, 1U));
+        }
         catch (...) { error = std::current_exception(); }
     }
     m.publish_sampled_tokens(std::span(&token, 1U), 4U);
@@ -214,6 +217,7 @@ void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> ro
                 auto end = first + 1U;
                 while (end < rows.size() && rows[end].sampler == rows[first].sampler) ++end;
                 const auto request = std::span<const DeviceSampleRow>(request_rows).subspan(first, end - first);
+                m.patch_sample_rows(*rows[first].sampler, request);
                 if (device_token_sampling_enabled(rows[first].sampler->policy())) {
                     device_first[groups] = first;
                     device_groups[groups++] = {rows[first].sampler, request};

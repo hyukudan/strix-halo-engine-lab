@@ -1,4 +1,5 @@
 #include "strix/hip_token_sampling.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <hip/hip_runtime.h>
 #include <stdexcept>
@@ -6,6 +7,7 @@
 
 namespace strix {
 namespace {
+#include "core/token_sampling_patch.inl"
 std::uint64_t row_bytes(const ExecutionBufferAddress& row, std::uint32_t vocabulary) {
     const auto bytes = static_cast<std::uint64_t>(vocabulary) * sizeof(float);
     if (!row.address || row.bytes < bytes)
@@ -13,6 +15,16 @@ std::uint64_t row_bytes(const ExecutionBufferAddress& row, std::uint32_t vocabul
     return bytes;
 }
 }  // namespace
+
+void patch_hip_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary, void* stream,
+                          const LogitPatch& patch) {
+    if (!patch.size && patch.force == UINT32_MAX) return;
+    (void)row_bytes(row, vocabulary);
+    patch_target_logits<<<1, 32, 0, static_cast<hipStream_t>(stream)>>>(
+        reinterpret_cast<float*>(row.address), vocabulary, patch);
+    if (const auto status = hipGetLastError(); status != hipSuccess)
+        throw std::runtime_error(hipGetErrorString(status));
+}
 
 void read_hip_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary, void* stream,
                          std::span<float> out) {
