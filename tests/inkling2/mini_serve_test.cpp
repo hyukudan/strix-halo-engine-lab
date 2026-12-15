@@ -748,9 +748,42 @@ void socket_startup(const sv::ServiceFactory& factory, const char* backend, bool
         }
         const auto replica = sv::replica_state_from_status(body);
         require(replica && replica->healthy && replica->capacity.slots_total == 2, "ready replica advertised wrong capacity");
+        for (const auto* target : {"/api/version", "/api/tags"}) {
+            request.method = "GET";
+            request.target = target;
+            request.headers.clear();
+            request.body = {};
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200, "Inkling Ollama discovery route did not return 200");
+        }
         request.method = "POST";
-        request.target = "/v1/chat/completions";
         request.headers = {{"Content-Type", "application/json"}};
+        request.target = "/v1/responses";
+        request.body = R"({"model":"inkling2-mini","input":"ab","max_output_tokens":4})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"output\"") != std::string::npos,
+                    "Inkling /v1/responses did not return 200 with output");
+        }
+        request.target = "/api/chat";
+        request.body = R"({"model":"inkling2-mini","messages":[{"role":"user","content":"ab"}],"stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"message\"") != std::string::npos,
+                    "Inkling /api/chat did not return 200 with message");
+        }
+        request.target = "/api/generate";
+        request.body = R"({"model":"inkling2-mini","prompt":"ab","stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"response\"") != std::string::npos,
+                    "Inkling /api/generate did not return 200 with response");
+        }
+        request.target = "/v1/chat/completions";
         request.body = sample_request;
         const auto sample = sv::http_fetch(request, body);
         if (!sample.ok) throw std::runtime_error(request.target + ": " + sample.error);

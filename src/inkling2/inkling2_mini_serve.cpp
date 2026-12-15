@@ -593,8 +593,8 @@ private:
         config.default_thinking = false;
         config.default_max_tokens = 256;
         config.stop_tokens = {kMiniEosToken};
-        config.responses = false;
-        config.ollama_api = false;
+        config.responses = true;
+        config.ollama_api = true;
         const std::string image_refusal = !opt.vision ? "Inkling image input is disabled (--no-vision)"
             : !device_.backend->supports_embed_rows() ? "Inkling backend does not support image embedding rows"
             : !device_.media ? "Inkling image input requires loaded vision weights and projector" : "";
