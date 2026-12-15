@@ -1696,6 +1696,12 @@ void test_planned_device_bytes(const std::string& dir, const wei::Digest256& che
               "planned device bytes: windowed head counts window rows only");
         check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{head->rows, 1U}) == 0U,
               "planned device bytes: out-of-range head window returns 0");
+        const hy::RowWindowMap site_half{{head->tensor, hy::RowWindow{0U, head->rows / 2U}}};
+        check(hy::planned_device_bytes(ov, 64U, {}, &site_half) == mat_half + a8_64,
+              "planned device bytes: per-site window overrides matrix rows");
+        const hy::RowWindowMap site_bad{{head->tensor, hy::RowWindow{head->rows, 1U}}};
+        check(hy::planned_device_bytes(ov, 64U, {}, &site_bad) == 0U,
+              "planned device bytes: out-of-range per-site window returns 0");
         check(hy::planned_device_bytes(ov, 0U) == 0U, "planned device bytes: 0 max_rows returns 0");
 
         // Wide FP16 input pack included only for wide == f16 && max_rows >= kWideFromRows.

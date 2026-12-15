@@ -12,7 +12,7 @@
 namespace {
 namespace dev = strix::hip_rot_lut;
 struct Calls {
-    unsigned packs = 0, projections = 0, fail_at = 0;
+    unsigned packs = 0, projections = 0, fail_at = 0, expected_lane_rows = dev::kLaneScheduleRows;
     const std::uint32_t* codes = nullptr;
     const float* scales = nullptr;
     unsigned rows = 0, width = 0;
@@ -55,7 +55,7 @@ hipError_t pack_a8(const float* input, unsigned rows, unsigned columns, std::uin
 hipError_t integer(const MatrixView& view, const std::uint32_t* codes, const float* scales, unsigned rows,
                    float* out, hipStream_t stream, unsigned lane_rows) {
     require(stream == &calls && codes == calls.codes && scales == calls.scales && rows == calls.rows &&
-            view.columns == calls.width && lane_rows == kLaneScheduleRows, "consumer pack, shape, stream or schedule");
+            view.columns == calls.width && lane_rows == calls.expected_lane_rows, "consumer pack, shape, stream or schedule");
     if (++calls.projections == calls.fail_at) return hipErrorInvalidValue;
     for (unsigned r = 0; r < rows; ++r)
         for (unsigned c = 0; c < view.rows; ++c)
@@ -89,6 +89,12 @@ void group() {
     calls = {};
     calls.fail_at = 2U;
     require(launch() == hipErrorInvalidValue && calls.packs == 1U && calls.projections == 2U, "stop on projection error");
+    calls = {};
+    calls.expected_lane_rows = dev::kMaxRowsValu;
+    require(dev::project_integer_group(x.data(), rows, width, codes.data(), scales.data(), capacity, 3U,
+        [&](std::size_t i) { return dev::IntegerTarget{&views[i], out[i]}; }, &calls, dev::kMaxRowsValu) == hipSuccess &&
+            calls.packs == 3U && calls.projections == 9U,
+            "forward custom lane_rows schedule");
 }
 void shortlist(unsigned bits) {
     using Head = strix::spec::dflash::DraftHead;

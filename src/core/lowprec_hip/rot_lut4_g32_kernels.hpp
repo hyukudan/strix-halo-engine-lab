@@ -48,6 +48,7 @@
 #include "core/lds_barrier.hpp"
 #include "core/lowprec_hip/rot_lut_lane.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
+#include "ops/glu/glu.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
@@ -71,7 +72,7 @@ using Bits16x16 = std::uint16_t __attribute__((ext_vector_type(16)));
 // takes the lane schedule when the tensor schedule is available (a default an owner may replace with its own
 // measurement; both schedules are the same identity, so the choice never changes a bit). kMaxRowsInteger: the grid
 // limit of the tensor schedule.
-inline constexpr unsigned kMaxRowsValu = 4U, kLaneScheduleRows = 3U, kMaxRowsInteger = 65535U, kMaxWavesF16 = 8U;
+inline constexpr unsigned kMaxRowsValu = 8U, kLaneScheduleRows = 3U, kMaxRowsInteger = 65535U, kMaxWavesF16 = 8U;
 
 // Input pack (A8): codes[row * width / 8 + block * 32 + lane], scales[row * width / 256 + block].
 struct PackA8Args {
@@ -79,6 +80,25 @@ struct PackA8Args {
     iu4r_a8::ActivationWords* codes;   // rows x width / 8
     float* scales;                     // rows x width / 256
     unsigned rows, width;
+};
+// Input pack (A8) fused with clamped FP32 SwiGLU (ops::glu::DeclaredExp, Round::none): exact same bits as
+// enqueue_swiglu_f32 followed by pack_a8, without materializing the FP32 intermediate buffer.
+struct PackSwigluA8Args {
+    const float* gate;                 // rows x width
+    const float* up;                   // rows x width
+    float limit;
+    iu4r_a8::ActivationWords* codes;   // rows x width / 8
+    float* scales;                     // rows x width / 256
+    unsigned rows, width;
+};
+// Input pack (A8) from two split row halves: first[row][0 .. half_width), second[row][0 .. half_width) forming
+// contiguous logical rows of width = 2 * half_width (even when half_width is not a multiple of 256).
+struct PackA8HalvesArgs {
+    const float* first;                // rows x half_width
+    const float* second;               // rows x half_width
+    iu4r_a8::ActivationWords* codes;   // rows x (2 * half_width) / 8
+    float* scales;                     // rows x (2 * half_width) / 256
+    unsigned rows, half_width;
 };
 // Input pack (FP16): rows x width rotated values.
 struct PackF16Args {
@@ -128,6 +148,35 @@ __global__ __launch_bounds__(32) void pack_a8(PackA8Args p) {
                           p.scales + static_cast<std::size_t>(row) * (p.width / fmt::kTile));
 }
 
+__global__ __launch_bounds__(32) void pack_swiglu_a8(PackSwigluA8Args p) {
+    const unsigned row = blockIdx.y;
+    const std::size_t offset = static_cast<std::size_t>(row) * p.width;
+    const float* gate = p.gate + offset;
+    const float* up = p.up + offset;
+    const float limit = p.limit;
+    iu4r::stage_row_block(
+        [gate, up, limit](unsigned k) {
+            return ops::glu::swiglu<ops::glu::DeclaredExp, ops::glu::Round::none>(gate[k], up[k], limit);
+        },
+        threadIdx.x, blockIdx.x,
+        p.codes + static_cast<std::size_t>(row) * (p.width / 8U),
+        p.scales + static_cast<std::size_t>(row) * (p.width / fmt::kTile));
+}
+
+__global__ __launch_bounds__(32) void pack_a8_halves(PackA8HalvesArgs p) {
+    const unsigned row = blockIdx.y;
+    const unsigned half = p.half_width;
+    const unsigned width = 2U * half;
+    const std::size_t offset = static_cast<std::size_t>(row) * half;
+    const float* first = p.first + offset;
+    const float* second = p.second + offset;
+    iu4r::stage_row_block(
+        [first, second, half](unsigned k) { return k < half ? first[k] : second[k - half]; },
+        threadIdx.x, blockIdx.x,
+        p.codes + static_cast<std::size_t>(row) * (width / 8U),
+        p.scales + static_cast<std::size_t>(row) * (width / fmt::kTile));
+}
+
 __global__ __launch_bounds__(32) void pack_f16(PackF16Args p) {
     const unsigned lane = threadIdx.x;
     const std::size_t at = static_cast<std::size_t>(blockIdx.y) * p.width + blockIdx.x * fmt::kTile + lane * 8U;
@@ -141,7 +190,7 @@ __global__ __launch_bounds__(32) void pack_f16(PackF16Args p) {
 
 inline constexpr unsigned kRowsValuAhead = rot_lut_lane::kAhead;
 
-// M = 1 .. 4: grid = outputs, one wave each. A single weight decode serves all M rows.
+// M = 1 .. kMaxRowsValu (8): grid = outputs, one wave each. A single weight decode serves all M rows.
 template <unsigned Bits, unsigned M, unsigned Ahead = kRowsValuAhead>
 __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     static_assert(M >= 1U && M <= kMaxRowsValu);
@@ -417,12 +466,25 @@ inline hipError_t launch_pack_a8(const PackA8Args& p, hipStream_t stream) {
     STRIX_HIP_LAUNCH_GGL(Wave32, pack_a8, dim3(p.width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
     return hipGetLastError();
 }
+inline hipError_t launch_pack_swiglu_a8(const PackSwigluA8Args& p, hipStream_t stream) {
+    if (!shape_admitted(1U, p.rows, p.width)) return hipErrorInvalidValue;
+    STRIX_HIP_LAUNCH_GGL(Wave32, pack_swiglu_a8, dim3(p.width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
+    return hipGetLastError();
+}
+inline hipError_t launch_pack_a8_halves(const PackA8HalvesArgs& p, hipStream_t stream) {
+    if (p.half_width == 0U || p.half_width > (~0U / 2U)) return hipErrorInvalidValue;
+    const unsigned width = 2U * p.half_width;
+    if (!shape_admitted(1U, p.rows, width)) return hipErrorInvalidValue;
+    STRIX_HIP_LAUNCH_GGL(Wave32, pack_a8_halves, dim3(width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
+    return hipGetLastError();
+}
 inline hipError_t launch_pack_f16(const PackF16Args& p, hipStream_t stream) {
     if (!shape_admitted(1U, p.rows, p.width)) return hipErrorInvalidValue;
     STRIX_HIP_LAUNCH_GGL(Wave32, pack_f16, dim3(p.width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
     return hipGetLastError();
 }
-// The lane schedule for exactly p.inputs = 1 .. 4 rows. Ahead selects the tile load-ahead depth (2 = default).
+// The lane schedule for exactly p.inputs = 1 .. kMaxRowsValu (8) rows. Ahead selects the tile load-ahead depth
+// for M <= 4 (2 = default); M = 5 .. 8 cap load-ahead to 1 to keep VGPR occupancy high with zero spills.
 template <unsigned Bits, unsigned Ahead = kRowsValuAhead>
 inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width) || p.inputs > kMaxRowsValu) return hipErrorInvalidValue;
@@ -433,7 +495,11 @@ inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t strea
     case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 1U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 2U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     case 3U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 3U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 4U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 4U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 5U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 5U, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 6U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 6U, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 7U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 7U, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 8U, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     }
     return hipGetLastError();
 }
