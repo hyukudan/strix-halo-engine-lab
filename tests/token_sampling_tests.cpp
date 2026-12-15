@@ -382,6 +382,21 @@ void test_bounded_top_k() {
 }  // namespace
 
 int main() {
+    {
+        strix::DryPenalty dry;
+        for (auto id : {1U, 2U, 3U, 7U, 1U, 2U, 3U}) dry.push(id);
+        strix::LogitPatch patch;
+        dry.append(patch);
+        if (patch.size != 1 || patch.entries[0].token != 7 || patch.entries[0].delta != -0.8F) return 1;
+        dry.push(0, true);
+        for (auto id : {1U, 2U, 3U}) dry.push(id);
+        patch = {};
+        dry.append(patch);
+        if (patch.size) return 1;
+        for (unsigned id = 100; id < 4300; ++id) dry.push(id);
+        dry.append(patch);
+        if (patch.size) return 1;
+    }
     test_policy_and_distribution();
     test_history_point_draft();
     test_single_decision();

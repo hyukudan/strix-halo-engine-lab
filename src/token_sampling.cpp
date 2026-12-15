@@ -519,6 +519,7 @@ double TokenSampler::draft_uniform(std::uint64_t position) const {
 }
 
 void TokenSampler::count(const TokenDecision& decision) noexcept {
+    if (history) history->commit(decision.token);
     if(!decision.drafted) ++stats_.plain; else if(decision.accepted) ++stats_.accepted; else ++stats_.rejected;
     if(decision.forced) ++stats_.forced;
 }

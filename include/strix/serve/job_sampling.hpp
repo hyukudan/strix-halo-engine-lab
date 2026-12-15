@@ -36,7 +36,9 @@ namespace strix::serve {
     const auto policy = job_sampling_policy(s);
     validate_token_sampling_policy(policy);
     if (!token_sampling_enabled(policy)) throw std::invalid_argument("temperature is too small to sample with");
-    return std::make_shared<TokenSampler>(policy, options);
+    auto sampler = std::make_shared<TokenSampler>(policy, options);
+    sampler->history = s.history;
+    return sampler;
 }
 
 [[nodiscard]] inline std::shared_ptr<TokenSampler> make_job_sampler(const SamplingParameters& s,

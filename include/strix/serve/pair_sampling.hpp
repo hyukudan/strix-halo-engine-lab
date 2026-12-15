@@ -24,7 +24,7 @@ inline bool pair_sampling_replays_seeds() { return !token_sampling_request_ident
 inline std::optional<TokenSampler> make_pair_sampler(const GenerationJob& job, const TokenSamplerOptions& options = {}) {
     const auto shared = make_job_sampler(job.sampling, options);
     if (!shared) return std::nullopt;
-    return std::optional<TokenSampler>(std::in_place, shared->policy(), shared->options());
+    return std::move(*shared);
 }
 
 struct PairSamplingRow {

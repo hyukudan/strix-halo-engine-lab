@@ -33,6 +33,7 @@ namespace strix::levers {
 struct LeverSet;
 }
 
+namespace strix { struct SamplingHistory; }
 namespace strix::serve {
 
 class ConstraintProgram;
@@ -126,6 +127,7 @@ struct SamplingParameters {
     double min_p = 0.0;
     std::uint64_t seed = 0;
     bool seeded = false;
+    std::shared_ptr<SamplingHistory> history{};
 };
 
 // A coalesced host snapshot: computed prefill and restored cache counts are separate.
