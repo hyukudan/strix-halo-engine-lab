@@ -1239,7 +1239,9 @@ std::vector<std::uint32_t> plan_streamed(std::uint64_t budget_experts, std::uint
 }  // namespace
 
 struct CudaPrefill::Impl::Decode {
-    static constexpr std::size_t kParamsPos = 0, kParamsTokens = 128 * 8, kParamsCand = 128 * 12, kParamsBytes = 128 * 24;
+    // Separate position, token and candidate planes. Graphs retain their
+    // addresses, so size them once for the largest admitted step.
+    const std::size_t param_rows;
     // Engram reads (o.engram == "file"); a prefetched job for the token `pf_token` at position `pf_position`
     std::unique_ptr<EngramIoThread> engram_io;
     // STRIX_DS41_CUDA_ENGRAM_CHECK=1 (diagnostics): every job's records read again through a plain buffered stream once
@@ -1308,9 +1310,9 @@ struct CudaPrefill::Impl::Decode {
     // boundary sections (io.sections_cut): staging on the device, the pinned copy the step's last segment fills
     DeviceBuffer<std::uint8_t> sec_dev;
     PinnedBuffer sec_host;
-    explicit Decode(const at::DecodeAllocationOptions& options) {
-        params.resize(kParamsBytes, true);
-        std::memset(params.get(), 0, kParamsBytes);
+    explicit Decode(const at::DecodeAllocationOptions& options) : param_rows(std::max<std::size_t>(128U, options.rows)) {
+        params.resize(param_rows * 24U, true);
+        std::memset(params.get(), 0, params.size());
         const auto a = at::decode_allocations(options);
         pos.resize(a.bytes("pos") / sizeof(std::uint64_t));
         kvrows.resize(a.bytes("kvrows") / sizeof(float));
@@ -4072,9 +4074,9 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     require(sweep || resident || hooked || o.decode_sparse_experts, "a step over non-resident expert layers needs decode_sparse_experts");
 
     // host parameters of the step (read by the step's own copies)
-    auto* hpos = reinterpret_cast<std::uint64_t*>(D.params.get() + Impl::Decode::kParamsPos);
-    auto* htok = reinterpret_cast<std::uint32_t*>(D.params.get() + Impl::Decode::kParamsTokens);
-    auto* hcand = reinterpret_cast<std::uint32_t*>(D.params.get() + Impl::Decode::kParamsCand);
+    auto* hpos = reinterpret_cast<std::uint64_t*>(D.params.get());
+    auto* htok = reinterpret_cast<std::uint32_t*>(D.params.get() + D.param_rows * 8U);
+    auto* hcand = reinterpret_cast<std::uint32_t*>(D.params.get() + D.param_rows * 12U);
     for (std::uint32_t r = 0; r < R; ++r) {
         hpos[r] = P + r;
         htok[r] = tokens[r];
