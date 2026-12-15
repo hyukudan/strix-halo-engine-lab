@@ -2472,6 +2472,12 @@ int main(int argc, char** argv) {
                 emit("{\"event\":\"prompt_timing\",\"rows\":" + std::to_string(count) +
                      ",\"windows\":" + std::to_string(windows) + ",\"seconds\":" + std::to_string(elapsed) +
                      ",\"tok_s\":" + std::to_string(count / elapsed) + "}");
+                // Snapshot after the timer stops. Each arena reports cumulative
+                // transfers since open, independently of interleaved decode.
+                if (pack_plan && o.prompt_rows && count > max_rows) {
+                    const auto counters = tier->tier3_json();
+                    if (!counters.empty()) emit("{\"event\":\"prompt_tier_total\"," + counters + "}");
+                }
             }
             if (count) prefetch_row0(next);
             return next;

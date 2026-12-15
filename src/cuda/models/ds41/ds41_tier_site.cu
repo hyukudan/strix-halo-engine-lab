@@ -999,6 +999,13 @@ std::string TierSite::tier3_json() const {
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
       << ",\"lookups\":" << s.lookups << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
     j << ",\"bank_keep\":" << (m.three_tier ? m.o.bank_keep : 0U);
+#ifdef SS_DG_MKRES_STATS
+    // Held prompt copies are excluded from the token's disk and miss counters.
+    if (m.o.prompt_rows)
+        j << ",\"mkres_file_bytes\":" << s.mkres_file_bytes << ",\"mkres_h2d_bytes\":" << s.mkres_h2d_bytes
+          << ",\"mkres_wb_bytes\":" << s.mkres_wb_bytes << ",\"mkres_read_ns\":" << s.mkres_read_ns
+          << ",\"resident_ns\":" << s.resident_ns;
+#endif
 #ifdef SS_DG_DISK_QUEUE_ADAPT
     j << ",\"disk_depth_adapt\":" << s.disk_depth_adapt << ",\"disk_depth_active\":" << s.disk_depth_active
       << ",\"disk_depth_changes\":" << s.disk_depth_changes;
