@@ -5061,6 +5061,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
     cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
     cc.price_mixed_rows = draft_ranks != 0U && strix::serve::mixed_row_cost_enabled(true);
+    cc.dynamic_draft_gate = draft_ranks != 0U &&
+                            strix::envcfg::flag("STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE", false, strix::EnvFlagMatch::exact);
     if (draft_ranks != 0U && a.dspark_window.starts_with("fixed:")) {
         cc.native_fixed_rows = static_cast<std::uint32_t>(a.dspark_window.back() - '0');
         cc.max_draft = cc.native_fixed_rows - 1U;
@@ -5093,8 +5095,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
                  static_cast<unsigned long long>(cc.group.rows), cc.group_policy.short_rows);
     const char* const draft_mode = draft_ranks != 0U ? "dspark" :
         (cc.max_draft != 0U && cc.context_draft ? "lookup" : "off");
-    std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, mixed row pricing %u)\n",
-                 rank, draft_mode, draft_ranks, cc.draft_live, cc.price_mixed_rows ? 1U : 0U);
+    std::fprintf(stderr, "rank %u: cohort speculation %s (drafter ranks %u, live limit %u, mixed row pricing %u, dynamic draft gate %u)\n",
+                 rank, draft_mode, draft_ranks, cc.draft_live, cc.price_mixed_rows ? 1U : 0U,
+                 cc.dynamic_draft_gate ? 1U : 0U);
     // The cooperative draft is the native BatchSpeculator's: this route's drafter is each slot's owner rank alone.
     const auto coop = dspark_coop(a);
     std::fprintf(stderr, "rank %u: cohort DSpark coop requested %u effective %u%s%s\n", rank, coop.requested ? 1U : 0U,

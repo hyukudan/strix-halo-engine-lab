@@ -2395,9 +2395,212 @@ void test_grouped_draft_preparation() {
     }
 }
 
+void test_dynamic_slot_draft_gate() {
+    // 1. Unit tests of shared SlotDraftGate math and subset selection.
+    {
+        auto cfg = draft_config(2U);
+        cfg.dynamic_draft_gate = true;
+        const auto sched = ds::ds41_cohort_scheduling(cfg);
+        const auto& g = sched.slot_draft_gate;
+        check(g.enabled && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
+              "DS41 dynamic draft gate binds model MoE geometry");
+
+        const sv::CycleCost prior{};
+        const sv::SlotDraftGateLiveCost no_live{};
+        const auto price4 = sv::resolve_slot_draft_gate_price(g, 4U, prior, no_live, false);
+        const auto price8 = sv::resolve_slot_draft_gate_price(g, 8U, prior, no_live, false);
+        const double theta4 = price4.marginal_threshold(4U, g.margin);
+        const double theta8 = price8.marginal_threshold(8U, g.margin);
+        check(theta4 > 0.50 && theta4 < 0.70, "C4 marginal acceptance threshold sits in 0.50..0.70");
+        check(theta8 > 0.70 && theta8 < 0.85, "C8 marginal acceptance threshold sits in 0.70..0.85");
+
+        sv::SlotDraftGate gate;
+        const auto make_states = [&](const std::vector<double>& ewm) {
+            std::vector<sv::SlotDraftGateState> states(ewm.size());
+            for (std::size_t i = 0; i < ewm.size(); ++i) {
+                states[i].ewma = ewm[i];
+                states[i].observations = g.warmup_samples + 5U;
+            }
+            return states;
+        };
+        const auto ptrs = [](std::vector<sv::SlotDraftGateState>& states) {
+            std::vector<sv::SlotDraftGateState*> out(states.size());
+            for (std::size_t i = 0; i < states.size(); ++i) out[i] = &states[i];
+            return out;
+        };
+
+        // C8 all-prose (0.50): 0 slots admitted -> exact C8 plain.
+        {
+            auto st = make_states(std::vector<double>(8U, 0.50));
+            std::vector<std::uint32_t> rooms(8U, 1U);
+            std::vector<std::uint8_t> reprobes(8U, 0U);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            check(res.admitted == 0U && res.gated == 8U && res.reprobes == 0U,
+                  "C8 all-prose gates all 8 slots to plain");
+            check(std::ranges::all_of(rooms, [](auto r) { return r == 0U; }), "C8 all-prose rooms are 0");
+        }
+
+        // C8 mixed (4 code 0.90 + 4 prose 0.45): only the 4 code slots draft.
+        {
+            auto st = make_states({0.90, 0.45, 0.90, 0.45, 0.90, 0.45, 0.90, 0.45});
+            std::vector<std::uint32_t> rooms(8U, 1U);
+            std::vector<std::uint8_t> reprobes(8U, 0U);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            check(res.admitted == 4U && res.gated == 4U && res.reprobes == 0U,
+                  "C8 mixed admits only the 4 high-acceptance slots");
+            for (std::size_t i = 0; i < 8U; ++i)
+                check(rooms[i] == (i % 2U == 0U ? 1U : 0U), "C8 mixed keeps code slots and gates prose slots");
+        }
+
+        // C8 all-code (0.90): all 8 slots draft.
+        {
+            auto st = make_states(std::vector<double>(8U, 0.90));
+            std::vector<std::uint32_t> rooms(8U, 1U);
+            std::vector<std::uint8_t> reprobes(8U, 0U);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            check(res.admitted == 8U && res.gated == 0U, "C8 all-code admits all 8 slots");
+        }
+
+        // C4 mixed (2 code 0.85 + 2 prose 0.40): only the 2 code slots draft.
+        {
+            auto st = make_states({0.85, 0.40, 0.85, 0.40});
+            std::vector<std::uint32_t> rooms(4U, 3U);
+            std::vector<std::uint8_t> reprobes(4U, 0U);
+            const auto res = gate.apply(g, 4U, rooms, ptrs(st), price4, reprobes);
+            check(res.admitted == 2U && res.gated == 2U, "C4 mixed admits only the 2 high-acceptance slots");
+            check(rooms[0] == 3U && rooms[1] == 0U && rooms[2] == 3U && rooms[3] == 0U,
+                  "C4 mixed preserves depth on admitted slots and zeros gated slots");
+        }
+
+        // Live measured cost with shared expert overlap (low row_ms = 2.0 ms) admits medium slots.
+        {
+            const sv::SlotDraftGateLiveCost overlap{86.5, 2.0, 2.0};
+            const auto live_price = sv::resolve_slot_draft_gate_price(g, 8U, prior, overlap, true);
+            auto st = make_states(std::vector<double>(8U, 0.50));
+            std::vector<std::uint32_t> rooms(8U, 1U);
+            std::vector<std::uint8_t> reprobes(8U, 0U);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), live_price, reprobes);
+            check(res.admitted == 8U && res.gated == 0U,
+                  "live measured low marginal row cost admits slots when route overlap makes drafting profitable");
+        }
+
+        // Re-probe throttling (at most 1 gated lane per round) and prose->code recovery.
+        {
+            auto st = make_states(std::vector<double>(8U, 0.40));
+            for (auto& s : st) s.gated_rounds = g.reprobe_interval;
+            std::vector<std::uint32_t> rooms(8U, 1U);
+            std::vector<std::uint8_t> reprobes(8U, 0U);
+            const auto res = gate.apply(g, 8U, rooms, ptrs(st), price8, reprobes);
+            check(res.reprobes == 1U && res.gated == 7U && reprobes[0] == 1U && rooms[0] == 1U,
+                  "periodic re-probe admits at most one due gated lane per round");
+            // On a re-probe hit, next_reprobe shortens for rapid prose->code recovery.
+            st[0].observe(true, g);
+            check(st[0].next_reprobe == g.reprobe_hit_interval && st[0].ewma > 0.40,
+                  "re-probe hit shortens cooldown and raises EWMA");
+            for (int k = 0; k < 12; ++k) st[0].observe(true, g);
+            check(st[0].ewma >= 0.85, "sustained hits lift EWMA above C8 threshold");
+        }
+    }
+
+    // 2. Full CohortDecoder + Ds41CohortDecoder integration at C8 (mixed & all-prose + exact_schedule).
+    struct ControlledDraftOps : DraftOps {
+        explicit ControlledDraftOps(std::uint32_t slots, std::uint32_t high_mask)
+            : DraftOps(slots, 0U, 1U), high_acceptance_mask(high_mask), slot_drafts(slots, 0U) {}
+        std::uint32_t high_acceptance_mask = 0U;
+        std::vector<std::uint64_t> slot_drafts;
+
+        dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position, std::uint32_t room) {
+            ++slot_drafts.at(slot);
+            auto d = DraftOps::draft(slot, anchor, position, room);
+            if (((high_acceptance_mask >> slot) & 1U) != 0U) {
+                // High-acceptance code/JSON slot (~100% first-draft hit).
+                Rows c = taps[slot];
+                c.push_back(anchor);
+                d.tokens[0] = anchor;
+                for (std::uint32_t j = 0U; j < dsp::block_size; ++j) {
+                    const auto next = next_id(c);
+                    d.tokens[j + 1U] = next;
+                    d.confidence[j] = 4.0F;
+                    c.push_back(next);
+                }
+            } else {
+                // Low-acceptance prose slot (0% first-draft hit).
+                for (std::uint32_t j = 1U; j <= dsp::block_size; ++j) d.tokens[j] = (d.tokens[j] + 1U) % kVocab;
+            }
+            return d;
+        }
+    };
+
+    const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched) {
+        ControlledDraftOps ops(8U, high_mask);
+        auto cfg = draft_config(1U);
+        cfg.context_draft = false;
+        cfg.dynamic_draft_gate = gate_on;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto sched = ds::ds41_cohort_scheduling(cfg);
+        sched.learn_cost = false;
+        sched.round_arms.enabled = false;
+        sched.exact_schedule = exact_sched;
+        CohortDecoder dec(*backend, sched);
+        dec.set_fake_clock(1.0);
+        std::vector<Rows> expected;
+        for (std::uint32_t i = 0; i < 8U; ++i) {
+            const auto p = prompt_of(16U, i);
+            expected.push_back(solo(p, 64U));
+            dec.submit(request(i + 1U, p, 64U));
+        }
+        dec.run();
+        const auto finished = dec.take_finished();
+        check(finished.size() == 8U, "dynamic gate C8: all 8 requests finished");
+        for (const auto& r : finished) {
+            check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
+                  "dynamic gate C8: emitted IDs equal exact solo reference");
+        }
+        return std::tuple{ops.slot_drafts, ops.draft_calls, dec.physical_rows(),
+                          dec.slot_draft_gate_admitted_lanes(), dec.slot_draft_gate_gated_lanes()};
+    };
+
+    // Mixed C8: slots 0..3 high acceptance (0x0F), slots 4..7 low acceptance.
+    {
+        const auto [slot_drafts, total_drafts, phys_rows, admitted, gated] = run_c8(0x0FU, true, false);
+        const auto [off_drafts, off_total, off_rows, off_adm, off_gat] = run_c8(0x0FU, false, false);
+        (void)off_drafts;
+        check(off_adm == 0U && off_gat == 0U, "gate off records zero gate decisions");
+        check(admitted > 0U && gated > 0U, "mixed C8 gate admits high slots and gates low slots");
+        std::uint64_t high_calls = 0U, low_calls = 0U;
+        for (std::uint32_t i = 0; i < 4U; ++i) high_calls += slot_drafts[i];
+        for (std::uint32_t i = 4U; i < 8U; ++i) low_calls += slot_drafts[i];
+        check(high_calls > low_calls * 2U, "mixed C8 drafts high-acceptance slots far more than low-acceptance slots");
+        check(total_drafts < off_total && phys_rows < off_rows,
+              "mixed C8 gate cuts wasted drafts and extra verify rows vs ungated");
+    }
+
+    // All-prose C8: all 8 slots low acceptance (0x00).
+    {
+        const auto [slot_drafts, total_drafts, phys_rows, admitted, gated] = run_c8(0x00U, true, false);
+        const auto [off_drafts, off_total, off_rows, off_adm, off_gat] = run_c8(0x00U, false, false);
+        (void)slot_drafts;
+        (void)off_drafts;
+        (void)off_adm;
+        (void)off_gat;
+        check(admitted == 0U && gated > 300U, "all-prose C8 admits zero settled slots and gates steadily");
+        check(total_drafts <= 40U && total_drafts < off_total && phys_rows < off_rows,
+              "all-prose C8 eliminates wasted drafts after warmup");
+    }
+
+    // exact_schedule determinism: two identical runs take identical decisions and exact solo IDs.
+    {
+        const auto a = run_c8(0x0FU, true, true);
+        const auto b = run_c8(0x0FU, true, true);
+        check(a == b && std::get<3>(a) > 0U && std::get<4>(a) > 0U,
+              "exact_schedule dynamic draft gate is deterministic and active");
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_dynamic_slot_draft_gate();
     test_grouped_draft_preparation();
     test_owner_local_drafter();
     test_sample_batch();

@@ -15,6 +15,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/slot_draft_gate.hpp"
 #include "strix/serve/solo_prefill.hpp"
 #include "strix/session/slot_rows.hpp"
 #include "strix/session/prompt_leaf.hpp"
@@ -1408,6 +1409,10 @@ struct CohortConfig {
     std::shared_ptr<const LaneDepthCalibration> wide_verify_calibration{};
     bool visible_prefill = false;
     bool prompt_leaf_replay = false;  // STRIX_SERVE_PROMPT_LEAF, explicit pending device qualification
+    // Per-slot dynamic draft gate (strix/serve/slot_draft_gate.hpp): default off. When enabled, wide multi-lane
+    // rounds (>= min_lanes) admit drafts only for lanes whose EWMA first-draft acceptance beats the marginal
+    // verify + draft cost of an extra row. Scheduling only: emitted IDs are unchanged (EXACT holds).
+    SlotDraftGateConfig slot_draft_gate{};
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1615,6 +1620,9 @@ public:
     // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
     // Rounds whose draft rows did not pay for the measured drafted-round premium (RoundRegime draft premium gate).
     [[nodiscard]] std::uint64_t premium_stripped_rounds() const noexcept { return premium_stripped_rounds_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_admitted_lanes() const noexcept { return slot_gate_admitted_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_gated_lanes() const noexcept { return slot_gate_gated_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_reprobes() const noexcept { return slot_gate_reprobes_; }
     [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
     [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
@@ -1794,6 +1802,7 @@ private:
     std::uint64_t lane_select_steps_[2] = {0, 0};
     std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
     std::uint64_t premium_stripped_rounds_ = 0;  // rounds whose draft rows the draft premium gate dropped
+    std::uint64_t slot_gate_admitted_ = 0, slot_gate_gated_ = 0, slot_gate_reprobes_ = 0;
     std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };
