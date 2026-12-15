@@ -106,6 +106,7 @@
 #include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "cuda_ds41_replica_vision.hpp"
 #include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
 #include "cuda_ds41_replica_budget.hpp"
@@ -147,7 +148,7 @@ using namespace strix::ds41::cuda;
 
 // --serve: the options a request may change (rs::runtime_options), restored to their launch values before each request
 #define PERSIST_RUNTIME_VARS \
-    qual_dump, state_file, ref_file, phases_arg, chats_arg, seqs_file, json_out, timeline_out, steps, chat_prompt, chat_steps, verify_n, warm, \
+    qual_dump, state_file, ref_file, phases_arg, chats_arg, seqs_file, image_file, json_out, timeline_out, steps, chat_prompt, chat_steps, verify_n, warm, \
         chat_logits, pressure_free, pressure_recent, pf_layer, pf_token, window_arg, controller_scope, controller_prior, \
         controller_save, controller_prior_alt, controller_costs, controller_explore, controller_learn, probe_phase, draft_vocab, \
         draft_trace, winpf_knobs, wb_alt, reset_cache, req_env, qual, wb_defer, flush_ready, controller_costs_given, evict, census
@@ -351,6 +352,8 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { usage(e.what()); }
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
+    std::string vision_path, image_file;
+    bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
     std::uint32_t pf_layer = 4, pf_token = 48, layers_arg = 40, pressure_free = 2, pressure_recent = 12;
@@ -585,6 +588,9 @@ int main(int argc, char** argv) {
         else if (a == "--chat-prompt") chat_prompt = u32();
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
+        else if (a == "--vision") vision_path = next();
+        else if (a == "--vision-tensor") vision_tensor = true;
+        else if (a == "--image") image_file = next();
         else if (a == "--no-lean-state") o.lean_state = false;
         else if (a == "--lean-state") o.lean_state = true;
         else if (a == "--timing") timing = true;
@@ -811,6 +817,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
+    if (vision_tensor && vision_path.empty()) usage("--vision-tensor needs --vision");
+    if (!vision_path.empty()) session_config.off("image spans have no session snapshot identity");
     const bool auto_spec = !baseline_arena &&
         !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
         drafter_mode != strix::ds41::rtx::DrafterMode::off;
@@ -1143,6 +1151,8 @@ int main(int argc, char** argv) {
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
+        field("vision", !vision_path.empty());
+        field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
         field("decode_fuse_hc", fuse_on || o.decode_fuse_hc);
         field("decode_fuse_shared", fuse_on || o.decode_fuse_shared);
@@ -1266,6 +1276,12 @@ int main(int argc, char** argv) {
     std::optional<strix::TokenSampler> request_sampler;
     const auto prepare_request = [&]() {
     phases = split(phase_list(), ',');
+    if (!image_file.empty()) {
+        if (vision_path.empty()) usage("--image needs a worker loaded with --vision");
+        if (phases.size() != 1 || chats_arg.find(',') != std::string::npos ||
+            (phases.front().rfind("chats", 0) != 0 && phases.front().rfind("schats", 0) != 0))
+            usage("--image needs a single chat phase and sequence");
+    }
     drafter_plain.clear();
     if (request_sampler) {
         // The speculative chat verifier has only greedy acceptance. Keep the phase's plain prefetch policy.
@@ -1463,6 +1479,12 @@ int main(int argc, char** argv) {
             }
         }
         CudaPrefill p(model, o);
+        std::unique_ptr<rs::VisionTower> vision;
+        if (!vision_path.empty()) {
+            const auto target = strix::deepseek41::validate_target(strix::gguf::read_file(model));
+            vision = std::make_unique<rs::VisionTower>(vision_path, target.config, vision_tensor);
+            std::fprintf(stderr, "vision %s %s\n", vision->adapter.identity().c_str(), vision->encoder.arithmetic());
+        }
         const double dense_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         if (meter) {  // dense / trunk weights + attention state for --max-positions + the prefill object's buffers
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -2174,7 +2196,7 @@ int main(int argc, char** argv) {
             tier->hint_window(t, n);
             hinted_rows += n;
         };
-        const auto run_window = [&](const std::vector<std::uint32_t>& rows, WindowTimes& wt) {
+        const auto run_window = [&](const std::vector<std::uint32_t>& rows, WindowTimes& wt, const strix::session::EmbedSplice* splice = nullptr) {
             const auto t0 = std::chrono::steady_clock::now();
             const auto window_pos = static_cast<std::uint32_t>(p.position());
             if (census && census_used && census_phases[census_used - 1] == census_phase && census_last_t0 != std::chrono::steady_clock::time_point{})
@@ -2184,7 +2206,13 @@ int main(int argc, char** argv) {
             if (rows.size() > hinted_rows) hint_rows(rows.data() + hinted_rows, static_cast<std::uint32_t>(rows.size()) - hinted_rows);
             hinted_rows = 0;
             TokenGuard transaction{*tier, p};
-            auto s = p.step(rows, io);
+            const auto step = [&]() {
+                if (!splice || splice->empty()) return p.step(rows, io);
+                auto window_io = io;
+                window_io.embeds = *splice;
+                return p.step(rows, window_io);
+            };
+            auto s = step();
             const auto t1 = std::chrono::steady_clock::now();
             const auto t2 = ordinary_rows.accept(transaction, rows, s, engram_gate);
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
@@ -2249,6 +2277,14 @@ int main(int argc, char** argv) {
         const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
                                        bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
+            strix::session::EmbedSplice splice;
+            if (!image_file.empty()) {
+                try {
+                    splice = vision->project(image_file, std::span(tokens).first(count));
+                } catch (const std::invalid_argument& e) {
+                    throw rs::RequestReject(e.what());
+                }
+            }
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
                 const bool wide = static_cast<bool>(acquire_layer);
@@ -2274,7 +2310,8 @@ int main(int argc, char** argv) {
                         prompt.logits_last_row = io.logits_last_row = !chat_logits && sample;
                     }
                     WindowTimes wt;
-                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
+                    if (!splice.empty()) prompt.embeds = splice.slice(at, at + n);
+                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt, &prompt.embeds);
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     qual_prompt(phase, pos, rows, result);
                     next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
@@ -3261,7 +3298,7 @@ int main(int argc, char** argv) {
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
                     std::uint32_t next = 0;
-                    if (max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
+                    if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
                         next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {

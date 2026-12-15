@@ -1,7 +1,7 @@
 // Gate of the DeepSeek V4.1 image tower on the real vision file (not a CTest test: it needs the admitted file and
 // the dumps of tools/vision/ds41_ref.py).
 //
-//   strix-deepseek41-vision-gate --model FILE.gguf --ref DIR [--backend host|hip] [--only a,b]
+//   strix-deepseek41-vision-gate --model FILE.gguf --ref DIR [--backend host|hip|cuda|cuda-tensor] [--only a,b]
 //                                [--host-max-patches N] [--split | --no-split] [--attn-terms 1|2] [--unpinned] [--diagnose a,b]
 //                                [--dump DIR] [--rounding none|linear|attention|both|attention2|both2|attention:QKVP|order1|order2]
 //
@@ -25,6 +25,9 @@
 #include "strix/vision/compare.hpp"
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/encoder.hpp"
+#ifdef STRIX_DS41_VISION_GATE_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
 #include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/image.hpp"
 
@@ -276,9 +279,10 @@ int run(int argc, char** argv) {
         else throw std::invalid_argument("unknown option " + a);
     }
     if (model.empty() || (ref.empty() && bench_png.empty() && !load_only) || (load_only && (!ref.empty() || !bench_png.empty() || backend_name != "host")))
-        throw std::invalid_argument("usage: --model FILE_OR_DIR (--load-only | --ref DIR | --bench FILE.png [--reps N]) [--backend host|hip]");
-    const bool device = backend_name == "hip";
-    if (!device && backend_name != "host") throw std::invalid_argument("--backend host|hip");
+        throw std::invalid_argument("usage: --model FILE_OR_DIR (--load-only | --ref DIR | --bench FILE.png [--reps N]) [--backend host|hip|cuda|cuda-tensor]");
+    const bool cuda = backend_name == "cuda" || backend_name == "cuda-tensor";
+    const bool device = backend_name == "hip" || cuda;
+    if (!device && backend_name != "host") throw std::invalid_argument("--backend host|hip|cuda|cuda-tensor");
 #ifdef STRIX_DS41_VISION_GATE_HIP
     constexpr bool hip_build = true;
 #else
@@ -333,7 +337,18 @@ int run(int argc, char** argv) {
 #else
     (void)split;
     (void)no_split;
-    if (device) throw std::runtime_error("this build has no device backend");
+#ifdef STRIX_DS41_VISION_GATE_CUDA
+    if (cuda) {
+        if (split || no_split) throw std::invalid_argument("CUDA arithmetic is selected by --backend");
+        vision::CudaEncoderOptions opt;
+        opt.tensor_cores = backend_name == "cuda-tensor";
+        auto enc = std::make_unique<vision::CudaEncoder>(cfg, opt);
+        enc->load(weights);
+        std::printf("CUDA device weights %zu bytes\n", enc->device_bytes());
+        backend = std::move(enc);
+    }
+#endif
+    if (device && !backend) throw std::runtime_error("requested backend unavailable");
 #endif
     // --rounding (host backend, diagnostic): the device's FP16 operand roundings placed one site at a time.
     if (rounding != "none") std::printf("rounding model %s (diagnostic, not a gate result)\n", rounding.c_str());
@@ -444,6 +459,13 @@ int run(int argc, char** argv) {
                 }
             }
             pass = special && m.cos_mean >= cos_mean_gate && m.cos_min >= cos_min_gate && m.rel_l2 <= rel_gate;
+            if (cuda) {
+                double maximum = 0;
+                for (std::size_t i = 0; i < got.size(); ++i)
+                    maximum = std::max(maximum, std::abs(double(got[i]) - want[i]));
+                std::printf("CUDA max abs %.7g\n", maximum);
+                pass = pass && maximum <= 0.05;
+            }
         }
         ok = ok && pass;
         ++ran;
