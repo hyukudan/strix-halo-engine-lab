@@ -185,14 +185,23 @@ half of its timeout, so a very long prompt is not starved by a steady stream of 
 
 ## Launching from `strix serve --pair` and `strix-serve --pair`
 
+Both launchers accept `--cluster`, `--replicas` or `--pair` with 2 to 64 distinct running workers.
+The model must admit replica placement. For example, to route requests to four workers, run
+
+```sh
+strix serve qwen4-35b-a3b --cluster \
+  --replica http://NODE0:8080 --replica http://NODE1:8080 \
+  --replica http://NODE2:8080 --replica http://NODE3:8080
+```
+
 Both launchers start this binary with `--pair`, the model description, `--listen` (from `--host`/`--bind` and
-`--port`) and the two `--replica` endpoints. Every other router option comes from the router's own option
+`--port`) and all `--replica` endpoints. Every other router option comes from the router's own option
 table (`include/strix/serve/router_options.hpp`), so a pair launch reaches the same switches as a direct
 invocation. Pass router options before `--` (with `strix serve`) or after `--` (with either launcher).
 Options the launcher sets (`--listen`, `--replica`, `--pair`, `--description`, `--profile`,
 `--print-effective-config`) are refused there, and so are engine options. Give engine options to the workers.
 `--placement replica` selects the declared replica form of a model that does not default to it. A router option
-without `--pair` is refused by name.
+without a router launch mode is refused by name.
 
 ```sh
 # recommended two-node launch (one worker per node, started with the same pack, tier and options)
