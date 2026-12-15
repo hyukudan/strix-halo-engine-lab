@@ -604,6 +604,13 @@ public:
     virtual std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row);
     virtual std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                      std::uint64_t position);
+    // Opt in only for exact, isolated forks including recurrent and draft
+    // state. False leaves the fresh destination ready for ordinary prefill.
+    virtual bool supports_lane_fork() const { return false; }
+    virtual bool fork_lane_from(std::uint32_t /*src*/, std::uint32_t /*dst*/, std::uint64_t /*rows*/) {
+        return false;
+    }
+
     // Retained prefixes (the backend's own prefix store). Before a lane's first prompt rows: restores the longest
     // retained prefix of `prompt` into the lane and returns its rows, at most prompt.size() - 1 (0 = none: the lane then
     // starts with prefill(first = true)). The lane's state after restore(n) equals prefill(prompt[0, n), first = true).
@@ -997,6 +1004,8 @@ struct CohortRequest {
     std::string cache_template = "rendered-ids-v1";
     bool prompt_scores = false;  // a final row cannot satisfy prompt logprobs
     std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
+    // Unique per validated parallel job. Only siblings may fork this frontier.
+    std::shared_ptr<const std::size_t> fork_frontier = {};
 };
 
 struct CohortResult {

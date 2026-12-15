@@ -21,6 +21,7 @@ namespace strix::serve {
 
 void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
     request.prompt = job.prompt;
+    request.fork_frontier = job.fork_frontier;
     request.max_tokens = job.max_tokens;
     request.stop = job.stop_tokens;
     request.sampling = job_sampling_policy(job.sampling);

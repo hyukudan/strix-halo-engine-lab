@@ -8,7 +8,7 @@ function(strix_serve_frontend_sources out)
     set(sources
         json_constraint.cpp constraint_selection.cpp bpe_tokenizer.cpp token_memo.cpp
         chat_template.cpp deepseek_chat.cpp thinking_loop_guard.cpp repetition_guard.cpp http_server.cpp
-        engine.cpp api.cpp ollama.cpp deployment.cpp request_fields.cpp health.cpp media.cpp)
+        engine.cpp skeleton_orchestrator.cpp api.cpp ollama.cpp deployment.cpp request_fields.cpp health.cpp media.cpp)
     list(TRANSFORM sources PREPEND "${dir}/")
     set(${out} "${sources}" PARENT_SCOPE)
 endfunction()

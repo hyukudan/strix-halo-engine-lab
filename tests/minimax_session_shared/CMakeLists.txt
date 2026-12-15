@@ -130,6 +130,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     target_sources(minimax_replay_family PRIVATE
         "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
         "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
+        "${REPO_ROOT}/src/serve/skeleton_orchestrator.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
         "${REPO_ROOT}/src/serve/adaptive_cluster.cpp"
         "${REPO_ROOT}/src/serve/thinking_loop_guard.cpp"

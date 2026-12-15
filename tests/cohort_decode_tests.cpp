@@ -3030,6 +3030,45 @@ public:
     std::vector<std::size_t> widths;
 };
 
+void test_sibling_fork() {
+    struct ForkBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        unsigned forks = 0;
+        bool supports_lane_fork() const override { return true; }
+        bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+            check(ctx_[src].size() == rows, "fork at committed frontier");
+            ctx_[dst] = ctx_[src];
+            ++forks;
+            return true;
+        }
+    };
+    ForkBackend backend(4, 8, 23);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 64;
+    CohortDecoder decoder(backend, cfg);
+    auto boundary = std::make_shared<const std::size_t>(4);
+    std::vector<std::vector<std::uint32_t>> reference;
+    for (unsigned i = 0; i < 4; ++i) {
+        CohortRequest request;
+        request.id = i + 1;
+        request.prompt = {1, 2, 3, 4, i, 9};
+        request.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortDecoder solo(single, cfg);
+        solo.submit(request);
+        solo.run();
+        reference.push_back(solo.take_finished().at(0).ids);
+        request.fork_frontier = boundary;
+        decoder.submit(request);
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 4 && backend.forks == 3, "one prefill and three sibling forks");
+    for (const auto& result : results)
+        check(result.ids == reference.at(result.id - 1), "fork preserves solo ids");
+}
+
 void test_burst_admission() {
     const std::uint32_t vocab = 23;
     std::vector<CohortRequest> burst;
@@ -4915,6 +4954,7 @@ int main(int argc, char** argv) {
     test_bounded_slices_keep_forms();
     test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
+    test_sibling_fork();
     test_burst_admission();
     test_grouped_burst_before_decode();
     test_rolling_prefill();

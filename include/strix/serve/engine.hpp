@@ -283,6 +283,8 @@ struct GenerationJob {
     // Keep rank ownership through queued, running and cancelled work, even
     // when the HTTP client disconnects before the backend releases the lane.
     ClusterLease cluster_lease{};
+    // Unique per validated parallel job. Only siblings may fork this frontier.
+    std::shared_ptr<const std::size_t> fork_frontier = {};
 };
 
 struct TokenEmission {
@@ -528,6 +530,9 @@ public:
     }
     // nullptr when the queue is full or shut down.
     std::shared_ptr<GenerationTicket> submit(GenerationJob job);
+    // Atomic queue admission, without waiting for any execution slot.
+    // Empty result means no child was admitted.
+    std::vector<std::shared_ptr<GenerationTicket>> submit_group(std::vector<GenerationJob> jobs);
     // Runs jobs until shutdown(); `observe` (optional) sees every finished job's stats.
     void run(GenerationEngine& engine, const std::function<void(const GenerationStats&)>& observe = {});
     // One FIFO entry, including cancelled work, with run()'s idle-control wake
@@ -591,6 +596,7 @@ public:
     [[nodiscard]] ObserveSnapshot observed() const;
     [[nodiscard]] ObserveSnapshot latency() const;
 private:
+    void enqueue_locked(GenerationJob job, const std::shared_ptr<GenerationTicket>& ticket);
     std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
         const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {},

@@ -1688,6 +1688,19 @@ public:
         return false;
     }
 
+    bool supports_lane_fork() const override {
+        return kForks;
+    }
+    bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+        if constexpr (kForks) {
+            before_work();
+            if (!decoder_->fork_slot(src, dst, rows)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if constexpr (kRetains) {
             before_work();
@@ -2146,6 +2159,9 @@ private:
     // the emits-first call serves.
     static constexpr bool kSelectsRoute = kEmitsFirst && kPlainPrefill && requires(const Decoder& decoder) {
         { decoder.prefill_emits_first() } -> std::convertible_to<bool>;
+    };
+    static constexpr bool kForks = requires(Decoder& decoder) {
+        { decoder.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
     };
     static constexpr bool kReleases = requires(Decoder& decoder) { decoder.release_slot(std::uint32_t{}); };
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,

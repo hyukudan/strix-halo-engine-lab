@@ -2135,6 +2135,17 @@ double CohortDecoder::timeline_now_ms() {
 }
 
 bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
+    if (request.fork_frontier && request.reuse && backend_.supports_lane_fork()) {
+        const auto n = *request.fork_frontier;
+        for (auto& lane : lanes_) {
+            if (!lane || lane->request.fork_frontier != request.fork_frontier || lane->riding ||
+                lane->share_done || lane->prompt_read >= n || n >= request.prompt.size() ||
+                n >= lane->request.prompt.size() || lane->windowed) continue;
+            if (lane->share_at == 0) lane->share_at = n;
+            if (lane->share_at == n) return true;
+        }
+        return false;
+    }
     if (paged_prefix_home_) {
         // The producer uses its ordinary prefill plan. If it passes the
         // checkpoint in a larger pass, the follower is released cold.
@@ -2602,6 +2613,21 @@ void CohortDecoder::admit() {
                     (l.replay && !l.replay->matches(*l.leaf_key, restored))))
                     throw std::logic_error("cohort decoder: mismatched prompt leaf");
                 l.result.leaf_replayed = bool(l.replay);
+            }
+            if (!restored && l.request.fork_frontier && !l.request.prompt_scores && backend_.supports_lane_fork()) {
+                const auto n = *l.request.fork_frontier;
+                for (std::uint32_t src = 0; src < lanes_.size(); ++src) {
+                    const auto& peer = lanes_[src];
+                    if (src == index || !peer || peer->request.fork_frontier != l.request.fork_frontier ||
+                        !n || peer->position != n || peer->prompt_read != n || peer->riding ||
+                        n >= p.size() || n >= peer->request.prompt.size() ||
+                        !std::equal(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(n), peer->request.prompt.begin()))
+                        continue;
+                    if (backend_.fork_lane_from(src, index, n)) {
+                        restored = n;
+                        break;
+                    }
+                }
             }
             if (!config_.lane_home && restored == 0U && !l.request.prompt_scores) restored = backend_.restore(index, p);
             // a whole-prompt backend may restore the whole prompt: its first id then comes from the restored last row

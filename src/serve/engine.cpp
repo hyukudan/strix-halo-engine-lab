@@ -219,6 +219,34 @@ std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
     auto ticket = std::make_shared<GenerationTicket>();
     const std::lock_guard lock(mutex_);
     if (stopping_ || draining_ || entries_.size() >= max_queued_) return nullptr;
+    enqueue_locked(std::move(job), ticket);
+    return ticket;
+}
+
+std::vector<std::shared_ptr<GenerationTicket>> GenerationQueue::submit_group(std::vector<GenerationJob> jobs) {
+    std::vector<std::shared_ptr<GenerationTicket>> tickets;
+    tickets.reserve(jobs.size());
+    for (auto& job : jobs) {
+        job.levers = request_levers();
+        tickets.push_back(std::make_shared<GenerationTicket>());
+    }
+    const std::lock_guard lock(mutex_);
+    if (stopping_ || draining_ || entries_.size() >= max_queued_ || jobs.size() > max_queued_ - entries_.size())
+        return {};
+    const auto before = entries_.size();
+    try {
+        for (std::size_t i = 0; i < jobs.size(); ++i) enqueue_locked(std::move(jobs[i]), tickets[i]);
+    } catch (...) {
+        while (entries_.size() > before) {
+            entries_.pop_back();
+            --totals_.queued;
+        }
+        throw;
+    }
+    return tickets;
+}
+
+void GenerationQueue::enqueue_locked(GenerationJob job, const std::shared_ptr<GenerationTicket>& ticket) {
     ticket->output_ = job.output;
     ticket->trace_emissions_ = job.trace_emissions;
     ticket->submitted_queue_position_ = entries_.size();
@@ -237,7 +265,6 @@ std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
     entries_.push_back({std::move(job), ticket, submitted});
     ++totals_.queued;
     ready_.notify_one();
-    return ticket;
 }
 
 void GenerationQueue::wake_control() {

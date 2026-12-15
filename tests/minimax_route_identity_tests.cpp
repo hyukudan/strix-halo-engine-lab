@@ -166,6 +166,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/sampling_cli.hpp", "include/strix/token_sampling.hpp",
     "include/strix/spec/verify/row_rule.hpp", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/serve/skeleton_orchestrator.hpp", "src/serve/skeleton_orchestrator.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
     "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
     "include/strix/weight/admission.hpp", "src/weight/model_binding.cpp",
