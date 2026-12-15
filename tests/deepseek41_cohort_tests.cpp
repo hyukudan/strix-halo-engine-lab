@@ -1208,6 +1208,13 @@ void test_served_width_policy() {
     check(scheduling.verify_first_device_draft, "priced DSpark rounds verify their depth-one probe");
     check(scheduling.max_draft_by_live[7] == 1U, "eight anchors can each verify one proposal in sixteen rows");
     check(scheduling.max_draft_by_live.back() == 0U, "the live ceiling also applies to priced rounds");
+    for (const auto width : {24U, 32U}) {
+        cfg.row_limit = width;
+        cfg.sample_batch = true;
+        scheduling = ds::ds41_cohort_scheduling(cfg);
+        check(scheduling.max_draft_by_live[7] == width / 8U - 1U, "eight sampled lanes fill a wide verify step");
+        check(scheduling.max_draft_by_live[8] == 0U, "the eight-lane draft cap still applies");
+    }
     cfg.row_limit = 8U;
     scheduling = ds::ds41_cohort_scheduling(cfg);
     check(scheduling.max_draft_by_live[7] == 0U, "eight anchors leave no proposal room in an eight-row pass");
