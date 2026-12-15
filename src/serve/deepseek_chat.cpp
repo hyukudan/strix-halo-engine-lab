@@ -346,9 +346,12 @@ AssistantOutput parse_deepseek_v41_output(const std::string& text, bool thinking
         out.reasoning_complete = true;
         at = end + kThinkEnd.size();
     }
-    const std::string calls_start = "\n\n<" + kDsml + kCallsBlock;
+    const std::string calls_start = "<" + kDsml + kCallsBlock;
     const auto calls = text.find(calls_start, at);
-    out.content = text.substr(at, calls == std::string::npos ? std::string::npos : calls - at);
+    auto end_content = calls;
+    if (calls != std::string::npos && calls >= at + 2 && text.compare(calls - 2, 2, "\n\n") == 0)
+        end_content -= 2;
+    out.content = text.substr(at, end_content - at);
     if (calls == std::string::npos) return out;
     // parse_tool_calls: a malformed block leaves the whole text as content
     const std::string block_end = "</" + kDsml + kCallsBlock + ">", call_start = "<" + kDsml + kInvoke, call_end = "</" + kDsml + kInvoke;
