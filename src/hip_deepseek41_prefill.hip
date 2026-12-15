@@ -491,8 +491,11 @@ ds41::w4a4_cache::RowStorage prefill_row_storage(const PrefillOptions& o, std::s
     // The constructor checks this mask against every borrowed bank before allocation.
     const bool external = o.first_layer < o.layers && o.layers <= o.hybrid_layers.size() &&
         std::all_of(o.hybrid_layers.begin() + o.first_layer, o.hybrid_layers.begin() + o.layers, [](bool on) { return on; });
-    const bool compact = split && !o.group_members &&
-                         (external || (!o.expert_tp && gemm::override_from_env() == gemm::Override::w4a4));
+    // A group fits one chunk (q/o) and each rank fits storage.local (including
+    // window restarts). Member KV, candidate slots and draft seeds are separate.
+    // Only full external coverage avoids the native MoE fallback for groups.
+    const bool compact = split && (external ||
+        (!o.group_members && !o.expert_tp && gemm::override_from_env() == gemm::Override::w4a4));
     return ds41::w4a4_cache::row_storage(total, o.window_rows, split_min, split, compact);
 }
 
@@ -5491,6 +5494,8 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
     PrefillGroupPlan plan;
     std::vector<std::uint32_t> tokens;
     std::uint32_t windows = 0, total = 0;
+    const auto capacity = group_capacity();
+    std::uint64_t local_rows = 0;
     const std::uint32_t cls = route_class(static_cast<std::uint32_t>(segments[0].tokens.size()));
     if ((cls & kSoloRouteClass) != 0U) throw std::invalid_argument("deepseek41 prefill: run_group: member-dense-route-class-unrepresented");
     std::vector<prefill_plan::DensePlan> member_plans;
@@ -5500,6 +5505,11 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
         if (rows == 0U || rows > o.group_rows) throw std::invalid_argument("deepseek41 prefill: a group member has 0 rows or more than group_rows");
         if ((route_class(rows) & 0xFFU) != (cls & 0xFFU)) throw std::invalid_argument("deepseek41 prefill: the group members have different route classes");
         if (route_class(rows) != cls) throw std::invalid_argument("deepseek41 prefill: run_group: member-dense-dispatch-mismatch");
+        // As in the scheduler, rank zero owns the first window of every member
+        // and bounds both ranks. Check before either rank starts a collective.
+        local_rows += capacity.local_count(rows, cls);
+        if (local_rows > capacity.local_rows)
+            throw std::invalid_argument("deepseek41 prefill: the group's local rows exceed the residual streams");
         member_plans.push_back(m.dense_plan(rows));
         plan.seg_row0.push_back(total);
         plan.seg_rows.push_back(rows);
