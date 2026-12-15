@@ -167,7 +167,7 @@
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/gguf_weights.hpp"
-#include "deepseek41/vision_adapter.hpp"
+#include "deepseek41/vision_splice.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/cache_retention.hpp"
 #include "strix/serve/final_logit_rows.hpp"
@@ -261,6 +261,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool tp = true, engram_direct = true, describe = false, describe_parts = false;
     bool device_prefill = true;                      // --prefill-path device (default since P15; rows = the batch steps)
     std::uint32_t prefill_rows = 4096, prefill_min = 0;
+    std::function<std::uint64_t(std::uint32_t, std::uint32_t)> vision_peak;
     std::string vision;  // --vision FILE: image input on the HTTP front door (rank 0 only; needs the device prefill path). Empty: off
     serve::PrefillAdmission prefill_admission;
     bool prefill_rows_auto = false;  // --prefill-rows auto: resolved after the weights load (auto_prefill_rows)
@@ -490,6 +491,7 @@ std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, cons
 // prefill's own weights are known only once it loads.
 strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::uint32_t rank) {
     strix::deepseek41::batch_rows::Residency pending;
+    if (a.vision_peak) pending.add("vision", a.vision_peak(rank, a.prefill_rows_auto ? a.context : std::min(a.context, a.prefill_rows)));
     if (dspark_context_slots(a, rank) != 0U)
         pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a, rank));
     if (a.device_prefill && !a.prefill_rows_auto)
@@ -4608,6 +4610,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
         // + the group pass's member states (0 unless STRIX_SERVE_PREFILL_GROUP groups): allocated at construction like
         // the own weights, outside prefill_piece_bytes (one-sequence buffers only)
         room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o) + strix::deepseek41::DevicePrefill::group_state_bytes(o);
+        if (a.vision_peak) room.own_weights += a.vision_peak(rank, a.context);
         // the drafter is already loaded (its host copy freed): device free and MemAvailable include it, no reservation
         room.wide_pieces = sc::auto_wide_pieces([](const char* k) {
             const char* v = std::getenv(k);
@@ -5670,13 +5673,19 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.
-    // Refuse before deployment preparation and before rank 1 clears its --vision flag.
-    if (!a.vision.empty() && !a.deploy.empty())
-        throw std::invalid_argument("--vision is not supported with --deploy/--deploy-check: vision peak footprint not implemented");
-    if (!a.vision.empty() && a.pair_mode)
-        throw std::invalid_argument("--vision is not supported with --pair-mode: vision peak footprint not implemented");
-    if (!a.vision.empty() && a.prefill_rows_auto)
-        throw std::invalid_argument("--vision is not supported with --prefill-rows auto: vision peak footprint not implemented; use an explicitly sized --prefill-rows N");
+    if (!a.vision.empty()) {
+        if (!a.device_prefill) throw std::invalid_argument("--vision needs --prefill-path device");
+        namespace ds = strix::deepseek41;
+        // Header only. Keep the reservation after the follower drops the tower path.
+        const auto header = strix::gguf::read_file(a.vision, ds::vision_reader_limits());
+        const auto cfg = ds::validate_vision(header).config;
+        const auto cache = strix::vision::EmbedCache::budget_from_env();
+        a.vision_peak = [cfg, bytes = header.file_size, cache](std::uint32_t rank, std::uint32_t rows) -> std::uint64_t {
+            const auto m = ds::vision_memory(ds::VisionAdapter(cfg, std::string(64, '0')), rows);
+            if (rank) return m.splice_staging + m.splice_growth + strix::pair::kEmbedFrameLedgerBytes;
+            return m.device_once() + m.pinned_host + bytes + cache;
+        };
+    }
     // A served device prefill borrows the batch forward's experts. Resolve the
     // partition before footprint inspection, placement and either rank's load.
     // P1-1: enable Expert-TP2 by default under non-baseline FAST/TURBO while keeping EXACT bit-identical

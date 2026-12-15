@@ -60,6 +60,7 @@ public:
             po.expert_tp = world == 2 && strix::ds41::expert_tp::enabled_from_env();
             po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], context) : std::min(a_.prefill_rows, context);
             if (po.max_rows > sc::kAutoPrefillRows[0]) throw std::invalid_argument("prefill rows exceed measured workspace estimate range");
+            if (a_.vision_peak) out.extra.emplace_back("vision", a_.vision_peak(rank, po.max_rows));
             const auto scratch = sc::prefill_piece_bytes(po.max_rows, context);
             out.workspace = strix::deploy::checked_add(out.workspace, scratch);
             // The live serve passes BatchForward::file_form_weights() as shared_weights: the
