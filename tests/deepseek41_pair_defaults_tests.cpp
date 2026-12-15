@@ -714,6 +714,27 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
+            if (std::string_view(tier) != "turbo") {
+                auto trial = args;
+                trial.push_back("--allow-pending");
+                const auto bench = w.run(app, trial);
+                auto overlay = measured;
+                overlay.max_positions = 16384U;
+                overlay.hybrid_layers.assign(40U, true);
+                for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
+                    const bool active = expect_d1 && n >= 2048U && n <= 12288U;
+                    const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);
+                    check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
+                              r->find("decoder_replay")->value == (active ? "512" : "0") &&
+                              (!active || r->find("decoder_replay")->status == pr::Status::unqualified),
+                          "only pending routed FAST can benchmark D1 + R512 outside the band");
+                    check(resolve(n, overlay).find("decoder_replay")->value == "0",
+                          "routed replay outside the band needs explicit opt-in");
+                }
+                const auto plain = pd::resolve_prefill_profile(*bench.profile, measured, 2900U, 1U, device, true);
+                check(plain && plain->find("d1_prefill")->value == "0" && plain->find("decoder_replay")->value == "0",
+                      "pending trial does not extend plain D1");
+            }
             // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
                 return expect_d1 && prompt >= 8128U && prompt <= 8192U ? "512" : "0";

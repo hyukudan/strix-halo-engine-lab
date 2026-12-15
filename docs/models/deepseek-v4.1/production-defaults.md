@@ -39,6 +39,21 @@ Both forms write down projections to the original route slots before reduction.
 Below 64 rows the untiled dot4 walk can borrow the batch CSR with
 `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
 
+### Routed D1 and replay benchmark
+
+For a fresh, single-sequence prompt with routed rot-lut layers, start
+both ranks with `--profile fast --allow-pending` to test D1 and bounded
+decoder replay of 512 rows from 2,048 through 12,288 tokens. The ordinary
+FAST bands remain 4,096 through 32,768 for D1 and 8,128 through 8,192
+for replay. Outside those bands the trial cells are unqualified.
+Omit `--allow-pending` to restore the normal bands. EXACT is unchanged.
+
+Both ranks must admit the complete prompt and composition. Size the
+prefill piece for the full input, disable prefix reuse for timing and
+check the reported `d1+r512` route. Snapshots, resumed prompts and a
+drafter seed wider than the replay bound can prevent replay. Explicit
+arithmetic overrides can bypass profile admission.
+
 ## Experimental batch decode projections
 
 `STRIX_DS41_ROT_LUT_DENSE6=1` lets the HIP batch server use the integer
