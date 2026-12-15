@@ -600,7 +600,8 @@ int main(int argc, char** argv) try {
     // More than one register tile per expert, including a partial final tile.
     walk_case({37, 2048, 7}, 83, 4, true, rl::kWmmaChunk, true, false, true);
     walk_case({38, 1024, 7}, 83, 4, true, rl::kWmmaChunk, false, false);
-    unsigned walks = 2;
+    walk_case({8, 5120, 7}, 83, 4, true, rl::kWmmaChunk, true, true, true);
+    unsigned walks = 3;
     for (const unsigned l : {1U, 2U, 4U, 8U, 16U, 32U})
         for (const unsigned chunk : {1U, 4U}) {
             walk_case({5 * 32 / l, 64 * l * 3, 3}, 1, 2, false, chunk, false, false);

@@ -69,6 +69,24 @@ template <class Tables>
 struct Warp32Of {
     // CUDA integer dot products reuse the decoded levels across a register tile.
     static constexpr unsigned kWidePairs = 16U;
+    static constexpr unsigned kPanelBytes = 16U * 1024U;
+    static_assert(Tables::Format::kTileBytes % sizeof(uint4) == 0U);
+
+    // Four warps share the packed K panel. Copy each aligned vector once
+    // before assigning the warps independent groups of routed pairs.
+    template <unsigned M>
+    __device__ static __forceinline__ void stage_panel(const std::uint8_t** tiles, std::size_t offset, std::size_t bytes) {
+        extern __shared__ uint4 panel_words[];
+        const auto words = bytes / sizeof(uint4);
+        #pragma unroll
+        for (unsigned m = 0; m < M; ++m) {
+            const auto* src = reinterpret_cast<const uint4*>(tiles[m] + offset);
+            auto* dst = panel_words + m * words;
+            for (unsigned i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+            tiles[m] = reinterpret_cast<const std::uint8_t*>(dst);
+        }
+        __syncthreads();
+    }
     using Format = typename Tables::Format;
     float x, y;
     template <class T>
