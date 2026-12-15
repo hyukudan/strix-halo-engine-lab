@@ -677,7 +677,7 @@ struct Footprint {
 
 [[nodiscard]] inline Footprint measure(const LoopPlan& plan, std::span<const Layer> layers,
                                        std::size_t head, std::size_t positions, std::size_t plane_row,
-                                       std::size_t matrix, std::size_t conv) {
+                                       std::size_t matrix, std::size_t conv, std::size_t shadow_row = 0) {
     if (!plan.valid() || layers.size() != plan.layers || plan.kv != LoopKv::per_pass || plan.state != LoopState::per_pass)
         throw std::invalid_argument("loop footprint requires one layer record per physical layer and per-pass state");
     Footprint out;
@@ -691,7 +691,7 @@ struct Footprint {
             if (plan.is_core(l)) ++core_recurrent;
         }
     }
-    const auto kv_row = mul(2U, plane_row);
+    const auto kv_row = add(mul(2U, plane_row), shadow_row);
     const auto per_position = mul(plan.visits() - recurrent, kv_row);
     if (per_position > std::numeric_limits<std::uint32_t>::max())
         throw std::overflow_error("loop KV bytes per position overflow");

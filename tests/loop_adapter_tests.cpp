@@ -169,6 +169,14 @@ void loop_accounting() {
             auto b = bytes::measure(schedule, layers, head, context, plane_row, matrix, conv);
             check(b.kv_plane == context * 2 * KiB && b.kv_per_position == kv32 / 32768U &&
                   b.kv_capacity == kv32 * (context / 32768U), "BF16 KV planes, row and capacity");
+            for (std::size_t shadow : {2304U, 1280U}) {
+                const auto mirrored = bytes::measure(schedule, layers, head, context, plane_row, matrix, conv, shadow);
+                const auto visits = schedule.visits() - gdn;
+                check(mirrored.kv_plane == b.kv_plane && mirrored.kv_per_position == b.kv_per_position + visits * shadow &&
+                      mirrored.kv_capacity == b.kv_capacity + visits * shadow * context &&
+                      mirrored.extra_state == b.extra_state + (passes - 1U) * 4U * shadow * context,
+                      "per-visit shadow capacity preserves master plane size");
+            }
             check(b.recurrent == gdn * (3 * MiB + 80 * KiB) && b.matrix_rw == gdn * 6 * MiB,
                   "GDN committed matrix + conv and matrix R+W traffic");
             const auto extra = 12 * (3 * MiB + 80 * KiB) + context * 16 * KiB;

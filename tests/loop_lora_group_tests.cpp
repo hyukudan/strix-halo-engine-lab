@@ -138,8 +138,11 @@ void test_admission() {
     const auto group = plan_lora_input_group(layer_pack(rng, true, 128U, {16U, 16U, 16U}, 1U), true);
     check(lora_input_group_runs(group, 1U, 48U, true), "one row with room: grouped");
     check(!lora_input_group_runs(group, 1U, 47U, true), "scratch too small: site by site");
-    check(!lora_input_group_runs(group, 2U, 4096U, true) && !lora_input_group_runs(group, 16U, 4096U, true) &&
-          !lora_input_group_runs(group, 0U, 4096U, true), "only one-row windows");
+    for (unsigned n : {2U, 3U, 16U, 17U, 512U}) {
+        check(lora_input_group_runs(group, n, 48U * n, true), "stacked window fits");
+        check(!lora_input_group_runs(group, n, 48U * n - 1U, true), "short stacked scratch");
+    }
+    check(!lora_input_group_runs(group, 0U, 4096U, true), "empty window");
     check(!lora_input_group_runs(group, 1U, 4096U, false), "the switch restores the site-by-site form");
     check(!lora_input_group_runs(LoraInputGroup{}, 1U, 4096U, true), "no group: site by site");
     check(lora_input_launches(group, 3U, true) == 4U && lora_input_launches(group, 3U, false) == 6U,

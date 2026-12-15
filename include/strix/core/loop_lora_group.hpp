@@ -11,8 +11,8 @@
 // (the lane split and the order of the sum do not depend on the number of output rows), so a stacked row holds the
 // value the single projection stores, and each B reads the same operands at another address.
 //
-// The slices lie side by side in one scratch row, so the grouped form takes windows of one row (a decode step): with
-// more rows a B projection would need its member's row stride, not the stacked one. Wider windows run site by site.
+// Each token starts group.rows floats after the previous one. A contiguous B reader must
+// pack its member's slice across the window, preserving the original row buckets.
 // Host-only and engine-neutral: an engine binds the plan to its dense family and its scratch.
 #include "strix/core/loop_adapter.hpp"
 
@@ -90,11 +90,10 @@ struct LoraInputGroup {
     return stacked;
 }
 
-// Whether a window runs the grouped form: the switch is on, the layer has a group, the window is one row and the
-// scratch row holds the stacked A x. Anything else runs site by site (the same values).
+// Check the entire stacked window without overflowing the scratch size calculation.
 [[nodiscard]] constexpr bool lora_input_group_runs(const LoraInputGroup& group, unsigned window_rows,
                                                    std::size_t scratch_floats, bool enabled) {
-    return enabled && group.grouped() && window_rows == 1U && group.rows <= scratch_floats;
+    return enabled && group.grouped() && window_rows != 0U && group.rows <= scratch_floats / window_rows;
 }
 
 // Launches of the input-norm LoRA terms of one layer visit: A and B of each site, or one stacked A and each B.
