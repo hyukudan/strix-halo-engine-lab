@@ -205,6 +205,17 @@ inline constexpr std::int64_t eos_token_id = 1;
 inline constexpr std::int64_t image_token_id = 129264;
 inline constexpr std::int64_t pad_token_id = 2;
 } // namespace tokens
+namespace vision {
+inline constexpr std::int64_t depth = 32;
+inline constexpr std::int64_t hidden_size = 1024;
+inline constexpr std::int64_t image_token_id = 129264;
+inline constexpr std::int64_t intermediate_size = 2816;
+inline constexpr std::int64_t num_heads = 16;
+inline constexpr std::int64_t out_hidden_size = 5120;
+inline constexpr std::int64_t patch_size = 14;
+inline constexpr std::string_view projector_type = "aligner";
+inline constexpr std::int64_t spatial_merge_size = 3;
+} // namespace vision
 namespace weights {
 namespace role {
 inline constexpr std::string_view dense = "q8_0";

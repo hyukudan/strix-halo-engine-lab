@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x58c29978cccc3636ULL},
+{"CMakeLists.txt", 0xa7497617ec8c3ae7ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -19,7 +19,7 @@
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
 {"cmake/StrixServeSources.cmake", 0x92e09cc992251317ULL},
 {"cmake/StrixSession.cmake", 0x1cd326b5d4d7d724ULL},
-{"cmake/families/builtin.cmake", 0x31af6208e1e47fd1ULL},
+{"cmake/families/builtin.cmake", 0x8b7643bd027f40e1ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
 {"include/strix/core/parse_number.hpp", 0xb07e5386eb9b92c8ULL},
 {"include/strix/dist/block_partials.hpp", 0xceb7fc6a92d69f39ULL},
@@ -165,7 +165,7 @@
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0x8aa1ee789617f8ffULL},
 {"src/bp_codec.cpp", 0x6fec1b9e2b5f27deULL},
-{"src/cli/cli.cpp", 0xef664d4a163f3989ULL},
+{"src/cli/cli.cpp", 0x41f5713b014bb06dULL},
 {"src/core/cycle_pack.hip", 0x354effa92b344488ULL},
 {"src/core/dense_linear.hpp", 0x1f1c0e5750200be7ULL},
 {"src/core/embed_splice.hip", 0x34b76decb7c7e51dULL},

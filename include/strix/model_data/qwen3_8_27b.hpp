@@ -115,6 +115,10 @@ inline constexpr std::string_view kv = "native";
 inline constexpr std::string_view levers = "fast";
 } // namespace fast
 inline constexpr std::string_view native_kv = "bf16";
+namespace quality {
+inline constexpr std::string_view levers = "exact";
+inline constexpr std::string_view loop = "auto";
+} // namespace quality
 namespace turbo {
 namespace cuda {
 inline constexpr std::string_view kv = "fp8";

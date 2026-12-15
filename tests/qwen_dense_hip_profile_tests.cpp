@@ -90,21 +90,27 @@ void loop_adapter_attention() {
                             r.kv.note.find("exact") != std::string::npos, "adapter uses per-pass exact BF16");
             }
         }
-        const auto refuse = [tier](std::string_view key, const std::string& value) {
+        // Only an explicit FAST request admits the experimental per-visit split walk and its Int8 / Int4 mirrors.
+        const auto refuse = [tier](std::string_view key, const std::string& value, bool fast_admits) {
             hp::KvFlags flags;
             hp::take_kv_flag(key, [&] { return value; }, flags);
+            const bool admitted = fast_admits && tier == sp::Name::fast;
             try {
                 (void)hp::resolve_decode_kv(tier, flags, true, no_env);
-                require(false, "loop accepted incompatible attention");
+                require(admitted, "loop accepted incompatible attention");
             } catch (const hp::kvp::RequestError& e) {
                 const std::string_view reason = e.what();
-                require(reason.find("--loop") != reason.npos && reason.find(key) != reason.npos,
+                require(!admitted, "FAST loop refused its explicit split or integer mirror");
+                // The tail needs a shadow; the refusal names the override (no loop KV has one without split).
+                require(reason.find(key) != reason.npos &&
+                            (key == "--kv-bf16-tail" || reason.find("--loop") != reason.npos),
                         "decline names depth and conflicting override");
             }
         };
-        refuse("--decode-attn", "split");
-        refuse("--kv-bf16-tail", "0");
-        for (const auto value : {"int8", "int4", "nvfp4", "nvfp4-rne", "k8v4"}) refuse("--kv", value);
+        refuse("--decode-attn", "split", true);
+        refuse("--kv-bf16-tail", "0", false);
+        for (const auto value : {"int8", "int4"}) refuse("--kv", value, true);
+        for (const auto value : {"nvfp4", "nvfp4-rne", "k8v4"}) refuse("--kv", value, false);
         try {
             (void)hp::resolve_decode_kv(tier, {}, true, [](const char* key) {
                 return std::string_view(key) == q::decode_attn_core::kEnv ? "1" : nullptr;
