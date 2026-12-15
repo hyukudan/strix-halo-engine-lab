@@ -92,11 +92,12 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
     std::sort(ids, ids + n);
     const auto count = static_cast<std::uint32_t>(std::unique(ids, ids + n) - ids);
     if (ids[count - 1U] >= s.experts) throw std::runtime_error("invalid prompt expert");
-    // Partition VRAM-resident hits first (served directly via pointer tables with zero D2D copies, C05),
-    // preserving ascending id order within each half so cold file reads stay coalesced.
-    const auto cold_begin = std::stable_partition(ids, ids + count, [&](std::uint32_t id) {
-        return resident[id].gate != nullptr;
-    });
+    // Partition VRAM-resident hits first (served directly via pointer tables with zero D2D copies on GGUF, C05;
+    // on rot-lut275/325, staged contiguously in ping-pong slots via overlapped GDDR7 D2D alongside H2D/file hits).
+    const bool direct_vram_ptrs = !s.is_rot_lut();
+    const auto cold_begin = direct_vram_ptrs
+        ? std::stable_partition(ids, ids + count, [&](std::uint32_t id) { return resident[id].gate != nullptr; })
+        : ids;
     const auto n_vram = static_cast<std::uint32_t>(cold_begin - ids);
     const auto n_cold = count - n_vram;
     auto* perm = reinterpret_cast<std::uint32_t*>(m.permutation.get());
@@ -148,7 +149,13 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
                 const auto id = ids[i];
                 const auto& hit = resident[id];
                 const auto at = part * gate * m.group + (i - first) * bytes;
-                if (hit.host_gate) {
+                if (hit.gate) {
+                    // rot-lut VRAM-resident expert: overlapped GDDR7 D2D into contiguous tile bank.
+                    if (!hit.up || !hit.down) throw std::invalid_argument("incomplete VRAM resident expert");
+                    const auto* dsrc = part == 0 ? hit.gate : part == 1 ? hit.up : hit.down;
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, dsrc, bytes, cudaMemcpyDeviceToDevice, copy));
+                    ++i;
+                } else if (hit.host_gate) {
                     // C02: TS_TIER_PINNED RAM-resident expert -> direct H2D copy (zero file read).
                     if (!hit.host_up || !hit.host_down) throw std::invalid_argument("incomplete pinned host expert");
                     const auto* hsrc = part == 0 ? hit.host_gate : part == 1 ? hit.host_up : hit.host_down;
@@ -157,7 +164,7 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
                 } else {
                     // Coalesce consecutive file-backed tensor slices without reading holes.
                     auto j = i + 1U;
-                    while (j < end && ids[j] == ids[j - 1U] + 1U && !resident[ids[j]].host_gate) ++j;
+                    while (j < end && ids[j] == ids[j - 1U] + 1U && !resident[ids[j]].gate && !resident[ids[j]].host_gate) ++j;
                     const auto size = (j - i) * bytes;
                     const auto off = offsets[part] + id * bytes;
                     // Match file alignment or a direct read bounces every page. Leave

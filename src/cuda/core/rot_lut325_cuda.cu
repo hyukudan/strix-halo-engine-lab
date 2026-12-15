@@ -37,5 +37,8 @@ cudaError_t swiglu_clamped_a8(const strix::core::rot_lut325::WalkA8Launch& args,
 cudaError_t combine_pairs(const strix::core::rot_lut325::CombineLaunch& args, cudaStream_t stream) {
     return device::launch_combine_pairs<Warp32, Runtime>(args, stream);
 }
+cudaError_t scatter_pairs(const strix::core::rot_lut325::ScatterPairsLaunch& args, cudaStream_t stream) {
+    return device::launch_scatter_pairs<Warp32, Runtime>(args, stream);
+}
 
 }  // namespace strix::cuda::core::rot_lut325

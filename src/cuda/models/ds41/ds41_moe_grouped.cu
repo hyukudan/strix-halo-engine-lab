@@ -2,6 +2,8 @@
 
 #include "../../core/launch_smem.hpp"
 #include "ds41_moe_device.cuh"
+#include "strix/cuda/core/rot_lut275.hpp"
+#include "strix/cuda/core/rot_lut325.hpp"
 
 #include "strix/ds41_formats.hpp"
 
@@ -20,6 +22,7 @@ struct LayerSpace {
     std::uint32_t* scratch = nullptr;
     A8Rows act;
     void* grouped = nullptr;
+    RotLutWorkspace rot_lut;
     std::size_t bytes = 0;
 };
 LayerSpace carve(void* base, std::uint32_t capacity, const MoeShape& s) {
@@ -40,6 +43,11 @@ LayerSpace carve(void* base, std::uint32_t capacity, const MoeShape& s) {
     w.routes.low_counts = static_cast<std::uint32_t*>(take(4U * capacity));
     w.routes.counts = static_cast<std::uint32_t*>(take(8U));
     w.scratch = static_cast<std::uint32_t*>(take(4U * s.experts));
+    if (s.is_rot_lut()) {
+        w.rot_lut = rot_lut_workspace_views(take(rot_lut_workspace_bytes(capacity, s)), capacity, s);
+        w.bytes = at;
+        return w;
+    }
     w.act.codes = static_cast<std::int8_t*>(take(slots * s.inter));
     w.act.deltas = static_cast<float*>(take(4U * slots * (s.inter / 32U)));
     w.act.sums = nullptr;
@@ -665,6 +673,108 @@ void enqueue_routed_down_grouped(const RoutedDownView& v, std::uint32_t rows, vo
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 
+std::size_t rot_lut_workspace_bytes(std::uint32_t capacity, const MoeShape& s) noexcept {
+    constexpr std::uint32_t kGroup = ::strix::core::rot_lut_pair::kGroup;
+    if (capacity == 0U || s.top_k == 0U || s.hidden % kGroup != 0U || s.inter % kGroup != 0U) return 0U;
+    const std::size_t slots = std::size_t{capacity} * s.top_k;
+    std::size_t at = 0U;
+    at += align_up(std::size_t{capacity} * s.hidden * sizeof(std::int8_t));
+    at += align_up(std::size_t{capacity} * (s.hidden / kGroup) * sizeof(float));
+    at += align_up(slots * s.inter * sizeof(float));
+    at += align_up(slots * s.inter * sizeof(std::int8_t));
+    at += align_up(slots * (s.inter / kGroup) * sizeof(float));
+    at += align_up(slots * s.hidden * sizeof(float));
+    return at;
+}
+
+RotLutWorkspace rot_lut_workspace_views(void* base, std::uint32_t capacity, const MoeShape& s) noexcept {
+    constexpr std::uint32_t kGroup = ::strix::core::rot_lut_pair::kGroup;
+    RotLutWorkspace out;
+    if (!base || capacity == 0U || s.top_k == 0U || s.hidden % kGroup != 0U || s.inter % kGroup != 0U) return out;
+    auto* p = static_cast<unsigned char*>(base);
+    const std::size_t slots = std::size_t{capacity} * s.top_k;
+    std::size_t at = 0U;
+    auto take = [&](std::size_t bytes) {
+        void* ptr = p + at;
+        at += align_up(bytes);
+        return ptr;
+    };
+    out.x_codes = static_cast<std::int8_t*>(take(std::size_t{capacity} * s.hidden * sizeof(std::int8_t)));
+    out.x_steps = static_cast<float*>(take(std::size_t{capacity} * (s.hidden / kGroup) * sizeof(float)));
+    out.act = static_cast<float*>(take(slots * s.inter * sizeof(float)));
+    out.a_codes = static_cast<std::int8_t*>(take(slots * s.inter * sizeof(std::int8_t)));
+    out.a_steps = static_cast<float*>(take(slots * (s.inter / kGroup) * sizeof(float)));
+    out.pair_out = static_cast<float*>(take(slots * s.hidden * sizeof(float)));
+    return out;
+}
+
+void enqueue_rot_lut_stage_input(const MoeShape& s, const float* x_f32, std::uint32_t rows,
+                                 const RotLutWorkspace& ws, cudaStream_t stream) {
+    if (!rows) return;
+    if (!x_f32 || !ws.x_codes || !ws.x_steps)
+        throw std::invalid_argument("ds41 cuda rot-lut stage_input: missing F32 input or workspace");
+    constexpr std::uint32_t kGroup = ::strix::core::rot_lut_pair::kGroup;
+    const std::size_t n = std::size_t{rows} * s.hidden;
+    STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(
+        {rows, s.hidden, {x_f32, n}, {ws.x_codes, n}, {ws.x_steps, n / kGroup}}, stream));
+}
+
+void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std::uint32_t bank_experts,
+                           const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream) {
+    if (!rows || !max_union || !bank_experts) return;
+    if (!s.is_rot_lut() || !weights.gate || !weights.up || !weights.down || !ws.x_codes || !ws.pair_out || !raw)
+        throw std::invalid_argument("ds41 cuda rot-lut range: invalid format, weights or workspace");
+    constexpr std::uint32_t kGroup = ::strix::core::rot_lut_pair::kGroup;
+    const unsigned pairs = rows * s.top_k;
+    const std::size_t x_n = std::size_t{rows} * s.hidden;
+    const std::size_t a_n = std::size_t{pairs} * s.inter;
+    const std::size_t y_n = std::size_t{pairs} * s.hidden;
+    const unsigned chunk = rows == 1U ? 1U : 4U;
+
+    const ::strix::core::rot_lut325::PairList wide_pairs{
+        routes.counts, routes.experts, routes.begins, routes.rows, max_union, pairs, false};
+    if (s.gate_up_bits() == 325U) {
+        const ::strix::core::rot_lut325::Shape ws_shape{s.inter, s.hidden, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::swiglu_clamped_a8(
+            {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+            s.limit, stream));
+    } else {
+        const ::strix::core::rot_lut275::Shape ws_shape{s.inter, s.hidden, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::swiglu_clamped_a8(
+            {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+            s.limit, stream));
+    }
+
+    STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(
+        {pairs, s.inter, {ws.act, a_n}, {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}}, stream));
+
+    const ::strix::core::rot_lut325::PairList down_pairs{
+        routes.counts, routes.experts, routes.begins, nullptr, max_union, pairs, true};
+    if (s.down_bits() == 325U) {
+        const ::strix::core::rot_lut325::Shape ds_shape{s.hidden, s.inter, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::project_a8(
+            {ds_shape, {{weights.down, b}, {}}, pairs,
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+            stream));
+    } else {
+        const ::strix::core::rot_lut275::Shape ds_shape{s.hidden, s.inter, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::project_a8(
+            {ds_shape, {{weights.down, b}, {}}, pairs,
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+            stream));
+    }
+
+    STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::scatter_pairs(
+        {pairs, s.hidden, {ws.pair_out, y_n}, routes.slots, routes.counts, routes.begins, {raw, y_n}}, stream));
+}
+
 MoeLayerScratch moe_layer_workspace_views(void* workspace, std::uint32_t capacity, const MoeShape& shape) {
     const LayerSpace w = carve(workspace, capacity, shape);
     return {w.routes, w.act, w.scratch, w.grouped};
@@ -687,31 +797,37 @@ void enqueue_moe_layer(const MoeLayerView& l, cudaStream_t stream) {
     b.out = w.routes;
     enqueue_moe_routes(b, stream);
     const std::uint32_t max_union = std::min(l.rows * s.top_k, s.experts);
-    const bool grouped = l.grouped_min_rows != 0U && l.rows >= l.grouped_min_rows;
-    if (grouped && l.raw1) throw std::invalid_argument("ds41 cuda moe layer: expert TP runs the decode GEMVs only");
-    RoutedGateUpView g;
-    g.shape = s;
-    g.weights = l.weights;
-    g.routes = w.routes;
-    g.max_union = max_union;
-    g.max_rows = std::min(l.rows, 8U);
-    g.x = l.x;
-    g.act = w.act;
-    RoutedDownView d;
-    d.shape = s;
-    d.weights = l.weights;
-    d.routes = w.routes;
-    d.max_union = max_union;
-    d.max_rows = g.max_rows;
-    d.act = w.act;
-    d.raw = l.raw;
-    d.raw1 = l.raw1;
-    if (grouped) {
-        enqueue_routed_gate_up_grouped(g, l.rows, w.grouped, stream);
-        enqueue_routed_down_grouped(d, l.rows, w.grouped, stream);
+    if (s.is_rot_lut()) {
+        if (l.raw1) throw std::invalid_argument("ds41 cuda moe layer: rot-lut routed slots do not use expert TP raw1");
+        enqueue_rot_lut_stage_input(s, l.x_f32, l.rows, w.rot_lut, stream);
+        enqueue_rot_lut_range(s, l.weights, s.experts, w.routes, max_union, l.rows, w.rot_lut, l.raw, stream);
     } else {
-        enqueue_routed_gate_up(g, stream);
-        enqueue_routed_down(d, stream);
+        const bool grouped = l.grouped_min_rows != 0U && l.rows >= l.grouped_min_rows;
+        if (grouped && l.raw1) throw std::invalid_argument("ds41 cuda moe layer: expert TP runs the decode GEMVs only");
+        RoutedGateUpView g;
+        g.shape = s;
+        g.weights = l.weights;
+        g.routes = w.routes;
+        g.max_union = max_union;
+        g.max_rows = std::min(l.rows, 8U);
+        g.x = l.x;
+        g.act = w.act;
+        RoutedDownView d;
+        d.shape = s;
+        d.weights = l.weights;
+        d.routes = w.routes;
+        d.max_union = max_union;
+        d.max_rows = g.max_rows;
+        d.act = w.act;
+        d.raw = l.raw;
+        d.raw1 = l.raw1;
+        if (grouped) {
+            enqueue_routed_gate_up_grouped(g, l.rows, w.grouped, stream);
+            enqueue_routed_down_grouped(d, l.rows, w.grouped, stream);
+        } else {
+            enqueue_routed_gate_up(g, stream);
+            enqueue_routed_down(d, stream);
+        }
     }
     MoeCombineView c;
     c.raw = l.raw;
@@ -749,7 +865,8 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
         STRIX_CUDA_CHECK(cudaGetLastError());
         ids = r.mapped_ids;
     }
-    const bool grouped = l.grouped_min_rows != 0U && l.rows >= l.grouped_min_rows;
+    const bool grouped = !s.is_rot_lut() && l.grouped_min_rows != 0U && l.rows >= l.grouped_min_rows;
+    if (s.is_rot_lut()) enqueue_rot_lut_stage_input(s, l.x_f32, l.rows, w.rot_lut, stream);
     MoeRoutesView b;
     b.rows = l.rows;
     b.top_k = s.top_k;
@@ -773,28 +890,32 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
         enqueue_moe_routes(b, stream);
         order_built = !r.perm;  // the order / low counts of mapped ids are not the combine's
         const std::uint32_t max_union = std::min(n, g.end - g.first);
-        RoutedGateUpView gu;
-        gu.shape = s;
-        gu.weights = g.weights;
-        gu.routes = w.routes;
-        gu.max_union = max_union;
-        gu.max_rows = std::min(l.rows, 8U);
-        gu.x = l.x;
-        gu.act = w.act;
-        RoutedDownView d;
-        d.shape = s;
-        d.weights = g.weights;
-        d.routes = w.routes;
-        d.max_union = max_union;
-        d.max_rows = gu.max_rows;
-        d.act = w.act;
-        d.raw = l.raw;
-        if (grouped) {
-            enqueue_routed_gate_up_grouped(gu, l.rows, w.grouped, stream);
-            enqueue_routed_down_grouped(d, l.rows, w.grouped, stream);
+        if (s.is_rot_lut()) {
+            enqueue_rot_lut_range(s, g.weights, g.end - g.base, w.routes, max_union, l.rows, w.rot_lut, l.raw, stream);
         } else {
-            enqueue_routed_gate_up(gu, stream);
-            enqueue_routed_down(d, stream);
+            RoutedGateUpView gu;
+            gu.shape = s;
+            gu.weights = g.weights;
+            gu.routes = w.routes;
+            gu.max_union = max_union;
+            gu.max_rows = std::min(l.rows, 8U);
+            gu.x = l.x;
+            gu.act = w.act;
+            RoutedDownView d;
+            d.shape = s;
+            d.weights = g.weights;
+            d.routes = w.routes;
+            d.max_union = max_union;
+            d.max_rows = gu.max_rows;
+            d.act = w.act;
+            d.raw = l.raw;
+            if (grouped) {
+                enqueue_routed_gate_up_grouped(gu, l.rows, w.grouped, stream);
+                enqueue_routed_down_grouped(d, l.rows, w.grouped, stream);
+            } else {
+                enqueue_routed_gate_up(gu, stream);
+                enqueue_routed_down(d, stream);
+            }
         }
         if (g.consumed) STRIX_CUDA_CHECK(cudaEventRecord(g.consumed, stream));
     }

@@ -1941,7 +1941,7 @@ int main(int argc, char** argv) {
         }
         io.moe_site = [&](const CudaMoeSite& s) {
             tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
-                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry);
+                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32);
         };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
         const auto set_predict = [&](std::uint32_t k) {

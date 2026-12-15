@@ -1,7 +1,9 @@
 // No model required. Two native-shape layers, distinct finite packed data,
 // repeated IDs across rows, and fewer spare slots than cold demand.
+#include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_hot_residency.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
 
 #include <strix_stream/ss.h>
 #include <algorithm>
@@ -226,6 +228,231 @@ void exercise(Window& w, const dc::GgufExpertReader& reader, dc::TierSiteOptions
     catch (const std::logic_error&) { return; }
     throw std::runtime_error("aborted site reused");
 }
+
+// End-to-end CUDA sm_120 verification of rot-lut275 / rot-lut325 / mixed rot-lut275_325 slots in TierSite
+// (eager + CUDA Graph replay, hits + misses) and ExpertSweep (VRAM + pinned-RAM + file-tier), bit-exact
+// against the CPU host reference strix::ds41::hybrid_rot_lut::routed_reference.
+void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, const char* label) {
+    dc::MoeShape shape = reader.shape();
+    shape.format = fmt;
+    shape.top_k = k;
+    const std::uint64_t g_bytes = shape.gate_expert_bytes();
+    const std::uint64_t d_bytes = shape.down_expert_bytes();
+    if (fmt == dc::RoutedFormat::rot_lut275) {
+        require(g_bytes == 4055040ULL && d_bytes == 4055040ULL && shape.expert_bytes() == 12165120ULL,
+                "rot-lut275 DS41 exact expert byte count (12,165,120 B)");
+    } else if (fmt == dc::RoutedFormat::rot_lut325) {
+        require(g_bytes == 4792320ULL && d_bytes == 4792320ULL && shape.expert_bytes() == 14376960ULL,
+                "rot-lut325 DS41 exact expert byte count (14,376,960 B)");
+    } else {
+        require(g_bytes == 4055040ULL && d_bytes == 4792320ULL && shape.expert_bytes() == 12902400ULL,
+                "rot-lut275+325 DS41 exact mixed expert byte count (12,902,400 B)");
+    }
+
+    // Build 4 distinct packed experts per part (fast synthetic fixture) and replicate across the 16 experts x 2 layers.
+    const auto pack_one = [](unsigned bits, unsigned rows, unsigned cols, std::uint32_t seed) -> std::vector<std::uint8_t> {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> dist(0.0F, 0.08F);
+        std::vector<float> w(std::size_t{rows} * cols);
+        for (float& v : w) v = dist(rng);
+        if (bits == 325U) {
+            const auto img = strix::core::rot_lut325::pack({rows, cols, 1U}, w);
+            const auto b = strix::core::rot_lut325::bytes(img);
+            return {b.begin(), b.end()};
+        }
+        const auto img = strix::core::rot_lut275::pack({rows, cols, 1U}, w);
+        const auto b = strix::core::rot_lut275::bytes(img);
+        return {b.begin(), b.end()};
+    };
+    constexpr unsigned kProtos = 4U;
+    std::vector<std::uint8_t> proto_g[kProtos], proto_u[kProtos], proto_d[kProtos];
+    for (unsigned p = 0; p < kProtos; ++p) {
+        proto_g[p] = pack_one(shape.gate_up_bits(), shape.inter, shape.hidden, 100U + p * 3U);
+        proto_u[p] = pack_one(shape.gate_up_bits(), shape.inter, shape.hidden, 101U + p * 3U);
+        proto_d[p] = pack_one(shape.down_bits(), shape.hidden, shape.inter, 102U + p * 3U);
+    }
+
+    const fs::path slot_path =
+        fs::temp_directory_path() / ("tier-site-rotlut-" + std::string(label) + "-" +
+                                     std::to_string(Clock::now().time_since_epoch().count()) + ".bin");
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code ec; fs::remove(p, ec); }
+    } cleanup{slot_path};
+
+    std::vector<std::array<std::uint64_t, 3>> offsets(layers);
+    std::vector<std::uint8_t> layer0_bank[3];
+    for (int p = 0; p < 3; ++p) layer0_bank[p].resize(std::size_t{experts} * (p == 2 ? d_bytes : g_bytes));
+    {
+        std::ofstream out(slot_path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        std::uint64_t off = 0;
+        auto align4k = [&] {
+            while (off % 4096U != 0U) { out.put(0); ++off; }
+        };
+        for (unsigned l = 0; l < layers; ++l) {
+            for (int part = 0; part < 3; ++part) {
+                align4k();
+                offsets[l][static_cast<std::size_t>(part)] = off;
+                const std::uint64_t eb = part == 2 ? d_bytes : g_bytes;
+                for (unsigned e = 0; e < experts; ++e) {
+                    const unsigned idx = (l * 7U + e) % kProtos;
+                    const auto& src = part == 0 ? proto_g[idx] : part == 1 ? proto_u[idx] : proto_d[idx];
+                    out.write(reinterpret_cast<const char*>(src.data()), static_cast<std::streamsize>(src.size()));
+                    if (l == 0U) std::memcpy(layer0_bank[part].data() + e * eb, src.data(), static_cast<std::size_t>(eb));
+                    off += eb;
+                }
+            }
+        }
+        align4k();
+        out.close();
+    }
+
+    dc::TierSiteOptions o;
+    o.model = slot_path.string();
+    o.layers = layers;
+    o.max_rows = 4;
+    o.split = 5;
+    o.slots = 18;
+    o.spare_slots = o.spare_target = o.host_spares = 2;
+    o.device_bytes = o.host_bytes = 2ULL << 30;
+    o.verify_hash = true;
+    o.routed_format = fmt;
+    o.rot_lut_layer_offsets = offsets;
+    for (unsigned id = 0; id < 8; ++id)
+        for (unsigned l = 0; l < layers; ++l) o.seed.push_back(l * experts + id);
+
+    dc::TierSite site(reader, o);
+    require(site.device_bytes() >= std::uint64_t{o.slots} * shape.expert_bytes() &&
+                site.device_bytes() % shape.expert_bytes() == 0U,
+            "rot-lut TierSite exact device_bytes");
+
+    // Prepare F32 inputs, route ids, weights and shared outputs.
+    const unsigned test_rows = 4U;
+    std::mt19937 rng(4242U);
+    std::normal_distribution<float> xdist(0.0F, 12.0F);
+    std::vector<float> h_x(std::size_t{test_rows} * shape.hidden);
+    for (float& v : h_x) v = xdist(rng);
+    std::vector<std::uint32_t> h_ids;
+    for (unsigned r = 0; r < test_rows; ++r)
+        for (unsigned i = 0; i < k; ++i) h_ids.push_back((i < 3U ? 0U : 8U) + (i * 3U + r) % 8U);
+    std::vector<float> h_wts(test_rows * k, 0.25F);
+    std::vector<float> h_shared(std::size_t{test_rows} * shape.hidden, 0.125F);
+
+    // CPU bit-exact reference for layer 0 (each expert in the container is a standalone 1-expert rot-lut image).
+    std::vector<float> ref_raw0(std::size_t{test_rows} * k * shape.hidden);
+    const std::array<std::uint32_t, 1> zero_id{0U};
+    for (unsigned r = 0; r < test_rows; ++r) {
+        const auto x_row = std::span<const float>(h_x).subspan(std::size_t{r} * shape.hidden, shape.hidden);
+        for (unsigned slot = 0; slot < k; ++slot) {
+            const unsigned e = h_ids[r * k + slot];
+            const auto g_span = std::span<const std::uint8_t>(layer0_bank[0]).subspan(std::size_t{e} * g_bytes, static_cast<std::size_t>(g_bytes));
+            const auto u_span = std::span<const std::uint8_t>(layer0_bank[1]).subspan(std::size_t{e} * g_bytes, static_cast<std::size_t>(g_bytes));
+            const auto d_span = std::span<const std::uint8_t>(layer0_bank[2]).subspan(std::size_t{e} * d_bytes, static_cast<std::size_t>(d_bytes));
+            const auto out_span = std::span<float>(ref_raw0).subspan(std::size_t{r * k + slot} * shape.hidden, shape.hidden);
+            if (fmt == dc::RoutedFormat::rot_lut275) {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut275::View::open(g_span), strix::core::rot_lut275::View::open(u_span),
+                    strix::core::rot_lut275::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            } else if (fmt == dc::RoutedFormat::rot_lut325) {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut325::View::open(g_span), strix::core::rot_lut325::View::open(u_span),
+                    strix::core::rot_lut325::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            } else {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut275::View::open(g_span), strix::core::rot_lut275::View::open(u_span),
+                    strix::core::rot_lut325::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            }
+        }
+    }
+
+    dc::Stream stream;
+    dc::DeviceBuffer<float> d_x(h_x.size()), d_wts(h_wts.size()), d_shared(h_shared.size());
+    dc::DeviceBuffer<float> d_raw(std::size_t{layers} * test_rows * k * shape.hidden);
+    dc::DeviceBuffer<float> d_y(std::size_t{layers} * test_rows * shape.hidden);
+    dc::DeviceBuffer<std::uint32_t> d_ids(h_ids.size());
+    dc::DeviceBuffer<std::uint8_t> d_ws(dc::moe_layer_workspace_bytes(o.max_rows, shape));
+    d_x.upload(h_x);
+    d_wts.upload(h_wts);
+    d_shared.upload(h_shared);
+    d_ids.upload(h_ids);
+
+    // Run TierSite eager (R=1 and R=4) + CUDA Graph capture/replay (R=4).
+    const auto run_tier = [&](unsigned rows, bool use_graph) {
+        d_raw.zero();
+        d_y.zero();
+        cudaGraphExec_t exec = nullptr;
+        if (use_graph) {
+            STRIX_CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+            cudaGraph_t graph = nullptr;
+            for (unsigned l = 0; l < layers; ++l)
+                site.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
+                             d_raw.get() + std::size_t{l} * rows * k * shape.hidden,
+                             d_y.get() + std::size_t{l} * rows * shape.hidden, {}, {}, stream.get(),
+                             nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get());
+            STRIX_CUDA_CHECK(cudaStreamEndCapture(stream.get(), &graph));
+            STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+            STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        site.begin_token(stream.get());
+        if (use_graph) {
+            STRIX_CUDA_CHECK(cudaGraphLaunch(exec, stream.get()));
+        } else {
+            for (unsigned l = 0; l < layers; ++l)
+                site.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
+                             d_raw.get() + std::size_t{l} * rows * k * shape.hidden,
+                             d_y.get() + std::size_t{l} * rows * shape.hidden, {}, {}, stream.get(),
+                             nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get());
+        }
+        site.finish_segments(stream.get());
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        site.end_token(rows);
+        if (exec) STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+        const auto got_raw = d_raw.download(std::size_t{rows} * k * shape.hidden);
+        require(std::memcmp(got_raw.data(), ref_raw0.data(), got_raw.size() * sizeof(float)) == 0,
+                "rot-lut TierSite raw output must match CPU routed_reference bit for bit");
+    };
+    run_tier(1U, false);
+    run_tier(test_rows, false);
+    run_tier(test_rows, true);
+
+    // Run ExpertSweep on layer 0 mixing TierSite VRAM hits + pinned host hits + file-tier reads.
+    strix::ds41::FileReader file(slot_path.string());
+    dc::detail::ExpertSweep sweep(shape, test_rows, 4U);
+    dc::detail::PinnedBytes pin_g(g_bytes), pin_u(g_bytes), pin_d(d_bytes);
+    std::memcpy(pin_g.get(), layer0_bank[0].data() + 9U * g_bytes, static_cast<std::size_t>(g_bytes));
+    std::memcpy(pin_u.get(), layer0_bank[1].data() + 9U * g_bytes, static_cast<std::size_t>(g_bytes));
+    std::memcpy(pin_d.get(), layer0_bank[2].data() + 9U * d_bytes, static_cast<std::size_t>(d_bytes));
+    std::vector<float> sweep_raw(std::size_t{test_rows} * k * shape.hidden);
+    site.with_prompt_experts([&](const std::vector<dc::ExpertWeights>& all_res) {
+        std::vector<dc::ExpertWeights> layer0_res(all_res.begin(), all_res.begin() + experts);
+        if (!layer0_res[9].gate) {
+            layer0_res[9].host_gate = pin_g.get();
+            layer0_res[9].host_up = pin_u.get();
+            layer0_res[9].host_down = pin_d.get();
+        }
+        d_raw.zero();
+        d_y.zero();
+        dc::MoeLayerView lv;
+        lv.shape = shape;
+        lv.rows = test_rows;
+        lv.split = o.split;
+        lv.x_f32 = d_x.get();
+        lv.ids = d_ids.get();
+        lv.route_weights = d_wts.get();
+        lv.shared = d_shared.get();
+        lv.raw = d_raw.get();
+        lv.y = d_y.get();
+        lv.workspace = d_ws.get();
+        lv.capacity = o.max_rows;
+        sweep.enqueue(lv, file, offsets[0].data(), layer0_res, nullptr, stream.get());
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        sweep_raw = d_raw.download(std::size_t{test_rows} * k * shape.hidden);
+    });
+    require(std::memcmp(sweep_raw.data(), ref_raw0.data(), sweep_raw.size() * sizeof(float)) == 0,
+            "rot-lut ExpertSweep (VRAM+pinned+file) raw output must match CPU routed_reference bit for bit");
+    std::printf("EXACT rot-lut (%s): TierSite (R=1, R=4 eager+graph) & ExpertSweep (VRAM+pinned+file) bitwise == CPU ref\n", label);
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -284,6 +511,11 @@ int main(int argc, char** argv) try {
     o.bank_keep = bench ? 0 : 1;
 #endif
     exercise(w, reader, o, bench);
+    if (!bench) {
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut275, "rot-lut275");
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut325, "rot-lut325");
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut275_325, "rot-lut275+325");
+    }
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "tier site test: %s\n", e.what());

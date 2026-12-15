@@ -4422,6 +4422,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.split = v.shape.experts / 2U;
             v.x = b.xa.view();
             v.x.rows = R;
+            v.x_f32 = b.x.get();
             v.ids = b.route_ids.get();
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();
@@ -4524,6 +4525,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.split = m.split;
             v.x = b.xa.view();
             v.x.rows = R;
+            v.x_f32 = b.x.get();
             v.ids = b.route_ids.get();
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();

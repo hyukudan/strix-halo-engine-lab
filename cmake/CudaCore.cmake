@@ -44,10 +44,12 @@ if(MSVC)
     target_compile_options(strix_cuda_core_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 # The H64 pair formats on the shared warp32 walks: rot-lut325 and rot-lut275.
-add_library(strix_cuda_rot_lut325 STATIC ${_cc_root}/src/cuda/core/rot_lut325_cuda.cu ${_cc_root}/src/cuda/core/rot_lut275_cuda.cu)
-target_include_directories(strix_cuda_rot_lut325 PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
-target_compile_options(strix_cuda_rot_lut325 PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+if(NOT TARGET strix_cuda_rot_lut325)
+    add_library(strix_cuda_rot_lut325 STATIC ${_cc_root}/src/cuda/core/rot_lut325_cuda.cu ${_cc_root}/src/cuda/core/rot_lut275_cuda.cu)
+    target_include_directories(strix_cuda_rot_lut325 PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
+    target_compile_options(strix_cuda_rot_lut325 PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+endif()
 add_executable(strix-cuda-rot-lut325-bench EXCLUDE_FROM_ALL ${_cc_root}/tools/bench/rot_lut325_bandwidth.cpp)
 target_compile_definitions(strix-cuda-rot-lut325-bench PRIVATE STRIX_ROT325_BENCH_CUDA=1)
 target_link_libraries(strix-cuda-rot-lut325-bench PRIVATE strix_cuda_rot_lut325 strix-weight CUDA::cudart)

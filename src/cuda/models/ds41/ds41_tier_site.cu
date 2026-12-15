@@ -59,22 +59,31 @@ void ts_check(ss_status s, const char* what) {
 }
 
 // desc-v1 of the routed experts of layers [0, layers): one moe layer per decoder layer, parts gate / up / down at
-// their GGUF tensors (stride = bytes, so the library's arena stride is the engine's part size).
-std::string descriptor(const GgufExpertReader& r, const std::string& model, std::uint32_t layers, const weight::Source* verify) {
-    const MoeShape& s = r.shape();
+// their GGUF tensors or rot-lut slot container offsets (stride = bytes, so the library's arena stride is the engine's part size).
+std::string descriptor(const GgufExpertReader& r, const MoeShape& s, const std::string& model, std::uint32_t layers,
+                       const std::vector<std::array<std::uint64_t, 3>>& custom_offsets, const weight::Source* verify) {
     const std::uint64_t bytes[3] = {s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
     const char* names[3] = {"gate", "up", "down"};
-    const char* formats[3] = {"IQ2_XXS", "IQ2_XXS", "Q2_K"};
+    const char* gu_fmt = s.gate_up_bits() == 325U ? "x-rot-lut325" : s.gate_up_bits() == 275U ? "x-rot-lut275" : "IQ2_XXS";
+    const char* dn_fmt = s.down_bits() == 325U ? "x-rot-lut325" : s.down_bits() == 275U ? "x-rot-lut275" : "Q2_K";
+    const char* formats[3] = {gu_fmt, gu_fmt, dn_fmt};
+    const bool use_custom = !custom_offsets.empty();
+    if (use_custom && custom_offsets.size() < layers)
+        throw std::invalid_argument("ds41 tier site: rot_lut_layer_offsets has fewer entries than layers");
+    const auto offset_of = [&](std::uint32_t l, int p) -> std::uint64_t {
+        return use_custom ? custom_offsets[l][static_cast<std::size_t>(p)] : r.tensor_offset(l, p);
+    };
     std::ostringstream j;
     j << R"({"schema":"tierstream/desc-v1","engine":"strix-ds41-replica","unit_align":256,"sources":[{"path":)"
       << serve::Json(model).dump() << R"(,"align":4096}],"layers":[)";
     std::vector<std::uint8_t> unit;
     if (verify) unit.resize(static_cast<std::size_t>(bytes[0] + bytes[1] + bytes[2]));
     for (std::uint32_t l = 0; l < layers; ++l) {
-        if (!r.has_layer(l)) throw std::runtime_error("ds41 tier site: the model has no routed experts at layer " + std::to_string(l));
+        if (!use_custom && !r.has_layer(l))
+            throw std::runtime_error("ds41 tier site: the model has no routed experts at layer " + std::to_string(l));
         j << (l ? "," : "") << R"({"index":)" << l << R"(,"kind":"moe","n_units":)" << s.experts << R"(,"top_k":)" << s.top_k << R"(,"parts":[)";
         for (int p = 0; p < 3; ++p)
-            j << (p ? "," : "") << R"({"name":")" << names[p] << R"(","format":")" << formats[p] << R"(","offset":)" << r.tensor_offset(l, p) << R"(,"stride":)"
+            j << (p ? "," : "") << R"({"name":")" << names[p] << R"(","format":")" << formats[p] << R"(","offset":)" << offset_of(l, p) << R"(,"stride":)"
               << bytes[p] << R"(,"bytes":)" << bytes[p] << "}";
         j << "]";
         if (verify) {
@@ -83,7 +92,7 @@ std::string descriptor(const GgufExpertReader& r, const std::string& model, std:
             for (std::uint32_t e = 0; e < s.experts; ++e) {
                 std::size_t at = 0;
                 for (int p = 0; p < 3; ++p) {
-                    const auto offset = r.tensor_offset(l, p) + e * bytes[p];
+                    const auto offset = offset_of(l, p) + e * bytes[p];
                     auto dst = std::as_writable_bytes(std::span(unit)).subspan(at, static_cast<std::size_t>(bytes[p]));
                     if (auto status = verify->read({offset, bytes[p]}, dst); !status) throw std::runtime_error(status.detail);
                     at += dst.size();
@@ -120,6 +129,8 @@ struct TierSite::Impl {
     std::deque<Event> ev_fork, ev_join;
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
+    DeviceBuffer<std::uint8_t> rot_lut_ws_buf;  // allocated only when s.is_rot_lut(); stable across CUDA Graph replays
+    RotLutWorkspace rot_lut_ws;
     std::vector<ss_dg_unit> seed;  // the seed keys as (gated, unit), read by ts_open
     ss_dg_stats before{};
     TierTokenStats last{};
@@ -129,6 +140,13 @@ struct TierSite::Impl {
 
     Impl(const GgufExpertReader& r, const TierSiteOptions& opt) : o(opt), s(r.shape()), L(opt.layers), K(r.shape().top_k ? r.shape().top_k : 6) {
         s.top_k = K;
+        s.format = o.routed_format;
+        if (s.is_rot_lut()) {
+            const std::size_t ws_bytes = rot_lut_workspace_bytes(o.max_rows, s);
+            if (!ws_bytes) throw std::invalid_argument("ds41 tier site: unsupported rot-lut shape");
+            rot_lut_ws_buf.resize(ws_bytes);
+            rot_lut_ws = rot_lut_workspace_views(rot_lut_ws_buf.get(), o.max_rows, s);
+        }
         if (o.max_rows == 0 || o.max_rows > SS_DG_MAX_IDS / K || o.max_predict > kMaxPred / o.max_rows) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
         const std::uint32_t E = s.experts;
         if (o.hits_first) {
@@ -155,7 +173,7 @@ struct TierSite::Impl {
         const auto key = weight::source_file_key(*o.source);
         if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
         const ss_file_identity expected{key->device, key->file, o.source->size()};
-        const std::string json = descriptor(r, o.model, L, o.verify_hash ? o.source.get() : nullptr);
+        const std::string json = descriptor(r, s, o.model, L, o.rot_lut_layer_offsets, o.verify_hash ? o.source.get() : nullptr);
         ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
@@ -344,7 +362,8 @@ TierSite::~TierSite() = default;
 void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
-                       cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry) {
+                       cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
+                       const float* x_f32) {
     auto& m = *impl_;
     if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     const auto& s = m.s;
@@ -381,6 +400,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     rv.guard_slot = static_cast<std::int32_t>(m.v.guard_slot);
     rv.absent_err = m.v.absent_err;
     const std::uint32_t max_union = std::min(rows * m.K, s.experts);
+    if (s.is_rot_lut()) enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
     RoutedGateUpView gu;
     gu.shape = s;
     gu.weights = w;
@@ -390,7 +410,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     gu.x = x;
     gu.act = scratch.act;
     // v1b gate/up from 2 rows (at 1 row v1 is 2 us faster on the PRO), v3 down always; same bits
-    const bool v1b3 = m.o.moe_v1b3 && routed_v3_supported(s, rows);
+    const bool v1b3 = !s.is_rot_lut() && m.o.moe_v1b3 && routed_v3_supported(s, rows);
     RoutedDownView d;
     d.shape = s;
     d.weights = w;
@@ -402,6 +422,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     // Both passes address act and raw by original contribution slot. Only
     // the compact route arrays are reused after down has consumed them.
     const auto routed = [&](cudaStream_t stream) {
+        if (s.is_rot_lut()) {
+            enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream);
+            return;
+        }
         if (v1b3 && rows > 1U) enqueue_routed_gate_up_v1b(gu, stream);
         else enqueue_routed_gate_up(gu, stream);
         if (v1b3) enqueue_routed_down_v3(d, stream);

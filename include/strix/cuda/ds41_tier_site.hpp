@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -94,6 +95,13 @@ struct TierSiteOptions {
     // replica's default) or on the demand stream (false: queued ahead of the next layer's demand copies). Transport
     // only: the same parts, bytes, destinations, pacing and completion events.
     bool wb_stream = false;
+    // Routed expert storage format (default gguf_iq2_q2k keeps incumbent IQ2_XXS/Q2_K bit-identical).
+    // rot_lut275 / rot_lut325 / rot_lut275_325 pack H64 pair tiles per slot and dispatch the shared
+    // cuda::core::rot_lut275 / rot_lut325 walks (PRMT + __dp4a + swiglu_clamped_a8).
+    RoutedFormat routed_format = RoutedFormat::gguf_iq2_q2k;
+    // Optional per-layer [gate, up, down] byte offsets into `model` when rot-lut slots live in a binary slot
+    // container rather than GGUF tensors (empty: use GgufExpertReader offsets).
+    std::vector<std::array<std::uint64_t, 3>> rot_lut_layer_offsets;
 };
 
 class TierSite {
@@ -110,7 +118,7 @@ public:
                  const std::function<void(cudaStream_t)>& shared_expert,
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,
                  cudaEvent_t shared_join = nullptr, const float* hc_residual = nullptr, const float* hc_mixes = nullptr, float* hc_out = nullptr,
-                 float* hc_pre_carry = nullptr);
+                 float* hc_pre_carry = nullptr, const float* x_f32 = nullptr);
     void set_predict(std::uint32_t k);  // the caller must start a new graph epoch
     // Test knob (pressure phases): demand copies take at most `free_per_token` free slots, the boundary evicts the
     // `evict_recent` most recent (0, 0 = off).
