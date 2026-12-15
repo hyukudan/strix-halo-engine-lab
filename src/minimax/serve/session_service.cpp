@@ -446,6 +446,7 @@ void install_session_service(sv::ServiceFactories& factories) { install_session_
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
     if(!loader)loader=load_native_service;
     sv::ServiceFactory f;
+    f.serves_tensor_pair = true;
     f.sampling_default = SampledAcceptance::coupled;
     f.validate=[](const sv::ServiceSelection& s) {
         description::validate(s.description);

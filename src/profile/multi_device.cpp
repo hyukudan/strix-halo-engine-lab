@@ -778,6 +778,17 @@ std::string_view executed_by(Form form) noexcept {
 void admit(const Decision& d, Executor executor) {
     const auto what = "multi_device form '" + std::string(form_name(d.form)) + "' (" + d.rule + ": " + d.reason + ")";
     if (d.ranks == 0) refuse(what);
+    if (executor == Executor::rank_engine) {
+        if (d.form == Form::single) return;
+        if ((d.form == Form::tensor || d.form == Form::layers) && d.ranks == 2U && exact_wire(d.wire)) return;
+        if (d.form == Form::replica)
+            throw std::invalid_argument(what + " runs behind strix-router, which holds the endpoints; this launch runs "
+                                        "one engine: start each worker with --device-count 1 and strix-router with the "
+                                        "worker endpoints");
+        if (d.form == Form::prefill_decode)
+            throw std::invalid_argument(what + " requires a bound prefill/decode scheduler");
+        throw std::invalid_argument(what + " is not executed by this two-rank engine yet");
+    }
     if (executor == Executor::engine) {
         if (d.form == Form::single) return;
         if (d.form == Form::replica)

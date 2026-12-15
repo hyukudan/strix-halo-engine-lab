@@ -246,10 +246,10 @@ PrefillPolicy prefill_policy(const Lookup& env) {
             !image_ok || !stream || !request(eg::kW4a4SmoothEnv).empty())
             throw std::invalid_argument("MiniMax STRIX_MOE_EXPERT_GEMM=w4a4 supports only rot g32, p1, stream, no smoothing");
     }
-    // Under FAST the MSA flash member runs on the exact EXL3 MoE base only (its FAST gate fails on FAST_I4); an explicit
-    // value still wins. Under TURBO the bundle stays on the IU4 base (TURBO nests FAST, fp::nest_admit): the quality of
-    // the combination is the pending iu4_layers TURBO gate (mm_profile_table.hpp turbo_gates).
-    const bool i4 = p.fast_i4 || p.rotated_w4a4;
+    // Under FAST the MSA flash member runs on the exact EXL3 MoE base and rotated W4A4 (its FAST gate fails on FAST_I4);
+    // an explicit value still wins. Under TURBO the bundle stays on the IU4 base (TURBO nests FAST, fp::nest_admit): the
+    // quality of the combination is the pending iu4_layers TURBO gate (mm_profile_table.hpp turbo_gates).
+    const bool i4 = p.fast_i4;
     const char* tier_word = env(kProductProfileEnv);
     const bool turbo_tier = tier_word != nullptr && profile::is_name(tier_word) && profile::parse(tier_word) == profile::Name::turbo;
     // The bundle switch as the product profile selects it (fp::profile_switch): '--profile fast' expands the same

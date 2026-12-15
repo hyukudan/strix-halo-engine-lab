@@ -465,6 +465,13 @@ TokenDecision TokenSampler::decide(std::span<const float> logits,std::uint64_t p
     return out;
 }
 
+TokenDecision TokenSampler::decide_candidates(std::span<const float> logits,std::span<const std::uint32_t> ids,
+    std::uint64_t position,const TokenDraft* draft) {
+    const auto out=decide_candidates_uncounted(logits,ids,position,draft);
+    count(out);
+    return out;
+}
+
 TokenDecision TokenSampler::decide_keyed_candidates(std::span<const float> logits,
     std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) {
     require(keyed(),"screened sampled logits require the keyed race");
@@ -483,15 +490,20 @@ TokenDecision TokenSampler::decide_keyed_uncounted(std::span<const float> logits
     return {.token=token,.drafted=draft!=nullptr,.accepted=draft && token==draft->token};
 }
 
-TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
-    if(keyed()) return decide_keyed_uncounted(logits,{},position,draft);
+TokenDecision TokenSampler::decide_candidates_uncounted(std::span<const float> logits,
+    std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const {
+    if(keyed()) return decide_keyed_uncounted(logits,ids,position,draft);
     require(!draft || draft->position==position,"draft position differs from the decided position");
     TokenSamplingScratch local;
     auto& scratch = local.for_row(logits.size(), policy_.top_k);
-    scratch.build(scratch.target, logits, {}, policy_, draft && !coupled());
+    scratch.build(scratch.target, logits, ids, policy_, draft && !coupled());
     const auto& p = scratch.target;
     const auto u = uniforms(position, draft != nullptr);
     return coupled() ? decide_token_coupled(p, draft, u.plain) : decide_token(p, draft, u.plain, u.accept, u.residual);
+}
+
+TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
+    return decide_candidates_uncounted(logits,{},position,draft);
 }
 
 TokenSampler::Uniforms TokenSampler::uniforms(std::uint64_t position,bool drafted) const {

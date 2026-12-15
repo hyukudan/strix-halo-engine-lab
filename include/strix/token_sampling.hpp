@@ -266,6 +266,9 @@ public:
     // Deterministic proposal from committed history. The rejection verifier uses q(token) = 1.
     [[nodiscard]] TokenDraft draft_point(std::uint32_t token,std::uint64_t position);
     [[nodiscard]] TokenDecision decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft);
+    // Exact decision over a certified subset of the row with original token ids (e.g. merged per-rank top-K union).
+    [[nodiscard]] TokenDecision decide_candidates(std::span<const float> logits,std::span<const std::uint32_t> ids,
+        std::uint64_t position,const TokenDraft* draft);
     // Evaluate a row before the caller decides which part of the window it will commit.
     [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     // A certified subset of the full row, with its original token ids. The caller must retain the row maximum and
@@ -298,6 +301,8 @@ public:
     [[nodiscard]] double draft_uniform(std::uint64_t position) const;
     void count_draft() noexcept {++stats_.drafts;}
 private:
+    [[nodiscard]] TokenDecision decide_candidates_uncounted(std::span<const float> logits,
+        std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
     [[nodiscard]] TokenDecision decide_keyed_uncounted(std::span<const float> logits,
         std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
     TokenSamplingPolicy policy_,draft_policy_;

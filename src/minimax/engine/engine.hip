@@ -1219,6 +1219,15 @@ std::vector<float> Engine::last_logits_range(std::size_t first, std::size_t rows
            "last logits");
     return out;
 }
+std::vector<strix::serve::PairTopkRow> Engine::last_logits_topk(
+    std::span<const std::size_t> rows, std::span<const std::uint32_t> top_ks, std::size_t vocabulary) const {
+    if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
+    for (const auto row : rows)
+        if (row >= impl_->opt.step_rows) throw std::invalid_argument("last_logits_topk: target row capacity");
+    const std::size_t valid_avail = vocabulary > impl_->v0 ? vocabulary - impl_->v0 : 0U;
+    const std::uint32_t valid_count = static_cast<std::uint32_t>(std::min<std::size_t>(impl_->vn, valid_avail));
+    return impl_->pair_topk_scratch.extract(impl_->logits, impl_->vn, impl_->v0, valid_count, rows, top_ks, nullptr);
+}
 void Engine::abort(const std::string& reason) { impl_->comm.transport().abort(reason); }
 void Engine::exchange_bytes(const void* out, void* in, std::size_t bytes) { impl_->exchange_bytes(out, in, bytes); }
 ModelContentIdentity Engine::pair_model_identity(const std::string& model_dir) {

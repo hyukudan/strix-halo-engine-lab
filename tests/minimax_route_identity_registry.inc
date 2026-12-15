@@ -156,9 +156,9 @@
 {"serve-dual-sam", 'a', "STRIX_SPEC_DUAL_SAM default off, host suffix proposals and verify width only, target selects each token", "spec_dual_sam_tests verify greedy and sampled host streams and committed prefixes, native MiniMax identity pending", ""},
 // src/minimax/serve/minimax_lead.hpp: lookup_start / lookup_commit / cycle prompt lookup
 {"serve-prompt-lookup", 'a', "draft source only (rank 0 chooses window rows from strix_lookup); greedy verify decides every token", "minimax_lead_tests prompt lookup emits the tokens of lookup off; serve A/B ids_fnv per workload with STRIX_MM_LOOKUP=0", ""},
-// src/minimax/engine/engine.hip: xb_fold; src/xport/row_fold.hpp. kFoldRows = 0 (minimax_traits.hpp): the exchange has no
-// fold slots unless STRIX_MMX_FOLD=rows is set, so the default route is unchanged.
-{"decode-xport-row-fold", 'a', "STRIX_MMX_FOLD=rows fold slots on the exchange module (default 0 = off)+rows <= slots; the pair sum p0 + p1 moves from the consumer kernel to the channel's progress thread, one IEEE binary32 addition per element", "row_fold.hpp sum_f32 contract (one addition, no contraction); rank --ab xbfold matched replay; UNCOVERED native decode-logit receipt in this census", ""},
+// src/minimax/engine/engine.hip: xb_fold; src/xport/row_fold.hpp. kFoldRows = 8 (minimax_traits.hpp): the exchange
+// allocates 8 fold slots by default so STRIX_MMX_FOLD=rows (xb_fold=1) is live for decode batches up to 8 rows.
+{"decode-xport-row-fold", 'a', "STRIX_MMX_FOLD=rows fold slots on the exchange module (default 8)+rows <= slots; the pair sum p0 + p1 moves from the consumer kernel to the channel's progress thread, one IEEE binary32 addition per element", "row_fold.hpp sum_f32 contract (one addition, no contraction); rank --ab xbfold matched replay; UNCOVERED native decode-logit receipt in this census", ""},
 // src/minimax/engine/engine.hip: pf_msa_flash / pf_msa_flash_layers; src/minimax/attn/msa_flash_policy.hpp
 {"prefill-msa-flash", 'b', "STRIX_MM_PF_MSA_FLASH=1|2 (default 0 = off)+STRIX_MM_PF_MSA_FLASH_LAYERS; prefill MSA windows > 8 rows on the BF16 WMMA key-split form", "FAST, lossy, opt-in: a different identity from the exact prefill, never selected by default; msa_fused_tests.hip STRIX_MSA_TEST_FLASH arm; UNCOVERED engine-level quality gate", ""},
 // src/minimax/engine/engine.hip: enqueue_post (STRIX_MM_PF_ROUTER_WMMA=1 -> enqueue_router_wmma on the layers of its set)

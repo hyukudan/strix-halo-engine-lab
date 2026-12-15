@@ -30,7 +30,7 @@ struct MarkovConfig {
     unsigned high_norm = 8192;    // |H|: rows of largest W2 norm (STRIX_MM_MARKOV_H)
     bool device_exchange = true;  // STRIX_MM_MARKOV_XCHG=device (default) | host (64 KiB control chunks)
     bool check = true;            // STRIX_MM_MARKOV_CHECK=0 skips the cross-rank chain hash
-    bool device_gate = false;     // STRIX_MM_MARKOV_DEVICE_GATE=1: admission tested on the device (markov_gate_form)
+    bool device_gate = true;      // STRIX_MM_MARKOV_DEVICE_GATE=1 (default, 0 under baseline): admission tested on device
 };
 
 inline constexpr unsigned kMarkovSetLimit = 1U << 20U;
@@ -67,8 +67,10 @@ template <class Env>
     c.device_exchange = x == "device";
     const char* check = env("STRIX_MM_MARKOV_CHECK");
     c.check = check == nullptr || check[0] != '0';
-    c.device_gate = ::strix::spec::dspark::markov_gate::parse_switch(env("STRIX_MM_MARKOV_DEVICE_GATE"),
-                                                                     "STRIX_MM_MARKOV_DEVICE_GATE");
+    const char* gate = env("STRIX_MM_MARKOV_DEVICE_GATE");
+    c.device_gate = gate != nullptr && *gate != '\0'
+                        ? ::strix::spec::dspark::markov_gate::parse_switch(gate, "STRIX_MM_MARKOV_DEVICE_GATE")
+                        : !baseline;
     return c;
 }
 

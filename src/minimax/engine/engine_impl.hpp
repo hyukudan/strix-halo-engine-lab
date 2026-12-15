@@ -61,6 +61,7 @@
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "core/resident_q8_rows.hpp"
+#include "core/hip_pair_topk.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
@@ -605,6 +606,7 @@ struct Engine::Impl {
     float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr, *attn = nullptr,
           *big1 = nullptr, *big2 = nullptr, *xe = nullptr, *ye = nullptr, *part = nullptr, *remote = nullptr, *logits = nullptr,
           *scores = nullptr, *partial = nullptr, *wts4_d = nullptr;
+    mutable strix::core::HipPairTopkScratch pair_topk_scratch;
     std::uint32_t* route_tap_ids_d = nullptr;  // decode route tap scratch (lazy; only with a STRIX_MOE_ROUTES_* switch)
     float* route_tap_w_d = nullptr;
     // routes of the current call: [ids n x 4][weights n x 4] (post-exchange output), and the per-expert packing

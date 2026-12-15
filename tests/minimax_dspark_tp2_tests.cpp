@@ -342,9 +342,14 @@ void test_gate_resolution() {
         return it == env.end() ? nullptr : it->second.c_str();
     };
     auto c = ds::resolve_markov(lookup, false, false);
+    expect(c.device_gate && ds::markov_gate_form(c).form == gate::Form::device &&
+               std::string_view(ds::markov_gate_form(c).reason) == "device",
+           "gate default on (device form)");
+    env["STRIX_MM_MARKOV_DEVICE_GATE"] = "0";
+    c = ds::resolve_markov(lookup, false, false);
     expect(!c.device_gate && ds::markov_gate_form(c).form == gate::Form::host &&
                std::string_view(ds::markov_gate_form(c).reason) == "off",
-           "gate default off (host form)");
+           "gate explicit 0 (host form)");
     env["STRIX_MM_MARKOV_DEVICE_GATE"] = "1";
     c = ds::resolve_markov(lookup, false, false);
     expect(c.device_gate && ds::markov_gate_form(c).form == gate::Form::device, "gate on: cand + device exchange -> device");

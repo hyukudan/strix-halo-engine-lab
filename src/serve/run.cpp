@@ -284,6 +284,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (!request.vision.empty() && std::ranges::find(selection.arguments, "--vision") != selection.arguments.end())
             throw std::invalid_argument("duplicate --vision");
         const auto* factory = factories.find(selection.model.family);
+        if (factory && factory->serves_tensor_pair) request.placement.rank_executor = true;
         if (inspect) {
             out << selection.model.id << '\t' << selection.model.name << '\t' << selection.model.family
                 << '\t' << selection.model.description << '\t' << (factory ? "built" : "unbuilt") << '\n';
@@ -419,9 +420,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         }
         if (!request.topology.empty() && !request.print)
             selection.arguments.insert(selection.arguments.end(), {"--topology", request.topology});
+        const auto engine_executor = (factory && factory->serves_tensor_pair)
+            ? profile::multi_device::Executor::rank_engine
+            : profile::multi_device::Executor::engine;
         std::optional<profile::PresetScope> scope;
         if (placement_requested && !preset_requested)
-            profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+            profile::multi_device::admit(placement_for(backend), engine_executor);
         if (preset_requested) {
             if (!request.asset.empty()) {
                 selection.arguments.insert(selection.arguments.begin(), request.asset);
@@ -429,7 +433,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     selection.arguments.emplace(selection.arguments.begin(), factory->asset_option);
             }
             if (native) {
-                if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+                if (!request.print) profile::multi_device::admit(placement_for(backend), engine_executor);
                 profile::append_native_profile(selection.arguments, request.tier);
                 if (request.print) {
                     pair_receipt_line();   // the engine prints its own configuration
@@ -438,8 +442,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 scope.emplace(false);
             } else {
                 const auto preset = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement, width);
-                // This process serves one worker: only `single` executes here (replicas run behind strix-router).
-                if (!request.print) profile::multi_device::admit(preset.placement, profile::multi_device::Executor::engine);
+                // This process serves one worker: only `single` executes here (or a two-rank tensor/layer pair on a rank engine).
+                if (!request.print) profile::multi_device::admit(preset.placement, engine_executor);
                 preset.append_options(selection.arguments);
                 if (request.print) {
                     auto effective = preset.config;

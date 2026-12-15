@@ -1715,7 +1715,7 @@ static void test_rotated_w4a4() {
     }
     EnvMap fast{{md::kProductProfileEnv, "fast"}, {"STRIX_MOE_EXPERT_GEMM", "w4a4"}};
     const auto p = md::prefill_policy(lookup(fast));
-    check(!p.msa_flash && !p.router_wmma, "rotated W4A4 excludes the EXL3-only FAST bundle");
+    check(p.msa_flash != 0 && p.router_wmma, "rotated W4A4 preserves the FAST prefill bundle (msa_flash and router_wmma)");
     for (const auto& [key, value] : EnvMap{{md::kProductProfileEnv, "exact"}, {"STRIX_MM_BASELINE", "1"},
             {"STRIX_MM_MOE", "off"}, {"STRIX_MM_PREFILL_IDENTITY", "fp32"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"},
             {"STRIX_MMX_FAKEQ_A4", "1"}, {"STRIX_MOE_W4A4_ARM", "p2"}, {"STRIX_MOE_W4A4_IMAGE", "resident"},
@@ -1748,11 +1748,11 @@ static void test_w4a4_explicit_flash_layers() {
                   md::prefill_identity(lookup(asked)) != md::prefill_identity(lookup(base)),
               std::string(tier) + ": the admitted flash member enters the policies and the cache identity");
         if (std::string_view(tier) == "fast") {
-            // Negative control: the same request without the layers keeps the EXL3-only decline.
+            // Under FAST, rotated W4A4 keeps the FAST bundle (msa_flash and router_wmma stay admitted).
             const auto q = md::prefill_policy(lookup(base));
-            check(q.msa_flash == 0 && declined_flash(q) && q.note.find("w4a4") != std::string::npos,
-                  "fast: W4A4 without explicit flash layers keeps the decline");
-            check(!p.router_wmma, "fast: explicit flash layers admit only the flash member");
+            check(q.msa_flash == 1 && !declined_flash(q) && q.router_wmma,
+                  "fast: W4A4 keeps msa_flash and router_wmma admitted");
+            check(p.router_wmma, "fast: explicit flash layers keep router_wmma admitted on rotated W4A4");
         }
     }
     {   // fast_i4 base: the same explicit request is admitted.

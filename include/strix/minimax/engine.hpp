@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 #include "strix/minimax/pair_state.hpp"
 #include "strix/minimax/prefill_types.hpp"
+#include "strix/serve/pair_sampling.hpp"
 
 #include <array>
 #include <cstddef>
@@ -183,6 +184,9 @@ public:
     // This rank's vocabulary half of the logits of the last step's rows ([rows][vn], vocab_range()), for checks.
     [[nodiscard]] std::vector<float> last_logits(std::size_t rows) const;
     [[nodiscard]] std::vector<float> last_logits_range(std::size_t first, std::size_t rows) const;
+    // Device-extracted local top-K (logit desc, global token id asc) + non-finite flag over [0, min(vn, vocab - v0)).
+    [[nodiscard]] std::vector<strix::serve::PairTopkRow> last_logits_topk(
+        std::span<const std::size_t> rows, std::span<const std::uint32_t> top_ks, std::size_t vocabulary) const;
     // Control channel: `bytes` (1..65536) of host memory sent, the peer's `bytes` received (both ranks, same size).
     void exchange_bytes(const void* out, void* in, std::size_t bytes);
     // Hash weights before loading them into UMA. The startup exchange follows local admission.

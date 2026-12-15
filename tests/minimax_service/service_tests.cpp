@@ -166,6 +166,16 @@ int main(int argc,char** argv) {
         CHECK(invoke({"serve","--registry-root",root,"--description","models/minimax-m3.1-flash.toml","--inspect"},factories).code==0);
         CHECK(invoke({"serve","--registry-root",root,"--model","minimax","--","--help"},factories).code==0);
         CHECK(invoke(with(base(root),{"--print-effective-config"}),factories).code==0);
+        // strix-serve --model minimax-m3.1-flash --device-count 2 resolves native TP2 tensor placement and admits launch.
+        {
+            const auto inspect_tp2 = invoke({"serve","--registry-root",root,"--model","minimax-m3.1-flash",
+                                             "--device-count","2","--print-effective-config"},factories);
+            CHECK(inspect_tp2.code == 0);
+            CHECK(inspect_tp2.out.find("\"form\":\"tensor\"") != std::string::npos);
+            CHECK(inspect_tp2.out.find("\"ranks\":2") != std::string::npos);
+            CHECK(inspect_tp2.out.find("\"executed_by\":\"engine\"") != std::string::npos);
+            CHECK(factories.find("minimax")->serves_tensor_pair);
+        }
         CHECK(c.loaded==0);
         auto entries=strix::model_registry::load((std::filesystem::path(root)/"models/registry.toml").string());
         const auto row=std::find_if(entries.begin(),entries.end(),[](const auto& e){return e.family=="minimax";});
@@ -245,15 +255,21 @@ int main(int argc,char** argv) {
               admitted.argmax_draft_below == 0.125F && admitted.force_reject_row == strix::TokenSamplerOptions::forced_rejection_off);
         if (leader_result.code != 0) throw std::runtime_error("MiniMax leader service: " + leader_result.error);
         CHECK(c.loaded==1 && c.destroyed==1 && c.runtime==1);
+        // Verify --device-count 2 admits native TP2 tensor execution through strix-serve.
+        const auto tp2_result = invoke({"serve","--registry-root",root,"--model","minimax-m3.1-flash",
+                                        "--device-count","2","--","MODEL_DIR","--rank","0","--port","0",
+                                        "--model-id","family-id","--admin"},factories,shell);
+        if (tp2_result.code != 0) throw std::runtime_error("MiniMax TP2 service: " + tp2_result.error);
+        CHECK(c.loaded==2 && c.destroyed==2 && c.runtime==2);
         auto follower=base(root);follower.back()="1";
         sv::ServeShell forbidden;
         forbidden.serve=[](const sv::HttpServerConfig&,sv::HttpHandler,sv::SessionRuntime&){throw std::runtime_error("follower bound listener");};
         CHECK(invoke(follower,factories,forbidden).code==0);
-        CHECK(c.followed==1 && c.runtime==1 && c.destroyed==2);
+        CHECK(c.followed==1 && c.runtime==2 && c.destroyed==3);
         follow_fail=true;CHECK(invoke(follower,factories,forbidden).error.find("follower failed")!=std::string::npos);follow_fail=false;
         CHECK(invoke(with(base(root),{"--resume-check","fixture.u32","--check-only"}),factories,forbidden).code==4);
         CHECK(invoke(with(follower,{"--session-prompt","fixture.u32"}),factories,forbidden).code==4);
-        CHECK(c.runtime==1 && c.followed==2);
+        CHECK(c.runtime==2 && c.followed==2);
         setup_fail=true;CHECK(invoke(base(root),factories).error.find("setup failed")!=std::string::npos);setup_fail=false;
         invalid_assets=true;CHECK(invoke(base(root),factories).error.find("tokenizer")!=std::string::npos);invalid_assets=false;
         // Actual listener failure closes the actual service, without an owner thread.

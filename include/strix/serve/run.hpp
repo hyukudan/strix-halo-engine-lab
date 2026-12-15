@@ -70,6 +70,8 @@ struct ServiceFactory {
     // True when the family serves the CUDA backend in process; otherwise a CUDA preset launch goes to the
     // external backend launcher of the shell.
     bool serves_cuda = false;
+    // True when the family executes a native two-rank tensor/layer pair in process (e.g. MiniMax TP2).
+    bool serves_tensor_pair = false;
     SampledAcceptance sampling_default = SampledAcceptance::rejection;
 };
 class ServiceFactories {
