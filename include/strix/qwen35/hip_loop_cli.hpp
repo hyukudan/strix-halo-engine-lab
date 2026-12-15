@@ -30,7 +30,7 @@ struct HipLoopArithmetic {
 };
 
 // Only native schedules may consume qualified native prefill defaults. FAST at changed
-// depth admits an explicit wide window. Per-pass KV and the attention walk stay exact.
+// depth admits an explicit wide window. Per-pass KV defaults to the exact walk.
 [[nodiscard]] inline HipLoopArithmetic resolve_hip_loop_arithmetic(const serve::LoopCliSetup& setup, profile::Inputs inputs,
                                                                    const PrefillFlags& prefill,
                                                                    const hip_profile::KvFlags& kv,
@@ -95,6 +95,9 @@ template <class Exists>
                                                   const HipDenseSpecPlan& spec, bool tensor_pair) {
     auto out = setup.receipt(arithmetic.decode_kv.split ? "split" : "exact");
     if (setup.looped()) {
+        if (tensor_pair && arithmetic.decode_kv.split)
+            throw std::invalid_argument("looped TP requires exact attention and native BF16 KV");
+        out.set("kv_precision", std::string(hip_profile::kvp::word(arithmetic.decode_kv.kv.precision)));
         out.set("arithmetic_base", arithmetic.prefill.contract().base_word());
         out.set("placement_requested", tensor_pair ? "tp-pair" : "single");
         out.set("state_slots", serve::Json(std::uint64_t{setup.decision.plan.state_slots()}));

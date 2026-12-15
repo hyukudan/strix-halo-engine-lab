@@ -208,13 +208,20 @@ void arithmetic_parity() {
     check(decode_entry(true, Name::fast, fast_flags).refused.empty(), "emulation is inactive on exact prompt windows");
     fast_flags.prefill.exact = false;
     set_env("STRIX_DENSE_FAST4_EMU", nullptr);
-    q::hip_profile::kvp::set(fast_flags.kv.kv, "int8");
-    check(decode_entry(true, Name::fast, fast_flags).refused.find("--kv int8") != std::string::npos,
-          "FAST cannot enable the physical KV shadow on a loop");
+    for (const auto* precision : {"int8", "int4"}) {
+        fast_flags.kv = {};
+        q::hip_profile::kvp::set(fast_flags.kv.kv, precision);
+        fast_flags.kv.bf16_tail = 64U;
+        const auto mirrored = decode_entry(true, Name::fast, fast_flags);
+        check(mirrored.refused.empty() && mirrored.split && mirrored.shadow && mirrored.tail,
+              "explicit FAST integer shadow with per-pass split walk");
+        fast_flags.kv.walk = q::hip_profile::DecodeWalk::exact;
+        check(!decode_entry(true, Name::fast, fast_flags).refused.empty(), "exact walk rejects mirrors");
+    }
     fast_flags.kv = {};
     fast_flags.kv.walk = q::hip_profile::DecodeWalk::split;
-    check(decode_entry(true, Name::fast, fast_flags).refused.find("split") != std::string::npos,
-          "FAST cannot enable the split walk on a loop");
+    const auto split = decode_entry(true, Name::fast, fast_flags);
+    check(split.refused.empty() && split.split && !split.shadow, "explicit FAST split keeps BF16 by default");
 
     // The native depth keeps the incumbent resolution of the command line: every tier, its own KV defaults.
     set_env("STRIX_PROFILE", nullptr);

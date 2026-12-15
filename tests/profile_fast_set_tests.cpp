@@ -207,7 +207,8 @@ void decode_kv_resolution() {
             bool refused = false;
             try { (void)hp::resolve_decode_kv(tier, conflict, true); }
             catch (const hp::kvp::RequestError&) { refused = true; }
-            require(refused, "depth rejects contradictory attention and KV controls");
+            require(refused == (tier != p::Name::fast || conflict.bf16_tail.has_value()),
+                    "only FAST admits explicit loop split or integer KV");
         }
     }
     const auto ex = hp::resolve_decode_kv(p::Name::standard, {});

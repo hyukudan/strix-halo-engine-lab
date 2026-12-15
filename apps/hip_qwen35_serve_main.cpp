@@ -500,7 +500,7 @@ int main(int argc, char** argv) {
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
                          "Looped depth (one serial lane): [--profile exact|fast|quality] [--loop N|auto] --loop-spec MODEL.toml"
                          " [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] [--wide N|--wide-exact N]"
-                         " [--kv native|bf16] [--decode-attn exact] [--print-effective-config]\n"
+                         " [--kv native|bf16|int8|int4] [--decode-attn exact|split] [--kv-bf16-tail N] [--print-effective-config]\n"
                          "One request through the same scheduler: --prompt-u32 FILE [--max-tokens N]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"
                          " [--prefix-cache-mb N] [--sessions]\n"
@@ -546,6 +546,10 @@ int main(int argc, char** argv) {
                                        &arithmetic.decode_kv.kv, plan.dump())) return 0;
             q::HipEngineOptions engine;
             engine.loop_adapter = true;
+            const auto& kv = arithmetic.decode_kv;
+            engine.decode_kv = kv.kv8 ? q::DecodeKv::kv8 : kv.kv4 ? q::DecodeKv::kv4 :
+                               kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
+            engine.kv_bf16_tail = kv.bf16_tail;
             engine.max_positions = options.engine.max_positions;
             engine.packed_paged_kv = false;
             q::hip_profile::apply_window(q::hip_profile::App::decode, arithmetic.prefill, options.prefill);

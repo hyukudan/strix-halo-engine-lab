@@ -776,8 +776,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     core::require_loop_start(!slots.empty(), committed, pending);
     if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: bind before load_mtp / enable_tp");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
-    if (opt.decode_kv != DecodeKv::exact)
-        throw std::invalid_argument("looped depth: decode KV must be exact (the split / kv8 shadows are per physical layer)");
+    if (opt.decode_kv != DecodeKv::exact && opt.decode_kv != DecodeKv::split &&
+        opt.decode_kv != DecodeKv::kv8 && opt.decode_kv != DecodeKv::kv4)
+        throw std::invalid_argument("looped depth: unsupported KV shadow");
     if (!plan.valid() || !plan.looped() || plan.layers != cfg.layers || plan.first == 0U)
         throw std::invalid_argument("looped depth: the plan must loop a range after layer 0 of this trunk");
     core::require_fixed_loop_exit(plan);
@@ -854,8 +855,11 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
 
     // Stage all uploads and state locally. A failed allocation or copy leaves the engine retryable.
     LoopData next;
+    namespace cs = strix::attn::cache_shadow;
+    const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
+    const auto shadow_row = decode_kv_shadow(opt.decode_kv) ? cs::shadow_bytes(form, 1U, KW) : 0U;
     next.bytes = core::loop_bytes::measure(plan, layer_bytes, core::loop_bytes::add(onorm.bytes, head.bytes),
-                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb);
+                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb, shadow_row);
     next.plan = plan;
     next.omega = pack.omega;
     next.think = think;
@@ -924,6 +928,14 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
             indices.push_back(~0U);
             y.k_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
             y.v_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
+            if (shadow_row) {
+                const auto codes = mul(opt.max_positions, cs::code_bytes(form, KW));
+                const auto scales = mul(opt.max_positions, mul(KW / cs::group, sizeof(std::uint16_t)));
+                y.k8 = next.loop_alloc<std::int8_t>(codes);
+                y.v8 = next.loop_alloc<std::int8_t>(codes);
+                y.k8_scale = next.loop_alloc<std::uint16_t>(scales);
+                y.v8_scale = next.loop_alloc<std::uint16_t>(scales);
+            }
         }
         next.pass_layers.push_back(y);
     }
@@ -972,6 +984,8 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     namespace ptp = strix::pair::tp;
     const unsigned R = unsigned(rates.size());
     if (tp.slots) throw std::logic_error("enable_tp: already configured");
+    if (lp.on && opt.decode_kv != DecodeKv::exact)
+        throw std::invalid_argument("looped TP requires exact attention");
     if (lp.on && R != 2U) throw std::invalid_argument("enable_tp: looped depth requires a tensor pair");
     if (R < 1U || rank >= R || !gather.fn) throw std::invalid_argument("enable_tp: rank must be < ranks and the gather set");
     if (pending || own_begin != 0U || own_end != cfg.layers) throw std::invalid_argument("enable_tp: whole model on this rank, no pending window");

@@ -448,32 +448,28 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name requested, const KvFlags& f
                                              const sp::Lookup& env = {}) {
     const auto tier = sp::arithmetic_base(requested);
     DecodeKvResolution r;
-    // The adapter owns per-pass KV. Split-K and its shadows address physical layers only.
-    // Bind the effective schedule, including explicit depth on FAST/TURBO and native depth on quality.
+    // Native tier defaults have no qualification at changed depth. Only an explicit FAST
+    // request may select the experimental per-visit split walk or its integer mirrors.
     if (looped) {
-        if (flags.walk == DecodeWalk::split)
-            throw kvp::RequestError("qwen35-hip: --loop requires --decode-attn exact, incompatible with --decode-attn split");
-        if (flags.kv.value && *flags.kv.value != kKvCaps.native)
-            throw kvp::RequestError("qwen35-hip: --loop requires native BF16 KV, incompatible with --kv " +
-                                    std::string(kvp::word(*flags.kv.value)));
-        if (flags.bf16_tail)
-            throw kvp::RequestError("qwen35-hip: --loop requires exact BF16 attention, incompatible with --kv-bf16-tail");
+        const bool fast = tier == sp::Name::fast;
+        if (!fast && flags.walk == DecodeWalk::split)
+            throw kvp::RequestError("qwen35-hip: --loop --decode-attn split requires FAST");
+        if (flags.kv.value && *flags.kv.value != kKvCaps.native &&
+            (!fast || (*flags.kv.value != kvp::Precision::int8 && *flags.kv.value != kvp::Precision::int4)))
+            throw kvp::RequestError("qwen35-hip: --loop incompatible with --kv " + std::string(kvp::word(*flags.kv.value)));
         if (decode_attn_core::resolve_entry(tier, env).admission.requested)
-            throw kvp::RequestError(std::string("qwen35-hip: --loop requires exact attention, incompatible with ") +
-                                    decode_attn_core::kEnv + "=1");
-        r.kv = kvp::resolve(tier, flags.kv, kKvCaps, kvp::TierDefault::resolved_by_levers);
-        r.kv.note = "loop adapter: exact decode walk over per-pass BF16 KV";
-        return r;
+            throw kvp::RequestError(std::string("qwen35-hip: --loop incompatible with ") + decode_attn_core::kEnv + "=1");
     }
     const bool exact_walk = flags.walk == DecodeWalk::exact;
     // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
-    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
-    if (kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
+    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, looped ? kvp::TierDefault::resolved_by_levers :
+                         exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
+    if (!looped && kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
         r.kv.precision = kvp::Precision::int8;
         r.kv.source = kvp::Source::fast_tier;
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int8));
     }
-    if (kTurboKv4 && tier == sp::Name::turbo && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
+    if (!looped && kTurboKv4 && tier == sp::Name::turbo && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
         r.kv.precision = kvp::Precision::int4;
         r.kv.source = kvp::Source::tier;
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int4));
@@ -491,9 +487,11 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name requested, const KvFlags& f
     if (flags.bf16_tail && !r.shadow())
         throw kvp::RequestError("qwen35-hip: --kv-bf16-tail requires shadow KV on the split-K decode walk");
     r.bf16_tail = flags.bf16_tail;
-    const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
+    const bool tier_split = !looped && kSplitWalkDefault && tier != sp::Name::standard;
     r.split = r.shadow() || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
-    if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
+    if (looped)
+        r.kv.note = r.split ? "experimental split-K over per-pass KV" : "loop adapter: exact decode walk over per-pass BF16 KV";
+    else if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
         r.kv.note = "turbo int4 KV off: --decode-attn exact reads the BF16 cache";
     else if (r.split && r.kv.note.empty())
         r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow"

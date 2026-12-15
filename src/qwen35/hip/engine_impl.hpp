@@ -246,6 +246,7 @@ struct HipEngine::Impl {
     float* split_ws = nullptr;
     unsigned* kv8_fail = nullptr;
     unsigned kv8_valid = 0, win_kv8_from = 0;
+    void finish_kv(Layer& y, unsigned n, unsigned pos, float scale, bool split);
     bool split_on() const { return opt.decode_kv != DecodeKv::exact && split_ws != nullptr && !tp.on; }
     // Full-attention decode on the shared prepared BF16 core (HipEngineOptions::decode_attn_core; adapter
     // decode_attn_core_hip.hpp). core_group 0 = dense_decode everywhere (every run without the option, EXACT included).
