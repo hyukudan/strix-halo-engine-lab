@@ -2,6 +2,7 @@
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_rot_lut_routes.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
 
 #include <algorithm>
@@ -1475,11 +1476,44 @@ void test_use_profile() {
     check(std::getenv("STRIX_DS41_BASELINE") == before, "use_profile changes no environment");
 }
 
+static void test_rot_lut_routes() {
+    std::uint32_t ids[]{2, 1, 1, 0}, counts[]{3, 2}, experts[]{0, 1, 2}, begins[]{0, 1, 3, 4};
+    std::uint32_t rows[]{1, 0, 1, 0}, slots[]{3, 1, 2, 0}, scratch[5]{};
+    strix::ds41::BuildRoutesView built{};
+    built.ids = ids;
+    built.rows = 2;
+    built.top_k = 2;
+    built.end = 3;
+    built.counts = counts;
+    built.experts = experts;
+    built.begins = begins;
+    built.rows_out = rows;
+    built.slots = slots;
+    const strix::core::rot_lut325::CompactPairsLaunch original{
+        ids, 4, 2, 0, 3, 0, scratch, scratch, scratch, scratch, scratch, nullptr};
+    auto plan = original;
+    check(bind_rot_lut_routes(plan, built) && plan.count == counts && plan.experts == experts &&
+          plan.begins == begins && plan.rows == rows && plan.slots == slots, "borrow complete batch CSR");
+    for (unsigned group = 0; group < *plan.count; ++group)
+        for (auto i = plan.begins[group]; i < plan.begins[group + 1]; ++i)
+            check(ids[plan.slots[i]] == plan.experts[group] && plan.slots[i] / 2 == plan.rows[i], "scatter to original slot");
+    plan = original;
+    plan.tile_rows = 32;
+    check(!bind_rot_lut_routes(plan, built), "tiled walk keeps compact launch");
+    plan = original;
+    plan.first = built.first = 1;
+    check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");
+    plan.first = built.first = 0;
+    built.slots = nullptr;
+    check(!bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.slots == scratch, "incomplete CSR leaves fallback intact");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
         return 1;  // Inspection must exit successfully before returning here.
     }
+    test_rot_lut_routes();
     test_pending_weights_inspection();
     test_unbound_levers();
     test_decode_xport();

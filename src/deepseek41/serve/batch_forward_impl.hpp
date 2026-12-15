@@ -184,6 +184,7 @@ using batch_forward_detail::seconds_since;
 struct BatchForward::Impl {
     BatchForwardOptions options;
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
+    bool reuse_rot_lut_routes = false;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;

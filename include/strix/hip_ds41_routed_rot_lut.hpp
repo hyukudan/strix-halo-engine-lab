@@ -7,6 +7,7 @@
 // bit-exact WMMA iu8 tiled prefill), down projections and slot scatter all call the shared strix_hip_rot_lut
 // launchers (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp).
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/ds41_rot_lut_routes.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_rot_lut225_launcher.hpp"
 #include "strix/hip_rot_lut275_launcher.hpp"
@@ -220,7 +221,7 @@ public:
     // Evaluates layer's routed experts into slot-indexed `raw_out` ([rows * top_k, hidden]) matching the contract
     // read by ds41::enqueue_half_sum / Op::combine.
     void enqueue(unsigned layer, const float* x, const std::uint32_t* ids, float* raw_out, unsigned rows,
-                 float swiglu_limit, hipStream_t stream) const {
+                 float swiglu_limit, hipStream_t stream, const BuildRoutesView* built = nullptr) const {
         if (!replaces(layer)) throw std::logic_error("ds41 routed rot-lut: layer is not replaced");
         if (rows == 0U || rows > max_rows_) throw std::invalid_argument("ds41 routed rot-lut: rows out of workspace range");
         const LayerBank& lb = banks_[layer];
@@ -254,23 +255,24 @@ public:
         const unsigned chunk = use_wmma ? core::rot_lut325::kWmmaChunk : (rows == 1U ? 1U : 4U);
         const unsigned max_groups =
             use_wmma ? std::min(P, bank_experts_ + P / core::rot_lut325::kWmmaChunk) : std::min(P, bank_experts_);
-        const core::rot_lut325::CompactPairsLaunch compact{
+        core::rot_lut325::CompactPairsLaunch compact{
             ids, P, top_k_, expert_first_, expert_end_, tile_rows,
             plan_count_, plan_experts_, plan_begins_, plan_rows_, plan_slots_, nullptr};
-        hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
+        if (!built || !bind_rot_lut_routes(compact, *built))
+            hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
 
-        const core::rot_lut325::PairList wide_pairs{plan_count_, plan_experts_, plan_begins_, plan_rows_, max_groups, P, false};
+        const core::rot_lut325::PairList wide_pairs{compact.count, compact.experts, compact.begins, compact.rows, max_groups, P, false};
         launch_gate_up(lb, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
         hip_check_prefixed(
             "ds41 routed rot-lut: ",
             hip_rot_lut325::stage_a8({P, inter_, {act_, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
                                      stream),
             "activation stage_a8");
-        const core::rot_lut325::PairList down_pairs{plan_count_, plan_experts_, plan_begins_, nullptr, max_groups, P, true};
+        const core::rot_lut325::PairList down_pairs{compact.count, compact.experts, compact.begins, nullptr, max_groups, P, true};
         launch_down(lb, P, a_n, y_n, pair_out_, down_pairs, chunk, stream);
 
         const core::rot_lut325::ScatterPairsLaunch scatter{
-            P, hidden_, {pair_out_, y_n}, plan_slots_, plan_count_, plan_begins_, {raw_out, y_n}};
+            P, hidden_, {pair_out_, y_n}, compact.slots, compact.count, compact.begins, {raw_out, y_n}};
         hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::scatter_pairs(scatter, stream), "scatter_pairs");
     }
 

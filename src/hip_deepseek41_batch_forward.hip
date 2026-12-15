@@ -1831,7 +1831,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             const auto bv = route_view();
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
             if (m.routed_rot_lut.replaces(layer)) {
-                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st,
+                                         m.reuse_rot_lut_routes ? &bv : nullptr);
                 break;
             }
             const ds41::RoutesView gate_routes{m.built.experts.p, m.built.begins.p, m.built.rows.p, m.built.slots.p, R * K, R, layer_counts};

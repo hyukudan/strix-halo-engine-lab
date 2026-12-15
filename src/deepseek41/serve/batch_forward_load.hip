@@ -795,6 +795,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                               options.world, options.rank, m.expert_tp, static_cast<unsigned>(W),
                               c.num_experts_per_tok, hybrid_regime, std::cerr);
         if (m.routed_rot_lut.active()) {
+            m.reuse_rot_lut_routes = strix::envcfg::flag("STRIX_DS41_ROT_LUT_REUSE_ROUTES", false);
+            if (m.reuse_rot_lut_routes)
+                std::fprintf(stderr, "deepseek41 batch rot-lut: untiled route reuse requested, expert base %u\n", m.expert_first);
             std::uint64_t replaced_expert_bytes = 0U;
             for (auto& s : m.plan.steps) {
                 if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {

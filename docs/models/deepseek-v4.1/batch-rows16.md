@@ -1,5 +1,13 @@
 # Sixteen-row BatchForward steps
 
+For a routed rot-lut overlay, `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1` lets the
+untiled batch walk borrow the router's expert groups and slot map on the same
+stream. The input IDs, dimensions, expert range and bank base must match.
+Otherwise the walk builds its own groups. Tiled walks and device prefill keep
+their own plans. Set the switch on both ranks before loading. Unset or `0`
+keeps the original launches. This candidate awaits native identity and timing
+checks against that path with the same pack and profile.
+
 One `BatchForward::step()` can hold up to sixteen real rows over every request: the
 model data `[drafter.policy] forward_rows = 16` in `models/deepseek-v4.1-flash.toml`
 (generated into `strix/model_data/deepseek_v4_1_flash.hpp`). The default step width is
