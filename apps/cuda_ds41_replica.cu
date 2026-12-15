@@ -6,7 +6,7 @@
 //   strix-cuda-ds41-replica MODEL.gguf --import-state STATE --ref PAIR_LOG [--steps N] --arena-gib G [--spares N]
 //       [--arena-gib auto|G (default 80)] [--arena-headroom-gib G (auto: default 1.5)] [--positions N (alias --max-positions)]
 //       [--host-spares N] [--predict K] [--prefetch-layer N] [--prefetch-token N] [--pressure-spares N]
-//       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK [--rot-lut-stream]]
+//       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK [--rot-lut-stream] [--trust-local-slim]]
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
     std::string vision_path, image_file, routed_pack;
-    bool stream_pairs = false;
+    bool stream_pairs = false, trusted_slim = false;
     bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
@@ -593,6 +593,7 @@ int main(int argc, char** argv) {
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
         else if (a == "--rot-lut-pack") routed_pack = next();
+        else if (a == "--trust-local-slim") trusted_slim = true;
         else if (a == "--rot-lut-stream") stream_pairs = true;
         else if (a == "--vision") vision_path = next();
         else if (a == "--vision-tensor") vision_tensor = true;
@@ -951,6 +952,9 @@ int main(int argc, char** argv) {
     const bool strict_target_pin = strix::deepseek41::is_pinned_filename(
         strix::deepseek41::PinnedFileKind::target_q2, fs::path(model).filename().string());
     std::string target_sha256 = std::string(strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex);
+    if (trusted_slim && (!pairs || strict_target_pin || receipt.empty() || o.weight_read.weight_verify == "always"))
+        usage("--trust-local-slim needs a local slim receipt, --rot-lut-pack and cached verification");
+    if (trusted_slim) std::fprintf(stderr, "trusted local slim: receipt metadata and pinned pack trailer only, no full SHA-256\n");
     if (!strict_target_pin && !receipt.empty()) {
         try { target_sha256 = strix::weight::read_receipt_sha256(receipt); }
         catch (const std::exception& e) { if (!print_config) usage(e.what()); }
@@ -1425,7 +1429,7 @@ int main(int argc, char** argv) {
                 admitted = strix::weight::admit_file(model, receipt, pin.bytes, pin.sha256_hex);
                 target_sha256 = std::string(pin.sha256_hex);
             } else {
-                admitted = strix::weight::admit_file_from_receipt(model, receipt, &target_sha256);
+                admitted = strix::weight::admit_file_from_receipt(model, receipt, &target_sha256, trusted_slim);
             }
         } catch (const std::exception& e) { usage(e.what()); }
         o.weight_read.primary_sha256 = target_sha256;
@@ -1520,6 +1524,7 @@ int main(int argc, char** argv) {
             } else {
                 request.checkpoint = hy::detail::parse_digest("target receipt", target_sha256);
             }
+            request.trust_pinned_trailer = trusted_slim;
             request.routed = request.routed275 = true;
             request.roles = 0;
             request.exact_opt_in = true;
