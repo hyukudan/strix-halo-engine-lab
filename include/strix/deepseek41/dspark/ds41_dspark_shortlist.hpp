@@ -6,7 +6,8 @@
 //   STRIX_DS41_DSPARK_SHORTLIST_SLOTS  dynamic slots (gathered prompt / committed ids), 1 .. 65536
 // Admission (DeviceDrafter::set_vocabulary): the requested vocabulary is the full one (an explicit restricted
 // vocabulary keeps its own domain), at least one drafting context (each context owns its own shortlist domain and
-// dynamic extra-row table, P1-5) and one rank (a split head keeps the full domain, both ranks must agree on it).
+// dynamic extra-row table, P1-5) and one or two ranks (world 1 or 2: on a 2-rank pair both ranks hold replicated
+// head weights and feed identical token streams in lockstep, splitting the shortlist domain symmetrically across ranks).
 // Draft identity "shortlist": the drafts can differ from the full head's, the target verifies every drafted row, so
 // served ids are unchanged.
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
@@ -58,7 +59,7 @@ struct Admission {
     if (!requested) return {false, "off"};
     if (!full_vocabulary) return {false, "explicit-vocabulary"};
     if (sequences == 0U) return {false, "sequences"};
-    if (world != 1U) return {false, "split-head"};
+    if (world == 0U || world > 2U) return {false, "world"};
     return {true, "shortlist"};
 }
 

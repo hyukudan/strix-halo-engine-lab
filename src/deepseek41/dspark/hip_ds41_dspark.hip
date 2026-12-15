@@ -645,14 +645,6 @@ struct DeviceDrafter::Impl {
         FullHead(const FullHead&) = delete;
         FullHead& operator=(const FullHead&) = delete;
     };
-    // The shortlist leaves (several contexts, a split head): the full vocabulary, as set_vocabulary of the full one.
-    void drop_shortlist(const char* reason) {
-        sl.reset();
-        sl_reason = reason;
-        core = vocab;
-        extra_host.clear();
-        std::fill(member.begin(), member.end(), 0U);
-    }
     // Domain edits of the shortlist: appends (index == the extra count, in order) through push_extra, rewrites of
     // existing extras in place (one id and one gathered head row each).
     void apply_edits(std::span<const ::strix::spec::dspark::shortlist_domain::Edit> edits) {
@@ -665,21 +657,39 @@ struct DeviceDrafter::Impl {
             else throw std::logic_error("ds41 dspark shortlist: edits out of order");
         }
         if (!rewrites.empty()) {
-            extra_ids_host_stage.clear();
-            for (const auto& e : rewrites) {
-                member[extra_host[e.index]] = 0U;
-                extra_host[e.index] = e.id;
-                member[e.id] = 1U;
-                extra_ids_host_stage.push_back(e.id);
+            if (group_open) {  // leased ids, no wait: copies and gathers are ordered on the stream until settle_group()
+                auto& leased = leased_ids.emplace_back();
+                leased.reserve(rewrites.size());
+                for (const auto& e : rewrites) {
+                    member[extra_host[e.index]] = 0U;
+                    extra_host[e.index] = e.id;
+                    member[e.id] = 1U;
+                    leased.push_back(e.id);
+                }
+                for (std::size_t i = 0; i < rewrites.size(); ++i) {
+                    check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, leased.data() + i, 4U, hipMemcpyHostToDevice, stream),
+                          "shortlist extra id");
+                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                                         static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
+                }
+                check(hipGetLastError(), "shortlist gather launch");
+            } else {
+                extra_ids_host_stage.clear();
+                for (const auto& e : rewrites) {
+                    member[extra_host[e.index]] = 0U;
+                    extra_host[e.index] = e.id;
+                    member[e.id] = 1U;
+                    extra_ids_host_stage.push_back(e.id);
+                }
+                for (std::size_t i = 0; i < rewrites.size(); ++i) {
+                    check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, extra_ids_host_stage.data() + i, 4U, hipMemcpyHostToDevice, stream),
+                          "shortlist extra id");
+                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                                         static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
+                }
+                check(hipGetLastError(), "shortlist gather launch");
+                check(hipStreamSynchronize(stream), "shortlist extra rows");
             }
-            for (std::size_t i = 0; i < rewrites.size(); ++i) {
-                check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, extra_ids_host_stage.data() + i, 4U, hipMemcpyHostToDevice, stream),
-                      "shortlist extra id");
-                STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
-                                     static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
-            }
-            check(hipGetLastError(), "shortlist gather launch");
-            check(hipStreamSynchronize(stream), "shortlist extra rows");
         }
         push_extra(appends);
     }
@@ -1088,7 +1098,9 @@ struct DeviceDrafter::Impl {
         ProductView v;
         v.row_bytes = output.row_bytes; v.width = hidden; v.expert_stride_bytes = 0;
         v.experts = zero.data; v.expert_count = 1; v.codes = codes.data; v.deltas = deltas.data; v.rows = rows;
-        submit(Part::head, rows, 0U, cb, cc, 0U, [&] {
+        // Split-head dynamic shortlist moves half = (core + extras + 1) / 2 as dynamic slots fill; run eager so
+        // transient split offsets do not crowd the 128-entry graph cache used by stable stage segments.
+        const auto run_core_head = [&] {
             enqueue_hc_pre(streams.data, rows, pre, mix_count, x.data, stream);
             enqueue_rms_norm(x.data, rows, hidden, final_norm.data, xn.data, stream);
             enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
@@ -1096,7 +1108,9 @@ struct DeviceDrafter::Impl {
                 v.weights = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc; v.out = logits.data;
                 enqueue_product(WeightFormat::q8_0, v, stream);
             }
-        });
+        };
+        if (world != 1U && sl.has_value()) run_core_head();
+        else submit(Part::head, rows, 0U, cb, cc, 0U, run_core_head);
         if (ec != 0U) {
             v.weights = extra_rows.data + static_cast<std::size_t>(eb) * output.row_bytes; v.outputs = ec; v.out = logits_extra.data;
             enqueue_product(WeightFormat::q8_0, v, stream);
@@ -1524,12 +1538,17 @@ struct DeviceDrafter::Impl {
             else if (g.core != 0U)
                 for (const auto& part : batch::packed_parts(g.rows, batch::product_rows))
                     q8_product(output.bytes.data, output, g.core, in_codes, in_deltas, part.first, part.rows, out);
-            if (g.own_extras) {  // the lane's extra ids: its context's packed rows into its context's logits
-                const auto& lane = pass.lanes[g.lanes.front()];
-                select_context(lane.sequence);
-                const auto local = local_rows();
-                q8_product(extra_rows.data + static_cast<std::size_t>(local.extra_base) * output.row_bytes, output, local.extra_count, in_codes,
-                           in_deltas, 0U, lane.depth, logits_extra.data);
+            if (g.own_extras) {  // each lane's extra ids: its context's packed rows into its context's logits
+                for (const auto lane_idx : g.lanes) {
+                    const auto& lane = pass.lanes[lane_idx];
+                    if (lane.extras == 0U) continue;
+                    select_context(lane.sequence);
+                    const auto local = local_rows();
+                    const std::int8_t* lane_codes = b.codes.data + std::size_t{lane.head_row0} * hidden;
+                    const float* lane_deltas = b.deltas.data + std::size_t{lane.head_row0} * (hidden / 32U);
+                    q8_product(extra_rows.data + static_cast<std::size_t>(local.extra_base) * output.row_bytes, output, local.extra_count,
+                               lane_codes, lane_deltas, 0U, lane.depth, logits_extra.data);
+                }
             }
         }
         for (std::uint32_t i = 0; i < lanes; ++i) {
@@ -1611,7 +1630,8 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
-    if (impl_->sl && world != 1U) impl_->drop_shortlist("split-head");  // a split head keeps the full domain on both ranks
+    // Both ranks of a 2-rank pair hold replicated head weights and feed identical streams in lockstep:
+    // keep any active shortlist domain intact across world=1 <-> world=2 transitions.
 }
 DeviceDrafter::ShortlistStats DeviceDrafter::shortlist_stats() const noexcept {
     const auto& m = *impl_;

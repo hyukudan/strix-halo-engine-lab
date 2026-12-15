@@ -119,6 +119,7 @@ void check_schedule(const std::vector<batch::LaneRequest>& requests, const batch
             EXPECT(!group.lanes.empty());
             EXPECT(group.row0 == row && group.logit_offset == offset);
             std::uint32_t group_rows = 0, previous = 0;
+            bool any_extras = false;
             for (std::size_t k = 0; k < group.lanes.size(); ++k) {
                 const auto i = group.lanes[k];
                 EXPECT(k == 0U || i > previous);
@@ -126,14 +127,16 @@ void check_schedule(const std::vector<batch::LaneRequest>& requests, const batch
                 const auto& lane = pass.lanes[i];
                 const auto& r = requests[lane.request];
                 EXPECT(lane.group == g);
+                EXPECT(lane.extras == r.extras);
                 EXPECT(lane.head_row0 == group.row0 + group_rows);
                 EXPECT(r.core == group.core);
-                EXPECT((r.extras != 0U) == group.own_extras);
+                any_extras = any_extras || (r.extras != 0U);
                 ++lane_seen[i];
                 group_rows += lane.depth;
             }
-            // a lane with extra ids (or an empty core) never shares its head launches
-            if (group.own_extras || group.core == 0U) EXPECT(group.lanes.size() == 1U);
+            EXPECT(any_extras == group.own_extras);
+            // an empty-core lane never shares a core head launch; non-empty core lanes share one group even with extras
+            if (group.core == 0U) EXPECT(group.lanes.size() == 1U);
             EXPECT(group.rows == group_rows);
             row += group.rows;
             offset += std::uint64_t{group.rows} * group.core;
@@ -235,6 +238,18 @@ void test_weight_reads() {
         const batch::Config wide{true, 16U, 32U};
         EXPECT(batch::batched_weight_reads(batch::plan(requests, wide, batch::Eligibility{1U, true, 16U}), wide) ==
                (batch::WeightReads{2U, 1U}));  // 40 rows in 32 + 8
+    }
+    // Shortlist cohort (4 lanes sharing 32,768 core rows with distinct per-context dynamic extras):
+    // all 4 lanes coalesce into ONE core head group instead of reading the 32K core 4 separate times.
+    {
+        const std::vector<batch::LaneRequest> requests{
+            {0U, 1U, 32768U, 1280U}, {1U, 2U, 32768U, 2048U}, {2U, 1U, 32768U, 4096U}, {3U, 2U, 32768U, 1500U}};
+        const batch::Config on{true, 16U, 0U};
+        const auto s = batch::plan(requests, on, batch::Eligibility{1U, true, 16U});
+        EXPECT(s.batched && s.passes.size() == 1U && s.passes[0].groups.size() == 1U);
+        EXPECT(s.passes[0].groups[0].core == 32768U && s.passes[0].groups[0].own_extras &&
+               s.passes[0].groups[0].lanes.size() == 4U && s.passes[0].groups[0].rows == 6U);
+        EXPECT(batch::batched_weight_reads(s, on).head == 1U);  // 6 rows <= product_rows (8): 1 core head pass!
     }
     // a one-lane pass is the single draft: one read of each, as the serial loop
     {
