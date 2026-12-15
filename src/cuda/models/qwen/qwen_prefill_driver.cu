@@ -39,6 +39,7 @@
 #include "strix/cuda/qwen_qsa.hpp"
 #include "qwen_qsa_rowgroup.hpp"
 #include "qwen_qsa_segments.hpp"
+#include "strix/cuda/qwen_window_budget.hpp"
 #include "strix/spec/mtp/mtp_draft_split.hpp"
 #include "strix/spec/verify/commit_tail.hpp"
 #include "strix/cuda/qwen_transcode.hpp"
@@ -108,10 +109,8 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-constexpr std::uint32_t kMaxStepRows = 8;    // draft chain rows (1 + up to 7 drafts); sessions per window. A session's
-                                             // window rows go up to kMaxWindowRows (copy windows of 9..16 rows)
-constexpr std::uint32_t kMaxWindowRows = 16; // rows of a whole cohort window (9..16: the row-independent families run on the
-                                             // exact prefill-shaped kernels over 16 padded rows, as a prefill block)
+namespace cohort_plan = ::strix::cuda::qwen_cohort;
+constexpr std::uint32_t kMaxStepRows = 8;  // draft chains and native segmented kernels
 namespace qx = ::strix::cuda::qwen_exp;
 
 std::uint32_t round_up(std::uint32_t v, std::uint32_t m) { return (v + m - 1U) / m * m; }
@@ -330,7 +329,7 @@ __global__ void moe_sticky_kernel(const std::uint32_t* summary, const std::uint3
                                   std::uint32_t rows, std::uint32_t* sticky) {
     const unsigned t = threadIdx.x;
     if (t == 0U) sticky[0] |= summary[0];
-    if (t < rows) sticky[1U + t] |= status[std::uint64_t{t} * status_words];
+    for (unsigned r = t; r < rows; r += blockDim.x) sticky[1U + r] |= status[std::uint64_t{r} * status_words];
 }
 
 // NVTX ranges per op family in run_block / step_tail (profiling: STRIX_QRTX_NVTX=1). Unset: one cached flag test per
@@ -406,7 +405,7 @@ struct BlockFields {
     float* moe_inter = nullptr;                // native path: FP32 h per (row, slot)
     moe::Csr csr{};
     std::uint16_t* tap = nullptr;              // wide rows after layer 47 (MTP)
-    // A prefill block keeps its layer-47 rows after the first kMaxWindowRows rows, where the decode windows put theirs
+    // A prefill block keeps its layer-47 rows after the first window_stride rows, where the decode windows put theirs
     // (run_block, window ? tap : block_tap()): no window overwrites a block's rows, so a deferred MTP call
     // (Config::defer_prompt_mtp) still reads them after the first verify windows.
     // PLE rows
@@ -431,8 +430,9 @@ struct Prefill::Impl : BlockFields {
         : geometry(model), allocated_prefill(model.layers) {}
 
     const DriverGeometry geometry;
-    std::uint16_t* block_tap() const { return tap + qmd::block_tap_first_row(kMaxWindowRows) * geometry.model.expanded(); }
+    std::uint16_t* block_tap() const { return tap + qmd::block_tap_first_row(window_stride) * geometry.model.expanded(); }
     Config cfg;
+    std::uint32_t window_stride = cohort_plan::kMaxWindowRows;
     qwen_route::Policy route_policy;
     // Stored element of the GDN recurrent matrices (STRIX_RECURRENT_STATE, resolved once in the constructor). gdn_state /
     // gdn_other keep their float* type but hold 2-byte elements for f16 / bf16: state_layer_floats = float-sized units of one
@@ -1216,8 +1216,8 @@ void Prefill::Impl::upload_draft() {
     bd_logits = dev_alloc<float>(std::uint64_t{kMaxStepRows} * ids.size(), "batched draft logits");
     bd_token = dev_alloc<std::uint32_t>(kMaxStepRows, "batched draft tokens");
     bd_sel = dev_alloc<std::uint32_t>(2ULL * kMaxStepRows * kMaxStepRows, "batched draft selections");
-    teacher_hidden = dev_alloc<std::uint16_t>((kMaxWindowRows + 1) * geometry.model.expanded(), "teacher hidden");
-    teacher_next = dev_alloc<std::uint32_t>(kMaxWindowRows + 1, "teacher next");
+    teacher_hidden = dev_alloc<std::uint16_t>((cohort_plan::kMaxWindowRows + 1) * geometry.model.expanded(), "teacher hidden");
+    teacher_next = dev_alloc<std::uint32_t>(cohort_plan::kMaxWindowRows + 1, "teacher next");
     ck(cudaStreamSynchronize(stream), "draft upload");
 }
 
@@ -1232,12 +1232,12 @@ void Prefill::Impl::allocate_block(std::uint32_t rows, std::uint32_t qsa_chunk, 
     wide_a = dev_zero<std::uint16_t>(R * geometry.model.expanded(), "wide a");
     wide_b = dev_zero<std::uint16_t>(R * geometry.model.expanded(), "wide b");
     if (engine_set && cfg.decode_f32_residual) {
-        const auto decode_rows = std::min(cap, kMaxWindowRows);
+        const auto decode_rows = std::min(cap, window_stride);
         wide_a_f32 = dev_zero<float>(std::uint64_t{decode_rows} * geometry.model.expanded(), "FP32 wide a");
         wide_b_f32 = dev_zero<float>(std::uint64_t{decode_rows} * geometry.model.expanded(), "FP32 wide b");
         router_f32 = dev_zero<float>(std::uint64_t{decode_rows} * geometry.model.hidden, "FP32 router input");
     }
-    tap = dev_zero<std::uint16_t>(qmd::tap_rows(kMaxWindowRows, cap) * geometry.model.expanded(), "tap");  // window rows, then the block's (block_tap)
+    tap = dev_zero<std::uint16_t>(qmd::tap_rows(window_stride, cap) * geometry.model.expanded(), "tap");  // window rows, then the block's (block_tap)
     hidden = dev_zero<std::uint16_t>(R * geometry.model.hidden, "hidden");
     step_out = dev_zero<std::uint16_t>(R * geometry.model.hidden, "step out");
     injection = dev_zero<float>(R * 4, "injection");
@@ -1356,17 +1356,19 @@ void Prefill::Impl::allocate_fitted_block() {
 void Prefill::Impl::allocate() {
     gdn_stride = geometry.gdn_stride();
     const auto rows = round_up(*std::max_element(cfg.block_schedule.begin(), cfg.block_schedule.end()), 16U);
+    if (cfg.decode && !tier && !route_policy.enabled)
+        window_stride = std::min(rows, cohort_plan::window_workspace_rows());
     if (!cfg.block_fit) {  // fit: block and tier routes after session 0 (allocate_fitted_block)
         allocate_block(rows, std::min<std::uint32_t>(rows, 1024U), true);
         if (tier) tier_routes = dev_zero<std::uint32_t>(std::uint64_t{cap} * geometry.model.top_k, "tier slot routes");
     }
     if (cfg.decode) {
-        head_logits = dev_zero<float>(std::uint64_t{kMaxWindowRows} * hc::kVocab, "head logits");
-        // [kMaxWindowRows] ids, then the shared head pick's chunk workspace (strix/head_argmax.hpp)
-        argmax_dev = dev_zero<std::uint32_t>(kMaxWindowRows + strix::head_argmax::workspace_bytes(kMaxWindowRows) / 4U, "argmax");
-        ck(cudaMallocHost(&ids_pinned, kMaxWindowRows * 4), "pinned ids");
-        ck(cudaMallocHost(&argmax_pinned, kMaxWindowRows * 4), "pinned argmax");
-        moe_sticky = dev_zero<std::uint32_t>(1 + kMaxWindowRows, "moe sticky");
+        head_logits = dev_zero<float>(std::uint64_t{window_stride} * hc::kVocab, "head logits");
+        // [window_stride] ids, then the shared head pick's chunk workspace (strix/head_argmax.hpp)
+        argmax_dev = dev_zero<std::uint32_t>(window_stride + strix::head_argmax::workspace_bytes(window_stride) / 4U, "argmax");
+        ck(cudaMallocHost(&ids_pinned, window_stride * 4), "pinned ids");
+        ck(cudaMallocHost(&argmax_pinned, window_stride * 4), "pinned argmax");
+        moe_sticky = dev_zero<std::uint32_t>(1 + window_stride, "moe sticky");
         seg_table = dev_zero<SegTable>(kMaxStepRows, "graph descriptor table");
         ck(cudaMallocHost(&seg_table_pinned, kMaxStepRows * sizeof(SegTable)), "pinned descriptor table");
         std::memset(seg_table_pinned, 0, kMaxStepRows * sizeof(SegTable));
@@ -1378,9 +1380,9 @@ void Prefill::Impl::allocate() {
         qsa_maps = dev_zero<qsa::ReplaySegmentMap>(map_count, "qsa segment maps");
         ck(cudaMallocHost(&qsa_maps_pinned, map_count * sizeof(qsa::ReplaySegmentMap)), "pinned qsa segment maps");
         for (std::uint32_t i = 0; i < map_count; ++i) qsa_maps_pinned[i] = qsa::ReplaySegmentMap{};
-        ck(cudaMallocHost(&moe_sticky_pinned, (1 + kMaxWindowRows) * 4), "pinned moe sticky");
-        win_rows = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * kMaxWindowRows * gdn_stride, "window gdn rows");
-        win_raw = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * kMaxWindowRows * gdn::kConvWidth, "window conv inputs");
+        ck(cudaMallocHost(&moe_sticky_pinned, (1 + window_stride) * 4), "pinned moe sticky");
+        win_rows = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn_stride, "window gdn rows");
+        win_raw = dev_zero<float>(std::uint64_t{geometry.model.gdn_layers()} * window_stride * gdn::kConvWidth, "window conv inputs");
     }
     // host staging: every row component's rows plus the fixed blob
     const std::uint64_t P = cfg.max_positions;
@@ -1584,7 +1586,7 @@ static ResidencyPlan plan_residency(const Config& config, const DriverGeometry& 
     s.sessions = 1;
     s.positions = config.max_positions;
     const std::uint32_t full_rows = round_up(*std::max_element(config.block_schedule.begin(), config.block_schedule.end()), 16U);
-    const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{kMaxWindowRows} * (2U * geometry.model.expanded() + geometry.model.hidden) * sizeof(float) : 0U;
+    const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{cohort_plan::window_workspace_rows()} * (2U * geometry.model.expanded() + geometry.model.hidden) * sizeof(float) : 0U;
     s.scratch = scratch_estimate(full_rows) + residual_bytes;
     r.block_rows = full_rows;
     s.position_scratch = [full_rows](std::uint32_t positions) {
@@ -2107,7 +2109,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         if (!geometry.model.is_qsa(l)) {
             // gated delta net: qkv||z (A8), core, ssm_out (A8)
             const auto o = geometry.model.gdn_ordinal(l);
-            float* base = window ? win_rows + std::uint64_t{o} * kMaxWindowRows * gdn_stride : gdn_rows;
+            float* base = window ? win_rows + std::uint64_t{o} * window_stride * gdn_stride : gdn_rows;
             const gdn::Rows gr{base, base + geometry.gdn_offset_z(), base + geometry.gdn_offset_beta(), base + geometry.gdn_offset_gate(), base + geometry.gdn_offset_core(), gdn_stride};
             dn::Site in;
             in.store = dn::Store::f32_round_bf16;
@@ -2124,7 +2126,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                             static_cast<const float*>(lw[l].p[k_ssm_a]), static_cast<const float*>(lw[l].p[k_ssm_norm_weight])};
             // the recurrence and conv history are the session's: one multi-segment launch per step (each grid slice one
             // session, row-wise steps over all rows), or per session on its rows
-            if (window && multiseg && count > 1) {
+            if (window && multiseg && count > 1 && count <= kMaxStepRows) {
                 gdn::Segments sg;
                 sg.n = count;
                 for (std::uint32_t i = 0; i < count; ++i) {
@@ -2142,7 +2144,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                         x.state_out = gdn::DevRef<float>{ss.gdn_other + o * state_layer_floats};
                     }
                 }
-                gdn::launch_core_multi(hidden, geometry.model.hidden, gr, sg, win_raw + std::uint64_t{o} * kMaxWindowRows * gdn::kConvWidth, gdn_scratch,
+                gdn::launch_core_multi(hidden, geometry.model.hidden, gr, sg, win_raw + std::uint64_t{o} * window_stride * gdn::kConvWidth, gdn_scratch,
                     gw, tables, stream, gdn_tuning(true));
             } else
             for (std::uint32_t i = 0; i < count; ++i) {
@@ -2153,7 +2155,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                 if (window && uses_gdn_replay(seg, count)) {
                     // The prologue stages the slot directory and saves the taps.
                     // Both graph and eager launches resolve the same four images.
-                    const auto raw = win_raw + std::uint64_t{o} * kMaxWindowRows * gdn::kConvWidth;
+                    const auto raw = win_raw + std::uint64_t{o} * window_stride * gdn::kConvWidth;
                     const strix::cuda::recur::DecodeRow row{hidden, grs.qkv, grs.z, grs.qkv, grs.beta, grs.gate, grs.core, raw};
                     const strix::ops::recur::DecodeRowStrides strides{geometry.model.hidden, gdn_stride, gdn_stride, gdn_stride,
                         gdn_stride, gdn_stride, gdn::kConvWidth, gdn::kValueWidth};
@@ -2168,12 +2170,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                         gdn::DevRef<std::uint16_t>{nullptr, &seg_table[i].gdn_conv, std::uint64_t{o} * gdn::kConvStateHalfs},
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_state, std::uint64_t{o} * state_layer_floats},
                         gdn::DevRef<float>{nullptr, &seg_table[i].gdn_other, std::uint64_t{o} * state_layer_floats},
-                        win_raw + (std::uint64_t{o} * kMaxWindowRows + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
+                        win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
                         nullptr, gdn_tuning(true));
                 else if (window)
                     gdn::launch_core_split(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
                         ss.gdn_state + o * state_layer_floats, ss.gdn_other + o * state_layer_floats,
-                        win_raw + (std::uint64_t{o} * kMaxWindowRows + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
+                        win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, gdn_scratch, gw, tables, stream,
                         nullptr, gdn_tuning(true));
                 else
                     gdn::launch_core(hidden + off * geometry.model.hidden, geometry.model.hidden, grs, seg[i].rows, ss.gdn_conv + o * gdn::kConvStateHalfs,
@@ -2372,7 +2374,7 @@ void Prefill::Impl::qsa_core(std::uint32_t l, const Segment& seg) {
 }
 
 void Prefill::Impl::qsa_layer(std::uint32_t l, const Segment* seg, std::uint32_t count) {
-    if (!(window && multiseg && count > 1)) {
+    if (!(window && multiseg && count > 1 && count <= kMaxStepRows)) {
         for (std::uint32_t i = 0; i < count; ++i) qsa_core(l, seg[i]);
         return;
     }
@@ -2700,10 +2702,10 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         // the n-gram word from their pre-window values plus the kept rows. QSA rows beyond keep are overwritten later.
         // K9G leaves the same prepared rows and raw captures for this state-only continuation.
         for (std::uint32_t o = 0; o < geometry.model.gdn_layers(); ++o) {
-            float* base = win_rows + (std::uint64_t{o} * kMaxWindowRows + off) * gdn_stride;
+            float* base = win_rows + (std::uint64_t{o} * window_stride + off) * gdn_stride;
             const gdn::Rows gr{base, base + geometry.gdn_offset_z(), base + geometry.gdn_offset_beta(), base + geometry.gdn_offset_gate(), base + geometry.gdn_offset_core(), gdn_stride};
             gdn::launch_commit_replay(gr, keep, s.gdn_state + o * state_layer_floats, s.gdn_other + o * state_layer_floats,
-                win_raw + (std::uint64_t{o} * kMaxWindowRows + off) * gdn::kConvWidth, s.conv_before + o * gdn::kConvStateHalfs,
+                win_raw + (std::uint64_t{o} * window_stride + off) * gdn::kConvWidth, s.conv_before + o * gdn::kConvStateHalfs,
                 s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning(true));
         }
         pm::launch_ple_conv_rollback(s.ple_before, ple_keys + off * pm::kExpanded, pm::kExpanded, keep, s.ple_conv, stream);
@@ -2800,7 +2802,7 @@ void Prefill::abort_cohort() noexcept {
 }
 
 void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
-    ck(cudaMemsetAsync(moe_sticky, 0, (1 + kMaxWindowRows) * 4, stream), "moe sticky clear");
+    ck(cudaMemsetAsync(moe_sticky, 0, (1 + window_stride) * 4, stream), "moe sticky clear");
     if (uses_gdn_replay(seg, count))
         ck(cudaMemcpyAsync(gdn_replay, gdn_replay_pinned, sizeof(gdn::ReplayWindow), cudaMemcpyHostToDevice, stream),
             "GDN replay window upload");
@@ -2852,11 +2854,11 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
         v.stride = hc::kVocab;
         v.count = hc::kVocab;
         v.rows = rows;
-        v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + kMaxWindowRows);
+        v.partial = reinterpret_cast<strix::head_argmax::Pick*>(argmax_dev + window_stride);
         ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
     }
     ck(cudaMemcpyAsync(argmax_pinned, argmax_dev, std::uint64_t{rows} * 4, cudaMemcpyDeviceToHost, stream), "argmax d2h");
-    if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + kMaxWindowRows) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
+    if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + window_stride) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
 }
 
 StepResult Prefill::verify(const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position, bool want_logits) {
@@ -2897,7 +2899,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         if (s.length == 0) throw std::logic_error("verify(): session " + std::to_string(s.id) + " has no prefilled state");
         if (c.position != s.length)
             throw std::invalid_argument("verify(): position " + std::to_string(c.position) + " != session length " + std::to_string(s.length));
-        if (c.rows == 0 || c.rows > kMaxWindowRows) throw std::invalid_argument("step rows out of range");
+        if (c.rows == 0 || c.rows > cohort_plan::kMaxWindowRows) throw std::invalid_argument("step rows out of range");
         if (c.position + c.rows > s.capacity) throw std::invalid_argument("step beyond the session's capacity");
         if (cohort.size() > 1U && s.image && c.position < s.image->boundary())
             throw std::invalid_argument("verify_cohort: session " + std::to_string(s.id) +
@@ -2907,12 +2909,10 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
         members.push_back(&s);
         total += c.rows;
     }
-    if (cohort.size() > kMaxStepRows) throw std::invalid_argument("verify_cohort: more than 8 sessions in a window");
-    if (total > kMaxWindowRows || total > m.cap) throw std::invalid_argument("step rows out of range");
-    // rows of the row-independent families: the window's rows (decode-shaped kernels) up to 8; 9..16 run as a prefill block
-    // of 16 padded rows (prefill-shaped kernels, the rows-invariant families of the prefill gate; padding rows are token 0
-    // and never read back)
-    const std::uint32_t pad = total <= 8U ? total : 16U;
+    if (cohort.size() > cohort_plan::session_cap(window_capacity()))
+        throw std::invalid_argument("verify_cohort: too many sessions for the window workspace");
+    if (total > window_capacity()) throw std::invalid_argument("step rows out of range");
+    const std::uint32_t pad = total <= 8U ? total : round_up(total, 16U);
     if (pad > m.cap) throw std::invalid_argument("step rows out of range");
     if (total < pad) {  // receipt: what run_block's routed MoE does with this window's padding rows
         if (moe_rows_policy(m.cfg.moe_real_rows, m.tier != nullptr).effective) {
@@ -2976,7 +2976,8 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 s.conv_before, s.gdn_state, s.gdn_conv, s.gdn_other);
         }
         // a window with rows under an image prompt's overrides runs eager (its rows read the gathered table / spliced rows)
-        const bool graphs = m.use_graphs && !m.image_window(segs.data(), n);
+        // Descriptor tables and replay maps only cover native segmented windows.
+        const bool graphs = n <= kMaxStepRows && m.use_graphs && !m.image_window(segs.data(), n);
         auto it = graphs ? m.graphs.find(key) : m.graphs.end();
         std::uint32_t* seen = nullptr;
         if (graphs && it == m.graphs.end()) {
@@ -3405,6 +3406,7 @@ GraphCounters Prefill::graph_counters() const {
 }
 
 bool Prefill::has_mtp() const { return !impl_->cfg.mtp_sidecar_gguf.empty(); }
+std::uint32_t Prefill::window_capacity() const { return std::min(impl_->cap, impl_->window_stride); }
 std::uint32_t Prefill::max_positions() const { return impl_->cfg.max_positions; }
 
 std::string Prefill::draft_stats() const {

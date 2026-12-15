@@ -22,6 +22,7 @@ std::uint32_t predict(std::uint32_t token, std::uint64_t position) {
 struct FakePrefill {
     explicit FakePrefill(std::uint32_t sessions) : lengths(sessions, 5U) {}
 
+    std::uint32_t window_capacity() const { return qc::kMaxWindowRows; }
     std::uint64_t max_positions() const { return 64U; }
     std::uint64_t capacity(qp::SessionId) const { return max_positions(); }
     std::uint64_t length(qp::SessionId session) const { return lengths.at(session); }

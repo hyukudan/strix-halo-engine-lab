@@ -7,7 +7,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
-#include "strix/cuda/qwen_cohort_plan.hpp"
+#include "strix/cuda/qwen_window_budget.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
@@ -100,19 +100,6 @@ struct Stream {
 
 using SampleRow = std::uint32_t (*)(strix::TokenSampler&, std::span<const float>, std::uint64_t);
 
-inline std::uint32_t window_rows_default() {
-    static const std::uint32_t rows = [] {
-        const char* v = ::strix::levers::raw("STRIX_QRTX_WINDOW_ROWS");
-        // default 16 with the backend's 9..16-row decode forms (core::decode_rows_max() 16), else 8: above 8 rows the
-        // marginal rule (wide_measured) widens on the live acceptance; STRIX_QRTX_WINDOW_ROWS=8 keeps 8-row windows
-        // (request field "window_rows" per request)
-        const long def = strix::cuda::core::decode_rows_max() >= 16U ? 16L : static_cast<long>(kWindowRows);
-        const long n = v ? std::strtol(v, nullptr, 10) : def;
-        return static_cast<std::uint32_t>(std::clamp<long>(n, 1, static_cast<long>(kMaxWindowRows)));
-    }();
-    return rows;
-}
-
 // Measurements are owned by the serving loop, keyed by live decode width.
 struct DraftRoundCost {
     double ms_per_row = 0.0, accepted = 0.0, trials = 0.0;
@@ -135,8 +122,8 @@ struct StepOptions {
     std::uint32_t depth = 7;       // draft depth of a lone session
     float min_p = 0.7F;
     DepthPolicy policy = DepthPolicy::fair;
-    // window rows: STRIX_QRTX_WINDOW_ROWS (default 8; up to 16, windows of 9..16 rows run the prefill-shaped families);
-    // clamped to 1..kMaxWindowRows
+    // window rows: STRIX_QRTX_WINDOW_ROWS (explicit aggregate budgets up to 512);
+    // bounded by the allocated workspace
     std::uint32_t budget = window_rows_default();
     std::uint64_t max_positions = 0;      // 0: the engine's Config::max_positions
     bool want_logits = false;      // gates: the FP32 rows of the kept tokens
@@ -273,15 +260,17 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
         for (const auto& s : streams) req = std::max(req, s.window_rows);
         if (req) o.budget = req;
     }
-    o.budget = std::clamp<std::uint32_t>(o.budget, 1U, kMaxWindowRows);
+    o.budget = std::clamp<std::uint32_t>(o.budget, 1U, p.window_capacity());
     if (o.max_positions == 0) o.max_positions = p.max_positions();
     const auto n = static_cast<std::uint32_t>(streams.size());
     // Sampled streams use a different physical pass (it returns logits).
-    auto* const round_cost = o.mtp && n > 1U && !o.sample_row ? o.round_cost : nullptr;
+    // The cost table covers only the incumbent shapes. Use explicit wide budgets as given.
+    const bool calibrated = o.budget <= kMaxWindowRows;
+    auto* const round_cost = calibrated && o.mtp && n > 1U && !o.sample_row ? o.round_cost : nullptr;
     PricedWindows priced{kWindowRows, kMaxWindowSessions, {}};
     // above 8 rows only when the marginal rule says the wider windows pay (packing only: every session's tokens are
     // the same either way)
-    if (!round_cost && o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {
+    if (calibrated && !round_cost && o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {
         WideModel m = wide_model();
         if (const double accept = live_accept(streams); accept >= 0.0) m.accept = accept;
         const bool copy = std::ranges::any_of(streams, [](const Stream& s) { return s.context && !s.sampler; });

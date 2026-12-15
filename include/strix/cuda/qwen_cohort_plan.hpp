@@ -1,7 +1,7 @@
 // Cohort window packing for multi-session decode on the CUDA Qwen engine (host only, no CUDA).
 //
 // Every decode step gives every live session at least one row (a session is never dropped from a step). The sessions are
-// split, in order, into ceil(n / budget) windows of near-equal session counts (budget = the verify window's row cap, 8).
+// split, in order, into ceil(n / budget) windows of near-equal session counts (subject to the segment limit).
 // Inside a window the spare rows (budget - sessions) go to the sessions' wanted extra rows (MTP drafts) round-robin, one
 // row per session per round, lowest index first: max-min fair, decode first. A session's rows are a prefix of what it
 // wanted (its pending token, then its first drafts), so shrinking only shortens a draft chain.
@@ -19,17 +19,22 @@
 namespace strix::cuda::qwen_cohort {
 
 inline constexpr std::uint32_t kWindowRows = 8;       // the default window budget (rows)
-inline constexpr std::uint32_t kMaxWindowRows = 16;   // the engine's window cap (9..16: prefill-shaped kernels)
-inline constexpr std::uint32_t kMaxWindowSessions = 8;  // sessions per window (engine segments)
+inline constexpr std::uint32_t kMaxWindowRows = 16;  // one session, including copy verification
+inline constexpr std::uint32_t kMaxWindowSessions = 64;
+inline constexpr std::uint32_t kMaxCohortRows = kMaxWindowSessions * kWindowRows;
+
+// Preserve the calibrated segment limit for legacy budgets. Wider budgets are explicit.
+constexpr std::uint32_t session_cap(std::uint32_t budget) {
+    return budget <= kMaxWindowRows ? kWindowRows : kMaxWindowSessions;
+}
 
 using Placement = serve::CohortWindowPlacement;
 using Window = serve::CohortWindow;
 
-// Session counts of the windows of one step: max(ceil(n / budget), ceil(n / 8)) windows (every session >= 1 row, at most 8
-// sessions per window), sizes differing by at most one, larger first.
+// Balance sessions across passes, subject to both row and segment limits.
 inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint32_t budget = kWindowRows,
                                               std::uint32_t session_limit = kMaxWindowSessions) {
-    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
+    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, session_cap(budget))});
     std::vector<std::uint32_t> sizes;
     sizes.reserve(passes.count);
     for (unsigned pass = 0; pass < passes.count; ++pass) sizes.push_back(passes.rows(pass));
@@ -39,7 +44,7 @@ inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint
 // want[i] >= 1: rows session i would use (1 + its drafts); 0 is read as 1.
 inline std::vector<Window> pack(const std::vector<std::uint32_t>& want, std::uint32_t budget = kWindowRows,
                                 std::uint32_t session_limit = kMaxWindowSessions) {
-    return serve::pack_cohort_windows(want, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
+    return serve::pack_cohort_windows(want, {budget, std::clamp(session_limit, 1U, session_cap(budget))});
 }
 
 // Draft depth worth computing for a session whose window holds `window_sessions` sessions: "fair" = its round-robin
@@ -59,7 +64,7 @@ inline std::uint32_t draft_depth_cap(std::uint32_t window_sessions, std::uint32_
 inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std::uint32_t budget = kWindowRows,
                               std::uint32_t session_limit = kMaxWindowSessions) {
     if (index >= sessions) return 0U;
-    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
+    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, session_cap(budget))});
     return passes.base + (index < passes.first(passes.extra) ? 1U : 0U);
 }
 
@@ -145,8 +150,8 @@ inline PricedWindows price_windows(std::span<const serve::LaneDemand> lanes, std
     }
     const auto narrow = compare_narrow ? std::min(budget, kWindowRows) : budget;
     const std::array<serve::CohortWindowBudget, 3> offers{{
-        {narrow, kMaxWindowSessions},
-        {budget > narrow ? budget : 0U, kMaxWindowSessions},
+        {narrow, session_cap(narrow)},
+        {budget > narrow ? budget : 0U, session_cap(budget)},
         {narrow, std::max(1U, narrow / 2U)},
     }};
     const serve::CycleCost cost{model.a_ms, model.b_ms, 0.0, draft_row_ms, 0.0, calibrated};

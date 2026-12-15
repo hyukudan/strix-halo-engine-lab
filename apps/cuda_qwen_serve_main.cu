@@ -7,7 +7,7 @@
 //
 //   strix-cuda-qwen-serve --model M.gguf --tables DIR --rope-table rope_cs.bin [--mtp-sidecar S.gguf --draft-vocab V.bin]
 //       [--max-positions 32768] [--bind 127.0.0.1] [--port 8090] [--api-key-file F] [--model-id ID]
-//       [--mtp-depth 7] [--min-p P (default 0.7, in [0,1])] [--max-queue 64] [--http-slots 4] [--prefill-chunk 1024|auto] [--prefill-overlap-rows 1024]
+//       [--mtp-depth 7] [--min-p P (default 0.7, in [0,1])] [--max-queue 64] [--http-slots 16] [--prefill-chunk 1024|auto] [--prefill-overlap-rows 1024]
 //       [--admit-grace-ms 2] [--cohort-depth fair|max] [--slot-margin-mib 2048] [--block-rows N] [--mtp-defer-prompt on|off]
 //       [--http-anthropic-thinking-budget enforce|note]
 //       [--expert-residency auto|full|tiered] [--vram-budget-gib N] [--expert-promotion-mib N] [--print-effective-config]
@@ -27,7 +27,7 @@
 // Prefill while others decode (decode first): chunks of --prefill-chunk rows (default 1024) between the decode steps.
 // STRIX_QRTX_PREFILL_OVERLAP=1 runs the chunks on a second stream beside the steps (opt-in); --prefill-chunk auto sizes
 // them from a fitted chunk time model (STRIX_QRTX_PREFILL_AUTO_K: target chunk time in decode steps, default 1).
-// --http-slots N (default 16; env STRIX_QRTX_HTTP_SLOTS): up to N requests decode together. Each scheduler step gathers
+// --http-slots N (default 16, up to 64 with explicit wide windows; env STRIX_QRTX_HTTP_SLOTS): up to N requests decode together. Each scheduler step gathers
 // every decoding request into cohort verify windows (<= 8 rows: one row per request first, the spare rows to the MTP
 // draft chains, cuda_qwen_cohort_plan.hpp); a new request is prefilled in chunks of --prefill-chunk rows between the
 // steps (whole prompt blocks when nothing decodes). Every request's tokens equal it running alone.
@@ -159,7 +159,7 @@ struct Options {
     std::optional<float> min_p_explicit;        // --min-p: always wins (0 is a real value)
     std::string_view min_p_source;              // explicit | profile | unprofiled
     std::string_view min_p_profile = "none";    // registry draft profile keyed on the sidecar SHA-256
-    std::uint32_t http_slots = 16, admit_grace_ms = 2;
+    std::uint32_t http_slots = std::max(16U, std::min(qc::window_rows_default(), qc::kMaxWindowSessions)), admit_grace_ms = 2;
     // --prefix-cache-inflight on|off: a prompt sharing a prefix with a prompt still prefilling waits for the producer's
     // checkpoint at the shared block boundary and restores it (shared strix::serve prefix join; needs the prefix cache).
     // --prefill-short-first on|off: at each chunk boundary the prefilling request with the fewest remaining rows runs
