@@ -156,7 +156,12 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     const unsigned lane_h = lane >> 4U;
     const unsigned out_row = n0 + lane_n;
     const bool live_row = out_row < w.rows;
-    const unsigned safe_row = live_row ? out_row : 0U;
+    // Transpose the four K lanes in LDS. Each producer wave reads four
+    // adjacent groups for each of four rows instead of one for 16 rows.
+    // Both WMMA half-waves consume the same transposed fragment.
+    constexpr bool transpose = Pipeline && LaneMode == 4U;
+    const unsigned producer_n = transpose ? wave * 4U + lane_n / 4U : lane_n;
+    const unsigned safe_row = n0 + producer_n < w.rows ? n0 + producer_n : 0U;
 
     const unsigned lanes = 1U << w.lane_shift;
     const unsigned panel_rows_shift = 5U - w.lane_shift;
@@ -187,6 +192,8 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
         float reduce[LaneMode == 4U ? 3U : M][TileM * kTileN];
     };
     __shared__ StageOrReduce shared;
+    // Alternate planes so the next producer cannot race a slower reader.
+    __shared__ typename Format::Words panels[transpose ? 2U : 1U][M][transpose ? 64U : 1U];
     // Tree stack only needed for LaneMode == 4 (lanes in {8, 16, 32}); size 1 placeholder otherwise.
     __shared__ float tree[LaneMode == 4U ? 3U : 1U][M][LaneMode == 4U ? (TileM * kTileN) : 1U];
     __shared__ unsigned s_input[TileM];
@@ -204,7 +211,8 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
             const unsigned l_base = LaneMode == 4U ? (sub * kWaves) : 0U;
             const unsigned my_l = LaneMode == 4U ? (l_base + wave) : (LaneMode == 2U ? (wave & 1U) : 0U);
             const unsigned my_slot = LaneMode == 4U ? wave : my_l;
-            const unsigned tile_lane = (row_in_panel << w.lane_shift) | my_l;
+            const unsigned producer_k = transpose ? (lane_n & 3U) : wave;
+            const unsigned tile_lane = (row_in_panel << w.lane_shift) | (transpose ? l_base + producer_k : my_l);
 
             float acc0[M][8]{};
             float acc1[M][8]{};
@@ -212,7 +220,9 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
             typename Format::Words next[M]{};
             #pragma unroll
             for (unsigned m = 0U; m < M; ++m)
-                if constexpr (Pipeline) next[m] = Format::load(w.tiles[m] + expert_panel_base, tile_lane);
+                if constexpr (Pipeline) {
+                    if (!transpose || !lane_h) next[m] = Format::load(w.tiles[m] + expert_panel_base, tile_lane);
+                }
             #pragma unroll 1
             for (unsigned step = 0U; step < w.ksteps; ++step) {
                 typename Format::Words current[M];
@@ -222,8 +232,12 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         current[m] = Format::load(w.tiles[m] + expert_panel_base + std::size_t{step} * kTileBytes, tile_lane);
                         continue;
                     }
-                    current[m] = next[m];
-                    if (step + 1U < w.ksteps)
+                    if constexpr (transpose) {
+                        if (!lane_h) panels[step & 1U][m][producer_k * kTileN + producer_n] = next[m];
+                    } else {
+                        current[m] = next[m];
+                    }
+                    if ((!transpose || !lane_h) && step + 1U < w.ksteps)
                         next[m] = Format::load(w.tiles[m] + expert_panel_base + std::size_t{step + 1U} * kTileBytes,
                                                tile_lane);
                 }
@@ -240,8 +254,12 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         if (stage_k16 == 0U) shared.stage.steps[wi][stage_row] = w.steps[at];
                     }
                 }
-                if constexpr (private_plane) __builtin_amdgcn_wave_barrier();
-                else __syncthreads();
+                __syncthreads();
+                if constexpr (transpose) {
+                    #pragma unroll
+                    for (unsigned m = 0U; m < M; ++m)
+                        current[m] = panels[step & 1U][m][wave * kTileN + lane_n];
+                }
 
                 if constexpr (LaneMode == 4U) {
                     const float* st_ptr = &shared.stage.steps[my_slot][lane_h];
