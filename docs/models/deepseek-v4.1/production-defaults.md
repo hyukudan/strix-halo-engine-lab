@@ -19,6 +19,12 @@ require a restart. Native bitwise identity and timing are pending.
   Set to `0` (default) for the original 32-row tiles. With `auto`, each
   launch uses M16 below 16 pair slots per bank expert and M32 otherwise.
   Restart to change the policy. Device compaction can reduce actual occupancy.
+- `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
+  the two halves of a 32-row tile. Both consume a single decoded weight
+  panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline
+  off. Other shapes and pipeline mode use the original M32 path. Longer
+  groups still need another panel per 32 rows. Compare against `1` and
+  `0` with the same window and arithmetic.
 - `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
   from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
   The memory estimate uses the same limit. This can

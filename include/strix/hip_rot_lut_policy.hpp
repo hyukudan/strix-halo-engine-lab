@@ -10,9 +10,9 @@ namespace strix::hip_rot_lut325 {
     return core::rot_lut325::prefill_window_rows(rows, 256U << mode);
 }
 
-[[nodiscard]] inline bool short_wmma_tiles(unsigned pairs, unsigned experts) {
-    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto"}, 0);
-    return mode == 1 || (mode == 2 && core::rot_lut325::prefer_m16(pairs, experts));
+[[nodiscard]] inline int wmma_tile_mode() {
+    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split"}, 0);
+    return mode;
 }
 
 }  // namespace strix::hip_rot_lut325
