@@ -14,7 +14,7 @@
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
-#include "strix/env_flags.hpp"
+#include "strix/hip_rot_lut325_launcher.hpp"
 
 #include <type_traits>
 
@@ -340,7 +340,7 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
                         s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                         panels, s.groups(), 1U};
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
-    static const bool short_tiles = envcfg::flag("STRIX_ROT_LUT_WMMA_M16", false, EnvFlagMatch::exact);
+    const bool short_tiles = short_wmma_tiles(a.pairs.pairs, s.experts);
     if (short_tiles && s.lanes() >= 4U)
         wmma_walk_a8<Ops, Epilogue, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
     else if (short_tiles && s.lanes() == 2U)

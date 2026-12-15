@@ -12,7 +12,9 @@ require a restart. Native bitwise identity and timing are pending.
 - `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
   grouped walks with at least two lane buckets, including verification.
   Groups longer than 16 repeat weight decoding for the next tile.
-  Set to `0` for the original 32-row tiles.
+  Set to `0` (default) for the original 32-row tiles. With `auto`, each
+  launch uses M16 below 16 pair slots per bank expert and M32 otherwise.
+  Restart to change the policy. Device compaction can reduce actual occupancy.
 - `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
   from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
   The memory estimate uses the same limit. This can

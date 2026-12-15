@@ -141,6 +141,12 @@ struct PairList {
     const std::uint32_t* output_slots{};
 };
 
+// Estimate multiplicity from the pair capacity, common to gate/up and down.
+// Device-side compaction can leave fewer live pairs.
+[[nodiscard]] constexpr bool prefer_m16(unsigned pairs, unsigned experts) noexcept {
+    return pairs < 16ULL * experts;
+}
+
 inline constexpr unsigned kWmmaChunk = 32U;
 
 // Bound the private prompt workspace independently of decode. A descriptor

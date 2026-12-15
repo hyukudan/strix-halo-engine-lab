@@ -2171,7 +2171,7 @@ Removal candidates, not proven dead.
 | `STRIX_ROT_LUT_SOURCE` | text | site | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_UPLOAD_EARLY` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_VALU_AHEAD` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_ROT_LUT_WMMA_M16` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_ROT_LUT_WMMA_M16` | choice | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_ROUTER_CHUNK256` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_LOADERS16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_ONE_ROW_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
