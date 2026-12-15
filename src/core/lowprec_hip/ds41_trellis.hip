@@ -1,5 +1,6 @@
 // Device side of ds41_trellis.hpp: the trellis library context, prepared sites, per-stream workspaces and the linear.
 #include "strix/ds41_trellis.hpp"
+#include "strix/ds41_prefill_trellis.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_exact_flags.hpp"
 
@@ -79,6 +80,11 @@ bool trellis_headout_enabled() noexcept {
 }
 bool trellis_dense_full_enabled() noexcept {
     static const bool on = [] { const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_DENSE_FULL"); return e && e[0] == '1'; }();
+    return on;
+}
+// strix/ds41_prefill_trellis.hpp: the device prefill binds the batch forward's trellis sites (draft, default off)
+bool trellis_prefill_enabled() noexcept {
+    static const bool on = [] { const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_PREFILL"); return e && e[0] == '1'; }();
     return on;
 }
 bool trellis_dense_row_slices_enabled() noexcept {

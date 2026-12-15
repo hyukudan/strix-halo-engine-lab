@@ -43,6 +43,7 @@
 #include "strix/hip_ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_trellis.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
@@ -639,6 +640,30 @@ struct DevicePrefill::Impl : LayerTemps {
     // q_a, kv, q_b, o_a; default q_a,kv, faster on the dense kernel at 512 and 2048 rows; "none" = all on the batch
     // kernel; o_a: one dense call per o-group): both give the decode's bits
     bool dense_q_a = true, dense_kv = true, dense_q_b = false, dense_o_a = false;
+    // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off, draft): the batch forward's trellis
+    // sites bound in place of the Q8_0 tensors it never loaded (nullptr: the Q8_0 routes as before). Every call is
+    // staged through this stream's workspace (enqueue_trellis_linear_staged: one library plan per site and row count).
+    [[nodiscard]] const ds41::TrellisSite* trellis_site(const std::string& name) const {
+        return options.trellis != nullptr ? options.trellis->site(name) : nullptr;
+    }
+    [[nodiscard]] const ds41::PrefillTrellisLayer* trellis_layer(std::uint32_t layer) const {
+        return options.trellis != nullptr ? options.trellis->layer(layer) : nullptr;
+    }
+    Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert: kTrellisSharedRows rows of gate / up / activation (F32)
+    static constexpr std::uint32_t kTrellisSharedRows = 256;
+    // the prefill stream's workspace on the batch forward's trellis context, given back before the stream is destroyed
+    struct TrellisLease {
+        ds41::TrellisContext* context = nullptr;
+        hipStream_t stream = nullptr;
+        void release() noexcept {
+            if (context != nullptr) context->release(stream);
+            context = nullptr;
+        }
+        TrellisLease() = default;
+        TrellisLease(const TrellisLease&) = delete;
+        TrellisLease& operator=(const TrellisLease&) = delete;
+        ~TrellisLease() { release(); }
+    } trellis_lease;
     // set_dense_select: the selector forced on (auto form on every exact dense call, q_b / o_a dense; default on,
     // STRIX_DS41_DENSE_SELECT=0 off); env_* = loaded
     bool dense_select = false, env_dense_q_b = false, env_dense_o_a = false;
@@ -1419,6 +1444,7 @@ namespace {
 // Sizing, the memory guard and binding must all use the same interpretation
 // of the batch forward's expert slices. Standalone prefill owns its layout.
 bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
+    if (o.trellis != nullptr && o.trellis->replaced.contains(std::string(name))) return true;  // bound trellis site, no Q8_0 copy
     return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
 }
 
@@ -1493,6 +1519,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         if (!path.empty()) m.overlay = std::make_unique<ds41::WeightOverlay>(path, m.model.manifest);
     }
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
+    if (options.trellis != nullptr && !options.trellis->replaced.empty()) {
+        if (options.trellis->context == nullptr)
+            throw std::invalid_argument("deepseek41 prefill: a trellis statement without its sites (host sizing only) cannot run");
+        options.trellis->context->reserve(m.stream, 8U);  // every chunk has at most 8 rows
+        m.trellis_lease.context = options.trellis->context;
+        m.trellis_lease.stream = m.stream;
+        std::fprintf(stderr, "deepseek41 prefill: trellis sites bound for %zu tensors (STRIX_DS41_TRELLIS_PREFILL, draft)\n",
+                     options.trellis->replaced.size());
+    }
     const auto& c = m.model.config;
     {
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
@@ -1870,6 +1905,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
 }
 
 DevicePrefill::~DevicePrefill() {
+    if (impl_) impl_->trellis_lease.release();  // the trellis workspace of the stream, before the stream goes
     if (!impl_) return;
     if (impl_->prefetch.joinable()) impl_->prefetch.join();
     (void)impl_->lease.reset_if_idle();  // a resident Channel ends its progress before the streams go
@@ -3593,10 +3629,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         case Op::q_a: case Op::kv: {
             const std::uint32_t r0 = s.op == Op::q_a ? o0 : L0.k0;
             if (r0 == Tn) break;
+            if (const auto* site = m.trellis_site(s.weights[0])) {  // STRIX_DS41_TRELLIS_PREFILL: the batch forward's site
+                ds41::enqueue_trellis_linear_staged(*site, m.x.p + std::size_t{r0} * H,
+                                                    s.op == Op::q_a ? m.qr.p + std::size_t{r0} * QA : m.kv.p + std::size_t{r0} * D, Tn - r0, H,
+                                                    s.op == Op::q_a ? QA : D, false, st);
+                break;
+            }
             const bool fp16 = m.fp16_at(s.op == Op::q_a ? 1U : 2U, layer, Tn - r0);
             if (m.options.fp16_fast && fp16) {
-                // q_a || kv: one GEMM over rows [min(o0, k0), Tn) when both are FP16 here (run at q_a, skipped at kv)
-                const bool joint = o0 < Tn && L0.k0 < Tn && m.fp16_at(1U, layer, Tn - o0) && m.fp16_at(2U, layer, Tn - L0.k0);
+                // q_a || kv: one GEMM over rows [min(o0, k0), Tn) when both are FP16 here (run at q_a, skipped at kv); never
+                // when either is a bound trellis site (that one runs on its own above)
+                const bool joint = o0 < Tn && L0.k0 < Tn && m.fp16_at(1U, layer, Tn - o0) && m.fp16_at(2U, layer, Tn - L0.k0) &&
+                                   m.trellis_site(p + "attn_q_a.weight") == nullptr && m.trellis_site(p + "attn_kv.weight") == nullptr;
                 if (joint && s.op == Op::kv) break;
                 ds41::Q8A8DensePrefillView v[2];
                 unsigned count = 0;
@@ -3752,6 +3796,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                         m.tensors.at(p + "attn_q_b.weight")->ggml_type == 8U;
                 const auto q_b_chunk = [&](std::uint32_t r0, std::uint32_t n) {
                     float* const q = q_bank(r0);
+                    if (const auto* tl = m.trellis_layer(layer); tl != nullptr && !tl->q_b.empty()) {
+                        // STRIX_DS41_TRELLIS_PREFILL: the batch forward's head-row slices, F32 normed qr in, F32 q out
+                        if (tp || head0 != 0U) throw std::logic_error("deepseek41 prefill: the trellis q_b binding computes every head");
+                        const std::size_t q_rows = QL / tl->q_b.size();
+                        for (std::size_t k = 0; k < tl->q_b.size(); ++k)
+                            ds41::enqueue_trellis_linear_staged(*tl->q_b[k], m.qr.p + std::size_t{r0} * QA, q + k * q_rows, n, QA, QL, false, st);
+                        return false;
+                    }
                     const bool fp16_q_b = m.fp16_at(4U, layer, n);
                     if (fp16_q_b && m.options.fp16_fast) {
                         ds41::Q8A8DensePrefillView v;
@@ -4217,7 +4269,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!fast_o_a && !o_a8_fused) ds41::enqueue_quantize_a8(m.o.p, QL, n, m.ocodes.p, m.odeltas.p, m.osums.p, st);
                     const bool o_low_a8 = prefill_o_low_a8_fused();
                     bool o_low_quantized = false;  // every o-group's dense call wrote its A8 of o_low
-                    {
+                    const auto* trellis_attn = m.trellis_layer(layer);  // STRIX_DS41_TRELLIS_PREFILL (nullptr: Q8_0)
+                    if (trellis_attn != nullptr && !trellis_attn->o_a.empty()) {
+                        // one site per o-group, as the batch forward's per-group calls: o[n][QL] F32 -> o_low[n][OLL] F32
+                        if (tp) throw std::logic_error("deepseek41 prefill: the trellis o_a binding computes every o-group");
+                        const std::size_t o_width = QH / c.o_groups;
+                        for (std::size_t g = 0; g < trellis_attn->o_a.size(); ++g)
+                            ds41::enqueue_trellis_linear_staged(*trellis_attn->o_a[g], m.o.p + g * o_width, m.o_low.p + g * c.o_lora_rank, n, QL,
+                                                                OLL, false, st);
+                    } else {
                         ds41::Q8A8PrefillView v;
                         v.width = QH / c.o_groups;
                         v.weight = q8_rows(m.dev(p + "attn_output_a.weight"), std::size_t{group0} * c.o_lora_rank, v.width);
@@ -4281,8 +4341,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         } else ds41::enqueue_q8_0_a8_prefill(v, st);
                     }
                     const bool fast_o_b = m.options.fp16_fast && m.fp16_at(16U, layer, n);
-                    if (!fast_o_b && !o_low_quantized) ds41::enqueue_quantize_a8(m.o_low.p, OLL, n, m.olcodes.p, m.oldeltas.p, m.olsums.p, st);
-                    {
+                    const bool trellis_o_b = trellis_attn != nullptr && !trellis_attn->o_b.empty();
+                    if (!fast_o_b && !o_low_quantized && !trellis_o_b)
+                        ds41::enqueue_quantize_a8(m.o_low.p, OLL, n, m.olcodes.p, m.oldeltas.p, m.olsums.p, st);
+                    if (trellis_o_b) {
+                        // STRIX_DS41_TRELLIS_PREFILL: the batch forward's K-half column slices, slice 0 into y then slice 1 added
+                        if (tp) throw std::logic_error("deepseek41 prefill: the trellis o_b binding sums both K-halves on this rank");
+                        const std::size_t half = OL / 2U;
+                        for (std::size_t k = 0; k < trellis_attn->o_b.size(); ++k)
+                            ds41::enqueue_trellis_linear_staged(*trellis_attn->o_b[k], m.o_low.p + k * half, m.y.p + std::size_t{r0} * H, n, OLL, H,
+                                                                k == 1U, st);
+                    } else {
                         // wo_b as two K-halves h0 (columns 0..4095) + h1 (4096..8191): h0 into y, then h1 accumulated
                         const bool fp16_o_b = m.fp16_at(16U, layer, n);
                         ds41::Q8A8DensePrefillView v;
@@ -4499,6 +4568,28 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         case Op::shared_expert: {
             if (no == 0U) break;
             sync_time(moe_s, [&] {
+                if (const auto* gate = m.trellis_site(s.weights[0])) {
+                    // STRIX_DS41_TRELLIS_PREFILL: the batch forward's whole shared expert (gate, up, clamped SwiGLU in F32,
+                    // down) from the F32 normed x, kTrellisSharedRows rows at a time
+                    const auto* up = m.trellis_site(s.weights[1]);
+                    const auto* down = m.trellis_site(s.weights[2]);
+                    if (up == nullptr || down == nullptr) throw std::logic_error("deepseek41 prefill: a partial trellis shared expert");
+                    const std::size_t need = std::size_t{Impl::kTrellisSharedRows} * I;
+                    if (m.tr_gate.n < need) {
+                        m.tr_gate = Dev<float>(need);
+                        m.tr_up = Dev<float>(need);
+                        m.tr_act = Dev<float>(need);
+                    }
+                    for (std::uint32_t r = 0; r < no; r += Impl::kTrellisSharedRows) {
+                        const std::uint32_t n = std::min(Impl::kTrellisSharedRows, no - r);
+                        const float* x = m.x.p + std::size_t{o0 + r} * H;
+                        ds41::enqueue_trellis_linear_staged(*gate, x, m.tr_gate.p, n, H, I, false, st);
+                        ds41::enqueue_trellis_linear_staged(*up, x, m.tr_up.p, n, H, I, false, st);
+                        ds41::enqueue_swiglu_f32(m.tr_gate.p, m.tr_up.p, n, I, static_cast<float>(c.swiglu_limit), m.tr_act.p, st);
+                        ds41::enqueue_trellis_linear_staged(*down, m.tr_act.p, m.shared.p + std::size_t{o0 + r} * H, n, I, H, false, st);
+                    }
+                    return;
+                }
                 const auto gate_row = row_bytes(ds41::WeightFormat::q8_0, H), down_row = row_bytes(ds41::WeightFormat::q8_0, I);
                 // FAST lever ds41-shared-f16-v1 (PrefillOptions::fast_shared): gate and up as two Q8_0 x A8 products on the FAST
                 // dense core into FP32, the exact epilogue swiglu_a8 (clamped SwiGLU + A8 of the activations, the CUDA FAST form),
@@ -4868,8 +4959,20 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         case Op::head: {
             // Borrow the rank's HybridDevice window, using prefill's private one-row pack scratch.
+            // STRIX_DS41_TRELLIS_PREFILL: the batch forward's vocabulary slices (this rank's head slice; no Q8_0 head)
+            const auto* trellis_head = m.options.trellis != nullptr && !m.options.trellis->head.empty() ? &m.options.trellis->head : nullptr;
+            const bool bound_head = m.options.hybrid_head != nullptr || trellis_head != nullptr;
             const auto hybrid_head = [&](const float* input, unsigned rows, float* output) {
                 const auto* matrix = m.options.hybrid_head;
+                if (!matrix && trellis_head != nullptr) {
+                    for (const auto& [sl, site] : *trellis_head) {
+                        if (sl.first < m.head_slice.first || sl.first + sl.count > m.head_slice.first + m.head_slice.count)
+                            throw std::logic_error("ds41 prefill: trellis head partition mismatch");
+                        ds41::enqueue_trellis_linear_staged(*site, input, output + (sl.first - m.head_slice.first), rows, H, m.head_slice.count,
+                                                            false, st);
+                    }
+                    return true;
+                }
                 if (!matrix) return false;
                 if (matrix->columns != H || matrix->rows != m.head_slice.count)
                     throw std::logic_error("ds41 prefill: hybrid head partition mismatch");
@@ -4930,7 +5033,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 ds41::enqueue_rms_norm(m.quality_h.p,m.devf("output_norm.weight"),nr,H,H,1e-20F,m.quality_h.p,st);
                 ds41::enqueue_quantize_a8(m.quality_h.p,H,nr,m.quality_codes.p,m.quality_deltas.p,m.quality_sums.p,st);
                 ds41::Q8A8DensePrefillView q;
-                q.weight=m.options.hybrid_head ? nullptr : m.dev("output.weight");q.width=H;q.count=m.head_slice.count;q.codes=m.quality_codes.p;q.deltas=m.quality_deltas.p;
+                q.weight=bound_head ? nullptr : m.dev("output.weight");q.width=H;q.count=m.head_slice.count;q.codes=m.quality_codes.p;q.deltas=m.quality_deltas.p;
                 q.rows=nr;q.x_stride=H;q.out_stride=q.count;q.out=m.quality_logits.p;
                 if (!hybrid_head(m.quality_h.p, nr, q.out)) ds41::enqueue_q8_0_a8_dense_prefill(q,st);
                 auto own=download(q.out,std::size_t(nr)*q.count,st);
@@ -4958,7 +5061,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 3U, T - 1U});
             ds41::enqueue_quantize_a8(m.h.p, H, 1, m.hcodes.p, m.hdeltas.p, m.hsums.p, st);
             ds41::Q8A8View v;
-            v.weight = m.options.hybrid_head ? nullptr : m.dev("output.weight");
+            v.weight = bound_head ? nullptr : m.dev("output.weight");
             v.width = H;
             v.count = m.head_slice.count;
             v.per_group = m.head_slice.count;

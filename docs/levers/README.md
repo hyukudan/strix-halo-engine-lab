@@ -676,6 +676,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TRELLIS_MIX` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_OA_GROUP` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_OA_GROUP_LIB` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_TRELLIS_PREFILL` | text | site | unclassified | `docs/models/deepseek-v4.1/trellis-k5-v1.md` |
 | `STRIX_DS41_TRELLIS_QAKV_PAIR` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_SITES` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_VRAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |

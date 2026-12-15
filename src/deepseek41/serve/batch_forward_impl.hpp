@@ -31,6 +31,7 @@
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
+#include "strix/ds41_prefill_trellis.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
 #include "strix/ds41_exact_flags.hpp"
@@ -200,6 +201,11 @@ struct BatchForward::Impl {
     // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
+    // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): tensors with no Q8_0 copy on this rank
+    // (every reader runs their trellis site), the bytes not loaded, and the sites the device prefill binds for them
+    std::set<std::string> trellis_replaced;
+    std::uint64_t trellis_replaced_bytes = 0;
+    std::shared_ptr<const ds41::PrefillTrellis> prefill_trellis;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
     // tr_p1 = rank 1's partial when one process runs both

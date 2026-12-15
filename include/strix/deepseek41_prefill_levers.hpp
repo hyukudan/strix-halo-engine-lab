@@ -255,6 +255,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_TRELLIS_MIX", PrefillLeverClass::reload},
     {"STRIX_DS41_TRELLIS_OA_GROUP", PrefillLeverClass::reload},
     {"STRIX_DS41_TRELLIS_OA_GROUP_LIB", PrefillLeverClass::reload},
+    {"STRIX_DS41_TRELLIS_PREFILL", PrefillLeverClass::reload},  // the loader skips the replaced Q8_0 copies at load
     {"STRIX_DS41_TRELLIS_QAKV_PAIR", PrefillLeverClass::cached},
     {"STRIX_DS41_TRELLIS_ROW_VIEWS", PrefillLeverClass::cached},
     {"STRIX_DS41_TRELLIS_SITES", PrefillLeverClass::reload},

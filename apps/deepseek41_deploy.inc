@@ -72,9 +72,16 @@ public:
             auto options = forward_options(selected, nullptr, rank);
             options.world = world;
             if (world == 1) options.tp_attention = false;
-            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers, &po.hybrid_overlay))
+            std::set<std::string> trellis_replaced;  // STRIX_DS41_TRELLIS_PREFILL=1: no Q8_0 copy, nothing for the prefill to load
+            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers, &po.hybrid_overlay,
+                                                                                  &trellis_replaced))
                 po.shared_weights.emplace(name, strix::weight::BorrowedShard{nullptr, bytes,
                     strix::ds41::expert_tp::shard_layout(name, world, rank, po.expert_tp, false)});
+            if (!trellis_replaced.empty()) {
+                auto statement = std::make_shared<strix::ds41::PrefillTrellis>();
+                statement->replaced = std::move(trellis_replaced);
+                po.trellis = std::move(statement);
+            }
             out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));
         }
         return out;

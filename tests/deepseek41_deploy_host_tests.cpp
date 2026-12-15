@@ -49,7 +49,8 @@ struct BatchForward {
     }
     static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&,
                                                                        std::vector<bool>* = nullptr,
-                                                                       std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* = nullptr) { return {}; }
+                                                                       std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* = nullptr,
+                                                                       std::set<std::string>* = nullptr) { return {}; }
 };
 // Host stand-in for the serve binary's slot ceiling (the fixture has no cohort route: the row limit).
 std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row_limit(); }

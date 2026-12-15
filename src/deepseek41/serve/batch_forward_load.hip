@@ -17,6 +17,32 @@ struct DirectLoader : strix::core::HipRangeWeightLoader {
     }
 };
 
+// STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off, draft): the tensors whose Q8_0 copy this
+// rank never loads, because every reader (the batch steps and the bound device prefill) runs their trellis site. The
+// load, the residency ledger, the host sizing (file_form_weight_sizes) and the prefill's binding take this one set; the
+// load checks after preparing the sites that each of them has its sites. Off (or no trellis pack): empty.
+std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwardOptions& options) {
+    std::set<std::string> out;
+    if (!ds41::trellis_prefill_enabled() || ds41::trellis_env_spec().empty()) return out;
+    const auto env = [](const char* name) {
+        const char* v = ::strix::envcfg::lookup_unrecorded(name);
+        return std::string(v != nullptr ? v : "");
+    };
+    ds41::TrellisReplaceRule rule;
+    rule.binding = true;
+    rule.dense_full = ds41::trellis_dense_full_enabled();
+    rule.shexp_tp = env("STRIX_DS41_SHEXP_TP") == "1";
+    rule.all_attention = !(options.world == 2U && options.tp_attention);
+    rule.hybrid_head = strix::weight::hybrid_rot_lut::process_request().on();  // any hybrid request keeps the Q8_0 head
+    rule.overlay = !options.weights_overlay.empty() || !env("STRIX_DS41_OVERLAY").empty();  // as the load: any path
+    const auto classes = ds41::parse_trellis_site_classes(env("STRIX_DS41_TRELLIS_SITES"));
+    const auto enabled = [&](const std::string& name) { return ds41::trellis_class_enabled(classes, name); };
+    for (const auto& s : plan.steps)
+        for (const auto& w : s.weights)
+            if (ds41::trellis_replaces_q8(w, rule, enabled)) out.insert(w);
+    return out;
+}
+
 std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
                                                            const strix::weight::hybrid_rot_lut::RoutedPlan* routed_plan = nullptr) {
     std::map<std::string, const ManifestTensor*> tensors;
@@ -28,8 +54,10 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
     const auto& c = model.config;
     const auto head = options.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, c.vocab_size};
     std::map<std::string, std::uint64_t> sizes;
+    const auto replaced = trellis_replaced_names(plan, options);
     for (const auto& n : names) {
         if (routed_plan != nullptr && ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(*routed_plan, n)) continue;
+        if (replaced.contains(n)) continue;  // trellis prefill binding: no Q8_0 copy (the trellis bytes are their own term)
         const std::uint64_t bytes = tensors.at(n)->byte_size;
         if (n.ends_with("_exps.weight") && ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false))  // every expert's part
             sizes[n] = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
@@ -410,8 +438,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool use_router_bf16 = strix::env_flag_default_on("STRIX_DS41_ROUTER_BF16", strix::EnvFlagMatch::first_character);
     const bool use_f16_as_f8 = strix::env_flag_default_on("STRIX_DS41_F16_AS_F8", strix::EnvFlagMatch::first_character);
     const bool use_packed = strix::env_flag_default_on("STRIX_DS41_BATCH_PACKED", strix::EnvFlagMatch::first_character);  // P11: +4-7.5 % at N <= 4 with c-u6, same bits
+    m.trellis_replaced = trellis_replaced_names(m.plan, options);
     for (const auto& n : names) {
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
+        if (m.trellis_replaced.contains(n)) {  // plan-time skip: every reader runs the trellis site (checked after preparing them)
+            const auto* t = m.tensors.at(n);
+            m.trellis_replaced_bytes += n == "output.weight" ? t->byte_size / c.vocab_size * m.head_slice.count : t->byte_size;
+            continue;
+        }
         const auto* t = m.tensors.at(n);
         const auto* over = m.overlay ? m.overlay->find(n) : nullptr;
         if (over == nullptr && use_f16_as_f8 && n.ends_with("engram_kv.weight")) {
@@ -628,6 +662,46 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.trellis_announced = m.trellis->announced_identity(m.trellis_classes, tp_env != nullptr && *tp_env == '1');
         m.trellis_library = m.trellis->library_workspace_bytes() + (m.trellis_oa ? m.trellis_oa->library_workspace_bytes() : 0U);
         m.trellis_device = m.trellis->device_bytes() + m.trellis->staging_bytes() + (m.trellis_oa ? m.trellis_oa->staging_bytes() : 0U);
+    }
+    if (!m.trellis_replaced.empty()) {
+        // STRIX_DS41_TRELLIS_PREFILL=1: every tensor the load skipped has its prepared sites (whole, or every rank slice
+        // this process computes), else a step would read a weight that is not there; the device prefill binds the same
+        auto bound = std::make_shared<ds41::PrefillTrellis>();
+        bound->context = m.trellis.get();
+        bound->replaced = m.trellis_replaced;
+        bound->attn.assign(c.num_hidden_layers, {});
+        for (const auto& s : m.plan.steps)
+            for (const auto& w : s.weights) {
+                if (!m.trellis_replaced.contains(w)) continue;
+                bool ok = false;
+                if (s.layer >= 0 && (s.op == Op::q_b || s.op == Op::o_a || s.op == Op::o_b) && !m.trellis_attn.empty()) {
+                    const auto l = static_cast<std::size_t>(s.layer);
+                    const auto& ta = m.trellis_attn.at(l);
+                    auto& pa = bound->attn.at(l);
+                    if (s.op == Op::q_b) {
+                        pa.q_b = ta.q_b;
+                        ok = ta.q_b.size() == 2U;
+                    } else if (s.op == Op::o_a) {
+                        pa.o_a = ta.o_a;
+                        ok = ta.o_a.size() == c.o_groups;
+                    } else {
+                        pa.o_b = ta.o_b;
+                        ok = ta.o_b.size() == 2U;
+                    }
+                } else if (s.op == Op::head) {
+                    bound->head = m.trellis_head;
+                    ok = m.trellis_head.size() == (m.distributed() ? 1U : 2U);
+                } else if (const auto* site = m.trellis_site(w); site != nullptr && !m.shexp_tp) {
+                    bound->whole[w] = site;
+                    ok = true;
+                }
+                if (!ok)
+                    throw std::logic_error("deepseek41 batch forward: STRIX_DS41_TRELLIS_PREFILL: " + w +
+                                           " has no Q8_0 copy and no prepared trellis site");
+            }
+        m.prefill_trellis = std::move(bound);
+        std::fprintf(stderr, "deepseek41 batch forward: trellis prefill binding (draft): %zu tensors without a Q8_0 copy, %.3f GiB not loaded\n",
+                     m.trellis_replaced.size(), static_cast<double>(m.trellis_replaced_bytes) / 1073741824.0);
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
     ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
@@ -1058,11 +1132,13 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
             out.hybrid_layers[l] = m.routed_rot_lut.replaces(l);
     }
     out.hybrid_head = m.hybrid_head.size() == 1U ? &m.hybrid_head.front().second.view : nullptr;
+    out.trellis = m.prefill_trellis;  // STRIX_DS41_TRELLIS_PREFILL=1 only (else nullptr: Q8_0 as before)
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,
         const BatchForwardOptions& options, std::vector<bool>* hybrid_layers,
-        std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* prefill_overlay) {
+        std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* prefill_overlay,
+        std::set<std::string>* trellis_replaced) {
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
@@ -1076,8 +1152,9 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
         for (unsigned l = options.first_layer; l < options.layers; ++l)
             (*hybrid_layers)[l] = routed_plan.replaces(l);
     }
-    auto sizes = resident_weight_sizes(model, build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true),
-                                       options, &routed_plan);
+    const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    auto sizes = resident_weight_sizes(model, plan, options, &routed_plan);
+    if (trellis_replaced) *trellis_replaced = trellis_replaced_names(plan, options);
     // Host-side mirror of file_form_weights(): drop every tensor the load may convert (the same default-on
     // switches as Impl's load; an overlay may pack any site), so the result never claims a converted tensor.
     const auto env_on = [](const char* name) { const char* v = ::strix::envcfg::lookup_unrecorded(name); return !(v && *v == '0'); };
