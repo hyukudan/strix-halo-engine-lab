@@ -64,6 +64,30 @@ The server records the effective sites, split mode, row cap and pack
 digest in rank agreement and cache identity. This changes logits and needs
 a quality gate and measured gain before promotion.
 
+### Dense 4.5 bpw overlay (CB4 / LM4) for revision-tagged checkpoints
+
+The dense trunk (`attn_q_a`, `attn_kv`, `attn_q_b`, `attn_output_a`,
+`attn_output_b`, `ffn_{gate,up,down}_shexp`, and `output.weight`) can be
+packed to 4.5 bpw CB4 (18 bytes per 32 weights, per-tensor 16-entry int8
+codebook) via `tools/ds41_requant/requant.py`:
+
+```bash
+python3 tools/ds41_requant/requant.py MODEL.gguf c-lm4-1214.gguf \
+  --identity ds41-1214-lm4-v1 \
+  --spec "attn=lm4,sh=lm4,head=u6" \
+  --jobs 16
+```
+
+`requant.py` automatically copies `general.source.revision` from `MODEL.gguf`
+(overridable via `--source-revision`) and writes both `general.source.revision`
+and `ds41.requant.source_revision` so checkpoint-revision checks admit the
+overlay only for its matching checkpoint. Under `--profile fast` or `--profile turbo`
+(never under `--profile exact` or `--baseline`), the pair defaults resolver
+auto-discovers revision-tagged 1214 overlays (`c-lm4-1214.gguf`, `c-nl4-1214.gguf`,
+`c-cb4-1214.gguf`, `c-u6-1214.gguf`) ahead of `c-u6.gguf` and sets
+`STRIX_DS41_OVERLAY` + `STRIX_DS41_CB4=1`. `BatchForward` packs every
+`<= 16`-code tensor automatically into CB4 (`STRIX_DS41_BATCH_PACKED=1`).
+
 ## Code defaults (unset = on)
 
 | setting | default | off | effect (P17.1 campaign) |
