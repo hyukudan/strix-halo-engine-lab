@@ -245,7 +245,7 @@ the ids equal those of the same command without `--dflash`.
 - HTTP with `--dflash-speculate --http-batch N` (N > 1) on one device allocates a separate
   drafter, tap store and width controller per admitted slot, including lazy slots. The second
   slot probe includes the replica cost. This is a qualification route pending native parity.
-  Automatic capacity and split execution keep the drafter on slot 0 only.
+  Automatic capacity, implicit speculation, baseline and split execution keep the drafter on slot 0 only.
   A request served from the prefix cache starts without
   the taps of the restored rows: its cycles keep the MTP drafts until the rows it computes
   cover the drafter's context, then the drafter proposes again.

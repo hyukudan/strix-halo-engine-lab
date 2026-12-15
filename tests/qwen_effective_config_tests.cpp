@@ -5016,6 +5016,22 @@ int main(int argc, char** arguments) {
         cli.product_profile.profile = strix::qwen::profile::Name::fast;
         Options http = cli;
         http.http_serve = true;
+        {
+            auto slot = http;
+            slot.http_batch_cap = 2U;
+            slot.http_batch_explicit = true;
+            expect(!replicate_dflash_slot(slot, false), "implicit speculation keeps one drafter");
+            slot.dflash_speculate = true;
+            expect(replicate_dflash_slot(slot, false) && !replicate_dflash_slot(slot, true),
+                   "only independent HTTP slots can replicate the block source");
+            slot.http_batch_cap = 1U;
+            expect(!replicate_dflash_slot(slot, false), "single slot needs no replica");
+            slot.http_batch_cap = 2U;
+            slot.http_batch_explicit = false;
+            expect(!replicate_dflash_slot(slot, false), "auto slots keep the incumbent memory contract");
+            slot.http_batch_explicit = slot.baseline = true;
+            expect(!replicate_dflash_slot(slot, false), "baseline keeps one drafter");
+        }
         using strix::lookup::HistoryCopyAdmission;
         using strix::lookup::HistoryCopyMode;
         expect(cli.mtp.history_copy==HistoryCopyMode::off && mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&

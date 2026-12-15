@@ -2966,6 +2966,13 @@ inline std::string yarn_route_refusal(const Options& o) {
         return "YaRN explicit execution route not yet qualified";
     return {};
 }
+// Replication is a qualification arm. Implicit FAST speculation and automatic
+// slot sizing retain the original single drafter and its memory footprint.
+[[nodiscard]] inline bool replicate_dflash_slot(const Options& o, bool parallel) noexcept {
+    return o.http_serve && !o.baseline && o.dflash_speculate && o.http_batch_explicit &&
+           o.http_batch_cap > 1U && !parallel;
+}
+
 // Qualification live controls own their deliberate never-captured continuation only.
 inline std::uint64_t ordinary_http_batch_slots(const Options& options) {
     return options.http_serve && !options.session_live_control ? options.http_batch : 0U;

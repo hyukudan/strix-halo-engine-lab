@@ -5450,8 +5450,7 @@ static int run_decode_entry(
                 request_experiment, request_catalog, std::move(request_ple), ple_history_hash_contract);
             // The capacity probe and lazy slots go through the same allocation path.
             // A parallel drafter has a single rank-local stream and cannot be replicated here.
-            if (dflash_speculation && options.http_serve && options.http_batch_explicit &&
-                options.http_batch_cap > 1U && !split_target && !lockstep.rank) {
+            if (dflash_speculation && strix::decode_cli::replicate_dflash_slot(options, split_target || lockstep.rank)) {
                 stack->block_source = std::make_unique<strix::qwen_dflash::Speculation>(
                     options, model, manifest, model_residency.binding(), compiled);
                 stack->block_source->bind(*stack->parents);
