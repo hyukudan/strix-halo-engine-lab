@@ -37,6 +37,9 @@ namespace strix::dist {
 class Communicator;
 }
 
+namespace strix::ds41::hip_routed_rot_lut { class State; }
+namespace strix::hip_rot_lut { struct MatrixView; }
+
 namespace strix::deepseek41 {
 
 struct PrefillOptions {
@@ -155,6 +158,10 @@ struct PrefillOptions {
     // owned; the others are loaded as usual. Serving keeps one copy of the weights per node this way. The owner must
     // outlive the prefill.
     weight::BorrowedShards shared_weights;
+    // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
+    std::vector<bool> hybrid_layers;
+    const ds41::hip_routed_rot_lut::State* hybrid_banks = nullptr;
+    const hip_rot_lut::MatrixView* hybrid_head = nullptr;  // rank-local HybridDevice window
     // Group pass (run_group): sequence states for up to group_members fresh short sequences of at most group_rows rows
     // each, beside the full-size one of run / extend. 0 = none (run_group throws; no memory). Serving sets them from its
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).

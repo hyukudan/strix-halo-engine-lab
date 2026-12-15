@@ -155,7 +155,7 @@ public:
         o.communicator = comm;
         o.stream_experts = a.stream_experts;
         min_rows_ = comm ? o.window_rows + 1U : 1U;
-        if (batch_ && a.shared) o.shared_weights = batch_->file_form_weights();
+        if (batch_ && a.shared) batch_->share_prefill_weights(o);
         o.expert_tp = batch_ ? batch_->expert_tp() : false;  // the batch forward's expert identity, read in place (as the serve)
         const auto t0 = Clock::now();
         prefill_ = std::make_unique<ds::DevicePrefill>(a.model, o);

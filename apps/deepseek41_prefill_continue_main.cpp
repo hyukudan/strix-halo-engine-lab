@@ -76,8 +76,7 @@ int main(int argc, char** argv) try {
     o.world = 2;
     o.communicator = &comm;
     o.max_positions = static_cast<std::uint32_t>(longest);
-    o.expert_tp = fwd.expert_tp();
-    o.shared_weights = fwd.file_form_weights();
+    fwd.share_prefill_weights(o);
     strix::deepseek41::DevicePrefill pre(argv[1], o);
     std::printf("loaded rank=%u overlay=%s seconds=%.1f\n", rank, pre.overlay_description().c_str(),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());

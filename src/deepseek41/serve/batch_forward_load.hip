@@ -1,4 +1,5 @@
 #include "batch_forward_impl.hpp"
+#include "strix/deepseek41_prefill.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
@@ -1040,7 +1041,24 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     load_seconds_ = seconds_since(t_load);
 }
 
-std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
+void BatchForward::share_prefill_weights(PrefillOptions& out) const {
+    const auto& m = *impl_;
+    if (out.rank != m.options.rank || out.world != m.options.world)
+        throw std::invalid_argument("ds41 prefill: mismatched batch partition");
+    out.shared_weights = file_form_weights();
+    out.expert_tp = m.expert_tp;
+    out.hybrid_banks = m.routed_rot_lut.active() ? &m.routed_rot_lut : nullptr;
+    out.hybrid_layers.clear();
+    if (out.hybrid_banks) {
+        out.hybrid_layers.resize(m.options.layers);
+        for (unsigned l = m.options.first_layer; l < m.options.layers; ++l)
+            out.hybrid_layers[l] = m.routed_rot_lut.replaces(l);
+    }
+    out.hybrid_head = m.hybrid_head.size() == 1U ? &m.hybrid_head.front().second.view : nullptr;
+}
+
+std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,
+        const BatchForwardOptions& options, std::vector<bool>* hybrid_layers) {
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
@@ -1049,6 +1067,11 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
                                       ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
                                       : hy::Overlay{};
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
+    if (hybrid_layers) {
+        hybrid_layers->assign(options.layers, false);
+        for (unsigned l = options.first_layer; l < options.layers; ++l)
+            (*hybrid_layers)[l] = routed_plan.replaces(l);
+    }
     auto sizes = resident_weight_sizes(model, build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true),
                                        options, &routed_plan);
     // Host-side mirror of file_form_weights(): drop every tensor the load may convert (the same default-on

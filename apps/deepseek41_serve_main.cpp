@@ -798,8 +798,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     o.world = 2U;
     o.communicator = &comm;
     o.engram_direct_io = a.engram_direct;
-    o.shared_weights = fwd.file_form_weights();
-    o.expert_tp = fwd.expert_tp();  // borrow the loaded layout, including its expert partition
+    fwd.share_prefill_weights(o);
     if (!a.dspark.empty()) o.draft_rows = a.dspark_seed_rows;  // the drafter's seed (both ranks hold it)
     // DAYAUDIT 6: no group storage (device states and their budget) when the options the prefill resolves (the FAST
     // profile, the one resolver strix/ds41_fast_profile.hpp) take no group pass: group_capacity() would refuse them.

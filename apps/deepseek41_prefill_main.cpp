@@ -936,7 +936,7 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
         bo.tp_attention = true;
         bo.engram_direct_io = true;
         bfwd = std::make_unique<strix::deepseek41::BatchForward>(a.model, bo);
-        o.shared_weights = bfwd->file_form_weights();
+        bfwd->share_prefill_weights(o);
         mem_line(rank, "batch forward loaded");
     }
     {

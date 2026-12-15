@@ -14,6 +14,8 @@
 #include "strix/ds41_kv16_mirror.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/ds41_prefill_precision.hpp"
@@ -586,6 +588,7 @@ struct PrefillGroupPlan {
 
 struct DevicePrefill::Impl : LayerTemps {
     PrefillOptions options;
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -1141,9 +1144,12 @@ struct DevicePrefill::Impl : LayerTemps {
             return dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         };
         ds41::PrefillMoeWeights w;
-        w.gate = weight("gate");
-        w.up = weight("up");
-        w.down = weight("down");
+        w.external_slots = routed_rot_lut.replaces(layer);
+        if (!w.external_slots) {
+            w.gate = weight("gate");
+            w.up = weight("up");
+            w.down = weight("down");
+        }
         w.hidden = c.hidden_size;
         w.inter = expert_tp ? ds41::expert_tp::half : c.moe_intermediate_size;
         w.down_width = expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
@@ -1411,6 +1417,10 @@ namespace {
 
 // Sizing, the memory guard and binding must all use the same interpretation
 // of the batch forward's expert slices. Standalone prefill owns its layout.
+bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
+    return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
+}
+
 bool prefill_expert_tp(const PrefillOptions& options) {
     const auto* forced = options.world == 2U ? ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP") : nullptr;
     return ds41::expert_tp::prefill_partition(options.expert_tp, forced ? forced : "", ds41::expert_tp::packed_from_env(),
@@ -1458,6 +1468,22 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
     m.model = validate_target(read_file(gguf));
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
+    if (options.hybrid_banks) {
+        if (options.stream_experts || options.expert_tp != requested.expert_tp ||
+            ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
+            throw std::invalid_argument("ds41 prefill: routed rot-lut requires the resident batch partition without W4A4");
+        m.routed_rot_lut = options.hybrid_banks->share_banks();
+    }
+    for (unsigned l = 0; l < options.layers; ++l)
+        if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))
+            throw std::invalid_argument("ds41 prefill: routed bank mask differs from the loaded partition");
+    for (auto& step : m.plan.steps) {
+        if (step.op == Op::routed_experts && step.layer >= 0) {
+            const auto l = static_cast<unsigned>(step.layer);
+            if (m.routed_rot_lut.replaces(l))
+                step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
+        }
+    }
     m.file = std::make_unique<Mapped>(gguf);
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     {
@@ -1483,7 +1509,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)
         for (const auto& w : s.weights)
-            if (w.find("engram_embd") == std::string::npos) names.insert(w);
+            if (w.find("engram_embd") == std::string::npos && !skip_prefill_weight(options, w)) names.insert(w);
     m.gguf = gguf;
     // STRIX_DS41_PREFILL_MEM_GUARD_GIB=G (default off): before loading anything, the bytes this prefill would load (the
     // weights not found in shared_weights, the streamed-expert slots) must fit in MemAvailable minus G GiB, else throw
@@ -1823,7 +1849,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
-    {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
+    if (!m.routed_rot_lut.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
         const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
             return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         });
@@ -1891,7 +1917,7 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
     std::set<std::string> names;
     for (const auto& st : plan.steps)
         for (const auto& w : st.weights)
-            if (w.find("engram_embd") == std::string::npos) names.insert(w);
+            if (w.find("engram_embd") == std::string::npos && !skip_prefill_weight(o, w)) names.insert(w);
     const auto experts = tp ? c.n_routed_experts
         : strix::plan::uniform_rank_cut(c.n_routed_experts, std::max(1U, o.world));
     const auto head = o.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, o.rank).count : c.vocab_size;
@@ -3010,6 +3036,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // both ranks take the same path (staged_gather and the buffer size are the same on both): the same messages
     const auto begin_moe_input = [&](const Rows& R, std::uint32_t own0, std::uint32_t own_rows, std::uint32_t layer) {
         const std::uint32_t n = std::max(own_rows, Tp - local_of(peer, R.o0));
+        if (m.routed_rot_lut.replaces(layer)) return;  // send FP32 after the shared expert releases the sum arena
         const PackFields pf = moe_input_pack(R, own0);
         const std::size_t bytes = std::size_t{n} * pf.stride * 4U;
         auto* send = m.staged_gather && m.pack && n > 0U ? static_cast<std::uint32_t*>(prefill_wire.send_staging(bytes)) : nullptr;
@@ -4612,6 +4639,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto view = [&](const ds41::PrefillMoeInputs& a, std::uint32_t r0, std::uint32_t cap = 0U) {
                     ds41::PrefillMoeInputs v = a;
                     v.rows = std::min(cap != 0U ? cap : TMC, a.rows - r0);
+                    if (a.source_rows) v.source_rows = a.source_rows + std::size_t{r0} * H;
                     v.ids = a.ids + std::size_t{r0} * K;
                     v.weights = a.weights + std::size_t{r0} * K;
                     v.codes = a.codes + std::size_t{r0} * H;
@@ -4635,7 +4663,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // route kRouteGateUp (a ":down" A8 fallback): W4A4 gate / up writes h to the raw slots, then the incumbent
                 // A8 down of the same experts turns them into the down slot rows the combine reads
                 const bool w4a4_full = use_w4a4 && w4a4_layer[layer] == ds41::w4a4_cache::kRouteFull;
-                const ds41::PrefillMoe::SlotPass w4a4_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                const bool external = w.external_slots || use_w4a4;
+                const ds41::PrefillMoe::SlotPass slot_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                    if (w.external_slots) {
+                        // Same FP32 input and integer walk as decode. Only the scratch window is bounded.
+                        const auto capacity = m.routed_rot_lut.capacity();
+                        for (unsigned r = 0; r < piece.rows; r += capacity) {
+                            const auto slot = std::size_t{r} * K;
+                            m.routed_rot_lut.enqueue(layer, piece.source_rows + std::size_t{r} * H, piece.ids + slot,
+                                                     moe.raw_slots() + slot * H, std::min(capacity, piece.rows - r), w.limit, st);
+                        }
+                        return;
+                    }
                     // The current residual stays live. The next one is dead
                     // from the attention expansion through this layer's last
                     // slot pass. FFN hc_post then overwrites it on this stream.
@@ -4645,14 +4684,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!w4a4_full) moe.down_from_slots(piece, st);
                 };
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
-                    if (use_w4a4) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
+                    if (external) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
                         const auto piece = view(a, k * TMC);
-                        w4a4_pass(piece, st);
+                        slot_pass(piece, st);
                         moe.half_from_slots(piece, moe_half, out + std::size_t{k} * TMC * H, st);
                     } else if (TMC == MC) moe.enqueue_half(a, k, moe_half, out, st);  // expert TP: every slot in half 0
                     else moe.enqueue_half(view(a, k * TMC), 0U, moe_half, out + std::size_t{k} * TMC * H, st);
                 };
                 ds41::PrefillMoeInputs in;
+                in.source_rows = m.x.p + std::size_t{o0} * H;
                 in.rows = no;
                 in.ids = m.ids.p + std::size_t{o0} * K;
                 in.weights = m.route_w.p + std::size_t{o0} * K;
@@ -4693,7 +4733,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // the MoE input of the peer's output rows; this rank's half of the peer's rows first, sent while this
                     // rank's own rows run; the peer's half of this rank's rows comes back; y = (shared + low) + high
                     const std::uint32_t p0 = local_of(peer, R0.o0), np = Tp - p0;
-                    if (moe_input_rows > 0U) {  // staged at the router: already on the wire
+                    if (w.external_slots) {
+                        // A8 would lose bits before rot-lut quantization. half_recv is dead until the peer
+                        // pass records half_ready, including the staged half-sum route.
+                        start_gather();
+                        exchange_rows(in.source_rows, no, m.half_recv.p, np, std::size_t{H} * sizeof(float), layer);
+                        exchange_rows(in.ids, no, m.peer_ids.p + std::size_t{p0} * K, np, K * 4U, layer);
+                        exchange_rows(in.weights, no, m.peer_route_w.p + std::size_t{p0} * K, np, K * 4U, layer);
+                        join_gather();
+                    } else if (moe_input_rows > 0U) {  // staged at the router: already on the wire
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         hipLaunchKernelGGL(unpack_rows_kernel, dim3(moe_input_rows), dim3(256), 0, st, moe_input_pack(R0, o0), recv);
                         check(hipGetLastError(), "unpack rows");
@@ -4709,6 +4757,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         join_gather();
                     }
                     ds41::PrefillMoeInputs pin;
+                    if (w.external_slots) pin.source_rows = m.half_recv.p;
                     pin.rows = np;
                     pin.ids = m.peer_ids.p + std::size_t{p0} * K;
                     pin.weights = m.peer_route_w.p + std::size_t{p0} * K;
@@ -4718,8 +4767,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const std::uint32_t nmax = std::max(np, no);
                     // joint expert pass: the run rule (joint_sel: T <= joint_max_rows, or the group pass) or, with the joint-layer lever, the LAYER's rows
                     // (np + no, the same on both ranks): the cone layers' second pass reads every expert again for few rows
-                    const bool joint = m.moe_joint || joint_sel ||
-                                       (prefill_joint_layer() && ds41::moe_joint_layer(np, no, prefill_joint_layer_rows()));
+                    const bool joint = !w.external_slots && (m.moe_joint || joint_sel ||
+                                       (prefill_joint_layer() && ds41::moe_joint_layer(np, no, prefill_joint_layer_rows())));
                     const std::size_t half_bytes = std::size_t{nmax} * H * 4U;
                     const dist::Tag half_tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U};
                     // A task parks only at a boundary its grant runs out at, and the scheduler may then run other exchanges
@@ -4737,7 +4786,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!staged) peer_half = m.half_other.p;
                     if (joint) {  // one expert pass over [peer rows; own rows], the peer rows' half sums first
                         cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
-                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0], use_w4a4 ? &w4a4_pass : nullptr);
+                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0], use_w4a4 ? &slot_pass : nullptr);
                         if (staged) prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
                     } else {  // task units: one per chunk pass (chunks(np) + chunks(no): the same count on both ranks)
                         for (std::uint32_t ch = 0; ch < pieces(np); ++ch) {
@@ -4788,9 +4837,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
-                        if (use_w4a4) {
+                        if (external) {
                             const auto piece = view(in, ch * TMC);
-                            w4a4_pass(piece, st);
+                            slot_pass(piece, st);
                             moe.enqueue_combine_slots(piece, y + std::size_t{ch} * TMC * H, st);
                         } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
@@ -4800,9 +4849,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 }
                 const std::uint32_t chunks = moe.chunks(no);
                 for (std::uint32_t ch = 0; ch < chunks; ++ch) {
-                    if (use_w4a4) {  // chunk ch of MC rows (enqueue_half's chunk), the half sum of the W4A4 slots
+                    if (external) {  // chunk ch of MC rows (enqueue_half's chunk), the half sum of the W4A4 slots
                         const auto piece = view(in, ch * MC, MC);
-                        w4a4_pass(piece, st);
+                        slot_pass(piece, st);
                         moe.half_from_slots(piece, moe_half, own + std::size_t{ch} * MC * H, st);
                     } else moe.enqueue_half(in, ch, moe_half, own, st);
                     check(hipEventRecord(m.half_ready[ch % 2U], st), "half ready");
@@ -4817,6 +4866,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             break;
         }
         case Op::head: {
+            // Borrow the rank's HybridDevice window, using prefill's private one-row pack scratch.
+            const auto hybrid_head = [&](const float* input, unsigned rows, float* output) {
+                const auto* matrix = m.options.hybrid_head;
+                if (!matrix) return false;
+                if (matrix->columns != H || matrix->rows != m.head_slice.count)
+                    throw std::logic_error("ds41 prefill: hybrid head partition mismatch");
+                check(hip_rot_lut::project_integer_group(input, rows, H, reinterpret_cast<std::uint32_t*>(m.hcodes.p),
+                    m.hdeltas.p, 1U, 1U, [&](std::size_t) { return hip_rot_lut::IntegerTarget{matrix, output}; }, st),
+                    "hybrid prefill head");
+                return true;
+            };
             if (grp != nullptr) {
                 // group pass: each member's last row (on the rank owning it) collapsed and normed as in its solo run; the
                 // world-2 exchange of the rows is ONE message for every member; the head product and the argmax run once
@@ -4840,7 +4900,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 }
                 ds41::enqueue_quantize_a8(m.gh.p, H, N, m.gcodes.p, m.gdeltas.p, m.gsums.p, st);
                 const std::uint32_t HC = m.head_slice.count;
-                for (std::uint32_t r0 = 0; r0 < N; r0 += 8U) {
+                const bool projected = hybrid_head(m.gh.p, N, m.gl_own.p);
+                for (std::uint32_t r0 = 0; !projected && r0 < N; r0 += 8U) {
                     const std::uint32_t nr = std::min(8U, N - r0);
                     ds41::Q8A8View hv;
                     hv.weight = m.dev("output.weight");
@@ -4868,9 +4929,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 ds41::enqueue_rms_norm(m.quality_h.p,m.devf("output_norm.weight"),nr,H,H,1e-20F,m.quality_h.p,st);
                 ds41::enqueue_quantize_a8(m.quality_h.p,H,nr,m.quality_codes.p,m.quality_deltas.p,m.quality_sums.p,st);
                 ds41::Q8A8DensePrefillView q;
-                q.weight=m.dev("output.weight");q.width=H;q.count=m.head_slice.count;q.codes=m.quality_codes.p;q.deltas=m.quality_deltas.p;
+                q.weight=m.options.hybrid_head ? nullptr : m.dev("output.weight");q.width=H;q.count=m.head_slice.count;q.codes=m.quality_codes.p;q.deltas=m.quality_deltas.p;
                 q.rows=nr;q.x_stride=H;q.out_stride=q.count;q.out=m.quality_logits.p;
-                ds41::enqueue_q8_0_a8_dense_prefill(q,st);
+                if (!hybrid_head(m.quality_h.p, nr, q.out)) ds41::enqueue_q8_0_a8_dense_prefill(q,st);
                 auto own=download(q.out,std::size_t(nr)*q.count,st);
                 result.teacher_logits.assign(std::size_t(nr)*c.vocab_size,0);
                 std::vector<float> other;
@@ -4896,7 +4957,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 3U, T - 1U});
             ds41::enqueue_quantize_a8(m.h.p, H, 1, m.hcodes.p, m.hdeltas.p, m.hsums.p, st);
             ds41::Q8A8View v;
-            v.weight = m.dev("output.weight");
+            v.weight = m.options.hybrid_head ? nullptr : m.dev("output.weight");
             v.width = H;
             v.count = m.head_slice.count;
             v.per_group = m.head_slice.count;
@@ -4907,7 +4968,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             v.out_stride = m.head_slice.count;
             check(hipMemsetAsync(m.logits.p, 0, std::size_t{c.vocab_size} * 4U, st), "logits");
             v.out = m.logits.p + m.head_slice.first;
-            ds41::enqueue_q8_0_a8(v, st);
+            if (!hybrid_head(m.h.p, 1U, v.out)) ds41::enqueue_q8_0_a8(v, st);
             if (m.distributed() && m.options.gather_logits) {
                 const auto other = ds41::vocab_slice(c.vocab_size, 2U, 1U - m.options.rank);
                 prefill_wire.exchange(st, m.logits.p + m.head_slice.first, m.logits.p + other.first, std::size_t{other.count} * 4U,
