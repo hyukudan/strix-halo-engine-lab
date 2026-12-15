@@ -463,7 +463,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ATTN_WINDOW_FOLD` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_BASELINE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_BATCH_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_BATCH_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
@@ -649,6 +649,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_RN_SHAPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_RN_WIDE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROT_LUT_DENSE6` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_ROT_LUT_REUSE_ROUTES` | flag | off | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_ROUTER_BF16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROUTER_FAST` | text | site | unclassified | **UNDOCUMENTED** |

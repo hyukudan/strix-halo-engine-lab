@@ -202,6 +202,7 @@ struct BatchForward::Impl {
     std::uint64_t hybrid_head_rows_bytes = 0;
     Dev<float> hybrid_scratch;
     std::string hybrid_linear_identity;
+    unsigned hybrid_dense6_max_rows = 0U;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;

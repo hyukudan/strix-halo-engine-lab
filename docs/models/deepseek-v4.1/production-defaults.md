@@ -42,18 +42,27 @@ The loader checks the following groups independently per active GGUF layer.
 
 | Role | Required matrices | Input and output |
 | --- | --- | --- |
-| dense | `attn_q_a`, `attn_kv` | Full hidden input to query rank and one KV head |
-| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Full gate and up, model-clamped FP32 SwiGLU, full down |
+| dense | `attn_q_a`, `attn_kv` | Full hidden input (one shared A8 pack) to query rank and one KV head |
+| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Shared A8 pack for gate and up, fused model-clamped FP32 SwiGLU into A8 for down (or row-split halves under `STRIX_DS41_BATCH_SHARED=split` with fused half-activation A8 pack) |
 
 Missing, non-six-bit or shape-incompatible members keep the whole group
-on its incumbent path. Split shared experts stay incumbent. A trellis
+on its incumbent path. Under `STRIX_DS41_BATCH_SHARED=split`, each rank
+uploads only its row half of `ffn_gate_shexp`, `ffn_up_shexp` (`I/2` rows)
+and `ffn_down_shexp` (`H/2` rows), reducing resident shared-expert bytes
+and read bandwidth by half with the same arithmetic as the replicated
+shared expert. Integer launches use the wave-parallel lane schedule
+(`rows_valu`) up to 8 rows and `tile_iu8` above.
+`STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` (default `0`, unlimited) optionally
+caps the step row count `R` routed to rot-lut6 (e.g. `=4` uses rot-lut6
+for `R <= 4` and the resident incumbent weights for `R > 4`). A trellis
 configuration disables both groups. The grouped or partitioned projections
 `q_b`, `o_a` and `o_b`, compressor, indexer and drafter are unchanged.
 Device prefill keeps its own weights. The overlay increases residency by
-the selected matrices, input packs and three intermediate FP32 buffers
-for shared experts. The server records the effective sites and pack digest
-in rank agreement and cache identity. This changes logits and needs a
-quality gate and measured gain before promotion.
+the selected matrices (half rows for split shared experts), input packs
+and two intermediate FP32 buffers (`2 * W * I` floats) for shared experts.
+The server records the effective sites, split mode, row cap and pack
+digest in rank agreement and cache identity. This changes logits and needs
+a quality gate and measured gain before promotion.
 
 ## Code defaults (unset = on)
 
