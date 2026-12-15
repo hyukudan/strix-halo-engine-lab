@@ -36,6 +36,8 @@ struct Args {
     std::optional<strix::pair::StartupMode> pair_mode;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
+    std::uint32_t world = 2;  // 1: --transport single
+    [[nodiscard]] bool single() const noexcept { return world == 1U; }
 };
 struct NativeOptions { std::uint32_t context, slots, world = 2; bool tp_attention = true; };
 NativeOptions forward_options(const Args& a, void*, std::uint32_t) { return {a.context, a.slots}; }
@@ -125,12 +127,34 @@ int main() try {
     require(!strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "rows route header-only footprint");
     fake_memory("128");
     Peer peer;
-    resolve_live_deployment(a, 0, peer);
+    resolve_live_deployment(a, 0, &peer);
     require(a.deployment_plan && !a.deployment_plan->refused && a.deployment_plan->devices.size() == 2, "live measured agreement");
     peer.mismatch = true;
     bool refused = false;
-    try { resolve_live_deployment(a, 0, peer); } catch (const std::exception&) { refused = true; }
+    try { resolve_live_deployment(a, 0, &peer); } catch (const std::exception&) { refused = true; }
     require(refused, "peer hash mismatch refused");
+    {
+        // world 1 (--transport single): one node, topology "single", no peer exchange; the prefill workspace is the
+        // unsplit piece budget (every row's residual streams on this rank: 352 KiB per row)
+        Args one;
+        one.transport = "single";
+        one.world = 1;
+        one.context = 131072;
+        prepare_deployment(one);
+        require(one.deploy_spec->nodes == 1, "single: one node");
+        const auto p1 = strix::deploy::resolve(*one.deploy_spec, {d}, Ds41FootprintProvider(one));
+        require(!p1.refused && p1.ranks.size() == 1 && p1.chosen.topology == "single", "single: one-node admission");
+        require(p1.ranks[0].footprint.workspace == (1ULL << 30) + strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U, false),
+                "single: unsplit prefill workspace");
+        require(strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U, false) >
+                    strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U),
+                "single: the unsplit rows cost more than the pair's split rows");
+        resolve_live_deployment(one, 0, nullptr);
+        require(one.deployment_plan && !one.deployment_plan->refused && one.deployment_plan->devices.size() == 1,
+                "single: live resolution without a peer");
+        require(Ds41FootprintProvider(one).topologies() == std::vector<std::string>{"single"}, "single: provider topology");
+        require(Ds41FootprintProvider(a).topologies() == std::vector<std::string>{"tp2"}, "pair: provider topology unchanged");
+    }
     fake_memory("");
     // The pair-mode class of the binding: replica charges both EP2 ranks co-resident on each node (the in-process
     // pair), split charges one rank per node, and a refused deployment plan refuses every mode.

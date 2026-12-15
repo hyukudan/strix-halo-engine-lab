@@ -123,8 +123,16 @@ std::pair<std::uint64_t, std::uint64_t> BatchForward::device_memory() const {
 
 void BatchForward::exchange_host(std::span<const std::byte> out, std::span<std::byte> in) {
     auto& m = *impl_;
-    if (!m.distributed()) throw std::logic_error("deepseek41 batch forward: exchange_host needs world 2");
     if (out.size() != in.size() || out.size() > control_bytes) throw std::invalid_argument("deepseek41 batch forward: control messages are equal and <= 64 KiB");
+    if (!m.distributed()) {
+        // world 1 (the serve's --transport single): this rank is the whole group, so the peer's message is its own.
+        // Every serve agreement (votes, minimums, digests) then agrees with itself; nothing leaves the process. The
+        // stream is drained first as on the pair path (the caller's buffers may be read by queued work).
+        if (m.options.world != 1U) throw std::logic_error("deepseek41 batch forward: exchange_host needs world 1 or 2");
+        check(hipStreamSynchronize(m.stream), "control");
+        if (!out.empty() && out.data() != in.data()) std::memmove(in.data(), out.data(), out.size());
+        return;
+    }
     const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0xC0U, 0U};
     // Host-routed sizes (every control message on the default route table): the communicator's host path moves the
     // same message (trailer, sequence, CRC) with no device copy; the peer may use either path. The caller's buffers may

@@ -357,6 +357,18 @@ See the [transport routing guide](../../coord/transport-routing.md).
   The same comparison found 2b at latency_qos_us 0 slower across these cells.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
 
+### One node: `--transport single` (world 1, unqualified)
+
+`strix-deepseek41-serve MODEL.gguf --transport single` serves the whole model in one process (rank 0, world 1, no
+communicator; manifest transport kind `single`, `world = 1`). Every expert and both vocabulary halves are resident on
+the node, agreement exchanges agree with this rank's own message, and the device prefill runs without the row split
+(its admission budgets 352 KiB per prefill row instead of the pair's 272 KiB). Pair-only routes are refused by name:
+the cohort route (use `--serve-route native`), `--pair-mode`, `--hetero-listen` and tensor-parallel attention. DSpark
+drafts on the only rank. A deployment manifest resolves topology `single` from this node's measured facts
+(`nodes = 1`). The pair's defaults and arithmetic are unchanged; the one-node route has no device receipt yet, so it
+carries no performance or exactness claim. `strix-ds41-prepare-load MODEL OUT single ep` prepares its expert-parallel
+artifacts.
+
 ## Production identity (environment of both ranks)
 
 ```

@@ -342,7 +342,7 @@ std::string plans_since_ready(){return "host-native-double";}
 struct Server {void stop(){witness::record("server stop");if(!witness::scenario.empty()){auto q=witness::queue->snapshot();witness::record("queue "+std::to_string(q.queued)+" "+std::to_string(q.running)+" "+std::to_string(q.completed)+" "+std::to_string(q.failed)+" "+std::to_string(q.cancelled)+" "+std::to_string(q.prompt_tokens)+" "+std::to_string(q.generated_tokens));}}};
 using Prepare=std::function<void(serve::GenerationQueue&,serve::ApiService&,serve::ApiConfig&,ImportBox&,SessionBox&)>;
 void actual_lead(Args a,const Prepare& prepare) {
-    BatchForward fwd({},{});strix::dist::Communicator comm;Watchdog dog;
+    BatchForward fwd({},{});strix::dist::Communicator pair_comm;strix::dist::Communicator* comm=&pair_comm;Watchdog dog;
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     strix::ds41::dspark::DeviceDrafter drafter({});
     if(witness::scenario=="spec" || witness::scenario=="hetero-spec")spec=std::make_unique<strix::deepseek41::BatchSpeculator>(fwd,drafter,a.slots,strix::deepseek41::BatchSpecOptions{});

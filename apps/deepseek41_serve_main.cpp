@@ -16,6 +16,7 @@
 // of running it alone.
 //
 //   strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto|usb4gpu|tcp-listen:P|tcp-connect:H:P|emulate
+//   strix-deepseek41-serve MODEL.gguf --transport single   (world 1: one node holds every expert, no peer)
 //       [--group-manifest FILE] [--layers 40] [--context 4096] [--slots 8] [--prompt-rows 8] [--tp-attention]
 //       [--pool-positions N] (a shared KV pool of N positions over all slots: a request holds prompt + max_tokens of it)
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
@@ -246,6 +247,10 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool http_bind_set = false, http_port_set = false;  // the user chose the listener address (else strix-serve's own applies)
     std::uint64_t epoch = 0;
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
+    // 2: the pair (rank 0 leads, rank 1 follows); 1: --transport single, one process holds every expert and serves alone
+    // (BatchForward / DevicePrefill world 1: no peer, no communicator; every peer agreement is with this rank itself)
+    std::uint32_t world = 2;
+    [[nodiscard]] bool single() const noexcept { return world == 1U; }
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
     bool pool_explicit = false;
     std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
@@ -363,10 +368,12 @@ void apply_manifest(Args& a) {
     if (a.group_id.empty()) throw std::invalid_argument("group manifest: group_id is required");
     a.epoch = num(m.find("epoch"), 0U);
     a.rank = static_cast<std::uint32_t>(num(m.find("rank"), a.rank));
-    if (num(m.find("world"), 2U) != 2U) throw std::invalid_argument("group manifest: this engine group has world 2");
+    const auto world = num(m.find("world"), 2U);
+    if (world != 1U && world != 2U) throw std::invalid_argument("group manifest: this engine group has world 1 or 2");
     if (const auto* t = m.find("transport"); t && t->is_object()) {
         const auto kind = str(t->find("kind"));
-        if (kind == "usb4_host_auto") a.transport = "usb4auto";
+        if (kind == "single") a.transport = "single";
+        else if (kind == "usb4_host_auto") a.transport = "usb4auto";
         else if (kind == "usb4_gpu_auto") a.transport = "usb4gpu";  // GPU-direct streams where the layout has them
         else if (!kind.empty()) throw std::invalid_argument("group manifest: unsupported transport kind " + kind);
         a.connect_timeout = static_cast<unsigned>(num(t->find("connect_timeout_s"), a.connect_timeout));
@@ -385,6 +392,8 @@ void apply_manifest(Args& a) {
     }
     if (const auto* model = m.find("model"); model && model->is_object())
         if (const auto id = str(model->find("id")); !id.empty()) a.model_id = id;
+    if ((world == 1U) != (a.transport == "single"))
+        throw std::invalid_argument("group manifest: world 1 is the transport kind \"single\" (and only it)");
 }
 
 std::uint32_t resolved_pool(const Args& a) {
@@ -407,9 +416,9 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
     o.slots = a.slots;
     o.pool_positions = resolved_pool(a);
     o.rank = rank;
-    o.world = 2U;
-    o.communicator = comm;
-    o.tp_attention = a.tp;
+    o.world = a.world;
+    o.communicator = a.single() ? nullptr : comm;
+    o.tp_attention = a.tp && !a.single();
     o.engram_direct_io = a.engram_direct;
     o.sampling = a.hetero_listen.empty();
     o.capture_main_hidden = !a.dspark.empty() && (rank == 0U || a.dspark_ranks == 2U);  // the drafters' input rows
@@ -496,7 +505,7 @@ strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::u
     if (dspark_context_slots(a, rank) != 0U)
         pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a, rank));
     if (a.device_prefill && !a.prefill_rows_auto)
-        pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context));
+        pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context, !a.single()));
     return pending;
 }
 // The same drop once the host copy of the drafter's weights is freed (just before READY): what the drafter keeps.
@@ -781,12 +790,12 @@ serve::PrefillGroupAgreement pair_group_agreement(BatchForward& fwd, const serve
 constexpr std::uint32_t kMinRows = 9U;
 
 // The serve's device prefill options (both ranks; the weights read in place from the batch forward).
-strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) {
+strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForward& fwd, strix::dist::Communicator* comm, std::uint32_t rank) {
     // The promotion scope of this server (route "serve", two ranks): read once per process, only when the run spells the
     // promotion key (a sealed promotion row or STRIX_PROMOTION_KEY=1).
     static const auto promotion = [&] {
         const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(strix::profile::promotion_key_request());
-        return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "serve", 2U);
+        return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "serve", a.world);
     }();
     strix::deepseek41::PrefillOptions o;
     o.promotion = promotion;
@@ -795,8 +804,9 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     o.max_positions = a.context;
     o.max_rows = std::min(a.prefill_rows, a.context);
     o.rank = rank;
-    o.world = 2U;
-    o.communicator = &comm;
+    o.world = a.world;
+    o.communicator = a.single() ? nullptr : comm;
+    if (a.single()) o.row_split = false;  // world 1: every row on this rank (the row split is a two-rank form)
     o.engram_direct_io = a.engram_direct;
     fwd.share_prefill_weights(o);
     if (!a.dspark.empty()) o.draft_rows = a.dspark_seed_rows;  // the drafter's seed (both ranks hold it)
@@ -903,7 +913,7 @@ std::vector<std::uint32_t> engram_prompt(std::span<const std::uint32_t> prompt,
 
 class SlotPrefill {
 public:
-    SlotPrefill(const Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) : a_(a), fwd_(fwd) {
+    SlotPrefill(const Args& a, BatchForward& fwd, strix::dist::Communicator* comm, std::uint32_t rank) : a_(a), fwd_(fwd) {
         const auto o = slot_prefill_options(a, fwd, comm, rank);
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
         if (a.prefix_cache_mb != 0U) {
@@ -927,7 +937,7 @@ public:
                 a.assets.require_match(strix::session::CacheIdentity::from_loaded(a.model, strix::LoaderCapture::snapshot(),
                     [&] { return serve_producer(a, fwd.expert_tp(), draft_identity(a)); }));
                 const auto ns = strix::deepseek41::prefix_namespace(a.assets.producer + ";head=" + fwd.hybrid_head_identity() +
-                    ";attention_tp=" + std::to_string(a.tp) + ";layers=" + std::to_string(a.layers) + ";world=2;");
+                    ";attention_tp=" + std::to_string(a.tp) + ";layers=" + std::to_string(a.layers) + ";world=" + std::to_string(a.world) + ";");
                 const std::filesystem::path base = std::filesystem::path(a.prefix_dir) / ns.tag;
                 co.dir = base / ("rank" + std::to_string(rank));
                 co.disk_budget_bytes = a.prefix_disk_mb << 20U;
@@ -1640,7 +1650,7 @@ void transfer_state(BatchForward& fwd, std::span<const std::uint8_t> out, std::v
 // The serve control round identifies the same import on both ranks. The state file independently verifies its own
 // checksum and digest. An unsuccessful vote frees the provisional slot before the next request can use it.
 template <class Prepare, class Relay, class Restore, class Discard>
-std::string staged_pair_import(strix::dist::Communicator& comm, Watchdog& dog, const Control& c, std::uint32_t rank,
+std::string staged_pair_import(strix::dist::Communicator* comm, Watchdog& dog, const Control& c, std::uint32_t rank,
                                Prepare&& prepare, Relay&& relay, Restore&& restore, Discard&& discard) {
     namespace state = strix::pair::state;
     state::ImportBinding binding{};
@@ -1651,7 +1661,9 @@ std::string staged_pair_import(strix::dist::Communicator& comm, Watchdog& dog, c
         state::stage_and_restore(binding, c.plen,
             [&](std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t seq) {
                 // This vote must be able to report a local restore failure without using the device stream.
-                comm.exchange_host(out, in, {static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x494DU, seq});
+                // world 1 (no communicator): this rank is the whole group, its vote is the group's.
+                if (comm == nullptr) std::memcpy(in.data(), out.data(), std::min(in.size(), out.size()));
+                else comm->exchange_host(out, in, {static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x494DU, seq});
                 dog.progress();
             }, prepare, relay, restore);
     } catch (const state::ImportRejected& e) {
@@ -1886,7 +1898,7 @@ std::unique_ptr<Sessions> make_sessions(const Args &a, std::uint32_t rank) {
     if (!a.session_ram_bytes)
         return {};
     return strix::deepseek41::admit_session_startup([&] {
-        std::map<std::string, std::string> cfg{{"world", "2"},
+        std::map<std::string, std::string> cfg{{"world", std::to_string(a.world)},
                                             {"rank", std::to_string(rank)},
                                             {"engine", "tp2-http-target"},
                                             {"layers", std::to_string(a.layers)},
@@ -2136,7 +2148,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                 fwd.import_state(c.pslot, st);
             };
             if ((c.pflags & kImportPairCommit) != 0U) {
-                const auto declined = staged_pair_import(comm, dog, c, 1U, [&] {
+                const auto declined = staged_pair_import(&comm, dog, c, 1U, [&] {
                     if (a.pool != 0U && (c.presume == 0U || !fwd.reserve(c.pslot, c.presume)))
                         throw std::runtime_error("the peer KV pool has no room for the state");
                     bytes.resize(c.prefix_bytes);
@@ -2656,7 +2668,7 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
     }
 }
 
-void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
+void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
           StepTokenDigest& step_tokens, StepProfile& step_profile, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     control_lock = strix::pair::Lockstep(0U);
     Args a = initial;
@@ -2729,7 +2741,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     if (prefill) prefill->reconcile(fwd, 0U);
     warm_up(a, fwd, prefill, stage, dog, 0U);
     serve::ApiConfig config;
-    config.pair_transport = &comm.transport();
+    config.pair_transport = comm ? &comm->transport() : nullptr;  // world 1: no pair evidence
     // --vision: image input on this front door (declared before `api`, which refers to it; destroyed after it)
     std::unique_ptr<VisionStack> vision_stack;
     if (!a.vision.empty()) {
@@ -2777,7 +2789,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             out.set("profile", serve::parse_json(profile));
     };
     ServeState state;
-    state.comm = comm.stats();  // the start-up exchanges, before any HTTP thread reads the copy
+    if (comm) state.comm = comm->stats();  // the start-up exchanges, before any HTTP thread reads the copy (world 1: none)
     if (a.pool != 0U) {
         state.pool_free = fwd.pool_free_positions();
         state.kv_bytes_free = fwd.pool_free_bytes();
@@ -2944,9 +2956,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         group.set("group_id", serve::Json(a.group_id));
         group.set("epoch", serve::Json(a.epoch));
         group.set("rank", serve::Json(0));
-        group.set("world", serve::Json(2));
+        group.set("world", serve::Json(static_cast<std::uint64_t>(a.world)));
         group.set("state", serve::Json(state.failed.load() ? "poisoned" : state.draining.load() ? "draining" : "ok"));
-        group.set("transport", serve::Json(comm.transport_name()));
+        group.set("transport", serve::Json(comm ? comm->transport_name() : std::string("single")));
         group.set("exchanges", serve::Json(cs.exchanges));
         group.set("bytes_sent", serve::Json(cs.bytes_sent));
         group.set("exchange_seconds", serve::Json(cs.seconds));
@@ -3242,7 +3254,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const auto peer_ack = exchange(fwd, ack);
         dog.progress();
         last_round = Clock::now();
-        if (!error.empty() || peer_ack.pkey != 1)
+        // world 1: the ack is this rank's own (no peer to refuse)
+        if (!error.empty() || (!a.single() && peer_ack.pkey != 1))
             throw std::runtime_error(error.empty() ? "session operation refused on peer" : error);
         return restored;
     };
@@ -3436,7 +3449,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         const auto acked = exchange(fwd, ack);  // rank 1 answers with the digest it imported
         dog.progress();
         last_round = Clock::now();
-        if (acked.pkey != j.digest) throw std::runtime_error("imported state: rank 1 did not import the same state");
+        if (!a.single() && acked.pkey != j.digest) throw std::runtime_error("imported state: rank 1 did not import the same state");
         res.slot = slot;
         res.replicate_seconds = std::chrono::duration<double>(t1 - t0).count();
         res.device_seconds = std::chrono::duration<double>(last_round - t1).count();
@@ -3775,7 +3788,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     const auto trace_t0 = Clock::now();
     const auto trace_ms = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - trace_t0).count(); };
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
-    const bool comm_direct = comm.device_exchange() != nullptr;
+    const bool comm_direct = comm != nullptr && comm->device_exchange() != nullptr;
     strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // armed: drafts per request of a step
     // the next step's rows of `seqs` (DSpark windows or plain rows)
     const auto plan_seqs = [&](std::vector<BatchSequence*>& seqs) {
@@ -3971,7 +3984,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             state.decode_rows += decode;
             state.prompt_rows += plan.rows.size() - decode;
             state.step_seconds += dt;
-            if (armed || wanted) state.comm = comm.stats();  // unarmed: one branch; the copy only when a read asked for it
+            if (comm && (armed || wanted)) state.comm = comm->stats();  // unarmed: one branch; the copy only when a read asked for it
             if (wanted) state.pool_free = pool_free;
             if (armed && spec) {
                 state.spec = spec->stats();
@@ -4070,7 +4083,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         try { throw; }
         catch (const std::exception& e) { failure = e.what(); }
         catch (...) { failure = "engine failure"; }
-        comm.transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
+        if (comm) comm->transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
         state.failed.store(true);
         api.set_state("failed");
         while (!running.empty()) finish(running.size() - 1U, "length", "engine failure: " + failure);
@@ -4596,7 +4609,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         }
     }
     if (!failure.empty()) {
-        comm.transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
+        if (comm) comm->transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
         state.failed.store(true);
         api.set_state("failed");
         while (!running.empty()) finish(running.size() - 1U, "length", "engine failure: " + failure);
@@ -4623,7 +4636,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
 // READY with the numbers (an explicit --prefill-rows N skips the check). Emulation (both ranks in one process, one device) keeps 2048. OFF: an
 // explicit --prefill-rows N. Pair, context 49152, fresh prompts: 16384 vs 2048 rows, 8,399 tokens 14.57 -> 10.34 s,
 // 32,499 tokens 60.8 -> 39.1 s, the same logits and tokens.
-serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) {
+serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, strix::dist::Communicator* comm, std::uint32_t rank) {
     namespace sc = strix::deepseek41::sched;
     std::uint32_t rows = std::max<std::uint32_t>(32U, std::min(sc::kAutoPrefillFallback, a.context / 8U * 8U));
     sc::AutoPrefillRoom room;
@@ -4633,6 +4646,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
         room.mem_available = mem_available_mb() << 20U;
         auto o = slot_prefill_options(a, fwd, comm, rank);
         o.max_rows = std::min(sc::kAutoPrefillRows[0], a.context);
+        room.row_split = o.world == 2U && o.row_split;  // world 1 holds every row's residual streams
         // + the group pass's member states (0 unless STRIX_SERVE_PREFILL_GROUP groups): allocated at construction like
         // the own weights, outside prefill_piece_bytes (one-sequence buffers only)
         room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o) + strix::deepseek41::DevicePrefill::group_state_bytes(o);
@@ -4650,7 +4664,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
             room.whole_row_savings = strix::deepseek41::DevicePrefill::whole_prompt_row_savings(o);
             if (room.whole_row_savings)
                 std::fprintf(stderr, "rank %u: W4A4 whole-prompt rows=%u base_scratch=%llu split_row_savings=%llu\n",
-                             rank, o.max_rows, static_cast<unsigned long long>(sc::prefill_piece_bytes(o.max_rows, a.context)),
+                             rank, o.max_rows, static_cast<unsigned long long>(sc::prefill_piece_bytes(o.max_rows, a.context, room.row_split)),
                              static_cast<unsigned long long>(room.whole_row_savings));
         }
         rows = sc::auto_prefill_rows(a.context, room, requested);
@@ -5282,7 +5296,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     // of leaving it in an exchange. Order: deployment plan (final context and slots), the common hello (it carries
     // the requested --pair-mode, so ranks that disagree fail there), then the pair-mode decision on those values.
     try {
-        if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
+        if (a.deploy_spec) resolve_live_deployment(a, rank, transport.get());
         a.pool = resolved_pool(a);
         a.draft_sha256 = draft_identity(a);
         a.assets = {strix::sha256_file_content(a.model),
@@ -5291,8 +5305,10 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         constexpr std::array<std::string_view, 10> fields{
             "group or deployment", "epoch", "layers or KV pool", "execution or prefix flags", "prefix RAM budget",
             "prefix disk budget", "prefix block or reach", "step or prefill rows", "DSpark seed or inflight limit", "heterogeneous cut or groups"};
-        const auto peer = strix::pair::exchange_hello(hello(a, rank, caps, direct != nullptr),
-            [&](auto out, auto in) { transport->exchange(out, in); }, fields);
+        // world 1 has no peer: its own offers are the group's (no hello on the wire)
+        const auto peer = a.single() ? hello(a, rank, caps, false)
+                                     : strix::pair::exchange_hello(hello(a, rank, caps, direct != nullptr),
+                                           [&](auto out, auto in) { transport->exchange(out, in); }, fields);
         agree_session_limits(a, peer);
         if (a.pair_mode) {
             const auto exchange = [&](auto out, auto in) { transport->exchange(out, in); };
@@ -5307,7 +5323,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
                 throw std::invalid_argument("--pair-mode: the HIP DeepSeek serve executes split or replica");
         }
     } catch (const std::exception& e) {
-        transport->abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
+        if (transport) transport->abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
         throw;
     }
     if (replica_serves) {
@@ -5329,14 +5345,18 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         run_in_process_pair(local, scoped);
         return;
     }
-    // the device prefill exchanges a chunk's MoE half sums (<= 21 MB) in one message
-    strix::dist::Communicator comm(strix::dist::Group{rank, 2U, a.epoch, fnv(a.group_id)}, std::move(transport), std::move(direct),
-                                   a.device_prefill ? std::size_t{22} << 20U : std::size_t{4} << 20U);
-    std::fprintf(stderr, "rank %u: dist %s\n", rank, comm.transport_name().c_str());
+    // the device prefill exchanges a chunk's MoE half sums (<= 21 MB) in one message. world 1: no communicator (the
+    // forward and the prefill hold every expert; BatchForward::exchange_host answers this rank's own message).
+    std::unique_ptr<strix::dist::Communicator> comm_owner;
+    if (!a.single())
+        comm_owner = std::make_unique<strix::dist::Communicator>(strix::dist::Group{rank, 2U, a.epoch, fnv(a.group_id)}, std::move(transport),
+                                                                 std::move(direct), a.device_prefill ? std::size_t{22} << 20U : std::size_t{4} << 20U);
+    strix::dist::Communicator* const comm = comm_owner.get();
+    std::fprintf(stderr, "rank %u: dist %s\n", rank, comm ? comm->transport_name().c_str() : "single (world 1)");
     Watchdog dog(rank, a.peer_timeout);
     dog.pause(true);  // loading the weights is not a round
     if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
-    auto fwd_options = forward_options(a, &comm, rank);
+    auto fwd_options = forward_options(a, comm, rank);
     if (BatchForward::resolved_row_limit().wide()) fwd_options.resident_pending = pending_residency(a, rank);
     BatchForward fwd(a.model, fwd_options);
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
@@ -5347,7 +5367,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
                      static_cast<double>(fwd.trellis_bytes()) / 1048576.0, static_cast<double>(fwd.trellis_library_bytes()) / 1048576.0);
     // the device prefill is sized and created by lead() / follow() after the drafter (both ranks at the same point), so
     // --prefill-rows auto sees the memory the drafter keeps instead of reserving its load peak
-    const PrefillFactory make_prefill = [&dog, &fwd, &comm, rank](Args& admitted) {
+    const PrefillFactory make_prefill = [&dog, &fwd, comm, rank](Args& admitted) {
         std::unique_ptr<SlotPrefill> prefill;
         if (!admitted.device_prefill) return prefill;
         dog.pause(true);
@@ -5360,7 +5380,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         prefill = std::make_unique<SlotPrefill>(admitted, fwd, comm, rank);
         std::fprintf(stderr, "rank %u: device prefill of %u-row pieces (capacity %u rows): device free %.2f GiB lower (scratch estimate %.2f GiB + own weights %.2f GiB)\n", rank, admitted.piece_rows(), admitted.prefill_rows,
                      (static_cast<double>(before) - static_cast<double>(fwd.device_memory().first)) / 1073741824.0,
-                     static_cast<double>(strix::deepseek41::sched::prefill_piece_bytes(admitted.prefill_rows, admitted.context)) / 1073741824.0,
+                     static_cast<double>(strix::deepseek41::sched::prefill_piece_bytes(admitted.prefill_rows, admitted.context, !admitted.single())) / 1073741824.0,
                      static_cast<double>(prefill->weight_bytes()) / 1073741824.0);
         prefill->set_moe_chunk_rows(strix::deepseek41::sched::options_from_env(true).moe_chunk_rows);  // phase B tasks (both ranks)
         // The tier's band against the served geometry (startup facts; each request still decides and its prefill line
@@ -5400,8 +5420,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         so.token_file = a.hetero_token;
         so.slots = a.slots;
         so.engine = "strix-deepseek41-serve";
-        stage = std::make_unique<strix::ds41::hetero::Stage>(fwd, so, [&comm, &hetero_exchanges](std::span<const std::byte> out, std::span<std::byte> in) {
-            comm.exchange_host(out, in, strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4842U, hetero_exchanges++});
+        if (!comm) throw std::logic_error("--hetero-listen is a pair route");
+        stage = std::make_unique<strix::ds41::hetero::Stage>(fwd, so, [comm, &hetero_exchanges](std::span<const std::byte> out, std::span<std::byte> in) {
+            comm->exchange_host(out, in, strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4842U, hetero_exchanges++});
         });
         dog.pause(true);  // the FRONT may still be loading
         stage->connect();
@@ -5412,9 +5433,10 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     }
     StepTokenDigest step_tokens;
     StepProfile step_profile;
-    const strix::dist::PairAbortOnUnwind abort_on_failure(&comm.transport(), rank);
+    const strix::dist::PairAbortOnUnwind abort_on_failure(comm ? &comm->transport() : nullptr, rank);
     if (a.cohort()) {
-        serve_cohort(a, fwd, comm, dog, make_prefill, rank, scoped);
+        if (!comm) throw std::logic_error("--transport single: the cohort route is a pair route");
+        serve_cohort(a, fwd, *comm, dog, make_prefill, rank, scoped);
         serve::Json stopped = serve::Json::object();
         stopped.set("event", serve::Json("STOPPED"));
         stopped.set("rank", serve::Json(static_cast<std::uint64_t>(rank)));
@@ -5422,7 +5444,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         return;
     }
     if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile, scoped);
-    else follow(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
+    else follow(a, fwd, *comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     if (stage) stage->close();
     std::fprintf(stderr, "rank %u: %s\n", rank, plans_since_ready().c_str());
     std::fprintf(stderr, "rank %u: step tokens %llu digest %016llx\n", rank, static_cast<unsigned long long>(step_tokens.tokens),
@@ -5455,8 +5477,8 @@ void describe(const Args& a) {
     out.set("model", std::move(model));
     serve::Json modes = serve::Json::array();
     serve::Json mode = serve::Json::object();
-    mode.set("name", serve::Json(a.tp ? "ep2-tp" : "ep2"));
-    mode.set("world", serve::Json(2));
+    mode.set("name", serve::Json(a.single() ? "single" : a.tp ? "ep2-tp" : "ep2"));
+    mode.set("world", serve::Json(static_cast<std::uint64_t>(a.world)));
     // What the two-rank forward of this launch would run (the serve default keeps the exact partition; an expert-TP
     // request, STRIX_DS41_EXPERT_TP=1, changes the bits and is named as such).
     mode.set("numerical_profile", serve::Json(strix::ds41::pipe::describe_numerical_profile(serve_expert_tp_requested())));
@@ -5466,8 +5488,8 @@ void describe(const Args& a) {
     // --dspark: the drafter on rank 0, and on rank 1 too with --dspark-ranks 2 (weights, scratch, a.slots contexts, staging)
     std::shared_ptr<const strix::ds41::dspark::LoadedWeights> dw;
     if (!a.dspark.empty()) dw = strix::ds41::dspark::load_weights(a.model, a.dspark);
-    for (std::uint32_t r = 0; r < 2U; ++r) {
-        const auto f = Ds41FootprintProvider(a).native_footprint(a.context, a.slots, r);
+    for (std::uint32_t r = 0; r < a.world; ++r) {
+        const auto f = Ds41FootprintProvider(a).native_footprint(a.context, a.slots, r, a.world);
         serve::Json mem = serve::Json::object();
         mem.set("rank", serve::Json(static_cast<std::uint64_t>(r)));
         mem.set("resident_weights_bytes", serve::Json(f.weights));
@@ -5519,7 +5541,7 @@ void describe(const Args& a) {
 // Global-scope body (unqualified names resolve as they did in main); run_serve below is the exported entry.
 static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) try {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
-        std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T\n"
+        std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
                      "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
@@ -5676,6 +5698,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    if (a.transport == "single") a.world = 1U;  // world 1: one process, every expert, no peer
     if (a.cohort() && !route_explicit && a.pool != 0U && a.slots <= BatchForward::configured_row_limit()) {
         a.decode_route = serve::DecodeRoute::native;
         std::fprintf(stderr, "serve route: native (manifest KV pool)\n");
@@ -5776,6 +5799,18 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");
     if (a.rank > 1U) throw std::invalid_argument("--rank is 0 or 1");
+    if (a.single()) {
+        // world 1: one process serves the whole model; the pair-only routes and placements are refused by name
+        if (a.rank != 0U) throw std::invalid_argument("--transport single: the only rank is 0");
+        if (a.cohort()) throw std::invalid_argument("--transport single: the cohort route is a pair route; use --serve-route native");
+        if (a.pair_mode) throw std::invalid_argument("--transport single: --pair-mode needs two measured nodes");
+        if (!a.hetero_listen.empty()) throw std::invalid_argument("--transport single: --hetero-listen is a pair route");
+        if (a.tp) throw std::invalid_argument("--transport single: tensor-parallel attention is a two-rank form");
+        if (!a.dspark.empty() && a.dspark_ranks != 1U) {
+            std::fprintf(stderr, "dspark: --transport single drafts on its only rank (--dspark-ranks 1)\n");
+            a.dspark_ranks = 1U;
+        }
+    }
     if (a.prefill_rows < 32U || a.prefill_rows % 8U != 0U) throw std::invalid_argument("--prefill-rows must be a multiple of 8, at least 32");
     if (a.prefix_block == 0U || a.prefix_block % 8U != 0U) throw std::invalid_argument("--prefix-block must be a positive multiple of 8");
     if (a.prefix_cache_mb != 0U && !a.device_prefill) throw std::invalid_argument("--prefix-cache-mb needs --prefill-path device");
@@ -5845,6 +5880,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (a.transport == "emulate") {  // both ranks in this process over the in-memory pair (one-node tests, few layers)
         if (a.pair_mode) throw std::invalid_argument("--pair-mode needs two measured nodes");
         run_in_process_pair(a, scoped);
+        return 0;
+    }
+    if (a.single()) {  // world 1: no link to open
+        std::fprintf(stderr, "single (world 1): no peer\n");
+        run_rank(a, 0U, nullptr, nullptr, scoped);
         return 0;
     }
     ::alarm(a.connect_timeout);

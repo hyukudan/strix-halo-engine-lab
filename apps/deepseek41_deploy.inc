@@ -5,7 +5,8 @@ class Ds41FootprintProvider final : public strix::deploy::FootprintProvider {
 public:
     explicit Ds41FootprintProvider(const Args& a) : a_(a) {}
     std::string model() const override { return a_.model_id; }
-    std::vector<std::string> topologies() const override { return {"tp2"}; }
+    // --transport single (world 1): one node holds every expert; otherwise the pair's tensor-parallel split
+    std::vector<std::string> topologies() const override { return {a_.single() ? "single" : "tp2"}; }
     std::vector<strix::deploy::Format> formats(const std::string&) const override { return {{"native", "native"}}; }
     std::uint32_t max_slots() const override { return max_serve_slots(a_); }
     BatchForward::Footprint native_footprint(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
@@ -20,7 +21,7 @@ public:
     strix::deploy::Footprint footprint(const strix::deploy::Spec& spec, const strix::deploy::Candidate& c,
                                      std::uint32_t rank) const override {
         require_admissible(spec);
-        return footprint_for(c.context, c.slots, rank, 2);
+        return footprint_for(c.context, c.slots, rank, c.topology == "single" ? 1U : 2U);
     }
     // The manifest's refusals (profile pin, routes without a header-only census): every mode the pair selector sizes
     // passes them too, so inspection and execution refuse the same manifests.
@@ -61,7 +62,8 @@ public:
             po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], context) : std::min(a_.prefill_rows, context);
             if (po.max_rows > sc::kAutoPrefillRows[0]) throw std::invalid_argument("prefill rows exceed measured workspace estimate range");
             if (a_.vision_peak) out.extra.emplace_back("vision", a_.vision_peak(rank, po.max_rows));
-            const auto scratch = sc::prefill_piece_bytes(po.max_rows, context);
+            po.row_split = world == 2;  // world 1: every row's residual streams on this rank
+            const auto scratch = sc::prefill_piece_bytes(po.max_rows, context, po.row_split);
             out.workspace = strix::deploy::checked_add(out.workspace, scratch);
             // The live serve passes BatchForward::file_form_weights() as shared_weights: the
             // prefill reads those in place and loads only the rest (the same rule, host-side).
@@ -116,7 +118,8 @@ void prepare_deployment(Args& a) {
     auto spec = strix::deploy::load_spec(a.deploy);
     if (!strix::deploy::pinned(spec, "context")) spec.context = a.context;
     if (!strix::deploy::pinned(spec, "slots")) spec.slots = a.slots;
-    if (!spec.nodes) spec.nodes = 2;
+    if (!spec.nodes) spec.nodes = a.single() ? 1U : 2U;
+    if (a.single() && spec.nodes != 1U) throw std::invalid_argument("deployment: --transport single is one node");
     if (spec.link == "auto") spec.link = deployment_link(a.transport);
     else if (spec.link != deployment_link(a.transport))
         throw std::invalid_argument("deployment link pin differs from --transport");
@@ -125,16 +128,19 @@ void prepare_deployment(Args& a) {
     a.deploy_spec = std::make_shared<const strix::deploy::Spec>(std::move(spec));
 }
 
-void resolve_live_deployment(Args& a, std::uint32_t rank, strix::dist::Transport& transport) {
+void resolve_live_deployment(Args& a, std::uint32_t rank, strix::dist::Transport* transport) {
     // Host transport exchange before Communicator/BatchForward construction. Both ranks
     // resolve the same rank-ordered, freshly measured inventory, including mixed memory sizes.
-    auto plan = strix::deploy::resolve_pair(*a.deploy_spec, Ds41FootprintProvider(a), rank, strix::deploy::probe_device(),
-        [&](auto out, auto in) { transport.exchange(out, in); });
+    // world 1 (--transport single): this node's measured facts alone, topology "single".
+    auto plan = a.single() || transport == nullptr
+        ? strix::deploy::resolve(*a.deploy_spec, {strix::deploy::probe_device()}, Ds41FootprintProvider(a))
+        : strix::deploy::resolve_pair(*a.deploy_spec, Ds41FootprintProvider(a), rank, strix::deploy::probe_device(),
+                                      [&](auto out, auto in) { transport->exchange(out, in); });
     strix::deploy::require_plan(plan);
     const auto id = plan.hash();
     a.context = plan.chosen.context; a.slots = plan.chosen.slots;
     a.deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
-    std::fprintf(stderr, "deploy: id=%s topology=tp2 context=%u slots=%u\n", id.c_str(), a.context, a.slots);
+    std::fprintf(stderr, "deploy: id=%s topology=%s context=%u slots=%u\n", id.c_str(), a.single() ? "single" : "tp2", a.context, a.slots);
 }
 
 // The worker status a replica router admits on, one binding for every serve route (legacy lead/follow and the shared

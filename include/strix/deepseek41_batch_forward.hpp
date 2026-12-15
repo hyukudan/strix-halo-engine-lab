@@ -306,7 +306,8 @@ public:
     // Device memory now: free and total bytes (hipMemGetInfo).
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> device_memory() const;
     // World 2: `out` to the peer and the peer's message into `in` (same size on both ranks, <= 64 KiB) through the
-    // communicator, on this forward's stream (the serving control channel between steps).
+    // communicator, on this forward's stream (the serving control channel between steps). World 1 (one rank is the
+    // whole group, the serve's --transport single): `in` receives `out` after the stream is drained.
     void exchange_host(std::span<const std::byte> out, std::span<std::byte> in);
     // GPU-direct: no receive left posted early for a guessed next exchange (Communicator::quiesce on this forward's
     // stream, waited). Both ranks at the same point between exchanges, e.g. a server going idle; nothing on the host path.
