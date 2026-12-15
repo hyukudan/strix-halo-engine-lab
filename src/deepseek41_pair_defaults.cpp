@@ -459,13 +459,24 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     Resolved r;
     // The preset-enabled serving boundary consumes this switch; legacy measurement callers keep it for their parser.
     const bool baseline_cli = implicit_profile && has(in, "--baseline");
+    std::string pack;
+    const auto* pack_env = strix::weight::hybrid_rot_lut::kPackEnv;
     const Getenv raw_env = [&](const char* name) -> const char* {
+        if (!pack.empty() && std::string_view(name) == pack_env) return pack.c_str();
         if (baseline_cli && std::string_view(name) == "STRIX_DS41_BASELINE") return "1";
         return inherited_env(name);
     };
     std::vector<std::string> user;
-    for (const auto& a : in) {
-        if (a == "--print-effective-config") r.print_only = true;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const auto& a = in[i];
+        if (app == App::serve && a == "--rot-lut-pack") {
+            if (!pack.empty() || ++i == in.size() || in[i].empty() || in[i].starts_with("--"))
+                throw std::invalid_argument("--rot-lut-pack requires one pack path");
+            pack = in[i];
+            if (const auto* prior = inherited_env(pack_env); set(prior) && prior != pack)
+                throw std::invalid_argument("--rot-lut-pack conflicts with STRIX_HYBRID_ROT_LUT_PACK");
+        }
+        else if (a == "--print-effective-config") r.print_only = true;
         else if (baseline_cli && a == "--baseline") {}
         else user.push_back(a);
     }
@@ -509,6 +520,7 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     r.kv = strix::session::kv_precision::resolve(r.profile->profile, kv_request, kKvCaps);
     const auto profile_env = strix::profile::exports(*r.profile, fast_env);
     r.set_env = profile_env;
+    if (!pack.empty()) r.set_env.emplace_back(pack_env, pack);
     if (baseline_cli) r.set_env.emplace_back("STRIX_DS41_BASELINE", "1");
     if (auto extra = strix::profile::profile_args(*r.profile); !extra.empty())
         user.insert(user.begin() + (!user.empty() && !user[0].empty() && user[0][0] != '-' ? 1 : 0), extra.begin(), extra.end());
@@ -871,7 +883,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
 #else
         const bool governed = std::any_of(profile_table.begin(), profile_table.end(),
             [&](const auto& row) { return row.env == k; });
-        ::setenv(k.c_str(), v.c_str(), (governed || k == "STRIX_DS41_BASELINE") ? 1 : 0);
+        ::setenv(k.c_str(), v.c_str(), (governed || k == "STRIX_DS41_BASELINE" || k == strix::weight::hybrid_rot_lut::kPackEnv) ? 1 : 0);
 #endif
     }
     for (const auto& k : r.unset_env) {

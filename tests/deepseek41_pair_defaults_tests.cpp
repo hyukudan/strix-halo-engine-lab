@@ -190,6 +190,13 @@ void test_serve_route() {
         args.insert(args.end(), extra);
         return w.run(pd::App::serve, args);
     };
+    {
+        w.env["STRIX_HYBRID_ROT_LUT_ROUTED"] = "auto";
+        const auto indexed = run({"--vision", "checkpoint", "--rot-lut-pack", "mixed.pack", "--profile", "fast"});
+        check(env_of(indexed).at("STRIX_HYBRID_ROT_LUT_PACK") == "mixed.pack" &&
+              !has_arg(indexed, "--rot-lut-pack") && has_arg(indexed, "--vision"), "vision and routed pack CLI binding");
+        w.env.erase("STRIX_HYBRID_ROT_LUT_ROUTED");
+    }
     for (const auto* decode : {"0", "1"}) {
         w.env["STRIX_DS41_EXPERT_TP"] = decode;
         for (const auto* prompt : {"0", "1"}) {

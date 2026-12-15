@@ -5521,6 +5521,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
+                     "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
                      "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
         return 0;
     }
