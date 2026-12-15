@@ -67,7 +67,7 @@ __device__ __forceinline__ void accumulate_one_m16(const typename Format::Words&
 }
 
 template <class Format, class Ops>
-__device__ __forceinline__ void accumulate_two_m16(const typename Format::Words& w, const uint4 (&codes)[4][kTileM],
+__device__ __forceinline__ void accumulate_two_m16(const typename Format::Words& w, const uint4 (&codes)[4][kTileM + 2U],
                                                    const float* steps_base, unsigned lane_n,
                                                    float sc, float (&acc0)[8], float (&acc1)[8]) {
     iu8::Accumulator dot0{}, dot1{};
@@ -177,7 +177,9 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 
     union StageOrReduce {
         struct {
-            uint4 codes[kGroupWaves][4][TileM];
+            // Eight consecutive writers cover two rows and four K16 planes.
+            // Pitch 2 mod 8 maps their uint4 stores to all eight bank groups.
+            uint4 codes[kGroupWaves][4][TileM + 2U];
             float steps[kGroupWaves][TileM];
         } stage;
         float reduce[LaneMode == 4U ? 3U : M][TileM * kTileN];
