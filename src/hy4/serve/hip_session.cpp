@@ -412,6 +412,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     hello.contract[0] = layers;
     hello.contract[1] = local->forward.seam_row_bytes();
     hello.contract[2] = prompt_rows;  // both stages run the same prompt plan
+    hello.contract[3] = native.prompt_window_band;
     (void)sv::agree_pair_cohort(local->backend, *link, hello);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env();
     const auto width = rows::kMaxVerifyRows;
@@ -482,20 +483,20 @@ struct TensorAssets {
     std::optional<core::StagedTpGatherHip> gather;
     Lane lane;
 
-    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank)
+    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank, std::uint64_t window_band)
         : options(std::move(native)), forward(options),
-          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow) {}
+          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow, window_band) {}
 };
 
 SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
-                                  std::uint64_t profile, const ServedDecode& decode) {
+                                  std::uint64_t profile, const ServedDecode& decode, std::uint64_t window_band) {
     const bool speculative = decode.speculation.enabled;
     const auto rank = options.pair_rank.value();
     std::vector<ModelContentFile> files;
     for (std::size_t i = 0; i < native.parts.size(); ++i)
         files.push_back({std::to_string(i), native.parts[i]});
     const auto model = build_model_content_identity(files);
-    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank);
+    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
     auto link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
@@ -603,14 +604,13 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
     regime.slots = options.slots;  // expanded prompt attention is qualified for a single slot
     auto resolved = hp::resolve(regime, options.profile);
-    // One slot on one node: the lane picks the prompt route per request, so the prompt-window cells resolve at the
-    // longest prompt of their gate band instead of being declined for every request of a longer context (hy4 profile
-    // prompt_window_band). Adopted only when nothing but those cells changes; an explicit --prompt-rows, the layer
-    // pair, TP and several slots keep the resolution above. STRIX_HY4_SERVE_PROMPT_BAND=0 restores it here too.
+    // Persistent serving forward (--slots 1..N, --tp2, --pair-cut): each request picks its prompt route by its actual
+    // prompt length, so the prompt-window cells resolve at the longest prompt of their gate band instead of being
+    // declined for every request when --ctx exceeds 32,568 (or is omitted and defaults to the pack's 256K context).
+    // Adopted only when nothing but prompt-window cells changes; STRIX_HY4_SERVE_PROMPT_BAND=0 restores the full-ctx check.
     std::uint64_t window_band = hp::kNoPromptBound;
     if (const auto band = hp::prompt_window_band(regime.device, topology);
-        band != 0U && regime.prompt_tokens > band && options.pair_cut == 0U && !options.tensor_pair &&
-        options.slots <= 1U && !options.prompt_rows.has_value() &&
+        band != 0U && regime.prompt_tokens > band && !options.prompt_rows.has_value() &&
         ::strix::envcfg::flag("STRIX_HY4_SERVE_PROMPT_BAND", true)) {
         auto banded_regime = regime;
         banded_regime.prompt_tokens = band;
@@ -622,11 +622,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
                          "prompts of context " << context << " take the verify rows\n";
         }
     }
-    if (!hp::pf_mha_slot_decline(*resolved).empty())
-        ::strix::profile::record_decline({"STRIX_HY4_PF_MHA", "1", "0", ::strix::profile::DeclineOrigin::backend,
-            ::strix::profile::decline_regime("prefill", context, options.slots), "hy4-slots-share-one-forward"}, std::cerr);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
+    native.prompt_window_band = window_band == hp::kNoPromptBound ? 0U : window_band;
     native.verify_rows = decode.verify_rows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
@@ -677,7 +675,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
                                           "hy4-tensor-pair-one-slot");
         ::strix::profile::apply(resolved->resolution);
-        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), decode);
+        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), decode, window_band);
     }
     ::strix::profile::apply(resolved->resolution);
     std::string execution_identity;

@@ -343,14 +343,13 @@ void option_tests() {
               refusal({"--sessions"}).find("layer pair only") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
           "one-node retention and pair flags are refused by name");
-    // Slots above one: decline the single-slot pf_mha route before load.
+    // Slots above one: pf_mha is supported directly on each slot's latent ring, so no pf_mha decline is emitted.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
         const auto config = h::effective_config(
             h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "fast", "--dfly", "off"}), facts);
-        check(config.find("profile_declines") != nullptr &&
-                  config.dump().find("slots share one forward") != std::string::npos,
-              "FAST with several slots reports the declined pf_mha cell");
+        check(config.find("profile_declines") == nullptr,
+              "FAST with several slots enables pf_mha without a prefill decline");
         check(h::effective_config(h::parse_options(std::vector<std::string>{"--profile", "fast"}), facts)
                       .find("profile_declines") == nullptr &&
                   h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "exact"}), facts)
@@ -412,8 +411,8 @@ void shell_tests(const std::filesystem::path& root) {
         const auto mixed = h::effective_config(slots, facts);
         const auto& spec = *mixed.find("speculation");
         check(spec.find("block_source")->as_string() == "beside-model" && spec.find("block_max_live")->as_int() == 1 &&
-                  mixed.find("profile_declines")->size() == 2 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
-              "discovered block and conditional multi-lane decline coexist with the prefill decline");
+                  mixed.find("profile_declines")->size() == 1 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
+              "discovered block records only its conditional multi-lane decline (pf_mha is enabled across slots)");
         slots.dfly = "off";
         check(h::effective_config(slots, facts).dump().find(hy::dfly_live_decline) == std::string::npos,
               "explicit block opt-out is not a live-width decline");
@@ -578,9 +577,9 @@ void shell_tests(const std::filesystem::path& root) {
         check(hp::pair_prompt_rows(sp::Name::standard, 4096U, false, true) == 0U &&
                   hp::pair_prompt_rows(sp::Name::standard, 4096U, true, true) == 0U,
               "EXACT keeps the layer pair's verify rows (even with an explicit window)");
-        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 0U &&
-                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 0U,
-              "the FAST / TURBO default keeps the layer pair's verify rows");
+        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 4096U &&
+                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 4096U,
+              "FAST / TURBO enable the layer pair's prompt windows by default");
         check(hp::pair_prompt_rows(sp::Name::fast, 2048U, false, true) == 2048U &&
                   hp::pair_prompt_rows(sp::Name::turbo, 4096U, true, false) == 4096U,
               "an explicit window or the tiled Q8 candidate selects the pair's prompt windows in FAST / TURBO");

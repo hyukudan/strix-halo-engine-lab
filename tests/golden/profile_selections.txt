@@ -1099,7 +1099,7 @@ G hy4 fast d1 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 fast d1 t0 ctx=32768 pf_router_wmma=0 s3
 G hy4 fast d1 t1 ctx=0 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=0 head_q8=1 s0
-G hy4 fast d1 t1 ctx=0 pf_mha=0 s4
+G hy4 fast d1 t1 ctx=0 pf_mha=1 s0
 G hy4 fast d1 t1 ctx=0 decode_iu4=off s3
 G hy4 fast d1 t1 ctx=0 decode_q6=off s3
 G hy4 fast d1 t1 ctx=0 pf_a8_producer=1 s3
@@ -1110,7 +1110,7 @@ G hy4 fast d1 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=0 pf_router_wmma=0 s3
 G hy4 fast d1 t1 ctx=4096 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=4096 head_q8=1 s0
-G hy4 fast d1 t1 ctx=4096 pf_mha=0 s4
+G hy4 fast d1 t1 ctx=4096 pf_mha=1 s0
 G hy4 fast d1 t1 ctx=4096 decode_iu4=off s3
 G hy4 fast d1 t1 ctx=4096 decode_q6=off s3
 G hy4 fast d1 t1 ctx=4096 pf_a8_producer=1 s3
@@ -1121,7 +1121,7 @@ G hy4 fast d1 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 fast d1 t1 ctx=4096 pf_router_wmma=0 s3
 G hy4 fast d1 t1 ctx=8192 prompt_rows=4096 s0
 G hy4 fast d1 t1 ctx=8192 head_q8=1 s0
-G hy4 fast d1 t1 ctx=8192 pf_mha=0 s4
+G hy4 fast d1 t1 ctx=8192 pf_mha=1 s0
 G hy4 fast d1 t1 ctx=8192 decode_iu4=off s3
 G hy4 fast d1 t1 ctx=8192 decode_q6=off s3
 G hy4 fast d1 t1 ctx=8192 pf_a8_producer=1 s3
@@ -1275,7 +1275,7 @@ G hy4 turbo d1 t0 ctx=32768 prompt_q8_f16=0 s3
 G hy4 turbo d1 t0 ctx=32768 pf_router_wmma=0 s3
 G hy4 turbo d1 t1 ctx=0 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=0 head_q8=1 s0
-G hy4 turbo d1 t1 ctx=0 pf_mha=0 s4
+G hy4 turbo d1 t1 ctx=0 pf_mha=1 s0
 G hy4 turbo d1 t1 ctx=0 decode_iu4=off s4
 G hy4 turbo d1 t1 ctx=0 decode_q6=off s3
 G hy4 turbo d1 t1 ctx=0 pf_a8_producer=1 s3
@@ -1286,7 +1286,7 @@ G hy4 turbo d1 t1 ctx=0 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=0 pf_router_wmma=0 s3
 G hy4 turbo d1 t1 ctx=4096 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=4096 head_q8=1 s0
-G hy4 turbo d1 t1 ctx=4096 pf_mha=0 s4
+G hy4 turbo d1 t1 ctx=4096 pf_mha=1 s0
 G hy4 turbo d1 t1 ctx=4096 decode_iu4=off s4
 G hy4 turbo d1 t1 ctx=4096 decode_q6=off s3
 G hy4 turbo d1 t1 ctx=4096 pf_a8_producer=1 s3
@@ -1297,7 +1297,7 @@ G hy4 turbo d1 t1 ctx=4096 prompt_q8_f16=0 s3
 G hy4 turbo d1 t1 ctx=4096 pf_router_wmma=0 s3
 G hy4 turbo d1 t1 ctx=8192 prompt_rows=4096 s0
 G hy4 turbo d1 t1 ctx=8192 head_q8=1 s0
-G hy4 turbo d1 t1 ctx=8192 pf_mha=0 s4
+G hy4 turbo d1 t1 ctx=8192 pf_mha=1 s0
 G hy4 turbo d1 t1 ctx=8192 decode_iu4=off s4
 G hy4 turbo d1 t1 ctx=8192 decode_q6=off s3
 G hy4 turbo d1 t1 ctx=8192 pf_a8_producer=1 s3

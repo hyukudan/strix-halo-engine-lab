@@ -1090,7 +1090,8 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
     const std::uint32_t p_start = pos;
     const std::size_t h = c.hidden;
     if (keep && n > slot_prefill_cap) throw std::invalid_argument("hy4 hip forward: prompt piece above the slot prefill cap");
-    if (rmax != 0U) {
+    const bool use_windows = rmax != 0U && (prompt_window_band == 0U || n <= prompt_window_band);
+    if (use_windows) {
         auto saved = std::move(nx.sink);
         struct Restore {
             Nextn& block;
@@ -1133,7 +1134,6 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
-    if (pf_mha) throw std::logic_error("hy4 hip forward: STRIX_HY4_PF_MHA requires a single sequence");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: slots configured inside a verify window");
     book.configure(n, context, vr.max);
     book.set_committed(0U, pos);
@@ -1257,8 +1257,35 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
     const std::uint32_t p_start = pos;
     if (p_start != plan.front().pos0) throw std::logic_error("hy4 hip forward: slot position out of step with the slot book");
     try {
-        const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
-        if (last == c.layers) slot_last = last_logits;
+        if (prompt_window_band == 0U || R <= prompt_window_band) {
+            const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
+            if (last == c.layers) slot_last = last_logits;
+        } else {
+            const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+            std::vector<float> seam_buf;
+            for (std::uint32_t off = 0; off < R; off += width) {
+                const std::uint32_t k = std::min(width, R - off);
+                if (first != 0U) {
+                    seam_buf.resize(std::size_t{k} * 4U * c.hidden);
+                    hand.receive(std::as_writable_bytes(std::span(seam_buf)));
+                    check(hipMemcpyAsync(vr.x0, seam_buf.data(), seam_buf.size() * sizeof(float), hipMemcpyHostToDevice, s),
+                          "Hy4 slot prompt seam import");
+                }
+                forward_rows({toks + off, k}, false);
+                if (last != c.layers) {
+                    seam_buf.resize(std::size_t{k} * 4U * c.hidden);
+                    check(hipMemcpy(seam_buf.data(), vr.x0, seam_buf.size() * sizeof(float), hipMemcpyDeviceToHost),
+                          "Hy4 slot prompt seam export");
+                    hand.send(std::as_bytes(std::span(seam_buf)));
+                } else if (off + k == R) {
+                    slot_last.resize(c.vocab);
+                    check(hipMemcpyAsync(slot_last.data(), vr.logits + std::size_t{k - 1U} * c.vocab,
+                                         std::size_t{c.vocab} * 4U, hipMemcpyDeviceToHost, s), "slot prompt logits read");
+                    check(hipStreamSynchronize(s), "slot prompt logits sync");
+                }
+                commit_rows(k);
+            }
+        }
     } catch (...) {  // the slot keeps its committed rows; the cohort resets it before reuse
         pos = p_start;
         tokens.resize(pos);

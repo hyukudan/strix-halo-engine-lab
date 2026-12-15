@@ -509,6 +509,11 @@ void check_profile_serve_band() {
         CHECK(longest->find("prompt_rows")->value == "0" && longest->find("pf_mha")->value != "1");
         CHECK(banded->find("prompt_rows")->value == "4096" && banded->find("pf_mha")->value == "1");
         CHECK(hp::differs_only_in_prompt_windows(*longest, *banded));
+        // multi-slot, TP2, and layer-pair also qualify under prompt_window_band when ctx > 32568
+        const auto multi_longest = resolve(tier, 262143U, 8U);
+        const auto multi_banded = resolve(tier, band, 8U);
+        CHECK(multi_banded->find("prompt_rows")->value == "4096" && multi_banded->find("pf_mha")->value == "1");
+        CHECK(hp::differs_only_in_prompt_windows(*multi_longest, *multi_banded));
         // every other cell is the same decision at both prompt lengths (head_q8 has no prompt bound)
         CHECK(longest->find("head_q8")->value == banded->find("head_q8")->value);
         CHECK(!hp::differs_only_in_prompt_windows(*banded, *banded));  // nothing differs: the resolution stands
@@ -559,9 +564,8 @@ void check_profile_pf_mha() {
         }
     std::string ex;
     CHECK(run(hp::Device::unknown, one, 17, nullptr, &ex) == "0/pending" && ex.empty());
-    // Slots (the server's --slots): above one slot the single-slot FAST cell is declined
-    // by name and nothing is exported (Forward::configure_slots would refuse the forward); an explicit 1 is refused,
-    // an explicit 0 and the other FAST cells are untouched, and EXACT does not see the field.
+    // Slots (the server's --slots): multi-slot forwards read pf_mha directly from each bound slot's latent ring,
+    // so pf_mha=1 is enabled across slots 1..N with the same fingerprint as one slot.
     const auto slots_run = [](std::uint32_t slots, const char* tier, const char* env, std::string* exported, std::string* reason,
                               std::uint64_t* fingerprint, std::string* width) {
         sp::Inputs in;
@@ -589,18 +593,11 @@ void check_profile_pf_mha() {
     std::uint64_t lone = 0, wide = 0;
     CHECK(slots_run(1U, "fast", nullptr, &ex, &reason, &lone, &width) == "1/profile" && ex == "1" && width == "4096/1");
     for (const std::uint32_t slots : {2U, 8U, 32U}) {
-        CHECK(slots_run(slots, "fast", nullptr, &ex, &reason, &wide, &width) == "0/pending" && ex.empty());
-        CHECK(reason.find("slots share one forward") != std::string::npos);
+        CHECK(slots_run(slots, "fast", nullptr, &ex, &reason, &wide, &width) == "1/profile" && ex == "1");
         CHECK(width == "4096/1");  // the window and the head copy keep their FAST cells
-        CHECK(wide != lone);       // another arithmetic than the one-slot FAST composition: another fingerprint
+        CHECK(wide == lone);       // same FAST composition across slots
         CHECK(slots_run(slots, "fast", "0", &ex, &reason, &wide, &width) == "0/off" && ex.empty());
-        bool refused = false;
-        try {
-            (void)slots_run(slots, "fast", "1", &ex, &reason, &wide, &width);
-        } catch (const std::invalid_argument& error) {
-            refused = std::string_view(error.what()).find("requires one slot") != std::string_view::npos;
-        }
-        CHECK(refused);
+        CHECK(slots_run(slots, "fast", "1", &ex, &reason, &wide, &width) == "1/explicit-env" && ex.empty());
     }
     CHECK(slots_run(1U, "exact", nullptr, &ex, &reason, &lone, &width) == "0/builtin" && ex.empty());
     CHECK(slots_run(8U, "exact", nullptr, &ex, &reason, &wide, &width) == "0/builtin" && ex.empty() && wide == lone);

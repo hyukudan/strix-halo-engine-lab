@@ -315,6 +315,7 @@ struct Forward::Impl {
 
     // batched prompt (prompt_rows > 0): [rows][...] workspaces of one window; attn_k_b re-laid 256 wide per layer
     std::uint32_t rmax = 0;
+    std::uint64_t prompt_window_band = 0;  // 0 = unbounded; >0 = longest prompt admitted to prompt windows
     // STRIX_ROT_LUT_PACK head stage (ForwardOptions::rot_lut; shared launcher strix/hip_rot_lut_family.hpp): the resident
     // output.weight matrix, the view the head launches read and the A8 input pack scratch of up to rot_rows input rows.
     std::shared_ptr<const strix::weight::rot_lut::family::Binding> rot_binding;
@@ -3116,6 +3117,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->last = o.last == 0U ? impl_->c.layers : o.last;
     impl_->context = o.context;
     impl_->rmax = o.prompt_rows;
+    impl_->prompt_window_band = o.prompt_window_band;
     if (impl_->first >= impl_->last || impl_->last > impl_->c.layers || o.context == 0U)
         throw std::invalid_argument("hy4 hip forward: layer range / context");
     if (o.prompt_rows != 0U && !prompt_window_ok(o.prompt_rows))
