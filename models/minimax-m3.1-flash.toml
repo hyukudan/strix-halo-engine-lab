@@ -1,6 +1,11 @@
 schema = "strix-model/v1"
 name = "minimax-m3.1-flash"
 
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 40
+
 # Descriptive template for the explicit MiniMax adapter; no runner selection.
 [graph]
 template = "minimax-m3.1-flash"

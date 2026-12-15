@@ -17,6 +17,7 @@
 // accepted inbound id).
 
 #include "minimax/serve/minimax_observe.hpp"
+#include "strix/model_description.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
@@ -84,6 +85,7 @@ struct MinimaxApiOptions {
     std::uint32_t default_max_tokens = 4096;
     std::uint64_t context_tokens = 0;
     std::optional<bool> engine_samples;  // the native service supplies its negotiated capability
+    std::optional<strix::model_description::ModelDescription> model_description = {};
     // The serve scheduler's side of the API (each may be empty: no scheduler, as in tests).
     // take_extra: the scheduler's measurements of a finished ticket, removed from its table; nullopt when it has none
     //   (a request cancelled while queued never reached the scheduler). Called once per submitted request, after its

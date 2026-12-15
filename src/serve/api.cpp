@@ -732,8 +732,9 @@ struct ApiService::Impl {
         Json out = Json::object();
         // Admission also checks the tokenizer. Do not promise a budget whose closing control
         // is missing or would end the request before the reserved answer.
-        const bool budgets = config.engine_thinking_budget && thinking_closure_usable(*tokenizer, config.stop_tokens) &&
-                             tokenizer->find("</think>") != tokenizer->eos_token();
+        const bool budgets = config.engine_thinking_budget &&
+                             thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
+                             tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
         if (config.minimum_prompt_tokens) out.set("minimum_prompt_tokens", Json(std::uint64_t(config.minimum_prompt_tokens)));
@@ -1451,27 +1452,31 @@ struct ApiService::Impl {
             (options->find("max_thinking_tokens") || options->find("answer_room_tokens"));
         if (config.thinking_loop_guard && params.temperature > 0 && prompt.thinking && !policy && fields &&
             !options->find("answer_room_tokens")) return base;
-        if (!policy && !fields) {
+        const auto* top_budget = body.find("thinking_budget");
+        const auto* top_max_thinking = body.find("max_thinking_tokens");
+        const bool top_budget_set = (top_budget && !top_budget->is_null()) || (top_max_thinking && !top_max_thinking->is_null());
+        if (!policy && !fields && !top_budget_set) {
             if (base && !base->program && !base->thinking) {
                 auto selection = std::make_shared<ConstraintSpec>(*base);
                 selection->starts_in_reasoning = prompt.thinking;
                 const auto end = tokenizer->find(config.reasoning_end_marker);
-                if (end < tokenizer->vocab_size()) selection->end_thinking_id = end;
+                if (end != UINT32_MAX && end < tokenizer->vocab_size()) selection->end_thinking_id = end;
                 return selection;
             }
             return base;
         }
         const auto bad = [](const std::string& field, const std::string& message) {
-            throw ApiError(400, "invalid_request_error", message, "strix." + field);
+            throw ApiError(400, "invalid_request_error", message, field);
         };
-        if (!policy || !policy->is_string() || policy->as_string() != "thinking-budget-v1")
-            bad("thinking_policy", "unknown thinking policy; expected thinking-budget-v1");
+        const bool from_top = !policy && !fields && top_budget_set;
+        const char* top_field = (top_budget && !top_budget->is_null()) ? "thinking_budget" : "max_thinking_tokens";
+        if (!from_top && (!policy || !policy->is_string() || policy->as_string() != "thinking-budget-v1"))
+            bad("strix.thinking_policy", "unknown thinking policy; expected thinking-budget-v1");
         if (params.requested_sample && !sampled_thinking_budget())
-            bad("thinking_policy", "positive temperature with thinking budgets requires sampled_thinking_budget (see /v1/capabilities)");
-        if (!config.engine_thinking_budget) bad("thinking_policy", "this engine does not execute thinking budgets");
-        if (!prompt.thinking) bad("thinking_policy", "thinking is disabled for this request");
-        const auto integer = [&](const char* field, std::uint32_t fallback, bool required) {
-            const auto* value = options->find(field);
+            bad(from_top ? top_field : "strix.thinking_policy", "positive temperature with thinking budgets requires sampled_thinking_budget (see /v1/capabilities)");
+        if (!config.engine_thinking_budget) bad(from_top ? top_field : "strix.thinking_policy", "this engine does not execute thinking budgets");
+        if (!prompt.thinking) bad(from_top ? top_field : "strix.thinking_policy", "thinking is disabled for this request");
+        const auto integer = [&](const Json* value, const std::string& field, std::uint32_t fallback, bool required) {
             if (!value && !required) return fallback;
             if (!value || !value->is_number() || value->as_double() < (required ? 1.0 : 0.0) ||
                 value->as_double() > UINT32_MAX || value->as_double() != static_cast<double>(value->as_int()))
@@ -1479,19 +1484,24 @@ struct ApiService::Impl {
             return static_cast<std::uint32_t>(value->as_int());
         };
         ThinkingPolicy thinking;
-        thinking.max_thinking_tokens = integer("max_thinking_tokens", 0, true);
+        if (from_top) {
+            const Json* budget_val = (top_budget && !top_budget->is_null()) ? top_budget : top_max_thinking;
+            thinking.max_thinking_tokens = integer(budget_val, top_field, 0, true);
+        } else {
+            thinking.max_thinking_tokens = integer(options->find("max_thinking_tokens"), "strix.max_thinking_tokens", 0, true);
+        }
         // An explicit answer room is kept as given; omitted, the answer gets what remains after the thinking budget and
         // its closure (resolved below, once the closure length is known).
-        const auto* explicit_room = options->find("answer_room_tokens");
+        const auto* explicit_room = !from_top && options && options->is_object() ? options->find("answer_room_tokens") : nullptr;
         const bool room_given = explicit_room && !explicit_room->is_null();
-        thinking.answer_room_tokens = room_given ? integer("answer_room_tokens", 0, false) : 0U;
+        thinking.answer_room_tokens = room_given ? integer(explicit_room, "strix.answer_room_tokens", 0, false) : 0U;
         auto spec = base ? std::make_shared<ConstraintSpec>(*base) : std::make_shared<ConstraintSpec>();
         spec->starts_in_reasoning = true;
         spec->eos_ids = config.stop_tokens;
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
         if (!thinking_closure_usable(*tokenizer, spec->eos_ids, config.reasoning_end_marker))
-            bad("thinking_policy", "missing usable end-thinking control token");
+            bad(from_top ? top_field : "strix.thinking_policy", "missing usable end-thinking control token");
         const auto end = tokenizer->find(config.reasoning_end_marker);
         spec->end_thinking_id = end;
         thinking.closure_ids.push_back(end);
@@ -1499,18 +1509,18 @@ struct ApiService::Impl {
         thinking.closure_ids.insert(thinking.closure_ids.end(), suffix.begin(), suffix.end());
         if (!room_given) {
             const auto used = static_cast<std::uint64_t>(thinking.max_thinking_tokens) + thinking.closure_ids.size();
-            if (used >= budget) bad("max_thinking_tokens", "the thinking budget and its closure leave no answer room within max_tokens");
+            if (used >= budget) bad(from_top ? top_field : "strix.max_thinking_tokens", "the thinking budget and its closure leave no answer room within max_tokens");
             thinking.answer_room_tokens = static_cast<std::uint32_t>(budget - used);
         }
         if (static_cast<std::uint64_t>(thinking.answer_room_tokens) + thinking.closure_ids.size() > budget)
-            bad("answer_room_tokens", "answer room plus thinking closure exceeds effective max_tokens");
+            bad(from_top ? top_field : "strix.answer_room_tokens", "answer room plus thinking closure exceeds effective max_tokens");
         thinking.reasoning_limit = std::min(thinking.max_thinking_tokens,
             budget - thinking.answer_room_tokens - static_cast<std::uint32_t>(thinking.closure_ids.size()));
-        if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad("thinking_policy", "stop strings cannot be combined with thinking budgets");
+        if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad(from_top ? top_field : "strix.thinking_policy", "stop strings cannot be combined with thinking budgets");
         const auto* choice = body.find("tool_choice");
         const bool tools_off = choice && choice->is_string() && choice->as_string() == "none";
         if (const auto* tools = body.find("tools"); tools && tools->is_array() && tools->size() && !tools_off)
-            bad("thinking_policy", "tools cannot be combined with thinking budgets");
+            bad(from_top ? top_field : "strix.thinking_policy", "tools cannot be combined with thinking budgets");
         spec->thinking = std::move(thinking);
         return spec;
     }

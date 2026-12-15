@@ -366,7 +366,8 @@ class Service final : public sv::SessionService {
     std::unique_ptr<Observer> observer_;
     std::unique_ptr<MinimaxApi> api_;
 public:
-    Service(const ServePreparation& p, std::unique_ptr<ServiceAssets> assets)
+    Service(const ServePreparation& p, std::unique_ptr<ServiceAssets> assets,
+            std::optional<strix::model_description::ModelDescription> description = {})
         : settings_(p), assets_(std::move(assets)) {
         if (!assets_) throw std::invalid_argument("incomplete MiniMax service assets");
         try {
@@ -381,6 +382,7 @@ public:
             ao.default_max_tokens=p.max_tokens; ao.context_tokens=assets_->info.context_tokens;
             ao.session_enabled=assets_->session_enabled; ao.deployment=assets_->deployment;
             ao.engine_samples=assets_->supports_sampling();
+            ao.model_description=std::move(description);
             ao.deployment.capacity_provider=[this] {
                 const auto q=assets_->queue.snapshot();
                 return sv::ServeCapacity{assets_->info.slots,q.running,std::nullopt,q.queued};
@@ -475,7 +477,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     f.create=[loader](const sv::ServiceSelection& s) {
         const auto& p=prepared(s);
         strix::session::kv_precision::emit_receipt(p.kv);
-        return std::make_unique<Service>(p,loader(p));
+        return std::make_unique<Service>(p,loader(p),s.description);
     };
     factories.install("minimax",std::move(f));
 }
