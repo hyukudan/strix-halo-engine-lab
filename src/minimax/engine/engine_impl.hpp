@@ -1205,10 +1205,11 @@ struct Engine::Impl {
     void f32_moe(const Layer& y, std::size_t n, float* out);
 
     void run_mlp(const Mlp& m, const float* xin, std::size_t n, unsigned inter_local, float* out) {
-        lib.mm(m.g, xin, big1, n, gemv);
-        lib.mm(m.u, xin, big2, n, gemv);
+        const bool use_gemv = gemv && n <= kMaxStepRows;
+        lib.mm(m.g, xin, big1, n, use_gemv);
+        lib.mm(m.u, xin, big2, n, use_gemv);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * inter_local)), dim3(256), 0, nullptr, big1, big2, big1, n * inter_local);
-        lib.mm(m.d, big1, out, n, gemv);
+        lib.mm(m.d, big1, out, n, use_gemv);
     }
 
     void prefill_table(std::uint32_t slot);
