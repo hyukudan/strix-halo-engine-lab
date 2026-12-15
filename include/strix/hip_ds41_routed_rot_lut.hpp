@@ -34,7 +34,7 @@ namespace hy = weight::hybrid_rot_lut;
 namespace rl = weight::rot_lut;
 namespace hrl = ds41::hybrid_rot_lut;
 
-inline constexpr unsigned kWmmaRowThreshold = 16U;
+inline constexpr unsigned kWmmaRowThreshold = 64U;
 
 struct LayerBank {
     std::shared_ptr<std::uint8_t> storage;
