@@ -123,10 +123,16 @@ strix-hip-qwen35-decode --model MODEL.gguf --prompt-ids @PROMPT.ids --gen 64 \
 | `--profile fast --loop N` | FAST base. An explicit `--wide N` above 16 rows selects FAST prompt projections. Native-depth FAST defaults remain outside this regime. |
 | `--profile quality --loop auto` | The declared default depth (4). The shipped spec uses EXACT. A `[presets.quality]` table can set `levers = "fast"` or `"exact"` with a HIP override. |
 
-An explicit `--profile` overrides `STRIX_PROFILE`. Both bases use the exact
-attention walk and per-pass BF16 KV. `--kv bf16`, `--kv native` and
-`--decode-attn exact` are safe overrides. The binding refuses TURBO, split
-attention, KV shadows and tail overrides, active A4W4 layer overrides and
+An explicit `--profile` overrides `STRIX_PROFILE`. Both bases default to the exact
+attention walk and per-pass BF16 KV. On one rank, a FAST base admits
+experimental `--decode-attn split` over BF16 or `--kv int8|int4` with
+a separate shadow for each attention visit. A shadow accepts
+`--kv-bf16-tail N` and requires the split walk. Windows above the decode
+row limit populate the mirrors and attend over BF16. These options have
+no looped device qualification. EXACT and TP retain the exact walk.
+Looped wide prompts omit the native flash buffers. A final attention visit
+in the coda can stop after writing KV if the prompt has no live output.
+The binding refuses TURBO, active A4W4 layer overrides and
 `STRIX_QWEN35_DECODE_ATTN_CORE=1`. Leave `STRIX_DENSE_FAST4_EMU` unset or
 set it to `0` for wide FAST prefill. The emulation changes prompt logits
 and is refused on this route. A FAST base alone makes no speed or quality
@@ -137,8 +143,9 @@ In a one-row window the adapter sites that read a layer's input norm (GDN qkv, b
 and a, or attention q, k and v) run their A matrices as one stacked projection
 and each B on its slice of the result
 ([grouped LoRA A projections](../optimizations.md#qwen27-hip-loop-lora-group)).
-The values are the same. `STRIX_LOOP_LORA_GROUP=0` restores one A launch per
-site.
+Explicit `STRIX_LOOP_LORA_GROUP=1` also groups multi-row windows when
+scratch fits. Each B receives contiguous rows copied from its stacked slice.
+Device identity is pending. `STRIX_LOOP_LORA_GROUP=0` restores separate projections.
 
 Add `--print-effective-config` to a looped command to inspect it before device
 or transport setup. The `loop` record includes the visit order, `state_slots`,
@@ -182,6 +189,9 @@ All ranks apply the same mixer and thinking mask.
 
 The decoder prices all visits and joins, including replicated adapter work,
 against one rank. A losing plan keeps the one-rank walk on each replica.
+For a split vocabulary, both ranks follow the replicated score demand.
+Greedy decode exchanges an eight-byte pick per row. A score consumer
+requests the full logits, including when temperature is zero.
 The server checks discarded one-row passes at startup and refuses a pair
 that fails to beat one rank including control traffic. Check the placement
 receipt to see whether TP was admitted. Layer cuts, stock state images and
