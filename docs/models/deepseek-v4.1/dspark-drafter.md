@@ -96,6 +96,15 @@ shared planner's window at R rows. The target decides every committed token.
   width 8,192 with five rows), `q8_rows_kernel` reads the weight once for up to 8 rows and the activations
   from memory; per (row, output) it is the declared Q8_0 product, so the bits do not change
   (`STRIX_DS41_DSPARK_WIDE_ROWS=0|1|2`: off, when needed (default), every multi-row linear).
+- **Cohort with one live request.** Two drafting ranks divide slots. Only the owner
+  holds the surviving slot’s committed taps, draft rings and vocabulary edits. A local
+  lead proposal can also skip the follower call. Splitting the head here would require
+  mirrored contexts and a collective proposal decision. Keep the owner protocol.
+  With `--dspark-vocab full`, the owner remains eligible for its per-context shortlist
+  (`STRIX_DS41_DSPARK_SHORTLIST=0` disables it). `STRIX_DS41_DSPARK_GROUP_PREP=1`
+  also groups a lone slot’s tap flush and vocabulary updates before its ordinary draft.
+  The default is off. At shutdown each rank reports grouped C1 calls and aggregate
+  shortlist and full-head counts. Check these on a C1-only run to isolate the domain.
 - **HIP batch target graphs (experimental, off by default).** Set `STRIX_DS41_BATCH_GRAPHS=1`
   on both ranks to cache fixed Q8 query and KV projections, router and expert segments
   per layer, and the integer hybrid head. The split shared-expert path captures only the

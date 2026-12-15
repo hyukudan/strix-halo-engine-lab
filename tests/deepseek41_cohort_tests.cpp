@@ -2333,6 +2333,19 @@ void test_grouped_draft_preparation() {
             }
             check(grouped.device.groups == 4U && grouped.device.settles == 4U, "grouped preparation: one group per batch");
 
+            // A single survivor can be owned by either rank after a wider round.
+            const auto survivor = slots.back();
+            const auto waits = grouped.device.waits;
+            hist[survivor].push_back(812U);
+            one.keep(survivor, 0, 0U, 1U, nullptr);
+            many.keep(survivor, 0, 0U, 1U, nullptr);
+            const auto reference = one.draft(survivor, hist[survivor], 813U, 3U);
+            const auto solo = many.draft(survivor, hist[survivor], 813U, 3U, true);
+            check(solo.context == reference.context && solo.anchor == reference.anchor && solo.depth == reference.depth &&
+                  grouped.device.contexts[solo.context].added == serial.device.contexts[reference.context].added &&
+                  grouped.device.waits == waits + 1U && !grouped.device.group_open() && grouped.device.leases == 0U,
+                  "C1 grouped preparation preserves owner history and settles once");
+
             // a lane behind its frontier: the error leaves, the group is closed, the lanes before it are prepared
             if (slots.size() >= 2U) {
                 hist[slots[0]].push_back(7U);

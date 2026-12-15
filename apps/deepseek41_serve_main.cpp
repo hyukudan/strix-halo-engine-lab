@@ -4761,12 +4761,21 @@ struct CohortEngineOps {
     void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t) {
         if (owns_draft(slot)) drafter->contexts.keep(slot, fwd.captured_streams(), first, count, fwd.stream());
     }
+    static bool grouped_preparation() {
+        static const bool group_prep = strix::envcfg::flag("STRIX_DS41_DSPARK_GROUP_PREP", false, strix::EnvFlagMatch::exact);
+        return group_prep;
+    }
+    std::uint64_t single_grouped = 0;
     cohort_dspark::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position,
                                std::uint32_t depth) {
         if (!owns_draft(slot) || hist.at(slot).size() != position)
             throw std::logic_error("cohort DSpark: draft without local committed target rows");
         const auto start = Clock::now();
-        auto out = drafter->contexts.draft(slot, hist[slot], anchor, depth);
+        // A lone live slot still has only one copy of its draft rings. Keep
+        // the owner protocol and settle tap and vocabulary uploads together.
+        const bool grouped = active_n == 1U && grouped_preparation();
+        auto out = drafter->contexts.draft(slot, hist[slot], anchor, depth, grouped);
+        if (grouped) ++single_grouped;
         const auto end = Clock::now();
         gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
         draft_seconds.fetch_add(std::chrono::duration<double>(end - start).count(), std::memory_order_relaxed);
@@ -4791,7 +4800,7 @@ struct CohortEngineOps {
         requests.reserve(lanes.size());
         // STRIX_DS41_DSPARK_GROUP_PREP=1: the lanes' kept rows and new ids reach their contexts as one device group
         // (one dependency on the target stream, one host wait) instead of the waits of prepare_draft per lane.
-        static const bool group_prep = strix::envcfg::flag("STRIX_DS41_DSPARK_GROUP_PREP", false, strix::EnvFlagMatch::exact);
+        const bool group_prep = grouped_preparation();
         if (group_prep) {
             std::vector<strix::deepseek41::serve::DraftLaneView> views;
             views.reserve(lanes.size());
@@ -5040,6 +5049,12 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     CohortEngineOps ops(fwd, *prefill, dog, a, drafter.get(), rank, draft_ranks);
     const auto print_profile = [&ops, rank] {
         ops.profile.print(rank);
+        if (ops.drafter) {
+            const auto stats = ops.drafter->device.shortlist_stats();
+            std::fprintf(stderr, "rank %u: cohort DSpark C1 grouped %llu, shortlist %s domain %u drafts %llu full %llu\n",
+                         rank, static_cast<unsigned long long>(ops.single_grouped), stats.reason, stats.domain,
+                         static_cast<unsigned long long>(stats.shortlist_drafts), static_cast<unsigned long long>(stats.full_drafts));
+        }
         const auto& g = ops.gaps.totals();
         using Gap = strix::serve::StepGapLedger::Totals;
         std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps (draft %.2f, prefill %.2f, host %.2f ms per gap);"
