@@ -2011,8 +2011,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     const bool inject_at_commit = !window && moe::commit_injection_requested() &&
         moe_slot_merge::CommitInjection::admits(moe_rows, pad, window, tier != nullptr, route_policy.enabled,
             nvtx_on() || after_layer || trace_file || ::strix::cuda::core::route_tap_active());
-    for (std::uint32_t i = 0; i < count; ++i)
-        ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
+    if (window) {  // verify_cohort packs every segment into the same contiguous pinned input.
+        ck(cudaMemcpyAsync(ids, ids_pinned, std::uint64_t{rows} * sizeof(*ids), cudaMemcpyHostToDevice, stream), "window ids");
+    } else {
+        for (std::uint32_t i = 0; i < count; ++i)
+            ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
+    }
     nv.push("embed");
     hc::token_embedding(w.get("token_embd.weight"), ids, pad, emb, stream);
     for (std::uint32_t i = 0; i < count; ++i)  // image prompt: positions inside a span take the session's provided rows
@@ -2858,7 +2862,7 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
         ck(hp::pick_rows(v, hp::EmitIndexOrNone{argmax_dev}, stream), "head pick");
     }
     ck(cudaMemcpyAsync(argmax_pinned, argmax_dev, std::uint64_t{rows} * 4, cudaMemcpyDeviceToHost, stream), "argmax d2h");
-    if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + window_stride) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
+    if (window) ck(cudaMemcpyAsync(moe_sticky_pinned, moe_sticky, (1 + rows) * 4, cudaMemcpyDeviceToHost, stream), "moe sticky d2h");
 }
 
 StepResult Prefill::verify(const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position, bool want_logits) {
@@ -2926,15 +2930,14 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
     // this window only when it executes: every earlier window synchronized the decode stream before returning, so no
     // reader is in flight. Enforced here (one query), so a later change that returns before the sync fails loudly
     // instead of cross-wiring sessions.
-    if (m.commit_tail.verify_needs_sync()) {  // an async commit tail (no draft synchronised after it): retire it first
+    // Both tails use this stream. A completed stream needs no further host wait.
+    const auto ready = cudaStreamQuery(m.stream);
+    if (ready != cudaSuccess && ready != cudaErrorNotReady) ck(ready, "verify stream");
+    if (m.commit_tail.verify_needs_sync() || m.mtp_inflight) {
+        if (ready == cudaErrorNotReady) ck(cudaStreamSynchronize(m.stream), "verify tails");
         m.commit_tail.synced();
-        ck(cudaStreamSynchronize(m.stream), "commit tail");
-    }
-    if (m.mtp_inflight) {  // a settled deferred MTP call reads no window input; the window starts after it anyway
         m.mtp_inflight = false;
-        ck(cudaStreamSynchronize(m.stream), "deferred MTP rows");
-    }
-    if (cudaStreamQuery(m.stream) != cudaSuccess)
+    } else if (ready == cudaErrorNotReady)
         throw std::logic_error("verify_cohort(): the decode stream is still busy (pinned window inputs would race)");
     std::vector<Segment> segs;
     Impl::GraphKey key;
