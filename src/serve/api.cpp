@@ -1198,8 +1198,11 @@ struct ApiService::Impl {
         if (const auto* v = kwarg("enable_thinking"); v && v->is_bool()) input.enable_thinking = v->as_bool();
         else if (!config.default_thinking) input.enable_thinking = false;
         if (const auto* v = kwarg("preserve_thinking"); v && v->is_bool()) input.preserve_thinking = v->as_bool();
-        if (const auto* v = kwarg("reasoning_effort"); v && v->is_string()) {
-            auto effort = v->as_string();
+        if (const auto* v = kwarg("reasoning_effort"); v && !v->is_null()) {
+            const auto number = v->is_number() ? exact_integer(v->number_source()) : std::nullopt;
+            if (!v->is_string() && (!number || *number < 1 || *number > 100))
+                throw ApiError(400, "invalid_request_error", "expected an effort name or integer 1..100", "reasoning_effort");
+            auto effort = v->is_string() ? v->as_string() : std::to_string(*number);
             if (effort == "minimal") effort = "low";
             if (effort == "none") input.enable_thinking = false;
             else {
@@ -2382,7 +2385,7 @@ struct ApiService::Impl {
                 if (const auto* v = reasoning->find(key); v && !v->is_null())
                     reject(std::string("reasoning.") + key, "reasoning summaries are not supported (the reply carries the reasoning text itself)");
             if (const auto* effort = reasoning->find("effort"); effort && !effort->is_null()) {
-                if (!effort->is_string()) reject("reasoning.effort", "reasoning.effort must be a string");
+                if (!effort->is_string() && !effort->is_number()) reject("reasoning.effort", "expected an effort name or integer 1..100");
                 chat.set("reasoning_effort", *effort);
             }
         }

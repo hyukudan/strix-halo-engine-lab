@@ -188,6 +188,16 @@ inline constexpr std::string_view levers = "fast";
 inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
+namespace sampling {
+inline constexpr std::int64_t default_max_tokens = 16384;
+inline constexpr bool default_thinking = true;
+inline constexpr double min_p = 0x1.47ae147ae147bp-7 /* 0.01 */;
+inline constexpr double presence_penalty = 0x0p+0 /* 0 */;
+inline constexpr double repetition_penalty = 0x1p+0 /* 1 */;
+inline constexpr std::int64_t stop_tokens[] = {1, 128805, 128803};
+inline constexpr double temperature = 0x1.3333333333333p-1 /* 0.6 */;
+inline constexpr double top_p = 0x1.e666666666666p-1 /* 0.95 */;
+} // namespace sampling
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 0;

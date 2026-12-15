@@ -35,6 +35,12 @@ inline void apply_sampling_defaults(ApiConfig& config, const TokenSamplingPolicy
 }
 
 // A deployment-supplied default has precedence. ApiService still applies explicit request fields.
+inline void apply_model_sampling_defaults(ApiConfig& config, double temperature, double top_p, double min_p) {
+    if (!config.default_temperature) config.default_temperature = temperature;
+    if (!config.default_top_p) config.default_top_p = top_p;
+    if (!config.default_min_p) config.default_min_p = min_p;
+}
+
 inline void apply_model_sampling_defaults(ApiConfig& config, const model_description::ModelDescription& model) {
     const auto apply_real = [&](std::optional<double>& target, const char* key, double minimum, double maximum,
                                 bool open_minimum = false) {

@@ -288,7 +288,8 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
         if (e == "low") effort = "50";
         else if (e == "medium") effort = "62";
         else if (e == "high") effort = "75";
-        else if (e == "xhigh" || e == "max") effort = "100";
+        else if (e == "xhigh") effort = "75";
+        else if (e == "max") effort = "100";
         else if (!e.empty() && e.size() <= 3U && std::all_of(e.begin(), e.end(), [](char ch) { return ch >= '0' && ch <= '9'; }) &&
                  std::stoi(e) >= 1 && std::stoi(e) <= 100)
             effort = std::to_string(std::stoi(e));

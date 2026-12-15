@@ -3,6 +3,16 @@
 schema = "strix-model/v1"
 name = "deepseek-v4.1-flash-1214"
 
+[sampling]
+temperature = 0.6
+top_p = 0.95
+min_p = 0.01
+presence_penalty = 0.0
+repetition_penalty = 1.0
+default_thinking = true
+default_max_tokens = 16384
+stop_tokens = [1, 128805, 128803]
+
 [attention]
 candidate_block_size = 8
 candidate_source_layer_id = 20

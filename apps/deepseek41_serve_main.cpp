@@ -20,7 +20,7 @@
 //       [--pool-positions N] (a shared KV pool of N positions over all slots: a request holds prompt + max_tokens of it)
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
-//       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 1024]
+//       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 16384]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
@@ -176,6 +176,8 @@
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/model_sampling.hpp"
+#include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort.hpp"
@@ -232,6 +234,8 @@ using strix::deepseek41::BatchSequence;
 namespace serve = strix::serve;
 using Clock = std::chrono::steady_clock;
 
+namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
+
 struct Args : strix::deepseek41::ServeCachePolicy {
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
@@ -243,9 +247,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
     bool pool_explicit = false;
-    std::uint32_t default_max_tokens = 1024;
+    std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
-    bool default_thinking = false;  // --default-thinking: chat mode unless the request enables thinking
+    bool default_thinking = sampling_defaults::default_thinking;
     bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
     double http_sse_progress_interval = 1.0;
     double http_sse_keepalive = 10.0;                                                    // seconds, 0: off
@@ -2603,7 +2607,17 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
         " experts" + (a.tp ? " + TP attention" : "") + "), " + std::to_string(a.slots) + " slots" +
         (a.cohort() ? ", shared multi-request decoder" : "") +
         (engine_samples ? ", greedy or seeded sampling" : ", greedy, exact per request");
-    config.stop_tokens = {eos};
+    const auto& profile = strix::deepseek41::pair_defaults::profile_resolution();
+    if (engine_samples && (profile.profile == strix::profile::Name::fast || profile.is_turbo())) {
+        serve::apply_model_sampling_defaults(config, sampling_defaults::temperature,
+                                             sampling_defaults::top_p, sampling_defaults::min_p);
+        config.infer_filter_temperature = true;
+    }
+    config.stop_tokens.clear();
+    for (const auto stop : sampling_defaults::stop_tokens)
+        config.stop_tokens.push_back(static_cast<std::uint32_t>(stop));
+    if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(), eos) == config.stop_tokens.end())
+        config.stop_tokens.push_back(eos);
     config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
     config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
     config.tool_call_marker = serve::deepseek_v41_tool_marker;
