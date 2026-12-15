@@ -132,6 +132,8 @@ if(NOT MINIMAX_SESSION_BASELINE)
         "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
         "${REPO_ROOT}/src/serve/skeleton_orchestrator.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
+        "${REPO_ROOT}/src/serve/chat_template_kit.cpp"
+        "${REPO_ROOT}/src/model_description.cpp"
         "${REPO_ROOT}/src/serve/adaptive_cluster.cpp"
         "${REPO_ROOT}/src/serve/thinking_loop_guard.cpp"
         "${REPO_ROOT}/src/serve/repetition_guard.cpp"
@@ -214,7 +216,6 @@ if(NOT MINIMAX_SESSION_BASELINE)
         "${REPO_ROOT}/src/minimax/session/session_cache.cpp"
         "${REPO_ROOT}/src/minimax/model_assets.cpp"
         "${REPO_ROOT}/src/minimax/model_description.cpp"
-        "${REPO_ROOT}/src/model_description.cpp"
         )
     target_link_libraries(minimax_owner_cache PUBLIC minimax_replay_family)
     # Reuse the existing model-content SHA provider for state transport checks.

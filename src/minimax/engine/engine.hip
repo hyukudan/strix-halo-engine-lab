@@ -1012,7 +1012,8 @@ void Engine::Impl::load_hybrid_rot_lut(std::uint64_t vocab_first) {
     }
     hybrid = ::strix::hip_rot_lut::HybridDevice::open(minimax::hybrid_rot_lut::kFamily, request, regime,
                                                       static_cast<unsigned>(kGatherRows), std::cerr,
-                                                      hy::RowWindow{vocab_first, vn});
+                                                      hy::RowWindow{static_cast<std::uint32_t>(vocab_first),
+                                                                    static_cast<std::uint32_t>(vn)});
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab_first, vn, std::cerr);
     if (!hybrid_head) {
         hybrid = {};
@@ -1224,9 +1225,10 @@ std::vector<strix::serve::PairTopkRow> Engine::last_logits_topk(
     if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
     for (const auto row : rows)
         if (row >= impl_->opt.step_rows) throw std::invalid_argument("last_logits_topk: target row capacity");
-    const std::size_t valid_avail = vocabulary > impl_->v0 ? vocabulary - impl_->v0 : 0U;
+    const std::uint32_t v0 = impl_->opt.rank == 0U ? 0U : static_cast<std::uint32_t>(kVocabPad);
+    const std::size_t valid_avail = vocabulary > v0 ? vocabulary - v0 : 0U;
     const std::uint32_t valid_count = static_cast<std::uint32_t>(std::min<std::size_t>(impl_->vn, valid_avail));
-    return impl_->pair_topk_scratch.extract(impl_->logits, impl_->vn, impl_->v0, valid_count, rows, top_ks, nullptr);
+    return impl_->pair_topk_scratch.extract(impl_->logits, impl_->vn, v0, valid_count, rows, top_ks, nullptr);
 }
 void Engine::abort(const std::string& reason) { impl_->comm.transport().abort(reason); }
 void Engine::exchange_bytes(const void* out, void* in, std::size_t bytes) { impl_->exchange_bytes(out, in, bytes); }
