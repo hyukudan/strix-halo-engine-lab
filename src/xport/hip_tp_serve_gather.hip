@@ -23,7 +23,7 @@ pair::GatherFn HipTpGather::callback() noexcept {
 
 dist::Transport& HipTpGather::host_transport() { return impl_->host_transport(); }
 dist::LinkCost HipTpGather::measure_link(std::uint64_t step_bytes) { return impl_->measure_link(step_bytes); }
-std::string_view HipTpGather::route_name() const noexcept { return pair::route_name(impl_->link().route()); }
+std::string_view HipTpGather::route_name() const noexcept { return pair::gather_route_name(impl_->link().route()); }
 double HipTpGather::agree_max(double value) { return impl_->agree_max(value); }
 void HipTpGather::finish() { impl_->finish(); }
 

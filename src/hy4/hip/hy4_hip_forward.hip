@@ -957,20 +957,20 @@ struct Forward::Impl {
                         total = static_cast<std::size_t>(bank.bytes());
                         host.resize(total);
                         const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut325::Shape{rows, cols, 1U}.bytes());
-                        for (std::uint32_t e = 0U; e < c.experts; ++e) {
-                            const auto* entry = found[l][std::size_t{e} * 3U + matrix_kind];
+                        for (std::uint32_t exp_idx = 0U; exp_idx < c.experts; ++exp_idx) {
+                            const auto* entry = found[l][std::size_t{exp_idx} * 3U + matrix_kind];
                             std::copy(entry->tiles325.tiles.begin(), entry->tiles325.tiles.end(),
-                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{e} * per_expert));
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{exp_idx} * per_expert));
                         }
                     } else {
                         const strix::core::rot_lut275::Shape bank{rows, cols, c.experts};
                         total = static_cast<std::size_t>(bank.bytes());
                         host.resize(total);
                         const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut275::Shape{rows, cols, 1U}.bytes());
-                        for (std::uint32_t e = 0U; e < c.experts; ++e) {
-                            const auto* entry = found[l][std::size_t{e} * 3U + matrix_kind];
+                        for (std::uint32_t exp_idx = 0U; exp_idx < c.experts; ++exp_idx) {
+                            const auto* entry = found[l][std::size_t{exp_idx} * 3U + matrix_kind];
                             std::copy(entry->tiles275.tiles.begin(), entry->tiles275.tiles.end(),
-                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{e} * per_expert));
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{exp_idx} * per_expert));
                         }
                     }
                     auto* dev_ptr = alloc<std::uint8_t>(total);

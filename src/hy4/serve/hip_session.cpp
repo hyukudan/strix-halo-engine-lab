@@ -17,6 +17,7 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/job_sampling.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
