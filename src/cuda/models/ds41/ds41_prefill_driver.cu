@@ -21,6 +21,7 @@
 #include "strix/cuda/ds41_moe_fast.hpp"
 #include "strix/cuda/ds41_weights.hpp"
 #include "strix/deepseek41_model.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/session/embed_splice_device.hpp"
@@ -1502,7 +1503,16 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                             o.head_rows, o.draft_rows, o.fast_dense, o.fast_moe);
     m.reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.io_threads, o.weight_read);
     m.engram_reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.engram_threads, o.weight_read);
-    m.model = std::make_unique<deepseek41::TargetModel>(deepseek41::validate_target(m.file->info()));
+    if (o.routed_overlay) {
+        require(o.routed_overlay->on() && o.decode_only && !use_streamer && !o.expert_tp && !o.slots &&
+                    !o.prompt_rows && !o.first_layer && o.end_layer == c.num_hidden_layers &&
+                    o.tiers.size() == o.end_layer &&
+                    std::all_of(o.tiers.begin(), o.tiers.end(), [](ExpertTier t) { return t == ExpertTier::file; }),
+                "routed overlay requires a full external expert site");
+    }
+    m.model = std::make_unique<deepseek41::TargetModel>(o.routed_overlay
+        ? deepseek41::validate_batch_target(m.file->info(), *o.routed_overlay)
+        : deepseek41::validate_target(m.file->info()));
     m.plan = ds41::attn::plan_from_contract(m.model->layers);
     require(o.pass_rows != 0U || at::decode_selection_fits(m.plan, o.first_layer, o.end_layer, o.max_positions),
             "context exceeds the short index selector capacity (512K entries per source); use bounded prefill for long contexts");
@@ -1566,9 +1576,9 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     m.last_batch_ctx.assign(1, 0U);
     m.attn_options = ao;
 
-    // routed experts
+    // A resident overlay supplies all banks. Slim GGUF entries are manifest placeholders only.
     std::vector<ExpertExtent> extents(c.num_hidden_layers);
-    for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
+    for (std::uint32_t l = o.first_layer; !o.routed_overlay && l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int k = 0; k < 3; ++k) {
@@ -1912,6 +1922,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     }
     m.load_seconds = seconds_since(t0);
 }
+
+const deepseek41::TargetModel& CudaPrefill::target() const { return *impl_->model; }
 
 CudaPrefill::~CudaPrefill() {
     if (!impl_) return;

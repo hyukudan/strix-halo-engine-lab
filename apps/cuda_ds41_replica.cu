@@ -6,7 +6,7 @@
 //   strix-cuda-ds41-replica MODEL.gguf --import-state STATE --ref PAIR_LOG [--steps N] --arena-gib G [--spares N]
 //       [--arena-gib auto|G (default 80)] [--arena-headroom-gib G (auto: default 1.5)] [--positions N (alias --max-positions)]
 //       [--host-spares N] [--predict K] [--prefetch-layer N] [--prefetch-token N] [--pressure-spares N]
-//       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK]
+//       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK [--rot-lut-stream]]
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
@@ -92,6 +92,8 @@
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include <iostream>
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
@@ -354,6 +356,7 @@ int main(int argc, char** argv) {
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
     std::string vision_path, image_file, routed_pack;
+    bool stream_pairs = false;
     bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
@@ -590,6 +593,7 @@ int main(int argc, char** argv) {
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
         else if (a == "--rot-lut-pack") routed_pack = next();
+        else if (a == "--rot-lut-stream") stream_pairs = true;
         else if (a == "--vision") vision_path = next();
         else if (a == "--vision-tensor") vision_tensor = true;
         else if (a == "--image") image_file = next();
@@ -820,6 +824,8 @@ int main(int argc, char** argv) {
     }
     parse_args(launch_args);
     const bool pairs = !routed_pack.empty();
+    if (stream_pairs && (!pairs || !serve_dir.empty() || phases_arg != "chats0"))
+        usage("--rot-lut-stream requires --rot-lut-pack and standalone --phases chats0");
     if (baseline_arena && (pairs || vision_tensor)) usage("baseline excludes arithmetic candidates");
     if (pairs) {
         if (prof.name != rprof::Name::standard)
@@ -1162,7 +1168,7 @@ int main(int argc, char** argv) {
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
-        str("routed_format", pairs ? "resident-pair-a8g64-v1-unqualified" : "gguf");
+        str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "resident-pair-a8g64-v1-unqualified" : "gguf");
         field("vision", !vision_path.empty());
         field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
@@ -1258,13 +1264,15 @@ int main(int argc, char** argv) {
     if (attn_warps) strix::ds41::cuda::attn::set_attention_chunk_warps(attn_warps);
     strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
-    if (state_file.empty()) usage("--import-state is required");
+    // A standalone pack chat can start at position zero without importing a different arithmetic identity.
+    const bool fresh_chat = pairs && !serving && phases_arg == "chats0" && state_file.empty();
+    if (!fresh_chat && state_file.empty()) usage("--import-state is required");
     if (cache_kind != "tierstream") usage("--cache: tierstream (the replica's own cache was removed)");
     // ---- per-request configuration: phases, fixtures, checks (the launch args once; with --serve every request) ----
     std::vector<std::string> phases;
     bool any_exact = false, any_chats = false, any_window = false, any_draft = false;
     // the imported state (re-read when a request names another --import-state; capacity checked against the load's)
-    auto imported0 = strix::deepseek41::load_attention_state(state_file);
+    auto imported0 = fresh_chat ? strix::deepseek41::AttentionState{} : strix::deepseek41::load_attention_state(state_file);
     strix::ds41::session::LaunchSeed<decltype(imported0)> session_seed_holder(session_config.enabled,state_file,
         [](const std::filesystem::path& p){return strix::deepseek41::load_attention_state(p);});
     std::string imported_path = state_file;
@@ -1475,7 +1483,7 @@ int main(int argc, char** argv) {
         o.decode_rows = 8;
         o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
-        o.decode_graphs = true;
+        o.decode_graphs = !stream_pairs;
         o.timing = timing;
         o.timing_ops = false;
         // --vram-total-gib / --ram-total-gib / --budget-receipt: the device's use before this process's context (NVML),
@@ -1492,10 +1500,32 @@ int main(int argc, char** argv) {
                              card_gib, static_cast<double>(meter->before()) / 1073741824.0, meter->baseline(), caps.vram_total_gib);
             }
         }
+        if (pairs) {
+            namespace hy = strix::weight::hybrid_rot_lut;
+            const auto info = strix::gguf::read_file(model);
+            hy::Request request;
+            request.pack = routed_pack;
+            // The receipt authenticates the slim file. Its source checkpoint has a separate identity.
+            if (const auto* pack = info.find_metadata("deepseek41.slim.pack")) {
+                const auto* checkpoint = info.find_metadata("deepseek41.slim.checkpoint");
+                if (!checkpoint || !checkpoint->string_value || !pack->string_value)
+                    throw std::invalid_argument("missing slim overlay identity");
+                request.checkpoint = hy::detail::parse_digest("slim checkpoint", *checkpoint->string_value);
+                request.pin = hy::detail::parse_digest("slim pack", *pack->string_value);
+            } else {
+                request.checkpoint = hy::detail::parse_digest("target receipt", target_sha256);
+            }
+            request.routed = request.routed275 = true;
+            request.roles = 0;
+            request.exact_opt_in = true;
+            o.routed_overlay = std::make_shared<hy::Overlay>(hy::Overlay::open(
+                strix::ds41::hybrid_rot_lut::kRoutedFamily, request, "cuda-resident", std::cerr));
+            if (!o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
+        }
         CudaPrefill p(model, o);
         std::unique_ptr<rs::VisionTower> vision;
         if (!vision_path.empty()) {
-            const auto target = strix::deepseek41::validate_target(strix::gguf::read_file(model));
+            const auto& target = p.target();
             vision = std::make_unique<rs::VisionTower>(vision_path, target.config, vision_tensor);
             emit("{\"event\":\"vision\",\"identity\":" + rs::json_str(vision->adapter.identity()) +
                  ",\"arithmetic\":" + rs::json_str(vision->encoder.arithmetic()) +
@@ -1541,8 +1571,10 @@ int main(int argc, char** argv) {
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             meter->stage("drafter");
         }
-        auto reader = std::make_unique<GgufExpertReader>(model);
-        auto shape = reader->shape();
+        auto reader = pairs ? nullptr : std::make_unique<GgufExpertReader>(model);
+        const auto& cfg = p.target().config;
+        auto shape = reader ? reader->shape() : MoeShape{cfg.hidden_size, cfg.moe_intermediate_size,
+            cfg.n_routed_experts, cfg.num_experts_per_tok, static_cast<float>(cfg.swiglu_limit)};
         if (shape.top_k == 0) shape.top_k = 6;
         DeviceBuffer<float> hidden_dev, hidden_raw;
         // the drafter on another GPU: the step's capture writes the rows straight into portable mapped pinned memory
@@ -1631,7 +1663,7 @@ int main(int argc, char** argv) {
             return c.str();
         };
         if (pairs) {
-            tplan.resident = slots;
+            tplan.resident = stream_pairs ? 0U : slots;
         } else {
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1718,8 +1750,8 @@ int main(int argc, char** argv) {
             to.model = model;
             if (pairs) {
                 to.routed_storage = TierSiteOptions::RoutedStorage::resident_pairs;
-                to.routed_pack = routed_pack;
-                to.checkpoint_sha256 = target_sha256;
+                to.routed_overlay = o.routed_overlay;
+                to.stream_selected = stream_pairs;
             }
             to.weight_read = o.weight_read;
             to.source = admitted;
@@ -1790,7 +1822,7 @@ int main(int argc, char** argv) {
                     to.device_bytes = std::min<std::uint64_t>(to.device_bytes, cap - fixed);
                 }
             }
-            tier = std::make_unique<TierSite>(*reader, to);
+            tier = pairs ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
             if (pairs) emit("{\"event\":\"routed_pack\",\"qualified\":false,\"identity\":" +
                             rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
@@ -1907,7 +1939,7 @@ int main(int argc, char** argv) {
             os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
                << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
-               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (pairs ? slots : tier->device_bytes() / shape.expert_bytes())
+               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (stream_pairs ? 0U : pairs ? slots : tier->device_bytes() / shape.expert_bytes())
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
                << ",\"arena_headroom_bytes\":" << (arena_auto ? headroom_bytes : (std::uint64_t{3} << 29))
                << ",\"arena_graph_reserve_bytes\":" << (arena_auto ? graph_reserve : 0U)
@@ -2770,7 +2802,8 @@ int main(int argc, char** argv) {
         const auto import_request_state = [&]() {
             if (imported.position >= o.max_positions) usage("import exceeds context capacity");
             drain_request_state();
-            p.import_state(imported);
+            if (fresh_chat) p.reset_sequence();
+            else p.import_state(imported);
         };
 
         // Per-request reset (design notes), at a quiescent point (the previous request drained):
@@ -2789,7 +2822,7 @@ int main(int argc, char** argv) {
                 tier->set_winpf(w);
             }
             hinted_rows = 0;
-            p.set_decode_graphs(true);
+            p.set_decode_graphs(!stream_pairs);
             io = io0;
             if (drafter && route_stats) {
                 DeviceScope ds(ddev);

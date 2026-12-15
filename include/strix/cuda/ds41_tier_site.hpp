@@ -36,6 +36,8 @@
 
 struct ss_budget_ledger;
 
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+
 namespace strix::ds41::cuda {
 
 class GgufExpertReader;
@@ -58,7 +60,8 @@ struct TierSiteOptions {
     // rot-lut pair pack resident on the device, walked by cuda::core::rot_lut_routed; routed_format must stay gguf_iq2_q2k).
     enum class RoutedStorage { tiered, resident_pairs };
     RoutedStorage routed_storage = RoutedStorage::tiered;
-    std::string routed_pack, checkpoint_sha256;
+    std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;
+    bool stream_selected = false;
     WeightReadOptions weight_read;
     std::shared_ptr<const weight::Source> source;  // held, authenticated primary for a full model
     bool verify_hash = false;  // verify every unit at load and on deferred FILE reads
@@ -112,6 +115,7 @@ struct TierSiteOptions {
 class TierSite {
 public:
     TierSite(const GgufExpertReader& reader, const TierSiteOptions& options);
+    TierSite(const MoeShape& shape, const TierSiteOptions& options);
     ~TierSite();
     TierSite(const TierSite&) = delete;
     TierSite& operator=(const TierSite&) = delete;

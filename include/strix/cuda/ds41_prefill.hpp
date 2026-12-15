@@ -37,6 +37,9 @@
 #include <utility>
 #include <vector>
 
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+namespace strix::deepseek41 { struct TargetModel; }
+
 namespace strix::ds41::cuda {
 
 inline constexpr double kDefaultLongVramCapGiB = 38.0;
@@ -88,6 +91,7 @@ struct CudaPrefillOptions {
     // An object that only imports a state and decodes (step): none of run()'s prefill buffers (sized by max_positions,
     // chunk_rows, moe_chunk_rows) are allocated, the routed scratch is sized for decode_rows, and run() is refused.
     bool decode_only = false;
+    std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;  // external MoE site owns every routed layer
     bool lean_state = true;                        // decode_only: Dmax rows and a 136 + Dmax ring; false restores original state
     bool cone = true;                               // exact suffix replay (only with the full 40 layers)
     std::uint32_t draft_rows = 0;                   // drafter seed rows the cone also covers
@@ -454,6 +458,7 @@ class CudaPrefill {
 public:
     CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOptions& options);
     ~CudaPrefill();
+    [[nodiscard]] const deepseek41::TargetModel& target() const;
     CudaPrefill(const CudaPrefill&) = delete;
     CudaPrefill& operator=(const CudaPrefill&) = delete;
 

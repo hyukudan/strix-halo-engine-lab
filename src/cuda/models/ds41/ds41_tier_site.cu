@@ -148,26 +148,21 @@ struct TierSite::Impl {
     bool winpf = false;
     bool three_tier = false, inclusive = false;  // the file tier / the inclusive share are on
 
-    Impl(const GgufExpertReader& r, const TierSiteOptions& opt) : o(opt), s(r.shape()), L(opt.layers), K(r.shape().top_k ? r.shape().top_k : 6) {
+    Impl(const GgufExpertReader* reader, const MoeShape& shape, const TierSiteOptions& opt)
+        : o(opt), s(shape), L(opt.layers), K(shape.top_k ? shape.top_k : 6) {
         s.top_k = K;
         s.format = o.routed_format;
         if (o.routed_storage == TierSiteOptions::RoutedStorage::resident_pairs) {
             if (s.is_rot_lut()) throw std::invalid_argument("ds41 tier site: resident pairs take the pack, not a routed rot-lut format");
-            namespace hy = weight::hybrid_rot_lut;
-            hy::Request request;
-            request.pack = o.routed_pack;
-            request.checkpoint = hy::detail::parse_digest("target receipt", o.checkpoint_sha256);
-            request.routed = request.routed275 = true;
-            request.roles = 0;
-            request.exact_opt_in = true;  // explicit candidate only, never a qualified preset
-            auto overlay = hy::Overlay::open(hybrid_rot_lut::kRoutedFamily, request, "cuda-resident", std::cerr);
-            if (!overlay.on()) throw std::invalid_argument("routed pack admission failed");
+            if (!o.routed_overlay || !o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
+            const auto& overlay = *o.routed_overlay;
             const auto layout = hybrid_rot_lut::plan_routed(overlay.sites(), L, s.experts, s.hidden, s.inter);
-            pairs = std::make_unique<Pairs>(overlay, layout, L, s.hidden, s.inter, s.experts, K, o.max_rows, o.device_bytes);
-            identity = "ds41-cuda-routed-pair-a8g64-v1:" + overlay.content_hex();
-            residents = L * s.experts;
+            pairs = std::make_unique<Pairs>(overlay, layout, L, s.hidden, s.inter, s.experts, K, o.max_rows, o.device_bytes, o.stream_selected);
+            identity = (o.stream_selected ? "ds41-cuda-staged-pair-a8g64-v1:" : "ds41-cuda-routed-pair-a8g64-v1:") + overlay.content_hex();
+            residents = o.stream_selected ? 0U : L * s.experts;
             return;
         }
+        if (!reader) throw std::invalid_argument("tiered storage requires a GGUF expert reader");
         if (s.is_rot_lut()) {
             const std::size_t ws_bytes = rot_lut_workspace_bytes(o.max_rows, s);
             if (!ws_bytes) throw std::invalid_argument("ds41 tier site: unsupported rot-lut shape");
@@ -200,7 +195,7 @@ struct TierSite::Impl {
         const auto key = weight::source_file_key(*o.source);
         if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
         const ss_file_identity expected{key->device, key->file, o.source->size()};
-        const std::string json = descriptor(r, s, o.model, L, o.rot_lut_layer_offsets, o.verify_hash ? o.source.get() : nullptr);
+        const std::string json = descriptor(*reader, s, o.model, L, o.rot_lut_layer_offsets, o.verify_hash ? o.source.get() : nullptr);
         ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
@@ -383,7 +378,8 @@ struct TierSite::Impl {
     ~Impl() { if (in_token) abort(); }
 };
 
-TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(reader, options)) {}
+TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(&reader, reader.shape(), options)) {}
+TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(nullptr, shape, options)) {}
 
 TierSite::~TierSite() = default;
 
