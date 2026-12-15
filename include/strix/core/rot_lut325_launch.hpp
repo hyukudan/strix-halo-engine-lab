@@ -141,6 +141,14 @@ struct PairList {
 
 inline constexpr unsigned kWmmaChunk = 32U;
 
+// Bound the private prompt workspace independently of decode. A descriptor
+// covers at most one WMMA tile, not an entire prompt window.
+[[nodiscard]] constexpr unsigned prefill_window_rows(unsigned rows) noexcept {
+    constexpr unsigned limit = 8U * kWmmaChunk;
+    return rows < limit ? rows : limit;
+}
+
+
 // One walk of one bank (matrices == 1: raw projections) or of a gate and
 // an up bank of the same shape (matrices == 2: the family's activation of
 // both). out is [pairs, shape.rows]. chunk is 1, 4 or 32 (kWmmaChunk) and
