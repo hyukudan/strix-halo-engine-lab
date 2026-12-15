@@ -41,13 +41,12 @@ DeploymentModel deployment_model(const std::filesystem::path& directory) {
             }
             head |= name.find("lm_head") != std::string::npos;
             // TP2 trellis words split in half. Count both scale vectors whole;
-            // non-expert linears also retain raw prefill copies. Float owners
-            // (norm/router/index) are conservatively widened to FP32.
-            const bool expert = name.find("experts.") != std::string::npos;
+            // raw dense/attention/expert linears keep a single copy on the device.
+            // Float owners (norm/router/index) are conservatively widened to FP32.
             auto charged = name.ends_with(".trellis") ? checked_add(bytes,1)/2 : bytes;
-            if (name.ends_with(".trellis") || name.ends_with(".suh") || name.ends_with(".svh")) {
-                if (!expert) charged = checked_mul(charged,2);
-            } else if (name.find("embed_tokens") == std::string::npos) charged = checked_mul(charged,2);
+            if (!name.ends_with(".trellis") && !name.ends_with(".suh") && !name.ends_with(".svh") &&
+                name.find("embed_tokens") == std::string::npos)
+                charged = checked_mul(charged,2);
             m.weights = checked_add(m.weights,charged);
         }
     }

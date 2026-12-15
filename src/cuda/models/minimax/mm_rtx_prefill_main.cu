@@ -106,6 +106,27 @@ template <class T> T* dupload(const std::vector<T>& h) {
     ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
     return d;
 }
+struct CudaDeleter {
+    void operator()(void* p) const noexcept { if (p) cudaFree(p); }
+};
+struct CudaHostDeleter {
+    void operator()(void* p) const noexcept { if (p) cudaFreeHost(p); }
+};
+template <class T> using DevPtr = std::unique_ptr<T, CudaDeleter>;
+template <class T> using HostPtr = std::unique_ptr<T, CudaHostDeleter>;
+struct EventVec {
+    std::vector<cudaEvent_t> items;
+    EventVec() = default;
+    EventVec(const EventVec&) = delete;
+    EventVec& operator=(const EventVec&) = delete;
+    ~EventVec() {
+        for (auto& e : items) {
+            if (e) cudaEventDestroy(e);
+            e = nullptr;
+        }
+    }
+};
+constexpr std::size_t kPrefillChunkRows = 4096;
 std::vector<std::uint32_t> read_u32(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("cannot open " + path);
@@ -127,9 +148,16 @@ std::array<chain::Norm, 2> exchange_norms(const hx::LayerBlob& blob, const std::
 }
 
 struct Runner {
+    Runner() = default;
+    Runner(const Runner&) = delete;
+    Runner& operator=(const Runner&) = delete;
+    ~Runner() { release(); }
+
     std::size_t R = 0;  // total rows
-    float *h, *hn, *q, *k, *v, *iq, *ik, *attn, *part[2], *g, *u, *ye, *ys, *xt, *raw, *scratch, *scores;
-    std::uint32_t *sel, *sel_count, *ids_d, *maps_d, *row_seq;
+    float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr;
+    float *attn = nullptr, *part[2] = {nullptr, nullptr}, *g = nullptr, *u = nullptr, *ye = nullptr, *ys = nullptr;
+    float *xt = nullptr, *raw = nullptr, *scratch = nullptr, *scores = nullptr;
+    std::uint32_t *sel = nullptr, *sel_count = nullptr, *ids_d = nullptr, *maps_d = nullptr, *row_seq = nullptr;
     chain::ScalarStore* residual_d = nullptr;
     cu::MsaPrep msa_prep;
     cu::select::PickRow* picks_d = nullptr;
@@ -145,7 +173,7 @@ struct Runner {
     static constexpr std::uint32_t kRegion = kJobRing / 2;
     std::array<cudaEvent_t, 2> retired{};
     unsigned region = 0;
-    fp::F32Job* jobs_d;
+    fp::F32Job* jobs_d = nullptr;
     std::uint32_t* kv_map = nullptr;  // k/v grouped call: xmap [4R] then ymap [4R]
     int sms = [] { int n = 0; cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0); return n; }();
     fp::F32Job* jobs_h = nullptr;
@@ -154,27 +182,28 @@ struct Runner {
     std::uint32_t* maps_h = nullptr;
     unsigned max_blocks = 1;
 
-    void release() {
+    void release() noexcept {
         msa_prep.reset();
-        for (void* p : {static_cast<void*>(h), static_cast<void*>(hn), static_cast<void*>(q), static_cast<void*>(k), static_cast<void*>(kv_map),
-                        static_cast<void*>(iq), static_cast<void*>(ik), static_cast<void*>(attn), static_cast<void*>(part[0]),
-                        static_cast<void*>(g), static_cast<void*>(u), static_cast<void*>(ye), static_cast<void*>(ys),
-                        static_cast<void*>(xt), static_cast<void*>(raw), static_cast<void*>(scratch), static_cast<void*>(scores),
-                        static_cast<void*>(sel), static_cast<void*>(sel_count), static_cast<void*>(ids_d), static_cast<void*>(maps_d),
-                        static_cast<void*>(row_seq), static_cast<void*>(picks_d), static_cast<void*>(score_sequences_d),
-                        static_cast<void*>(score_tiles_d), static_cast<void*>(jobs_d), static_cast<void*>(residual_d)})
-            cudaFree(p);
-        score_sequences_d = nullptr;
-        score_tiles_d = nullptr;
+        auto free_dev = [](auto*& p) {
+            if (p) cudaFree(p);
+            p = nullptr;
+        };
+        free_dev(h); free_dev(hn); free_dev(q); free_dev(k); v = nullptr;
+        free_dev(kv_map); free_dev(iq); free_dev(ik); free_dev(attn);
+        free_dev(part[0]); part[1] = nullptr;
+        free_dev(g); free_dev(u); free_dev(ye); free_dev(ys);
+        free_dev(xt); free_dev(raw); free_dev(scratch); free_dev(scores);
+        free_dev(sel); free_dev(sel_count); free_dev(ids_d); free_dev(maps_d);
+        free_dev(row_seq); free_dev(picks_d); free_dev(score_sequences_d);
+        free_dev(score_tiles_d); free_dev(jobs_d); free_dev(residual_d);
         score_tile_count = 0;
-        cudaFreeHost(jobs_h);
-        jobs_h = nullptr;
-        cudaFreeHost(maps_h);
-        maps_h = nullptr;
+        if (jobs_h) { cudaFreeHost(jobs_h); jobs_h = nullptr; }
+        if (maps_h) { cudaFreeHost(maps_h); maps_h = nullptr; }
         for (auto& event : retired) {
-            cudaEventDestroy(event);
+            if (event) cudaEventDestroy(event);
             event = nullptr;
         }
+        R = 0;
     }
     void alloc(std::size_t rows, unsigned mb) {
         (void)cu::plan_msa_attention(rows, attn_legacy);
@@ -395,6 +424,10 @@ struct Runner {
 
 // Live hand-off (strix-minimax-rank --offload-listen): frame {u32 'MMRX', u32 layer, u64 rows, u64 bytes} + bytes.
 struct Sender {
+    Sender() = default;
+    Sender(const Sender&) = delete;
+    Sender& operator=(const Sender&) = delete;
+    ~Sender() { close(); }
     SOCKET s = INVALID_SOCKET;
     void open(const std::string& hp) {
         const auto c = hp.find(':');
@@ -454,6 +487,27 @@ struct Sender {
 // Weights of every layer for the timing mode: resident layers in one device buffer each; streamed layers as pinned
 // host blobs, copied into two alternating device slots on a copy stream.
 struct Store {
+    Store() = default;
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+    ~Store() { release(); }
+
+    void release() noexcept {
+        if (copy) {
+            cudaStreamSynchronize(copy);
+            cudaStreamDestroy(copy);
+            copy = nullptr;
+        }
+        for (auto*& p : dev) { if (p) { cudaFree(p); p = nullptr; } }
+        for (auto*& p : pinned) { if (p) { cudaFreeHost(p); p = nullptr; } }
+        for (auto*& p : slot) { if (p) { cudaFree(p); p = nullptr; } }
+        if (exchange_norms_d) { cudaFree(exchange_norms_d); exchange_norms_d = nullptr; }
+        for (auto& e : ready) { if (e) { cudaEventDestroy(e); e = nullptr; } }
+        for (auto& e : free_) { if (e) { cudaEventDestroy(e); e = nullptr; } }
+        for (auto*& p : stage) { if (p) { cudaFreeHost(p); p = nullptr; } }
+        for (auto& e : stage_free) { if (e) { cudaEventDestroy(e); e = nullptr; } }
+    }
+
     std::vector<hx::LayerBlob> meta;            // offsets (bytes cleared after placement)
     std::vector<std::uint8_t*> dev;             // resident layers: device copy
     std::vector<std::uint8_t*> pinned;          // streamed layers: pinned host copy
@@ -669,7 +723,7 @@ int main(int argc, char** argv) {
         }
         if (!std::ranges::all_of(rope, [](float entry) { return std::isfinite(entry); }))
             throw std::runtime_error("MMPREP refused MiniMax RTX nonfinite rotary table");
-        const float* rope_d = dupload(rope);
+        const DevPtr<float> rope_d(dupload(rope));
         // embedding rows gathered on the host (BF16 -> FP32 is exact; keeps 2.5 GB of device memory for weights)
         std::vector<std::uint16_t> table;
         {
@@ -679,9 +733,11 @@ int main(int argc, char** argv) {
         }
         auto input_gain = pack.floats(kP + "layers.0.input_layernorm.weight");
         for (float& gain : input_gain) gain = 1.0F + gain;
-        float* input_gain_d = dupload(input_gain);
-        auto* input_norm_d = dupload(std::vector<chain::Norm>{{1e-6F, input_gain_d, nullptr, nullptr, chain::RmsOrder::bank_halving}});
-        std::vector<cudaEvent_t> layer_done(kLayers);
+        DevPtr<float> input_gain_d(dupload(input_gain));
+        DevPtr<chain::Norm> input_norm_d(dupload(std::vector<chain::Norm>{{1e-6F, input_gain_d.get(), nullptr, nullptr, chain::RmsOrder::bank_halving}}));
+        EventVec layer_done_owner;
+        layer_done_owner.items.resize(kLayers, nullptr);
+        auto& layer_done = layer_done_owner.items;
         for (auto& e : layer_done) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync), "event");
 
         // timing mode: every layer loaded once (resident or pinned), before any prompt
@@ -802,10 +858,7 @@ int main(int argc, char** argv) {
         }
 
         if (layer_cut) {
-            run_layercut(cut_cfg, st, table, input_norm_d, rope_d, prompts[0].tokens, send_to, cut_pair_identity, repeat, codec_bp, abab_xport);
-            cudaFree(st.exchange_norms_d);
-            cudaFree(input_norm_d);
-            cudaFree(input_gain_d);
+            run_layercut(cut_cfg, st, table, input_norm_d.get(), rope_d.get(), prompts[0].tokens, send_to, cut_pair_identity, repeat, codec_bp, abab_xport);
             return 0;
         }
         // groups: gate mode = all prompts batched in one pass; timing mode = one prompt at a time
@@ -837,32 +890,72 @@ int main(int argc, char** argv) {
                 for (std::size_t r = 0; r < rows; ++r) row_seq.push_back(static_cast<std::uint32_t>(s));
                 max_rows = std::max(max_rows, rows);
             }
+            struct SeqMemGuard {
+                std::vector<cu::SeqView>& seqs;
+                ~SeqMemGuard() {
+                    for (auto& s : seqs) {
+                        if (s.k) { cudaFree(s.k); s.k = nullptr; }
+                        if (s.v) { cudaFree(s.v); s.v = nullptr; }
+                    }
+                }
+            } seq_mem_guard{seqs};
             auto index_cache = cu::msa_index_cache(nullptr, max_rows, kLayers);
-            auto* index_keys = dalloc<std::uint16_t>(index_cache.sequence_stride * seqs.size());
-            index_cache.base = index_keys;
+            DevPtr<std::uint16_t> index_keys(dalloc<std::uint16_t>(index_cache.sequence_stride * seqs.size()));
+            index_cache.base = index_keys.get();
             for (unsigned s = 0; s < seqs.size(); ++s)
-                seqs[s].ik = index_keys + index_cache.offset(s, 0, 0);
+                seqs[s].ik = index_keys.get() + index_cache.offset(s, 0, 0);
 
             const std::size_t R = tokens.size();
+            const unsigned max_blocks = static_cast<unsigned>((max_rows + 127) / 128);
+            const bool chunked = R > kPrefillChunkRows;
+            struct Chunk {
+                std::size_t seq_idx = 0;
+                std::uint32_t pos0 = 0;
+                std::uint32_t rows = 0;
+                std::size_t global_row0 = 0;
+            };
+            std::vector<Chunk> chunks;
+            std::size_t max_chunk_rows = R;
+            if (chunked) {
+                max_chunk_rows = 0;
+                for (std::size_t s = 0; s < seqs.size(); ++s) {
+                    for (std::uint32_t c0 = 0; c0 < seqs[s].rows; c0 += static_cast<std::uint32_t>(kPrefillChunkRows)) {
+                        const std::uint32_t cn = static_cast<std::uint32_t>(std::min<std::size_t>(kPrefillChunkRows, seqs[s].rows - c0));
+                        chunks.push_back({s, c0, cn, static_cast<std::size_t>(seqs[s].row0) + c0});
+                        max_chunk_rows = std::max<std::size_t>(max_chunk_rows, cn);
+                    }
+                }
+            }
+            DevPtr<float> h_all(chunked ? dalloc<float>(R * kHidden) : nullptr);
+            DevPtr<float> hn_all(chunked ? dalloc<float>(R * kHidden) : nullptr);
+            DevPtr<strix::attn::SelectedBlockSequence> chunk_seq_d(chunked ? dalloc<strix::attn::SelectedBlockSequence>(1) : nullptr);
             Runner run;
-            run.alloc(R, static_cast<unsigned>((max_rows + 127) / 128));
+            run.alloc(max_chunk_rows, max_blocks);
             std::vector<strix::attn::SelectedBlockSequence> attention_seqs;
             attention_seqs.reserve(seqs.size());
             for (const auto& seq : seqs) attention_seqs.push_back(cu::msa_attention_sequence(seq));
-            auto* seqs_d = dupload(attention_seqs);
-            run.row_seq = dupload(row_seq);
-            run.prepare_msa_geometry(seqs, index_cache);
-            run.prepare_msa_rows(seqs, kLayers, rope_d, rotary_positions);
+            DevPtr<strix::attn::SelectedBlockSequence> seqs_d(dupload(attention_seqs));
+            if (!chunked) {
+                run.row_seq = dupload(row_seq);
+                run.prepare_msa_geometry(seqs, index_cache);
+                run.prepare_msa_rows(seqs, kLayers, rope_d.get(), rotary_positions);
+            } else {
+                run.row_seq = dupload(std::vector<std::uint32_t>(run.R, 0));
+            }
             // state blobs (pinned: the per-layer copies are asynchronous; a sender thread reads them after the layer's event)
-            std::vector<std::uint8_t*> blobs[2];
+            std::vector<HostPtr<std::uint8_t>> blobs[2];
             for (unsigned r = 0; r < 2; ++r)
                 for (const auto& s : seqs) {
                     std::uint8_t* b = nullptr;
                     ck(cudaHostAlloc(reinterpret_cast<void**>(&b), static_cast<std::size_t>(s.rows) * kLayers * 1280, cudaHostAllocDefault), "pinned blob");
-                    blobs[r].push_back(b);
+                    blobs[r].emplace_back(b);
                 }
-            std::uint32_t* emb_h = nullptr;
-            ck(cudaHostAlloc(reinterpret_cast<void**>(&emb_h), R * kHidden * 4, cudaHostAllocDefault), "embed staging");
+            HostPtr<std::uint32_t> emb_h;
+            {
+                std::uint32_t* raw_emb = nullptr;
+                ck(cudaHostAlloc(reinterpret_cast<void**>(&raw_emb), max_chunk_rows * kHidden * 4, cudaHostAllocDefault), "embed staging");
+                emb_h.reset(raw_emb);
+            }
             // layer_done[L] is recorded by this thread; a sender waits on the host counter first (synchronizing on an event
             // that is not recorded yet returns at once: the 18:47 measurement senders shipped unwritten blobs)
             std::mutex rec_m;
@@ -872,19 +965,66 @@ int main(int argc, char** argv) {
                 for (std::size_t s = 0; s < seqs.size(); ++s)
                     for (unsigned r = 0; r < 2; ++r)
                         cu::export_layer(seqs[s], index_cache.layer_stride, L, r, 0, seqs[s].rows,
-                            blobs[r][s] + static_cast<std::size_t>(L) * seqs[s].rows * 1280, nullptr);
+                            blobs[r][s].get() + static_cast<std::size_t>(L) * seqs[s].rows * 1280, nullptr);
                 ck(cudaEventRecord(layer_done[L], nullptr), "layer event");
                 std::lock_guard<std::mutex> lk(rec_m);
                 recorded = L + 1;
                 rec_cv.notify_all();
             };
             auto start = [&]() {
-                for (std::size_t r = 0; r < R; ++r) {
-                    const std::uint16_t* src = table.data() + static_cast<std::size_t>(tokens[r]) * kHidden;
-                    for (unsigned i = 0; i < kHidden; ++i) emb_h[r * kHidden + i] = static_cast<std::uint32_t>(src[i]) << 16U;
+                if (!chunked) {
+                    for (std::size_t r = 0; r < R; ++r) {
+                        const std::uint16_t* src = table.data() + static_cast<std::size_t>(tokens[r]) * kHidden;
+                        for (unsigned i = 0; i < kHidden; ++i) emb_h.get()[r * kHidden + i] = static_cast<std::uint32_t>(src[i]) << 16U;
+                    }
+                    ck(cudaMemcpy(run.h, emb_h.get(), R * kHidden * 4, cudaMemcpyHostToDevice), "embed rows");
+                    cu::rmsnorm(run.h, input_norm_d.get(), run.hn, R, nullptr);
+                } else {
+                    for (std::size_t c0 = 0; c0 < R; c0 += max_chunk_rows) {
+                        const std::size_t cn = std::min(max_chunk_rows, R - c0);
+                        for (std::size_t r = 0; r < cn; ++r) {
+                            const std::uint16_t* src = table.data() + static_cast<std::size_t>(tokens[c0 + r]) * kHidden;
+                            for (unsigned i = 0; i < kHidden; ++i) emb_h.get()[r * kHidden + i] = static_cast<std::uint32_t>(src[i]) << 16U;
+                        }
+                        ck(cudaMemcpy(h_all.get() + c0 * kHidden, emb_h.get(), cn * kHidden * 4, cudaMemcpyHostToDevice), "embed chunk");
+                        cu::rmsnorm(h_all.get() + c0 * kHidden, input_norm_d.get(), hn_all.get() + c0 * kHidden, cn, nullptr);
+                    }
                 }
-                ck(cudaMemcpy(run.h, emb_h, R * kHidden * 4, cudaMemcpyHostToDevice), "embed rows");
-                cu::rmsnorm(run.h, input_norm_d, run.hn, R, nullptr);
+            };
+            auto run_layer = [&](const hx::DevLayer& w, const chain::Norm* norms, unsigned L) {
+                if (!chunked) {
+                    run.layer(w, norms, L, seqs_d.get());
+                    return;
+                }
+                for (const auto& ch : chunks) {
+                    cu::SeqView sub = seqs[ch.seq_idx];
+                    sub.row0 = 0;
+                    sub.pos0 = ch.pos0;
+                    sub.rows = ch.rows;
+                    auto sub_ic = index_cache;
+                    sub_ic.base = sub.ik;
+                    if (run.R != ch.rows) {
+                        ck(cudaDeviceSynchronize(), "chunk resize");
+                        run.release();
+                        run.alloc(ch.rows, max_blocks);
+                        run.row_seq = dupload(std::vector<std::uint32_t>(run.R, 0));
+                        run.prepare_msa_geometry({&sub, 1}, sub_ic);
+                    } else if (run.index_cache.base != sub_ic.base || run.score_sequences_d == nullptr) {
+                        if (run.score_sequences_d != nullptr) { cudaFree(run.score_sequences_d); run.score_sequences_d = nullptr; }
+                        if (run.score_tiles_d != nullptr) { cudaFree(run.score_tiles_d); run.score_tiles_d = nullptr; run.score_tile_count = 0; }
+                        run.prepare_msa_geometry({&sub, 1}, sub_ic);
+                    }
+                    const auto att_seq = cu::msa_attention_sequence(sub);
+                    ck(cudaMemcpy(chunk_seq_d.get(), &att_seq, sizeof(att_seq), cudaMemcpyHostToDevice), "chunk attention seq");
+                    run.prepare_msa_rows({&sub, 1}, kLayers, rope_d.get(), rotary_positions);
+                    const std::size_t row_bytes = std::size_t{ch.rows} * kHidden * sizeof(float);
+                    const std::size_t off = ch.global_row0 * kHidden;
+                    ck(cudaMemcpyAsync(run.h, h_all.get() + off, row_bytes, cudaMemcpyDeviceToDevice, nullptr), "chunk h in");
+                    ck(cudaMemcpyAsync(run.hn, hn_all.get() + off, row_bytes, cudaMemcpyDeviceToDevice, nullptr), "chunk hn in");
+                    run.layer(w, norms, L, chunk_seq_d.get());
+                    ck(cudaMemcpyAsync(h_all.get() + off, run.h, row_bytes, cudaMemcpyDeviceToDevice, nullptr), "chunk h out");
+                    ck(cudaMemcpyAsync(hn_all.get() + off, run.hn, row_bytes, cudaMemcpyDeviceToDevice, nullptr), "chunk hn out");
+                }
             };
             std::printf("mm-rtx-prefill: group of %zu prompt(s), %zu rows, %.1f s since start\n", grp.size(), R, secs(t0, Clock::now()));
             std::fflush(stdout);
@@ -901,7 +1041,7 @@ int main(int argc, char** argv) {
                     ck(cudaMemcpy(norms_d, norms.data(), sizeof(norms), cudaMemcpyHostToDevice), "exchange norm upload");
                     const auto b = Clock::now();
                     t_load += secs(a, b);
-                    run.layer(hx::bind(blob, d), norms_d, L, seqs_d);
+                    run_layer(hx::bind(blob, d), norms_d, L);
                     export_all(L);
                     ck(cudaDeviceSynchronize(), "layer");
                     g_ph.lap(9);
@@ -944,7 +1084,7 @@ int main(int argc, char** argv) {
                                         rec_cv.wait(lk, [&] { return recorded > L; });
                                     }
                                     ck(cudaEventSynchronize(layer_done[L]), "layer done");
-                                    const std::uint8_t* p = blobs[r][0] + static_cast<std::size_t>(L) * block;
+                                    const std::uint8_t* p = blobs[r][0].get() + static_cast<std::size_t>(L) * block;
                                     if (codec_bp) {
                                         const auto e0 = Clock::now();
                                         const strix::bp_codec::Region reg{p, bytes, 2};  // BF16 rows
@@ -1037,7 +1177,7 @@ int main(int argc, char** argv) {
                             ck(cudaStreamWaitEvent(nullptr, st.ready[sl], 0), "wait ready");
                             base = st.slot[sl];
                         }
-                        run.layer(hx::bind(st.meta[L], base), st.exchange_norms_d + 2U * L, L, seqs_d);
+                        run_layer(hx::bind(st.meta[L], base), st.exchange_norms_d + 2U * L, L);
                         export_all(L);
                         if (sl >= 0) {
                             ck(cudaEventRecord(st.free_[sl], nullptr), "free");
@@ -1075,26 +1215,14 @@ int main(int argc, char** argv) {
                 for (unsigned r = 0; r < 2; ++r) {
                     const std::string p = out_dir + "/state-" + prompts[grp[s]].name + "-rank" + std::to_string(r) + ".bin";
                     std::ofstream o(p, std::ios::binary);
-                    o.write(reinterpret_cast<const char*>(blobs[r][s]), static_cast<std::streamsize>(static_cast<std::size_t>(seqs[s].rows) * kLayers * 1280));
+                    o.write(reinterpret_cast<const char*>(blobs[r][s].get()), static_cast<std::streamsize>(static_cast<std::size_t>(seqs[s].rows) * kLayers * 1280));
                     std::printf("mm-rtx-prefill: wrote %s (%.1f MB)%s\n", p.c_str(), static_cast<double>(seqs[s].rows) * kLayers * 1280 / 1e6,
                                 o ? "" : " FAILED");
                 }
             // release the group's buffers (the next group may be larger)
             ck(cudaDeviceSynchronize(), "group");
             run.release();
-            for (auto& s : seqs) {
-                cudaFree(s.k);
-                cudaFree(s.v);
-            }
-            cudaFree(index_keys);
-            cudaFree(seqs_d);
-            for (unsigned r = 0; r < 2; ++r)
-                for (auto* b : blobs[r]) cudaFreeHost(b);
-            cudaFreeHost(emb_h);
         }
-        cudaFree(st.exchange_norms_d);
-        cudaFree(input_norm_d);
-        cudaFree(input_gain_d);
         if (g_ph.on) {
             std::printf("mm-rtx-prefill: phases (s):");
             for (int i = 0; i < 10; ++i) std::printf(" %s %.3f", kPhase[i], g_ph.s[i]);

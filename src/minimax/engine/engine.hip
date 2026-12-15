@@ -220,6 +220,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     linears_opt = lin == nullptr || std::string(lin) == "opt" || std::string(lin) == "on";  // =load: loaded, switched off
     const char* moe = ::strix::levers::raw("STRIX_MM_MOE");
     moe_opt = moe == nullptr || std::string(moe) != "off";  // default ON (measurement: bitwise, decode -15.5 %, TTFT -10.5 %); =off
+    dense_raw_only = linears_loaded && linears_opt && moe_opt && pf_dense_qkv && pf_dense_o && pf_dense_mlp && pf_kv_tile == -1;
     if (!linears_opt || !moe_opt || strix::moe_core::route_tap_active())
         opt.step_rows = kMaxStepRows;
     if (const char* async_mode = ::strix::levers::raw("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
@@ -360,10 +361,12 @@ LoadReport Engine::Impl::load() {
     for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
         Layer& y = layers[L];
         const std::string lp = kP + "layers." + std::to_string(L) + ".", a = lp + "self_attn.", b = lp + "block_sparse_moe.";
-        lib.out_slice_later(y.q, a + "q_proj", rank * kQLocal, kQLocal);
-        lib.out_slice_later(y.k, a + "k_proj", rank * kKVLocal, kKVLocal);
-        lib.out_slice_later(y.v, a + "v_proj", rank * kKVLocal, kKVLocal);
-        lib.in_slice_later(y.o, a + "o_proj", rank * kQLocal, kQLocal);
+        if (!dense_raw_only) {
+            lib.out_slice_later(y.q, a + "q_proj", rank * kQLocal, kQLocal);
+            lib.out_slice_later(y.k, a + "k_proj", rank * kKVLocal, kKVLocal);
+            lib.out_slice_later(y.v, a + "v_proj", rank * kKVLocal, kKVLocal);
+            lib.in_slice_later(y.o, a + "o_proj", rank * kQLocal, kQLocal);
+        }
         if (linears_loaded) {
             y.rq = lib.raw_out(a + "q_proj", rank * kQLocal, kQLocal);
             y.rk = lib.raw_out(a + "k_proj", rank * kKVLocal, kKVLocal);
@@ -413,7 +416,7 @@ LoadReport Engine::Impl::load() {
                                                        : kP + "norm.weight"));
         y.moe = L >= kFirstMoe;
         if (!y.moe) {
-            mlp(y.dense, lp + "mlp.", kMlp, kDenseLocal);
+            if (!dense_raw_only) mlp(y.dense, lp + "mlp.", kMlp, kDenseLocal);
             if (linears_loaded)
                 y.rdense = mmoe::ExpertSlices{lib.raw_out(lp + "mlp." + kMlp[0], rank * kDenseLocal, kDenseLocal),
                                               lib.raw_out(lp + "mlp." + kMlp[1], rank * kDenseLocal, kDenseLocal),
@@ -451,13 +454,14 @@ LoadReport Engine::Impl::load() {
     }
     const std::uint64_t v0 = rank == 0 ? 0 : kVocabPad;
     vn = rank == 0 ? kVocabPad : kVocab - kVocabPad;
-    if (resident.head) lib.out_slice_later(head, "language_model.lm_head", v0, vn);
+    load_sp4_decode();
+    load_hybrid_rot_lut(v0);
+    const bool head_superseded = hybrid_head && ::strix::weight::hybrid_rot_lut::supersedes(hybrid_head.role);
+    if (resident.head && !head_superseded) lib.out_slice_later(head, "language_model.lm_head", v0, vn);
     lib.publish();  // every linear prepared, every raw slice uploaded: the one wait of the load
     hip_ok(hipDeviceSynchronize(), "load head");
     lib.release_staging();
     alloc();
-    load_sp4_decode();
-    load_hybrid_rot_lut(v0);
     if (const char* mo = strix::envcfg::text("STRIX_MM_MOMENTS_OUT"); mo != nullptr && *mo != '\0' && opt.rank == 0)
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
@@ -711,12 +715,32 @@ void Engine::Impl::alloc() {
         hip_ok(hipMalloc(&lin_ws, wb), "linear workspace");
         hip_ok(hipMemset(lin_ws, 0, wb), "linear workspace");
     }
+    if (pf != nullptr && pf->options().depth < pf_group) {
+        if (pf_group_explicit)
+            throw std::invalid_argument("STRIX_MM_PFX_DEPTH must be >= STRIX_MM_PF_GROUP (slot reuse of the interleaved schedule)");
+        // The default width follows a narrower explicit exchange depth (one TX / RX slot per interleaved chunk).
+        pf_group = strix::pair::prefill_group::width_for_depth(pf_group, pf->options().depth);
+        std::fprintf(stderr, "mm rank %u: prefill group width %u (STRIX_MM_PFX_DEPTH)\n", static_cast<unsigned>(opt.rank), pf_group);
+    }
+    const bool have_pf_group = pf != nullptr || pf_comm_interleave;
+    strix::pair::prefill_group::MoeWorkspaces pf_workspaces{};
+    if (have_pf_group) {
+        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
+        pf_workspaces = strix::pair::prefill_group::moe_workspaces(
+            moe_opt, opt.slots, pf_group, pf_moe_group, pf_slots_rows, opt.max_rows);
+        pf_moe_cap = pf_workspaces.prompt_width;
+        pf_sws_rows = pf_workspaces.slot_rows;
+    }
     if (moe_opt) {
         const std::size_t wb = mmoe::moe_workspace_bytes();
         hip_ok(hipMalloc(&moe_ws.base, wb), "moe workspace");
         hip_ok(hipMemset(moe_ws.base, 0, wb), "moe workspace");
         pf_ws_bytes = mmoe::prefill_moe_workspace_bound(opt.max_rows);
         if (model_fast_i4) pf_ws_bytes += mmoe::kI4GroupTableBytes;  // IU4 groups beside gate_up EXL3 down items
+        // When no long-prompt group workspace is allocated, size pf_ws to cover multi-slot pf_sws so both alias one
+        // single device buffer (same default stream, never concurrent; saves ~2.10 GiB/rank).
+        if (have_pf_group && pf_moe_cap <= 1 && pf_sws_rows != 0)
+            pf_ws_bytes = std::max(pf_ws_bytes, mmoe::prefill_moe_group_workspace_bound(pf_sws_rows));
         hip_ok(hipMalloc(&pf_ws, pf_ws_bytes), "prefill moe workspace");
         if (i4_shadow) {
             i4_shadow_outputs = dalloc<float>(2U * T * kHidden);
@@ -759,38 +783,32 @@ void Engine::Impl::alloc() {
     }
     part = dalloc<float>(T * kHidden);
     remote = dalloc<float>(T * kHidden);
-    if (pf != nullptr && pf->options().depth < pf_group) {
-        if (pf_group_explicit)
-            throw std::invalid_argument("STRIX_MM_PFX_DEPTH must be >= STRIX_MM_PF_GROUP (slot reuse of the interleaved schedule)");
-        // The default width follows a narrower explicit exchange depth (one TX / RX slot per interleaved chunk).
-        pf_group = strix::pair::prefill_group::width_for_depth(pf_group, pf->options().depth);
-        std::fprintf(stderr, "mm rank %u: prefill group width %u (STRIX_MM_PFX_DEPTH)\n", static_cast<unsigned>(opt.rank), pf_group);
-    }
-    if (pf != nullptr || pf_comm_interleave) {  // at start-up: no multi-GB allocation inside a prefill (KFD queue eviction)
-        pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
-        const auto workspaces = strix::pair::prefill_group::moe_workspaces(
-            moe_opt, opt.slots, pf_group, pf_moe_group, pf_slots_rows, opt.max_rows);
-        pf_moe_cap = workspaces.prompt_width;
+    if (have_pf_group) {  // at start-up: no multi-GB allocation inside a prefill (KFD queue eviction)
         if (pf_moe_cap > 1) {
             pf_gws_bytes = mmoe::prefill_moe_group_workspace_bound(static_cast<std::uint32_t>(pf_moe_cap * T));
             hip_ok(hipMalloc(&pf_gws, pf_gws_bytes), "prefill group moe workspace");
             std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                          static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
         }
-        pf_sws_rows = workspaces.slot_rows;
         if (pf_sws_rows) {
             pf_sws_bytes = mmoe::prefill_moe_group_workspace_bound(pf_sws_rows);
+            const char* alias_note = "";
             if (pf_gws != nullptr && pf_gws_bytes >= pf_sws_bytes) {
                 pf_sws = pf_gws;  // the long-prompt workspace already covers it (same stream, never concurrent)
                 pf_sws_bytes = pf_gws_bytes;
+                alias_note = ", aliased with pf_gws";
+            } else if (pf_ws != nullptr && pf_ws_bytes >= pf_sws_bytes) {
+                pf_sws = pf_ws;  // single-chunk prefill workspace already covers it (same stream, never concurrent)
+                pf_sws_bytes = pf_ws_bytes;
+                alias_note = ", aliased with pf_ws";
             } else {
                 hip_ok(hipMalloc(&pf_sws, pf_sws_bytes), "prefill multi-slot moe workspace");
             }
-            std::fprintf(stderr, "mm rank %u: multi-slot prefill MoE group up to %u rows (workspace %.2f GiB)\n",
-                         static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0);
+            std::fprintf(stderr, "mm rank %u: multi-slot prefill MoE group up to %u rows (workspace %.2f GiB%s)\n",
+                         static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0, alias_note);
         }
         for (unsigned g = 1; g < pf_group; ++g) {
-            if (workspaces.separate_routes()) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
+            if (pf_workspaces.separate_routes()) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
             grp_h.push_back(dalloc<float>(T * kHidden));
             grp_hn.push_back(dalloc<float>(T * kHidden));
             if (pf_comm_interleave) {
@@ -993,16 +1011,19 @@ void Engine::Impl::load_hybrid_rot_lut(std::uint64_t vocab_first) {
         return;
     }
     hybrid = ::strix::hip_rot_lut::HybridDevice::open(minimax::hybrid_rot_lut::kFamily, request, regime,
-                                                      static_cast<unsigned>(kGatherRows), std::cerr);
+                                                      static_cast<unsigned>(kGatherRows), std::cerr,
+                                                      hy::RowWindow{vocab_first, vn});
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab_first, vn, std::cerr);
     if (!hybrid_head) {
         hybrid = {};
         return;
     }
-    std::printf("mm rank %u: hybrid rot-lut head on (%s, vocabulary [%llu, +%llu), serves %s, +%.3f GiB resident next to the "
-                "trellis image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(),
+    const bool replaces = hy::supersedes(hybrid_head.role);
+    std::printf("mm rank %u: hybrid rot-lut head on (%s, vocabulary [%llu, +%llu), serves %s, %.3f GiB %s; routed experts unchanged)\n",
+                opt.rank, hybrid.tag().c_str(),
                 static_cast<unsigned long long>(vocab_first), static_cast<unsigned long long>(vn),
-                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0);
+                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0,
+                replaces ? "replaces the trellis head" : "resident next to the trellis image");
     std::fflush(stdout);
 }
 
@@ -1445,6 +1466,8 @@ void Engine::set_xfer(bool on) {
 bool Engine::xfer() const { return impl_->xfer_on; }
 void Engine::set_linears_opt(bool on) {
     if (on && !impl_->linears_loaded) throw std::logic_error("set_linears_opt: load with STRIX_MM_LINEARS=load|opt");
+    if (!on && impl_->dense_raw_only)
+        throw std::logic_error("set_linears_opt(false): load with STRIX_MM_LINEARS=load to retain fallback trellis copies");
     impl_->linears_opt = on;
 }
 bool Engine::linears_opt() const { return impl_->linears_opt; }
