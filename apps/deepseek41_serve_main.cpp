@@ -857,12 +857,19 @@ std::unique_ptr<VisionStack> make_vision_stack(const Args& a, const strix::deeps
     o.lm_width = target.hidden_size;
     o.limits.max_bytes = limits.max_image_bytes;
     o.limits.max_pixels = limits.max_pixels;
+    st->adapter->pin_projector_keys();
+    const auto retire = [stack = st.get()] {
+        stack->adapter->detach_uploaded_weights();
+        stack->weights = {};  // the rotary tower needs no host position table
+        stack->source.release_payload();
+    };
     if (vis::resident_from_env()) {
         st->encoder->load(st->weights);
         // Every first-use cost of the first image moves here: projector panels, the workspace of the largest admitted
         // image, and (STRIX_VISION_WARMUP, default 1) one grey image through the whole encode path.
         const bool warm_up = strix::envcfg::flag("STRIX_VISION_WARMUP", true);
         const vis::PrepareReport r = vis::prepare_backend(*st->adapter, *st->encoder, st->weights, warm_up);
+        retire();
         const std::string warm = warm_up ? std::to_string(r.warmup_rows) + " rows " + std::to_string(static_cast<long>(r.warmup_ms)) + " ms" : "off";
         std::fprintf(stderr, "vision: resident tower + %zu projector panels, workspace for %u rows, %.1f MiB on the device, %.1f MiB pinned staging (%.0f ms); warm-up %s\n",
                      r.linears, r.reserved_rows, static_cast<double>(st->encoder->device_bytes()) / 1048576.0,
@@ -870,7 +877,11 @@ std::unique_ptr<VisionStack> make_vision_stack(const Args& a, const strix::deeps
     } else {
         auto* const enc = st->encoder.get();
         const auto* const w = &st->weights;
-        o.on_first_encode = [enc, w] { enc->load(*w); };
+        o.on_first_encode = [enc, w, adapter = st->adapter.get(), retire] {
+            enc->load(*w);
+            for (const auto& [weight, bias] : adapter->projector_linears()) enc->prepare_linear(weight, bias);
+            retire();
+        };
         o.on_first_encode_failure = [enc] { enc->unload(); };
     }
     st->bridge = std::make_shared<vis::ApiMediaBridge>(*st->adapter, *st->encoder, st->weights, st->cache.get(), st->interner, std::move(o));

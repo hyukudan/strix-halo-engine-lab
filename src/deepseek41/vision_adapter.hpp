@@ -47,6 +47,9 @@ public:
     vision::ResizeRule resize() const override;
     vision::PatchGrid patches(const vision::Image& image) const override;
     void bind(vision::WeightSource& source, vision::EncoderWeights& weights) override;
+    // Call on the final adapter instance, before preparing both resident panels.
+    void pin_projector_keys();
+    void detach_uploaded_weights();
     void project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                  vision::ProjectedRows& out) override;
     vision::SpanLayout layout(const vision::PatchGrid& grid) const override;
@@ -75,6 +78,7 @@ private:
     VisionConfig config_;
     std::string sha_;
     VisionRecipe recipe_;
+    std::vector<std::uint16_t> delimiters_;
     vision::Tensor aligner_w1_, aligner_b1_, aligner_w2_, aligner_b2_, image_start_, image_newline_, image_end_;
 };
 

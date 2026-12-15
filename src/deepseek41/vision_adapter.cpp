@@ -282,6 +282,22 @@ void VisionAdapter::bind(vision::WeightSource& s, vision::EncoderWeights& w) {
         bad("projector tensor shapes differ from the configuration");
 }
 
+void VisionAdapter::pin_projector_keys() {
+    for (auto* t : {&aligner_w1_, &aligner_b1_, &aligner_w2_, &aligner_b2_}) t->panel_id = t;
+}
+
+void VisionAdapter::detach_uploaded_weights() {
+    const auto width = config_.projection_size;
+    delimiters_.resize(3ULL * width);
+    auto* dst = delimiters_.data();
+    for (auto* row : {&image_start_, &image_newline_, &image_end_}) {
+        copy_row(*row, dst, width);
+        *row = {dst, vision::Tensor::Type::bf16, width, 1};
+        dst += width;
+    }
+    for (auto* t : {&aligner_w1_, &aligner_b1_, &aligner_w2_, &aligner_b2_}) t->data = nullptr;
+}
+
 void VisionAdapter::project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                             vision::ProjectedRows& out) {
     if (!aligner_w1_) bad("project() before bind()");

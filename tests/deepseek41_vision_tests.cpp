@@ -309,6 +309,9 @@ void test_weight_source() {
     std::vector<std::byte> cut(w.bytes().begin(), w.bytes().end() - 64);
     vision::GgufWeights truncated(std::move(info), std::move(cut));
     CHECK(throws([&] { (void)truncated.tensor("vision.patch_embed.proj.weight"); }, "does not fit"));
+    w.release_payload();
+    CHECK(w.bytes().empty() && w.weight_map().empty() && !w.has("image_start"));
+    CHECK(throws([&] { (void)w.tensor("image_start"); }, "no tensor"));
 }
 
 void test_tables() {
