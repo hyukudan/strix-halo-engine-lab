@@ -359,6 +359,22 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     const std::string what = "block inter=" + std::to_string(inter) + " hidden=" + std::to_string(hidden) + " R=" + std::to_string(rows) +
                              (grouped ? " grouped chunk=" : " direct chunk=") + std::to_string(chunk);
     same(actual, expected, what);
+    if (grouped) {
+        const unsigned pairs = rows * top;
+        std::vector<std::uint32_t> slots(pairs);
+        for (unsigned i = 0; i < pairs; ++i) slots[l.inverse[i]] = i;
+        const Buffer<std::uint32_t> targets(slots);
+        const Buffer<float> direct(std::size_t{pairs} * hidden);
+        const rl::PairList mapped{count.data(), le.data(), lb.data(), nullptr,
+                                  static_cast<unsigned>(l.experts.size()), pairs, true, targets.data()};
+        ok(gpu::project_a8({d.down, {d.dn.span(), {}}, pairs, w.a_codes.span(), w.a_steps.span(), direct.span(), mapped, chunk}, nullptr));
+        ok(hipDeviceSynchronize());
+        const auto ordered = w.pair_out.read();
+        std::vector<float> reference(ordered.size());
+        for (unsigned i = 0; i < pairs; ++i)
+            std::copy_n(ordered.data() + std::size_t{l.inverse[i]} * hidden, hidden, reference.data() + std::size_t{i} * hidden);
+        same(direct.read(), reference, what + " mapped down");
+    }
     if (grouped && chunk == rl::kWmmaChunk) {
         // Also verify combine_pairs with optional shared addition matches FMA-fold + shared bit for bit.
         const auto shared_host = random_values(std::size_t{rows} * hidden, rows + 91U, 0.013F);

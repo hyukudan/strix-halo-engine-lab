@@ -137,6 +137,8 @@ struct PairList {
     const std::uint32_t* rows{};
     unsigned groups{}, pairs{};
     bool pair_inputs{};
+    // Optional distinct destination indices in [0, pairs), one per live pair.
+    const std::uint32_t* output_slots{};
 };
 
 inline constexpr unsigned kWmmaChunk = 32U;

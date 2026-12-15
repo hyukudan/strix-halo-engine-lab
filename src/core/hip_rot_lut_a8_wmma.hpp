@@ -98,20 +98,19 @@ __device__ __forceinline__ void accumulate_two_m16(const typename Format::Words&
     STRIX_WMMA_SCHED_BARRIER();
 }
 
-// Store 8 outputs of one 16-row half (m_base = 0 or 16) using a single stepped pointer so LICM
-// never allocates 16 separate row-index VGPRs.
+// Only live rows have a destination in the compact plan.
 template <class Epilogue>
-__device__ __forceinline__ void store_half(float* out, unsigned rows_stride, unsigned first_pair, unsigned base,
+__device__ __forceinline__ void store_half(const dev::Pairs& pairs, float* out, unsigned rows_stride, unsigned first_pair, unsigned base,
                                            unsigned count, unsigned m_base, unsigned lane_h, unsigned out_row,
                                            const float (&v0)[8], const float (&v1)[8]) {
     unsigned rm = m_base + lane_h;
-    float* dst = out + std::size_t{first_pair + base + rm} * rows_stride + out_row;
-    const std::size_t step2 = std::size_t{2U} * rows_stride;
     #pragma unroll
     for (unsigned e = 0U; e < 8U; ++e) {
-        if (base + rm < count) *dst = Epilogue::value(v0[e], v1[e]);
+        if (base + rm < count) {
+            const auto dst = pairs.destination(first_pair + base + rm);
+            out[std::size_t{dst} * rows_stride + out_row] = Epilogue::value(v0[e], v1[e]);
+        }
         rm += 2U;
-        dst += step2;
     }
 }
 
@@ -146,7 +145,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
         for (std::size_t idx = tid; idx < total; idx += Threads) {
             const unsigned p = first + static_cast<unsigned>(idx / live_n);
             const unsigned n = static_cast<unsigned>(idx % live_n);
-            w.out[std::size_t{p} * w.rows + n0 + n] = __int_as_float(0x7fc00000);
+            w.out[std::size_t{w.pairs.destination(p)} * w.rows + n0 + n] = __int_as_float(0x7fc00000);
         }
         return;
     }
@@ -251,7 +250,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 
             if constexpr (LaneMode == 1U) {
                 if (wave < (TileM / 16U) && live_row)
-                    store_half<Epilogue>(w.out, w.rows, first, base, count, wave * 16U, lane_h, out_row,
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, wave * 16U, lane_h, out_row,
                                          acc0[0], acc0[M - 1U]);
             } else if constexpr (LaneMode == 2U) {
                 const unsigned m_base = (wave >> 1U) * 16U;
@@ -274,7 +273,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         v0[e] = acc0[0][e] + rp0[2U * e * kTileN];
                         v1[e] = acc0[M - 1U][e] + rp1[2U * e * kTileN];
                     }
-                    store_half<Epilogue>(w.out, w.rows, first, base, count, m_base, lane_h, out_row, v0, v1);
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, m_base, lane_h, out_row, v0, v1);
                 }
                 __syncthreads();
             } else {
@@ -315,9 +314,9 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                     if constexpr (TileM == 32U) reduce_half(m, 16U * kTileN, acc1[m]);
                 }
                 if (sub + 1U == subs && wave == 0U && live_row) {
-                    store_half<Epilogue>(w.out, w.rows, first, base, count, 0U, lane_h, out_row, acc0[0], acc0[M - 1U]);
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 0U, lane_h, out_row, acc0[0], acc0[M - 1U]);
                     if constexpr (TileM == 32U)
-                        store_half<Epilogue>(w.out, w.rows, first, base, count, 16U, lane_h, out_row, acc1[0], acc1[M - 1U]);
+                        store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 16U, lane_h, out_row, acc1[0], acc1[M - 1U]);
                 }
             }
         }
@@ -335,7 +334,7 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
     const unsigned ksteps = s.groups() / s.lanes();
     const dev::WalkA8 w{{a.tiles[0].data(), a.tiles[Epilogue::kMatrices - 1].data()}, a.codes.data(), a.steps.data(),
                         a.out.data(),
-                        {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.pair_inputs},
+                        {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.output_slots, a.pairs.pair_inputs},
                         s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                         panels, s.groups(), 1U};
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
