@@ -35,6 +35,7 @@ int main() {
     for (unsigned i = 80; i < 100; ++i) preview->commit(i);
     check(preview->patch().force == close && metrics->thinking == 80 && state.patch().force == UINT32_MAX);
     state.commit(close);
+    check(!state.preview());
     state.commit(7);
     check(metrics->answer == 1 && metrics->interventions > 0);
     ThinkingLoopGuard collapse(close, 0, {});

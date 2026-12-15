@@ -220,6 +220,7 @@ struct BatchForward::Impl {
         if (!sampler.history) return;
         const auto vocab = model.config.vocab_size;
         auto shadow_state = rows.size() > 1 ? sampler.history->preview() : nullptr;
+        if (rows.size() > 1 && !shadow_state) return;  // already in the answer
         for (std::size_t i = 0; i < rows.size(); ++i) {
             if (i) {
                 // A later row is kept only if the previous pick matched its draft input.

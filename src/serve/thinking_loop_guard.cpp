@@ -8,6 +8,7 @@ unsigned ThinkingLoopGuard::budget(unsigned limit, unsigned effort, unsigned req
 }
 
 std::unique_ptr<SamplingHistory> ThinkingLoopGuard::preview() const {
+    if (closed_) return {};
     auto copy = std::make_unique<ThinkingLoopGuard>(*this);
     copy->metrics_.reset();
     return copy;
@@ -18,6 +19,7 @@ float ThinkingLoopGuard::uniq4() const noexcept {
 }
 
 void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
+    if (std::find(stops_.begin(), stops_.end(), token) != stops_.end()) return;
     if (closed_) {
         if (metrics_) ++metrics_->answer;
         return;
