@@ -446,7 +446,9 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             } else {
                 cmd.preset = profile::resolve_model_preset(*description, req.profile, route.backend, query, width);
                 const bool dense_cuda = entry.family == "qwen35" && route.backend == "cuda";
-                cmd.preset->append_options(cmd.args, dense_cuda ? "--preset-kv" : "--kv");
+                // Dense cohort servers already use FAST and native KV. Keep decode defaults out of their argv.
+                if (!serving || entry.family != "qwen35" || req.profile)
+                    cmd.preset->append_options(cmd.args, dense_cuda ? "--preset-kv" : "--kv");
                 cmd.placement = cmd.preset->placement;
             }
             if (native_pair) cmd.placement.reset();

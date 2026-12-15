@@ -529,6 +529,13 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     require(e4b_turbo.levers == Name::turbo, "E4B TURBO reaches the native TURBO resolver");
 
     const auto dense = strix::model_description::load((data / "models/qwen3.8-27b.toml").string());
+    for (const std::string backend : {"hip", "cuda"}) {
+        probes.host = backend == "hip" ? Platform::linux_host : Platform::windows_host;
+        const auto server = resolve(parse({"serve", "qwen3.8-27b", "--backend", backend, "--asset", "model.gguf"}),
+                                    entries, matrix, probes, "bin", exists, &dense);
+        require(server.executable.stem() == "strix-" + backend + "-qwen35-serve" &&
+                server.args == std::vector<std::string>{"--model", "model.gguf"}, "dense server native defaults");
+    }
     probes.host = Platform::windows_host;
     auto req = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--profile=turbo",
                       "--asset", "model.gguf", "--print-effective-config", "--", "--n-gen", "32"});

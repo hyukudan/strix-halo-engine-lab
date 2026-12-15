@@ -32,7 +32,13 @@ Options parse(int argc, char** argv) {
         const std::string_view flag = argv[i];
         const auto next = strix::cli::value_after(argc, argv, i);
         if (o.read(flag, next, o.engine.max_positions)) continue;
-        if (flag == "--no-mtp") o.engine.load_mtp = false;
+        if (flag == "--profile") {
+            if (std::string_view(next()) != "fast")
+                throw std::invalid_argument("CUDA dense serving supports only --profile fast");
+        } else if (flag == "--preset-kv") {
+            if (std::string_view(next()) != "native")
+                throw std::invalid_argument("CUDA dense serving supports only native KV");
+        } else if (flag == "--no-mtp") o.engine.load_mtp = false;
         else if (flag == "--no-graphs") o.engine.use_graphs = false;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }

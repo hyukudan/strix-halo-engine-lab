@@ -517,8 +517,8 @@ int main(int argc, char** argv) {
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
-        if (!loop.looped() && options.profile && *options.profile != strix::profile::Name::quality)
-            throw std::invalid_argument("--profile: this server resolves only quality at the native depth "
+        if (!loop.looped() && options.profile && *options.profile != strix::profile::Name::fast)
+            throw std::invalid_argument("--profile: this server resolves only fast at the native depth "
                                         "(a tier is the looped depth's)");
         // Before any load: a setting the looped lane cannot honor is refused by name, never accepted and dropped.
         q::admit_hip_loop_serve(loop, {.layer_pair = options.pair_cut != 0U, .tensor_pair = options.tensor_pair,
