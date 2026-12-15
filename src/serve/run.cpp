@@ -106,7 +106,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
-                    "  --pair --replica URL --replica URL [--placement replica] [-- ROUTER_OPTIONS]\n"
+                    "  (--pair|--cluster|--replicas) --replica URL ... (2..64) [--placement replica] [-- ROUTER_OPTIONS]\n"
                     "              (route to two running workers through strix-router, e.g. -- --preset optimal)\n"
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
@@ -127,7 +127,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             else if (arg == "--description") description = value(i);
             else if (pair::is_mode_option(arg))
                 pair::take_mode(pair_mode, arg, [&] { return value(i); });
-            else if (arg == "--pair") {
+            else if ((arg == "--pair" || arg == "--cluster" || arg == "--replicas")) {
                 if (request.pair) throw std::invalid_argument("duplicate --pair");
                 request.pair = true;
             } else if (arg == "--replica") request.pair_replicas.push_back(value(i));

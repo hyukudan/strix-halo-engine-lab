@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/core/parse_number.hpp"
 #include "strix/build_info.hpp"
+#include "strix/serve/replica_router.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/mode.hpp"
 #include "strix/profile/all_on.hpp"
@@ -53,7 +54,7 @@ constexpr std::string_view usage =
     "             [--vision FILE] (image input: the model's projector file, passed to the engine as --vision FILE)\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
-    "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
+    "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
     "       strix update | rollback\n";
 
 using Route = model::LaunchRoute;
@@ -231,7 +232,7 @@ Request parse(const std::vector<std::string>& args) {
             r.backend = value();
             if (r.backend != "hip" && r.backend != "cuda") invalid("--backend requires hip or cuda");
         }
-        else if (r.verb == Verb::serve && arg == "--pair" && !r.pair) r.pair = true;
+        else if (r.verb == Verb::serve && (arg == "--pair" || arg == "--cluster" || arg == "--replicas") && !r.pair) r.pair = true;
         else if (r.verb == Verb::serve && arg == "--replica") r.pair_replicas.push_back(value());
         else if (r.verb == Verb::serve && (arg == "--host" || arg == "--bind") && r.host.empty()) r.host = value();
         else if (r.verb == Verb::serve && arg == serve::kPrefixIntermediateOption && !r.prefix_intermediate_limit)
@@ -457,7 +458,8 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto& entry = model(entries, req.model);
     if (req.pair || !req.pair_replicas.empty()) {
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
-        if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
+        if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
+            invalid("--pair requires 2..64 --replica endpoints");
         if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||

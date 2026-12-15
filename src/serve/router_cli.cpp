@@ -185,7 +185,7 @@ std::string_view router_usage() noexcept {
     return
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
-        "  --pair                    route a model across exactly two running replicas\n"
+        "  --pair                    route a model across 2..64 running replicas\n"
         "  --adaptive-cluster FILE   identity-pinned v1 JSON prices for two replicas or one sharded leader\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"

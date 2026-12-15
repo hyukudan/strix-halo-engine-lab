@@ -37,8 +37,8 @@ int main(int argc, char** argv) {
         const auto& description_path = command.description_path;
         std::optional<strix::profile::Name> tier;
         if (!command.tier.empty()) tier = strix::profile::parse_tier(command.tier);
-        if (proxy_config.pair && (proxy_config.replicas.size() != 2U || description_path.empty()))
-            throw std::invalid_argument("--pair requires a model description and two --replica endpoints");
+        if (proxy_config.pair && (proxy_config.replicas.size() < 2U || description_path.empty()))
+            throw std::invalid_argument("--pair requires a model description and at least two --replica endpoints");
         if (proxy_config.replicas.empty()) { std::cout << strix::serve::router_usage(); return 2; }
         if (proxy_config.replicas.size() > strix::serve::ReplicaRouter::kMaxReplicas)
             throw std::invalid_argument("at most 64 replicas");

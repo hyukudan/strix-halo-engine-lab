@@ -1009,6 +1009,18 @@ void pair_router_options(const fs::path& data) {
     const std::vector<std::string> pair{"serve", "qwen4-35b-a3b", "--pair", "--replica", "http://a:8080",
                                         "--replica", "http://b:8080", "--port", "9000", "--dry-run"};
     auto with = [&](std::vector<std::string> extra) { auto args = pair; args.insert(args.end(), extra.begin(), extra.end()); return args; };
+    for (const auto* mode : {"--cluster", "--replicas", "--pair"}) {
+        auto cluster = with({"--replica", "http://c:8080", "--replica", "http://d:8080"});
+        cluster[2] = mode;
+        const auto line = dry(cluster);
+        require(line.find("http://c:8080") < line.find("http://d:8080") &&
+                line.find("http://d:8080") != std::string::npos, "four ordered replicas");
+        for (int i = 4; i < 64; ++i)
+            cluster.insert(cluster.end(), {"--replica", "host" + std::to_string(i) + ":8080"});
+        require(dry(cluster).find("host63:8080") != std::string::npos, "64 replicas");
+        cluster.insert(cluster.end(), {"--replica", "overflow:8080"});
+        refuses([&] { (void)dry(cluster); }, "2..64");
+    }
     const auto plain = dry(pair);
     require(plain.find("strix-router") != std::string::npos && plain.find("--preset") == std::string::npos,
             "a pair launch without router options keeps the incumbent router command");
