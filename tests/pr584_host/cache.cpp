@@ -64,6 +64,7 @@ struct Host {
     Prefill* prefill_ = &device;
     std::vector<std::vector<unsigned>> hist{std::vector<unsigned>(30720U, 42U)};
     std::vector<bool> d1_prefix{true};
+    std::vector<bool> d1_nonreusable{false};
 #include "cohort_continue.inc"
 #include "cohort_checkpoint.inc"
 };
@@ -91,6 +92,9 @@ void run() {
     require(h.restore(0U, native, 30720U) && !h.d1_prefix[0], "stale D1 marker after native restore");
     (void)h.continue_slot(0U, h.hist[0], tail, scores, h.d1_prefix[0]);
     require(h.device.whole == 2U && h.device.extended == 1U, "wrong cohort dispatch");
+    h.d1_nonreusable[0] = true;  // bounded replay / W4A4 slot state is never published
+    require(!h.capture(0U).owner, "non-reusable slot state was captured");
+    require(h.restore(0U, saved, 30720U) && !h.d1_nonreusable[0], "restore keeps a non-reusable marker");
 }
 }  // namespace cohort
 

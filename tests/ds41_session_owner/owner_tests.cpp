@@ -15,6 +15,7 @@
 #include "strix/pair/mode.hpp"
 #if __has_include("strix/deepseek41_serve_control.hpp")
 #include "strix/deepseek41_serve_control.hpp"
+#include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #endif
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
@@ -220,6 +221,8 @@ using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
 namespace serve=strix::serve;
 using Clock=std::chrono::steady_clock;
+// The lead binds Args defaults to the generated Flash 1214 sampling table above the extracted window.
+namespace sampling_defaults=strix::model_data::deepseek_v4_1_flash_1214::sampling;
 #include "reservation.inc"
 #include "args.inc"
 [[noreturn]] void poisoned(unsigned,const std::string& e){throw std::runtime_error(e);}
