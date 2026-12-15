@@ -168,6 +168,12 @@ public:
         if (prompt.find("DSML_TEST") != std::string::npos)
             script = "Reason</think>Checking.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
                      "</｜DSML｜ invoke>\n</｜DSML｜ calls><|im_end|>";
+        if (prompt.find("FANOUT") != std::string::npos) {
+            if (prompt.find("Plan the answer") != std::string::npos)
+                script = "Once</think>1. A\n2. B<|im_end|>";
+            else if (job.fork_frontier)
+                script = prompt.find("section 1 (") != std::string::npos ? "First<|im_end|>" : "Second<|im_end|>";
+        }
         const auto ids = tokenizer_->encode(script, true);
         GenerationStats stats;
         stats.prompt_tokens = job.prompt.size();
@@ -2124,6 +2130,21 @@ int main(int argc, char** argv) try {
     std::thread engine_thread([&] { queue.run(engine); });
     const std::string auth = "Authorization: Bearer secret\r\n";
     {
+        const auto path_chat = "/v1/chat/completions";
+        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"on"}})";
+        const auto fanout = http(port, "POST", path_chat, body_chat, auth);
+        check(fanout.status == 200 && fanout.body.find("FirstSecond") != std::string::npos &&
+              fanout.body.find("skeleton_branches") != std::string::npos &&
+              fanout.body.find("effective_wall_tps") != std::string::npos, "ordered skeleton receipt");
+        const auto events = http(port, "POST", path_chat,
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"stream":true})",
+            auth + "X-Strix-Skeleton: on\r\n");
+        check(events.status == 200 && events.body.find("skeleton_branches") != std::string::npos &&
+              events.body.find("[DONE]") != std::string::npos, "stream skeleton header");
+        check(http(port, "POST", path_chat, body_chat, auth + "X-Strix-Skeleton: off\r\n").status == 400,
+              "conflicting skeleton modes");
+        check(http(port, "POST", path_chat, R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"bad"}})",
+                   auth).status == 400, "invalid skeleton mode");
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
         for (const auto* path : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {

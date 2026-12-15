@@ -1,6 +1,8 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/skeleton_orchestrator.hpp"
+#include <thread>
 #include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
 #include "strix/levers.hpp"
@@ -409,6 +411,7 @@ struct ApiRequestScope {
     const HttpRequest& request;
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
+    std::jthread skeleton_worker;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
@@ -1883,7 +1886,40 @@ struct ApiService::Impl {
             job.cluster_lease = api_request_scope->cluster_lease;
         }
         if (api_request_scope) api_request_scope->attempted = true;
-        auto ticket = queue.submit(std::move(job));
+        std::shared_ptr<GenerationTicket> ticket;
+        SkeletonMode mode = SkeletonMode::off;
+        if (api_request_scope) {
+            auto value = api_request_scope->request.header("x-strix-skeleton");
+            const auto* options = body.find("strix");
+            const auto* field = options ? options->find("skeleton") : nullptr;
+            if (field) {
+                if (!field->is_string() || field->as_string().empty() ||
+                    (!value.empty() && value != field->as_string()))
+                    throw ApiError(400, "invalid_request_error", "expected one consistent skeleton mode", "strix.skeleton");
+                value = field->as_string();
+            }
+            if (value == "on") mode = SkeletonMode::on;
+            else if (value == "auto") mode = SkeletonMode::automatic;
+            else if (!value.empty() && value != "off") throw ApiError(400, "invalid_request_error", "expected auto, on or off", "strix.skeleton");
+        }
+        // A stateful session, structured decoder or family parser owns a
+        // single continuation. Preserve its original admission and output.
+        if (mode != SkeletonMode::off && config.http_slots >= 2 && !job.constraint && !job.output &&
+            !job.family_context && !job.embeds && !job.trace_emissions && !job.prompt_tail &&
+            job.session_id.empty() && job.cache_conversation.empty() && job.session.empty() &&
+            !body.find("tools") && !body.find("response_format") && !body.find("session") &&
+            SkeletonOrchestrator::should_parallelize(mode, tokenizer->decode(job.prompt, true), max_tokens)) {
+            ticket = std::make_shared<GenerationTicket>();
+            const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
+            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
+                                        thinking ? config.reasoning_end_marker : std::string{}};
+            api_request_scope->skeleton_worker = std::jthread(
+                [runner, ticket, job = std::move(job), id = current_request_id] {
+                    runner.run(job, *ticket, id);
+                });
+        } else {
+            ticket = queue.submit(std::move(job));
+        }
         if (!ticket) {
             if (api_request_scope) {
                 api_request_scope->observation.refused = true;
