@@ -1791,8 +1791,8 @@ struct ApiService::Impl {
             if (const auto* t = body.find("thinking"); !cap && t && t->is_object()) cap = t->find("budget_tokens");
             if (mode && (!mode->is_string() || (mode->as_string() != "off" && mode->as_string() != "on")))
                 throw ApiError(400, "invalid_request_error", "expected on or off", "strix.think_loop_guard");
-            const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()) : std::nullopt;
-            if (cap && (!limit || !*limit || *limit > UINT32_MAX || (mode && mode->as_string() == "off")))
+            const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()).value_or(0) : 0;
+            if (cap && (!limit || limit > UINT32_MAX || (mode && mode->as_string() == "off")))
                 throw ApiError(400, "invalid_request_error", "expected a positive budget with guard enabled", "strix.max_thinking_tokens");
             const auto end = tokenizer->find(config.reasoning_end_marker);
             if ((!mode || mode->as_string() != "off") &&
@@ -1805,7 +1805,7 @@ struct ApiService::Impl {
                 const auto numeric = exact_integer(effort && effort->is_number() ? effort->number_source() : word);
                 const auto level = numeric ? static_cast<unsigned>(*numeric) :
                     word == "max" ? 100U : word == "low" ? 50U : word == "minimal" ? 25U : 75U;
-                const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit.value_or(0)));
+                const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit));
                 std::vector<unsigned> boundaries, breakers;
                 for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
                     const auto ids = tokenizer->encode(piece, false);
