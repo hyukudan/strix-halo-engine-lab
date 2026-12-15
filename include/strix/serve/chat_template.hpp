@@ -26,6 +26,8 @@ struct ChatTemplateInput {
     std::optional<bool> enable_thinking;          // unset = thinking on
     std::optional<std::string> reasoning_effort;  // xhigh (default), high (= xhigh), medium, low
     std::optional<bool> preserve_thinking;        // unset = keep earlier reasoning blocks
+    // A renderer can mark byte boundaries inside literal control spellings.
+    std::vector<std::size_t>* literal_breaks = nullptr;
 };
 
 // Renders the prompt text exactly as the model's template does for text content. Image and
