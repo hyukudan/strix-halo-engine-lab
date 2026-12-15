@@ -38,7 +38,7 @@ ordered(
     "p->sampler_options = s.sampler_options;",
     "f.create=[loader]",
     "const auto& p=prepared(s);",
-    "return std::make_unique<Service>(p,loader(p));",
+    "return std::make_unique<Service>(p,loader(p),s.description);",
     'factories.install("minimax",',
 )
 ordered(

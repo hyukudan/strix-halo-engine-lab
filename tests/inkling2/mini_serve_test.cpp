@@ -1666,6 +1666,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         }
     }
     for (const auto* directory : {"", "DRAFTER_DIR"}) {
+        const PresetEnvRestore restore_tier;  // HIP FAST binds fast-wide as its tier default: its exports end here
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
         if (*directory) selection.arguments.insert(selection.arguments.end(), {"--dflash", directory});
         loaded.reset();

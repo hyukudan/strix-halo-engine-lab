@@ -115,7 +115,7 @@ static serve::Json scenario(unsigned mode,bool observed) {
  CHECK(calls==(mode==7?1U:mode==9?3U:2U));
  auto result=serve::Json::object();auto ts=serve::Json::array();
  for(const auto& t:{a,b}){bool done=false;auto ids=t->wait(std::chrono::milliseconds(0),done,false);CHECK(done);auto x=stats_json(t->stats());x.set("error",t->error());x.set("observed",t->observed());auto arr=serve::Json::array();for(auto id:ids)arr.push(static_cast<int>(id));x.set("ids",arr);ts.push(x);}
- const auto s=a->stats();CHECK(s.queue_ms>=119);if(s.first_token_ms)CHECK(std::abs(*s.first_token_ms-(7+(a->observed()?s.queue_ms:0)))<0.0001);
+ const auto s=a->stats();CHECK(s.queue_ms>=119);if(s.first_token_ms)CHECK(std::abs(*s.first_token_ms-(7+s.queue_ms))<0.0001);  // TTFT is measured from submission for every request
  auto q=queue.snapshot();CHECK(q.running==0&&q.queued==0&&q.busy_seconds>=0);
  auto total=serve::Json::array();for(auto n:{q.completed,q.failed,q.cancelled,q.prompt_tokens,q.cached_tokens,q.generated_tokens})total.push(static_cast<double>(n));
  auto o=queue.observed();double ttft_sum=0;std::uint64_t observed_requests=0;
