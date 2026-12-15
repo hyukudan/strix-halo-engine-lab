@@ -248,6 +248,13 @@ void serve_admission(const std::string& root) {
     // The native depth keeps the packed cohort route: nothing is refused there.
     const auto native = sv::resolve_loop_cli(sv::LoopCliArgs{}, std::nullopt, lookup);
     check(!native.looped(), "no --loop must be the native depth");
+    q::admit_hip_loop_serve(native, {.tier = Name::fast});
+    check(refusal([&] { q::admit_hip_loop_serve(native, {.tier = Name::quality}); }).find("--loop-spec") !=
+              std::string::npos, "quality without a spec must not fall through to FAST");
+    const auto off = sv::resolve_loop_cli(fixture(root, "off"), Name::quality, lookup);
+    check(!refusal([&] { q::admit_hip_loop_serve(off, {.tier = Name::quality}); }).empty(),
+          "quality serving cannot silently run at native depth");
+    q::admit_hip_loop_serve(looped, {.tier = Name::quality});
     q::admit_hip_loop_serve(native, {.layer_pair = true, .slots = 2U, .packed_rows = true, .group_rows = true,
                                      .prefix_cache = true, .sessions = true});
 }

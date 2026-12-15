@@ -110,9 +110,16 @@ struct HipLoopServeAsk {
     bool layer_pair = false, tensor_pair = false;
     unsigned slots = 1U;
     bool packed_rows = false, group_rows = false, prefix_cache = false, sessions = false;
+    std::optional<profile::Name> tier = {};
 };
 inline void admit_hip_loop_serve(const serve::LoopCliSetup& setup, const HipLoopServeAsk& ask) {
-    if (!setup.looped()) return;
+    if (!setup.looped()) {
+        if (ask.tier == profile::Name::quality)
+            throw std::invalid_argument("--profile quality requires --loop-spec MODEL.toml and a non-native --loop depth");
+        if (ask.tier && *ask.tier != profile::Name::fast)
+            throw std::invalid_argument("native HIP serving supports only --profile fast");
+        return;
+    }
     const char* refused = nullptr;
     if (ask.layer_pair) refused = "--pair-cut";
     else if (ask.slots != 1U) refused = "--slots other than 1";

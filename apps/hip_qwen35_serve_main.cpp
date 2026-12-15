@@ -517,18 +517,13 @@ int main(int argc, char** argv) {
             if (!tokenizer) tokenizer = sv::BpeTokenizer::load_gguf(options.model);
             return tokenizer->find(text);
         });
-        if (!loop.looped() && tier == strix::profile::Name::quality)
-            throw std::invalid_argument("--profile quality requires --loop-spec MODEL.toml and a non-native --loop depth");
-        if (!loop.looped() && options.profile && *options.profile != strix::profile::Name::fast)
-            throw std::invalid_argument("--profile: this server resolves only fast at the native depth "
-                                        "(a tier is the looped depth's)");
         // Before any load: a setting the looped lane cannot honor is refused by name, never accepted and dropped.
         q::admit_hip_loop_serve(loop, {.layer_pair = options.pair_cut != 0U, .tensor_pair = options.tensor_pair,
                                        .slots = options.explicit_slots ? options.slots : 1U,
                                        .packed_rows = options.explicit_packed_rows,
                                        .group_rows = options.explicit_group_rows,
                                        .prefix_cache = options.prefix_cache_mb != 0U,
-                                       .sessions = options.sessions});
+                                       .sessions = options.sessions, .tier = tier});
         if (!loop.looped() && (options.prefill.width || options.inspect || options.kv.kv.given() ||
                                options.kv.walk != q::hip_profile::DecodeWalk::tier || options.kv.bf16_tail))
             throw std::invalid_argument("this server's window, KV, attention and inspection options require a looped depth");
