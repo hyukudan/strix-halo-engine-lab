@@ -112,6 +112,12 @@ public:
     // Binds the lane-prompt pieces (bind_prompt_pieces) too: call it after set_phase_program.
     [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) {
         serve::CohortConfig config;
+        if (config.lagged_commit) {
+            const auto* reason = serve::lagged_commit_decline(drafts, lane_spec, lags_resident_greedy());
+            config.lagged_commit = reason == nullptr;
+            std::fprintf(stderr, "qwen HIP cohort lagged_commit requested=1 effective=%u reason=%s\n",
+                         config.lagged_commit ? 1U : 0U, reason ? reason : "admitted");
+        }
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
         if (drafts)

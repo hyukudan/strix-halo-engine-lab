@@ -158,6 +158,12 @@ selects one owner and the server then runs one request at a time.
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
 | 25–64 | Auto offers one proposal per lane at first-proposal acceptance of 0.45 or higher. Forced FAST or TURBO qualification (`STRIX_SERVE_COHORT_REGIMES=on`) also prices depths two and three by time per committed token at widths 25–32 when the lane windows and spare rows admit them. Four physical rows per lane exhaust the 128-row budget at width 32. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
 
+The HIP MTP cohort reports admission on startup when `STRIX_SPEC_LAGGED_COMMIT=1`.
+FAST and TURBO require the same device-resident continuation as EXACT. The current
+HIP MTP backend reports `resident-continuation-unavailable` for ordinary speculative
+rounds and reads replies synchronously. Packed slot rollback alone cannot supply
+the next round's device inputs. The switch defaults to off.
+
 One wide verifier pass is not one weight sweep: each family streams its weights once per
 launch of its own tile. At 128 physical rows:
 

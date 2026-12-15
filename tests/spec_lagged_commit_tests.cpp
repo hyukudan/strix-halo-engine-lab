@@ -873,6 +873,11 @@ int main() {
     }
     // Gate unit cases.
     {
+        using strix::serve::lagged_commit_decline;
+        static_assert(lagged_commit_decline(true, false, true) == nullptr);
+        static_assert(lagged_commit_decline(false, false, true) != nullptr);
+        static_assert(lagged_commit_decline(true, true, true) != nullptr);
+        static_assert(lagged_commit_decline(true, false, false) != nullptr);
         LaggedCommitGate off(false);
         LagRoundView v;
         v.covered = true;
