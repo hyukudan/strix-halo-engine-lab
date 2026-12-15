@@ -47,6 +47,13 @@ int main() try {
     if (auto result = writer.finish(); !result) throw std::runtime_error(result.detail);
     auto overlay = hy::Overlay::open(ds::kRoutedFamily, request, "test", std::cerr);
     const auto plan = ds::plan_routed(overlay.sites(), 3, experts, hidden, inter);
+    auto trusted = request;
+    trusted.trust_pinned_trailer = true;
+    if (hy::Overlay::probe(ds::kRoutedFamily, trusted).on()) throw std::runtime_error("trusted unpinned pack");
+    trusted.pin = overlay.admitted_pack().identity();
+    if (!hy::Overlay::probe(ds::kRoutedFamily, trusted).on()) throw std::runtime_error("rejected pinned pack");
+    trusted.pin->bytes[0] ^= 1U;
+    if (hy::Overlay::probe(ds::kRoutedFamily, trusted).on()) throw std::runtime_error("trusted wrong pack");
     Banks banks(overlay, plan, 3, hidden, inter, experts, k, rows, 1024 * 1024);
     Banks staged(overlay, plan, 3, hidden, inter, experts, k, rows, 1024 * 1024, true);
     std::vector<float> input(rows * hidden);

@@ -76,7 +76,7 @@ inline std::shared_ptr<const Source> admit_file(const std::string& path, const s
 
 // Admits a file against its own receipt (bytes, mtime_ns, match=true, matching sha256/admitted_sha256) and verifies
 // the open file's full SHA-256 against that receipt. Used for checkpoints without a single compiled-in release pin
-// (e.g. DeepSeek-V4.1-Flash-1214).
+// (e.g. DeepSeek-V4.1-Flash-1214). Explicit trust_metadata skips only the content read for trusted local files.
 inline std::shared_ptr<const Source> admit_file_from_receipt(const std::string& path, const std::string& receipt,
                                                              std::string* sha256_out = nullptr, bool trust_metadata = false) {
     const auto json = detail::parse_receipt_file(receipt);
