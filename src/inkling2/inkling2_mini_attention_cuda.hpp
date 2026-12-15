@@ -105,20 +105,27 @@ struct MiniCudaProjectedRoute {
     cuda_core::PreparedBf16Projection projection;
     __nv_bfloat16* key_cache;
     __nv_bfloat16* value_cache;
+    attn::kv_grouped_rows::Pages pages{};
+    kv::Form form = kv::Form::bf16;
+    kv::Writer writer = kv::Writer::standard;
 };
 
 inline bool mini_cuda_projected_route(LayerVisit visit, const MiniCudaAttentionRows& rows, MiniVisitKvCache cache,
                                       const float* features, const std::uint16_t* weights, MiniCudaProjectedRoute& route) {
     if (!valid_mini_visit(visit) || rows.first_position >= kMaxContext ||
         rows.count > kMaxContext - rows.first_position || !rows.keys || !rows.values || !rows.sinks ||
-        cache.form != kv::Form::bf16 || cache.host_keys || cache.pages || !mini_cuda_bias_in_attention(rows.count, nullptr, features, weights)) return false;
+        cache.host_keys || (!cache.pages && cache.form != kv::Form::bf16) ||
+        !mini_cuda_bias_in_attention(rows.count, nullptr, features, weights)) return false;
     const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
     static_assert(MiniPreparedGqaShape::kRelativeWidth == cuda_core::kPreparedProjectedBiasWidth);
     route = {{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale, cache.slots},
              {nullptr, rows.sinks, kRelativeExtent, window, cache.wrapped},
              {features, weights},
              reinterpret_cast<__nv_bfloat16*>(cache.keys),
-             reinterpret_cast<__nv_bfloat16*>(cache.values)};
+             reinterpret_cast<__nv_bfloat16*>(cache.values),
+             cache.pages,
+             cache.form,
+             cache.writer};
     return true;
 }
 
@@ -136,6 +143,12 @@ inline cudaError_t prepare_mini_cuda_attention_projected(LayerVisit visit, const
         append = {};
         declined = true;
         return cudaSuccess;
+    }
+    if (route.pages) {
+        return cuda_core::prepare_append_prepared_bf16(route.dims, route.shape, route.projection, rows.queries,
+                                                       rows.keys, rows.values, route.pages, route.form, route.writer,
+                                                       rows.first_position, rows.count, rows.output,
+                                                       cuda_core::FlashPipe::pad2, failure, append, declined);
     }
     return cuda_core::prepare_append_prepared_bf16(route.dims, route.shape, route.projection, rows.queries, rows.keys,
                                                    rows.values, route.key_cache, route.value_cache, rows.first_position,

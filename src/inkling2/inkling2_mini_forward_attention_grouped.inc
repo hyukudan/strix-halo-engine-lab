@@ -596,7 +596,7 @@
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !window_prologue && !adapter.null_applications &&
+            bool projected_route = !row_split && attention_projected_bias_ && single && !cohort && !window_prologue && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {
