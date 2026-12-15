@@ -417,7 +417,7 @@ int run(int argc, char** argv) {
         }
         const vision::PositionInputs pos = adapter.positions(cfg, weights, g);
         t0 = Clock::now();
-        vision::EncoderOutput hidden = backend->encode(g, pos);
+        vision::EncoderOutput hidden = cuda && dump_dir.empty() ? backend->encode_for_projection(g, pos) : backend->encode(g, pos);
         const double encode_ms = ms_since(t0);
         std::vector<float> hidden_copy = hidden.hidden;
         t0 = Clock::now();
@@ -461,8 +461,11 @@ int run(int argc, char** argv) {
             pass = special && m.cos_mean >= cos_mean_gate && m.cos_min >= cos_min_gate && m.rel_l2 <= rel_gate;
             if (cuda) {
                 double maximum = 0;
-                for (std::size_t i = 0; i < got.size(); ++i)
-                    maximum = std::max(maximum, std::abs(double(got[i]) - want[i]));
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    const double delta = std::abs(double(got[i]) - want[i]);
+                    if (!std::isfinite(delta)) throw std::runtime_error("nonfinite projected row");
+                    maximum = std::max(maximum, delta);
+                }
                 std::printf("CUDA max abs %.7g\n", maximum);
                 pass = pass && maximum <= 0.05;
             }
