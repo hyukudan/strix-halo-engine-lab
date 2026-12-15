@@ -4,6 +4,7 @@
 
 #include "../cuda/core/vision/vision_tower.hpp"
 #include "encoder_plan.hpp"
+#include "encoder_layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -48,6 +49,7 @@ struct Dev {
         p = nullptr;
         n = 0;
     }
+    void reserve(std::size_t bytes) { if (n < bytes) *this = Dev(bytes); }
     float* f() const { return static_cast<float*>(p); }
 };
 
@@ -61,12 +63,19 @@ Dev upload(const Tensor& t) {
 }
 struct Panel {
     Dev w, b;
+    cudaDataType type;
     unsigned n = 0, k = 0;
 };
 Panel make_panel(const Tensor& w, const Tensor& bias) {
     if (!w) throw std::invalid_argument("vision cuda: missing weight");
     if (bias && bias.size() != w.rows) throw std::invalid_argument("vision cuda: bias shape");
-    return Panel{upload(w), upload(bias), static_cast<unsigned>(w.rows), static_cast<unsigned>(w.cols)};
+    const auto type = w.type == Tensor::Type::bf16 ? CUDA_R_16BF : w.type == Tensor::Type::f16 ? CUDA_R_16F : CUDA_R_32F;
+    Dev matrix(w.size() * (type == CUDA_R_32F ? 4U : 2U));
+    ck(cudaMemcpy(matrix.p, w.data, matrix.n, cudaMemcpyHostToDevice), "matrix upload");
+    Panel panel{std::move(matrix), upload(bias), type, static_cast<unsigned>(w.rows), static_cast<unsigned>(w.cols)};
+    // Pageable H2D copies may return after staging. Publish only after the load stream has finished.
+    ck(cudaStreamSynchronize(nullptr), "panel upload");
+    return panel;
 }
 
 struct Block {
@@ -97,8 +106,34 @@ struct CudaEncoder::Impl {
     std::vector<Block> blocks;
     Dev enw, enb, fnw, fnb;
     tower::PanelCache<Panel> projector;
-    Dev ws;
-    std::size_t resident = 0;
+    Dev ws, project, scratch;
+    cudaStream_t stream = nullptr;
+    cublasHandle_t blas = nullptr;
+    float* pinned = nullptr;
+    std::size_t capacity = 0;
+    std::uint64_t epoch = 0;
+    const std::shared_ptr<const void> owner = std::make_shared<const char>(0);
+
+    ~Impl() {
+        if (stream) cudaStreamSynchronize(stream);
+        if (blas) cublasDestroy(blas);
+        if (pinned) cudaFreeHost(pinned);
+        if (stream) cudaStreamDestroy(stream);
+    }
+    void reserve_host(std::size_t count) {
+        if (capacity >= count) return;
+        float* next = nullptr;
+        ck(cudaMallocHost(&next, count * sizeof(float)), "staging");
+        if (pinned) cudaFreeHost(pinned);
+        pinned = next;
+        capacity = count;
+    }
+    void copy_out(float* dst, const float* src, std::size_t count) {
+        reserve_host(count);
+        ck(cudaMemcpyAsync(pinned, src, count * 4U, cudaMemcpyDeviceToHost, stream), "download");
+        ck(cudaStreamSynchronize(stream), "vision completion");
+        std::memcpy(dst, pinned, count * 4U);
+    }
 
     // Per-encode state the plan's steps read (valid inside encode only).
     unsigned N = 0;
@@ -108,10 +143,16 @@ struct CudaEncoder::Impl {
 
     cv::Norm norm_kind() const { return cfg.norm == EncoderConfig::Norm::layernorm ? cv::Norm::layernorm : cv::Norm::rmsnorm; }
     void norm(const float* in, float* out, const Dev& w, const Dev& b) const {
-        ck(cv::norm_rows(in, out, N, cfg.width, w.f(), b.f(), cfg.eps, norm_kind(), nullptr), "norm");
+        ck(cv::norm_rows(in, out, N, cfg.width, w.f(), b.f(), cfg.eps, norm_kind(), stream), "norm");
     }
-    void gemm(const Panel& p, const float* in, unsigned rows, float* out, unsigned ldy, bool add) const {
-        ck(cv::gemm_nt(in, p.w.f(), p.b.f(), out, rows, p.n, p.k, ldy, add, nullptr), "gemm");
+    void gemm(const Panel& p, const float* in, unsigned rows, float* out, unsigned ldy, bool add) {
+        if (blas && p.type != CUDA_R_32F && ldy == p.n && rows) {
+            scratch.reserve(std::size_t{rows} * (p.k + p.n) * 4);
+            cv::tensor_linear(blas, stream, in, p.w.p, p.type, p.b.f(), out, rows, p.n, p.k, add, scratch.p);
+            ck(cudaGetLastError(), "tensor linear");
+            return;
+        }
+        ck(cv::gemm_nt(in, p.w.p, p.type, p.b.f(), out, rows, p.n, p.k, ldy, add, stream), "gemm");
     }
     const Panel& panel_for(const Tensor& w, const Tensor& bias) {
         return projector.get(w, bias, [&] { return make_panel(w, bias); });
@@ -119,21 +160,30 @@ struct CudaEncoder::Impl {
 
     // Steps of the shared plan (encoder_plan.hpp).
     void embed() { gemm(patch, patches, N, x, cfg.width, false); }
-    void add_positions() { ck(cv::add_rows(x, pos, std::size_t{N} * cfg.width, nullptr), "add positions"); }
+    void add_positions() { ck(cv::add_rows(x, pos, std::size_t{N} * cfg.width, stream), "add positions"); }
     void norm_embed() { norm(x, x, enw, enb); }
     void attn_norm(unsigned l) { norm(x, nrm, blocks[l].n1w, blocks[l].n1b); }
     void qkv_step(unsigned l) { gemm(blocks[l].qkv, nrm, N, qkv, 3U * cfg.width, false); }
     void rope(unsigned) {
-        ck(cv::rope_qkv(qkv, cs, sn, N, cfg.heads, cfg.head_dim(), cfg.rope_pairing == EncoderConfig::RopePairing::adjacent, nullptr), "rope");
+        ck(cv::rope_qkv(qkv, cs, sn, N, cfg.heads, cfg.head_dim(), cfg.rope_pairing == EncoderConfig::RopePairing::adjacent, stream), "rope");
     }
-    void attend(unsigned, unsigned row0, unsigned n) { ck(cv::attention_tile(qkv, ao, row0, n, cfg.heads, cfg.head_dim(), nullptr), "attention"); }
+    void attend(unsigned, unsigned row0, unsigned n) {
+        if (!blas) {
+            ck(cv::attention_tile(qkv, ao, row0, n, cfg.heads, cfg.head_dim(), stream), "attention");
+            return;
+        }
+        scratch.reserve(std::size_t{6} * n * (cfg.width + cfg.heads * std::min(n, 256U)));
+        const auto offset = std::size_t{row0} * cfg.width;
+        cv::tensor_attention(blas, stream, qkv + 3 * offset, ao + offset, n, cfg.heads, cfg.head_dim(), scratch.p);
+        ck(cudaGetLastError(), "tensor attention");
+    }
     void out_proj(unsigned l) { gemm(blocks[l].out, ao, N, x, cfg.width, true); }
     void mlp_norm(unsigned l) { norm(x, nrm, blocks[l].n2w, blocks[l].n2b); }
     void mlp(unsigned l, unsigned r0, unsigned nr) {
         const Block& b = blocks[l];
         gemm(b.mlp1, nrm + std::size_t{r0} * cfg.width, nr, mid, cfg.mlp_out(), false);
         const cv::Act kind = cfg.mlp == EncoderConfig::Mlp::gelu ? cv::Act::gelu : cfg.mlp == EncoderConfig::Mlp::gelu_tanh ? cv::Act::gelu_tanh : cv::Act::swiglu;
-        ck(cv::activate_rows(mid, act, nr, cfg.mlp_width, kind, cfg.swiglu_limit, cfg.swiglu_gate_first, nullptr), "activation");
+        ck(cv::activate_rows(mid, act, nr, cfg.mlp_width, kind, cfg.swiglu_limit, cfg.swiglu_gate_first, stream), "activation");
         gemm(b.mlp2, act, nr, x + std::size_t{r0} * cfg.width, cfg.width, true);
     }
     void tap(unsigned, std::vector<std::vector<float>>& taps) { taps.push_back(download(x)); }
@@ -141,9 +191,9 @@ struct CudaEncoder::Impl {
         norm(x, nrm, fnw, fnb);
         hidden = nrm;
     }
-    std::vector<float> download(const float* dev) const {
+    std::vector<float> download(const float* dev) {
         std::vector<float> h(std::size_t{N} * cfg.width);
-        ck(cudaMemcpy(h.data(), dev, h.size() * 4U, cudaMemcpyDeviceToHost), "download");
+        copy_out(h.data(), dev, h.size());
         return h;
     }
 };
@@ -154,6 +204,10 @@ CudaEncoder::CudaEncoder(EncoderConfig cfg, CudaEncoderOptions opt) : impl_(std:
     if (!cuda_supported(cfg, &why)) throw std::invalid_argument("vision cuda: " + why);
     impl_->cfg = std::move(cfg);
     impl_->opt = opt;
+    ck(cudaStreamCreateWithFlags(&impl_->stream, cudaStreamNonBlocking), "stream");
+    if (opt.tensor_cores && (cublasCreate(&impl_->blas) != CUBLAS_STATUS_SUCCESS ||
+                             cublasSetStream(impl_->blas, impl_->stream) != CUBLAS_STATUS_SUCCESS))
+        throw std::runtime_error("vision cuda: cuBLAS setup failed");
 }
 CudaEncoder::~CudaEncoder() = default;
 
@@ -178,9 +232,13 @@ void CudaEncoder::load(const EncoderWeights& w) {
         d.n2b = upload(b.norm2_b);
         blocks.push_back(std::move(d));
     }
+    ck(cudaStreamSynchronize(nullptr), "tower upload");
     // Publish (move-only, no allocation, cannot fail).
     im.projector.clear();
     im.ws.reset();
+    im.project.reset();
+    im.scratch.reset();
+    im.hidden = nullptr;
     im.patch = std::move(patch);
     im.enw = std::move(enw);
     im.enb = std::move(enb);
@@ -194,6 +252,9 @@ void CudaEncoder::unload() {
     im.blocks.clear();
     im.projector.clear();
     im.ws.reset();
+    im.project.reset();
+    im.scratch.reset();
+    im.hidden = nullptr;
     im.patch = Panel{};
     im.enw.reset();
     im.enb.reset();
@@ -205,14 +266,24 @@ bool CudaEncoder::loaded() const { return impl_->loaded; }
 
 std::size_t CudaEncoder::device_bytes() const {
     const auto& im = *impl_;
-    std::size_t n = im.ws.n + im.patch.w.n + im.patch.b.n + im.enw.n + im.enb.n + im.fnw.n + im.fnb.n;
+    std::size_t n = im.ws.n + im.project.n + im.scratch.n + im.patch.w.n + im.patch.b.n + im.enw.n + im.enb.n + im.fnw.n + im.fnb.n;
     for (const auto& b : im.blocks)
         n += b.qkv.w.n + b.qkv.b.n + b.out.w.n + b.out.b.n + b.mlp1.w.n + b.mlp1.b.n + b.mlp2.w.n + b.mlp2.b.n + b.n1w.n + b.n1b.n + b.n2w.n + b.n2b.n;
     for (const auto& kv : im.projector.entries()) n += kv.second.w.n + kv.second.b.n;
     return n;
 }
 
-EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& pos) {
+const char* CudaEncoder::arithmetic() const {
+    return impl_->blas ? "vision-cuda-tc-split-bf16attn-f64proj-v1" : kArithmetic;
+}
+
+EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& pos) { return run(grid, pos, false); }
+
+EncoderOutput CudaEncoder::encode_for_projection(const PatchGrid& grid, const PositionInputs& pos) {
+    return run(grid, pos, impl_->blas && Encoder::project_device());
+}
+
+EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos, bool resident) {
     auto& im = *impl_;
     const auto& c = im.cfg;
     if (!im.loaded) throw std::logic_error("vision cuda: encode before load");
@@ -223,6 +294,8 @@ EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& p
     const unsigned chunk = tower::mlp_chunk_rows(c, N, im.opt.mlp_workspace_bytes);
     const tower::Buffers b = tower::buffers(c, N, chunk, addend);
     const std::size_t floats = b.total();
+    ++im.epoch;
+    im.hidden = nullptr;
     if (im.ws.n < floats * 4U) {
         im.ws.reset();
         im.ws = Dev(floats * 4U);
@@ -244,16 +317,23 @@ EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& p
     im.pos = take(b.pos);
     im.cs = take(b.trig);
     im.sn = take(b.trig);
-    ck(cudaMemcpy(im.patches, grid.data.data(), grid.data.size() * 4U, cudaMemcpyHostToDevice), "patch upload");
-    if (addend) ck(cudaMemcpy(im.pos, pos.addend.data(), pos.addend.size() * 4U, cudaMemcpyHostToDevice), "position upload");
+    im.reserve_host(std::max(b.x, b.patches + b.pos + 2 * b.trig));
+    float* staging = im.pinned;
+    const auto send = [&](float* dst, const std::vector<float>& src) {
+        std::memcpy(staging, src.data(), src.size() * 4);
+        ck(cudaMemcpyAsync(dst, staging, src.size() * 4, cudaMemcpyHostToDevice, im.stream), "encode input");
+        staging += src.size();
+    };
+    send(im.patches, grid.data);
+    if (addend) send(im.pos, pos.addend);
     if (c.has_rope()) {
         std::vector<float> cs(pos.angles.size()), sn(pos.angles.size());
         for (std::size_t i = 0; i < cs.size(); ++i) {
             cs[i] = static_cast<float>(std::cos(static_cast<double>(pos.angles[i])));
             sn[i] = static_cast<float>(std::sin(static_cast<double>(pos.angles[i])));
         }
-        ck(cudaMemcpy(im.cs, cs.data(), cs.size() * 4U, cudaMemcpyHostToDevice), "angle upload");
-        ck(cudaMemcpy(im.sn, sn.data(), sn.size() * 4U, cudaMemcpyHostToDevice), "angle upload");
+        send(im.cs, cs);
+        send(im.sn, sn);
     }
     EncoderOutput out;
     out.rows = N;
@@ -277,8 +357,11 @@ EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& p
     } steps{im};
     im.hidden = im.x;
     tower::drive(c, tiles, N, chunk, addend, steps, out);
-    ck(cudaDeviceSynchronize(), "encode");
-    out.hidden = im.download(im.hidden);
+    if (resident) {
+        ck(cudaStreamSynchronize(im.stream), "resident encode");
+        out.device_epoch = im.epoch;
+        out.device_owner = im.owner;
+    } else out.hidden = im.download(im.hidden);
     return out;
 }
 
@@ -290,10 +373,46 @@ void CudaEncoder::linear(const Tensor& w, const Tensor& bias, const float* x, st
     auto& im = *impl_;
     if (!x || !y) throw std::invalid_argument("vision cuda: linear operands");
     const Panel& p = im.panel_for(w, bias);
-    Dev dx(rows * p.k * 4U), dy(rows * p.n * 4U);
-    ck(cudaMemcpy(dx.p, x, dx.n, cudaMemcpyHostToDevice), "linear upload");
-    ck(cv::gemm_nt(dx.f(), p.w.f(), p.b.f(), dy.f(), static_cast<unsigned>(rows), p.n, p.k, p.n, false, nullptr), "linear");
-    ck(cudaMemcpy(y, dy.p, dy.n, cudaMemcpyDeviceToHost), "linear download");
+    if (!rows) return;
+    im.project.reserve(rows * (p.k + p.n) * 4U);
+    im.reserve_host(rows * std::max(p.k, p.n));
+    float* input = im.project.f();
+    float* output = input + rows * p.k;
+    std::memcpy(im.pinned, x, rows * p.k * 4);
+    ck(cudaMemcpyAsync(input, im.pinned, rows * p.k * 4, cudaMemcpyHostToDevice, im.stream), "linear upload");
+    im.gemm(p, input, static_cast<unsigned>(rows), output, p.n, false);
+    im.copy_out(y, output, rows * p.n);
+}
+
+void CudaEncoder::merge_project(const EncoderOutput& h, unsigned height, unsigned width, const MergeProjector& m, float* rows) {
+    auto& im = *impl_;
+    if (!h.device_epoch) {
+        // Preserve the host transcendental rounding of the original EXACT projector.
+        DenseOps::merge_project(h, height, width, m, rows);
+        return;
+    }
+    if (!h.resident_for(im.owner, im.epoch) || !im.hidden || h.rows != im.N || h.width != im.cfg.width)
+        throw std::invalid_argument("vision cuda: stale or foreign hidden rows");
+    const auto g = layout::projector_geometry(h, height, width, m, rows, true);
+    const Panel& first = im.panel_for(m.w1, m.b1);
+    const Panel& second = im.panel_for(m.w2, m.b2);
+    const std::size_t count = g.tokens;
+    const bool raster = m.layout == MergeProjector::Layout::raster;
+    const auto merged = raster ? count * g.in : 0;
+    im.project.reserve((merged + count * (first.n + second.n)) * 4);
+    const float* input = im.hidden + std::size_t{m.row_offset} * h.width;
+    if (raster) {
+        cv::unshuffle(input, im.project.f(), height, width, h.width, m.ratio, m.row_major, g.mw, merged, im.stream);
+        ck(cudaGetLastError(), "unshuffle");
+        input = im.project.f();
+    }
+    float* mid = im.project.f() + merged;
+    float* output = mid + count * first.n;
+    im.gemm(first, input, g.tokens, mid, first.n, false);
+    cv::project_activation(mid, count * first.n, static_cast<unsigned>(m.act), im.stream);
+    ck(cudaGetLastError(), "project activation");
+    im.gemm(second, mid, g.tokens, output, second.n, false);
+    im.copy_out(rows, output, count * second.n);
 }
 
 }  // namespace strix::vision

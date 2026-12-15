@@ -3,6 +3,9 @@
 #include "../norms/row_math.cuh"
 
 #include <cmath>
+#include <cuda_bf16.h>
+#include <stdexcept>
+#include <algorithm>
 #include <cstdint>
 
 namespace strix::cuda_core::vision {
@@ -11,7 +14,8 @@ namespace {
 constexpr unsigned kBm = 64, kBn = 64, kBk = 16, kPad = 2;  // 16 K indices x two adjacent rows fill 32 banks
 
 // 64 x 64 x 16 tile, 256 threads, 4 x 4 outputs per thread, fixed ascending k order.
-__global__ __launch_bounds__(256) void gemm_nt_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
+template<class Weight>
+__global__ __launch_bounds__(256) void gemm_nt_kernel(const float* __restrict__ x, const Weight* __restrict__ w, const float* __restrict__ bias,
                                                       float* __restrict__ y, unsigned m, unsigned n, unsigned k, unsigned ldy, bool accumulate) {
     __shared__ float As[kBk][kBm + kPad];
     __shared__ float Bs[kBk][kBn + kPad];
@@ -23,7 +27,7 @@ __global__ __launch_bounds__(256) void gemm_nt_kernel(const float* __restrict__ 
             const unsigned e = tid + i * 256U, r = e / kBk, kk = e % kBk;
             const std::size_t gr = row0 + r, gc = col0 + r;
             As[kk][r] = gr < m && k0 + kk < k ? x[gr * k + k0 + kk] : 0.0F;
-            Bs[kk][r] = gc < n && k0 + kk < k ? w[gc * k + k0 + kk] : 0.0F;
+            Bs[kk][r] = gc < n && k0 + kk < k ? float(w[gc * k + k0 + kk]) : 0.0F;
         }
         __syncthreads();
 #pragma unroll
@@ -184,13 +188,124 @@ __global__ __launch_bounds__(256) void act_kernel(const float* mid, float* act, 
 
 unsigned blocks_of(std::size_t count) { return static_cast<unsigned>((count + 255U) / 256U); }
 
+template<class T>
+__global__ void pack(const float* x, T* hi, T* lo, std::size_t count) {
+    const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
+    if (i >= count) return;
+    hi[i] = T(x[i]);
+    if (lo) lo[i] = T(x[i] - float(hi[i]));
+}
+
+__global__ void finish(const float* product, const float* bias, float* y, unsigned n, std::size_t count, bool add) {
+    const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
+    if (i >= count) return;
+    const float v = product[i] + (bias ? bias[i % n] : 0.f);
+    y[i] = add ? y[i] + v : v;
+}
+
+// One warp per query, scores contiguous along the key dimension.
+__global__ void probabilities(const float* scores, __nv_bfloat16* p, unsigned n) {
+    const auto offset = std::size_t{blockIdx.x} * n;
+    scores += offset;
+    p += offset;
+    float top = __int_as_float(0xff800000);
+    for (unsigned j = threadIdx.x; j < n; j += 32) top = fmaxf(top, scores[j]);
+    for (int i = 16; i; i /= 2) top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, i));
+    float sum = 0;
+    for (unsigned j = threadIdx.x; j < n; j += 32) sum += expf(scores[j] - top);
+    for (int i = 16; i; i /= 2) sum += __shfl_xor_sync(0xffffffff, sum, i);
+    for (unsigned j = threadIdx.x; j < n; j += 32) p[j] = __float2bfloat16(expf(scores[j] - top) / sum);
+}
+
+__global__ void gather_cells(const float* x, float* y, unsigned h, unsigned w, unsigned width, unsigned r,
+                             bool row_major, unsigned mw, std::size_t count) {
+    const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
+    if (i >= count) return;
+    const auto c = i / r / r, cell = c / width;
+    const auto row = cell / mw * r + (row_major ? i / r : i) % r;
+    const auto col = cell % mw * r + (row_major ? i : i / r) % r;
+    y[i] = row < h && col < w ? x[(row * w + col) * width + c % width] : 0.f;
+}
+
+__global__ void project_act(float* a, std::size_t count, unsigned kind) {
+    const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
+    if (i >= count) return;
+    const double x = a[i];
+    if (kind == 0) a[i] = float(0.5 * x * (1.0 + erf(x * 0.70710678118654752440)));
+    else if (kind == 1) a[i] = float(0.5 * x * (1.0 + tanh(0.79788456080286535588 * (x + 0.044715 * x * x * x))));
+    else a[i] = float(x / (1.0 + exp(-x)));
+}
+
+void check_blas(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(status));
+}
+
+unsigned blocks(std::size_t n) { return static_cast<unsigned>((n + 255) / 256); }
 }  // namespace
 
-cudaError_t gemm_nt(const float* x, const float* w, const float* bias, float* y, unsigned m, unsigned n, unsigned k, unsigned ldy,
+void unshuffle(const float* x, float* y, unsigned h, unsigned w, unsigned width, unsigned ratio, bool row_major,
+               unsigned mw, std::size_t count, cudaStream_t s) {
+    gather_cells<<<blocks(count), 256, 0, s>>>(x, y, h, w, width, ratio, row_major, mw, count);
+}
+
+void project_activation(float* x, std::size_t count, unsigned kind, cudaStream_t s) {
+    project_act<<<blocks(count), 256, 0, s>>>(x, count, kind);
+}
+
+void tensor_linear(cublasHandle_t handle, cudaStream_t s, const float* x, const void* w, cudaDataType type,
+                   const float* bias, float* y, unsigned m, unsigned n, unsigned k, bool add, void* scratch) {
+    const std::size_t input = std::size_t{m} * k, output = std::size_t{m} * n;
+    auto* product = static_cast<float*>(scratch);
+    auto* hi = product + output;
+    if (type == CUDA_R_16BF) {
+        auto* a = reinterpret_cast<__nv_bfloat16*>(hi);
+        pack<<<blocks(input), 256, 0, s>>>(x, a, a + input, input);
+    } else {
+        auto* a = reinterpret_cast<__half*>(hi);
+        pack<<<blocks(input), 256, 0, s>>>(x, a, a + input, input);
+    }
+    const float one = 1.f;
+    for (int part = 0; part < 2; ++part) {
+        const float beta = float(part);
+        const auto* operand = reinterpret_cast<const char*>(hi) + part * 2 * input;
+        check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &one, w, type, k, operand, type, k,
+                                &beta, product, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+    finish<<<blocks(output), 256, 0, s>>>(product, bias, y, n, output, add);
+}
+
+void tensor_attention(cublasHandle_t handle, cudaStream_t s, const float* x, float* y, unsigned n, unsigned heads,
+                      unsigned d, void* scratch) {
+    const unsigned width = heads * d, stride = 3 * width;
+    const std::size_t count = std::size_t{n} * stride;
+    auto* scores = static_cast<float*>(scratch);
+    auto* q = reinterpret_cast<__nv_bfloat16*>(scores + std::size_t{heads} * n * std::min(n, 256U));
+    auto* p = q + count;
+    pack<__nv_bfloat16><<<blocks(count), 256, 0, s>>>(x, q, nullptr, count);
+    const float scale = 1.f / std::sqrt(float(d)), zero = 0.f, one = 1.f;
+    for (unsigned r = 0; r < n; r += 256) {
+        const unsigned rows = std::min(n - r, 256U);
+        const auto batch = std::size_t{rows} * n;
+        check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, d, &scale,
+            q + width, CUDA_R_16BF, stride, d, q + std::size_t{r} * stride, CUDA_R_16BF, stride, d,
+            &zero, scores, CUDA_R_32F, n, batch, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        probabilities<<<heads * rows, 32, 0, s>>>(scores, p, n);
+        check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, rows, n, &one,
+            q + 2 * width, CUDA_R_16BF, stride, d, p, CUDA_R_16BF, n, batch,
+            &zero, y + std::size_t{r} * width, CUDA_R_32F, width, d, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+}
+
+cudaError_t gemm_nt(const float* x, const void* w, cudaDataType type, const float* bias, float* y, unsigned m, unsigned n, unsigned k, unsigned ldy,
                     bool accumulate, cudaStream_t s) {
     if (!m || !n) return cudaSuccess;
     const dim3 grid((n + kBn - 1U) / kBn, (m + kBm - 1U) / kBm);
-    gemm_nt_kernel<<<grid, 256, 0, s>>>(x, w, bias, y, m, n, k, ldy, accumulate);
+    const auto launch = [&](auto weights) {
+        gemm_nt_kernel<<<grid, 256, 0, s>>>(x, weights, bias, y, m, n, k, ldy, accumulate);
+    };
+    if (type == CUDA_R_16BF) launch(static_cast<const __nv_bfloat16*>(w));
+    else if (type == CUDA_R_16F) launch(static_cast<const __half*>(w));
+    else launch(static_cast<const float*>(w));
     return cudaGetLastError();
 }
 cudaError_t norm_rows(const float* x, float* y, unsigned rows, unsigned width, const float* w, const float* b, float eps, Norm kind, cudaStream_t s) {

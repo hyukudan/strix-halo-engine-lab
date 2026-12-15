@@ -124,13 +124,30 @@ bool merge_project_case() {
     m.w1 = Tensor{w1.data(), Tensor::Type::f32, p, std::size_t{cfg.width} * ratio * ratio};
     m.b1 = Tensor{b1.data(), Tensor::Type::f32, p, 1};
     m.w2 = Tensor{w2.data(), Tensor::Type::f32, out, p};
+    // Same BF16 bits expanded on the host versus loaded directly from the panel.
+    auto compact = to_bf16_rows(static_cast<const float*>(t.w.patch_w.data), t.w.patch_w.size());
+    auto expanded = std::vector<float>(compact.size());
+    for (std::size_t i = 0; i < compact.size(); ++i) expanded[i] = from_bf16(compact[i]);
+    t.w.patch_w.data = expanded.data();
+    CudaEncoder wide(cfg);
+    wide.load(t.w);
+    t.w.patch_w.data = compact.data();
+    t.w.patch_w.type = Tensor::Type::bf16;
     CudaEncoder enc(cfg);
     enc.load(t.w);
+    const bool saved = enc.device_bytes() + compact.size() * 2 == wide.device_bytes();
+    CudaEncoderOptions fast;
+    fast.tensor_cores = true;
+    CudaEncoder candidate(cfg, fast);
+    candidate.load(t.w);
     ReferenceEncoder ref(cfg, t.w);
     const PatchGrid g = make_grid(cfg, 6U, 8U, 605);
     const PositionInputs pos = default_positions(cfg, t.w, g);
     const EncoderOutput h = reference_encode(cfg, t.w, g, pos);
-    bool ok = true;
+    const auto exact = enc.encode(g, pos);
+    bool ok = saved && exact.hidden == wide.encode(g, pos).hidden;
+    const auto resident = candidate.encode_for_projection(g, pos);
+    ok = ok && resident.device_epoch && resident.hidden.empty();
     double cmin = 1.0;
     for (const bool row_major : {false, true}) {
         m.row_major = row_major;
@@ -139,6 +156,12 @@ bool merge_project_case() {
         ref.merge_project(h, 6U, 8U, m, want.data());
         enc.merge_project(h, 6U, 8U, m, got.data());
         const Score s = score(got, want, static_cast<unsigned>(tokens), out);
+        candidate.merge_project(resident, 6U, 8U, m, got.data());
+        ok = ok && score(got, want, static_cast<unsigned>(tokens), out).cos_min >= 0.998;
+        try {
+            enc.merge_project(resident, 6U, 8U, m, got.data());
+            ok = false;
+        } catch (const std::invalid_argument&) {}
         cmin = std::min(cmin, s.cos_min);
         ok = ok && s.pass();
     }
