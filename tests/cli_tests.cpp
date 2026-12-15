@@ -679,10 +679,17 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         Command expected;
         expected.executable = "--loop";
         expected.args = {"4", "--loop-spec"};
-        require(launch(quality, entries, &dense, "bin", data, probes, exists, line) == 0 &&
+        require(strix::cli::launch(quality, entries, &dense, "bin", data, probes, exists, line) == 0 &&
                 line.str().find(command_line(expected)) != std::string::npos &&
                 line.str().find("qwen3.8-27b.toml") != std::string::npos, "quality forwards the declared depth");
     }
+    probes.host = Platform::windows_host;
+    refuses([&] {
+        const auto unsupported = parse({"serve", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                        "--loop", "2", "--dry-run"});
+        std::ostringstream line;
+        (void)strix::cli::launch(unsupported, entries, &dense, "bin", data, probes, exists, line);
+    }, "cannot change depth");
     refuses([] { (void)parse({"run", "qwen3.8-27b", "--loop", "fast"}); }, "--loop=fast: expected off|auto|1..64");
 
     const auto invalid = strix::model_description::parse(

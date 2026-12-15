@@ -539,7 +539,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
     const bool depth = profile::loop::binds_depth(entry.family, command.backend);
-    if ((!req.print_effective_config && !req.dry_run) || depth) profile::loop::admit(loop, depth);
+    profile::loop::admit(loop, depth);
     if (depth && loop.reported()) {
         if (req.verb == Verb::serve && req.profile == profile::Name::quality && !loop.changes_schedule())
             invalid("--profile quality requires a non-native --loop depth for HIP serving");
