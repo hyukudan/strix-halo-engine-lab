@@ -5672,6 +5672,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-speculation-sampling-executor-tests)
     add_test(NAME strix-speculation-sampling-executor-tests COMMAND strix-speculation-sampling-executor-tests)
 
+    add_executable(strix-thinking-loop-guard-tests tests/thinking_loop_guard_tests.cpp src/serve/thinking_loop_guard.cpp)
+    target_include_directories(strix-thinking-loop-guard-tests PRIVATE include src/serve)
+    target_compile_features(strix-thinking-loop-guard-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-thinking-loop-guard-tests)
+    add_test(NAME strix-thinking-loop-guard-tests COMMAND strix-thinking-loop-guard-tests)
+
     add_executable(strix-token-sampling-tests tests/token_sampling_tests.cpp)
     target_link_libraries(strix-token-sampling-tests PRIVATE strix_core)
     strix_target_warnings(strix-token-sampling-tests)
