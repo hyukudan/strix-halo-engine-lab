@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xd4412e030421117bULL},
+{"CMakeLists.txt", 0x7d081addfeaa8ef1ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -69,7 +69,7 @@
 {"include/strix/serve/cohort_weight_reuse.hpp", 0x515d0503435dee49ULL},
 {"include/strix/serve/cohort_window_plan.hpp", 0xd1e46116891645f2ULL},
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
-{"include/strix/serve/engine.hpp", 0x4aa53147689c1797ULL},
+{"include/strix/serve/engine.hpp", 0x3c246b144c9d8a8aULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0x7b9f849a2492ea33ULL},
 {"include/strix/serve/forward_graphs.hpp", 0x12304266c36a93a4ULL},
 {"include/strix/serve/logit_transform_selection.hpp", 0x78892f357e4bf98bULL},
@@ -501,7 +501,7 @@
 {"src/xport/hip_channel_runtime.hpp", 0x59fc216891ea1d95ULL},
 {"src/xport/hip_pipe_staging.hpp", 0xfabd79f94296eabcULL},
 {"src/xport/hip_state_staging.hpp", 0xd4194a66a242801cULL},
-{"src/xport/hip_tp_serve_gather.hip", 0x1f788f9ea20fc865ULL},
+{"src/xport/hip_tp_serve_gather.hip", 0x8f39b641fd01de98ULL},
 {"src/xport/kvshard_channel.hpp", 0x3adc3f24401e4120ULL},
 {"src/xport/kvshard_channel_hip.hpp", 0xd1fe5b9452612d8fULL},
 {"src/xport/kvshard_oracle.hpp", 0x4d697e20834544d7ULL},
