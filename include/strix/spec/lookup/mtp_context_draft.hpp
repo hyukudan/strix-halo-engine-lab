@@ -117,6 +117,19 @@ public:
     // Observe-only use: the proposal begin_cycle just built is not delivered; its shadows still learn at
     // finish_cycle, and no delivery counters are kept for it.
     void discard_selection() noexcept { selected_rows_ = 0; }
+    // Roll back a copy-first selection (from begin_copy_cycle_view) when a cohort round falls back to a resident
+    // device round instead of verifying the lookup copy.
+    void discard_copy_selection() noexcept {
+        if (selected_rows_ != 0) {
+            if (stats_.copy_first_cycles != 0) --stats_.copy_first_cycles;
+            if (stats_.selected_cycles != 0) --stats_.selected_cycles;
+            if (stats_.selected_rows >= selected_rows_) stats_.selected_rows -= selected_rows_;
+            if (stats_.cycles != 0) --stats_.cycles;
+            selected_rows_ = 0;
+        }
+        shadow_.clear();
+        pending_probe_.clear();
+    }
     // Chain copy (config.chain_fresh > 0). chain_extend: up to `rows` copy rows after `kept` (the drafts that stay
     // in the window), or empty; chain_first: when the previous cycle accepted every copy row it was given, the
     // next `rows` copy rows before any predictor forward (resume threshold), or empty. acceptance_out receives the

@@ -5661,6 +5661,66 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             windows.push_back({decode_ids[k], static_cast<std::uint32_t>(rooms[k] + 1U)});
         return backend_.chains_resident_round(windows);
     };
+    // Probe unanimous long-anchor lookup copies for eligible lanes. When every active lane in a resident-capable
+    // cohort hits copy-first, pre-empt reserve_resident() so the device drafter (e.g. DFlash2) is skipped completely.
+    const auto lane_copy_eligible = [&](std::size_t k) {
+        const Lane& l = *run[k];
+        if (!l.drafter || l.sampler || l.request.selection || rooms[k] == 0U) return false;
+        const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
+                          (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
+        return !cold;
+    };
+    std::size_t active_copy_lanes = 0U, copy_hits = 0U;
+    bool probed_copy_first = false;
+    const auto probe_copy_first = [&] {
+        probed_copy_first = true;
+        active_copy_lanes = 0U;
+        copy_hits = 0U;
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto room = rooms[k];
+            if (room == 0U) continue;
+            ++active_copy_lanes;
+            if (!lane_copy_eligible(k)) continue;
+            Lane& l = *run[k];
+            double mtp_expected = 0.0, chain_p = 1.0;
+            const double w = config_.accept_weight;
+            for (std::uint32_t d = 0; d < room; ++d) {
+                const double p = w > 0.0 && d < l.tried.size()
+                    ? (l.kept[d] + w * config_.accept_prior) / (l.tried[d] + w)
+                    : config_.accept_prior;
+                mtp_expected += chain_p *= p;
+            }
+            auto& temp = round.decode[k];
+            const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
+                                                               mtp_expected);
+            if (!copy.empty()) {
+                temp.copy_first = true;
+                temp.drafts.assign(copy.begin(), copy.end());
+                ++copy_hits;
+            }
+        }
+    };
+    bool unanimous_copy_first = false;
+    if (drafts_on_device && !model_round && !block_offers && !proposals.empty() && n > 1U &&
+        config_.resident_drafts_with_lookup) {
+        bool all_eligible = true;
+        bool any_active = false;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (rooms[k] == 0U) continue;
+            any_active = true;
+            if (!lane_copy_eligible(k)) {
+                all_eligible = false;
+                break;
+            }
+        }
+        if (any_active && all_eligible) {
+            probe_copy_first();
+            if (active_copy_lanes != 0U && copy_hits == active_copy_lanes) {
+                unanimous_copy_first = true;
+                proposals.clear();
+            }
+        }
+    }
     const bool resident_drafts = (!model_round || wide_round || chains_resident()) && dynamic_depth_available &&
         config_.device_greedy_prefix &&
         n > 1U && !proposals.empty() && !windows_to_merge &&
@@ -5670,6 +5730,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             std::ranges::any_of(proposals, [](const auto& proposal) { return proposal.sampler != nullptr; }) &&
             envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))) &&
         std::ranges::all_of(std::views::iota(std::size_t{0}, n), resident_eligible) && reserve_resident();
+    if (probed_copy_first && resident_drafts) {
+        for (std::size_t k = 0; k < n; ++k) {
+            auto& temp = round.decode[k];
+            if (!temp.copy_first) continue;
+            run[k]->drafter->discard_copy_selection();
+            temp.copy_first = false;
+            temp.drafts.clear();
+            temp.copy_acc.clear();
+        }
+        copy_hits = 0U;
+    }
     const bool resident_sampled = resident_drafts && has_sampler && !wide_round;
     // A lane leaves this turn with a prepared wide block only if it drafts
     // resident in a wide round now (grant kept, rooms[k] != 0); any other
@@ -5686,46 +5757,27 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             rooms[k] = reserved.room;
         }
     }
-    if (wide_round && !resident_drafts) {
+    if (wide_round && !resident_drafts && !unanimous_copy_first) {
         proposals.clear();
         std::ranges::fill(rooms, 0U);
     }
     // Check unanimous long-anchor lookup copies BEFORE invoking the device drafter (propose_round / propose)
     // so lanes already satisfied by a stronger context copy do not pay a device drafter forward.
-    // Excluded: resident rounds, forced model rounds, block speculator offers, sampled lanes, and selection policies.
+    // Excluded: active resident rounds, forced model rounds, block speculator offers, sampled lanes, and selection policies.
     bool any_copy_first = false;
     if (drafts_on_device && !resident_drafts && !model_round && !block_offers) {
-        for (std::size_t k = 0; k < n; ++k) {
-            Lane& l = *run[k];
-            const auto room = rooms[k];
-            if (!l.drafter || l.sampler || l.request.selection || room == 0U) continue;
-            const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
-                              (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
-            if (cold) continue;
-            double mtp_expected = 0.0, chain_p = 1.0;
-            const double w = config_.accept_weight;
-            for (std::uint32_t d = 0; d < room; ++d) {
-                const double p = w > 0.0 && d < l.tried.size()
-                    ? (l.kept[d] + w * config_.accept_prior) / (l.tried[d] + w)
-                    : config_.accept_prior;
-                mtp_expected += chain_p *= p;
+        if (!probed_copy_first) probe_copy_first();
+        if (copy_hits != 0U) {
+            any_copy_first = true;
+            for (std::size_t k = 0; k < n; ++k)
+                if (round.decode[k].copy_first) run[k]->empty_lookups = 0U;
+            if (!proposals.empty()) {
+                std::erase_if(proposals, [&](const CohortProposal& proposal) {
+                    for (std::size_t k = 0; k < n; ++k)
+                        if (decode_ids[k] == proposal.lane) return round.decode[k].copy_first;
+                    return false;
+                });
             }
-            auto& temp = round.decode[k];
-            const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
-                                                               mtp_expected);
-            if (!copy.empty()) {
-                temp.copy_first = true;
-                temp.drafts.assign(copy.begin(), copy.end());
-                l.empty_lookups = 0U;
-                any_copy_first = true;
-            }
-        }
-        if (any_copy_first && !proposals.empty()) {
-            std::erase_if(proposals, [&](const CohortProposal& proposal) {
-                for (std::size_t k = 0; k < n; ++k)
-                    if (decode_ids[k] == proposal.lane) return round.decode[k].copy_first;
-                return false;
-            });
         }
     }
     const auto prepare_drafts = [&] {
