@@ -23,6 +23,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_file_reader.hpp"
 #include "strix/ds41_layer.hpp"
 #include "strix/ds41_prefill.hpp"
@@ -731,6 +732,26 @@ __global__ void draft_hidden_kernel(const float* __restrict__ stream, std::uint3
     out[std::size_t{r} * out_stride + c] = (((s[c] + s[hidden + c]) + s[2U * hidden + c]) + s[3U * hidden + c]) * 0.25F;
 }
 
+// Only token lookup sees the ordinary placeholder id. The Engram history keeps
+// the dead bit across windows. Token-only snapshots cannot represent image identity.
+struct ImageStage {
+    DeviceBuffer<std::uint8_t> flags;
+    DeviceBuffer<std::uint16_t> rows;
+    void splice(const session::EmbedSplice& e, const std::vector<std::uint8_t>& extras, float* dst, cudaStream_t st) {
+        if (e.empty()) return;
+        if (flags.size() < extras.size()) flags.resize(extras.size());
+        flags.upload_async(extras.data(), extras.size(), st);
+        if (rows.size() < e.rows() * e.width) rows.resize(e.rows() * e.width);
+        std::size_t offset = 0;
+        for (const auto& part : e.segments) {
+            const auto count = std::size_t{part.rows} * e.width;
+            rows.upload_async(part.data, count, st, offset);
+            session::enqueue_embed_splice(dst, 4, rows.get() + offset, e.width, e.format, part.run_row, part.rows, st);
+            offset += count;
+        }
+    }
+};
+
 }  // namespace
 
 // ================================================================================================ Impl
@@ -812,6 +833,7 @@ struct CudaPrefill::Impl {
         std::unique_ptr<EngramHasher> hasher;
         std::uint32_t last_T = 0, last_next = 0, last_row = 0, last_step_rows = 0;
         std::vector<std::uint32_t> last_tokens;
+        bool has_splice = false;
         bool fresh = false;
     };
     std::vector<Sequence> sequences;  // [slot]; the selected slot's entry is empty (moved into the fields above)
@@ -826,6 +848,7 @@ struct CudaPrefill::Impl {
         std::swap(last_row, q.last_row);
         std::swap(last_step_rows, q.last_step_rows);
         std::swap(seq0().last_tokens, q.last_tokens);
+        std::swap(seq0().has_splice, q.has_splice);
         std::swap(fresh, q.fresh);
     }
     std::vector<ExpertExtent> extents;
@@ -839,6 +862,7 @@ struct CudaPrefill::Impl {
     // (options.batch_positions), each sized to its own capacity. Weights, chunk / window scratch and workspaces are
     // shared: a closed batch runs every sequence of a layer one after the other on the one stream.
     struct Seq {
+        ImageStage image;
         std::uint32_t capacity = 0;
         DeviceBuffer<float> stream, mix_attn, mix_ffn, x, qkv, kvrows, qr, y, shared, route_w;
         DeviceBuffer<std::uint32_t> ids;
@@ -848,6 +872,7 @@ struct CudaPrefill::Impl {
         std::size_t row_bytes = 0;  // device bytes of the row buffers above
         std::uint32_t last_T = 0, last_rows = 0;
         std::vector<std::uint32_t> last_tokens;
+        bool has_splice = false;
         std::uint32_t last_next = 0;
     };
     std::vector<std::unique_ptr<Seq>> seqs;
@@ -2116,10 +2141,11 @@ std::string CudaPrefill::describe() const {
     return s.str();
 }
 
-CudaPrefillResult CudaPrefill::run(std::span<const std::uint32_t> tokens) {
+CudaPrefillResult CudaPrefill::run(std::span<const std::uint32_t> tokens, const session::EmbedSplice& embeds) {
+    require(embeds.empty() || impl_->o.pass_rows == 0U, "image prompts require single-pass run or step windows");
     if (impl_->o.pass_rows != 0U) return run_long(tokens, false);
     auto& m = *impl_;
-    const CudaBatchItem item{tokens, m.o.fast_attention};
+    const CudaBatchItem item{tokens, m.o.fast_attention, embeds};
     // the solo run: context 0, the options' fast-attention flag (set_fast_attention)
     auto r = run_contexts(std::span<const CudaBatchItem>(&item, 1), std::vector<std::size_t>{0U});
     return std::move(r[0]);
@@ -2465,6 +2491,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         std::uint32_t T = 0;
         bool fa = false;
         std::vector<Rows> rows;
+        std::vector<std::uint8_t> extras;
+        std::vector<std::uint32_t> masked;
+        std::span<const std::uint32_t> history() const { return masked.empty() ? tokens : std::span<const std::uint32_t>(masked); }
         std::vector<std::uint64_t> ids_all;
         std::uint32_t attn_input_from = 0;
     };
@@ -2478,6 +2507,15 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         sr.T = static_cast<std::uint32_t>(sr.tokens.size());
         require(sr.T >= 1U && sr.T <= sr.q->capacity && sr.T <= m.row_capacity, "rows 1..the context and row capacity");
         for (const auto t : sr.tokens) require(t < c.vocab_size, "token outside the vocabulary");
+        const auto& splice = items[i].embeds;
+        if (!splice.empty()) {
+            require(!long_mode && m.has_embed(), "image prefill needs the embedding stage");
+            splice.validate(sr.T, H);
+            sr.extras = splice.extras_rows(sr.T);
+            sr.masked.assign(sr.tokens.begin(), sr.tokens.end());
+            for (unsigned r = 0; r < sr.T; ++r)
+                if (sr.extras[r]) sr.masked[r] = ds41::engram_dead_token(sr.tokens[r]);
+        }
         sr.fa = items[i].fast_attention && m.win16.get() != nullptr;  // its buffers exist only with fast_attention at construction
         sr.attn_input_from = sr.T;
         sr.rows.assign(c.num_hidden_layers, {});
@@ -2512,7 +2550,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     const std::uint32_t ecols = g.engram_cols, elayers = static_cast<std::uint32_t>(c.engram_layer_ids.size());
     if (!long_mode) for (auto& sr : runs) {
         m.hasher->reset();
-        sr.ids_all = m.hasher->hash_sequence(sr.tokens);  // [token][layer][column]
+        sr.ids_all = m.hasher->hash_sequence(sr.history());  // [token][layer][column]
     }
     if (B > 1U) {
         // the hasher keeps the Engram history of context 0, the sequence step() continues: its prompt if it is in the
@@ -2521,7 +2559,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         for (const auto& sr : runs)
             if (sr.q == m.seqs[0].get()) r0 = &sr;
         m.hasher->reset();
-        (void)m.hasher->hash_sequence(r0 ? r0->tokens : std::span<const std::uint32_t>(m.seq0().last_tokens));
+        (void)m.hasher->hash_sequence(r0 ? r0->history() : std::span<const std::uint32_t>(m.seq0().last_tokens));
     }
     std::vector<std::uint32_t> engram_li(c.num_hidden_layers, ~0U);
     for (std::uint32_t li = 0; li < elayers; ++li) engram_li[c.engram_layer_ids[li]] = li;
@@ -2654,7 +2692,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     };
 
     // graph runs: the layer segments after the warm-up runs (captured on the first graph run of a T)
-    const bool use_graphs = o.graphs && m.runs_done >= o.graph_warmup_runs;
+    const bool use_graphs = o.graphs && m.runs_done >= o.graph_warmup_runs &&
+        std::none_of(items.begin(), items.end(), [](const auto& item) { return !item.embeds.empty(); });
     result.graphs = use_graphs;
     auto& G = m.graphs;
     if (use_graphs) {
@@ -2744,6 +2783,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             STRIX_CUDA_CHECK(cudaMemcpyAsync(dtok.get(), runs[i].tokens.data(), std::size_t{T} * 4U, cudaMemcpyHostToDevice, st));
             F16Weights table{m.file->device_f16("token_embd.weight"), c.vocab_size, H};
             enqueue_embed({table, dtok.get(), T, stream, nullptr}, st);
+            Q->image.splice(items[i].embeds, runs[i].extras, stream, st);
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
         }
     bind(0);
@@ -3286,6 +3326,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             rv.weight = {lw.router, g.experts, H};
             rv.bias = lw.bias;
             rv.bias_image = lw.bias_image;
+            if (!runs[cur].extras.empty()) rv.image_rows = Q->image.flags.get() + r0;
             rv.top_k = K;
             rv.route_scale = g.route_scale;
             rv.scores = m.router_scores.get();
@@ -3639,7 +3680,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         q.last_T = base + runs[si].T;
         q.last_rows = runs[si].T;
         if (long_mode) q.last_tokens.assign(m.request_tokens.begin(), m.request_tokens.begin() + q.last_T);
-        else q.last_tokens.assign(runs[si].tokens.begin(), runs[si].tokens.end());
+        else q.last_tokens.assign(runs[si].history().begin(), runs[si].history().end());
+        q.has_splice = !runs[si].extras.empty();
         q.last_next = results[si].next_token;
         if (ctx[si] == 0U) {  // context 0 is the decode sequence: a fresh prefill, no step pending
             m.last_row = runs[si].T - 1U;
@@ -3706,6 +3748,7 @@ void CudaPrefill::capture_state(attn::ExportCapture& out) {
     // export_state()'s sequence: item 0 of the last run / run_batch (context 0 after a run(), a step or an import)
     const std::size_t k = m.last_batch_ctx.empty() ? 0U : m.last_batch_ctx[0];
     const auto& q = *m.seqs[k];
+    require(!q.has_splice, "image state needs a multimodal snapshot");
     if (q.last_T == 0U) throw std::logic_error("ds41 cuda prefill: capture_state before a run");
     try {
         q.attn->capture_state(m.o.first_layer, m.o.end_layer, q.last_T, k == 0U ? m.last_row : q.last_rows - 1U, q.last_tokens, q.last_next, out, m.st);  // as export_state()
@@ -3728,6 +3771,7 @@ deepseek41::AttentionState CudaPrefill::export_state(std::size_t item) const {
     if (item >= m.last_batch_ctx.size()) throw std::logic_error("ds41 cuda prefill: export_state before a run (or no such batch item)");
     const std::size_t k = m.last_batch_ctx[item];
     const auto& q = *m.seqs[k];
+    require(!q.has_splice, "image state needs a multimodal snapshot");
     if (q.last_T == 0U) throw std::logic_error("ds41 cuda prefill: export_state before a run");
     // the last row's selection: a prefill's is the one of its last row (the caches hold one selection per row of the
     // run or pass: q.last_rows); context 0 (the decode sequence) may have continued with steps: last_row
@@ -3825,6 +3869,7 @@ void CudaPrefill::reset_sequence() {
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
     m.seq0().last_T = 0;
     m.seq0().last_tokens.clear();
+    m.seq0().has_splice = false;
     m.seq0().last_next = 0;
     m.last_row = 0;
     m.last_step_rows = 0;
@@ -3851,6 +3896,7 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
     q.last_T = state.position;
     q.last_rows = 1U;  // import stores the last known selection at physical row zero
     q.last_tokens = state.tokens;
+    q.has_splice = false;
     q.last_next = state.next_token;
     m.last_batch_ctx = {0U};
     m.last_row = 0;  // the selection row export_state() / capture_state() read for context 0
@@ -3888,6 +3934,7 @@ void CudaPrefill::import_state(const deepseek41::AttentionState& state) {
     // the index sources' last selection is not imported: the next step selects again
     m.seq0().last_T = state.position;
     m.seq0().last_tokens = state.tokens;
+    m.seq0().has_splice = false;
     m.seq0().last_next = state.next_token;
     m.last_row = 0;
     m.last_step_rows = 0;
@@ -3986,6 +4033,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     auto& b = core.buffers();
     float* const raw = b.shared_storage ? b.logits.get() : m.raw.get();
     CudaStepResult result;
+    require(embed || io.embeds.empty(), "image step needs the embedding stage");
+    io.embeds.validate(R, H);
+    const auto extras = io.embeds.empty() ? std::vector<std::uint8_t>{} : io.embeds.extras_rows(R);
+    const auto history_token = [&](unsigned r) {
+        return !extras.empty() && extras[r] ? ds41::engram_dead_token(tokens[r]) : tokens[r];
+    };
     result.position = P;
     result.rows = R;
 
@@ -4090,7 +4143,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     auto& cap_ptr = D.graphs[key];
     if (!cap_ptr) cap_ptr = std::make_unique<Impl::Decode::Captured>();
     auto& cap = *cap_ptr;
-    const bool use_graphs = !sweep && o.decode_graphs && (hooked ? io.moe_site_graphs : resident) && !o.stream_hashes && cap.eager_steps >= o.decode_graph_warmup;
+    const bool use_graphs = extras.empty() && !sweep && o.decode_graphs && (hooked ? io.moe_site_graphs : resident) && !o.stream_hashes && cap.eager_steps >= o.decode_graph_warmup;
     result.graphs = use_graphs;
     bool capturing = false;
 
@@ -4358,6 +4411,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.weight = {w.router, g.experts, H};
             rv.bias = w.bias;
             rv.bias_image = w.bias_image;
+            if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();
             rv.top_k = g.top_k;
             rv.route_scale = g.route_scale;
             rv.scores = b.scores.get();
@@ -4460,7 +4514,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 site.hc_pre_carry = o.decode_fuse_hc ? b.pre_carry.get() : nullptr;
             }
             site.x_f32 = b.x.get();
-            site.route_other = [&core, &b, &g, &o, &D, R, H](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
+            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
                 const auto& w2 = core.weights(ly);
                 RouterView rv;
                 rv.x = b.x.get();
@@ -4468,6 +4522,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 rv.weight = {w2.router, g.experts, H};
                 rv.bias = w2.bias;
                 rv.bias_image = w2.bias_image;
+                if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();
                 rv.top_k = k;
                 rv.route_scale = g.route_scale;
                 rv.scores = sc;
@@ -4570,6 +4625,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             if (embed) {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.tokens.get(), htok, std::size_t{R} * 4U, cudaMemcpyHostToDevice, st));
                 enqueue_embed({{m.file->device_f16("token_embd.weight"), V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
+                m.seq0().image.splice(io.embeds, extras, b.stream.get(), st);
             } else {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.stream.get(), D.io_in.get(), std::size_t{R} * SR * 4U, cudaMemcpyHostToDevice, st));
                 STRIX_CUDA_CHECK(
@@ -4696,7 +4752,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     bool prefetched = false, row0 = false;
     if (D.pf_pending) {
         D.pf_pending = false;
-        const bool same = P == D.pf_position && tokens[0] == D.pf_token;
+        const bool same = P == D.pf_position && history_token(0) == D.pf_token;
         prefetched = R == 1U && same;
         row0 = R > 1U && same;  // a window whose row 0 was prefetched: rows 1..R-1 follow
         if (!prefetched && !row0) {
@@ -4714,7 +4770,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         const std::uint32_t r0 = row0 ? 1U : 0U;
         std::vector<std::uint64_t> all(std::size_t{R - r0} * per);
         for (std::uint32_t r = r0; r < R; ++r)
-            m.hasher->push(tokens[r], std::span<std::uint64_t>(all.data() + std::size_t{r - r0} * per, per));
+            m.hasher->push(history_token(r), std::span<std::uint64_t>(all.data() + std::size_t{r - r0} * per, per));
         if (file_engram) {
             if (D.engram_io) {
                 const auto tw = std::chrono::steady_clock::now();
@@ -4867,7 +4923,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     // ---- the sequence advances
     m.seq0().last_T = P + R;
-    m.seq0().last_tokens.insert(m.seq0().last_tokens.end(), tokens.begin(), tokens.end());
+    if (extras.empty()) m.seq0().last_tokens.insert(m.seq0().last_tokens.end(), tokens.begin(), tokens.end());
+    else {
+        for (unsigned r = 0; r < R; ++r) m.seq0().last_tokens.push_back(history_token(r));
+        m.seq0().has_splice = true;
+    }
     if (head) m.seq0().last_next = result.tokens.back();
     m.last_batch_ctx.assign(1, 0U);
     m.last_row = R - 1U;

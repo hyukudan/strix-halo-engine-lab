@@ -10214,6 +10214,11 @@ if(STRIX_ENABLE_CUDA_DS41)
     # prefill driver: the DevicePrefill plan on the CUDA kernels, tiered routed experts, Engram rows from the file
     add_library(strix_ds41_cuda_prefill STATIC src/cuda/models/ds41/ds41_prefill_driver.cu src/cuda/models/ds41/ds41_prefill_kernels.cu src/cuda/models/ds41/ds41_prefill_q8.cu
         src/cuda/models/ds41/ds41_dense_fast.cu src/cuda/models/ds41/ds41_expert_streamer.cu src/cuda/models/ds41/ds41_gpu_profile.cu src/ds41_file_reader.cpp)
+    if(STRIX_CUDA_CORE)
+        target_link_libraries(strix_ds41_cuda_prefill PRIVATE strix_cuda_core_kernels)
+    else()
+        target_sources(strix_ds41_cuda_prefill PRIVATE src/cuda/core/embed_splice.cu)
+    endif()
     target_link_libraries(strix_ds41_cuda_prefill PUBLIC strix_ds41_cuda_attn strix_ds41_cuda_moe strix_ds41_cuda strix_ds41_prefill
         strix_ds41_runtime strix_ds41_layer strix_family_deepseek41 ${CMAKE_DL_LIBS})
     if(TARGET strix_tierstream)

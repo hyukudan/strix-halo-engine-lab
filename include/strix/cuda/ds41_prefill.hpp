@@ -14,6 +14,7 @@
 // window_rows rows, the routed experts in chunks of moe_chunk_rows rows (every expert of a resident or streamed layer
 // is read once per chunk).
 #include "strix/cuda/ds41_attention.hpp"
+#include "strix/session/embed_splice.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
@@ -267,6 +268,7 @@ struct CudaPrefillOptions {
 struct CudaBatchItem {
     std::span<const std::uint32_t> tokens;
     bool fast_attention = false;  // this prompt's fast-attention policy (needs fast_attention at construction)
+    session::EmbedSplice embeds{};
 };
 
 struct CudaPrefillLayerTiming {
@@ -403,6 +405,7 @@ struct CudaStepIo {
     // Once per execution (including graph replay), outside capture. Allows a
     // device-gated provider to fence even an incomplete sequence of segments.
     std::function<void(cudaStream_t)> before_segments, after_segments;
+    session::EmbedSplice embeds{};  // relative to this window
 };
 
 struct CudaStepSections {
@@ -455,7 +458,7 @@ public:
     CudaPrefill& operator=(const CudaPrefill&) = delete;
 
     // A fresh sequence: tokens at positions [0, T).
-    CudaPrefillResult run(std::span<const std::uint32_t> tokens);
+    CudaPrefillResult run(std::span<const std::uint32_t> tokens, const session::EmbedSplice& embeds = {});
     // Continue the previous/imported sequence (requires pass_rows). Fresh run() resets the sequence.
     CudaPrefillResult extend(std::span<const std::uint32_t> tokens);
     // (import_state() below: with pass_rows the state extend() continues)
