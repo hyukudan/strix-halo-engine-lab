@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-winpf") winpf_off = true;
         else if (a == "--prompt-rows") {
             const auto pr = u32();
-            if (pr > 256U) usage("--prompt-rows must be in 0..256");
+            if (pr > kMaxTierPromptRows) usage("--prompt-rows must be in 0..4096");
             prompt_rows_override = pr;
         }
         else if (a == "--evict") {
@@ -1681,6 +1681,8 @@ int main(int argc, char** argv) {
         const std::uint64_t site_reserve = direct_pairs ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
+        // Fixed expert budgets also need the per-arena wide pair scratch.
+        const auto fixed_site_reserve = o.prompt_rows > 256U ? site_reserve : 0ULL;
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto && !direct_pairs) {
             std::size_t free_b = 0, total_b = 0;
@@ -1760,7 +1762,7 @@ int main(int argc, char** argv) {
             }
             const double need_dev = arena_auto ? double(std::uint64_t{slots} * unit_bytes + bank_reserve +
                 site_reserve + graph_reserve + headroom_bytes + capture_reserve) / 1073741824.0 :
-                double(std::uint64_t{slots} * unit_bytes + bank_reserve + capture_reserve) / 1073741824.0 + 1.5;
+                double(std::uint64_t{slots} * unit_bytes + bank_reserve + fixed_site_reserve + capture_reserve) / 1073741824.0 + 1.5;
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
@@ -1856,7 +1858,7 @@ int main(int argc, char** argv) {
             tier_test_hooks = to.test_hooks;
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-            const auto reserve = capture_reserve + (arena_auto ? headroom_bytes + graph_reserve + site_reserve : (std::uint64_t{3} << 29));
+            const auto reserve = capture_reserve + (arena_auto ? headroom_bytes + graph_reserve + site_reserve : fixed_site_reserve + (std::uint64_t{3} << 29));
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
             to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
@@ -1996,7 +1998,7 @@ int main(int argc, char** argv) {
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
                << ",\"arena_headroom_bytes\":" << (arena_auto ? headroom_bytes : (std::uint64_t{3} << 29))
                << ",\"arena_graph_reserve_bytes\":" << (arena_auto ? graph_reserve : 0U)
-               << ",\"arena_site_reserve_bytes\":" << (arena_auto ? site_reserve : 0U)
+               << ",\"arena_site_reserve_bytes\":" << (arena_auto ? site_reserve : fixed_site_reserve)
                << ",\"arena_bank_reserve_bytes\":" << bank_reserve << ",\"arena_spare_slots\":" << spare_reserve
                << ",\"arena_gb\":" << static_cast<double>(tier->device_bytes()) / 1e9 << ",\"host_gb\":" << static_cast<double>(tier->host_bytes()) / 1e9
                << ",\"spares\":" << spares << ",\"predict\":" << predict << ",\"prefetch_layer\":" << pf_layer << ",\"prefetch_token\":" << pf_token

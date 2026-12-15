@@ -100,7 +100,9 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(["--prompt-rows", "0"], base=pack, extra={wide_key: "1"})["wide_prefill_rows"] == 0
     assert call(["--prompt-rows", "32"], base=pack)["wide_prefill_rows"] == 32
     assert call(["--prompt-rows", "256"], base=pack)["wide_prefill_rows"] == 256
-    call(["--prompt-rows", "257"], base=pack, ok=False)
+    for rows in (257, 1024, 2048, 4096):
+        assert call(["--prompt-rows", str(rows)], base=pack)["wide_prefill_rows"] == rows
+    call(["--prompt-rows", "4097"], base=pack, ok=False)
     call(["--prompt-rows", "129"], ok=False)
     call(["--trust-local-slim"], base=pack, ok=False)
     call(["--trust-local-slim", "--receipt", "R", "--weight-verify", "always"], base=pack, ok=False)

@@ -722,7 +722,7 @@ void enqueue_rot_lut_stage_input(const MoeShape& s, const float* x_f32, std::uin
 
 void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std::uint32_t bank_experts,
                            const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
-                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream) {
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt) {
     if (!rows || !max_union || !bank_experts) return;
     if (!s.is_rot_lut() || !weights.gate || !weights.up || !weights.down || !ws.x_codes || !ws.pair_out || !raw)
         throw std::invalid_argument("ds41 cuda rot-lut range: invalid format, weights or workspace");
@@ -731,7 +731,8 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
     const std::size_t x_n = std::size_t{rows} * s.hidden;
     const std::size_t a_n = std::size_t{pairs} * s.inter;
     const std::size_t y_n = std::size_t{pairs} * s.hidden;
-    const unsigned chunk = rows == 1U ? 1U : 4U;
+    // The shared walk checks actual list density and K-panel storage.
+    const unsigned chunk = rows == 1U ? 1U : tiled_prompt ? ::strix::core::rot_lut325::kWmmaChunk : 4U;
 
     const ::strix::core::rot_lut325::PairList wide_pairs{
         routes.counts, routes.experts, routes.begins, routes.rows, max_union, pairs, false};

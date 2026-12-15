@@ -502,7 +502,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                        const float* x_f32, bool prompt) {
     auto& m = *impl_;
     const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
-    if (prompt && (m.in_token || capacity > 256U || (m.groups.empty() && !m.physical.size())))
+    if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size())))
         throw std::invalid_argument("invalid tiered pack prompt");
     if (rows == 0 || rows > capacity || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     if (!m.groups.empty()) {
@@ -575,6 +575,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             STRIX_CUDA_CHECK(cudaMemcpyAsync(demand.data(), m.exported.get(), demand.size() * sizeof(std::int32_t),
                                              cudaMemcpyDeviceToHost, st));
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+            // Input staging uses no slot pointers. Queue it on the compute
+            // stream before the cache drains its private copy streams.
+            if (shared_expert && !shared_join) shared_expert(st);
+            enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
             std::sort(demand.begin(), demand.end());
             demand.erase(std::unique(demand.begin(), demand.end()), demand.end());
             if (demand.front() < 0 || static_cast<unsigned>(demand.back()) >= s.experts)
@@ -586,7 +590,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
         }
         // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
-        if (shared_expert && !shared_join) shared_expert(st);
+        if (!prompt && shared_expert && !shared_join) shared_expert(st);
         ExpertWeights w;
         w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
         w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
@@ -603,7 +607,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         rv.guard_slot = static_cast<std::int32_t>(m.v.guard_slot);
         rv.absent_err = m.v.absent_err;
         const std::uint32_t max_union = std::min(rows * m.K, s.experts);
-        if (s.is_rot_lut()) enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
+        if (!prompt && s.is_rot_lut()) enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
         RoutedGateUpView gu;
         gu.shape = s;
         gu.weights = w;
@@ -626,7 +630,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // the compact route arrays are reused after down has consumed them.
         const auto routed = [&](cudaStream_t stream) {
             if (s.is_rot_lut()) {
-                enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream);
+                enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream, prompt && rows > 256U);
                 return;
             }
             if (v1b3) enqueue_routed_gate_up_v1b(gu, stream);
