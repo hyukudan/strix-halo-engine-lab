@@ -56,6 +56,7 @@ void select(Impl& m, std::uint32_t slot) {
 #include "same_floats.inc"
 bool check_spares(std::uint32_t spares, std::uint32_t pressure_spares, [[maybe_unused]] bool arena_auto) {
     constexpr unsigned slots = 64;
+    constexpr bool pairs = false;  // the tiered route; the resident pair pack reserves no spares
     struct { unsigned residents; } tin{};
     struct { unsigned spare_slots; } bi{}, to{};
 #include "spares.inc"

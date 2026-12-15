@@ -20,6 +20,8 @@
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
+#include "strix/ds41_engram.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/batch_sampling.hpp"
@@ -282,6 +284,8 @@ public:
     public:
         Task(unsigned s,std::vector<unsigned> p):slot(s),prompt(std::move(p)),ends{static_cast<unsigned>(prompt.size())}{}
         const std::vector<unsigned>& vocab_prompt()const{return prompt;}
+        const std::vector<unsigned>& cache_prompt()const{return prompt;}  // text prompts: the vocabulary ids
+        bool skip_history()const noexcept{return false;}
         bool image()const noexcept{return false;}
         bool mid_piece()const{return false;} unsigned piece_end()const{return 0;}
         unsigned rows()const{return at;}const std::vector<unsigned>& default_ends()const{return ends;}
