@@ -80,19 +80,8 @@ struct VerifyRows {
 };
 VerifyRows vr;
 
-struct VrowsGraphKey {
-    strix::exec::WidthGraphShape shape;
-    const float* input;
-    bool expert_union;
-    bool operator==(const VrowsGraphKey&) const = default;
-};
-
-using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
-// One FFN stage per local layer and one output stage, using the same verify arena.
-std::optional<VrowsGraphs> vrows_graphs;
-
 void allocate_verify() {
-    if (strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
+    if (!vrows_graphs && strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
         vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
@@ -135,9 +124,9 @@ void allocate_verify() {
     vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * c.engram_dim;
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (verify_window && vr.max > 1U && !c.engram_layers.empty() &&
-        strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false))
+        strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true))
         vr.engram_window_host = static_cast<std::uint8_t*>(vr.engram_window_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
-    if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)) {
+    if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true)) {
         std::vector<std::uint32_t> starts(context / kIdxRatio);
         for (std::size_t group = 0; group < starts.size(); ++group) starts[group] = static_cast<std::uint32_t>(group * kIdxRatio);
         if (!starts.empty()) {
@@ -628,7 +617,7 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
 // epilogue before SwiGLU. TP changes the output slice only.
 bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, std::uint32_t ff,
                   std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out) {
-    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
+    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
     if (!enabled || R < 2U || R > strix::decode::kQ8WindowRows || count == 0U || first_out > ff || count > ff - first_out ||
         c.hidden % 32U != 0U) return false;
     if (rot_dense.count(blk(l, gate_name)) != 0U || rot_dense.count(blk(l, up_name)) != 0U) return false;
@@ -911,12 +900,6 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
     check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, c.hidden, vr.x1, s), "hc expand verify rows");
 }
 
-template <class Work>
-void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
-    if (!programs) work();
-    else vrows_graphs->run(programs, stage_index, s, work);
-}
-
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
 // host when asked (vr.logits_host [R][vocab]). Synchronises. commit_rows(k) must follow before the next pass / step.
 void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
@@ -977,10 +960,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
     VrowsGraphs::Programs* programs = nullptr;
     if (vrows_graphs && tp.world == 1U && !strix::moe_core::route_tap_active()) {
         using strix::exec::WidthGraphKind;
-        const auto kind = vr.ng > 1U ? WidthGraphKind::cohort : WidthGraphKind::verify;
-        // FFN and output use flat rows. Tile geometry follows the row count
-        // and expert form, independently of the current group partition.
-        programs = vrows_graphs->programs({{kind, R, vr.ng}, vr.x0, vr.expert_union});
+        // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
+        // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
+        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, 1U}, vr.x0, vr.expert_union});
     }
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);

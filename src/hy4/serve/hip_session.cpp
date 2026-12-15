@@ -544,8 +544,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         hello.transport_capabilities = link->verifies_delivery() ? 0x80000000U : 0U;
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
-                          envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false),
-                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false),
+                          envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
+                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
                           decode.tensor_contract()};
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });

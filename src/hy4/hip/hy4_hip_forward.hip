@@ -169,7 +169,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
-    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", false);
+    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", true);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
@@ -288,6 +288,21 @@ struct Forward::Impl {
     std::uint8_t* greedy_partials = nullptr;  // shared device greedy (strix/hip_generation_output.hpp) scratch, one row
     std::uint64_t greedy_bytes = 0;
     strix::HipGreedyRowsReply* greedy_reply = nullptr;
+    strix::HipGreedyRowsReply* greedy_device_reply = nullptr;  // device pointer to greedy_reply (graph-capture safe)
+    struct VrowsGraphKey {
+        strix::exec::WidthGraphShape shape;
+        const float* input;
+        bool expert_union;
+        bool operator==(const VrowsGraphKey&) const = default;
+    };
+    using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+    // One FFN stage per local layer and one output stage, shared across decode (C1) and verify/cohort passes.
+    std::optional<VrowsGraphs> vrows_graphs;
+    template <class Work>
+    void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
+        if (!programs) work();
+        else vrows_graphs->run(programs, stage_index, s, work);
+    }
     std::uint32_t greedy_token = 0;
 
     // exact tensor parallelism (Forward::enable_tp; strix/hy4/tp_layout.hpp): world 1 = the one-node step, unchanged
@@ -512,7 +527,7 @@ struct Forward::Impl {
         part_paths = parts;
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
-        const bool compact_router = strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", false, strix::EnvFlagMatch::exact);
+        const bool compact_router = !pf_router_wmma && strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", true, strix::EnvFlagMatch::exact);
         std::size_t compacted = 0, declined = 0;
         std::uint64_t saved_bytes = 0;
         std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
@@ -619,7 +634,12 @@ struct Forward::Impl {
             void* reply = nullptr;  // host-mapped coherent: the reply is read after the stream drains, no copy
             check(hipHostMalloc(&reply, sizeof(strix::HipGreedyRowsReply), hipHostMallocMapped | hipHostMallocCoherent), "greedy reply");
             greedy_reply = static_cast<strix::HipGreedyRowsReply*>(reply);
+            void* mapped_reply = nullptr;
+            check(hipHostGetDevicePointer(&mapped_reply, greedy_reply, 0), "greedy reply mapping");
+            greedy_device_reply = static_cast<strix::HipGreedyRowsReply*>(mapped_reply);
         }
+        if (!vrows_graphs && strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
+            vrows_graphs.emplace(std::size_t{last - first} + 1U);
         if (c.layers > 64U) throw std::runtime_error("hy4 hip forward: more than 64 layers (decode staging)");
         void* st = nullptr;
         check(hipHostMalloc(&st, sizeof(Staging), hipHostMallocDefault), "decode staging");
@@ -630,7 +650,7 @@ struct Forward::Impl {
         engram_stage = static_cast<std::uint8_t*>(es);
         dstatus_all = alloc<std::uint32_t>(8U * c.layers);
         store_epilogue = strix::envcfg::flag("STRIX_HY4_Q8_STORE_EPILOGUE", true);
-        attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", false);
+        attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", true);
         pf_store_epilogue = strix::envcfg::flag("STRIX_HY4_PF_STORE_EPILOGUE", true);
         pf_mha = strix::envcfg::flag("STRIX_HY4_PF_MHA", false);
         pf_a8_producer = strix::envcfg::flag("STRIX_HY4_PF_A8_PRODUCER", true);
@@ -2050,9 +2070,9 @@ struct Forward::Impl {
         check(hipGetLastError(), "ffn launch");
     }
 
-    // one hyper-connection site: mixes, collapse, norm -> xn; then the sublayer; then expand (x0 <- expand)
+    // one hyper-connection site without the host-side buffer swap (graph-capture safe: caller swaps x0/x1 outside).
     template <class Sub>
-    void site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
+    void enqueue_site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
         const std::string p(prefix);
         check(hcc::enqueue_mixes<kSub>(x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
                                        t(blk(l, (p + "_scale.weight").c_str())).f(), 1U, c.hidden, 1U, c.hc_eps, c.rms_eps, mix, partial, s),
@@ -2061,6 +2081,11 @@ struct Forward::Impl {
         norm(u, t(blk(l, norm_name)).f(), c.hidden, c.rms_eps, xn);
         sub();
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, c.hidden, x1, s), "hc expand");
+    }
+    // one hyper-connection site: mixes, collapse, norm -> xn; then the sublayer; then expand (x0 <- expand)
+    template <class Sub>
+    void site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
+        enqueue_site(l, prefix, norm_name, std::forward<Sub>(sub));
         std::swap(x0, x1);
     }
 
@@ -2854,6 +2879,11 @@ struct Forward::Impl {
             check(hipMemcpyAsync(x0, state.data(), n * 4U, hipMemcpyHostToDevice, s), "state upload");
         }
         sync_time(times.embed, mark);
+        VrowsGraphs::Programs* programs = nullptr;
+        if (vrows_graphs && tp.world == 1U && !timing && !strix::moe_core::route_tap_active()) {
+            using strix::exec::WidthGraphKind;
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false});
+        }
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
@@ -2862,25 +2892,32 @@ struct Forward::Impl {
             }
             site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
             sync_time(times.attention, mark);
-            site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+            run_vrows_stage(programs, l - first, [&] {
+                enqueue_site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+            });
+            std::swap(x0, x1);
             sync_time(times.ffn, mark);
         }
         ++pos;
         std::uint32_t bad = 0;
         if (last == c.layers) {
-            check(hcc::enqueue_mixes<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
-                                            c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
-                  "head mixes");
-            check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
-            norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
-            const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
-            linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
-            if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
-            if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
-                const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
-                const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
-                strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_reply, s);
-            } else {
+            const auto run_head = [&] {
+                check(hcc::enqueue_mixes<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
+                                                c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
+                      "head mixes");
+                check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
+                norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
+                const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
+                linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
+                if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
+                if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
+                    const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
+                    const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
+                    strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                }
+            };
+            run_vrows_stage(programs, last - first, run_head);
+            if (!greedy) {
                 check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
             }
         } else {
