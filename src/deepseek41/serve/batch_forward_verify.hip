@@ -107,6 +107,18 @@ void BatchForward::Impl::publish_sampled_tokens(std::span<std::uint32_t> tokens,
     }
 }
 
+// A single rank can own multiple disjoint [row_capacity x slice.count] windows.
+static void copy_head_row(auto& m, std::uint32_t index, std::uint32_t vocab) {
+    auto* row = m.logits.p + std::size_t{index} * vocab;
+    for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
+        const auto sl = m.head_row_slice(k);
+        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
+        check(hipMemcpyAsync(row + sl.first, logits + std::size_t{index} * pitch,
+                             std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
+              "read HEADOUT row");
+    }
+}
+
 ExecutionBufferAddress BatchForward::gather_target_row(std::uint32_t index, std::span<const float> prompt) {
     auto& m = *impl_;
     const auto vocab = m.model.config.vocab_size;
@@ -117,11 +129,8 @@ ExecutionBufferAddress BatchForward::gather_target_row(std::uint32_t index, std:
     if (!prompt.empty()) {
         check(hipMemcpyAsync(row + sl.first, prompt.data() + sl.first, std::size_t{sl.count} * sizeof(float),
                              hipMemcpyHostToDevice, m.stream), "upload prefill logits");
-    } else if (m.head_rows_valid) {  // Projected HEADOUT slices already contain this row.
-        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
-        check(hipMemcpyAsync(row + sl.first, logits + std::size_t{index} * pitch,
-                             std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
-              "read HEADOUT row");
+    } else if (m.head_rows_valid) {
+        copy_head_row(m, index, vocab);
     }
     prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
     m.gather_sampled_logits(wire, std::span(&index, 1U));
@@ -182,14 +191,8 @@ void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> ro
         indices[i] = row;
     }
     const auto gathered = std::span<const std::uint32_t>(indices).first(rows.size());
-    if (m.head_rows_valid) {  // Projected HEADOUT slices already contain these rows (as gather_target_row reads one).
-        const auto sl = m.head_slice;
-        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
-        for (const auto row : gathered)
-            check(hipMemcpyAsync(m.logits.p + std::size_t{row} * vocab + sl.first, logits + std::size_t{row} * pitch,
-                                 std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
-                  "read HEADOUT rows");
-    }
+    if (m.head_rows_valid)
+        for (const auto row : gathered) copy_head_row(m, row, vocab);
     prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
     m.gather_sampled_logits(wire, gathered);
     check(hipStreamSynchronize(m.stream), "gather sampled logits");
