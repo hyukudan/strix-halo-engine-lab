@@ -145,12 +145,12 @@ struct StepOptions {
 inline const WideModel& wide_model() {
     static const WideModel m = [] {
         WideModel w = wide_measured(strix::cuda::core::decode_rows_max());
-        const auto rd = [](const char* name, double& v) { if (const char* s = std::getenv(name); s && s[0]) v = std::strtod(s, nullptr); };
-        rd("STRIX_QRTX_WIDE_MS", w.wide_ms);
-        rd("STRIX_QRTX_WIDE_ACCEPT", w.accept);
-        rd("STRIX_QRTX_WIDE_A_MS", w.a_ms);
-        rd("STRIX_QRTX_WIDE_B_MS", w.b_ms);
-        rd("STRIX_QRTX_WIDE_GAIN", w.min_gain);
+        const auto rd = [](const char* s, double& v) { if (s && s[0]) v = std::strtod(s, nullptr); };
+        rd(strix::envcfg::text("STRIX_QRTX_WIDE_MS"), w.wide_ms);
+        rd(strix::envcfg::text("STRIX_QRTX_WIDE_ACCEPT"), w.accept);
+        rd(strix::envcfg::text("STRIX_QRTX_WIDE_A_MS"), w.a_ms);
+        rd(strix::envcfg::text("STRIX_QRTX_WIDE_B_MS"), w.b_ms);
+        rd(strix::envcfg::text("STRIX_QRTX_WIDE_GAIN"), w.min_gain);
         return w;
     }();
     return m;
