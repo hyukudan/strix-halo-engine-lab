@@ -63,10 +63,26 @@ with a packed-cell projector sets `EncoderOptions::packed_cell_projector`, and w
 one of the host projector graph. Two runners built with options that give other bits never share a key; the strings
 of the option sets without split activations are the ones recorded before.
 
+### Single-axis image prefixes
+
+The DS41 and GLM paired servers use `vision::image_cache_key` for image turns.
+Each image contributes keys derived from its projected BF16 rows, width, vocabulary
+token and row indices. Local handles may differ across ranks. Later images leave
+earlier keys intact. DS41 restores dead image tokens for Engram and uses device
+prefill for a suffix containing new images. Device verification of warm and cold
+tokens, logits and KV state remains pending.
+
+DS41 includes projector scratch, pinned inputs, the retained file, the row cache
+and splice growth in rank-specific sizing. The follower budgets its frame ledger.
+For deployment and pair selection, supply the vision file on each candidate so
+both planners can read its header. Only the serving lead loads the tower.
+
 ### Forms of the HIP runner
 
-`EncoderForms` (`include/strix/vision/encoder.hpp`) holds other forms of steps the runner already has. Every one is
-off by default and read once per process. The schedule forms keep the same arithmetic identity. Run
+`EncoderForms` (`include/strix/vision/encoder.hpp`) reads the switches once per process.
+The first five forms in the table default to on. Set any of them to 0 before startup
+to disable it. The remaining forms default to off. Explicit `EncoderForms{}`
+selects the reference schedule for comparisons. The schedule forms keep the same arithmetic identity. Run
 `strix-vision-encoder-hip-tests --forms-gate` on a device to compare hidden rows, taps and projector linears
 byte for byte. It also checks the two separate arithmetic identities against the reference gate.
 `strix-vision-schedule-hip-tests` exercises the shared K16 panel layouts, grouped projection tiles,
@@ -331,7 +347,7 @@ storage) and the eight images of `images`, on one x86 host, CPU only.
 | Device tower for this family (`strix-glm5-vision-hip` against the host reference; the q/k norm case of `strix-vision-encoder-hip-tests`; served image answers under `--profile fast`) | not run: no device receipt, no timing, no memory or contention receipt |
 | The real projector file | pending on this build (qualification with a real projector on the command line and the server) |
 | Server host half (`glm5-serve-vision`): file to bridge to interned rows, embed frame lead to follower, both ranks' chunk resolution | pass: identical tokens and row bytes on both ranks for chunks that cut a span; an image's rows travel once |
-| Pair protocol on a fake engine (`strix-glm5-serve-cpu-tests --image-only`): whole prompt, chunks beside a decoding request, MTP, prefill units | pass: the same tokens in every arm, equal call logs on both ranks, no prefix cache entry, `session_id` refused |
+| Pair protocol on a fake engine (`strix-glm5-serve-cpu-tests --image-only`): whole prompt, chunks beside a decoding request, MTP, prefill units | pass: the same tokens in every arm, equal call logs on both ranks, a prefix hit on an extended turn with `session_id` |
 | Device splice into the GLM prefill (`Engine::set_embed_rows` in `prefill` and `prefill_mtp`, `--embed-rows`, `apps/glm_serve_main.cpp`) | compiles for gfx1151; #1281 maintainer reports a two-node HTTP smoke with the synthetic test projector and matching greedy and fixed-seed sampled text token IDs; native logits/state comparison, CLI image and multi-chunk device qualification remain pending |
 | Language model answers on images | pending on the integrated build: the synthetic projector smoke does not establish image correctness; earlier real-projector results are not qualification of this build |
 
@@ -616,8 +632,9 @@ element) and is allocated in `set_embed_rows`, never inside a prefill.
   each entry must match the summary. Both ends evict held spans by count and by bytes alike. Each rank resolves the
   chunk against its own table (`session::resolve_embed_run`: vocabulary ids plus the splice) and calls
   `set_embed_rows` before the same `prefill` / `prefill_mtp` call it makes for text. A frame the follower cannot
-  apply is a protocol error for the pair. Image prompts take no prefix cache entry (handles are process-local, so
-  a key of virtual ids means nothing on the other rank), no root store, no RTX route and no session.
+  apply is a protocol error for the pair. Image prompts stay on the native pair route.
+  The lead uses projected row keys for prompt, root and reply snapshots when enabled.
+  An epoch change withdraws cached prefixes. A follow-up supplies the expanded transcript.
 
 Status: compiles for gfx1151; on a pair the server path passes a synthetic HTTP smoke (a generated image is admitted,
 its rows reach both ranks and a reply is returned). That smoke does not show image correctness: correctness on real
