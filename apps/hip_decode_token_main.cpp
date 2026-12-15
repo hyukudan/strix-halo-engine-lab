@@ -5406,6 +5406,8 @@ static int run_decode_entry(
         // backend and prefetch, launch plan and session over the same mapped model, manifest and layout; on the
         // tiled prompt also its own tiled prefill backends (over the shared prefill arenas) and prefix cache view.
         struct CohortStack {
+            // Keep the tap store and proposer alive through destruction of the slot's observers.
+            std::unique_ptr<strix::qwen_dflash::Speculation> block_source;
             std::shared_ptr<strix::decode_cli::MtpDecodeTargetParents> parents;
             std::shared_ptr<strix::RuntimeExecutionMemoryOwner> memory;
             strix::ExecutionLauncherRegistry launchers;
@@ -5446,6 +5448,14 @@ static int run_decode_entry(
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
                 request_experiment, request_catalog, std::move(request_ple), ple_history_hash_contract);
+            // The capacity probe and lazy slots go through the same allocation path.
+            // A parallel drafter has a single rank-local stream and cannot be replicated here.
+            if (dflash_speculation && options.http_serve && options.http_batch_explicit &&
+                options.http_batch_cap > 1U && !split_target && !lockstep.rank) {
+                stack->block_source = std::make_unique<strix::qwen_dflash::Speculation>(
+                    options, model, manifest, model_residency.binding(), compiled);
+                stack->block_source->bind(*stack->parents);
+            }
             request_catalog->register_for_compiled_execution(compiled, stack->launchers, &stack->parents->resources);
             if (request_catalog->audit(compiled, stack->launchers).missing_steps)
                 throw std::logic_error("HIP launcher catalog is incomplete for a cohort request");

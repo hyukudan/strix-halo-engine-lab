@@ -155,7 +155,7 @@ inline void validate(const decode_cli::Options& o) {
         throw std::invalid_argument("--dflash-speculate: drop --mtp-copy-wide-rows (wide rows carry no drafter taps)");
     if (!o.mtp.cohort.empty())
         throw std::invalid_argument("--dflash-speculate: --mtp-cohort lanes own their target producers; serve the "
-                                    "cohort over HTTP (slot 0 carries the drafter)");
+                                    "cohort over HTTP with an explicit --http-batch N");
     if (!o.http_serve && o.generate_tokens == 0U) throw std::invalid_argument("--dflash: requires --generate N");
 }
 

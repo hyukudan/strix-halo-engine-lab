@@ -242,8 +242,11 @@ the ids equal those of the same command without `--dflash`.
   accepted tail.
 - The window is sized from the proposals' learned per-row acceptance (external rows of the
   window controller).
-- HTTP: slot 0 (the server's own request state) carries the drafter. The other slots and their
-  cohort windows keep the MTP drafts. A request served from the prefix cache starts without
+- HTTP with `--dflash-speculate --http-batch N` (N > 1) on one device allocates a separate
+  drafter, tap store and width controller per admitted slot, including lazy slots. The second
+  slot probe includes the replica cost. This is a qualification route pending native parity.
+  Automatic capacity and split execution keep the drafter on slot 0 only.
+  A request served from the prefix cache starts without
   the taps of the restored rows: its cycles keep the MTP drafts until the rows it computes
   cover the drafter's context, then the drafter proposes again.
 - Refused by name: `--no-mtp` (use `--dflash-score-only`), sampling, `--mtp-copy-wide-rows`,

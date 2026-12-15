@@ -3342,7 +3342,7 @@ private:
             s.greedy = std::make_unique<HipMtpGreedyRuntime>(s.runtime, qualified_, activated_, s.target, *s.session,
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
-            // Slot 0 carries the state the block drafter taps (parents.block_draft); the other slots draft by themselves.
+            // A block proposer belongs only to the slot whose target rows it observes.
             if (s.window && !s.request.constraint && s.parents->block_draft.proposer) {
                 s.window->set_external_width_adapt(s.parents->block_draft.width_adapt);
                 s.greedy->set_block_proposer(s.parents->block_draft.proposer);
@@ -4338,12 +4338,15 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     if(deferred_status)own_d1={setup.parents->resources.session_state_layout,&generations};
                     slot->target=HipMtpTargetHidden::create(model,compiled,own.memory,own.model,own.allocator,
                         retained_rows,m.target_capture_bytes,own_d1,own.memory->borrows_serial_scratch() ? target : nullptr);
+                    const auto& block = setup.parents->block_draft;
+                    if (block.serial) slot->target->set_step_observer(block.serial);
                     slot->wide=make_mtp_wide_copy(*slot->parents,wide_rows,*slot->target);
                     if(m.window_rows) {
                         if(!setup.make_window)throw std::invalid_argument("batched MTP slot has no window factory");
                         slot->window=setup.make_window(slot->target);
                         if(!slot->window || slot->window->target_owner()!=slot->target || slot->window->logical_rows()!=m.window_rows)
                             throw std::invalid_argument("batched MTP slot window factory returned an incompatible owner");
+                        if (block.windows) block.windows(*slot->window);
                     }
                     if(setup.parents->resources.qsa_committed_pool) slot->native->attach_qsa_pool(setup.parents->resources.qsa_committed_pool);
                     setup.parents->tiled.window=slot->window.get();
