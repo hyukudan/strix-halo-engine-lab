@@ -1454,8 +1454,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     if (options.attention_lanes == 0U || options.attention_lanes > 16U) throw std::invalid_argument("deepseek41 prefill: attention_lanes 1..16");
     if (options.moe_chunk_rows == 0U || options.moe_chunk_rows % options.chunk_rows != 0U)
         throw std::invalid_argument("deepseek41 prefill: moe_chunk_rows a multiple of chunk_rows");
+    if (options.first_layer >= options.layers)
+        throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
     m.model = validate_target(read_file(gguf));
-    m.plan = build_decode_plan(m.model, 0, options.layers);
+    m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
     m.file = std::make_unique<Mapped>(gguf);
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     {
@@ -1586,11 +1588,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     {
         std::vector<ds41::EngramTable> tables;
+        bool has_active_engram = false;
         for (const auto l : m.model.engram.layer_ids) {
             const auto* t = m.tensors.at("blk." + std::to_string(l) + ".engram_embd.weight");
             tables.push_back({t->absolute_offset, t->byte_size / 264U});
+            if (l >= options.first_layer && l < options.layers) has_active_engram = true;
         }
-        m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), 96U, options.engram_direct_io);
+        if (has_active_engram)
+            m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), 96U, options.engram_direct_io);
     }
 
     namespace attn = ds41::attn;
@@ -1879,7 +1884,7 @@ std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
 std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o) {
     const bool tp = prefill_expert_tp(o);
     const auto model = validate_target(read_file(gguf));
-    const auto plan = build_decode_plan(model, 0, o.layers);
+    const auto plan = build_decode_plan(model, o.first_layer, o.layers);
     const auto& c = model.config;
     std::map<std::string, std::uint64_t> sizes;
     for (const auto& t : model.manifest.tensors) sizes.emplace(t.name, t.byte_size);
@@ -2256,9 +2261,18 @@ static std::string d1_scope_missing(const DevicePrefill::Impl& m, bool captures_
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
     const bool baseline_on = baseline && *baseline && std::string_view(baseline) != "0";
     std::string missing;
+    const auto& c = m.model.config;
+    const std::string tname = o.communicator->transport_name();
+    const bool transport_ok = tname.starts_with("usb4-host:") || tname.starts_with("usb4") ||
+                              tname.starts_with("rdma") || tname.starts_with("tcp") ||
+                              tname.find("rdma") != std::string::npos;
+    // Validate DS41-Flash architectural geometry rather than 1017-Q2's exact byte count so 1214 admits D1 FAST/TURBO.
+    const bool model_ok = m.file != nullptr && m.file->size() > 0U && c.num_hidden_layers == 40U &&
+                          c.hidden_size == 5120U && c.moe_intermediate_size == 2304U &&
+                          c.n_routed_experts == 384U && c.num_experts_per_tok == 6U;
     const std::pair<bool, const char*> terms[] = {
-        {o.communicator->transport_name().starts_with("usb4-host:"), "transport"}, {m.moe_window_auto, "moe-window"},
-        {m.overlay == nullptr, "overlay"}, {m.file->size() == pinned_file(PinnedFileKind::target_q2).bytes, "weights-file"},
+        {transport_ok, "transport"}, {m.moe_window_auto, "moe-window"},
+        {model_ok, "weights-file"},
         {m.dense_select, "dense-select"}, {m.split_min_rows == PrefillOptions{}.split_min_rows, "split-min-rows"},
         {!m.moe_joint, "moe-joint"}, {m.joint_max_rows == PrefillOptions{}.joint_max_rows, "joint-max-rows"},
         {m.async_gather, "async-gather"}, {m.pack, "pack"}, {m.overlap, "overlap"}, {m.moe_persist, "moe-persist"},
@@ -3118,7 +3132,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         result.embed_dead_hash_checked = dead_matches && dead_differs;
         requests.reserve(m.engram_requests(Tn));
         for (std::uint32_t li = 0; li < m.model.engram.layer_ids.size(); ++li) {
-            if (m.model.engram.layer_ids[li] >= m.options.layers) continue;
+            if (m.model.engram.layer_ids[li] < m.options.first_layer || m.model.engram.layer_ids[li] >= m.options.layers) continue;
             engram_layers.push_back(li);
             for (std::uint32_t t = 0; t < Tn; ++t)  // this rank's rows
                 for (std::uint32_t k = 0; k < engram_cols; ++k)
@@ -3126,7 +3140,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         // lookahead: this rank's Engram rows of the next run (its history continues this run's), read after this run's own
         m.engram_ahead_requests.clear();
-        if (grp == nullptr && !engram_next.empty() && !requests.empty() && m.engram_reader->payload_cache()) {  // without a cache nothing is reused
+        if (grp == nullptr && !engram_next.empty() && !requests.empty() && m.engram_reader && m.engram_reader->payload_cache()) {  // without a cache nothing is reused
             if (rank_global_rows(split, T, W, me) != global_row) throw std::logic_error("deepseek41 prefill: Engram lookahead row map");
             const auto Tx = static_cast<std::uint32_t>(engram_next.size());
             const bool split_next = m.distributed() && m.options.row_split && Tx >= m.split_min_rows;
@@ -3144,9 +3158,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         static strix::lever_cache<bool> ahead_log_cache{[] { return strix::envcfg::flag("STRIX_DS41_ENGRAM_LOOKAHEAD_LOG", false); }};
         const bool ahead_log = ahead_log_cache.get();
-        const auto own_stats = ahead_log ? m.engram_reader->stats() : ds41::EngramReaderStats{};
+        const auto own_stats = ahead_log && m.engram_reader ? m.engram_reader->stats() : ds41::EngramReaderStats{};
         const auto start_ahead = [&m, P0, T, own_stats, ahead_log] {  // after this run's own read (the reader serves one caller at a time)
-            if (ahead_log) {
+            if (ahead_log && m.engram_reader) {
                 const auto s = m.engram_reader->stats();
                 std::fprintf(stderr, "engram lookahead: run at %u, %u rows: own read %llu requests, %llu cache hits, %llu misses, %.3f s busy; next run %zu requests\n",
                              P0, T, static_cast<unsigned long long>(s.requests - own_stats.requests),

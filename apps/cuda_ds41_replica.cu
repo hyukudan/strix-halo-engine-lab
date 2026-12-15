@@ -819,12 +819,33 @@ int main(int argc, char** argv) {
     if (draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off &&
         (!serve_dir.empty() || default_chat_draft || has_spec_phase())) {
         using namespace strix::deepseek41;
-        const auto& asset = pinned_file(PinnedFileKind::draft_mxfp4);
-        const std::array candidates{strix::session::DrafterCandidate{"dspark", {}, asset.file_name, asset.bytes}};
-        if (const auto found = strix::session::discover_drafter_sidecar(model, candidates, "dspark"))
-            draft_file = found->path.string();
-        else if (const auto by_suffix = strix::session::find_drafter_by_suffix(model, "-DSpark-MXFP4.gguf"); !by_suffix.empty())
-            draft_file = by_suffix;
+        const std::string target_rev = read_gguf_source_revision(model);
+        const std::string eff_target_rev = target_rev.empty() ? infer_source_revision_from_filename(model) : target_rev;
+        const bool target_is_1017 = eff_target_rev.empty()
+            ? is_pinned_filename(PinnedFileKind::target_q2, fs::path(model).filename().string())
+            : eff_target_rev == pinned_source_revision;
+        const fs::path model_dir = fs::path(model).has_parent_path() ? fs::path(model).parent_path() : fs::path(".");
+        std::vector<std::string> dir_names;
+        {
+            std::error_code ec;
+            for (fs::directory_iterator it(model_dir, ec), end; !ec && it != end; it.increment(ec))
+                dir_names.push_back(it->path().filename().string());
+        }
+        const auto is_nonempty_file = [](const std::string& p) {
+            std::error_code ec;
+            return fs::is_regular_file(p, ec) && !ec && fs::file_size(p, ec) > 0U && !ec;
+        };
+        const auto read_rev = [](const std::string& p) { return read_gguf_source_revision(p); };
+        if (const auto matched = select_matching_drafter(model_dir.generic_string(), model, "-DSpark-MXFP4.gguf",
+                                                         dir_names, target_rev, is_nonempty_file, read_rev);
+            !matched.empty()) {
+            draft_file = matched;
+        } else if (target_is_1017) {
+            const auto& asset = pinned_file(PinnedFileKind::draft_mxfp4);
+            const std::array candidates{strix::session::DrafterCandidate{"dspark", {}, asset.file_name, asset.bytes}};
+            if (const auto found = strix::session::discover_drafter_sidecar(model, candidates, "dspark"))
+                draft_file = found->path.string();
+        }
     }
     if (default_chat_draft && !draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off)
         phases_arg = "exact0,pressure,exact8,schats8,schats0";

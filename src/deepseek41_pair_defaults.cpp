@@ -10,6 +10,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
@@ -321,7 +322,7 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
         {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
-        {o.stream_experts, "stream-experts"}, {o.layers != 40U, "layers"},
+        {o.stream_experts, "stream-experts"}, {o.first_layer != 0U || o.layers != 40U, "layers"},
         {prompt_tokens > o.max_positions, "prompt above max_positions"},
         {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
         {o.attention_lanes != 4U, "attention_lanes != 4"},
@@ -606,16 +607,37 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     if (zero(trellis_env)) r.unset_env.emplace_back("STRIX_DS41_TRELLIS");
     if (zero(env("STRIX_DS41_TRELLIS_MIX"))) r.unset_env.emplace_back("STRIX_DS41_TRELLIS_MIX");
     const bool want_trellis = app != App::prefill;
+    const std::string model_rev = (!model.empty() && probe.gguf_source_revision) ? probe.gguf_source_revision(model) : std::string();
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
-        const auto overlay = overlay_auto ? find("c-u6.gguf", false) : std::string();
-        const auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
-        const auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
+        auto overlay = overlay_auto ? find("c-u6.gguf", false) : std::string();
+        auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
+        auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
+        std::string overlay_declined, trellis_declined;
+        if (!overlay.empty() && !model.empty()) {
+            const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(overlay) : std::string();
+            if (!pack_matches_base_revision(model_rev, model, ov_rev, overlay)) {
+                overlay_declined = overlay;
+                overlay.clear();
+                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
+            }
+        }
+        if (!k4.empty() && !k5.empty() && !model.empty()) {
+            const std::string k4_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k4) : std::string();
+            const std::string k5_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k5) : std::string();
+            if (!pack_matches_base_revision(model_rev, model, k4_rev, k4) ||
+                !pack_matches_base_revision(model_rev, model, k5_rev, k5)) {
+                trellis_declined = k4 + "," + k5;
+                k4.clear();
+                k5.clear();
+                notice("optional trellis packs declined (" + trellis_declined + " do not match model checkpoint revision)");
+            }
+        }
         std::string missing;
-        if (overlay_auto && overlay.empty()) missing += " c-u6.gguf";
-        if (trellis_auto && k4.empty()) missing += " ours-K4/";
-        if (trellis_auto && k5.empty()) missing += " ours-K5/";
+        if (overlay_auto && overlay.empty() && overlay_declined.empty()) missing += " c-u6.gguf";
+        if (trellis_auto && k4.empty() && trellis_declined.empty()) missing += " ours-K4/";
+        if (trellis_auto && k5.empty() && trellis_declined.empty()) missing += " ours-K5/";
         if (want_trellis && !set(trellis_env) && !zero(trellis_env) && !build.trellis_dense_r1)
             notice("trellis packs off (this build has no dense_r1 trellis library: CMake STRIX_DS41_TRELLIS_API=dense_r1)");
         if (!missing.empty()) {
@@ -638,6 +660,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                                                 : "not found in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "");
         if (zero(overlay_env)) r.packs.emplace_back("overlay source=off reason=STRIX_DS41_OVERLAY=0");
         else if (!overlay_auto) r.packs.emplace_back(std::string("overlay source=explicit path=") + overlay_env);
+        else if (!overlay_declined.empty())
+            r.packs.emplace_back("overlay source=declined path=" + overlay_declined + " reason=checkpoint revision mismatch");
         else if (!overlay.empty()) r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=c-u6.gguf found");
         else r.packs.emplace_back("overlay source=missing reason=c-u6.gguf " + where);
         const char* mix_env = env("STRIX_DS41_TRELLIS_MIX");
@@ -645,6 +669,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         else if (zero(trellis_env)) r.packs.emplace_back("trellis source=off reason=STRIX_DS41_TRELLIS=0");
         else if (set(trellis_env)) r.packs.emplace_back(std::string("trellis source=explicit path=") + trellis_env);
         else if (!build.trellis_dense_r1) r.packs.emplace_back("trellis source=off reason=build has no dense_r1 trellis library");
+        else if (!trellis_declined.empty())
+            r.packs.emplace_back("trellis source=declined paths=" + trellis_declined + " reason=checkpoint revision mismatch");
         else if (!k4.empty() && !k5.empty())
             r.packs.emplace_back("trellis source=discovered k4=" + k4 + " k5=" + k5 +
                                  (set(mix_env) && !zero(mix_env) ? std::string(" mix=explicit") : std::string()) +
@@ -673,13 +699,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         std::string draft;
         for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
             if (root.empty() || !draft.empty()) continue;
-            auto names = probe.list(root);
-            std::sort(names.begin(), names.end());
-            for (const auto& n : names)
-                if (n.ends_with(drafter_suffix)) {
-                    draft = root + "/" + n;
-                    break;
-                }
+            draft = select_matching_drafter(root, model, drafter_suffix, probe.list(root), model_rev,
+                                            probe.file, probe.gguf_source_revision);
         }
         return draft;
     };
@@ -706,8 +727,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // --vision: its peak footprint is not in the automatic sizing's admission (the app refuses an explicit
         // --prefill-rows auto beside it), so use a conservative explicit piece by default.
         const bool vision_rows = has(user, "--vision") && !has(user, "--prefill-rows");
-        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows",
-                               vision_rows ? "512" : "auto"});
+        const bool hetero_tail = has(user, "--hetero-listen");
+        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8",
+                               "--prefill-rows", vision_rows ? "512" : "auto"});
         if (vision_rows)
             notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
                    "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");
@@ -834,6 +856,8 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         for (std::filesystem::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) out.push_back(it->path().filename().string());
         return out;
     };
+    probe.gguf_source_revision = [](const std::string& p) { return read_gguf_source_revision(p); };
+    probe.trellis_source_revision = [](const std::string& d) { return read_trellis_dir_source_revision(d); };
     auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request,
                      app == App::serve ? std::optional<strix::profile::Name>(kImplicitServeProfile) : std::nullopt);
     kvp::emit_receipt(r.kv);

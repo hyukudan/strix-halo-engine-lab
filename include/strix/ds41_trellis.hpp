@@ -77,6 +77,10 @@ struct TrellisHostBlob {
 [[nodiscard]] std::string trellis_mix_class(const std::string& pack_name);
 [[nodiscard]] std::string trellis_env_spec();
 
+// Reads an optional checkpoint source revision declared by a trellis pack directory (<dir>/source_revision.txt or
+// safetensors __metadata__ "general.source.revision" / "source_revision"). Returns empty string for legacy unversioned packs.
+[[nodiscard]] std::string trellis_pack_source_revision(const std::filesystem::path& dir);
+
 class TrellisPack {
 public:
     explicit TrellisPack(const std::filesystem::path& spec);
@@ -92,6 +96,8 @@ public:
     [[nodiscard]] std::filesystem::path class_dir(const std::string& mix_class) const;
     // nullopt if the pack has no such linear (pack name).
     [[nodiscard]] std::optional<TrellisTensorInfo> info(const std::string& pack_name);
+    // Validates that every opened pack directory matches the base model's checkpoint revision; throws std::invalid_argument on mismatch.
+    void require_source_revision(std::string_view expected_revision, std::string_view base_path = {}) const;
     // The transport of the linear or of a slice; throws on a missing tensor, a bad geometry or an unaligned slice.
     [[nodiscard]] TrellisHostBlob load(const std::string& pack_name, const TrellisSlice& slice = {});
 

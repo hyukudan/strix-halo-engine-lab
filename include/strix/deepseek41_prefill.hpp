@@ -81,7 +81,8 @@ struct PrefillOptions {
     std::uint32_t null_seed = 0;      // with null_ulp_layer, != 0: each value moves one ulp up or down by a hash of (seed, index)
     bool trace = false;               // per-layer router ids, indexer selections and stream row hashes (PrefillResult::trace)
     std::uint32_t quality_head_rows = 1; // >1: last N teacher-forced positions, no cone/row split
-    std::uint32_t layers = 40;           // target layers [0, layers)
+    std::uint32_t first_layer = 0;       // target layers [first_layer, layers)
+    std::uint32_t layers = 40;           // target layers [first_layer, layers)
     std::uint32_t max_positions = 16384; // prompt rows the state and the buffers are sized for
     // Rows of one run (0: max_positions). With extend() a long prompt runs in pieces of at most max_rows rows: the row
     // buffers hold max_rows rows, the attention caches max_positions positions.

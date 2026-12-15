@@ -1,9 +1,11 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 
+#include "strix/deepseek41_model.hpp"
 #include "strix/gguf_reader.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <stdexcept>
@@ -20,13 +22,17 @@ std::vector<std::uint8_t> read_range(const std::string& path, std::uint64_t offs
     if (!file) throw std::runtime_error("short read in " + path);
     return out;
 }
-void load(LoadedWeights& m, const std::string& path, const std::vector<std::string>& names) {
-    const auto file = gguf::read_file(path);
+void load(LoadedWeights& m, const std::string& path, const gguf::FileInfo& file, const std::vector<std::string>& names) {
     for (const auto& name : names) {
         const auto it = std::find_if(file.tensors.begin(), file.tensors.end(), [&](const auto& t) { return t.name == name; });
         if (it == file.tensors.end()) throw std::runtime_error("missing tensor " + name);
         m.bytes[name] = read_range(path, it->absolute_offset, it->byte_size);
     }
+}
+std::string source_revision_of(const gguf::FileInfo& file) {
+    if (const auto* rev = file.find_metadata("general.source.revision"); rev != nullptr && rev->string_value)
+        return *rev->string_value;
+    return {};
 }
 std::span<const float> f32(const LoadedWeights& m, const std::string& name) {
     const auto& b = m.bytes.at(name);
@@ -57,8 +63,17 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
                                    "mtp.2.markov_head.head.weight", "mtp.2.confidence_head.proj.weight"};
     for (int s = 0; s < 3; ++s)
         for (const char* n : stage_names) names.push_back("mtp." + std::to_string(s) + "." + n);
-    load(*m, draft, names);
-    load(*m, target, {"token_embd.weight", "output.weight"});
+    const auto target_file = gguf::read_file(target);
+    const auto draft_file = gguf::read_file(draft);
+    const std::string target_rev = source_revision_of(target_file);
+    const std::string draft_rev = source_revision_of(draft_file);
+    if (!deepseek41::pack_matches_base_revision(target_rev, target, draft_rev, draft))
+        throw std::invalid_argument("ds41 dspark: checkpoint source revision mismatch (target='" +
+                                    (target_rev.empty() ? std::filesystem::path(target).filename().string() : target_rev) +
+                                    "', draft='" +
+                                    (draft_rev.empty() ? std::filesystem::path(draft).filename().string() : draft_rev) + "')");
+    load(*m, draft, draft_file, names);
+    load(*m, target, target_file, {"token_embd.weight", "output.weight"});
     auto& w = m->weights;
     const auto& L = *m;
     w.main_proj = q8(L, "mtp.0.main_proj.weight", main_width);

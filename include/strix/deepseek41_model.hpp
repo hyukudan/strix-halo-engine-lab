@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -158,11 +160,6 @@ struct PinnedFile {
     std::string_view sha256_hex;
 };
 
-// Admitted DeepSeek V4.1 Flash source revisions for the vision tower metadata (`general.source.revision`).
-// 1017 remains the pinned package revision; 1214 is admitted for direct HF conversion.
-inline constexpr std::string_view pinned_source_revision = "1bae0e1088993b9b82de08f59de5be5a34e42170";
-inline constexpr std::string_view pinned_source_revision_1214 = "8108c1f477ea07125394e8be834696f6f9b13cfe";
-inline constexpr std::array<std::string_view, 2> admitted_source_revisions{{pinned_source_revision, pinned_source_revision_1214}};
 inline constexpr std::array<PinnedFile, 3> pinned_files{{
     {PinnedFileKind::target_q2, "DeepSeek-V4.1-Flash-1017-Q2.gguf", 365'713'686'528ULL,
      "5365629079214ff28becbbab7c0900ef9865b79c0f0c64d951924bb362ae5b67"},

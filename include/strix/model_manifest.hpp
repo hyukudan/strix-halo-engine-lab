@@ -57,6 +57,7 @@ struct ManifestTensor {
 
 struct ModelManifest {
     std::string architecture;
+    std::string source_revision;
     std::uint64_t layout_identity = 0;
     std::uint64_t total_tensor_bytes = 0;
     std::uint64_t file_backed_candidate_bytes = 0;

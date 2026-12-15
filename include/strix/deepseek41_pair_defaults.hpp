@@ -89,6 +89,9 @@ struct Probe {
     // Creates/probes a private cache directory; zero means unavailable.
     std::function<std::uint64_t(const std::string&)> writable_space;
     std::function<std::vector<std::string>(const std::string&)> list;  // file names in a directory
+    // Optional checkpoint revision probes (empty when unset or unreadable; Effective wires real file readers).
+    std::function<std::string(const std::string&)> gguf_source_revision;
+    std::function<std::string(const std::string&)> trellis_source_revision;
 };
 
 struct SessionDefaults {

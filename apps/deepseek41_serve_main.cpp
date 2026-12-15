@@ -787,6 +787,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     }();
     strix::deepseek41::PrefillOptions o;
     o.promotion = promotion;
+    o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.context;
     o.max_rows = std::min(a.prefill_rows, a.context);
@@ -5744,6 +5745,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
+    if (!a.hetero_listen.empty() && a.device_prefill) {
+        std::fprintf(stderr, "hetero-listen: TAIL holds layers [%u, %u); switching prefill path from device to split rows through FRONT (avoids loading FRONT layers on TAIL)\n",
+                     a.hetero_cut, a.layers);
+        a.device_prefill = false;
+    }
     if (print_pair) {
         const auto local = strix::deploy::probe_device();
         const auto spec = a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{};

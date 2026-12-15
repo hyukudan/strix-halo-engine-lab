@@ -1,5 +1,6 @@
 #include "strix/model_input.hpp"
 #include "strix/ds41_trellis.hpp"
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/levers.hpp"
 
 #include "strix/ds41_native_fp8.hpp"
@@ -204,6 +205,24 @@ SafetensorsCheckpoint& TrellisPack::checkpoint(const std::string& pack_name) {
 }
 
 TrellisPack::~TrellisPack() = default;
+
+std::string trellis_pack_source_revision(const std::filesystem::path& dir) {
+    return deepseek41::read_trellis_dir_source_revision(dir);
+}
+
+void TrellisPack::require_source_revision(std::string_view expected_revision, std::string_view base_path) const {
+    std::set<std::filesystem::path> unique_dirs;
+    if (!default_dir_.empty()) unique_dirs.insert(default_dir_);
+    for (const auto& [cls, d] : dirs_)
+        if (!d.empty()) unique_dirs.insert(d);
+    for (const auto& d : unique_dirs) {
+        const std::string pack_rev = trellis_pack_source_revision(d);
+        if (!deepseek41::pack_matches_base_revision(expected_revision, base_path, pack_rev, d.filename().string()))
+            throw std::invalid_argument("ds41 trellis: pack '" + d.string() + "' checkpoint source revision mismatch (pack='" +
+                                        (pack_rev.empty() ? std::string("<unversioned/1017>") : pack_rev) + "', base='" +
+                                        std::string(expected_revision) + "')");
+    }
+}
 
 std::filesystem::path TrellisPack::class_dir(const std::string& mix_class) const {
     if (const auto it = dirs_.find(mix_class); it != dirs_.end()) return it->second;

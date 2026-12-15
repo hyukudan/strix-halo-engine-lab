@@ -739,6 +739,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     // slice) from the pack; the Q8_0 / packed copies above stay loaded. Site groups add their prepares here.
     if (!options.trellis.empty()) {
         m.trellis_pack = std::make_unique<ds41::TrellisPack>(options.trellis);
+        m.trellis_pack->require_source_revision(m.model.manifest.source_revision);
         m.trellis = std::make_unique<ds41::TrellisContext>();
         m.trellis_classes = ds41::parse_trellis_site_classes(options.trellis_sites);
         if (m.trellis_classes.empty())

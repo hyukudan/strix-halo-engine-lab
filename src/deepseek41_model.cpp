@@ -449,6 +449,8 @@ ModelManifest manifest_of(const gguf::FileInfo& info, const std::vector<Expected
             "tensor count " + std::to_string(info.tensors.size()) + " differs from the expected " + std::to_string(expected.size()));
     ModelManifest manifest;
     manifest.architecture = architecture;
+    if (const auto* rev = info.find_metadata("general.source.revision"); rev != nullptr && rev->string_value.has_value())
+        manifest.source_revision = *rev->string_value;
     for (const auto& t : info.tensors) {
         const auto it = by_name.find(t.name);
         require(it != by_name.end(), "unexpected tensor " + t.name);

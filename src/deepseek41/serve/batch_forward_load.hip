@@ -157,6 +157,7 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     const auto spec = ds41::trellis_env_spec();
     if (spec.empty()) return out;
     ds41::TrellisPack pack(spec);
+    pack.require_source_revision(model.manifest.source_revision);
     const char* sites_env = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_TRELLIS_SITES");
     const auto classes = ds41::parse_trellis_site_classes(sites_env != nullptr ? sites_env : "");
     const auto& c = model.config;
@@ -522,6 +523,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     // trellis sites (default off), prepared as in DeviceForward; the Q8_0 / packed copies stay loaded (prefill)
     if (const auto spec = ds41::trellis_env_spec(); !spec.empty()) {  // STRIX_DS41_TRELLIS or STRIX_DS41_TRELLIS_MIX
         m.trellis_pack = std::make_unique<ds41::TrellisPack>(spec);
+        m.trellis_pack->require_source_revision(m.model.manifest.source_revision);
         m.trellis = std::make_unique<ds41::TrellisContext>();
         const char* sites = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_TRELLIS_SITES");
         m.trellis_classes = ds41::parse_trellis_site_classes(sites != nullptr ? sites : "");

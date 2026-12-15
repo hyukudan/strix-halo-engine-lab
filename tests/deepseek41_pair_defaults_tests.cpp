@@ -1,5 +1,6 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
 
@@ -112,6 +113,8 @@ struct World {
     pd::Build build{true};
     std::uint64_t memory = 64ULL << 30U, free_disk = 512ULL << 30U;
     std::uint64_t usable = UINT64_MAX;  // MemAvailable - host floor; UINT64_MAX leaves the probe unset
+    std::map<std::string, std::string> gguf_revisions;
+    std::map<std::string, std::string> trellis_revisions;
 
     pd::Resolved run(pd::App app, const std::vector<std::string>& args,
                      const strix::session::kv_precision::Request& kv_request = {},
@@ -128,6 +131,16 @@ struct World {
                 if (f.rfind(d + "/", 0) == 0 && f.find('/', d.size() + 1) == std::string::npos) out.push_back(f.substr(d.size() + 1));
             return out;
         };
+        if (!gguf_revisions.empty())
+            p.gguf_source_revision = [this](const std::string& f) {
+                const auto it = gguf_revisions.find(f);
+                return it == gguf_revisions.end() ? std::string() : it->second;
+            };
+        if (!trellis_revisions.empty())
+            p.trellis_source_revision = [this](const std::string& d) {
+                const auto it = trellis_revisions.find(d);
+                return it == trellis_revisions.end() ? std::string() : it->second;
+            };
         return pd::resolve(app, args, [this](const char* n) -> const char* {
             const auto it = env.find(n);
             return it == env.end() ? nullptr : it->second.c_str();
@@ -1386,6 +1399,55 @@ void test_unbound_levers() {
     }
 }
 
+void test_checkpoint_1214_guard() {
+    const std::string model1214 = MD + "/DeepSeek-V4.1-Flash-1214-Q2.gguf";
+    const std::string draft1214 = MD + "/DeepSeek-V4.1-Flash-1214-DSpark-MXFP4.gguf";
+    {
+        // P0-1 + P0-3: 1214 sharing a directory with unversioned 1017 packs and 1017 DSpark must decline all three.
+        World w;
+        w.files.insert(model1214);
+        const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+        const auto e = env_of(r);
+        check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "1214 declines unversioned 1017 c-u6.gguf");
+        check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX"), "1214 declines unversioned 1017 ours-K4/K5");
+        check(contains(packs_line(r, "overlay"), "overlay source=declined"), "1214 overlay provenance declined");
+        check(contains(packs_line(r, "trellis"), "trellis source=declined"), "1214 trellis provenance declined");
+        check(!has_arg(r, "--dspark"), "1214 does not auto-load 1017-DSpark-MXFP4.gguf");
+    }
+    {
+        // P0-1 + P0-3: when 1214-stamped packs and 1214-DSpark exist alongside 1017-DSpark, 1214 selects its own.
+        World w;
+        w.files.insert({model1214, draft1214});
+        const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
+        w.gguf_revisions[model1214] = rev1214;
+        w.gguf_revisions[PACKS + "/c-u6.gguf"] = rev1214;
+        w.gguf_revisions[draft1214] = rev1214;
+        w.gguf_revisions[DRAFT] = std::string(strix::deepseek41::pinned_source_revision);
+        w.trellis_revisions[PACKS + "/ours-K4"] = rev1214;
+        w.trellis_revisions[PACKS + "/ours-K5"] = rev1214;
+        const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_OVERLAY") == PACKS + "/c-u6.gguf", "1214 accepts 1214-stamped c-u6.gguf");
+        check_mixb(e, "1214 accepts 1214-stamped ours-K4/K5");
+        check(flags(r.args).at("--dspark") == draft1214, "1214 selects 1214-DSpark-MXFP4.gguf over 1017-DSpark");
+    }
+    {
+        // P0-4: --hetero-listen defaults --prefill-path rows so TAIL does not load FRONT layers,
+        // and prefill_profile_decline rejects first_layer != 0.
+        World w;
+        const auto r = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                              "--hetero-listen", "127.0.0.1:7841", "--hetero-token-file", "/tmp/tok"});
+        check(flags(r.args).at("--prefill-path") == "rows", "hetero-listen defaults --prefill-path rows");
+        strix::deepseek41::PrefillOptions o;
+        o.world = 2U;
+        o.first_layer = 22U;
+        o.layers = 40U;
+        const auto fast = w.run(pd::App::serve, {MODEL, "--profile", "fast"});
+        check(pd::prefill_profile_decline(*fast.profile, o, 8192U, "gfx1151|AMD Radeon 8060S Graphics|fixture", true) == "layers",
+              "prefill_profile_decline rejects partial first_layer");
+    }
+}
+
 // use_profile (the prefill quality runner's voted arm): records the tier as the process profile without Effective.
 // Last: it replaces this process's profile.
 void test_use_profile() {
@@ -1416,6 +1478,7 @@ int main(int argc, char** argv) {
     test_d1_request_profile();
     test_common_adapter();
     test_prompt_q8_layer_window();
+    test_checkpoint_1214_guard();
     test_use_profile();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
