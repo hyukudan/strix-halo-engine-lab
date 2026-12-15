@@ -1,7 +1,7 @@
 #pragma once
-// CUDA device tower of the shared vision runtime: strix::vision::EncoderBackend over the FP32 kernels of
-// src/cuda/core/vision. The step order is the shared plan (src/vision/encoder_plan.hpp); matrix storage retains checkpoint precision. Arithmetic "vision-cuda-f32-v1" is part of the adapter identity (distinct from the HIP
-// "vision-f16-v1" FP16-panel tower and from the host "vision-ref-f32" reference).
+// Shared CUDA tower. Matrices retain checkpoint precision. Default arithmetic
+// widens each operand inside the fixed-order FP32 kernel. The opt-in Tensor
+// Core route has a separate cache identity and a resident device projector.
 #include "strix/vision/encoder.hpp"
 
 #include <cstddef>

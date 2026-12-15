@@ -10,7 +10,7 @@
 namespace strix::cuda_core::vision {
 
 // Draft mixed precision route. Scratch sizes in bytes: 4*m*k + 4*m*n and
-// 6*n*heads*d + 6*heads*n*min(n,256), respectively.
+// 12*n*heads*d + 8*heads*n*min(n,256), respectively.
 void tensor_linear(cublasHandle_t, cudaStream_t, const float*, const void*, cudaDataType, const float*,
                    float*, unsigned m, unsigned n, unsigned k, bool add, void* scratch);
 void tensor_attention(cublasHandle_t, cudaStream_t, const float*, float*, unsigned n, unsigned heads, unsigned d, void* scratch);

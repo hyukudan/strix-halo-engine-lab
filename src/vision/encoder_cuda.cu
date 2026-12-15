@@ -49,7 +49,9 @@ struct Dev {
         p = nullptr;
         n = 0;
     }
-    void reserve(std::size_t bytes) { if (n < bytes) *this = Dev(bytes); }
+    void reserve(std::size_t bytes) {
+        if (n < bytes) *this = Dev(bytes);
+    }
     float* f() const { return static_cast<float*>(p); }
 };
 
@@ -172,7 +174,7 @@ struct CudaEncoder::Impl {
             ck(cv::attention_tile(qkv, ao, row0, n, cfg.heads, cfg.head_dim(), stream), "attention");
             return;
         }
-        scratch.reserve(std::size_t{6} * n * (cfg.width + cfg.heads * std::min(n, 256U)));
+        scratch.reserve(std::size_t{n} * (12 * cfg.width + 8 * cfg.heads * std::min(n, 256U)));
         const auto offset = std::size_t{row0} * cfg.width;
         cv::tensor_attention(blas, stream, qkv + 3 * offset, ao + offset, n, cfg.heads, cfg.head_dim(), scratch.p);
         ck(cudaGetLastError(), "tensor attention");
@@ -274,7 +276,7 @@ std::size_t CudaEncoder::device_bytes() const {
 }
 
 const char* CudaEncoder::arithmetic() const {
-    return impl_->blas ? "vision-cuda-tc-split-bf16attn-f64proj-v1" : kArithmetic;
+    return impl_->blas ? "vision-cuda-tc-split-bf16attn3-f64proj-v1" : kArithmetic;
 }
 
 EncoderOutput CudaEncoder::encode(const PatchGrid& grid, const PositionInputs& pos) { return run(grid, pos, false); }
@@ -299,6 +301,16 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     if (im.ws.n < floats * 4U) {
         im.ws.reset();
         im.ws = Dev(floats * 4U);
+    }
+    // Reserve all tower temporaries before the first transfer. No allocation
+    // inside a layer, including the first image or a larger grid.
+    if (im.blas) {
+        const auto width = std::size_t{c.width};
+        const auto longest = std::size_t{N};
+        const auto linear = std::max({longest * (width + c.patch_dim()), longest * 4 * width,
+                                      std::size_t{chunk} * (width + c.mlp_out())});
+        const auto attention = longest * (12 * width + 8 * c.heads * std::min(N, 256U));
+        im.scratch.reserve(std::max(linear * sizeof(float), attention));
     }
     im.N = N;
     float* cur = im.ws.f();
@@ -400,6 +412,8 @@ void CudaEncoder::merge_project(const EncoderOutput& h, unsigned height, unsigne
     const bool raster = m.layout == MergeProjector::Layout::raster;
     const auto merged = raster ? count * g.in : 0;
     im.project.reserve((merged + count * (first.n + second.n)) * 4);
+    im.scratch.reserve(count * (first.n + std::max(first.k, second.n)) * sizeof(float));
+    im.reserve_host(count * second.n);
     const float* input = im.hidden + std::size_t{m.row_offset} * h.width;
     if (raster) {
         cv::unshuffle(input, im.project.f(), height, width, h.width, m.ratio, m.row_major, g.mw, merged, im.stream);

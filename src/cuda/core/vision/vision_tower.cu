@@ -204,7 +204,7 @@ __global__ void finish(const float* product, const float* bias, float* y, unsign
 }
 
 // One warp per query, scores contiguous along the key dimension.
-__global__ void probabilities(const float* scores, __nv_bfloat16* p, unsigned n) {
+__global__ void probabilities(const float* scores, __nv_bfloat16* p, std::size_t plane, unsigned n) {
     const auto offset = std::size_t{blockIdx.x} * n;
     scores += offset;
     p += offset;
@@ -214,7 +214,11 @@ __global__ void probabilities(const float* scores, __nv_bfloat16* p, unsigned n)
     float sum = 0;
     for (unsigned j = threadIdx.x; j < n; j += 32) sum += expf(scores[j] - top);
     for (int i = 16; i; i /= 2) sum += __shfl_xor_sync(0xffffffff, sum, i);
-    for (unsigned j = threadIdx.x; j < n; j += 32) p[j] = __float2bfloat16(expf(scores[j] - top) / sum);
+    for (unsigned j = threadIdx.x; j < n; j += 32) {
+        const float value = expf(scores[j] - top) / sum;
+        p[j] = __float2bfloat16(value);
+        p[plane + j] = __float2bfloat16(value - float(p[j]));
+    }
 }
 
 __global__ void gather_cells(const float* x, float* y, unsigned h, unsigned w, unsigned width, unsigned r,
@@ -279,20 +283,31 @@ void tensor_attention(cublasHandle_t handle, cudaStream_t s, const float* x, flo
     const unsigned width = heads * d, stride = 3 * width;
     const std::size_t count = std::size_t{n} * stride;
     auto* scores = static_cast<float*>(scratch);
-    auto* q = reinterpret_cast<__nv_bfloat16*>(scores + std::size_t{heads} * n * std::min(n, 256U));
-    auto* p = q + count;
-    pack<__nv_bfloat16><<<blocks(count), 256, 0, s>>>(x, q, nullptr, count);
+    const auto plane = std::size_t{heads} * n * std::min(n, 256U);
+    auto* q = reinterpret_cast<__nv_bfloat16*>(scores + plane);
+    auto* p = q + 2 * count;
+    pack<<<blocks(count), 256, 0, s>>>(x, q, q + count, count);
     const float scale = 1.f / std::sqrt(float(d)), zero = 0.f, one = 1.f;
     for (unsigned r = 0; r < n; r += 256) {
         const unsigned rows = std::min(n - r, 256U);
         const auto batch = std::size_t{rows} * n;
-        check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, d, &scale,
-            q + width, CUDA_R_16BF, stride, d, q + std::size_t{r} * stride, CUDA_R_16BF, stride, d,
-            &zero, scores, CUDA_R_32F, n, batch, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-        probabilities<<<heads * rows, 32, 0, s>>>(scores, p, n);
-        check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, rows, n, &one,
-            q + 2 * width, CUDA_R_16BF, stride, d, p, CUDA_R_16BF, n, batch,
-            &zero, y + std::size_t{r} * width, CUDA_R_32F, width, d, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        // Accumulate hi*hi, lo*hi and hi*lo. A single BF16 term loses
+        // small differences between similar keys on low-contrast tiles.
+        for (int term = 0; term < 3; ++term) {
+            const auto* key = q + width + (term == 1 ? count : 0);
+            const auto* query = q + std::size_t{r} * stride + (term == 2 ? count : 0);
+            check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, d, &scale,
+                key, CUDA_R_16BF, stride, d, query, CUDA_R_16BF, stride, d,
+                term ? &one : &zero, scores, CUDA_R_32F, n, batch, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
+        probabilities<<<heads * rows, 32, 0, s>>>(scores, p, plane, n);
+        for (int term = 0; term < 3; ++term) {
+            const auto* value = q + 2 * width + (term == 1 ? count : 0);
+            const auto* prob = p + (term == 2 ? plane : 0);
+            check_blas(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, rows, n, &one,
+                value, CUDA_R_16BF, stride, d, prob, CUDA_R_16BF, n, batch,
+                term ? &one : &zero, y + std::size_t{r} * width, CUDA_R_32F, width, d, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
     }
 }
 
