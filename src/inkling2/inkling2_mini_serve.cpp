@@ -160,15 +160,22 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     out.weight_options.tier.backend = resolved.backend;
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
-    // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
-    out.weight_options.preset_gate = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
-        out.dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off(),
-        &std::cerr,
-        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
-        mini_explicit_weight_arm(out.weight_options)).preset_gate;
-    if (!out.weight_options.tier.profile)
+    // the switches: fast-wide / turbo-wide bind here (and their tier when none was requested); unknown names refuse here.
+    const bool preset_spec_off =
+        no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off();
+    const auto preset_options = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
+        out.dflash_off, preset_spec_off, &std::cerr, out.weight_options.tier.env,
+        mini_serve_preset::export_preset_switch, &kv_request, mini_explicit_weight_arm(out.weight_options));
+    out.weight_options.preset_gate = preset_options.preset_gate;
+    if (!out.weight_options.tier.profile) {
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+        if (preset_options.kind == MiniServePreset::none &&
+            profile::serve_preset::requested(out.weight_options.tier.env).empty())
+            out.weight_options.preset_gate |= bind_mini_serve_preset_options(resolved.backend,
+                out.weight_options.tier.profile, out.dflash_off, preset_spec_off, &std::cerr,
+                out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
+                mini_explicit_weight_arm(out.weight_options)).preset_gate;
+    }
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
     const unsigned configured_lanes =
         out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);

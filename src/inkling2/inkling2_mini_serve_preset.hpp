@@ -124,14 +124,38 @@ inline constexpr std::string_view kPresetGateArm = "sp4t-attn-gate";
 // native (same binary, --kv native vs fp8). An explicit --kv still selects any admitted form.
 inline constexpr std::string_view kTurboWideKv = {};
 
+// fast-wide: the FAST default execution on HIP gfx1151. Carries only target-bit-exact HIP graph/schedule levers
+// (replayed speculative rounds and decode steps, adaptive chain depth + cohort acceptance trim, prologue/controller/
+// residual/split-fill fusion) and FAST-admitted drafter-only levers (W6 draft weights/head/split-K, tiled Q6P32,
+// one-pass & fused top-k). Leaves target arithmetic to FAST's own qualified startup ladder (BF16 attention, BQ16 decode
+// WMMA window, optimal21 NVFP4 experts, BF16 head) so FAST target bits stay unchanged and TURBO nests FAST.
+inline constexpr std::array<sp::Member, 14> kFastWideMembers{{
+    {"draft-w6", "STRIX_DRAFT_W6", "1"},
+    {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
+    {"draft-w6-split-k", "STRIX_INK_W6_DRAFT_SPLIT_K4", "1"},
+    {"w6-tiled-split-k", "STRIX_HIP_Q6P32_TILED", "1"},
+    {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
+    {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
+    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "0"},
+    {"fixed-depth-cohort", "STRIX_SERVE_FIXED_DEPTH", "1"},
+    {"spec-replay", "STRIX_SERVE_SPECULATIVE_REPLAY", "1"},
+    {"step-replay", "STRIX_DECODE_STEP_REPLAY", "1"},
+    {"gqa-prologue", "STRIX_SERVE_PREPARED_GQA_PROLOGUE", "1"},
+    {"controller-fusion", "STRIX_RESIDUAL_CONTROLLER_FUSED", "1"},
+    {"residual-fusion", "STRIX_HIP_DECODE_RESIDUAL_FUSION", "1"},
+    {"decode-split-fill", "STRIX_HIP_DECODE_SPLIT_FILL", "1"},
+}};
+
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
 inline constexpr std::array<std::string_view, 1> kTurboWidePending{{
     "STRIX_HIP_DECODE_PANEL_PAIRS",
 }};
 
-inline constexpr std::array<sp::Preset, 1> kPresets{{
+inline constexpr std::array<sp::Preset, 2> kPresets{{
     {.name = "turbo-wide", .tier = profile::Name::turbo, .backend = "hip", .members = kTurboWideMembers,
      .pending = kTurboWidePending, .kv = kTurboWideKv, .plain = kTurboWidePlainMembers, .tier_default = true},
+    {.name = "fast-wide", .tier = profile::Name::fast, .backend = "hip", .members = kFastWideMembers,
+     .pending = {}, .kv = kTurboWideKv, .plain = {}, .tier_default = true},
 }};
 
 
@@ -153,7 +177,7 @@ enum class MiniServePreset { none, wide, turbo_wide };
     for (const auto& preset : mini_serve_preset::kPresets)
         if (preset.name == wanted) return MiniServePreset::turbo_wide;
     throw std::invalid_argument(std::string(profile::serve_preset::kEnv) + "=" + std::string(wanted) +
-                                " is not a preset of this model (wide, turbo-wide)");
+                                " is not a preset of this model (wide, fast-wide, turbo-wide)");
 }
 
 // The tier default refuses nothing (Preset::tier_default): an explicit weight choice that takes a role turbo-wide also
@@ -255,11 +279,18 @@ inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view ba
     return out;
 }
 
-// Tier stage: returns whether the wide set is on (its K/V paging default); turbo-wide was bound at the option stage.
+// Tier stage: returns whether the wide set is on (its K/V paging default); fast-wide / turbo-wide were bound at the
+// option stage. Under CUDA TURBO with STRIX_SERVE_PRESET unset, kMiniServeTurboPipeline still binds as a pure-schedule
+// tier default (round chaining, lagged commit, window append, prologue PDL; STRIX_SERVE_PRESET=off or
+// STRIX_SERVE_TURBO_WIDE_PIPELINE=0 opts out).
 [[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, std::string_view backend,
                                                  profile::Lookup& env, std::ostream* receipt = nullptr) {
-    if (mini_serve_preset_requested(env) != MiniServePreset::wide) return false;
-    return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    const auto kind = mini_serve_preset_requested(env);
+    if (kind == MiniServePreset::wide) return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    if (kind == MiniServePreset::none && profile::serve_preset::requested(env).empty() &&
+        requested_tier == profile::Name::turbo && backend == "cuda")
+        return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    return false;
 }
 
 }  // namespace strix::inkling2

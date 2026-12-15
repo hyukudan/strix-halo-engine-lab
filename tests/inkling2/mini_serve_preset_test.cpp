@@ -121,7 +121,39 @@ int main() {
         }();
         check(by_name.exported == cli_shape(env, "hip", prof::Name::turbo, false, false).exported,
               "tier default = turbo-wide by name (same switches)");
-        check(!cli_shape(env, "hip", prof::Name::fast, false, false).active, "FAST is untouched");
+        const auto fast_out = cli_shape(env, "hip", prof::Name::fast, false, false);
+        check(fast_out.active && fast_out.tier == prof::Name::fast &&
+                  fast_out.exported.size() == mini::mini_serve_preset::kFastWideMembers.size() &&
+                  fast_out.receipt.rfind("strix-serve-preset/v1 preset=fast-wide(tier-default) backend=hip "
+                                         "tier=fast(explicit) ",
+                                         0) == 0,
+              "FAST on HIP binds fast-wide by default");
+        check(server_shape(env, "hip", prof::Name::fast, false, false, std::nullopt).exported == fast_out.exported,
+              "fast-wide tier default CLI = server");
+        // TURBO nests FAST: every fast-wide member is in turbo-wide with the same value.
+        for (const auto& fast_member : mini::mini_serve_preset::kFastWideMembers) {
+            bool in_turbo = false;
+            for (const auto& turbo_member : members)
+                if (turbo_member.env == fast_member.env && turbo_member.value == fast_member.value) in_turbo = true;
+            check(in_turbo, "TURBO nests FAST member: " + std::string(fast_member.env));
+        }
+        check(!cli_shape(env, "hip", prof::Name::fast, true, false).active &&
+                  !cli_shape(env, "hip", prof::Name::fast, false, true).active &&
+                  !cli_shape(env, "cuda", prof::Name::fast, false, false).active,
+              "fast-wide tier default skips plain decode and CUDA");
+        {
+            FakeEnv named_fast;
+            named_fast.values[sp::kEnv] = "fast-wide";
+            const auto nf = cli_shape(named_fast, "hip", std::nullopt, false, false);
+            check(nf.active && nf.tier == prof::Name::fast && nf.exported == fast_out.exported,
+                  "STRIX_SERVE_PRESET=fast-wide binds FAST with the same switches");
+            check(throws([&] { (void)cli_shape(named_fast, "cuda", std::nullopt, false, false); },
+                         "applies only to backend hip"),
+                  "fast-wide refuses CUDA");
+            check(throws([&] { (void)cli_shape(named_fast, "hip", prof::Name::turbo, false, false); },
+                         "binds --profile fast"),
+                  "fast-wide refuses explicit TURBO");
+        }
         check(!cli_shape(env, "hip", prof::Name::standard, false, false).active, "EXACT is untouched");
         check(!cli_shape(env, "hip", std::nullopt, false, false).active, "no --profile: untouched (FAST default)");
         check(!cli_shape(env, "cuda", prof::Name::turbo, false, false).active, "CUDA TURBO is untouched (no refusal)");

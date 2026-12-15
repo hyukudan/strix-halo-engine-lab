@@ -60,6 +60,8 @@ public:
     PresetEnvRestore() {
         for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) keep(member.env);
         for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) keep(member.env);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) keep(member.env);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) keep(member.env);
     }
     PresetEnvRestore(const PresetEnvRestore&) = delete;
     PresetEnvRestore& operator=(const PresetEnvRestore&) = delete;
@@ -1298,9 +1300,10 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
                         "the bound architecture decides the same coda default for CLI and server");
                 const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
-                // HIP TURBO binds turbo-wide by default (Preset::tier_default): its W6 drafter member decides the
-                // image there; CLI and server still select the same one.
-                const bool tier_preset = hip && std::string_view(tier) == "turbo";
+                // HIP FAST (fast-wide) and HIP TURBO (turbo-wide) bind by default (Preset::tier_default): their W6
+                // drafter member decides the image there; CLI and server still select the same one.
+                const bool tier_preset = hip && !exact;
+                const bool turbo_preset = hip && std::string_view(tier) == "turbo";
                 const auto cli_draft = mini::mini_tensor_weights(cli_startup, hip).drafter;
                 const auto server_draft = mini::mini_tensor_weights(server_startup, hip).drafter;
                 require(cli_draft == server_draft && (tier_preset ? cli_draft != strix::lowprec::TensorWeight::bf16
@@ -1322,7 +1325,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         // unset on HIP TURBO: the turbo-wide tier default binds the narrow experts (CLI == server)
-                        (loaded->experts_nvfp4 == narrow || (tier_preset && !value)) &&
+                        (loaded->experts_nvfp4 == narrow || (turbo_preset && !value)) &&
                         loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
                         loaded->combine_image == mini::mini_combine_image(cli.tier) &&
@@ -1336,6 +1339,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     set_expert_env(nullptr);
     set_w4a4_env(nullptr);
     for (const auto* backend : {"hip", "cuda"}) {
+        const PresetEnvRestore restore_default;
         auto implicit = selection;
         implicit.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend};
         const auto cli = parse_cli(nullptr, backend);
@@ -2115,6 +2119,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             W4a4 w4a4 = W4a4::bf16, std::string_view tier_name = "fast", bool image = false, bool round_fold = false,
             bool cli_route = false, ServedShape shape = {}, bool controller_one_plane = false,
             bool projected_bias = true, bool screened_head = true) {
+    const PresetEnvRestore restore_wiring;
     sv::ServiceFactories factories;
     bool created = false;
     // The fixture's projected-bias submissions: set only once the served requests have run, so a report taken before

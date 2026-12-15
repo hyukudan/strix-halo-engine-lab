@@ -153,9 +153,14 @@ Dispatch dispatch(const Env& env, std::string_view backend, std::optional<profil
     profile::Lookup lookup = lookup_of(env);
     std::ostringstream receipt;
     try {
-        (void)bind_mini_serve_preset_options(backend, tier, false, false, &receipt, lookup,
-                                             [](const char*, const char*) { return true; });
-        if (!tier) tier = profile::parse(model_data::inkling2_mini::presets::default_);
+        const auto opt = bind_mini_serve_preset_options(backend, tier, false, false, &receipt, lookup,
+                                                        [](const char*, const char*) { return true; });
+        if (!tier) {
+            tier = profile::parse(model_data::inkling2_mini::presets::default_);
+            if (opt.kind == MiniServePreset::none && profile::serve_preset::requested(lookup).empty())
+                (void)bind_mini_serve_preset_options(backend, tier, false, false, &receipt, lookup,
+                                                     [](const char*, const char*) { return true; });
+        }
         d.wide = bind_mini_serve_preset(*tier, backend, lookup, &receipt);
         d.tier = tier;
     } catch (const std::invalid_argument& e) {
@@ -209,18 +214,26 @@ int main() {
                     }
                 }
             }
-    // Unset preset: the TURBO default on HIP is turbo-wide (Preset::tier_default), identically in both launchers;
-    // every other cell binds nothing and refuses nothing.
+    // Unset preset: HIP binds turbo-wide on TURBO and fast-wide on FAST (incl. omitted --profile default);
+    // CUDA TURBO binds the pure-schedule round pipeline (kMiniServeTurboPipeline) by default; CLI = server.
     for (const char* backend : {"cuda", "hip"})
         for (const auto tier : std::array<std::optional<profile::Name>, 3>{std::nullopt, profile::Name::fast,
                                                                            profile::Name::turbo}) {
             const Env unset{};
             const auto c = dispatch(unset, backend, tier), s = dispatch(unset, backend, tier);
-            const bool turbo_hip = std::string_view(backend) == "hip" && tier == profile::Name::turbo;
+            const bool hip = std::string_view(backend) == "hip";
+            const bool turbo_hip = hip && tier == profile::Name::turbo;
+            const bool fast_hip = hip && (!tier || *tier == profile::Name::fast);
+            const bool turbo_cuda = !hip && tier == profile::Name::turbo;
             check(c == s && !c.refused && !c.wide, "unset dispatch CLI = server, no refusal");
             check((c.receipt.find("strix-serve-preset/v1 preset=turbo-wide(tier-default)") != std::string::npos) ==
                       turbo_hip,
                   "unset preset binds turbo-wide only as the HIP TURBO default");
+            check((c.receipt.find("strix-serve-preset/v1 preset=fast-wide(tier-default)") != std::string::npos) ==
+                      fast_hip,
+                  "unset preset binds fast-wide as the HIP FAST default");
+            check((c.receipt.find("[serve-turbo-wide-pipeline] 1(tier-default)") != std::string::npos) == turbo_cuda,
+                  "unset preset binds the CUDA TURBO round pipeline by default");
         }
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
@@ -288,30 +301,33 @@ int main() {
                   std::string("explicit CUDA pipeline member ") + pipeline);
         }
     }
-    // OFF controls: STRIX_SERVE_TURBO_WIDE_PIPELINE=0 drops the whole pipeline, a member's own =0 drops that member
-    // only; unset preset (no wide) binds none of it; CLI = server in each.
+    // OFF controls: STRIX_SERVE_TURBO_WIDE_PIPELINE=0 or STRIX_SERVE_PRESET=off drops the whole pipeline, a member's
+    // own =0 drops that member only; unset preset on CUDA TURBO binds the pipeline by default; CLI = server in each.
     {
         Env set_off = base_on;
         set_off["STRIX_SERVE_TURBO_WIDE_PIPELINE"] = "0";
         Env member_off = base_on;
         member_off[kTurboPipelineSwitches[1]] = "0";
-        for (const Env* env : std::array<const Env*, 3>{&set_off, &member_off, &base_off}) {
+        Env preset_off{{"STRIX_SERVE_PRESET", "off"}};
+        Env unset_pipe_off{{"STRIX_SERVE_TURBO_WIDE_PIPELINE", "0"}};
+        for (const Env* env : std::array<const Env*, 5>{&set_off, &member_off, &base_off, &preset_off, &unset_pipe_off}) {
             const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
             const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
             check(s == c && !s.refused, "CUDA TURBO pipeline OFF control: CLI = server");
             auto lookup = lookup_of(*env);
             std::ostringstream receipt;
             static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            const bool pipe_active = env == &member_off || env == &base_off;
             for (const char* pipeline : kTurboPipelineSwitches) {
                 const char* bound = profile::environment(lookup, pipeline);
-                const bool want_on = env == &member_off && pipeline != kTurboPipelineSwitches[1];
+                const bool want_on = (env == &base_off) || (env == &member_off && pipeline != kTurboPipelineSwitches[1]);
                 const bool want_zero = env == &member_off && pipeline == kTurboPipelineSwitches[1];
                 check(want_on    ? (bound && std::string_view(bound) == "1")
                       : want_zero ? (bound && std::string_view(bound) == "0")
                                   : bound == nullptr,
                       std::string("CUDA TURBO pipeline OFF control ") + pipeline);
             }
-            check((receipt.str().find("serve-turbo-wide-pipeline") != std::string::npos) == (env == &member_off),
+            check((receipt.str().find("serve-turbo-wide-pipeline") != std::string::npos) == pipe_active,
                   "pipeline receipt only when the set is on");
             if (env == &member_off)
                 check(receipt.str().find(std::string(kTurboPipelineSwitches[1]) + "=0(explicit)") != std::string::npos,
@@ -366,7 +382,13 @@ int main() {
                         const bool on = env.count("STRIX_SERVE_PRESET") && env.at("STRIX_SERVE_PRESET") == "wide";
                         if (on && tier == profile::Name::standard) check(s.refused, "EXACT must refuse " + tag);
                         if (!on) {
-                            check(!s.refused && !s.baseline && s.receipt.empty(), "off binds nothing " + tag);
+                            const bool cuda_turbo_unset =
+                                backend == "cuda" && tier == profile::Name::turbo && !env.count("STRIX_SERVE_PRESET");
+                            check(!s.refused && !s.baseline &&
+                                      (cuda_turbo_unset
+                                           ? s.receipt.find("[serve-turbo-wide-pipeline] 1(tier-default)") == 0
+                                           : s.receipt.empty()),
+                                  "off binds nothing (except CUDA TURBO pipeline default) " + tag);
                             check(s.members.size() == static_cast<std::size_t>(env.count("STRIX_INK_TENSOR_HEAD")),
                                   "off members " + tag);
                         }
