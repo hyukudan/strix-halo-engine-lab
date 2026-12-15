@@ -36,11 +36,11 @@ __device__ __forceinline__ std::int8_t a8_code(float x, float peak, float inv) {
 
 // Grid (groups / 4 rounded up, rows). One wave rotates and codes one group.
 template <class Ops>
-__global__ void stage_a8(StageA8 s) {
+__device__ __forceinline__ void stage_a8_row(StageA8 s, unsigned row) {
     const unsigned g = blockIdx.x * kWaves + threadIdx.x / kLanes;
     if (g >= s.groups) return;
     const unsigned lane = threadIdx.x % kLanes;
-    const std::size_t group = std::size_t{blockIdx.y} * s.groups + g, first = group * kGroup;
+    const std::size_t group = std::size_t{row} * s.groups + g, first = group * kGroup;
     const float lo = s.input[first + lane], hi = s.input[first + lane + 32];
     const float a = half_transform<Ops>(negative(lane) ? -lo : lo, lane);
     const float b = half_transform<Ops>(negative(lane + 32) ? -hi : hi, lane);
@@ -57,6 +57,11 @@ __global__ void stage_a8(StageA8 s) {
     s.codes[first + lane] = coded ? a8_code(u, peak, inv) : std::int8_t{0};
     s.codes[first + lane + 32] = coded ? a8_code(v, peak, inv) : std::int8_t{0};
     if (!lane) s.steps[group] = finite ? peak / kCodeMax : __int_as_float(0x7fc00000);
+}
+
+template <class Ops>
+__global__ void stage_a8(StageA8 s) {
+    stage_a8_row<Ops>(s, blockIdx.y);
 }
 
 // Expert-major pair lists in the layout of moe_core/compact_route_plan.hpp,

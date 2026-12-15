@@ -182,6 +182,13 @@ void stage_cases() {
         }
         const Buffer<float> dx(x);
         const DeviceStage stage(rows, k);
+        const Buffer<unsigned> count(std::vector<unsigned>{1}), begins(std::vector<unsigned>{0, 3});
+        ok(strix::cuda::core::rot_lut325::stage_compact_a8(
+            {rows, k, dx.span(), stage.code_span(), stage.step_span()}, count.span().data(), begins.span().data(), nullptr));
+        auto prefix = host_stage(x, k);
+        std::fill(prefix.codes.begin() + 3 * k, prefix.codes.end(), std::int8_t{-77});
+        std::fill(prefix.steps.begin() + 3 * k / 64, prefix.steps.end(), kGuard);
+        stage.expect(prefix, "compact prefix");
         stage.run(dx.span());
         stage.expect(host_stage(x, k), "K=" + std::to_string(k));
     }

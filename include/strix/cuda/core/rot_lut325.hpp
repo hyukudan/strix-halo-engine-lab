@@ -8,6 +8,9 @@ namespace strix::cuda::core::rot_lut325 {
 [[nodiscard]] cudaError_t launch(const strix::core::rot_lut325::Launch& args, cudaStream_t stream);
 // Integer evaluation (strix::core::rot_lut325::kIntegerIdentity): the same launches and bits as the HIP binding.
 [[nodiscard]] cudaError_t stage_a8(const strix::core::rot_lut325::StageA8Launch& args, cudaStream_t stream);
+// Only stage the compact prefix begins[*count] produced by one expert range.
+[[nodiscard]] cudaError_t stage_compact_a8(const strix::core::rot_lut325::StageA8Launch& args,
+                                           const unsigned* count, const unsigned* begins, cudaStream_t stream);
 [[nodiscard]] cudaError_t project_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
 [[nodiscard]] cudaError_t swiglu_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream);
 // The same walk with the clamped activation moe::declared_math::swiglu_clamped(gate, up, limit). The kernels hold
