@@ -14,7 +14,7 @@
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
-#include "strix/hip_rot_lut325_launcher.hpp"
+#include "strix/hip_rot_lut_policy.hpp"
 
 #include <type_traits>
 
