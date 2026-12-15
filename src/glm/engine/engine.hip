@@ -2155,10 +2155,7 @@ std::shared_ptr<Exchange> Engine::exchange() const { return impl_->fallback_xch;
 bool Engine::decode_xfer_enabled() const { return impl_->decode_xch != nullptr; }
 bool Engine::model_fast_i4() const { return impl_->model_fast_i4; }
 bool Engine::kv_shard_enabled() const { return impl_->kv_shard != nullptr; }
-<<<<<<< HEAD
 const std::string& Engine::hybrid_identity() const { return impl_->hybrid_identity; }
-||||||| parent of abda9e81f6 (fix(weight,ds41,glm,minimax): enforce post-load effective hybrid head agreement across ranks (I-02))
-=======
 std::string Engine::Impl::hybrid_routed_identity() const {
     namespace hy = ::strix::weight::hybrid_rot_lut;
     const hy::Request& request = hy::process_request();
@@ -2167,8 +2164,6 @@ std::string Engine::Impl::hybrid_routed_identity() const {
     for (unsigned l = 0; l < routed325.plan.layers.size(); ++l) out += routed325.plan.replaces(l) ? '1' : '0';
     return out;
 }
-
->>>>>>> abda9e81f6 (fix(weight,ds41,glm,minimax): enforce post-load effective hybrid head agreement across ranks (I-02))
 unsigned Engine::prefill_pipeline() const { return impl_->opt.pf_pipeline; }
 std::string Engine::hybrid_head_identity() const { return impl_->hybrid_head_id; }
 std::string Engine::hybrid_routed_identity() const { return impl_->hybrid_routed_identity(); }
