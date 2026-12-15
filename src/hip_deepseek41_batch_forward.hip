@@ -1933,15 +1933,18 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.half = m.expert_tp ? 0U : m.options.rank;  // expert TP: the fold of all the row's slots (low_counts = top_k)
                 // STRIX_DS41_MOE_READY=1: the half sum straight into the coherent TX view, the combine straight from RX
                 // (lean releases, no copies or events); same sums, same order. Above the view limit: as below.
-                if (!m.shexp_tp && wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
+                if (wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
                     // STRIX_DS41_DECODE_XPORT=channel: the half sum straight into the Channel TX slot (published after it),
-                    // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order ((s + low) + high).
+                    // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order:
+                    //   !shexp_tp: (s + low) + high; shexp_tp: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
                     const std::size_t bytes = std::size_t{R} * H * 4U;
                     auto* own = static_cast<float*>(wire.send_staging(bytes));
                     v.out = own;
                     ds41::enqueue_half_sum(v, st);
+                    if (m.shexp_tp) ds41::enqueue_add_inplace_f32(own, m.shared.p, std::size_t{R} * H, st);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
                         dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
+                            if (m.shexp_tp) return;
                             if (deferred_shared) {
                                 enqueue_shared(*deferred_shared);
                                 deferred_shared = nullptr;
@@ -1950,8 +1953,12 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             }
                         }, [&](const void* peer_view) {
                             const auto* peer = static_cast<const float*>(peer_view);
-                            ds41::enqueue_canonical_sum(m.shared.p, m.options.rank == 0U ? own : peer, m.options.rank == 0U ? peer : own,
-                                                        std::size_t{R} * H, m.y.p, st);
+                            const float* low = m.options.rank == 0U ? own : peer;
+                            const float* high = m.options.rank == 0U ? peer : own;
+                            if (m.shexp_tp)
+                                ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
+                            else
+                                ds41::enqueue_canonical_sum(m.shared.p, low, high, std::size_t{R} * H, m.y.p, st);
                         });
                     break;
                 }

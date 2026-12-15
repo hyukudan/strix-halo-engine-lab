@@ -870,9 +870,9 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     if (options.trellis_shexp_tp && !m.shexp_tp)
         throw std::invalid_argument("deepseek41 device forward: STRIX_DS41_SHEXP_TP=1 needs STRIX_DS41_TRELLIS with the shexp class");
-    if (m.shexp_tp && m.expert_tp)  // two per-rank partial folds into the half sums: no declared identity for the pair yet
-        throw std::invalid_argument("deepseek41 device forward: STRIX_DS41_SHEXP_TP=1 with expert TP (STRIX_DS41_EXPERT_TP, default on "
-                                    "since P16) is not a declared identity; set STRIX_DS41_EXPERT_TP=0 or leave SHEXP_TP unset");
+    // P1-1: shexp_tp + expert_tp is supported simultaneously: each rank folds its routed K-half
+    // partials P_r, adds S_r in place, exchanges (S_r + P_r) with 0 extra wire bytes, and sums
+    // (S_0 + P_0) + (S_1 + P_1).
     m.hasher = std::make_unique<ds41::EngramHasher>(m.model.engram);
     m.engram_rows.assign(std::size_t{m.hasher->layers()} * m.hasher->columns(), 0U);
     if (options.engram_direct_io) {

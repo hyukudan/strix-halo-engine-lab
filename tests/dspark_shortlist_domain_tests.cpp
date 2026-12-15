@@ -73,8 +73,9 @@ void test_admission() {
     };
     const Case cases[] = {
         {false, true, 1U, 1U, false, "off"},       {true, false, 1U, 1U, false, "explicit-vocabulary"},
-        {true, true, 2U, 1U, false, "sequences"},  {true, true, 1U, 2U, false, "split-head"},
-        {true, true, 1U, 1U, true, "shortlist"},
+        {true, true, 0U, 1U, false, "sequences"},  {true, true, 1U, 2U, false, "split-head"},
+        {true, true, 1U, 1U, true, "shortlist"},   {true, true, 4U, 1U, true, "shortlist"},
+        {true, true, 8U, 1U, true, "shortlist"},
     };
     for (const auto& c : cases) {
         const auto a = ds::admit(c.requested, c.full, c.sequences, c.world);

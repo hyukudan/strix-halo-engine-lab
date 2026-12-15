@@ -700,6 +700,8 @@ struct DeviceDrafter::Impl {
         Buffer<std::uint32_t> extra_ids;
         Buffer<std::uint8_t> extra_rows;
         Buffer<float> logits_extra;
+        std::optional<::strix::spec::dspark::shortlist_domain::Domain> sl;
+        const char* sl_reason = "off";
     };
     std::vector<Context> parked;
     std::uint32_t active = 0;
@@ -748,6 +750,8 @@ struct DeviceDrafter::Impl {
         std::swap(extra_ids, other.extra_ids);
         std::swap(extra_rows, other.extra_rows);
         std::swap(logits_extra, other.logits_extra);
+        std::swap(sl, other.sl);
+        std::swap(sl_reason, other.sl_reason);
     }
     // A fresh context: empty rings, position 0, the full vocabulary (as a new DeviceDrafter).
     Context fresh_context() {
@@ -1417,8 +1421,9 @@ struct DeviceDrafter::Impl {
     // lane's tokens and confidence; candidates[request] its domain size.
     // gated[request] = 1 when that lane's candidate chain was admitted on the device (its counts are in gate_counts'
     // slot `request`, to test after the call's reply wait); counts_on: the call took the device form.
-    void draft_pass(const batch::Pass& pass, std::span<const LaneState> lane_states, std::uint32_t* lane_tokens, const float* lane_rope,
-                    DraftReply* replies, std::span<std::uint32_t> candidates, std::span<std::uint8_t> gated, bool counts_on) {
+    void draft_pass(const batch::Pass& pass, std::span<const LaneState> lane_states, std::span<const std::uint8_t> lane_full,
+                    std::uint32_t* lane_tokens, const float* lane_rope, DraftReply* replies, std::span<std::uint32_t> candidates,
+                    std::span<std::uint8_t> gated, bool counts_on) {
         auto& b = *bs;
         constexpr auto token_words = block_size + 1U;
         const auto lanes = static_cast<std::uint32_t>(pass.lanes.size());
@@ -1489,6 +1494,8 @@ struct DeviceDrafter::Impl {
             const auto& lane = pass.lanes[i];
             const auto& g = pass.groups[lane.group];
             select_context(lane.sequence);
+            std::optional<FullHead> full_scope;
+            if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
             std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
             float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
             float* lane_confidence = b.confidence.data + lane.row0;
@@ -1564,20 +1571,26 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
 DeviceDrafter::ShortlistStats DeviceDrafter::shortlist_stats() const noexcept {
     const auto& m = *impl_;
     ShortlistStats out;
-    out.on = m.sl.has_value();
     out.reason = m.sl_reason;
-    if (!m.sl) return out;
-    const auto& s = m.sl->stats();
-    out.domain = m.sl->size();
-    out.shortlist_drafts = s.shortlist_steps;
-    out.full_drafts = s.full_steps;
-    out.fallback_anchor = s.fallback_anchor;
-    out.fallback_window = s.fallback_window;
-    out.committed = s.committed;
-    out.shortlist_tokens = s.shortlist_tokens;
-    out.shortlist_hits = s.shortlist_hits;
-    out.misses = s.rare_miss_pressure;
-    out.evictions = m.sl->evictions();
+    const auto add = [&](const std::optional<::strix::spec::dspark::shortlist_domain::Domain>& d) {
+        if (!d) return;
+        out.on = true;
+        out.reason = "shortlist";
+        const auto& s = d->stats();
+        out.domain = std::max(out.domain, d->size());
+        out.shortlist_drafts += s.shortlist_steps;
+        out.full_drafts += s.full_steps;
+        out.fallback_anchor += s.fallback_anchor;
+        out.fallback_window += s.fallback_window;
+        out.committed += s.committed;
+        out.shortlist_tokens += s.shortlist_tokens;
+        out.shortlist_hits += s.shortlist_hits;
+        out.misses += s.rare_miss_pressure;
+        out.evictions += d->evictions();
+    };
+    add(m.sl);
+    for (std::size_t i = 0; i < m.parked.size(); ++i)
+        if (i != m.active) add(m.parked[i].sl);
     return out;
 }
 Vocab DeviceDrafter::vocabulary() const { return Vocab{impl_->core, impl_->extra_host}; }
@@ -1656,7 +1669,7 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
     if (count == 0U) throw std::invalid_argument("ds41 dspark: at least one sequence context");
     check(hipStreamSynchronize(m.stream), "sequences");
     if (m.active != 0U) select(0U);
-    if (m.sl && count != 1U) m.drop_shortlist("sequences");  // several contexts keep their own (full) domains
+    // P1-5: each context owns its own shortlist domain and extra-row buffers; do not drop shortlist when count > 1.
     m.parked.resize(1U);  // context 0 is the active one; contexts beyond `count` are dropped
     while (m.parked.size() < count) m.parked.push_back(m.fresh_context());
     check(hipStreamSynchronize(m.stream), "sequences");
@@ -1854,10 +1867,6 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     if (m.world != 1U || requests.size() > sequences())
         throw std::invalid_argument("ds41 dspark independent draft batch geometry");
     const auto selected_before = selected();
-    if (m.sl) {  // the shortlist domain has one context: its one request is the single draft (with its head decision)
-        if (requests.size() != 1U || requests[0].sequence != 0U) throw std::invalid_argument("ds41 dspark independent draft batch member");
-        return {draft(requests[0].token, false, nullptr, requests[0].depth)};
-    }
     const auto count = requests.size();
     constexpr auto token_words = block_size + 1U;
     constexpr auto rope_words = std::size_t{block_size} * rope_dim;
@@ -1876,15 +1885,22 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
         check(hipMemsetAsync(m.batch_reply.data, 0, count * sizeof(Impl::DraftReply), m.stream),
               "initialize batch draft replies");
     }
-    // The schedule needs every lane's domain; the pass every lane's position and rings.
+    // The schedule needs every lane's effective domain (shortlist or full fallback); the pass every lane's position and rings.
     std::vector<batch::LaneRequest> lane_requests(count);
     std::vector<Impl::LaneState> lane_states(count);
+    std::vector<std::uint8_t> lane_full(count, 0U);
     for (std::size_t i = 0; i < count; ++i) {
         select(requests[i].sequence);
         tokens[i * token_words] = requests[i].token;
         tokens[(i + 1U) * token_words - 1U] = 0U;
         Impl::fill_rope(m.next, block_size, std::span(rope).subspan(i * rope_words, rope_words));
-        lane_requests[i] = {requests[i].sequence, requests[i].depth, m.core, static_cast<std::uint32_t>(m.extra_host.size())};
+        const bool full_now =
+            m.sl && requests[i].token < vocab &&
+            m.sl->decide(requests[i].token).head == ::strix::spec::dflash::shortlist::HeadKind::full;
+        lane_full[i] = static_cast<std::uint8_t>(full_now);
+        const std::uint32_t eff_core = full_now ? vocab : m.core;
+        const std::uint32_t eff_extra = full_now ? 0U : static_cast<std::uint32_t>(m.extra_host.size());
+        lane_requests[i] = {requests[i].sequence, requests[i].depth, eff_core, eff_extra};
         lane_states[i] = m.lane_state();
     }
     const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U});
@@ -1894,6 +1910,12 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     if (counts_on) m.gate_counts.reserve(count);
     std::vector<std::uint8_t> gated(count, 0U);
     const auto slot = [&](std::size_t i) { return counts_on ? m.gate_counts.slot(i) : nullptr; };
+    const auto run_single = [&](std::size_t i, std::uint32_t* cnt, bool* g) {
+        std::optional<Impl::FullHead> full_scope;
+        if (lane_full[i] != 0U) full_scope.emplace(m);
+        return draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
+                          m.batch_rope.data + i * rope_words, m.batch_reply.data + i, cnt, g);
+    };
     try {
         m.batch_tokens.upload(tokens.data(), tokens.size(), m.stream);
         m.batch_rope.upload(rope.data(), rope.size(), m.stream);
@@ -1904,14 +1926,13 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
                     const std::size_t i = pass.lanes.front().request;
                     select(requests[i].sequence);
                     bool g = false;
-                    const auto single = draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
-                                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i, slot(i), &g);
+                    const auto single = run_single(i, slot(i), &g);
                     gated[i] = static_cast<std::uint8_t>(g);
                     candidates[i] = single.candidates[0];
                     ++m.bstats.single_passes;
                     continue;
                 }
-                m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates, gated, counts_on);
+                m.draft_pass(pass, lane_states, lane_full, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates, gated, counts_on);
             }
             for (std::size_t i = 0; i < count; ++i) std::fill_n(drafts[i].candidates.begin(), requests[i].depth, candidates[i]);
             ++m.bstats.batched_calls;
@@ -1919,11 +1940,9 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             m.bstats.lanes += count;
         } else {
             for (std::size_t i = 0; i < count; ++i) {
-                const auto& request = requests[i];
-                select(request.sequence);
+                select(requests[i].sequence);
                 bool g = false;
-                drafts[i] = draft_impl(request.token, false, nullptr, request.depth, m.batch_tokens.data + i * token_words,
-                                       m.batch_rope.data + i * rope_words, m.batch_reply.data + i, slot(i), &g);
+                drafts[i] = run_single(i, slot(i), &g);
                 gated[i] = static_cast<std::uint8_t>(g);
             }
             ++m.bstats.serial_calls;
@@ -1935,8 +1954,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
         for (std::size_t i = 0; i < count; ++i) {
             if (gated[i] == 0U || m.gate_counts.admitted(i, requests[i].depth, m.mcfg.C)) continue;
             select(requests[i].sequence);
-            (void)draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
-                             m.batch_rope.data + i * rope_words, m.batch_reply.data + i, nullptr, nullptr);
+            (void)run_single(i, nullptr, nullptr);
             ++m.gstats.refused;
             redone = true;
         }

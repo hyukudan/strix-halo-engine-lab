@@ -321,7 +321,7 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
-        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
+        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"},
         {o.stream_experts, "stream-experts"}, {o.first_layer != 0U || o.layers != 40U, "layers"},
         {prompt_tokens > o.max_positions, "prompt above max_positions"},
         {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
@@ -547,7 +547,10 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         if (last_value(user, "--prefill-path") != "rows") {
             const auto* decode = env("STRIX_DS41_EXPERT_TP");
             const auto* prompt = env("STRIX_DS41_PREFILL_EXPERT_TP");
-            (void)ds41::expert_tp::prefill_mode(set(decode) && *decode == '1', prompt ? prompt : "", true, false);
+            const bool default_tp = !baseline && r.profile &&
+                (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo());
+            const bool decode_tp = set(decode) ? (*decode == '1') : default_tp;
+            (void)ds41::expert_tp::prefill_mode(decode_tp, prompt ? prompt : "", true, false);
         }
         if ((route == "cohort" || route == "auto") && (has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb")))
             throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
@@ -700,7 +703,7 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
             if (root.empty() || !draft.empty()) continue;
             draft = select_matching_drafter(root, model, drafter_suffix, probe.list(root), model_rev,
-                                            probe.file, probe.gguf_source_revision);
+                                            {}, probe.gguf_source_revision);
         }
         return draft;
     };

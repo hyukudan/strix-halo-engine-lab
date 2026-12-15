@@ -5,9 +5,10 @@
 //   STRIX_DS41_DSPARK_SHORTLIST_ROWS   static rows (ids [0, N) read in place), 1 .. control_begin - 1
 //   STRIX_DS41_DSPARK_SHORTLIST_SLOTS  dynamic slots (gathered prompt / committed ids), 1 .. 65536
 // Admission (DeviceDrafter::set_vocabulary): the requested vocabulary is the full one (an explicit restricted
-// vocabulary keeps its own domain), one drafting context (set_sequences(1)) and one rank (a split head keeps the full
-// domain, both ranks must agree on it). Draft identity "shortlist": the drafts can differ from the full head's, the
-// target verifies every drafted row, so served ids are unchanged.
+// vocabulary keeps its own domain), at least one drafting context (each context owns its own shortlist domain and
+// dynamic extra-row table, P1-5) and one rank (a split head keeps the full domain, both ranks must agree on it).
+// Draft identity "shortlist": the drafts can differ from the full head's, the target verifies every drafted row, so
+// served ids are unchanged.
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/spec/dspark/markov_cand_gate.hpp"
 #include "strix/spec/dspark/markov_cand_plan.hpp"
@@ -56,7 +57,7 @@ struct Admission {
                                         std::uint32_t world) noexcept {
     if (!requested) return {false, "off"};
     if (!full_vocabulary) return {false, "explicit-vocabulary"};
-    if (sequences != 1U) return {false, "sequences"};
+    if (sequences == 0U) return {false, "sequences"};
     if (world != 1U) return {false, "split-head"};
     return {true, "shortlist"};
 }

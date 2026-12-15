@@ -213,7 +213,7 @@ void enqueue_attention_segments(std::span<const AttentionView> views, hipStream_
 // blocks together (the per-call rule over the sum), instead of each segment's own (an N8 step of one row per request
 // takes 4 heads per wave instead of 1); every form computes each head identically. Tests: 0 off, 1 on, -1 environment.
 void set_attention_segment_hpw(int mode);
-// STRIX_DS41_ATTN_MIN_BLOCKS=N (default 40): a call takes the most heads per wave (4, 2, 1) whose grid still has >= N
+// STRIX_DS41_ATTN_MIN_BLOCKS=N (default 10): a call takes the most heads per wave (4, 2, 1) whose grid still has >= N
 // blocks; more heads per wave dequantise each key tile once for more heads, fewer give more blocks. Same bits for any N.
 // Tests: 0 = the environment.
 void set_attention_min_blocks(unsigned blocks);

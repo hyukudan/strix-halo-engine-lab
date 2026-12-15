@@ -642,9 +642,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     }
     if (const char* t = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_SHEXP_TP"); t != nullptr && *t == '1' && !m.shexp_tp)
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_SHEXP_TP=1 needs STRIX_DS41_TRELLIS with the shexp class");
-    if (m.shexp_tp && m.expert_tp)  // two per-rank partial folds into the half sums: no declared identity for the pair yet
-        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_SHEXP_TP=1 with expert TP (STRIX_DS41_EXPERT_TP, default on "
-                                    "since P16) is not a declared identity; set STRIX_DS41_EXPERT_TP=0 or leave SHEXP_TP unset");
+    // P1-1: shexp_tp + expert_tp is supported simultaneously: each rank folds its own routed
+    // K-half partials P_r into half_own, adds its shared-expert half S_r in place, exchanges
+    // (S_r + P_r) over the wire with 0 extra bytes, and finishes with (S_0 + P_0) + (S_1 + P_1).
     if (options.engram_direct_io) {
         bool has_engram_layer = false;
         for (const auto l : m.model.engram.layer_ids)

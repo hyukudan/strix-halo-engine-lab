@@ -1612,9 +1612,10 @@ bool index_direct() {
 }
 void set_attention_segment_hpw(int mode) { attention_segment_hpw_mode = mode; }
 void set_attention_min_blocks(unsigned blocks) { attention_min_blocks_value = blocks; }
-// the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 40: one per two CUs)
+// the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 10: activates
+// hpw=4 VOPD QK ASM on TP2 32-head decode at R=1..3 where 10 chunks x 1 head-group x R = 10..30 blocks; exact bits)
 static unsigned attention_min_blocks() {
-    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
+    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 10U; }};
     return attention_min_blocks_value != 0U ? attention_min_blocks_value : env.get();
 }
 static bool attention_segment_hpw() {

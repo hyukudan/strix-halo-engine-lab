@@ -784,6 +784,14 @@ void test_d1_request_profile() {
                       "ds_pfprof: the served 8K geometry takes the CLI's D1 + R512 cells under FAST and TURBO");
                 check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, true).empty(),
                       "ds_pfprof: the served geometry is inside the measured composition");
+                {
+                    // P1-1: Expert-TP2 is admitted for D1 FAST/TURBO prefill alongside decode Expert-TP2.
+                    auto served_tp = served;
+                    served_tp.expert_tp = true;
+                    check(pd::prefill_profile_decline(*startup.profile, served_tp, 8192, device, true).empty() &&
+                              resolve(8192, served_tp).find("d1_prefill")->value == (expect_d1 ? "1" : "0"),
+                          "P1-1: Expert-TP2 keeps D1 FAST/TURBO prefill without declining on expert-tp");
+                }
                 const auto named = [&](void (*change)(ds::PrefillOptions&), std::uint64_t prompt, std::string_view want) {
                     auto other = served;
                     change(other);
