@@ -8,6 +8,9 @@
 #include "strix/profile/decline.hpp"
 
 #include <cstdlib>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -413,6 +416,30 @@ void capabilities() {
 }
 
 // 4. The three front doors with an image: virtual ids reach the engine, usage counts them, the receipt says so.
+void concurrent_media() {
+    struct Rendezvous final : FakeAdapter {
+        std::mutex mutex;
+        std::condition_variable ready;
+        unsigned arrived = 0;
+        bool overlap = true;
+        sv::ApiMediaSpan encode(const sv::media::MediaItem& item, std::uint32_t budget) override {
+            std::unique_lock lock(mutex);
+            ++arrived;
+            ready.notify_all();
+            if (!ready.wait_for(lock, std::chrono::seconds(3), [&] { return arrived == 2; })) overlap = false;
+            return FakeAdapter::encode(item, budget);
+        }
+    };
+    auto adapter = std::make_shared<Rendezvous>();
+    Service service({adapter});
+    const auto body = sv::parse_json(chat_body(image_part(2, 2)));
+    const auto prepare = [&] { (void)service.api->prepare_chat_prompt(body); };
+    std::thread first(prepare);
+    prepare();
+    first.join();
+    CHECK(adapter->overlap && adapter->calls == 2);
+}
+
 void images() {
     auto adapter = std::make_shared<FakeAdapter>();
     Service s({adapter});
@@ -777,6 +804,7 @@ int main() {
         sse_comparison_contract();
         prepared_prompt_lifetime();
         capabilities();
+        concurrent_media();
         images();
         penalties_with_images();
         family_frame_order();

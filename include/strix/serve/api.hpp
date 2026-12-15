@@ -44,8 +44,8 @@ struct ApiMediaSpan {
 //  - Handles: an EmbedTable is keyed by handle, so every adapter of one service interns in the SAME
 //    session::EmbedInterner (one handle space per process). A request whose items come back with one handle
 //    for two digests is refused (500) instead of resolving rows of the wrong item.
-//  - Threads: one ApiService calls encode() of its adapters one at a time. An adapter shared by two services
-//    (or called by anything else) must synchronise itself.
+//  - Threads: concurrent requests may enter encode() and epoch() together. Each adapter synchronises
+//    its own backend and shared state.
 class ApiMediaAdapter {
 public:
     virtual ~ApiMediaAdapter() = default;

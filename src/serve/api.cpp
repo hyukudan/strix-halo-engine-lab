@@ -525,7 +525,7 @@ struct ApiService::Impl {
     std::int64_t started_unix = unix_now();  // the Ollama tags "modified_at" of the resident model
     // Media kinds with a loaded adapter (ApiConfig::vision). Empty: no code below touches a request.
     std::vector<ApiMediaKind> media_kinds;
-    mutable std::mutex media_mutex; // one request encodes at a time; guards the epochs
+    mutable std::mutex media_mutex; // guards epoch publication and invalidation
     mutable std::vector<std::uint64_t> media_epochs; // per kind, the epoch whose cached state is live
 
     void build_media() {
@@ -635,7 +635,6 @@ struct ApiService::Impl {
             throw ApiError(400, "invalid_request_error", "media rows do not fit the context of " + std::to_string(context_tokens) + " tokens", req.items[i].param);
         };
         {
-            std::lock_guard lock(media_mutex);
             for (std::size_t i = 0; i < count; ++i) {
                 auto& adapter = *req.kinds[i]->adapter;
                 const auto budget = static_cast<std::uint32_t>(std::min<std::uint64_t>({adapter.max_rows(), room, request_rows, session::kEmbedMaxRows}));
@@ -662,6 +661,7 @@ struct ApiService::Impl {
                 room -= span.layout.size(); request_rows -= rows;
                 layouts.push_back(span.layout); leases.push_back(span.lease); spans.push_back(std::move(span));
             }
+            std::lock_guard lock(media_mutex);
             // A wrapped handle space reuses ids: cached state of the earlier epoch goes before this request runs.
             for (std::size_t k = 0; k < media_kinds.size(); ++k) {
                 const auto epoch = media_kinds[k].adapter->epoch();
