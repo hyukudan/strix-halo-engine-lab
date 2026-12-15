@@ -177,9 +177,10 @@ void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipS
 // STRIX_LOOP_LORA_GROUP (default on; 0 = one A launch per site): a one-row looped window runs the A projections of the
 // adapter sites that read the layer's input norm as ONE stacked launch (strix/core/loop_lora_group.hpp). Same weights,
 // same per-output sums, same bits; two launches fewer per adapter layer visit.
-bool loop_lora_group() {
+bool loop_lora_group(unsigned rows) {
     static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
-    return on;
+    static const bool multi = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", false);
+    return rows == 1U ? on : multi;  // multi-row is explicit until device identity is established
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.
 bool decode_fuse() {
@@ -876,6 +877,8 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
         // resident / visited accounting as one upload per site (every member is read on the same visits). Off keeps
         // one allocation per site.
         if (loop_lora_group()) dst.group = core::plan_lora_input_group(lpk, gdn_index[lpk.layer] != ~0U);
+        if (dst.group.grouped() && loop_lora_group(RS))
+            rank_max = std::max(rank_max, dst.group.rows);
         if (dst.group.grouped())
             dst.a_in = next.loop_rows(core::stack_lora_input_a(lpk, dst.group), lpk.core ? T - 1U : 1U);
         for (const auto& lo : lpk.lora) {

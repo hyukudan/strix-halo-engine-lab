@@ -587,9 +587,10 @@ void HipEngine::Impl::loop_lora(const LoopLayer* ad, core::AdapterSite s, unsign
     linear_add(b, lp.t, out, n, stream);
 }
 
-// Whether this window runs the grouped form of the input-norm sites of `ad` (one row, a grouped layer, the switch on).
+// Multi-row B inputs are packed into the dead mixer delta, one member at a time.
 bool HipEngine::Impl::loop_lora_grouped(const LoopLayer* ad, unsigned n) const {
-    return ad != nullptr && core::lora_input_group_runs(ad->group, n, lp.t_floats, loop_lora_group());
+    return ad != nullptr && (n == 1U || ad->group.rows <= H) &&
+           core::lora_input_group_runs(ad->group, n, lp.t_floats, loop_lora_group(n));
 }
 
 // The LoRA terms of the sites that read the layer's input norm `in` (strix/core/loop_lora_group.hpp); outs[p] is the
@@ -603,13 +604,20 @@ void HipEngine::Impl::loop_lora_inputs(const LoopLayer* ad, bool gdn, unsigned s
         for (unsigned i = 0; i < core::kLoraInputSites; ++i) loop_lora(ad, sites[i], slot, in, outs[i], n);
         return;
     }
-    linear(ad->a_in, in, lp.t, 1U, stream, wide, iu4);
+    linear(ad->a_in, in, lp.t, n, stream, wide, iu4);
     for (unsigned i = 0; i < ad->group.count; ++i) {
         const auto& member = ad->group.members[i];
         const LoopLora* q = ad->find(member.site);
         const auto& folds = tp.on ? q->tp_b : q->b;
         const Tensor& b = folds[std::min<std::size_t>(slot, folds.size() - 1U)];
-        linear_add(b, lp.t + member.first, outs[member.position], 1U, stream);
+        const float* input = lp.t + member.first;
+        if (n > 1U) {
+            const auto pitch = sizeof(float) * member.rank;
+            HK(hipMemcpy2DAsync(lp.delta, pitch, input, sizeof(float) * ad->group.rows,
+                                pitch, n, hipMemcpyDeviceToDevice, stream));
+            input = lp.delta;
+        }
+        linear_add(b, input, outs[member.position], n, stream);
     }
 }
 

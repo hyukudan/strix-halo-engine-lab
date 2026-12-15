@@ -106,7 +106,7 @@ const core::NullSite* dense_null_site(unsigned layers, unsigned width);
 strix::attn::KvBf16Window kv_shadow_window();
 void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s);
-bool loop_lora_group();
+bool loop_lora_group(unsigned rows = 1U);
 void linear_ready(const Tensor& w, const float* x, bool ready, float* out, unsigned rows, hipStream_t s,
                   const WideScratch& wide, const Iu4Scratch& iu4);
 void group_ready(std::initializer_list<std::pair<const Tensor*, float*>> members, const float* x, bool ready, unsigned rows,
