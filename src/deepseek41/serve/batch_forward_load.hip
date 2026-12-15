@@ -325,6 +325,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
+    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact))
+        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(2U * options.layers);
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");

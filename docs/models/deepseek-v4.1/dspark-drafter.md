@@ -96,6 +96,16 @@ shared planner's window at R rows. The target decides every committed token.
   width 8,192 with five rows), `q8_rows_kernel` reads the weight once for up to 8 rows and the activations
   from memory; per (row, output) it is the declared Q8_0 product, so the bits do not change
   (`STRIX_DS41_DSPARK_WIDE_ROWS=0|1|2`: off, when needed (default), every multi-row linear).
+- **HIP batch target graphs (experimental, off by default).** Set `STRIX_DS41_BATCH_GRAPHS=1`
+  on both ranks to cache fixed Q8 query and KV projections, router and expert segments
+  per layer, and the integer hybrid head. The split shared-expert path captures only the
+  routed expert segment of the FFN. Position-dependent attention, Engram reads, host
+  copies and transport remain eager. Layer timing and tracing disable capture.
+  `--no-graphs` vetoes both batch and draft capture, including the existing non-hybrid
+  head. Receipts count submitted segments by route. Cohort steps wider than a single
+  verify window use `cohort_wide`. Native shutdown reports target counts separately
+  from drafts. Verify complete IDs, logits and state against eager on both ranks before
+  using timing results. Device identity and performance qualification remain open.
 - **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
   drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
   Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,

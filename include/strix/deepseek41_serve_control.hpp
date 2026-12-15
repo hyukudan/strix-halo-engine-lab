@@ -28,7 +28,7 @@ struct Control {
     std::uint32_t op[63]{};  // 63: the block keeps 512 bytes with the scheduler fields
     // prefill: slot, prompt tokens (they follow in exchanges of kTokensPerMessage), the cache's resume boundary, shared
     // boundary and key as rank 0 found them, flags (bit 0: plan the capture boundaries)
-    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: pflags is the sampled row mask
+    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: plen tags speculative verification, pflags is the sampled row mask
     std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
     std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
     std::uint64_t pkey = 0;

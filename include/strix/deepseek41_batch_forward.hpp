@@ -93,6 +93,8 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 
 
 struct BatchForwardOptions {
+    bool allow_graphs = true;
+    bool cohort_graphs = false;  // receipt owner for the shared decoder
     // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
     // head, and allocates only the live-in attention state of the cut before first_layer (strix/ds41_stage_state.hpp).
     std::uint32_t first_layer = 0;

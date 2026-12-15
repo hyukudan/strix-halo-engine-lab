@@ -463,6 +463,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ATTN_WINDOW_FOLD` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_BASELINE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_BATCH_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_BATCH_GRAPHS` | flag | off | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_BATCH_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
