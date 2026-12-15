@@ -18,7 +18,6 @@ import struct
 import tempfile
 
 import numpy as np
-from tokenizers import Tokenizer, Regex, normalizers
 
 F32, F16, Q8, Q2, IQ2, I8 = 0, 1, 8, 10, 16, 24
 U32, FLOAT, BOOL, STRING, ARRAY, U64 = 4, 6, 7, 8, 9, 10
@@ -35,6 +34,8 @@ def string(s):
 
 
 def metadata(root, config, checkpoint, identity):
+    from tokenizers import Tokenizer, Regex, normalizers
+
     c = config["text_config"]
     fields = []
 
@@ -112,8 +113,9 @@ def metadata(root, config, checkpoint, identity):
     return fields
 
 
-def sources(root):
+def sources(root, prefix=""):
     index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
+    index = {k: v for k, v in index.items() if k.startswith(prefix)}
     tensors = {}
     for filename in sorted(set(index.values())):
         path = (root / filename).resolve()
@@ -124,7 +126,7 @@ def sources(root):
             header = json.loads(f.read(size))
         length = path.stat().st_size
         for name, t in header.items():
-            if name == "__metadata__":
+            if name == "__metadata__" or not name.startswith(prefix):
                 continue
             require(index.get(name) == filename, name)
             start, end = t["data_offsets"]
@@ -209,7 +211,7 @@ def layout(c):
 
 def source_view(t):
     path, offset, size, dtype, shape = t
-    fmt = {"F32": "<f4", "BF16": "<u2", "F8_E4M3": "u1", "F8_E8M0": "u1"}[dtype]
+    fmt = {"I8": "u1", "F32": "<f4", "BF16": "<u2", "F8_E4M3": "u1", "F8_E8M0": "u1"}[dtype]
     require(math.prod(shape) * np.dtype(fmt).itemsize == size, f"invalid size at {offset}")
     return np.memmap(path, fmt, mode="r", offset=offset, shape=shape)
 
