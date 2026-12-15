@@ -5665,13 +5665,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // Check unanimous long-anchor lookup copies BEFORE invoking the device drafter (propose_round / propose)
     // so lanes already satisfied by a stronger context copy do not pay a device drafter forward.
-    // Excluded: resident rounds, forced model rounds, block speculator offers, and sampled lanes.
+    // Excluded: resident rounds, forced model rounds, block speculator offers, sampled lanes, and selection policies.
     bool any_copy_first = false;
     if (drafts_on_device && !resident_drafts && !model_round && !block_offers) {
         for (std::size_t k = 0; k < n; ++k) {
             Lane& l = *run[k];
             const auto room = rooms[k];
-            if (!l.drafter || l.sampler || room == 0U) continue;
+            if (!l.drafter || l.sampler || l.request.selection || room == 0U) continue;
             const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
                               (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
             if (cold) continue;

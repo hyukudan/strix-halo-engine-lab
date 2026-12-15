@@ -156,6 +156,16 @@ void test_request_identity_has_no_path() {
     hy::Request routed = a;
     routed.routed = true;
     check(hy::request_identity(routed) != hy::request_identity(a), "the routed request changes the identity");
+    hy::Request routed275 = a;
+    routed275.routed275 = true;
+    check(hy::request_identity(routed275) != hy::request_identity(a) &&
+              hy::request_identity(routed275) != hy::request_identity(routed),
+          "the routed275 request has its own identity");
+    hy::Request routed_mixed = routed;
+    routed_mixed.routed275 = true;
+    check(hy::request_identity(routed_mixed) != hy::request_identity(routed) &&
+              hy::request_identity(routed_mixed) != hy::request_identity(routed275),
+          "the mixed routed275+325 request has its own identity");
     hy::Request wide = a;
     wide.wide = hy::WideRoute::f16;
     check(hy::request_identity(wide) != hy::request_identity(a), "the wide route changes the identity");

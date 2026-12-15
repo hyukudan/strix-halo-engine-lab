@@ -168,7 +168,8 @@ struct Decision {
 [[nodiscard]] inline std::string request_identity(const Request& r) {
     if (!r.on()) return {};
     std::string out = "hybrid-head-request roles=" + roles_text(r.roles) + " tier=" + std::string(tier_word(r.tier)) +
-                      " wide=" + (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" + (r.routed ? "rot-lut325" : "incumbent") +
+                      " wide=" + (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
+                      ((r.routed || r.routed275) ? std::string(routed_word(r)) : std::string("incumbent")) +
                       (r.exact_opt_in ? " exact_opt_in=1" : "");
     if (r.pin) out += " pin=" + content_hex(*r.pin, 32U);
     if (r.checkpoint) out += " checkpoint=" + content_hex(*r.checkpoint, 32U);

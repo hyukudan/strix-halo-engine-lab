@@ -39,7 +39,7 @@ struct Args {
 struct NativeOptions { std::uint32_t context, slots, world = 2; bool tp_attention = true; };
 NativeOptions forward_options(const Args& a, void*, std::uint32_t) { return {a.context, a.slots}; }
 struct BatchForward {
-    struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis; };
+    struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis, hybrid = 0; };
     static std::uint32_t configured_row_limit() { return 8; }
     static Footprint footprint(const std::string&, const NativeOptions& o) {
         return {40ULL << 30, std::uint64_t{o.context} * 1024, 1ULL << 30, 0, 0};
