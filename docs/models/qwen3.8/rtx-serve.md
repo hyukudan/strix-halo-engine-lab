@@ -41,7 +41,7 @@ beside the model. Omit `--mtp-sidecar` to use discovery, or keep it to select a 
 | `--max-positions N` | 32768 | Context cap per session. A prompt longer than the context returns `context_length_exceeded`; a session never spills to system memory. |
 | `--mtp-depth N` | 7 | MTP draft depth per verify window. |
 | `--min-p P` | 0.7 | The MTP draft chain stops at a draft token below this probability. Output ids do not depend on it. |
-| `--http-slots N` | 4 | Concurrent sessions (continuous batching). `1` serves one request at a time; `STRIX_QRTX_COHORT=0` does the same. |
+| `--http-slots N` | 16 | An explicit wide budget raises the default to its row count up to 64 slots. Admission still depends on free memory. `1` serves one request at a time; `STRIX_QRTX_COHORT=0` does the same. |
 | `--slot-margin-mib N` | 2048 | A new slot is admitted only while this much VRAM stays free after its session. |
 | `--admit-grace-ms N` | 2 | Wait for a burst of requests before the next step (`0` = off). |
 | `--max-queue N` | 64 | Requests waiting for a slot; beyond it the server answers busy. |
@@ -86,6 +86,9 @@ Opt-in and OFF by default:
 | Opt-in | Effect |
 |---|---|
 | `STRIX_QRTX_WINDOW_ROWS=16` | Verify windows of 9 to 16 rows. |
+| `STRIX_QRTX_WINDOW_ROWS=17..512` | Experimental aggregate budget for resident decode, capped by the allocated block. Up to 64 sessions share projections. Above eight sessions GDN and QSA run per session without graph capture. Set 512 for 64 chains of one pending token and seven drafts. Restart to resize the workspace. |
+| `STRIX_QRTX_WIDE_A_MS`, `STRIX_QRTX_WIDE_B_MS`, `STRIX_QRTX_WIDE_MS` | Narrow fixed cost, narrow cost per row and wide cost for the calibrated 8/16-row planner. Explicit budgets above 16 bypass this model and lane pricing. |
+| `STRIX_QRTX_WIDE_ACCEPT`, `STRIX_QRTX_WIDE_GAIN` | Acceptance prior and minimum fractional gain for the calibrated planner. |
 | `STRIX_QRTX_HEAD1=1` | One-row LM head per window row. |
 | `STRIX_QRTX_DRAFT_SYNC=1` | Host sync after each draft step. |
 | `STRIX_QRTX_PREFILL_OVERLAP=1` | Prefill chunks on a second stream beside the decode steps. |

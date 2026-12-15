@@ -184,7 +184,6 @@ raw-getenv apps/qwen_prefill_plan.hpp 1
 raw-getenv apps/qwen_yarn_owner_inventory.hpp 1
 raw-getenv include/strix/cohort_step_plan.hpp 1
 raw-getenv include/strix/ctx_exact_memory.hpp 2
-raw-getenv include/strix/cuda/qwen_cohort.hpp 1
 raw-getenv include/strix/deepseek41_serve_sched.hpp 1
 raw-getenv include/strix/dispatch_fuse.hpp 1
 raw-getenv include/strix/dist/host_wait.hpp 1

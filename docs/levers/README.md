@@ -2006,7 +2006,11 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_SLOT_MARGIN_MIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_STEP_DUMP` | text | site | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_QRTX_VRAM_HEADROOM_MIB` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QRTX_WIDE_ACCEPT` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QRTX_WIDE_ACCEPT` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
+| `STRIX_QRTX_WIDE_A_MS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
+| `STRIX_QRTX_WIDE_B_MS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
+| `STRIX_QRTX_WIDE_GAIN` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
+| `STRIX_QRTX_WIDE_MS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_WIDE_RULE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_WINDOW_ROWS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QSA_ATTEND_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
