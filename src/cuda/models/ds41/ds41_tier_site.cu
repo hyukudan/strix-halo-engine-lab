@@ -129,7 +129,16 @@ struct TierSite::Impl {
     struct PromptLayer {
         Impl* next = nullptr;
         unsigned index = 0;
-        std::vector<std::int32_t> demand;
+        // Separate adjacent windows. A collision loses a prediction, never
+        // substitutes the previous tile's expert union for a different one.
+        struct Window {
+            unsigned position = 0, rows = 0;
+            std::vector<std::int32_t> demand;
+        } windows[2];
+
+        Window& window(unsigned position, unsigned rows) {
+            return windows[(position / rows) % 2];
+        }
     };
     std::vector<PromptLayer> prompt_layers;
     DeviceBuffer<unsigned> physical, exported;
@@ -517,7 +526,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
-                       const float* x_f32, bool prompt) {
+                       const float* x_f32, bool prompt, std::uint32_t prompt_position) {
     auto& m = *impl_;
     const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
     if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size())))
@@ -537,7 +546,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             };
         }
         m.groups[group]->enqueue(index, rows, workspace, x, ids, weights, shared, raw, y, shared_expert, next, st,
-                                 shared_join, hc_residual, hc_mixes, hc_out, hc_pre_carry, x_f32, prompt);
+                                 shared_join, hc_residual, hc_mixes, hc_out, hc_pre_carry, x_f32, prompt, prompt_position);
         return;
     }
     const auto& s = m.s;
@@ -604,7 +613,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 throw std::invalid_argument("invalid prompt expert");
             ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
             hold.layer = g;
-            if (history) history->demand = std::move(demand);
+            if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
         } else {
             ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
@@ -682,7 +691,8 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             enqueue_resident_routes(rv, st);
         }
         auto* next = history ? history->next : nullptr;
-        if (next && next->prompt_layers[history->index].demand.empty()) next = nullptr;
+        const auto* prediction = next ? &next->prompt_layers[history->index].window(prompt_position, rows) : nullptr;
+        if (!prediction || prediction->position != prompt_position || prediction->rows != rows) next = nullptr;
         // Freeze the logical slot map before TierStream may republish any
         // non-held entries in this arena. The walks only use the snapshot.
         if (next == &m) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
@@ -693,7 +703,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             // held on the compute stream while L+1 uses other budgeted slots.
             // Release the speculative keep immediately: residency survives it.
             const int layer = static_cast<int>(history->index);
-            const auto& ids_next = next->prompt_layers[history->index].demand;
+            const auto& ids_next = prediction->demand;
             const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
             if (status == TS_OK) ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
             else if (status != TS_E_CAPACITY) ts_check(status, "prefetch routed prompt");

@@ -4516,6 +4516,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             op("moe_site");
             mark(layer, 2);
             CudaMoeSite site;
+            if (io.routed_prompt) site.prompt_position = P;
             site.layer = layer;
             site.rows = R;
             site.stream = st;

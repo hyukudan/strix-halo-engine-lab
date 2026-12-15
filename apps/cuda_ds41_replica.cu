@@ -2137,7 +2137,7 @@ int main(int argc, char** argv) {
         }
         const auto route_site = [&](const CudaMoeSite& s, bool prompt) {
             tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
-                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt);
+                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt, s.prompt_position);
         };
         io.moe_site = [&](const CudaMoeSite& s) { route_site(s, false); };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch

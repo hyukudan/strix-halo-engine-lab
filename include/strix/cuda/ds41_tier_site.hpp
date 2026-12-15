@@ -144,7 +144,8 @@ public:
                  const std::function<void(cudaStream_t)>& shared_expert,
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,
                  cudaEvent_t shared_join = nullptr, const float* hc_residual = nullptr, const float* hc_mixes = nullptr, float* hc_out = nullptr,
-                 float* hc_pre_carry = nullptr, const float* x_f32 = nullptr, bool prompt = false);
+                 float* hc_pre_carry = nullptr, const float* x_f32 = nullptr, bool prompt = false,
+                 std::uint32_t prompt_position = 0);
     std::string routed_identity() const;
     void set_predict(std::uint32_t k);  // the caller must start a new graph epoch
     // Test knob (pressure phases): demand copies take at most `free_per_token` free slots, the boundary evicts the

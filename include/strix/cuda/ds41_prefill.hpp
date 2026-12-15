@@ -328,6 +328,7 @@ struct CudaPrefillResult {
 // object's pinned buffers).
 // One routed-expert site of a decode step, handed to CudaStepIo::moe_site (a parts-host computes the layer's MoE).
 struct CudaMoeSite {
+    std::uint32_t prompt_position = 0;  // start of an eager routed prompt window
     std::uint32_t layer = 0, rows = 0;
     cudaStream_t stream = nullptr;     // the step's stream: the router has been enqueued on it
     A8Rows x;                          // A8 of the MoE input [rows][hidden]
