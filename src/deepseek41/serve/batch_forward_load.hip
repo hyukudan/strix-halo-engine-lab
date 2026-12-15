@@ -348,12 +348,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         routed_plan = plan_routed_for(m.model, hybrid_overlay);
     }
     // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
-    // greedy rows only, a route builder that takes the step's rows, and the rank's residency inside its budget.
+    // a representable sampling mask, a route builder that takes the step's rows, and the rank's residency inside its budget.
     if (m.row_capacity > qualified_max_rows) {
         const std::string wide = "deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) + " rows ";
         if (!batch_rows::sampling_admitted(m.row_capacity, options.sampling))
-            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one 16-row exchange); "
-                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 16 or below");
+            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one capacity-sized exchange); "
+                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 32 or below");
         {
             const auto& cfg = m.model.config;
             const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
