@@ -9567,7 +9567,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     strix_target_warnings(strix-deepseek41-pipeline-front)
     # requantization quality gate: teacher-forced windows, reference slices and per-row statistics, calibration sums
     add_executable(strix-deepseek41-requant-eval apps/deepseek41_requant_eval_main.cpp)
-    target_link_libraries(strix-deepseek41-requant-eval PRIVATE strix_ds41_device_forward strix_dist)
+    target_link_libraries(strix-deepseek41-requant-eval PRIVATE strix_ds41_device_forward strix_dist strix_weight_archive)
     strix_target_warnings(strix-deepseek41-requant-eval)
     # several requests per forward step (BatchForward), its gate/measurement app and the DeepSeek HTTP server
     # the DS41 Channel (xport::Channel<prefill_xport::Traits>): prefill lease and decode exchanges (STRIX_DS41_DECODE_XPORT)
