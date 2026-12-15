@@ -39,6 +39,8 @@ public:
     // Compact BF16 image in name order. Input dimensions use the same contiguous-first convention as info().
     static GgufWeights from_index(const std::filesystem::path&, std::vector<gguf::TensorInfo>,
                                   std::span<const std::string_view> prefixes, const HostBudget& budget = {});
+    // Invalidates all host views. Call after the last upload and after detaching any retained views.
+    void release_payload();
     bool has(std::string_view name) const override;
     Tensor tensor(std::string_view name) override;  // std::out_of_range when absent, std::invalid_argument when unusable
 

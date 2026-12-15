@@ -1328,6 +1328,19 @@ void test_panel_cache_and_drive() {
         threw = true;
     }
     CHECK(threw && cache.size() == 6U);  // a failed build caches nothing
+    Tensor resident = w;
+    resident.panel_id = &resident;
+    const auto panel = cache.get(resident, bias1, make);
+    resident.data = nullptr;
+    CHECK(cache.get(resident, bias1, make) == panel);
+    CHECK(cache.release(resident, bias1));
+    threw = false;
+    try {
+        (void)cache.get(resident, bias1, make);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    CHECK(threw);
     cache.clear();
     CHECK(cache.size() == 0U);
 

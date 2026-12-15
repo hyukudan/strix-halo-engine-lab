@@ -123,6 +123,7 @@ void rotate(const EncoderConfig& c, float* v, const float* angle) {
 }  // namespace
 
 float Tensor::at(std::size_t i) const {
+    if (!data) throw std::logic_error("vision: tensor has no host payload");
     switch (type) {
     case Type::f32: return static_cast<const float*>(data)[i];
     case Type::bf16: return from_bf16(static_cast<const std::uint16_t*>(data)[i]);

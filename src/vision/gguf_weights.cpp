@@ -99,6 +99,14 @@ void GgufWeights::index() {
             throw std::invalid_argument("vision weights: duplicate tensor " + info_.tensors[i].name);
 }
 
+void GgufWeights::release_payload() {
+    auto empty = std::make_shared<const std::vector<std::byte>>();
+    by_name_.clear();
+    weights_.clear();
+    owner_.reset();
+    bytes_ = std::move(empty);
+}
+
 bool GgufWeights::has(std::string_view name) const { return by_name_.find(std::string(name)) != by_name_.end(); }
 
 Tensor GgufWeights::tensor(std::string_view name) {

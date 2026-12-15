@@ -58,7 +58,9 @@ struct Tensor {
     Type type = Type::f32;
     std::size_t rows = 0, cols = 0;
 
-    explicit operator bool() const { return data != nullptr; }
+    // Stable key owned by a resident adapter. After upload only the panel cache may resolve this view.
+    const void* panel_id = nullptr;
+    explicit operator bool() const { return data != nullptr || panel_id != nullptr; }
     std::size_t size() const { return rows * cols; }
     float at(std::size_t i) const;  // element i of the flattened matrix as FP32
 };
