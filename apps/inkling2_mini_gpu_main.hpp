@@ -1165,7 +1165,7 @@ int main(int argc, char** argv) {
             // branches).
             const char* dspark = drafter.enabled() && (load.speculation == serve::CliSpeculation::automatic || load.scl)
                                      ? drafter.path.c_str() : nullptr;
-            const char* dflash = block_drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
+            const char* dflash = block_drafter.enabled() && (load.speculation == serve::CliSpeculation::automatic || load.scl)
                                      ? block_drafter.path.c_str() : nullptr;
             const strix::weight::WeightLoadExtent extent{load.positions, 1U};
             // The SP4 attention + head column in this request's decode regime (same scope as serving).
