@@ -168,6 +168,10 @@ struct PrefillMoeWeights {
     // down product is the declared 36-group product bit for bit.
     std::uint32_t down_width = 0;
     float limit = 10.0F;
+    bool external_slots = false;  // external slot producer owns all three projections
+    [[nodiscard]] bool valid_source() const noexcept {
+        return external_slots ? !gate && !up && !down : gate && up && down;
+    }
 };
 // Per-call inputs over all T rows; chunk c covers rows [c * chunk_rows, min(T, (c + 1) * chunk_rows)).
 struct PrefillMoeInputs {
@@ -177,6 +181,7 @@ struct PrefillMoeInputs {
     const std::int8_t* codes = nullptr;     // [rows * hidden] A8 MoE input
     const float* deltas = nullptr;          // [rows * hidden / 32]
     const float* shared = nullptr;          // [rows * hidden] shared-expert output (combine only)
+    const float* source_rows = nullptr;     // normalized FP32 rows for external slot producers
 };
 class PrefillMoe {
 public:

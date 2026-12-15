@@ -907,8 +907,8 @@ void PrefillMoe::pad_activations(std::uint32_t rows, void* stream) {
 PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
                        std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace)
     : w_(weights), top_k_(top_k), experts_(experts), split_(split), chunk_rows_(chunk_rows), first_(first), end_(end ? end : experts) {
-    if (top_k == 0U || top_k > 16U || experts == 0U || chunk_rows == 0U || first_ >= end_ || end_ > experts || !w_.gate || !w_.up ||
-        !w_.down || w_.hidden == 0U || w_.inter == 0U || (w_.down_width != 0U && (w_.down_width < w_.inter || w_.down_width % 32U != 0U)))
+    if (top_k == 0U || top_k > 16U || experts == 0U || chunk_rows == 0U || first_ >= end_ || end_ > experts || !w_.valid_source() ||
+         w_.hidden == 0U || w_.inter == 0U || (w_.down_width != 0U && (w_.down_width < w_.inter || w_.down_width % 32U != 0U)))
         throw std::invalid_argument("ds41 prefill MoE configuration is inconsistent");
     if (w_.down_width == 0U) w_.down_width = w_.inter;
     const std::uint64_t owned = end_ - first_;
@@ -941,7 +941,7 @@ PrefillMoe::~PrefillMoe() {
     if (joint_) (void)hipFree(joint_);
 }
 void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
-    if (!weights.gate || !weights.up || !weights.down || weights.hidden != w_.hidden || weights.inter != w_.inter ||
+    if (!weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
         (weights.down_width != 0U ? weights.down_width : weights.inter) != w_.down_width ||
         weights.gate_up_format != w_.gate_up_format || weights.down_format != w_.down_format)
         throw std::invalid_argument("ds41 prefill MoE: set_weights needs the same geometry and formats");
@@ -963,6 +963,7 @@ unsigned PrefillMoe::selected_batch_rows(unsigned /*rows*/) const {
                    w_.hidden % (split_chunk_groups * 32U) == 0U && w_.down_width % 256U == 0U ? 32U : 16U;
 }
 void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, std::uint32_t rows, void* stream) {
+    if (w_.external_slots) throw std::logic_error("ds41 prefill: external slots require a slot producer");
     const std::uint32_t owned = end_ - first_;
     const auto* ids = in.ids + static_cast<std::uint64_t>(row0) * top_k_;
     if (select_hist_ && !fast_i4()) {

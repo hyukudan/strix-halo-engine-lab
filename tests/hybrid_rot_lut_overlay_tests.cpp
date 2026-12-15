@@ -1296,6 +1296,21 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
                   !ds::routed_plan_skips_gguf_bank(mplan, "blk.3.ffn_down_exps.weight") &&
                   !ds::routed_plan_skips_gguf_bank(mplan, "blk.0.ffn_gate_shexp.weight"),
               "ds41 plan-time skip: replaced layers skip incumbent GGUF _exps.weight; unreplaced and shared stay loaded");
+        std::vector<bool> mask(40U, true);
+        unsigned loaded = 0;
+        for (unsigned l = 0; l < mask.size(); ++l) {
+            for (const auto* kind : {"gate", "up", "down"}) {
+                const auto bank_name = "blk." + std::to_string(l) + ".ffn_" + kind + "_exps.weight";
+                if (!ds::skip_prefill_weight(mask, false, bank_name)) ++loaded;
+            }
+        }
+        check(loaded == 0U, "all 120 GGUF expert banks omitted for a fully covered prefill");
+        mask[3] = false;
+        check(!ds::skip_prefill_weight(mask, true, "blk.3.ffn_down_exps.weight") &&
+              !ds::skip_prefill_weight(mask, true, "blk.2.ffn_up_shexp.weight") &&
+              !ds::skip_prefill_weight({}, false, "blk.0.ffn_gate_exps.weight") &&
+              !ds::skip_prefill_weight(mask, false, "output.weight") &&
+              ds::skip_prefill_weight(mask, true, "output.weight"), "prefill falls back only for unbound sites");
         const std::uint64_t ws_ep = ds::routed_workspace_bytes(16U, 6U, hidden, width, experts);
         const std::uint64_t l0_ep = ds::routed_layer_bytes(mplan.layer_widths(0U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
         const std::uint64_t l1_ep = ds::routed_layer_bytes(mplan.layer_widths(1U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();

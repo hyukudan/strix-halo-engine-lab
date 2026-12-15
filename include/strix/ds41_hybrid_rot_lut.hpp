@@ -293,6 +293,13 @@ struct RoutedLayerBytes {
     return layer.has_value() && plan.replaces(*layer);
 }
 
+// The live mask comes from loaded banks. The capacity probe uses the same predicate with the admitted plan.
+[[nodiscard]] inline bool skip_prefill_weight(const std::vector<bool>& layers, bool shared_head, std::string_view name) noexcept {
+    if (name == "output.weight") return shared_head;
+    const auto layer = parse_gguf_routed_bank_layer(name);
+    return layer && *layer < layers.size() && layers[*layer];
+}
+
 [[nodiscard]] constexpr std::size_t routed_max_plan_groups(unsigned max_rows, unsigned top_k, unsigned bank_experts) noexcept {
     const std::size_t max_pairs = std::size_t{max_rows} * top_k;
     if (max_pairs == 0U || bank_experts == 0U) return 0U;

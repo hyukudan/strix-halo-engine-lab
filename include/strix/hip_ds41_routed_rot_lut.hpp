@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 // DeepSeek-V4.1 HIP routed MoE seam for rot-lut275 / rot-lut325 overlay banks (including intra-layer mixed
 // gate/up@275 + down@325 and gate/up@325 + down@275). Shared by BatchForward and DeviceForward.
 //
@@ -35,7 +36,7 @@ namespace hrl = ds41::hybrid_rot_lut;
 inline constexpr unsigned kWmmaRowThreshold = 16U;
 
 struct LayerBank {
-    std::uint8_t* storage = nullptr;
+    std::shared_ptr<std::uint8_t> storage;
     const std::uint8_t* gate = nullptr;
     const std::uint8_t* up = nullptr;
     const std::uint8_t* down = nullptr;
@@ -61,10 +62,6 @@ public:
     }
 
     void release() noexcept {
-        for (auto& b : banks_) {
-            if (b.storage != nullptr) (void)hipFree(b.storage);
-            b = {};
-        }
         banks_.clear();
         for (void* p : ws_blocks_)
             if (p != nullptr) (void)hipFree(p);
@@ -85,6 +82,19 @@ public:
         loaded_layers_ = 0U;
         identity_suffix_.clear();
     }
+
+    // Separate streams share immutable bank storage only. Each enqueue sequence owns its plan and A8 workspace.
+    [[nodiscard]] State share_banks() const {
+        State view;
+        if (!active()) return view;
+        view.copy_geometry(*this);
+        view.banks_ = banks_;
+        view.loaded_layers_ = loaded_layers_;
+        view.identity_suffix_ = identity_suffix_;
+        view.allocate_workspace();
+        return view;
+    }
+    [[nodiscard]] unsigned capacity() const noexcept { return max_rows_; }
 
     // Loads every replaced layer in [first_layer, layers) from `overlay` according to `plan` and allocates the
     // routed pair workspace. Leaves this object inactive (0 device bytes) if no active layer is replaced.
@@ -146,7 +156,7 @@ public:
                                "layer bank allocation");
             auto* bank = static_cast<std::uint8_t*>(raw_bank);
             LayerBank lb;
-            lb.storage = bank;
+            lb.storage.reset(bank, [](std::uint8_t* p) { (void)hipFree(p); });
             lb.gate = bank;
             lb.up = bank + rb.gate;
             lb.down = bank + rb.gate + rb.up;
@@ -341,6 +351,21 @@ private:
         }
     }
 
+    void copy_geometry(const State& o) noexcept {
+        first_layer_ = o.first_layer_;
+        layers_ = o.layers_;
+        hidden_ = o.hidden_;
+        expert_width_ = o.expert_width_;
+        total_experts_ = o.total_experts_;
+        expert_first_ = o.expert_first_;
+        expert_end_ = o.expert_end_;
+        inter_ = o.inter_;
+        bank_experts_ = o.bank_experts_;
+        max_rows_ = o.max_rows_;
+        top_k_ = o.top_k_;
+        expert_tp_ = o.expert_tp_;
+    }
+
     void move_from(State&& o) noexcept {
         banks_ = std::move(o.banks_);
         ws_blocks_ = std::move(o.ws_blocks_);
@@ -355,18 +380,7 @@ private:
         plan_begins_ = std::exchange(o.plan_begins_, nullptr);
         plan_rows_ = std::exchange(o.plan_rows_, nullptr);
         plan_slots_ = std::exchange(o.plan_slots_, nullptr);
-        first_layer_ = o.first_layer_;
-        layers_ = o.layers_;
-        hidden_ = o.hidden_;
-        expert_width_ = o.expert_width_;
-        total_experts_ = o.total_experts_;
-        expert_first_ = o.expert_first_;
-        expert_end_ = o.expert_end_;
-        inter_ = o.inter_;
-        bank_experts_ = o.bank_experts_;
-        max_rows_ = o.max_rows_;
-        top_k_ = o.top_k_;
-        expert_tp_ = o.expert_tp_;
+        copy_geometry(o);
         bank_bytes_ = std::exchange(o.bank_bytes_, 0U);
         ws_bytes_ = std::exchange(o.ws_bytes_, 0U);
         loaded_layers_ = std::exchange(o.loaded_layers_, 0U);
