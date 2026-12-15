@@ -118,7 +118,7 @@ __device__ __forceinline__ void store_half(const dev::Pairs& pairs, float* out, 
 // address-VGPR bloat and keeps every mode compact with zero register spills.
 // Keep CSR descriptors unchanged. Short tiles reuse the same lane tree, looping
 // over a second tile only for hot experts. Two waves suffice for L=2 at M=16.
-template <class Ops, class Epilogue, unsigned LaneMode, unsigned TileM = kTileM,
+template <class Ops, class Epilogue, bool Pipeline, unsigned LaneMode, unsigned TileM = kTileM,
           unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads)>
 __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     static_assert(LaneMode == 1U || LaneMode == 2U || LaneMode == 4U);
@@ -165,11 +165,13 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     const std::size_t expert_panel_base = (std::size_t{expert} * w.panels + panel) * w.ksteps * kTileBytes;
 
     const unsigned subs = LaneMode == 4U ? (lanes >> 2U) : 1U;
-    // At M16/L>=4 the two 64-thread halves stage adjacent K groups.
-    // Otherwise all threads cooperate on one group as in the M32 walk.
+    // A four-way walk gives each wave a private activation plane. Eight
+    // adjacent rows per transaction, four adjacent uint4 loads per row.
+    constexpr bool private_plane = Pipeline && LaneMode == 4U;
+    constexpr unsigned stage_stride = private_plane ? 8U : TileM;
     constexpr unsigned stage_groups = Threads / (4U * TileM);
-    const unsigned stage_row = stage_groups == 1U ? tid >> 2U : (tid >> 2U) % TileM;
     const unsigned first_group = stage_groups == 1U ? 0U : tid / (4U * TileM);
+    const unsigned first_row = ((private_plane ? lane : tid) >> 2U) % TileM;
     const unsigned stage_k16 = tid & 3U;
 
     // Single base offset inside any [32][16] float LDS plane: immediate ds offsets cover e = 0..7.
@@ -206,24 +208,46 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 
             float acc0[M][8]{};
             float acc1[M][8]{};
+            // Keep the next panel in registers across the current WMMA chain.
+            typename Format::Words next[M]{};
+            #pragma unroll
+            for (unsigned m = 0U; m < M; ++m)
+                if constexpr (Pipeline) next[m] = Format::load(w.tiles[m] + expert_panel_base, tile_lane);
             #pragma unroll 1
             for (unsigned step = 0U; step < w.ksteps; ++step) {
-                #pragma unroll 1
-                for (unsigned wi = first_group; wi < kGroupWaves; wi += stage_groups) {
-                    const unsigned g_i = step * lanes + l_base + wi;
-                    const std::size_t at = std::size_t{s_input[stage_row]} * w.groups + g_i;
-                    shared.stage.codes[wi][stage_k16][stage_row] =
-                        reinterpret_cast<const uint4*>(w.codes + at * rl::kGroup)[stage_k16];
-                    if (stage_k16 == 0U) shared.stage.steps[wi][stage_row] = w.steps[at];
+                typename Format::Words current[M];
+                #pragma unroll
+                for (unsigned m = 0U; m < M; ++m) {
+                    if constexpr (!Pipeline) {
+                        current[m] = Format::load(w.tiles[m] + expert_panel_base + std::size_t{step} * kTileBytes, tile_lane);
+                        continue;
+                    }
+                    current[m] = next[m];
+                    if (step + 1U < w.ksteps)
+                        next[m] = Format::load(w.tiles[m] + expert_panel_base + std::size_t{step + 1U} * kTileBytes,
+                                               tile_lane);
                 }
-                __syncthreads();
+                #pragma unroll
+                for (unsigned i = 0U; i < TileM; i += stage_stride) {
+                    const unsigned stage_row = first_row + i;
+                    #pragma unroll
+                    for (unsigned k = private_plane ? 0U : first_group; k < (private_plane ? 1U : kGroupWaves); k += stage_groups) {
+                        const unsigned wi = private_plane ? wave : k;
+                        const unsigned g_i = step * lanes + l_base + wi;
+                        const std::size_t at = std::size_t{s_input[stage_row]} * w.groups + g_i;
+                        shared.stage.codes[wi][stage_k16][stage_row] =
+                            reinterpret_cast<const uint4*>(w.codes + at * rl::kGroup)[stage_k16];
+                        if (stage_k16 == 0U) shared.stage.steps[wi][stage_row] = w.steps[at];
+                    }
+                }
+                if constexpr (private_plane) __builtin_amdgcn_wave_barrier();
+                else __syncthreads();
 
-                const std::size_t tile_off = expert_panel_base + std::size_t{step} * kTileBytes;
                 if constexpr (LaneMode == 4U) {
                     const float* st_ptr = &shared.stage.steps[my_slot][lane_h];
                     #pragma unroll
                     for (unsigned m = 0U; m < M; ++m) {
-                        const auto words = Format::load(w.tiles[m] + tile_off, tile_lane);
+                        const auto words = current[m];
                         const float sc = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
                         if constexpr (TileM == 16U) {
                             accumulate_one_m16<Format, Ops>(words, shared.stage.codes[my_slot], st_ptr,
@@ -240,15 +264,18 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         const float* st_ptr = &shared.stage.steps[my_slot][m_base + lane_h];
                         #pragma unroll
                         for (unsigned m = 0U; m < M; ++m) {
-                            const auto words = Format::load(w.tiles[m] + tile_off, tile_lane);
+                            const auto words = current[m];
                             const float sc = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
                             accumulate_one_m16<Format, Ops>(words, shared.stage.codes[my_slot], st_ptr,
                                                             m_base, lane_n, sc, acc0[m]);
                         }
                     }
                 }
-                __syncthreads();
+                if constexpr (private_plane) __builtin_amdgcn_wave_barrier();
+                else __syncthreads();
             }
+            // All waves must finish their private planes before reusing LDS.
+            if constexpr (private_plane) __syncthreads();
 
             if constexpr (LaneMode == 1U) {
                 if (wave < (TileM / 16U) && live_row)
@@ -279,14 +306,17 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                 }
                 __syncthreads();
             } else {
-                const auto reduce_half = [&](unsigned m, unsigned half_off, float (&acc_h)[8]) {
+                const auto publish = [&](unsigned half_off, float (&acc_h)[8]) {
                     const unsigned plane_off = half_off + red_base;
                     if (wave > 0U) {
                         float* wp = shared.reduce[wave - 1U] + plane_off;
                         #pragma unroll
                         for (unsigned e = 0U; e < 8U; ++e) wp[2U * e * kTileN] = acc_h[e];
                     }
-                    __syncthreads();
+                };
+                const auto reduce_half = [&](unsigned m, unsigned half_off, float (&acc_h)[8]) {
+                    const unsigned plane_off = half_off + red_base;
+
                     if (wave == 0U) {
                         const float* r0 = shared.reduce[0] + plane_off;
                         const float* r1 = shared.reduce[1] + plane_off;
@@ -308,12 +338,22 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                             }
                         }
                     }
-                    __syncthreads();
                 };
                 #pragma unroll
                 for (unsigned m = 0U; m < M; ++m) {
+                    publish(0U, acc0[m]);
+                    if constexpr (Pipeline && TileM == 32U) publish(16U * kTileN, acc1[m]);
+                    __syncthreads();
                     reduce_half(m, 0U, acc0[m]);
-                    if constexpr (TileM == 32U) reduce_half(m, 16U * kTileN, acc1[m]);
+                    if constexpr (TileM == 32U) {
+                        if constexpr (!Pipeline) {
+                            __syncthreads();
+                            publish(16U * kTileN, acc1[m]);
+                            __syncthreads();
+                        }
+                        reduce_half(m, 16U * kTileN, acc1[m]);
+                    }
+                    __syncthreads();
                 }
                 if (sub + 1U == subs && wave == 0U && live_row) {
                     store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 0U, lane_h, out_row, acc0[0], acc0[M - 1U]);
@@ -341,13 +381,18 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
                         panels, s.groups(), 1U};
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
     const bool short_tiles = short_wmma_tiles(a.pairs.pairs, s.experts);
-    if (short_tiles && s.lanes() >= 4U)
-        wmma_walk_a8<Ops, Epilogue, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
-    else if (short_tiles && s.lanes() == 2U)
-        wmma_walk_a8<Ops, Epilogue, 2U, 16U><<<grid, 64U, 0, stream>>>(w);
-    else if (s.lanes() >= 4U) wmma_walk_a8<Ops, Epilogue, 4U><<<grid, kThreads, 0, stream>>>(w);
-    else if (s.lanes() == 2U) wmma_walk_a8<Ops, Epilogue, 2U><<<grid, kThreads, 0, stream>>>(w);
-    else wmma_walk_a8<Ops, Epilogue, 1U><<<grid, kThreads, 0, stream>>>(w);
+    static const bool pipeline = envcfg::flag("STRIX_ROT_LUT_WMMA_PIPELINE", false, EnvFlagMatch::exact);
+    const auto dispatch = [&]<bool Pipeline>() {
+        if (short_tiles && s.lanes() >= 4U)
+            wmma_walk_a8<Ops, Epilogue, Pipeline, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
+        else if (short_tiles && s.lanes() == 2U)
+            wmma_walk_a8<Ops, Epilogue, Pipeline, 2U, 16U><<<grid, 64U, 0, stream>>>(w);
+        else if (s.lanes() >= 4U) wmma_walk_a8<Ops, Epilogue, Pipeline, 4U><<<grid, kThreads, 0, stream>>>(w);
+        else if (s.lanes() == 2U) wmma_walk_a8<Ops, Epilogue, Pipeline, 2U><<<grid, kThreads, 0, stream>>>(w);
+        else wmma_walk_a8<Ops, Epilogue, Pipeline, 1U><<<grid, kThreads, 0, stream>>>(w);
+    };
+    if (pipeline) dispatch.template operator()<true>();
+    else dispatch.template operator()<false>();
     return Runtime::last_error();
 }
 

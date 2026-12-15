@@ -9,6 +9,8 @@ deployment's environment (pack paths), listed below.
 Set both ranks identically before startup. Changes to these controls
 require a restart. Native bitwise identity and timing are pending.
 
+- `STRIX_ROT_LUT_WMMA_PIPELINE=1` prefetches the next weight panel and
+  gives four-way walks wave-private activation planes. Default off.
 - `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
   grouped walks with at least two lane buckets, including verification.
   Groups longer than 16 repeat weight decoding for the next tile.
