@@ -60,7 +60,7 @@ Add one table `[models.<id>]` (`schema = "strix-registry/v1"` is set once at the
 |---|---|
 | `name` | equals `name` in the description |
 | `description` | repo-relative path of the description |
-| `family` | engine family (`qwen`, `deepseek41`, `glm5`, `minimax`, `gemma4`) |
+| `family` | engine family (`qwen`, `deepseek41`, `glm5`, `minimax`, `gemma4`, `qwen35`, `hy4_flash`, `inkling2`, `ernie`) |
 | `cmake` | CMake option that builds the family (empty: always built) |
 | `profile_tag`, `allow_pending_env` | profile table tag and its allow-pending variable (empty when the engine has none) |
 | `defaults` | source files holding the engine's switch and defaults tables (array, not empty) |

@@ -30,7 +30,7 @@ Ofrece generación por CLI, HTTP compatible con OpenAI y rutas CUDA para algunos
 | --- | --- | --- |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | Nodo o par Strix | CLI, HTTP con MTP, réplicas HTTP y prefill en par |
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.es.md) | Nodo o par Strix, RTX | CLI y HTTP con archivos específicos de la ruta |
-| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Nodo o par Strix, RTX | CLI |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Nodo o par Strix, RTX | CLI y HTTP denso en cohorte |
 | [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.es.md) | Par Strix, RTX independiente | CLI y HTTP en par, CLI y proceso persistente en RTX |
 | [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.es.md) | Par Strix | CLI y HTTP en cohorte |
 | [GLM-5.3 Flash](docs/models/glm-5.3/README.es.md) | Par Strix | CLI y HTTP en cohorte |
@@ -47,15 +47,11 @@ para servir en TP2 solo con el modelo objetivo. Consulta el [arranque y las rest
 
 ## Inicio rápido
 
-### Requisitos
+### 1. Instalar o compilar
 
-Usa un nodo Strix Halo con Linux y ROCm/HIP, CMake 3.24 o posterior, un compilador C++20 y Ninja.
-Instala las cabeceras de desarrollo de OpenSSL para compilar. La conversión usa Python 3 y NumPy.
-Consulta la [guía de instalación](docs/install.es.md) para paquetes precompilados y acceso a la GPU.
-
-### Compilar
-
-Ajusta `ROCM_PREFIX` a tu instalación de ROCm. El ejemplo usa la disposición probada de ROCm core 10.1.
+Para paquetes precompilados en Linux (`.deb` / `.rpm` / `.tar.gz`) y Windows CUDA, además del acceso a la GPU
+(`/dev/kfd`, `/dev/dri`), sigue la [guía de instalación](docs/install.es.md). Para compilar desde código en un nodo
+Strix Halo con Linux (ROCm/HIP, CMake 3.24+, compilador C++20, Ninja y cabeceras de OpenSSL):
 
 ```bash
 git clone https://github.com/hyukudan/strix-halo-engine-lab.git
@@ -70,10 +66,24 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C build strix-tokenize strix-hip-decode-token strix strix-serve
 ```
 
-### Preparar Qwen4-35B-A3B
+Comprueba el entorno de dispositivo y el catálogo de modelos registrados antes de cargar pesos:
 
-Descarga la versión BF16 en la revisión usada por las pruebas de conversión. Ejecuta los comandos
-desde la raíz con NumPy y la CLI `hf`. Con `--plan-only` puedes comprobar los tamaños antes de escribir el GGUF.
+```bash
+./build/strix doctor
+./build/strix models list
+```
+
+### 2. Preparar pesos (ejemplo Qwen4-35B-A3B)
+
+Si ya tienes `qwen4-35b-a3b-q4_k.gguf` convertido y su sidecar `MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf`, salta
+directamente al [paso 3](#servidor-http). En caso contrario, despliega los pasos de conversión (requieren Python 3,
+NumPy y la CLI `hf` de Hugging Face):
+
+<details>
+<summary>Construir el GGUF y el sidecar MTP de Qwen4-35B-A3B desde el checkpoint BF16</summary>
+
+Descarga la versión BF16 en la revisión usada por las pruebas de conversión. Con `--plan-only` puedes comprobar los
+tamaños antes de escribir el GGUF.
 
 ```bash
 hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 --local-dir HF_DIR
@@ -95,24 +105,19 @@ printf '%s  %s\n' ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df8748
   MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf | sha256sum -c -
 ```
 
-### Primera generación
+</details>
 
-Guarda el prompt en `prompt.txt`. El modo `plain` del tokenizador devuelve IDs separados por comas
-a partir de texto plano y `--prompt-ids` lee IDs separados por espacios. La CLI puede ejecutar solo el modelo
-objetivo sin sidecar. Para usar el borrador instalado, quita `--no-mtp` y proporciona al menos 17 IDs.
+<a id="servidor-http"></a>
 
-```bash
-./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
-./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf --prompt-ids prompt.ids --generate 64 --no-mtp
-```
+### 3. Servir por HTTP y abrir el Dashboard Web
 
-### Servidor HTTP
+Arranca el servidor HTTP compatible con OpenAI y Ollama con el shell unificado `strix-serve` (o `strix serve`).
+Cada servidor HTTP de modelo y `strix-router` sirve un **Dashboard Web** autocontenido sin dependencias externas en
+`http://127.0.0.1:8080/` (y `/dashboard`) con tok/s en vivo, TTFT, memoria UMA/VRAM, ocupación de slots, aceptación
+del borrador, transporte multi-nodo y un chat de prueba interactivo.
 
-El servidor Qwen4 en un nodo requiere la ruta MTP por bloques y el sidecar indicado. Guarda un pasaje
-de calibración en texto plano como `calibration.txt`. Debe producir al menos 17 IDs al tokenizarlo
-(16 filas de calibración y una adicional). El servidor carga el modelo y ejecuta la calibración una vez
-antes de atender peticiones. La validación de arranque requiere un valor positivo en `--generate`.
-Los clientes HTTP envían su propio texto y eligen el límite de su petición por separado.
+Para Qwen4 en un nodo con MTP por bloques, proporciona un `calibration.txt` en texto plano con al menos 17 tokens al
+arrancar:
 
 **Terminal 1 · Servidor**
 
@@ -123,9 +128,11 @@ Los clientes HTTP envían su propio texto y eligen el límite de su petición po
   -- --prompt-ids calibration.ids --generate 64
 ```
 
-**Terminal 2 · Cliente**, cuando el servidor esté escuchando.
+**Terminal 2 · Cliente / Dashboard**, cuando el servidor esté escuchando:
 
 ```bash
+# Abre http://127.0.0.1:8080/ en el navegador para el Dashboard Web en vivo, o consulta la API:
+curl --fail-with-body http://127.0.0.1:8080/api/status?detail=1
 curl --fail-with-body http://127.0.0.1:8080/v1/capabilities
 curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -134,6 +141,17 @@ curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
 
 El servidor tokeniza cada petición y aplica la plantilla de chat. Consulta la
 [API HTTP y los campos de petición](docs/engine/serving/serving.md#chat-requests).
+
+### Generación puntual por CLI
+
+Guarda el prompt en `prompt.txt`. El comando sin borrador funciona sin sidecar; quita `--no-mtp` (con al menos 17 IDs)
+para usar el borrador instalado.
+
+```bash
+./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
+./build/strix run qwen4-35b-a3b --backend hip --asset qwen4-35b-a3b-q4_k.gguf \
+  -- --prompt-ids prompt.ids --generate 64 --no-mtp
+```
 
 ## Perfiles de ejecución
 
@@ -149,7 +167,7 @@ delega en el motor. Indica un perfil explícito para comparar ejecuciones con la
 
 | Modelo | Ajuste TOML | Perfil omitido en el punto de entrada |
 | --- | --- | --- |
-| Qwen4-35B-A3B | EXACT | La CLI HIP nativa y `strix run` / `strix-serve` en HIP resuelven FAST. |
+| Qwen4-35B-A3B | EXACT | `strix run` y `strix-serve` en HIP seleccionan EXACT. La CLI HIP nativa selecciona EXACT para el objetivo reconocido y recurre a FAST si no se identifica el archivo. |
 | Qwen3.8-Flash-Next | FAST | La CLI HIP nativa y `strix run` / `strix-serve` en HIP resuelven FAST. |
 | Inkling 2 Mini, ERNIE 5.5 Flash Preview | FAST | FAST en las rutas admitidas del lanzador. ERNIE HIP delega en el resolver nativo. |
 | DeepSeek V4.1 Flash, MiniMax M3.1 Flash, GLM-5.3 Flash, Qwen3.8-27B, Hy4-flash | FAST | FAST cuando se resuelve mediante el ajuste del lanzador. |
@@ -167,30 +185,46 @@ Consulta la [referencia de CLI](docs/getting-started/strix-cli.md), los [control
 
 ## Resultados
 
-Selección de la campaña del 2026-12-11 en Strix Halo con potencia de fábrica y pares conectados por USB4.
-El rendimiento depende de la carga. C1 es un cliente y C8 son ocho clientes concurrentes.
+Selección de resultados medidos en Strix Halo (HIP, potencia de fábrica, pares por USB4) de la campaña del 2026-12-11
+y en NVIDIA RTX PRO 6000 (CUDA, límite de 522 W) de la campaña del 2026-11-30. El rendimiento depende de la carga.
+C1 es un cliente y C8 son ocho clientes concurrentes.
 
-### Una petición
+### Strix Halo (HIP) — Una petición
 
-| Modelo | Hardware | Perfil / carga | Decode (tok/s) | Prefill (tok/s) |
+| Modelo | Hardware | Perfil / carga | Decode (tok/s) | Prefill 32K (tok/s) |
 | --- | --- | --- | ---: | ---: |
-| Qwen4-35B-A3B | 1 nodo | FAST nativo MTP, Q4_K, código / JSON / prosa | 154.2 / 160.9 / 72.6 | — |
-| Qwen4-35B-A3B | Par USB4 | TURBO, prefill de 32K | — | 5,150 |
-| DeepSeek V4.1 Flash | Par USB4 | FAST, expertos A8, 32.5K | — | 1,881–1,887 |
-| DeepSeek V4.1 Flash | Par USB4 | W4A4 opcional, 32.5K en régimen estable, validación pendiente | — | 2,038.7–2,053.5 |
-| MiniMax M3.1 Flash | Par USB4 | FAST HTTP, prosa, borrador desactivado | 19.73 | — |
-| GLM-5.3 Flash | Par USB4 | FAST EXL3, 32.5K | — | 935.9 |
-| Hy4-flash | Par USB4 | FAST HTTP TP2, MTP, referencia BASE | 31.26 | — |
-| Nemotron 3.5 Bolt E4B | 1 nodo | FAST, 32.5K | — | 4,345.1 |
+| Qwen4-35B-A3B | 1 nodo | FAST nativo MTP, Q4_K (código / JSON / prosa); prefill FAST / TURBO | 154.2 / 160.9 / 72.6 | 2,539 / 3,324 |
+| Qwen4-35B-A3B | Par USB4 | TURBO, prefill cooperativo (32K) | — | 5,150 |
+| DeepSeek V4.1 Flash | Par USB4 | FAST (C1 edición / prosa; expertos A8 32.5K; W4A4 opcional estable 2,038.7–2,053.5) | 77.7 / 36.9 | 1,881–1,887 |
+| GLM-5.3 Flash | Par USB4 | FAST EXL3 (C1 prosa; prefill 32.5K; `fast_i4` 952.5) | 36.2 | 935.9 |
+| MiniMax M3.1 Flash | Par USB4 | FAST HTTP (C1 edición / prosa; sin borrador 19.73; prefill 32.5K) | 26.2 / 20.1 | 680.5 |
+| Hy4-flash | Par USB4 / 1 nodo | FAST HTTP TP2 MTP (31.26) / 1 nodo (23.2, prefill 32.5K), ref BASE | 31.26 / 23.2 | 688.7 |
+| ERNIE 5.5 Flash Preview | Par USB4 | Reparto por capas, DSpark `--draft auto` (código / prosa) | 22.40 / 21.05 | 120.1 *(exacto)* |
+| Nemotron 3.5 Bolt E4B | 1 nodo | FAST (2K MTP / 8K; prefill 32.5K) | 205.6 / 73.9 | 4,345.1 |
+| Inkling 2 Mini | 1 nodo | FAST (decode C1; prefill 35K) | 51.7 | 1,889.2 |
 
-### Servicio HTTP concurrente
+### Strix Halo (HIP) — Servicio HTTP concurrente (C8)
 
 | Modelo | Hardware | Perfil / carga | Clientes | Agregado (tok/s) |
 | --- | --- | --- | ---: | ---: |
 | Qwen4-35B-A3B | 1 nodo | Q4_K_A8, código / JSON / prosa | 8 | 237.2 / 238.5 / 189.1 |
-| MiniMax M3.1 Flash | Par USB4 | FAST, prosa, borrador desactivado | 8 | 48.48 |
+| DeepSeek V4.1 Flash | Par USB4 | FAST, edición / prosa | 8 | 139.8 / 146.1 |
+| MiniMax M3.1 Flash | Par USB4 | FAST, prosa (por defecto / sin borrador) | 8 | 98.8 / 48.48 |
 | GLM-5.3 Flash | Par USB4 | FAST, prosa de extremo a extremo | 8 | 72.9 |
 | Hy4-flash | 1 nodo | FAST, extremo a extremo, referencia BASE | 8 | 46.6 |
+| Nemotron 3.5 Bolt E4B | 1 nodo | FAST, `--streams 8` | 8 | 250.1 |
+| Inkling 2 Mini | 1 nodo | FAST / TURBO | 8 | 240.1 / 316.5 |
+
+### NVIDIA RTX PRO 6000 (CUDA, 522 W)
+
+Medido en la [campaña del 2026-11-30](docs/results.es.md#rtx-pro-6000-cuda) (`697e0a9296` / `4598ff4edc`), FAST con
+borrador por defecto, decode greedy C1 (256 tokens, sin incluir TTFT).
+
+| Modelo | Ruta | Borrador | Contenido / prompt | Decode (tok/s) |
+| --- | --- | --- | --- | ---: |
+| Qwen3.8-Flash-Next | HTTP C1 (GSQ-RCO-IQ3_S) | MTP | Código / Prosa / Chat (~2K–25K) | 127.9–134.1 / 142.9–155.1 / 121.4–138.9 |
+| Qwen3.8-27B | CLI C1 | MTP | Código / Prosa / Razonamiento (129 tok) | 269.3–276.0 / 159.4–160.9 / 238.1–241.5 |
+| Inkling 2 Mini | HTTP C1 | Auto | Código / Prosa / Chat (~2K–28K) | 61.0–88.7 / 60.1–96.4 / 58.9–90.7 |
 
 [Campañas completas y tablas históricas](docs/results.es.md) · [Metodología](docs/methodology.es.md) ·
 [Registro de récords](docs/records/best_on_record.md)
@@ -227,6 +261,9 @@ Consulta la [campaña del 2026-11-25](docs/results.es.md#evaluación-de-perfiles
 
 ## Funciones avanzadas
 
+- **Dashboard Web embebido y telemetría.** Todos los servidores HTTP y `strix-router` sirven un panel autocontenido
+  en `GET /` y `GET /dashboard`, respaldado por `GET /api/status` (alias `GET /status`) y `GET /router/status`, con
+  histogramas ligeros de TTFT/decode siempre activos y bloques canónicos opcionales de memoria, especulación y transporte.
 - **Dos nodos por USB4.** Usa réplicas para atender más peticiones o una partición admitida para
   repartir el modelo y cooperar en el prefill. [Modos de dos nodos](docs/engine/serve/two-node.md) · [Configurar USB4](docs/pair-setup.es.md)
 - **Decodificación especulativa.** El modelo objetivo verifica las propuestas de MTP, DSpark, DFlash2

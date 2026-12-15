@@ -9,14 +9,14 @@ table and scaled per 32 weights in quarter-octave steps. Packs are bound to the 
 | Item | State |
 | --- | --- |
 | Format contract, host reference, calibrated coder | Implemented, host tests pass |
-| Pack tool `strix-rot-lut-pack-build` | Implemented |
+| Pack tool `strix-rot-lut-pack-build` | Implemented (`--auto 4+6` and custom plans) |
 | HIP launcher and kernels (`rows_valu`, `tile_iu8`, `tile_f16`) | Implemented, bitwise parity with the host reference on `gfx1151` |
 | Device bench `strix-hip-rot-lut-pack-bench` | Implemented, no model |
-| Engine binding (loader, profile row, default) | **Not bound.** No engine, profile or default loads a rot-lut pack yet |
-| Model quality (gate v2) and end-to-end tok/s | **Pending.** Neither is measured. No tier claim is made |
+| Engine binding (loader, opt-in switches) | **Opt-in bindings implemented (default OFF).** Qwen HIP binds `--rot-lut-pack` / `STRIX_ROT_LUT_PACK` ([rot-lut pack binding](../engine/rot-lut-pack-binding.md)); Inkling 2 Mini, Hy4 and ERNIE bind `STRIX_ROT_LUT_PACK` ([family multipliers](../engine/family-multipliers.md)); DeepSeek V4.1, GLM-5.3 and MiniMax M3.1 bind `STRIX_HYBRID_ROT_LUT_PACK` ([hybrid rot-lut overlay](../engine/hybrid-rot-lut-overlay.md)) |
+| Model quality (gate v2) and end-to-end tok/s | Opt-in TURBO measurements exist for Qwen4-35B-A3B `rot_lut4+6` ([results](../results.md)); full gate v2 verdicts and promotion to tier defaults remain pending per route |
 
-The pack format, tools and kernels can be used today to build, inspect and time packs. A model does not run on them
-until its route binds the loader and the pack passes the quality gate named in the pack summary.
+The pack format, tools, kernels and opt-in family bindings can be used today to build, inspect, time and test packs.
+No profile enables a rot-lut pack by default until its route passes the required quality gate.
 
 - [What it is and why it exists](#what-it-is-and-why-it-exists)
 - [How a weight is stored](#how-a-weight-is-stored)
@@ -224,7 +224,8 @@ rot-lut4+6.
 - Memory arithmetic, not a measurement: each 100B routed-expert weights take about 14 GB less at 3.0 bits than at
   rot-lut4's 4.14 bits (`1e11 × 1.14 / 8` bytes), or about 55 GB for 385B expert weights. The trellis format's own
   per-row and per-column scales add a little to its side.
-- No route binds this combination yet.
+- Opt-in hybrid overlay bindings exist for DeepSeek V4.1, GLM-5.3 and MiniMax M3.1 (`STRIX_HYBRID_ROT_LUT_PACK`,
+  [hybrid rot-lut overlay](../engine/hybrid-rot-lut-overlay.md)); default remains OFF pending full quality gates.
 
 **Drafters (DFlash2, MTP):** use `rot-lut4-g32`. With exact target verification, the target checks every drafted
 token, so the output tokens are the target's own whatever the drafter's precision. The drafter's precision can
