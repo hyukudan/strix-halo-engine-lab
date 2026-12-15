@@ -242,6 +242,12 @@ if __name__ == "__main__":
         run(sys.argv[1], description, a, b, "execution_identity differs", pair=True)
         b.execution = a.execution
         run(sys.argv[1], description, a, b, pair=True)
+        with worker("third") as c, worker("fourth") as d:
+            c.execution = d.execution = a.execution
+            status = router_status(sys.argv[1], a, b, "--pair", "--description", str(description),
+                                   "--replica", f"127.0.0.1:{c.server_port}",
+                                   "--replica", f"127.0.0.1:{d.server_port}")
+            assert len(status["replicas"]) == 4, status
         policy_switches(sys.argv[1], a, b)
         adaptive_admission(sys.argv[1], a, b, description)
     print("replica router admission passed for worker identity, replacement, presets and cluster calibration")
