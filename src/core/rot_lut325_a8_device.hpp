@@ -220,6 +220,8 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
         first = w.pairs.begins[group];
         count = w.pairs.begins[group + 1] - first;
     }
+    if constexpr (requires { Ops::kSparseOnly; })
+        if (count >= Ops::kWidePairs && w.pairs.experts[group] < w.experts) return;
     // Stripe hot experts over independent blocks. Each pair still owns the
     // complete K reduction, including the tail of a partially filled tile.
     unsigned start = 0, step_pairs = Chunk;
@@ -368,6 +370,12 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
                    panels, s.groups(), burst};
     const typename Runtime::Grid grid(1 + (panels - 1) / (kWaves * burst), a.pairs.groups);
     if constexpr (requires { Ops::kWidePairs; }) {
+        if (a.chunk == kWmmaChunk && a.pairs.count) {
+            if constexpr (requires { Ops::template launch_imma<Epilogue>(w, grid, stream); }) {
+                if (a.allow_imma && Ops::template supports_imma<Epilogue>(w))
+                    return Ops::template launch_imma<Epilogue>(w, grid, stream);
+            }
+        }
         if (a.chunk == kWmmaChunk && a.pairs.count && a.pairs.pairs / a.pairs.groups >= Ops::kWidePairs) {
             const std::size_t bytes = std::size_t{ksteps} * Ops::Format::kTileBytes * Epilogue::kMatrices;
             // Bound shared memory per block. Larger K panels keep the scalar walk.
