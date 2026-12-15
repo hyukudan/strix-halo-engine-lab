@@ -710,6 +710,12 @@ void policy(std::uint64_t expected) {
     opts.group_members = 0U;
     opts.expert_tp = true;
     require(!DevicePrefill::whole_prompt_row_savings(opts), "expert TP took credit");
+    opts.first_layer = 0U;
+    opts.layers = 40U;
+    opts.hybrid_layers.assign(opts.layers, true);
+    require(DevicePrefill::whole_prompt_row_savings(opts) > 0U, "full external TP lost compact row storage");
+    opts.hybrid_layers.back() = false;
+    require(!DevicePrefill::whole_prompt_row_savings(opts), "partial external TP took credit");
     opts.expert_tp = false;
     opts.world = 1U;
     require(!DevicePrefill::whole_prompt_row_savings(opts), "single rank took credit");
