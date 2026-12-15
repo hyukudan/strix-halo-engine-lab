@@ -130,9 +130,11 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the server). Option stage, before anything reads the
     // switches: fast-wide / turbo-wide bind here (and their tier when none was requested); unknown names refuse here.
+    // Gate mode (--gate-manifest) scores target arithmetic without a drafter, so tier-default speculative presets stay off.
+    const bool preset_spec_off =
+        (generation.speculation_requested && generation.speculation == serve::CliSpeculation::off) || gate;
     const auto preset_options = bind_mini_serve_preset_options(native ? backend : std::string_view{},
-        options.weights.tier.profile, options.dflash_off,
-        generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
+        options.weights.tier.profile, options.dflash_off, preset_spec_off,
         &std::cerr, options.weights.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
         mini_explicit_weight_arm(options.weights));
     options.weights.preset_gate = preset_options.preset_gate;
@@ -141,8 +143,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
         if (preset_options.kind == MiniServePreset::none &&
             profile::serve_preset::requested(options.weights.tier.env).empty())
             options.weights.preset_gate |= bind_mini_serve_preset_options(backend, options.weights.tier.profile,
-                options.dflash_off,
-                generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
+                options.dflash_off, preset_spec_off,
                 &std::cerr, options.weights.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
                 mini_explicit_weight_arm(options.weights)).preset_gate;
     }
