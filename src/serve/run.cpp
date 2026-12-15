@@ -115,6 +115,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --vision FILE (image input: the model's projector file, passed to the engine as --vision FILE)\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
+                    "  --serve-config FILE --print-serve-config (flat TOML keys for shell options)\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
                     "Use -- before family arguments that overlap shell options.\n"
                     "Registry metadata does not imply a built execution adapter.\n";

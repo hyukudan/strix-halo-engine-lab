@@ -455,6 +455,30 @@ entrypoint = "strix-cuda-qwen35-decode --model MODEL.gguf --prompt-ids IDS --n-g
 note = "Opt-in CUDA core build. A full-model qualification receipt is pending."
 
 [[support]]
+family = "qwen35"
+format = "gguf-iu4"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "serve"
+state = "connected"
+sources = ["apps/hip_qwen35_serve_main.cpp"]
+entrypoint = "strix-hip-qwen35-serve --model MODEL.gguf --bind 127.0.0.1 --port 8080"
+note = "Dedicated HIP dense cohort server. Opt-in family build (STRIX_FAMILY_QWEN35_HIP=ON)."
+
+[[support]]
+family = "qwen35"
+format = "gguf-q8-0"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "serve"
+state = "connected"
+sources = ["apps/cuda_qwen35_serve_main.cpp"]
+entrypoint = "strix-cuda-qwen35-serve --model MODEL.gguf --bind 127.0.0.1 --port 8080"
+note = "Dedicated CUDA dense cohort server. Opt-in CUDA core build."
+
+[[support]]
 family = "hy4_flash"
 format = "gguf-q4-k-m"
 backend = "hip"
@@ -526,6 +550,30 @@ state = "connected"
 sources = ["apps/inkling2_mini_hip.hip"]
 entrypoint = "strix-inkling2-mini-hip MODEL.safetensors --prompt TEXT --generate N"
 note = "Identity receipts on the integrated build are pending."
+
+[[support]]
+family = "inkling2"
+format = "safetensors-nvfp4"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "serve"
+state = "connected"
+sources = ["src/inkling2/inkling2_mini_serve.cpp", "src/serve/run.cpp"]
+entrypoint = "strix-serve --model inkling2-mini --backend hip --asset MODEL_DIR --bind 127.0.0.1 --port 8080"
+note = "Common-shell HIP adapter for Inkling 2 Mini. Build with STRIX_INKLING2_SERVE_BACKEND=hip."
+
+[[support]]
+family = "inkling2"
+format = "safetensors-nvfp4"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "serve"
+state = "connected"
+sources = ["src/inkling2/inkling2_mini_serve.cpp", "src/serve/run.cpp"]
+entrypoint = "strix-serve --model inkling2-mini --backend cuda --asset MODEL_DIR --bind 127.0.0.1 --port 8080"
+note = "Common-shell CUDA adapter for Inkling 2 Mini. Build with STRIX_INKLING2_SERVE_BACKEND=cuda."
 
 [[support]]
 family = "ernie"

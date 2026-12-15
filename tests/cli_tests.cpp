@@ -1235,6 +1235,37 @@ void pair_mode_every_family(const fs::path& data) {
     refuses([&] { (void)run_cli({verb, entry->name, "--backend", "cuda", "--pair-mode", "replica", "--dry-run", "--", "asset.bin"}); }, "");
 }
 
+void serve_routes_for_inkling_ernie_qwen35(const fs::path& data) {
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const ExecutableExists exists = [](const auto&) { return true; };
+    Probes hip;
+    hip.host = Platform::linux_host;
+    hip.nodes_open = true;
+    Probes cuda;
+    cuda.host = Platform::windows_host;
+    cuda.cuda_loaded = true;
+
+    const auto ink_hip = resolve(parse({"serve", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                        "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(ink_hip.executable.stem() == "strix-serve" && ink_hip.launch_kind == strix::model::LaunchKind::service_shell,
+            "inkling2-mini HIP serve uses strix-serve shell");
+    const auto ink_cuda = resolve(parse({"serve", "inkling2-mini", "--backend", "cuda", "--asset", "MODEL_DIR",
+                                         "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, cuda, "bin", exists);
+    require(ink_cuda.executable.stem() == "strix-serve" && ink_cuda.launch_kind == strix::model::LaunchKind::service_shell,
+            "inkling2-mini CUDA serve uses strix-serve shell");
+    const auto ernie_hip = resolve(parse({"serve", "ernie-5.5-flash-preview", "--backend", "hip", "--asset", "RANK_DIR",
+                                          "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(ernie_hip.executable.stem() == "strix-serve" && ernie_hip.launch_kind == strix::model::LaunchKind::service_shell,
+            "ernie HIP serve uses strix-serve shell");
+    const auto q35_hip = resolve(parse({"serve", "qwen3.8-27b", "--backend", "hip", "--asset", "MODEL.gguf",
+                                        "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(q35_hip.executable.stem() == "strix-hip-qwen35-serve", "qwen35 HIP serve uses dedicated dense server");
+    const auto q35_cuda = resolve(parse({"serve", "qwen3.8-27b", "--backend", "cuda", "--asset", "MODEL.gguf",
+                                         "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, cuda, "bin", exists);
+    require(q35_cuda.executable.stem() == "strix-cuda-qwen35-serve", "qwen35 CUDA serve uses dedicated dense server");
+}
+
 void registry_root_fallback() {
     const auto base = fs::temp_directory_path() / "strix-cli-registry-root";
     fs::remove_all(base);
@@ -1264,6 +1295,7 @@ int main() {
         qwen4_hip_route_parity(STRIX_CLI_BUILD_DATA);
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         pair_router_options(STRIX_CLI_BUILD_DATA);
+        serve_routes_for_inkling_ernie_qwen35(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;
