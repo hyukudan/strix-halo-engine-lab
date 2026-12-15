@@ -7,6 +7,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/serve/slot_capacity.hpp"
 #include "strix/session/embed_rows.hpp"
+#include "strix/vision/image_prompt.hpp"
 
 #include <cstdint>
 #include <iostream>
@@ -83,6 +84,24 @@ void span_to_splice() {
     CHECK(run.splice.segments.size() == 1 && run.splice.segments[0].run_row == 2 && run.splice.segments[0].rows == n);
     CHECK(run.splice.segments[0].extras && run.splice.width == 5120);
     run.splice.validate(run.tokens.size(), 5120);
+
+    const auto key = vision::image_cache_key(prompt.tokens, table);
+    CHECK(key.size() == prompt.tokens.size() && key.front() == 1 && key.back() == 51);
+    // Peer handles differ, and a later turn adds a second image.
+    ss::EmbedInterner peer;
+    auto changed = span;
+    changed.digest[0] ^= 1U;
+    changed.data.back() ^= 1U;
+    const auto other = peer.intern(changed);
+    const auto same = peer.intern(span);
+    const auto remote = std::make_shared<const ss::EmbedTable>(std::vector<ss::EmbedLease>{other, same});
+    auto turn = ss::expand_embed_rows(rendered, 129264, std::vector<std::vector<std::uint32_t>>{same.ids()}).tokens;
+    CHECK(turn != prompt.tokens && vision::image_cache_key(turn, remote) == key);
+    const auto more = other.ids();
+    turn.insert(turn.end(), more.begin(), more.end());
+    const auto next = vision::image_cache_key(turn, remote);
+    CHECK(std::equal(key.begin(), key.end(), next.begin()));
+    CHECK(vision::image_cache_key(ss::expand_embed_rows(rendered, 129264, std::vector<std::vector<std::uint32_t>>{more}).tokens, remote) != key);
 
     vision::ProjectedRows shorter = rows;
     shorter.rows = n - 1;
