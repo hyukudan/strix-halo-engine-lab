@@ -244,10 +244,22 @@ void cholesky_tests() {
         }
         auto ref = h;
         column_loop(ref, k);
+        std::vector<double> t1;
         for (const unsigned threads : {1U, 3U, 8U}) {
             auto got = h;
             gq::cholesky_lower(got, k, threads);
-            check(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(double)) == 0, "cholesky_lower == column loop bitwise");
+            if (threads == 1U) {
+                t1 = got;
+            } else {
+                check(std::memcmp(got.data(), t1.data(), t1.size() * sizeof(double)) == 0,
+                      "cholesky_lower bitwise identical across thread counts");
+            }
+            double max_diff = 0.0, max_ref = 0.0;
+            for (std::size_t idx = 0; idx < ref.size(); ++idx) {
+                max_diff = std::max(max_diff, std::fabs(got[idx] - ref[idx]));
+                max_ref = std::max(max_ref, std::fabs(ref[idx]));
+            }
+            check(max_diff <= 1e-12 * std::max(1.0, max_ref), "cholesky_lower == column loop within FMA rounding");
         }
     }
     std::vector<double> indefinite{1.0, 0.0, 2.0, 1.0};  // [[1, 2], [2, 1]] (lower read)
