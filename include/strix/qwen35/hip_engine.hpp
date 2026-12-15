@@ -352,6 +352,8 @@ public:
     void enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits = false);
     // Reuse TP weights across requests, including a looped leader's unsplit drafter.
     // Start at an empty replica, then slice every visit of the newly committed prompt.
+    void set_tp_score_demand(bool read);
+    void recover_tp_scores(Rows& window, std::uint32_t count);
     void begin_tp_prompt();
     void begin_tp_decode();
     [[nodiscard]] bool tp_on() const;

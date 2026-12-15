@@ -1027,7 +1027,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.ctx = tp_make_join(ctx_s, QW);
     tp.hid = tp_make_join(hid_s, H);
     tp.mlp = tp_make_join(mlp_s, I);
-    if (tp.full_logits) {  // split head only (full_logits requires it): one segment per rank
+    if (tp.head_split) {  // keep the join map available across changes of score demand
         std::vector<std::vector<ptp::Segment>> head_s;
         for (const auto& c : hc.cols) head_s.push_back({c});
         tp.head = tp_make_join(head_s, V);
@@ -1496,6 +1496,19 @@ pair::tp::LoopTraffic HipEngine::loop_tp_traffic(bool full_logits) const {
 }
 void HipEngine::enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits) {
     p_->enable_tp(rank, rates, gather, full_logits);
+}
+void HipEngine::set_tp_score_demand(bool read) {
+    p_->tp.full_logits = read && p_->tp.head_split;
+}
+void HipEngine::recover_tp_scores(Rows& window, std::uint32_t count) {
+    auto& p = *p_;
+    if (!p.tp.on || !p.tp.head_split || !count || count > kMaxRows)
+        throw std::logic_error("no split head window to recover");
+    // A score hint may be conservative in either direction. Replay all columns locally
+    // from the still-live trunk rows, without a collective the follower cannot expect.
+    const auto* input = p.head_input(window, 0U, count);
+    p.tp_cols(p.head, input, 0U, p.V, p.logits, p.V, count);
+    window.logits = p.logits;
 }
 void HipEngine::begin_tp_prompt() {
     if (!p_->tp.slots || (p_->mtp.ok && !p_->lp.on) || p_->opt.decode_kv != DecodeKv::exact)

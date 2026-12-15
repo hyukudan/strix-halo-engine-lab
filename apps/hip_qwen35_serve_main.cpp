@@ -348,6 +348,12 @@ struct DenseSerialPhases {
         else engine.reset();
     }
     void begin_decode(q::HipEngine& engine) const { if (gather) engine.begin_tp_decode(); }
+    void score_demand(q::HipEngine& engine, bool read) const {
+        if (gather) engine.set_tp_score_demand(read);
+    }
+    void recover_scores(q::HipEngine& engine, q::HipEngine::Rows& window, unsigned count) const {
+        if (gather) engine.recover_tp_scores(window, count);
+    }
     void finish_decode() const { if (gather) gather->finish(); }
 };
 
@@ -386,11 +392,11 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
     const sv::ReplicaOptions replica;
     if (gather) {
         auto& link = gather->host_transport();
-        auto hello = engine->pair_hello(loop.looped() ? 0x51334C53U : 0x51335453U, rank);
+        auto hello = engine->pair_hello(loop.looped() ? 0x51334C54U : 0x51335454U, rank);
         if (loop.looped()) {
             hello.model_sha256 = q::hip_loop_assets(options.model, loaded, spec).bytes;
             q::bind_hip_loop_pair(hello, loop, arithmetic,
-                                  {options.tp_rates, prompt_rows, options.engine.wide_exact, use_channel, true, drafts});
+                                  {options.tp_rates, prompt_rows, options.engine.wide_exact, use_channel, false, drafts});
         } else {
             hello.model_sha256 = strix::sha256_file_content(options.model).bytes;
             hello.contract[0] = engine->config().layers;
@@ -405,7 +411,7 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
         }
         sv::agree_serial_tp(backend, link, hello);
         sv::require_faster_serial_tp(*gather, link, [&] { return q::hip_dense_measure_pass(*engine, 0U); },
-            [&] { engine->enable_tp(rank, options.tp_rates, gather->callback(), true); }, std::cerr);
+            [&] { engine->enable_tp(rank, options.tp_rates, gather->callback(), false); }, std::cerr);
         std::cerr << engine->tp_receipt() << std::endl;
         if (rank != 0U) {
             (void)sv::follow_cohort(backend, link, replica);
