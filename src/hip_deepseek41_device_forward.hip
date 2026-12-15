@@ -3253,6 +3253,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     m.options.buffer_tap(std::string(to_string(s.op)) + (s.layer >= 0 ? "@" + std::to_string(s.layer) : "") +
                                              (s.site.empty() ? "" : "/" + s.site) + ":" + std::string(to_string(b)),
                                          v);
+                if (m.options.route_tap && s.op == Op::router && b == Buffer::route_w)
+                    m.options.route_tap(s.layer, m.route_ids, v);
             }
             if (s.op == Op::hc_post && s.site == "ffn" && b == Buffer::stream) stream_hashes_.push_back(h);
             hashes_.emplace_back(std::string(to_string(s.op)) + (s.layer >= 0 ? "@" + std::to_string(s.layer) : "") +

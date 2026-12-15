@@ -578,6 +578,27 @@ inline std::vector<double> shrink_cone_moments_effective(const std::vector<doubl
         [&pooled, k](std::size_t i, std::size_t j) { return pooled[i * k + j]; }, tau, damp);
 }
 
+// The same shrinkage from packed float32 lower-triangle moments (width * (width + 1) / 2 elements, row-major j <= i,
+// the layout of calib::MomentLayout::packed_lower) with an explicit Kish effective sample size `effective_rows`.
+// Bit-identical to shrink_cone_moments_effective on widened full K x K double matrices, without allocating them.
+inline std::vector<double> shrink_cone_moments_packed(std::span<const float> own_packed, double effective_rows,
+                                                      std::span<const float> pooled_packed, std::size_t k, double tau,
+                                                      double damp = kDefaultDamp, ConeTarget target = ConeTarget::pooled) {
+    const std::size_t packed = k * (k + 1U) / 2U;
+    if (k == 0U || (!own_packed.empty() && own_packed.size() != packed) ||
+        (target == ConeTarget::pooled && pooled_packed.size() != packed))
+        throw std::invalid_argument("rot-lut calib: packed cone moments must have K*(K+1)/2 elements");
+    const auto read_own = [own_packed](std::size_t i, std::size_t j) {
+        return static_cast<double>(own_packed[i * (i + 1U) / 2U + j]);
+    };
+    if (target == ConeTarget::own_diagonal)
+        return detail::shrink_cone_own_diagonal(k, !own_packed.empty(), effective_rows, read_own, tau, damp);
+    const auto read_pool = [pooled_packed](std::size_t i, std::size_t j) {
+        return static_cast<double>(pooled_packed[i * (i + 1U) / 2U + j]);
+    };
+    return detail::shrink_cone(k, !own_packed.empty(), effective_rows, read_own, read_pool, tau, damp);
+}
+
 // The same shrinkage from moments accumulated as full k x k matrices (the layout of a statistics file) using raw `rows`.
 inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
                                                std::size_t k, double tau, double damp = kDefaultDamp,
@@ -612,6 +633,20 @@ public:
         const double s1 = sum_w_[slot], s2 = sum_w2_[slot];
         return s2 > 0.0 ? (s1 * s1) / s2 : 0.0;
     }
+    [[nodiscard]] double sum_w(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        return in_window(expert) ? sum_w_[expert - first_] : 0.0;
+    }
+    [[nodiscard]] double sum_w2(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        return in_window(expert) ? sum_w2_[expert - first_] : 0.0;
+    }
+    [[nodiscard]] std::span<const double> raw_packed(std::size_t expert) const {
+        require_window(expert);
+        if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
+        return raw_[expert - first_];
+    }
+    [[nodiscard]] std::span<const double> pooled_packed() const noexcept { return pooled_; }
     [[nodiscard]] std::uint64_t pooled_rows() const noexcept { return pooled_rows_; }
     [[nodiscard]] bool pooled_sealed() const noexcept { return sealed_; }
 

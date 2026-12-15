@@ -494,7 +494,7 @@ Statistics read_statistics(const std::string& path, const wei::calib::Provenance
     if (const auto status = wei::open_source(path, file); !status)
         throw std::runtime_error("open calibration moments: " + status.detail);
     auto stream = wei::source_stream(file);
-    Statistics out{wei::calib::MomentSet::read(*stream, path, std::numeric_limits<std::size_t>::max()), {}};
+    Statistics out{wei::calib::MomentSet::read_packed(*stream, path, std::numeric_limits<std::size_t>::max()), {}};
     if (const auto status = wei::digest_slice({file, {0, file->size()}}, out.digest); !status)
         throw std::runtime_error("digest calibration moments: " + status.detail);
     wei::calib::require_separation(out.set.provenance(), nullptr, heldout);
@@ -560,7 +560,8 @@ int build(const Args& a, const Job& job) {
         rl::build::CodedMatrix coded;
         wei::Digest256 source_digest{}, calibration{};
         bool factor_reused = false;
-        double tau = 0.0, seconds = 0.0;
+        bool has_kish_weights = false;
+        double tau = 0.0, effective_rows = 0.0, seconds = 0.0;
     };
     // Decodes and codes one matrix on `threads` threads. It shares nothing written but the factor cache, which only the
     // statistics passes use (one matrix at a time), so plain matrices can be prepared on several threads at once.
@@ -616,10 +617,24 @@ int build(const Args& a, const Job& job) {
             const auto full = [&](const std::string& name) {
                 const auto* input = statistics->set.find(name);
                 if (!input) throw std::runtime_error(line.tensor + ": input " + name + " is not in the statistics file of " + line.input);
-                if (input->layout != wei::calib::MomentLayout::full || input->width != source.columns)
+                const bool is_matrix = input->layout == wei::calib::MomentLayout::full ||
+                                       input->layout == wei::calib::MomentLayout::packed_lower;
+                if (!is_matrix || input->width != source.columns)
                     throw std::runtime_error(line.tensor + ": input " + name + " needs full moments of width " +
                                              std::to_string(source.columns));
                 return input;
+            };
+            const auto build_cone_moments = [&](const wei::calib::InputMoments* own, const wei::calib::InputMoments* pooled,
+                                                double cone_tau, rl::calib::ConeTarget target) {
+                const double n_eff = own->effective_rows();
+                if (own->layout == wei::calib::MomentLayout::packed_lower) {
+                    const std::span<const float> own_span = own->rows != 0U ? std::span<const float>(own->h_packed) : std::span<const float>{};
+                    const std::span<const float> pool_span = pooled ? std::span<const float>(pooled->h_packed) : std::span<const float>{};
+                    return rl::build::cone_moments_packed(own_span, n_eff, pool_span, source.columns, cone_tau, recipe.damp, target);
+                }
+                static const std::vector<double> empty_moments;
+                return rl::build::cone_moments_effective(own->rows != 0U ? own->h : empty_moments, n_eff,
+                                                         pooled ? pooled->h : empty_moments, source.columns, cone_tau, recipe.damp, target);
             };
             const auto cached_factor = [&](const std::string& key, auto&& build_factor) {
                 if (cache) {
@@ -639,6 +654,8 @@ int build(const Args& a, const Job& job) {
                 factor = std::make_shared<const rl::calib::Factor>(build_factor());
             };
             const auto* input = full(line.input);
+            out.has_kish_weights = input->has_kish_weights();
+            out.effective_rows = input->effective_rows();
             const std::string key = factor_key(line, source.columns, recipe.damp, recipe.act_order);
             if (pair && a.cuda_fast) {
                 if (!calib_device) {
@@ -665,16 +682,15 @@ int build(const Args& a, const Job& job) {
                         wei::calib::require_rows(*pooled, "calibration");
                     }
                     tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
-                    static const std::vector<double> empty_moments;
-                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
-                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
+                    auto moments = build_cone_moments(input, pooled, tau, target);
                     gpu_factor_identity_error = calib_device->bind_moments_gpu(token, moments, source.columns, 0.0, recipe.act_order, rebuilt);
                     const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
                                                tau, target};
                     calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
                 } else {
                     wei::calib::require_rows(*input, "calibration");
-                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, input->h, source.columns, recipe.damp, recipe.act_order,
+                    auto full_moments = input->expand_full();
+                    gpu_factor_identity_error = calib_device->bind_moments_gpu(token, full_moments, source.columns, recipe.damp, recipe.act_order,
                                                                                rebuilt);
                     calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
                 }
@@ -691,9 +707,7 @@ int build(const Args& a, const Job& job) {
                 }
                 tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
                 cached_factor(key, [&] {
-                    static const std::vector<double> empty_moments;
-                    auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : empty_moments, input->rows,
-                                                           pooled ? pooled->h : empty_moments, source.columns, tau, recipe.damp, target);
+                    auto moments = build_cone_moments(input, pooled, tau, target);
                     return make_factor(std::move(moments), 0.0);
                 });
                 const rl::build::Cone cone{target == rl::calib::ConeTarget::own_diagonal ? std::string_view("self-diag") : std::string_view(line.cone),
@@ -701,7 +715,7 @@ int build(const Args& a, const Job& job) {
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
             } else {
                 wei::calib::require_rows(*input, "calibration");
-                cached_factor(key, [&] { return make_factor(input->h, recipe.damp); });
+                cached_factor(key, [&] { return make_factor(input->expand_full(), recipe.damp); });
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
             }
         }
@@ -752,9 +766,12 @@ int build(const Args& a, const Job& job) {
                         recipe.damp, coded.factor_identity_error, factor_reused ? "true" : "false", coded.relative_output_error);
         if (coded.calibrated && std::isfinite(coded.plain_output_error))
             std::printf(",\"plain_relative_output_error\":%.6e", coded.plain_output_error);
-        if (!line.cone.empty())
-            std::printf(",\"cone\":\"%s\",\"cone_target\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(),
-                        cone_target_of(line) == rl::calib::ConeTarget::own_diagonal ? "own-diagonal" : "pooled", tau);
+        if (!line.cone.empty()) {
+            std::printf(",\"cone\":\"%s\",\"cone_target\":\"%s\",\"cone_tau\":%g,\"effective_rows\":%.6f", json(line.cone).c_str(),
+                        cone_target_of(line) == rl::calib::ConeTarget::own_diagonal ? "own-diagonal" : "pooled", tau,
+                        prepared.effective_rows);
+            if (prepared.has_kish_weights) std::printf(",\"kish_weighted\":true");
+        }
         if (recipe.iso_var) std::printf(",\"iso_var_alpha\":%g,\"iso_var_mean_factor\":%.6f", *recipe.iso_var, coded.iso_var_mean_factor);
         std::printf("}\n");
         std::fflush(stdout);

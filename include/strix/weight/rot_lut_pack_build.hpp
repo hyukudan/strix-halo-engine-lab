@@ -148,6 +148,20 @@ inline std::vector<double> cone_moments(const std::vector<double>& own, std::uin
     return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp, target);
 }
 
+// The same shrinkage with an explicit Kish effective sample size `effective_rows` = (sum g^2)^2 / (sum g^4).
+inline std::vector<double> cone_moments_effective(const std::vector<double>& own, double effective_rows,
+                                                  const std::vector<double>& pooled, std::size_t columns, double tau, double damp,
+                                                  calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_effective(own, effective_rows, pooled, columns, tau, damp, target);
+}
+
+// The same shrinkage directly from packed float32 lower-triangle moments (MomentLayout::packed_lower) with Kish n_eff.
+inline std::vector<double> cone_moments_packed(std::span<const float> own_packed, double effective_rows,
+                                               std::span<const float> pooled_packed, std::size_t columns, double tau, double damp,
+                                               calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_packed(own_packed, effective_rows, pooled_packed, columns, tau, damp, target);
+}
+
 // w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
 // the input's moments (its damping is the factor's own; recipe.damp is not read). Throws on a shape the format does not
 // admit and on non-finite weights.

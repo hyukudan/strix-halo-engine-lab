@@ -114,6 +114,8 @@ struct DeviceForwardOptions {
     bool trellis_shexp_tp = false;
     // With op_hashes: called with every hashed op output ("op@layer/site:buffer", values) of single steps (calibration).
     std::function<void(const std::string&, const std::vector<float>&)> buffer_tap;
+    // With op_hashes: called after each layer's router op with its selected expert ids and gate weights (calibration).
+    std::function<void(std::int32_t layer, std::span<const std::uint32_t> ids, std::span<const float> weights)> route_tap;
 };
 
 // One plan step of the last step (op_timing). ms: device time from the previous step's end event to this step's

@@ -66,6 +66,37 @@ def write_moments_v4(path: Path, width: int, inputs: list[tuple[str, int, list[f
             f.write(struct.pack(f"<{len(lower_vals)}f", *lower_vals))
 
 
+def write_moments_v5(
+    path: Path,
+    width: int,
+    inputs: list[tuple[str, int, list[float], list[str], tuple[float, float] | None]],
+) -> None:
+    ids = list(range(100, 140))  # 40 tokens -> 9 shingles of 32 tokens
+    id_bytes = struct.pack(f"<{len(ids)}I", *ids)
+    win_digest = hashlib.sha256(id_bytes).hexdigest()
+    shingles = sorted(
+        {
+            struct.unpack("<Q", hashlib.sha256(struct.pack("<32I", *ids[i : i + 32])).digest()[:8])[0]
+            for i in range(len(ids) - 31)
+        }
+    )
+    with open(path, "wb") as f:
+        f.write(f"strix-calib-moments/v5 {len(inputs)} 1 {len(shingles)}\n".encode("ascii"))
+        f.write(f"window {win_digest} {len(ids)}\n".encode("ascii"))
+        f.write(id_bytes)
+        for s in shingles:
+            f.write(struct.pack("<Q", s))
+        for name, rows, lower_vals, consumers, kish in inputs:
+            if kish is None:
+                kish_str = "kish=-"
+            else:
+                w1 = struct.unpack("<Q", struct.pack("<d", kish[0]))[0]
+                w2 = struct.unpack("<Q", struct.pack("<d", kish[1]))[0]
+                kish_str = f"kish={w1:016x},{w2:016x}"
+            f.write(f"input {name} {width} {rows} {rows} {','.join(consumers)} {kish_str}\n".encode("ascii"))
+            f.write(struct.pack(f"<{len(lower_vals)}f", *lower_vals))
+
+
 def make_spd_lower(width: int, diag_base: float, corr: float) -> list[float]:
     vals = []
     for i in range(width):
@@ -166,6 +197,40 @@ def main() -> int:
         if pack_cached.read_bytes() != pack_nocache.read_bytes():
             raise AssertionError("cached pack bytes differ from --no-factor-cache pack bytes")
         print("ok: FactorCache reuses cone= factors (w1/w3/275), distinguishes tau & pool, and is byte-identical to --no-factor-cache")
+
+        # Verify strix-calib-moments/v5 Kish n_eff drives shrinkage instead of raw rows (on both cone=pool and cone=self-diag).
+        # Same raw rows=16 and identical matrices as v4, but heavily skewed gates (sum_w=1.0, sum_w2=0.8 -> n_eff=1.25).
+        moments_v5 = d / "moments.v5"
+        write_moments_v5(
+            moments_v5,
+            width,
+            [
+                ("exp0", 16, make_spd_lower(width, 2.0, 0.2), ["e0.w1", "e0.w3"], (1.0, 0.8)),
+                ("exp0_h", 16, make_spd_lower(width, 2.5, 0.25), ["layers.0.mlp.experts.0.down_proj.weight"], (1.0, 0.8)),
+                ("pool", 64, make_spd_lower(width, 3.0, 0.15), ["e0.w1", "e0.w3"], None),
+                ("pool2", 64, make_spd_lower(width, 5.0, 0.05), ["e0.w1_pool2"], None),
+            ],
+        )
+        kish_plan = d / "kish_plan.txt"
+        kish_plan.write_text(
+            "e0.w1 275 expert-gate exp0 cone=pool:8\n"
+            "layers.0.mlp.experts.0.down_proj.weight 275 expert-down exp0_h cone=self-diag:8\n",
+            encoding="ascii",
+        )
+        pack_v4_kish = d / "v4_kish.pack"
+        pack_v5_kish = d / "v5_kish.pack"
+        recs_v4 = run_build(exe, weights, kish_plan, moments, heldout, pack_v4_kish, [])
+        recs_v5 = run_build(exe, weights, kish_plan, moments_v5, heldout, pack_v5_kish, [])
+        by_v4 = {r["tensor"]: r for r in recs_v4 if "tensor" in r}
+        by_v5 = {r["tensor"]: r for r in recs_v5 if "tensor" in r}
+        for t in ("e0.w1", "layers.0.mlp.experts.0.down_proj.weight"):
+            assert abs(by_v4[t]["effective_rows"] - 16.0) < 1e-6, f"v4 should use raw rows=16: {by_v4[t]}"
+            assert by_v5[t].get("kish_weighted") is True, f"v5 should report kish_weighted=true: {by_v5[t]}"
+            assert abs(by_v5[t]["effective_rows"] - 1.25) < 1e-6, f"v5 should use Kish n_eff=1.25: {by_v5[t]}"
+            assert by_v5[t]["relative_output_error"] != by_v4[t]["relative_output_error"], (
+                f"Kish n_eff=1.25 should alter cone shrinkage vs raw rows=16 on {t}"
+            )
+        print("ok: strix-calib-moments/v5 Kish n_eff (1.25 vs raw 16) drives both cone=pool and cone=self-diag shrinkage")
 
         if "--cuda" in sys.argv[2:]:
             cuda_plan = d / "cuda_plan.txt"

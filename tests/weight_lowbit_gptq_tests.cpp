@@ -596,6 +596,94 @@ void check_nonfinite_feedback() {
     }
 }
 
+// Kish n_eff persistence (strix-calib-moments/v5) and packed float32 lower-triangle reader (4x RAM reduction).
+void check_kish_and_packed() {
+    namespace cal = strix::weight::calib;
+    constexpr std::size_t k = 64, rows = 24;
+    const auto x = correlated_rows(rows, k, 73U);
+    std::vector<double> gates(rows, 0.05);
+    gates[0] = 0.95;  // strongly skewed gates -> Kish n_eff << rows
+    std::vector<std::uint32_t> ids(40);
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::uint32_t>(500U + i);
+
+    const auto dir = std::filesystem::temp_directory_path() / "strix_calib_kish_packed_test";
+    std::filesystem::create_directories(dir);
+    const auto v5_path = (dir / "v5.moments").string();
+    const auto v4_path = (dir / "v4.moments").string();
+
+    cal::MomentSet set(1U);
+    const auto w0 = set.add_window(ids);
+    const std::array<std::string, 1> ec{"blk.0.ffn_gate_exps.weight#0"}, pc{"blk.0.ffn_gate_shexp.weight"};
+    auto* exp0 = &set.declare("L0.exp0.in", static_cast<std::uint32_t>(k), ec);
+    auto* pool = &set.declare("L0.ffn_pool", static_cast<std::uint32_t>(k), pc);
+    set.add_gated(w0, std::span(&exp0, 1U), x.data(), gates.data(), rows);
+    set.add(w0, std::span(&pool, 1U), x.data(), rows);
+
+    double want_w = 0.0, want_w2 = 0.0;
+    for (const double g : gates) {
+        const double w = g * g;
+        want_w += w;
+        want_w2 += w * w;
+    }
+    const double want_neff = (want_w * want_w) / want_w2;
+    check(exp0->has_kish_weights() && !pool->has_kish_weights(), "gated input carries Kish weights, pooled stays unweighted");
+    check(std::abs(exp0->effective_rows() - want_neff) < 1e-12 && want_neff < 2.0, "Kish n_eff matches formula and << rows");
+    check(pool->effective_rows() == static_cast<double>(rows), "unweighted effective_rows equals rows");
+
+    set.write(v5_path);
+    const std::string raw_v5 = slurp(v5_path);
+    check(raw_v5.starts_with("strix-calib-moments/v5 "), "weighted MomentSet writes v5 header");
+
+    const auto full_back = cal::MomentSet::read(v5_path);
+    const std::size_t packed_limit = 2U * cal::InputMoments::packed_count(k) * sizeof(float);
+    check(packed_limit * 3U < full_back.moment_bytes(), "packed_lower uses >3x less memory than full");
+    const auto packed_back = cal::MomentSet::read_packed(v5_path, packed_limit);
+    check(packed_back.layout() == cal::MomentLayout::packed_lower && packed_back.moment_bytes() == packed_limit,
+          "read_packed stores packed float32 lower triangles within tight memory bound");
+
+    const auto* f_exp = full_back.find("L0.exp0.in");
+    const auto* p_exp = packed_back.find("L0.exp0.in");
+    const auto* p_pool = packed_back.find("L0.ffn_pool");
+    check(f_exp && p_exp && p_pool, "v5 inputs recovered by read and read_packed");
+    if (f_exp && p_exp && p_pool) {
+        check(f_exp->sum_w == exp0->sum_w && f_exp->sum_w2 == exp0->sum_w2 && p_exp->sum_w == exp0->sum_w &&
+                  p_exp->sum_w2 == exp0->sum_w2,
+              "v5 Kish sum_w and sum_w2 round-trip bit-exactly");
+        check(!p_pool->has_kish_weights() && p_pool->effective_rows() == static_cast<double>(rows),
+              "unweighted input inside v5 file preserves kish=-");
+        check(p_exp->expand_full() == f_exp->h && p_pool->expand_full() == full_back.find("L0.ffn_pool")->h,
+              "packed_lower expand_full is bit-identical to full read");
+        check(p_exp->diagonal(7U) == f_exp->diagonal(7U), "packed_lower diagonal matches full");
+    }
+
+    // Export via set_packed_moments round-trips identically to v5.
+    const auto packed_out = (dir / "packed_out.moments").string();
+    packed_back.write(packed_out);
+    check(slurp(packed_out) == raw_v5, "packed_lower write is byte-identical to full write");
+
+    // Unweighted MomentSet still writes v4 byte-identically and read_packed handles v4.
+    cal::MomentSet plain(1U);
+    const auto pw = plain.add_window(ids);
+    auto* pin = &plain.declare("L0.ffn_pool", static_cast<std::uint32_t>(k), pc);
+    plain.add(pw, std::span(&pin, 1U), x.data(), rows);
+    plain.write(v4_path);
+    check(slurp(v4_path).starts_with("strix-calib-moments/v4 "), "unweighted MomentSet keeps v4 tag");
+    const auto v4_packed = cal::MomentSet::read_packed(v4_path);
+    check(v4_packed.find("L0.ffn_pool")->expand_full() == cal::MomentSet::read(v4_path).find("L0.ffn_pool")->h,
+          "read_packed reads v4 identically");
+
+    // Malformed kish field in v5 is refused.
+    auto bad_v5 = raw_v5;
+    const auto kish_pos = bad_v5.find("kish=");
+    if (kish_pos != std::string::npos) bad_v5.replace(kish_pos, 5U, "bad=");
+    const auto bad_path = (dir / "bad_v5.moments").string();
+    spit(bad_path, bad_v5);
+    check(throws_runtime([&] { (void)cal::MomentSet::read_packed(bad_path); }, "Kish"), "malformed v5 kish field refused");
+
+    std::error_code ec_rm;
+    std::filesystem::remove_all(dir, ec_rm);
+}
+
 }  // namespace
 
 int main() {
@@ -607,6 +695,7 @@ int main() {
     check_empty_inputs();
     check_parallel_errors();
     check_nonfinite_feedback();
+    check_kish_and_packed();
     check_storage<wei::Q4G64Storage>("q4_g64");
     check_storage<wei::Q6G64Storage>("q6_g64");
     if (failures) {

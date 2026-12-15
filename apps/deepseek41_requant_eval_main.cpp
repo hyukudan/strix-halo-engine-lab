@@ -4,6 +4,8 @@
 #include "strix/dist/open_transport.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_layer.hpp"
+#include "strix/weight/calib_moments.hpp"
+#include "strix/weight/host_rot_lut_calib.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -12,10 +14,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -40,9 +44,10 @@
 namespace {
 
 struct Args {
-    std::string model, transport = "emulate", overlay, seq_path, save_ref, compare_ref, out, greedy, calib;
+    std::string model, transport = "emulate", overlay, seq_path, save_ref, compare_ref, out, greedy, calib, tap_moments_dir;
     std::string native_fp8, native_fp8_sites;  // DeviceForwardOptions::native_fp8 / native_fp8_sites (empty: as the options)
     std::uint32_t rank = 0, layers = 40, rows = 8, max_positions = 0, limit = 0;
+    std::int32_t tap_routed_layer = -1;
     unsigned connect_timeout = 60;
     bool cb4 = false, tp = false, router_bf16 = false, planar = false, f8 = false;
     std::uint32_t bench = 0;
@@ -102,6 +107,110 @@ struct Calib {
     }
 };
 
+// Full K x K calibration moments tap (strix-calib-moments/v4 & v5 with Kish n_eff for routed experts).
+struct MomentsTap {
+    static constexpr std::size_t kExperts = 384U;
+    std::vector<std::uint32_t> window_ids;
+    std::int32_t routed_layer = -1;
+    std::map<int, strix::weight::calib::MomentSet> layers;
+    std::map<int, std::size_t> layer_windows;
+    std::optional<strix::weight::rot_lut::calib::RoutedConeMoments> routed_cone;
+    std::vector<float> last_ffn_in;
+
+    explicit MomentsTap(std::span<const std::uint32_t> seq, std::int32_t routed_layer_in)
+        : window_ids(seq.begin(), seq.end()), routed_layer(routed_layer_in) {}
+
+    strix::weight::calib::MomentSet& layer_set(int layer) {
+        auto it = layers.find(layer);
+        if (it == layers.end()) {
+            auto [ins, _] = layers.emplace(layer, strix::weight::calib::MomentSet(0U, strix::weight::calib::MomentLayout::full));
+            layer_windows[layer] = ins->second.add_window(window_ids);
+            it = ins;
+        }
+        return it->second;
+    }
+
+    static bool parse_layer(const std::string& label, int& out_layer) {
+        const auto at = label.find('@');
+        if (at == std::string::npos) return false;
+        std::size_t end = at + 1U;
+        while (end < label.size() && label[end] >= '0' && label[end] <= '9') ++end;
+        if (end == at + 1U) return false;
+        out_layer = std::stoi(label.substr(at + 1U, end - (at + 1U)));
+        return true;
+    }
+
+    void add_buffer(const std::string& label, const std::vector<float>& v) {
+        if (v.empty() || label.starts_with("hc_")) return;
+        int layer = -1;
+        if (!parse_layer(label, layer)) return;
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        std::string input_name;
+        std::vector<std::string> consumers;
+        if (label.starts_with("rms_norm@") && label.find("/attn:") != std::string::npos) {
+            input_name = "L" + std::to_string(layer) + ".attn_in";
+            consumers = {p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight"};
+        } else if (label.starts_with("rms_norm@") && label.find("/q:") != std::string::npos) {
+            input_name = "L" + std::to_string(layer) + ".q_in";
+            consumers = {p + "attn_q_b.weight"};
+        } else if (label.starts_with("attention@")) {
+            input_name = "L" + std::to_string(layer) + ".o_a_in";
+            consumers = {p + "attn_output_a.weight"};
+        } else if (label.starts_with("o_a@")) {
+            input_name = "L" + std::to_string(layer) + ".o_b_in";
+            consumers = {p + "attn_output_b.weight"};
+        } else if (label.starts_with("rms_norm@") && label.find("/ffn:") != std::string::npos) {
+            if (layer == routed_layer) {
+                last_ffn_in = v;
+                if (!routed_cone) routed_cone.emplace(kExperts, v.size());
+                routed_cone->add_pooled(v.data());
+                return;  // exported via RoutedConeMoments with per-expert Kish weights
+            }
+            input_name = "L" + std::to_string(layer) + ".ffn_pool";
+            consumers = {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+        } else {
+            return;
+        }
+        auto& set = layer_set(layer);
+        auto* in = &set.declare(input_name, static_cast<std::uint32_t>(v.size()), consumers);
+        strix::weight::calib::InputMoments* const targets[] = {in};
+        set.add(layer_windows.at(layer), targets, v.data(), 1U);
+    }
+
+    void add_route(std::int32_t layer, std::span<const std::uint32_t> ids, std::span<const float> weights) {
+        if (layer != routed_layer || !routed_cone || last_ffn_in.empty()) return;
+        const std::size_t n = std::min(ids.size(), weights.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (ids[i] < kExperts) routed_cone->add_routed(ids[i], static_cast<double>(weights[i]), last_ffn_in.data());
+        }
+    }
+
+    void write_dir(const std::string& dir) const {
+        std::filesystem::create_directories(dir);
+        for (const auto& [layer, set] : layers) {
+            if (layer == routed_layer && routed_cone) continue;
+            set.write(dir + "/ds41.L" + std::to_string(layer) + ".moments");
+        }
+        if (routed_layer >= 0 && routed_cone && routed_cone->pooled_rows() > 0U) {
+            strix::weight::calib::MomentSet set(0U, strix::weight::calib::MomentLayout::packed_lower);
+            const std::size_t w = set.add_window(window_ids);
+            const std::uint32_t width = static_cast<std::uint32_t>(routed_cone->width());
+            const std::string p = "blk." + std::to_string(routed_layer) + ".";
+            const std::vector<std::string> pool_c{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+            auto& pool = set.declare("L" + std::to_string(routed_layer) + ".ffn_pool", width, pool_c);
+            set.set_packed_moments(pool, w, routed_cone->pooled_rows(), 0.0, 0.0, routed_cone->pooled_packed());
+            for (std::size_t e = 0; e < kExperts; ++e) {
+                const std::vector<std::string> ec{p + "ffn_gate_exps.weight#" + std::to_string(e),
+                                                  p + "ffn_up_exps.weight#" + std::to_string(e)};
+                auto& in = set.declare("L" + std::to_string(routed_layer) + ".exp" + std::to_string(e) + ".in", width, ec);
+                set.set_packed_moments(in, w, routed_cone->rows(e), routed_cone->sum_w(e), routed_cone->sum_w2(e),
+                                       routed_cone->raw_packed(e));
+            }
+            set.write(dir + "/ds41.L" + std::to_string(routed_layer) + ".routed.moments");
+        }
+    }
+};
+
 void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport, bool print,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -141,7 +250,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.rank = rank;
     o.world = 2;
     o.communicator = &comm;
-    o.op_hashes = !a.calib.empty();
+    o.op_hashes = !a.calib.empty() || !a.tap_moments_dir.empty();
     o.gather_logits = false;  // each rank keeps its slice; the gate combines the slices' statistics offline
     o.weights_overlay = a.overlay;
     o.cb4_overlay = a.cb4;
@@ -152,7 +261,15 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     if (!a.native_fp8.empty()) o.native_fp8 = a.native_fp8;
     if (!a.native_fp8_sites.empty()) o.native_fp8_sites = a.native_fp8_sites;
     Calib calib;
+    std::optional<MomentsTap> moments_tap;
     if (!a.calib.empty() && rank == 0U) o.buffer_tap = [&](const std::string& l, const std::vector<float>& v) { calib.add(l, v); };
+    if (!a.tap_moments_dir.empty() && rank == 0U) {
+        moments_tap.emplace(seq, a.tap_routed_layer);
+        o.buffer_tap = [&](const std::string& l, const std::vector<float>& v) { moments_tap->add_buffer(l, v); };
+        o.route_tap = [&](std::int32_t layer, std::span<const std::uint32_t> ids, std::span<const float> w) {
+            moments_tap->add_route(layer, ids, w);
+        };
+    }
     strix::deepseek41::DeviceForward fwd(a.model, o);
     const auto V = 129280U;
     const auto slice = strix::ds41::vocab_slice(V, 2U, rank);
@@ -236,7 +353,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         return;
     }
 
-    if (!a.calib.empty()) {  // single steps with the op outputs downloaded
+    if (!a.calib.empty() || !a.tap_moments_dir.empty()) {  // single steps with the op outputs downloaded
         for (std::size_t pos = 0; pos < seq.size(); ++pos) {
             (void)fwd.step(seq[pos]);
             if (print && (pos % 64U == 0U || pos + 1U == seq.size())) {
@@ -245,8 +362,17 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
             }
         }
         if (rank == 0U) {
-            calib.write(a.calib);
-            std::printf("wrote %s (%zu inputs, %zu positions)\n", a.calib.c_str(), calib.sums.size(), seq.size());
+            if (!a.calib.empty()) {
+                calib.write(a.calib);
+                std::printf("wrote %s (%zu inputs, %zu positions)\n", a.calib.c_str(), calib.sums.size(), seq.size());
+            }
+            if (moments_tap) {
+                moments_tap->write_dir(a.tap_moments_dir);
+                std::printf("wrote full moments to %s (%zu dense layers%s, %zu positions)\n", a.tap_moments_dir.c_str(),
+                            moments_tap->layers.size(),
+                            a.tap_routed_layer >= 0 ? (" + routed layer " + std::to_string(a.tap_routed_layer)).c_str() : "",
+                            seq.size());
+            }
         }
         return;
     }
@@ -352,16 +478,20 @@ int main(int argc, char** argv) try {
         else if (s == "--out") a.out = next();
         else if (s == "--greedy") a.greedy = next();
         else if (s == "--calib") a.calib = next();
+        else if (s == "--tap-moments-dir") a.tap_moments_dir = next();
+        else if (s == "--tap-routed-layer") a.tap_routed_layer = std::stoi(next());
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
-    const int modes = !a.save_ref.empty() + !a.compare_ref.empty() + !a.greedy.empty() + !a.calib.empty() + (a.bench != 0U);
+    const int modes = !a.save_ref.empty() + !a.compare_ref.empty() + !a.greedy.empty() + !a.calib.empty() +
+                      !a.tap_moments_dir.empty() + (a.bench != 0U);
     if (a.model.empty() || modes < 1 || (a.greedy.empty() && a.seq_path.empty()) || a.rows < 1U ||
         a.rows > strix::deepseek41::DeviceForward::max_window_rows || ((!a.compare_ref.empty() || !a.greedy.empty()) && a.out.empty()) ||
         (modes > 1 && !(modes == 2 && !a.save_ref.empty() && !a.compare_ref.empty())))
         throw std::invalid_argument("usage: strix-deepseek41-requant-eval MODEL.gguf --rank R --transport usb4auto|emulate [--overlay O] "
-                                    "--seq S.u32 (--save-ref DIR | --compare-ref DIR --out F) | --greedy PROMPTS --out F | --calib F");
+                                    "--seq S.u32 (--save-ref DIR | --compare-ref DIR --out F) | --greedy PROMPTS --out F | --calib F | "
+                                    "--tap-moments-dir DIR [--tap-routed-layer L]");
     if (a.transport == "emulate") {
         auto [t0, t1] = strix::dist::memory_pair();
         std::exception_ptr failure;
