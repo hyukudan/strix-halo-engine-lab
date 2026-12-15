@@ -272,6 +272,11 @@ public:
     // to stderr or mutating profile::process_declines().
     [[nodiscard]] static Overlay probe(const Family& family, const Request& request);
 
+    // Tiered readers must retain the verified file handle and its exact entry extents.
+    [[nodiscard]] const LowbitPack& admitted_pack() const {
+        if (!pack_) throw std::logic_error("no admitted pack");
+        return *pack_;
+    }
     [[nodiscard]] bool on() const noexcept { return pack_ != nullptr; }
     [[nodiscard]] const rot_lut::PackSummary& summary() const noexcept { return summary_; }
     // Full 64-hex SHA-256 content identity of the verified pack (empty when off).

@@ -3929,7 +3929,7 @@ void CudaPrefill::reserve_decode_buffers(bool sections) {
         d.router_counters.zero();
     }
     const auto engram_bytes = m.cfg.engram_layer_ids.size() * std::size_t{m.o.step_capacity()} * m.g.engram_cols * 264U;
-    if (!d.engram.size() && engram_bytes) d.engram.resize(engram_bytes);
+    if (!d.engram.size() && engram_bytes) d.engram.resize(engram_bytes, m.o.routed_overlay != nullptr);
     if (!sections) return;
     if (!d.sec_dev.size()) d.sec_dev.resize(a.bytes("sec_dev"));
     if (!d.sec_host.size()) d.sec_host.resize(a.bytes("sec_dev"), true);
@@ -4059,7 +4059,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     std::vector<std::uint32_t> engram_li(c.num_hidden_layers, ~0U);
     for (std::uint32_t li = 0; li < elayers; ++li) engram_li[c.engram_layer_ids[li]] = li;
     const std::size_t erow_bytes = std::size_t{ecols} * 264U;
-    if (D.engram.size() < std::size_t{elayers} * o.step_capacity() * erow_bytes) D.engram.resize(std::size_t{elayers} * o.step_capacity() * erow_bytes);
+    if (D.engram.size() < std::size_t{elayers} * o.step_capacity() * erow_bytes) D.engram.resize(std::size_t{elayers} * o.step_capacity() * erow_bytes, o.routed_overlay != nullptr);
 
     bool resident = true;
     for (std::uint32_t l = first; l < stop; ++l) resident = resident && m.tiers[l] == ExpertTier::device;
@@ -4089,7 +4089,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     const bool want_last_logits = head && !io.logits && io.logits_last_row;
     const bool want_logits = want_all_logits || want_last_logits;
     const std::size_t logits_buf_bytes = want_all_logits ? std::size_t{o.step_capacity()} * V * 4U : std::size_t{V} * 4U;
-    if (want_logits && D.logits.size() < logits_buf_bytes) D.logits.resize(logits_buf_bytes);
+    if (want_logits && D.logits.size() < logits_buf_bytes) D.logits.resize(logits_buf_bytes, o.routed_overlay != nullptr);
 
     // graphs
     const std::uint32_t bucket = (P + R - 1U) / o.decode_bucket;
@@ -4211,10 +4211,16 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }
         if (engram_li[layer] != ~0U) {
             op("engram");
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes,
-                                             std::size_t{R} * erow_bytes, cudaMemcpyHostToDevice, st));
+            const auto offset = std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes;
             EngramView e;
-            e.row_bytes = b.engram_rows.get();
+            // Keep the gated pack's demand queue independent of later segments.
+            // As in the prompt sweep, wait_engram has already published these rows.
+            if (o.routed_overlay && o.decode_graphs) e.row_bytes = D.engram.device() + offset;
+            else {
+                STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + offset,
+                                                 std::size_t{R} * erow_bytes, cudaMemcpyHostToDevice, st));
+                e.row_bytes = b.engram_rows.get();
+            }
             e.rows = R;
             e.cols = ecols;
             e.hidden = H;
@@ -4824,7 +4830,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     if (want_logits) {
         const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{R - 1U} * V;
         const std::size_t copy_bytes = want_all_logits ? std::size_t{R} * V * 4U : std::size_t{V} * 4U;
-        STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), src, copy_bytes, cudaMemcpyDeviceToHost, st));
+        if (o.routed_overlay && o.decode_graphs) store_mapped(D.logits.get(), src, copy_bytes, st);
+        else STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), src, copy_bytes, cudaMemcpyDeviceToHost, st));
         STRIX_CUDA_CHECK(cudaEventRecord(D.logits_ready->e, st));
     }
     result.enqueue_seconds = seconds_since(t_step);

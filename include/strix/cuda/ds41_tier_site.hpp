@@ -110,12 +110,28 @@ struct TierSiteOptions {
     // Optional per-layer [gate, up, down] byte offsets into `model` when rot-lut slots live in a binary slot
     // container rather than GGUF tensors (empty: use GgufExpertReader offsets).
     std::vector<std::array<std::uint64_t, 3>> rot_lut_layer_offsets;
+    std::vector<std::array<std::uint64_t, 3>> source_strides;
+    std::vector<std::uint32_t> physical_ids;
+};
+
+// Device-gated arenas have one fixed part shape each. Split the admitted pack by
+// format while preserving model layer order and logical expert numbering.
+struct TierPackPlan {
+    struct Group {
+        RoutedFormat format;
+        std::uint64_t unit_bytes;
+        std::vector<std::uint32_t> layers;
+    };
+    std::vector<Group> groups;
+    std::uint64_t mean_bytes = 0, bank_bytes = 0;
+    TierPackPlan(const weight::hybrid_rot_lut::Overlay&, MoeShape, std::uint32_t layers);
 };
 
 class TierSite {
 public:
     TierSite(const GgufExpertReader& reader, const TierSiteOptions& options);
     TierSite(const MoeShape& shape, const TierSiteOptions& options);
+    TierSite(const MoeShape&, const TierSiteOptions&, const TierPackPlan&);
     ~TierSite();
     TierSite(const TierSite&) = delete;
     TierSite& operator=(const TierSite&) = delete;

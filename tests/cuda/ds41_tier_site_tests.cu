@@ -404,7 +404,7 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
     d_ids.upload(h_ids);
 
     // Run TierSite eager (R=1 and R=4) + CUDA Graph capture/replay (R=4).
-    const auto run_tier = [&](unsigned rows, bool use_graph) {
+    const auto run_tier = [&](dc::TierSite& active, unsigned rows, bool use_graph) {
         d_raw.zero();
         d_y.zero();
         cudaGraphExec_t exec = nullptr;
@@ -412,7 +412,7 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             STRIX_CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
             cudaGraph_t graph = nullptr;
             for (unsigned l = 0; l < layers; ++l)
-                site.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
+                active.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
                              d_raw.get() + std::size_t{l} * rows * k * shape.hidden,
                              d_y.get() + std::size_t{l} * rows * shape.hidden, {}, {}, stream.get(),
                              nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get());
@@ -420,27 +420,75 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
             STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
         }
-        site.begin_token(stream.get());
+        active.begin_token(stream.get());
         if (use_graph) {
             STRIX_CUDA_CHECK(cudaGraphLaunch(exec, stream.get()));
         } else {
             for (unsigned l = 0; l < layers; ++l)
-                site.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
+                active.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
                              d_raw.get() + std::size_t{l} * rows * k * shape.hidden,
                              d_y.get() + std::size_t{l} * rows * shape.hidden, {}, {}, stream.get(),
                              nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get());
         }
-        site.finish_segments(stream.get());
+        active.finish_segments(stream.get());
         STRIX_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-        site.end_token(rows);
+        active.end_token(rows);
         if (exec) STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
         const auto got_raw = d_raw.download(std::size_t{rows} * k * shape.hidden);
         require(std::memcmp(got_raw.data(), ref_raw0.data(), got_raw.size() * sizeof(float)) == 0,
                 "rot-lut TierSite raw output must match CPU routed_reference bit for bit");
     };
-    run_tier(1U, false);
-    run_tier(test_rows, false);
-    run_tier(test_rows, true);
+    run_tier(site, 1U, false);
+    run_tier(site, test_rows, false);
+    run_tier(site, test_rows, true);
+
+    if (fmt == dc::RoutedFormat::rot_lut275_325 && dc::TierSite::can_disk_tier()) {
+        // A checked pack in physical name order, with two distinct slot geometries.
+        namespace wei = strix::weight;
+        namespace hy = wei::hybrid_rot_lut;
+        namespace rl = wei::rot_lut;
+        const auto pack_path = slot_path.string() + ".rotlut-pack";
+        Cleanup pack_cleanup{pack_path};
+        std::vector<std::string> names;
+        for (unsigned l = 0; l < layers; ++l)
+            for (unsigned e = 0; e < experts; ++e)
+                for (unsigned w = 1; w <= 3; ++w)
+                    names.push_back("layers." + std::to_string(l) + ".ffn.experts." + std::to_string(e) +
+                                    ".w" + std::to_string(w) + ".weight");
+        std::sort(names.begin(), names.end());
+        const std::vector<std::string_view> views(names.begin(), names.end());
+        wei::Digest256 checkpoint{};
+        checkpoint.bytes.fill(17);
+        wei::LowbitPackWriter writer(checkpoint, pack_path, views, wei::PackVersion::checked);
+        const auto wide = pack_one(325U, shape.inter, shape.hidden, 213U);
+        for (const auto& name : names) {
+            const auto part = strix::ds41::hybrid_rot_lut::parse_routed(name).value();
+            const auto idx = (part.layer * 7U + part.expert) % kProtos;
+            const bool down = part.matrix == 2;
+            const unsigned bits = down || part.layer ? 325U : 275U;
+            const auto& data = down ? proto_d[idx] : part.layer ? wide : part.matrix ? proto_u[idx] : proto_g[idx];
+            writer.add(name, rl::storage_of(bits), down ? shape.hidden : shape.inter, down ? shape.inter : shape.hidden,
+                       checkpoint, data, std::nullopt, {"routed-expert", std::string(rl::identity_of(bits)), {}});
+        }
+        if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
+        hy::Request request;
+        request.pack = pack_path;
+        request.checkpoint = checkpoint;
+        request.tier = hy::Tier::turbo;
+        request.routed = request.routed275 = true;
+        dc::TierSiteOptions pack = o;
+        pack.rot_lut_layer_offsets.clear();
+        pack.routed_overlay = std::make_shared<hy::Overlay>(
+            hy::Overlay::probe(strix::ds41::hybrid_rot_lut::kRoutedFamily, request));
+        pack.pinned_units = 4;
+        const dc::TierPackPlan plan(*pack.routed_overlay, shape, layers);
+        require(plan.groups.size() == 2, "one arena per pair geometry");
+        dc::TierSite mapped(shape, pack, plan);
+        run_tier(mapped, 1U, false);
+        run_tier(mapped, test_rows, true);
+        const auto timeline = mapped.collect();
+        require(timeline.size() == layers && mapped.stats().disk_reads > 0, "pack file demand and layer order");
+    }
 
     // Run ExpertSweep on layer 0 mixing TierSite VRAM hits + pinned host hits + file-tier reads.
     strix::ds41::FileReader file(slot_path.string());

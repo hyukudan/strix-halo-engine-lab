@@ -829,8 +829,8 @@ int main(int argc, char** argv) {
     if (baseline_arena && (pairs || vision_tensor)) usage("baseline excludes arithmetic candidates");
     if (pairs) {
         if (prof.name != rprof::Name::standard)
-            usage("resident pair pack is an explicit unqualified candidate on the default RTX configuration");
-        session_config.off("resident pair pack requires a distinct state identity");
+            usage("routed pair pack is an explicit unqualified candidate on the default RTX configuration");
+        session_config.off("routed pair pack requires a distinct state identity");
         residency_seed = residency_save = warmup_graphs = "none";
     }
     if (vision_tensor && vision_path.empty()) usage("--vision-tensor needs --vision");
@@ -1043,10 +1043,11 @@ int main(int argc, char** argv) {
     }
     // Enable hits_first automatically for multi-row verify windows (R >= 2) when not explicitly configured or baseline.
     if (!hits_first_explicit && !baseline_arena && max_rows >= 2U) hits_first = true;
+    if (pairs) hits_first = false;  // pack slot translation follows the demand fence
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
     const bool wide_prefill = !pairs && prof.on("prompt_layer_major");
-    if (pairs && prompt_rows_override && *prompt_rows_override > 0U) usage("the resident pair pack excludes the wide prompt tile");
+    if (pairs && prompt_rows_override && *prompt_rows_override > 0U) usage("the routed pair pack excludes the wide prompt tile");
     if ((wide_prefill || (prompt_rows_override && *prompt_rows_override > 0U)) && layers_arg != 40U)
         usage("wide prefill needs the full target");
     o.prompt_rows = prompt_rows_override ? *prompt_rows_override : (wide_prefill ? 128U : 0U);
@@ -1168,7 +1169,7 @@ int main(int argc, char** argv) {
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
-        str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "resident-pair-a8g64-v1-unqualified" : "gguf");
+        str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "auto-tiered-pair-a8g64-v1-unqualified" : "gguf");
         field("vision", !vision_path.empty());
         field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
@@ -1265,7 +1266,10 @@ int main(int argc, char** argv) {
     strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
     // A standalone pack chat can start at position zero without importing a different arithmetic identity.
-    const bool fresh_chat = pairs && !serving && phases_arg == "chats0" && state_file.empty();
+    const bool fresh_chat = pairs && !serving && state_file.empty() &&
+        std::ranges::all_of(split(phase_list(), ','), [](const auto& phase) {
+            return phase.starts_with("chats") || phase.starts_with("schats");
+        });
     if (!fresh_chat && state_file.empty()) usage("--import-state is required");
     if (cache_kind != "tierstream") usage("--cache: tierstream (the replica's own cache was removed)");
     // ---- per-request configuration: phases, fixtures, checks (the launch args once; with --serve every request) ----
@@ -1484,6 +1488,7 @@ int main(int argc, char** argv) {
         o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = !stream_pairs;
+        if (pairs && !stream_pairs) o.decode_graph_warmup = 0;  // instantiate before either tier service starts waiting
         o.timing = timing;
         o.timing_ops = false;
         // --vram-total-gib / --ram-total-gib / --budget-receipt: the device's use before this process's context (NVML),
@@ -1519,7 +1524,7 @@ int main(int argc, char** argv) {
             request.roles = 0;
             request.exact_opt_in = true;
             o.routed_overlay = std::make_shared<hy::Overlay>(hy::Overlay::open(
-                strix::ds41::hybrid_rot_lut::kRoutedFamily, request, "cuda-resident", std::cerr));
+                strix::ds41::hybrid_rot_lut::kRoutedFamily, request, stream_pairs ? "cuda-staged" : "cuda-tiered", std::cerr));
             if (!o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
         }
         CudaPrefill p(model, o);
@@ -1625,19 +1630,49 @@ int main(int argc, char** argv) {
             }
         };
         std::unique_ptr<SessionResources> session_resources;
+        std::optional<TierPackPlan> pack_plan;
+        if (pairs && !stream_pairs) {
+            pack_plan.emplace(*o.routed_overlay, shape, L);
+            shape.format = pack_plan->groups.front().format;
+        }
+        // Keep the resident launcher when all banks fit the explicit or automatic
+        // allowance. A total cap must also leave room for fixed commitments.
+        if (pack_plan) {
+            std::size_t free_b = 0, total_b = 0;
+            STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            namespace rtx = strix::ds41::rtx;
+            const auto reserve = capture_reserve + (arena_auto ? rtx::budget_bytes(arena_headroom_gib) + (256ULL << 20) : (3ULL << 29));
+            std::uint64_t room = free_b > reserve ? free_b - reserve : 0U;
+            if (!arena_auto) room = std::min<std::uint64_t>(room, rtx::budget_bytes(arena_gib));
+            if (caps.device_capped()) {
+                auto fixed = rtx::budget_bytes(caps.vram_margin_gib) + (256ULL << 20);
+                for (const auto& stage : meter->stages()) fixed += stage.second;
+                const auto cap = rtx::budget_bytes(caps.vram_total_gib);
+                room = std::min<std::uint64_t>(room, cap > fixed ? cap - fixed : 0U);
+            }
+            if (pack_plan->mean_bytes * L * E + rot_lut_workspace_bytes(max_rows, shape) <= room) {
+                pack_plan.reset();
+                shape.format = RoutedFormat::gguf_iq2_q2k;
+            }
+        }
+        const bool direct_pairs = pairs && !pack_plan;
+        const auto arenas = pack_plan ? static_cast<unsigned>(pack_plan->groups.size()) : 1U;
+        const auto unit_bytes = pack_plan ? pack_plan->mean_bytes : shape.expert_bytes();
         // --arena-gib = the experts kept on the device; the free-slot target comes on top of it
-        std::uint32_t slots = static_cast<std::uint32_t>(arena_gib * 1073741824.0 / static_cast<double>(shape.expert_bytes())) + spares;
-        const std::uint32_t spare_reserve = pairs ? 0U : std::max(spares, pressure_spares);
-        if (pairs) slots = L * E;
+        std::uint32_t slots = static_cast<std::uint32_t>(arena_gib * 1073741824.0 / static_cast<double>(unit_bytes)) + spares;
+        const std::uint32_t spare_reserve = direct_pairs ? 0U : std::max(spares, pressure_spares);
+        if (direct_pairs) slots = L * E;
+        else if (pack_plan) slots = std::min(slots, L * E + spare_reserve);
         if (!arena_auto && slots <= spare_reserve)
             throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
-        const std::uint64_t bank_reserve = pairs ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * shape.expert_bytes();
+        const std::uint64_t bank_reserve = direct_pairs ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * (pack_plan ? pack_plan->bank_bytes : unit_bytes);
         // Predictor runs concurrently. Route scratch already landed in the step owner.
-        const std::uint64_t site_reserve = pairs ? 0 : 4ULL * (L * 64U + max_rows * E + 64U);
+        const std::uint64_t site_reserve = direct_pairs ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
+            (pack_plan ? 4ULL * (L * E + arenas * (max_rows * shape.top_k + E)) + arenas * rot_lut_workspace_bytes(max_rows, shape) : 0ULL);
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
-        if (arena_auto && !pairs) {
+        if (arena_auto && !direct_pairs) {
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1645,7 +1680,7 @@ int main(int argc, char** argv) {
             fixed_bytes = total_b - free_b;
             const auto reserve = headroom_bytes + graph_reserve + bank_reserve + site_reserve + capture_reserve;
             if (free_b <= reserve) throw std::runtime_error("auto arena: no memory after fixed reserves and headroom");
-            const auto available_slots = (free_b - reserve) / shape.expert_bytes();
+            const auto available_slots = (free_b - reserve) / unit_bytes;
             slots = static_cast<std::uint32_t>(std::min<std::uint64_t>(available_slots, std::uint64_t{L} * E + spare_reserve));
             if (slots <= spare_reserve) throw std::runtime_error("auto arena: no resident slots after spare reserve");
         }
@@ -1662,7 +1697,7 @@ int main(int argc, char** argv) {
               << ",\"host_cap_bytes\":" << (caps.host_capped() ? strix::ds41::rtx::budget_bytes(caps.ram_total_gib) : 0U);
             return c.str();
         };
-        if (pairs) {
+        if (direct_pairs) {
             tplan.resident = stream_pairs ? 0U : slots;
         } else {
             std::size_t free_b = 0, total_b = 0;
@@ -1670,7 +1705,7 @@ int main(int argc, char** argv) {
             const double have_host = host_available_gib();
             strix::ds41::rtx::TierPlanIn tin;
             tin.keys = std::uint64_t{L} * E;
-            tin.unit_bytes = shape.expert_bytes();
+            tin.unit_bytes = unit_bytes;
             tin.residents = slots - spare_reserve;
             tin.host_spares = host_spares;
             tin.ram_gib = ram_expert_gib;
@@ -1679,10 +1714,13 @@ int main(int argc, char** argv) {
             tin.host_margin_gib = host_margin_gib;
             tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
-            const auto host_extra = 16ULL * shape.down_expert_bytes() + capture_reserve;  // staging (8 workers x 2) and sessions
+            // Equal staging depth per arena, independent of the number of layers in each.
+            const auto staging_extra = pack_plan && pack_plan->bank_bytes > arenas * unit_bytes ?
+                disk_staging * (pack_plan->bank_bytes - arenas * unit_bytes) : 0ULL;
+            const auto host_extra = 16ULL * shape.down_expert_bytes() + capture_reserve + staging_extra;
             tin.extra_gib = static_cast<double>(host_extra) / 1073741824.0;
             tin.file_tier = file_tier && TierSite::can_disk_tier();
-            tin.staging = disk_staging;
+            tin.staging = disk_staging * arenas;
             if (meter) {  // tierstream's planner: the caps minus the measured fixed parts size the arena and the pinned tier
                 namespace rtx = strix::ds41::rtx;
                 rtx::BudgetPlanIn bi;
@@ -1699,7 +1737,7 @@ int main(int argc, char** argv) {
                 bi.arena_extra_bytes = bank_reserve + site_reserve + graph_reserve + capture_reserve;
                 bi.host_request_blocks = rtx::tier_plan(tin).cap_units;  // today's RAM ceiling: a cap only lowers it
                 bi.host_spares = host_spares;
-                bi.staging = disk_staging;
+                bi.staging = tin.staging;
                 bi.host_extra_bytes = host_extra;
                 bi.file_tier = tin.file_tier;
                 bi.inclusive_bytes = tin.inclusive_gib < 0.0 ? SS_BUDGET_AUTO : rtx::budget_bytes(tin.inclusive_gib);
@@ -1710,9 +1748,9 @@ int main(int argc, char** argv) {
                 if (caps.device_capped()) slots = static_cast<std::uint32_t>(bplan->out.arena_slots);
                 tin = rtx::apply_budget(tin, *bplan);
             }
-            const double need_dev = arena_auto ? double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve +
+            const double need_dev = arena_auto ? double(std::uint64_t{slots} * unit_bytes + bank_reserve +
                 site_reserve + graph_reserve + headroom_bytes + capture_reserve) / 1073741824.0 :
-                double(std::uint64_t{slots} * shape.expert_bytes() + bank_reserve + capture_reserve) / 1073741824.0 + 1.5;
+                double(std::uint64_t{slots} * unit_bytes + bank_reserve + capture_reserve) / 1073741824.0 + 1.5;
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
@@ -1748,7 +1786,7 @@ int main(int argc, char** argv) {
             TierSiteOptions to;
             to.ledger = tier_ledger.get();
             to.model = model;
-            if (pairs) {
+            if (direct_pairs) {
                 to.routed_storage = TierSiteOptions::RoutedStorage::resident_pairs;
                 to.routed_overlay = o.routed_overlay;
                 to.stream_selected = stream_pairs;
@@ -1811,7 +1849,7 @@ int main(int argc, char** argv) {
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
             to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
-            if (pairs) {
+            if (direct_pairs) {
                 namespace dsel = strix::ds41::rtx;
                 if (!arena_auto) to.device_bytes = std::min<std::uint64_t>(to.device_bytes, dsel::budget_bytes(arena_gib));
                 if (caps.device_capped()) {
@@ -1822,7 +1860,10 @@ int main(int argc, char** argv) {
                     to.device_bytes = std::min<std::uint64_t>(to.device_bytes, cap - fixed);
                 }
             }
-            tier = pairs ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
+            if (pack_plan) {
+                to.routed_overlay = o.routed_overlay;
+                tier = std::make_unique<TierSite>(shape, to, *pack_plan);
+            } else tier = direct_pairs ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
             if (pairs) emit("{\"event\":\"routed_pack\",\"qualified\":false,\"identity\":" +
                             rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
@@ -1841,11 +1882,12 @@ int main(int argc, char** argv) {
         ss_budget_stats charges{};
         charges.struct_size = sizeof(charges);
         strix::ds41::rtx::budget_check(ss_budget_ledger_stats(tier_ledger.get(), &charges));
-        const auto library = pairs ? tier->device_bytes() : charges.kind[SS_BUDGET_DEVICE].current;
+        const auto library = direct_pairs ? tier->device_bytes() : charges.kind[SS_BUDGET_DEVICE].current;
         const auto inv = p.step_inventory();
         const auto hidden_bytes = (hidden_dev.size() + hidden_raw.size()) * sizeof(float);
         const auto draft_bytes = drafter ? drafter->device_bytes() : 0U;
-        const auto persistent = pairs ? tier->device_bytes() : std::uint64_t{slots} * shape.expert_bytes();
+        const auto persistent = pack_plan ? tier->device_bytes() - bank_reserve :
+            direct_pairs ? tier->device_bytes() : std::uint64_t{slots} * unit_bytes;
         if (library < tier->device_bytes() || tier->device_bytes() != persistent + bank_reserve ||
             tier->predictor_bytes() != site_reserve)
             throw std::runtime_error("replica device inventory differs from the admitted arena or predictor");
@@ -1857,8 +1899,8 @@ int main(int argc, char** argv) {
                   << ",\"attention\":" << inv.attention << ",\"driver\":" << inv.driver
                   << ",\"sweep\":" << inv.sweep << ",\"batch\":" << inv.batch << ",\"provider\":" << inv.experts
                   << ",\"vision_weights\":" << vision_bytes << ",\"hidden\":" << hidden_bytes << ",\"predictor\":" << tier->predictor_bytes()
-                  << ",\"resident\":" << persistent - spare_reserve * shape.expert_bytes()
-                  << ",\"spares\":" << spare_reserve * shape.expert_bytes()
+                  << ",\"resident\":" << persistent - spare_reserve * unit_bytes
+                  << ",\"spares\":" << spare_reserve * unit_bytes
                   << ",\"banks_and_guard\":" << bank_reserve << ",\"tier_controls\":" << library - tier->device_bytes()
                   << ",\"drafter\":" << draft_bytes << ",\"draft_device\":" << ddev
                   << ",\"target_device\":" << target_device << ",\"target_total\":" << target_bytes << "}";
@@ -2192,6 +2234,7 @@ int main(int argc, char** argv) {
                    << ",\"device_ms\":" << sr.device_ms << ",\"engram_ms\":" << sr.engram_seconds * 1e3 << ",\"engram_wait_ms\":" << sr.engram_wait_seconds * 1e3
                    << ",\"engram_prefetched\":" << (sr.engram_prefetched ? "true" : "false") << ",\"engram_checked\":" << sr.engram_checked
                    << ",\"engram_check_mismatches\":" << sr.engram_check_mismatches << ",\"graph_captures\":" << sr.graph_captures << ",\"lookups\":" << st.lookups
+                   << ",\"disk_reads\":" << st.disk_reads << ",\"disk_read_bytes\":" << st.disk_read_bytes
                    << ",\"misses\":" << st.misses << ",\"miss_layers\":" << st.miss_layers << ",\"covered\":" << st.covered << ",\"fetched\":" << st.fetched
                    << ",\"prefetched\":" << st.prefetched << ",\"predicted\":" << st.predicted << ",\"predicted_true\":" << st.predicted_true << ",\"recall\":" << recall
                    << ",\"resurrected\":" << st.resurrected << ",\"collected_mid\":" << st.collected_mid << ",\"bank\":" << st.ring << ",\"stalled\":" << st.stalled << ",\"evicted\":" << st.evicted
