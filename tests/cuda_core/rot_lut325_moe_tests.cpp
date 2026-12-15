@@ -461,9 +461,11 @@ double median_us(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
-int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsigned samples) {
+int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsigned samples, unsigned chunk) {
     const rl::Shape wide{inter, hidden, experts}, down{hidden, inter, experts};
     check(wide.bytes() && down.bytes() && top && top <= experts && samples >= 3, "bench shape");
+    check(chunk == 1U || chunk == 4U || chunk == rl::kWmmaChunk, "bench chunk");
+    std::printf("grouped walk requested chunk=%u (rows > 8)\n", chunk);
     std::printf("bench shape: gate/up %u x %u, down %u x %u, %u experts, top %u; bank %.3f GiB (%.2f bit / weight)\n", inter,
                 hidden, hidden, inter, experts, top, static_cast<double>(2 * wide.bytes() + down.bytes()) / double(1ULL << 30),
                 rl::kBitsPerWeight);
@@ -525,7 +527,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             ok(cudaDeviceSynchronize());
             ok(cudaEventRecord(t0, nullptr));
             run_block(d, w, dx.span(), di.data(), dc.data(), rows == 1 ? nullptr : &count, &le, &lb, &lr, &li,
-                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : 4U, false, nullptr);
+                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : chunk, false, nullptr);
             ok(cudaEventRecord(t1, nullptr));
             ok(cudaEventSynchronize(t1));
             float ms = 0;
@@ -534,7 +536,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
 
             ok(cudaEventRecord(t0, nullptr));
             run_block(d, w, dx.span(), di.data(), dc.data(), rows == 1 ? nullptr : &count, &le, &lb, &lr, &li,
-                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : 4U, true, nullptr);
+                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : chunk, true, nullptr);
             ok(cudaEventRecord(t1, nullptr));
             ok(cudaEventSynchronize(t1));
             ok(cudaEventElapsedTime(&ms, t0, t1));
@@ -592,10 +594,13 @@ int main(int argc, char** argv) try {
         const auto arg = [&](int i, unsigned fallback) {
             return argc > i ? static_cast<unsigned>(std::strtoul(argv[i], nullptr, 10)) : fallback;
         };
-        return bench(arg(2, 1024), arg(3, 4096), arg(4, 288), arg(5, 8), arg(6, 9));
+        return bench(arg(2, 1024), arg(3, 4096), arg(4, 288), arg(5, 8), arg(6, 9), arg(7, 4));
     }
     stage_cases();
-    unsigned walks = 0;
+    // More than one register tile per expert, including a partial final tile.
+    walk_case({37, 2048, 7}, 83, 4, true, rl::kWmmaChunk, true, false, true);
+    walk_case({38, 1024, 7}, 83, 4, true, rl::kWmmaChunk, false, false);
+    unsigned walks = 2;
     for (const unsigned l : {1U, 2U, 4U, 8U, 16U, 32U})
         for (const unsigned chunk : {1U, 4U}) {
             walk_case({5 * 32 / l, 64 * l * 3, 3}, 1, 2, false, chunk, false, false);

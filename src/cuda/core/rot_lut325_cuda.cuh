@@ -67,6 +67,8 @@ struct Tables325 {
 // subgroups independently, including repeated or divergent selectors.
 template <class Tables>
 struct Warp32Of {
+    // CUDA integer dot products reuse the decoded levels across a register tile.
+    static constexpr unsigned kWidePairs = 16U;
     using Format = typename Tables::Format;
     float x, y;
     template <class T>
