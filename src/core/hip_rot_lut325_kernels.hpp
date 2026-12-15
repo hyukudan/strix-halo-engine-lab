@@ -9,6 +9,7 @@
 #include "core/wave_uniform.hpp"
 
 #include <cstring>
+#include <type_traits>
 
 namespace strix::hip_rot_lut325 {
 namespace rl = strix::core::rot_lut325;
@@ -33,6 +34,27 @@ constexpr g32::Codebook16 signed_table(const std::array<std::int8_t, 16>& levels
 }
 inline constexpr auto kXLevels = signed_table(rl::kX);
 inline constexpr auto kYLevels = signed_table(rl::kY);
+
+// Eight signed bytes packed into two 32-bit words for a single-instruction v_perm_b32 decode (rot-lut225).
+struct Codebook8 {
+    std::uint32_t lo, hi;
+};
+constexpr Codebook8 table8(const std::array<std::int8_t, 8>& levels) {
+    Codebook8 c{};
+    for (unsigned i = 0; i < 4U; ++i) {
+        c.lo |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(128 + levels[i])) << (8U * i);
+        c.hi |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(128 + levels[4U + i])) << (8U * i);
+    }
+    return c;
+}
+constexpr Codebook8 signed_table8(const std::array<std::int8_t, 8>& levels) {
+    Codebook8 c{};
+    for (unsigned i = 0; i < 4U; ++i) {
+        c.lo |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(levels[i])) << (8U * i);
+        c.hi |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(levels[4U + i])) << (8U * i);
+    }
+    return c;
+}
 
 // The register tables of one pair format: biased bytes for the FP32 walk, signed bytes for the integer walk.
 struct Tables325 {
@@ -59,18 +81,27 @@ struct Wave32Of {
     template <bool Y>
     __device__ __forceinline__ float4 lookup(unsigned codes, float scale) const {
         constexpr auto lut = Y ? Tables::y : Tables::x;
-        const unsigned v = g32::codebook16_select(lut, codes & 0x0f0f0f0fU);
+        unsigned v = 0;
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(lut)>, Codebook8>) {
+            v = g32::byte_select(lut.hi, lut.lo, codes & 0x07070707U);
+        } else {
+            v = g32::codebook16_select(lut, codes & 0x0f0f0f0fU);
+        }
         const float base = -128.0F * scale;
         return make_float4(fmaf(static_cast<float>(v & 255U), scale, base),
                            fmaf(static_cast<float>((v >> 8U) & 255U), scale, base),
                            fmaf(static_cast<float>((v >> 16U) & 255U), scale, base),
                            fmaf(static_cast<float>(v >> 24U), scale, base));
     }
-    // Four nibbles, one per byte, to their four signed level bytes.
+    // Four selectors, one per byte, to their four signed level bytes.
     template <bool Y>
     __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
         constexpr auto lut = Y ? Tables::y_levels : Tables::x_levels;
-        return g32::codebook16_select(lut, nibbles);
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(lut)>, Codebook8>) {
+            return g32::byte_select(lut.hi, lut.lo, nibbles);
+        } else {
+            return g32::codebook16_select(lut, nibbles);
+        }
     }
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
         return STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels), true, __builtin_bit_cast(int, codes), sum, false);

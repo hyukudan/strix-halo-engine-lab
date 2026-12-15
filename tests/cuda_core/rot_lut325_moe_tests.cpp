@@ -11,6 +11,7 @@
 // the 2.75-bit format (its walks; the input stage and the combine are shared).
 #include <cuda_runtime.h>
 
+#include "strix/cuda/core/rot_lut225.hpp"
 #include "strix/cuda/core/rot_lut275.hpp"
 #include "strix/cuda/core/rot_lut325.hpp"
 #include "strix/moe/declared_exp.hpp"

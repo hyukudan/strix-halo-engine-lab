@@ -1,3 +1,4 @@
+#include "strix/core/rot_lut225_launch.hpp"
 #include "strix/core/rot_lut275_launch.hpp"
 #include "strix/core/rot_lut325_launch.hpp"
 
@@ -43,6 +44,11 @@ void rot_lut325::moe(View matrix, std::span<const float> x, unsigned inputs, Rou
 
 void rot_lut275::moe(View matrix, std::span<const float> x, unsigned inputs, Routes routes, std::span<float> output) {
     routed("rot-lut275", matrix, x, inputs, routes, output,
+           [](View m, std::span<const float> row, std::span<float> y, unsigned expert) { gemv(m, row, 1, y, expert); });
+}
+
+void rot_lut225::moe(View matrix, std::span<const float> x, unsigned inputs, Routes routes, std::span<float> output) {
+    routed("rot-lut225", matrix, x, inputs, routes, output,
            [](View m, std::span<const float> row, std::span<float> y, unsigned expert) { gemv(m, row, 1, y, expert); });
 }
 

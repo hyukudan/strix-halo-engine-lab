@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include "strix/moe/declared_exp.hpp"
+#include "strix/hip_rot_lut225_launcher.hpp"
 #include "strix/hip_rot_lut275_launcher.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
 

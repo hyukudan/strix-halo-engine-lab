@@ -6,6 +6,8 @@
 #include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
 
+#include <type_traits>
+
 namespace strix::cuda::core::rot_lut325 {
 namespace rl = strix::core::rot_lut325;
 
@@ -34,6 +36,25 @@ constexpr Words signed_table(const std::array<std::int8_t, 16>& levels) {
 inline constexpr auto kXLevels = signed_table(rl::kX);
 inline constexpr auto kYLevels = signed_table(rl::kY);
 
+// Eight signed bytes packed into two 32-bit words for a single-instruction prmt.b32 decode (rot-lut225).
+struct Words8 { unsigned lo, hi; };
+constexpr Words8 table8(const std::array<std::int8_t, 8>& levels) {
+    unsigned lo = 0, hi = 0;
+    for (unsigned j = 0; j < 4U; ++j) {
+        lo |= static_cast<unsigned>(128 + levels[j]) << (8U * j);
+        hi |= static_cast<unsigned>(128 + levels[4U + j]) << (8U * j);
+    }
+    return {lo, hi};
+}
+constexpr Words8 signed_table8(const std::array<std::int8_t, 8>& levels) {
+    unsigned lo = 0, hi = 0;
+    for (unsigned j = 0; j < 4U; ++j) {
+        lo |= static_cast<unsigned>(static_cast<std::uint8_t>(levels[j])) << (8U * j);
+        hi |= static_cast<unsigned>(static_cast<std::uint8_t>(levels[4U + j])) << (8U * j);
+    }
+    return {lo, hi};
+}
+
 // The register tables of one pair format: biased bytes for the FP32 walk, signed bytes for the integer walk.
 struct Tables325 {
     using Format = rl::device::Pair325;
@@ -48,9 +69,15 @@ template <class Tables>
 struct Warp32Of {
     using Format = typename Tables::Format;
     float x, y;
-    __device__ static __forceinline__ float entry(Words t, unsigned lane) {
-        const unsigned u = __byte_perm(lane & 8U ? t.c : t.a, lane & 8U ? t.d : t.b, lane & 7U);
-        return static_cast<float>(static_cast<int>(u & 255U) - 128);
+    template <class T>
+    __device__ static __forceinline__ float entry(T t, unsigned lane) {
+        if constexpr (std::is_same_v<T, Words8>) {
+            const unsigned u = __byte_perm(t.lo, t.hi, lane & 7U);
+            return static_cast<float>(static_cast<int>(u & 255U) - 128);
+        } else {
+            const unsigned u = __byte_perm(lane & 8U ? t.c : t.a, lane & 8U ? t.d : t.b, lane & 7U);
+            return static_cast<float>(static_cast<int>(u & 255U) - 128);
+        }
     }
     __device__ explicit Warp32Of(unsigned lane) : x(entry(Tables::x, lane)), y(entry(Tables::y, lane)) {}
     __device__ static __forceinline__ unsigned uniform_panel(unsigned v) { return v; }
@@ -64,23 +91,38 @@ struct Warp32Of {
     template <bool Y>
     __device__ __forceinline__ float4 lookup(unsigned codes, float scale) const {
         const float level = Y ? y : x;
-        return make_float4(__shfl_sync(0xffffffffU, level, static_cast<int>(codes & 15U), 16) * scale,
-                           __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 8U) & 15U), 16) * scale,
-                           __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 16U) & 15U), 16) * scale,
-                           __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 24U) & 15U), 16) * scale);
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(Tables::x)>, Words8>) {
+            return make_float4(__shfl_sync(0xffffffffU, level, static_cast<int>(codes & 7U), 8) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 8U) & 7U), 8) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 16U) & 7U), 8) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 24U) & 7U), 8) * scale);
+        } else {
+            return make_float4(__shfl_sync(0xffffffffU, level, static_cast<int>(codes & 15U), 16) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 8U) & 15U), 16) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 16U) & 15U), 16) * scale,
+                               __shfl_sync(0xffffffffU, level, static_cast<int>((codes >> 24U) & 15U), 16) * scale);
+        }
     }
-    // Four nibbles, one per byte, to their four signed level bytes via __byte_perm / prmt.b32.
+    // Four selectors, one per byte, to their four signed level bytes via __byte_perm / prmt.b32.
     template <bool Y>
     __device__ static __forceinline__ unsigned levels(unsigned nibbles) {
-        constexpr Words t = Y ? Tables::y_levels : Tables::x_levels;
-        // Keeping bit 3 clear lets ptxas skip the 0x7777 mask on prmt and CSE sel across X/Y in rot-lut275.
-        const unsigned lo3 = nibbles & 0x07070707U;
-        const unsigned sel = __byte_perm(lo3 | (lo3 >> 4U), 0U, 0x4420U);
-        unsigned lo = 0, hi = 0, mask = 0;
-        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(t.a), "r"(t.b), "r"(sel));
-        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(t.c), "r"(t.d), "r"(sel));
-        asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(nibbles << 4U));
-        return (hi & mask) | (lo & ~mask);
+        constexpr auto t = Y ? Tables::y_levels : Tables::x_levels;
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(t)>, Words8>) {
+            // Direct single-instruction 8-byte permute (no second prmt, no 0xba98 sign mask, no blend).
+            const unsigned sel = __byte_perm(nibbles | (nibbles >> 4U), 0U, 0x4420U);
+            unsigned out = 0;
+            asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(t.lo), "r"(t.hi), "r"(sel));
+            return out;
+        } else {
+            // Keeping bit 3 clear lets ptxas skip the 0x7777 mask on prmt and CSE sel across X/Y in rot-lut275.
+            const unsigned lo3 = nibbles & 0x07070707U;
+            const unsigned sel = __byte_perm(lo3 | (lo3 >> 4U), 0U, 0x4420U);
+            unsigned lo = 0, hi = 0, mask = 0;
+            asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(t.a), "r"(t.b), "r"(sel));
+            asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(t.c), "r"(t.d), "r"(sel));
+            asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(mask) : "r"(nibbles << 4U));
+            return (hi & mask) | (lo & ~mask);
+        }
     }
     __device__ static __forceinline__ int dot4(unsigned levels, unsigned codes, int sum) {
         return __dp4a(static_cast<int>(levels), static_cast<int>(codes), sum);
