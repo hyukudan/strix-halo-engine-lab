@@ -162,6 +162,7 @@ enum class Tier : std::uint8_t { exact, fast, turbo, baseline };
 struct Request {
     std::string pack;                 // empty: off
     std::optional<Digest256> checkpoint, pin;
+    bool trust_pinned_trailer = false;  // Local immutable assets only. Does not verify payload bytes.
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
     bool routed = false;              // kRoutedEnv=rot-lut325|...|auto: bind rot-lut325 routed-expert entries
