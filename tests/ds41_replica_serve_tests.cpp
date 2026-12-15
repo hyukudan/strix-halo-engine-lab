@@ -64,6 +64,10 @@ int main() {
     CHECK(rejects({"--pressure-spares", "8"}));  // load-time (spare slots)
     CHECK(rejects({"--draft", "x.gguf"}));
     CHECK(rejects({"--serve", "d"}));
+    CHECK(!rejects({"--image", "sample.png"}));
+    CHECK(rejects({"--vision", "tower.gguf"}));
+    CHECK(rejects({"--rot-lut-pack", "expert.pack"}));
+    CHECK(rejects({"--vision-tensor"}));
     CHECK(rejects({"--positions", "300"}));
     CHECK(rejects({"--phases"}));                 // missing value
     CHECK(rejects({"exact0"}));                   // not an option

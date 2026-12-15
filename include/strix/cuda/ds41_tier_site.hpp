@@ -54,6 +54,11 @@ struct TierWinpf {
 inline constexpr std::uint32_t kDiskQueueAuto = 0xFFFFFFFFu;
 
 struct TierSiteOptions {
+    // Routed expert residency: tiered (the streaming tier cache, any RoutedFormat) or resident_pairs (one admitted
+    // rot-lut pair pack resident on the device, walked by cuda::core::rot_lut_routed; routed_format must stay gguf_iq2_q2k).
+    enum class RoutedStorage { tiered, resident_pairs };
+    RoutedStorage routed_storage = RoutedStorage::tiered;
+    std::string routed_pack, checkpoint_sha256;
     WeightReadOptions weight_read;
     std::shared_ptr<const weight::Source> source;  // held, authenticated primary for a full model
     bool verify_hash = false;  // verify every unit at load and on deferred FILE reads
@@ -119,6 +124,7 @@ public:
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,
                  cudaEvent_t shared_join = nullptr, const float* hc_residual = nullptr, const float* hc_mixes = nullptr, float* hc_out = nullptr,
                  float* hc_pre_carry = nullptr, const float* x_f32 = nullptr);
+    std::string routed_identity() const;
     void set_predict(std::uint32_t k);  // the caller must start a new graph epoch
     // Test knob (pressure phases): demand copies take at most `free_per_token` free slots, the boundary evicts the
     // `evict_recent` most recent (0, 0 = off).
