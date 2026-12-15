@@ -229,12 +229,9 @@ void splice_rows_host(float* dst, std::size_t dst_stride, const ProjectedRows& s
 // 2 = hi + lo (opt-in: closer to FP32, 3x the attention WMMA, other bits). STRIX_VISION_ATTN_TERMS=1|2, strict; the one
 // resolver of the default (every EncoderOptions starts from it: server, CLI, gate, memory plan).
 unsigned attention_terms_from_env();
-// Forms of the HIP runner next to the incumbent ones. Every default is off (the incumbent form) and comes from one
-// governed switch read once per process; a caller may also set a field per Encoder (tests, gates). The schedule forms
-// preserve operands, chains and order. The key_range and packed_project forms use
-// other arithmetic and carry their own suffix in Encoder::effective_arithmetic(). None of them has a device receipt
-// yet: each stays opt-in until the device self-test (tests/vision_encoder_hip_tests.cpp, which compares every form
-// with the incumbent) has run on a node.
+// EncoderForms{} selects the incumbent for comparisons. EncoderOptions uses from_env(),
+// enabling hilo, mlp_pair, norm_wave, column_fast and pack_tiled unless individually
+// disabled with 0. Arithmetic-changing key_range and packed_project remain opt-in.
 struct EncoderForms {
     // STRIX_VISION_HILO: split activations in ONE GEMM pass (f16_dense_tall ColsHiLo: a hi and a lo chain per column
     // tile, merged h + l in the store) instead of two passes and a separate remainder kernel. Same bits.

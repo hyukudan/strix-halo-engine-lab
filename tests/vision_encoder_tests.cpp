@@ -1370,6 +1370,14 @@ int main(int argc, char** argv) {
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        if (argc == 3 && std::strcmp(argv[1], "--schedule-forms") == 0) {
+            const bool enabled = std::strcmp(argv[2], "on") == 0;
+            const auto f = EncoderOptions{}.forms;
+            CHECK(f.hilo == enabled && f.mlp_pair == enabled && f.norm_wave == enabled);
+            CHECK(f.column_fast == enabled && f.pack_tiled == enabled);
+            CHECK(!f.key_range && !f.packed_project && !f.stage_f16);
+            return failures ? 1 : 0;
+        }
         if (argc == 3 && std::strcmp(argv[1], "--project-device") == 0) {
             const bool device = std::strcmp(argv[2], "on") == 0;
             CHECK(Encoder::project_device() == device);

@@ -49,6 +49,10 @@ SITE_TIERS = {
     "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
     "STRIX_DS41_TIER_REVERT_UNUSED": "exact",
     # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
+    "STRIX_VISION_HILO": "exact",
+    "STRIX_VISION_MLP_PAIR": "exact",
+    "STRIX_VISION_NORM_WAVE": "exact",
+    "STRIX_VISION_COLUMN_FAST": "exact",
     "STRIX_VISION_PACK_TILED": "exact",
     "STRIX_VISION_STAGE_F16": "exact",
     # docs/models/minimax-h3/decoder-schedules.md: schedules within a fixed

@@ -312,13 +312,13 @@ EncoderForms EncoderForms::from_env() {
     // Read once: the forms of a process do not change under a running server (cache identity, receipts).
     static const EncoderForms forms = [] {
         EncoderForms f;
-        f.hilo = envcfg::flag("STRIX_VISION_HILO", false);
-        f.mlp_pair = envcfg::flag("STRIX_VISION_MLP_PAIR", false);
-        f.norm_wave = envcfg::flag("STRIX_VISION_NORM_WAVE", false);
-        f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", false);
+        f.hilo = envcfg::flag("STRIX_VISION_HILO", true);
+        f.mlp_pair = envcfg::flag("STRIX_VISION_MLP_PAIR", true);
+        f.norm_wave = envcfg::flag("STRIX_VISION_NORM_WAVE", true);
+        f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", true);
         f.key_range = envcfg::flag("STRIX_VISION_KEY_RANGE", false);
         f.packed_project = envcfg::flag("STRIX_VISION_PROJECT_PACKED", false);
-        f.pack_tiled = envcfg::flag("STRIX_VISION_PACK_TILED", false);
+        f.pack_tiled = envcfg::flag("STRIX_VISION_PACK_TILED", true);
         f.stage_f16 = envcfg::flag("STRIX_VISION_STAGE_F16", false);
         return f;
     }();
