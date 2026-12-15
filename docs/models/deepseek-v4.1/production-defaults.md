@@ -4,6 +4,20 @@ From the P17.1 timing campaign (3 interleaved rounds per arm, every arm's tokens
 reference). Code defaults change only what was measured as a gain and is exact; the production identity needs the
 deployment's environment (pack paths), listed below.
 
+## Experimental routed rot-lut prefill
+
+Set both ranks identically before startup. Changes to either control
+require a restart. Native bitwise identity and timing are pending.
+
+- `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
+  grouped walks with at least two lane buckets, including verification.
+  Groups longer than 16 repeat weight decoding for the next tile.
+  Set to `0` for the original 32-row tiles.
+- `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
+  from 256 to 512 rows. The other experimental cap is `1024`. The memory estimate uses the same limit. This can
+  increase peak memory or reduce the admitted prompt capacity. Set to `256`
+  to restore the original bound.
+
 ## Code defaults (unset = on)
 
 | setting | default | off | effect (P17.1 campaign) |

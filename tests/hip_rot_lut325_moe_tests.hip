@@ -486,7 +486,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
     ok(hipEventCreate(&t0));
     ok(hipEventCreate(&t1));
     const std::size_t expert_bytes = (2 * wide.bytes() + down.bytes()) / experts;
-    for (const unsigned rows : {1U, 8U, 64U, 512U, 2048U}) {
+    for (const unsigned rows : {1U, 8U, 64U, 128U, 256U, 512U, 1024U, 2048U}) {
         const unsigned pairs = rows * top;
         if (pairs > 65535U) continue;
         const Workspace w(rows, top, inter, hidden);
@@ -514,11 +514,20 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             ok(hipDeviceSynchronize());
             ok(hipEventRecord(t0, nullptr));
             run_block(d, w, dx.span(), di.data(), dc.data(), rows == 1 ? nullptr : &count, &le, &lb, &lr, &li,
-                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : 4U, nullptr);
+                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : rl::kWmmaChunk, nullptr);
             ok(hipEventRecord(t1, nullptr));
             ok(hipEventSynchronize(t1));
             float ms = 0;
             ok(hipEventElapsedTime(&ms, t0, t1));
+            if (!s && rows >= 64U && rows <= 1024U) {
+                // Check the discarded sample before timing. A bad gate can be hidden by A8 rounding.
+                const auto act = w.act.read(), down_values = w.pair_out.read(), combined = w.out.read();
+                run_block(d, w, dx.span(), di.data(), dc.data(), &count, &le, &lb, &lr, &li,
+                          static_cast<unsigned>(l.experts.size()), 4U, nullptr);
+                same(act, w.act.read(), "WMMA gate/up vs dot4");
+                same(down_values, w.pair_out.read(), "WMMA down vs dot4");
+                same(combined, w.out.read(), "WMMA combine vs dot4");
+            }
             if (s) a8.push_back(1000.0 * static_cast<double>(ms));
             if (fp_rows) {
                 ok(hipEventRecord(t0, nullptr));
@@ -589,8 +598,10 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
+    for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U})
+        block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=5 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=11 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

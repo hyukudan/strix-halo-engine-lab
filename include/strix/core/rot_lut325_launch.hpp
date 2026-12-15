@@ -143,8 +143,8 @@ inline constexpr unsigned kWmmaChunk = 32U;
 
 // Bound the private prompt workspace independently of decode. A descriptor
 // covers at most one WMMA tile, not an entire prompt window.
-[[nodiscard]] constexpr unsigned prefill_window_rows(unsigned rows) noexcept {
-    constexpr unsigned limit = 8U * kWmmaChunk;
+[[nodiscard]] constexpr unsigned prefill_window_rows(unsigned rows, unsigned cap = 256U) noexcept {
+    const unsigned limit = cap == 512U || cap == 1024U ? cap : 256U;
     return rows < limit ? rows : limit;
 }
 

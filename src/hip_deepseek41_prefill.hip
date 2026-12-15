@@ -1930,7 +1930,7 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
         *hybrid_scratch = 0U;
         if (const auto* banks = o.hybrid_banks) {
             const unsigned base = o.moe_chunk_rows ? o.moe_chunk_rows : 4096U;
-            const auto rows = core::rot_lut325::prefill_window_rows(std::min(base, o.max_rows ? o.max_rows : o.max_positions));
+            const auto rows = hip_rot_lut325::prefill_window_rows(std::min(base, o.max_rows ? o.max_rows : o.max_positions));
             const auto slots = banks->covers_layers(o.first_layer, o.layers)
                 ? ds41::prefill_external_layout(rows, c.num_experts_per_tok, c.hidden_size)
                 : ds41::prefill_moe_layout(base, c.num_experts_per_tok, experts, c.hidden_size,

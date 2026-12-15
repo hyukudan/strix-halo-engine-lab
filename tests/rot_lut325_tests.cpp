@@ -23,6 +23,8 @@
 
 namespace {
 namespace rl = strix::core::rot_lut325;
+static_assert(rl::prefill_window_rows(257U, 512U) == 257U && rl::prefill_window_rows(513U, 512U) == 512U);
+static_assert(rl::prefill_window_rows(2048U, 1024U) == 1024U && rl::prefill_window_rows(4096U, 999U) == 256U);
 static_assert(rl::prefill_window_rows(0U) == 0U && rl::prefill_window_rows(15U) == 15U);
 static_assert(rl::prefill_window_rows(256U) == 256U && rl::prefill_window_rows(4096U) == 256U);
 namespace g32 = strix::weight::rot_lut;

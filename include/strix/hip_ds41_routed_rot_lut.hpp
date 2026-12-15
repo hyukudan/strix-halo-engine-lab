@@ -89,7 +89,7 @@ public:
         State view;
         if (!active()) return view;
         view.copy_geometry(*this);
-        view.max_rows_ = core::rot_lut325::prefill_window_rows(prompt_rows);
+        view.max_rows_ = hip_rot_lut325::prefill_window_rows(prompt_rows);
         if (!view.max_rows_) throw std::invalid_argument("ds41 routed rot-lut: empty prefill workspace");
         view.banks_ = banks_;
         view.loaded_layers_ = loaded_layers_;

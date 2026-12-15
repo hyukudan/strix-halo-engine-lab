@@ -14,6 +14,8 @@
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
+#include "strix/env_flags.hpp"
+
 #include <type_traits>
 
 namespace strix::hip_rot_lut325::wmma {
@@ -24,7 +26,6 @@ namespace iu8 = strix::core::iu8_wmma;
 
 inline constexpr unsigned kTileM = rl::kWmmaChunk;  // 32 tokens per tile (2 x 16 WMMA tiles)
 inline constexpr unsigned kTileN = 16U;             // 16 output rows per tile (1 x 16 WMMA tile)
-inline constexpr unsigned kTM = kTileM / 16U;       // 2
 inline constexpr unsigned kWaves = 4U;
 inline constexpr unsigned kThreads = kWaves * rl::kLanes;
 
@@ -41,8 +42,8 @@ __device__ __forceinline__ iu8::Fragment decode_b_fragment(const typename Format
             __builtin_bit_cast(int, kw.w[2]), __builtin_bit_cast(int, kw.w[3])};
 }
 
-template <class Format, class Ops>
-__device__ __forceinline__ void accumulate_one_m16(const typename Format::Words& w, const uint4 (&codes)[4][kTileM],
+template <class Format, class Ops, unsigned Rows>
+__device__ __forceinline__ void accumulate_one_m16(const typename Format::Words& w, const uint4 (&codes)[4][Rows],
                                                    const float* steps_base, unsigned m_base, unsigned lane_n,
                                                    float sc, float (&acc)[8]) {
     iu8::Accumulator dot{};
@@ -116,10 +117,13 @@ __device__ __forceinline__ void store_half(float* out, unsigned rows_stride, uns
 
 // LaneMode: 4 (lanes >= 4), 2 (lanes == 2), 1 (lanes == 1). Specializing removes cross-mode LICM
 // address-VGPR bloat and keeps every mode compact with zero register spills.
-// Grid ((rows + 15) / 16, pairs.groups), 128 threads (4 Wave32).
-template <class Ops, class Epilogue, unsigned LaneMode>
-__global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
+// Keep CSR descriptors unchanged. Short tiles reuse the same lane tree, looping
+// over a second tile only for hot experts. Two waves suffice for L=2 at M=16.
+template <class Ops, class Epilogue, unsigned LaneMode, unsigned TileM = kTileM,
+          unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads)>
+__global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     static_assert(LaneMode == 1U || LaneMode == 2U || LaneMode == 4U);
+    static_assert(TileM == 32U || (TileM == 16U && LaneMode != 1U));
     using Format = typename Ops::Format;
     constexpr unsigned kTileBytes = Format::kTileBytes;
     constexpr unsigned M = Epilogue::kMatrices;
@@ -139,7 +143,7 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     if (expert >= w.experts) {
         const unsigned live_n = w.rows - n0 < kTileN ? w.rows - n0 : kTileN;
         const std::size_t total = std::size_t{count} * live_n;
-        for (std::size_t idx = tid; idx < total; idx += kThreads) {
+        for (std::size_t idx = tid; idx < total; idx += Threads) {
             const unsigned p = first + static_cast<unsigned>(idx / live_n);
             const unsigned n = static_cast<unsigned>(idx % live_n);
             w.out[std::size_t{p} * w.rows + n0 + n] = __int_as_float(0x7fc00000);
@@ -162,7 +166,11 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     const std::size_t expert_panel_base = (std::size_t{expert} * w.panels + panel) * w.ksteps * kTileBytes;
 
     const unsigned subs = LaneMode == 4U ? (lanes >> 2U) : 1U;
-    const unsigned stage_row = tid >> 2U;
+    // At M16/L>=4 the two 64-thread halves stage adjacent K groups.
+    // Otherwise all threads cooperate on one group as in the M32 walk.
+    constexpr unsigned stage_groups = Threads / (4U * TileM);
+    const unsigned stage_row = stage_groups == 1U ? tid >> 2U : (tid >> 2U) % TileM;
+    const unsigned first_group = stage_groups == 1U ? 0U : tid / (4U * TileM);
     const unsigned stage_k16 = tid & 3U;
 
     // Single base offset inside any [32][16] float LDS plane: immediate ds offsets cover e = 0..7.
@@ -170,19 +178,19 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 
     union StageOrReduce {
         struct {
-            uint4 codes[kGroupWaves][4][kTileM];
-            float steps[kGroupWaves][kTileM];
+            uint4 codes[kGroupWaves][4][TileM];
+            float steps[kGroupWaves][TileM];
         } stage;
-        float reduce[LaneMode == 4U ? 3U : M][kTileM * kTileN];
+        float reduce[LaneMode == 4U ? 3U : M][TileM * kTileN];
     };
     __shared__ StageOrReduce shared;
     // Tree stack only needed for LaneMode == 4 (lanes in {8, 16, 32}); size 1 placeholder otherwise.
-    __shared__ float tree[LaneMode == 4U ? 3U : 1U][M][LaneMode == 4U ? (kTileM * kTileN) : 1U];
-    __shared__ unsigned s_input[kTileM];
+    __shared__ float tree[LaneMode == 4U ? 3U : 1U][M][LaneMode == 4U ? (TileM * kTileN) : 1U];
+    __shared__ unsigned s_input[TileM];
 
     #pragma unroll 1
-    for (unsigned base = 0U; base < count; base += kTileM) {
-        if (tid < kTileM) {
+    for (unsigned base = 0U; base < count; base += TileM) {
+        if (tid < TileM) {
             const unsigned p = first + base + (base + tid < count ? tid : 0U);
             s_input[tid] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
         }
@@ -200,7 +208,7 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
             #pragma unroll 1
             for (unsigned step = 0U; step < w.ksteps; ++step) {
                 #pragma unroll 1
-                for (unsigned wi = 0U; wi < kGroupWaves; ++wi) {
+                for (unsigned wi = first_group; wi < kGroupWaves; wi += stage_groups) {
                     const unsigned g_i = step * lanes + l_base + wi;
                     const std::size_t at = std::size_t{s_input[stage_row]} * w.groups + g_i;
                     shared.stage.codes[wi][stage_k16][stage_row] =
@@ -216,11 +224,16 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                     for (unsigned m = 0U; m < M; ++m) {
                         const auto words = Format::load(w.tiles[m] + tile_off, tile_lane);
                         const float sc = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
-                        accumulate_two_m16<Format, Ops>(words, shared.stage.codes[my_slot], st_ptr,
-                                                        lane_n, sc, acc0[m], acc1[m]);
+                        if constexpr (TileM == 16U) {
+                            accumulate_one_m16<Format, Ops>(words, shared.stage.codes[my_slot], st_ptr,
+                                                            0U, lane_n, sc, acc0[m]);
+                        } else {
+                            accumulate_two_m16<Format, Ops>(words, shared.stage.codes[my_slot], st_ptr,
+                                                            lane_n, sc, acc0[m], acc1[m]);
+                        }
                     }
                 } else {
-                    const bool active_wave = LaneMode == 2U || wave < kTM;
+                    const bool active_wave = LaneMode == 2U || wave < (TileM / 16U);
                     const unsigned m_base = (LaneMode == 2U ? (wave >> 1U) : wave) * 16U;
                     if (active_wave) {
                         const float* st_ptr = &shared.stage.steps[my_slot][m_base + lane_h];
@@ -237,7 +250,7 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
             }
 
             if constexpr (LaneMode == 1U) {
-                if (wave < kTM && live_row)
+                if (wave < (TileM / 16U) && live_row)
                     store_half<Epilogue>(w.out, w.rows, first, base, count, wave * 16U, lane_h, out_row,
                                          acc0[0], acc0[M - 1U]);
             } else if constexpr (LaneMode == 2U) {
@@ -299,11 +312,12 @@ __global__ __launch_bounds__(kThreads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                 #pragma unroll
                 for (unsigned m = 0U; m < M; ++m) {
                     reduce_half(m, 0U, acc0[m]);
-                    reduce_half(m, 16U * kTileN, acc1[m]);
+                    if constexpr (TileM == 32U) reduce_half(m, 16U * kTileN, acc1[m]);
                 }
                 if (sub + 1U == subs && wave == 0U && live_row) {
                     store_half<Epilogue>(w.out, w.rows, first, base, count, 0U, lane_h, out_row, acc0[0], acc0[M - 1U]);
-                    store_half<Epilogue>(w.out, w.rows, first, base, count, 16U, lane_h, out_row, acc1[0], acc1[M - 1U]);
+                    if constexpr (TileM == 32U)
+                        store_half<Epilogue>(w.out, w.rows, first, base, count, 16U, lane_h, out_row, acc1[0], acc1[M - 1U]);
                 }
             }
         }
@@ -325,7 +339,12 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
                         s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                         panels, s.groups(), 1U};
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
-    if (s.lanes() >= 4U) wmma_walk_a8<Ops, Epilogue, 4U><<<grid, kThreads, 0, stream>>>(w);
+    static const bool short_tiles = envcfg::flag("STRIX_ROT_LUT_WMMA_M16", false, EnvFlagMatch::exact);
+    if (short_tiles && s.lanes() >= 4U)
+        wmma_walk_a8<Ops, Epilogue, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
+    else if (short_tiles && s.lanes() == 2U)
+        wmma_walk_a8<Ops, Epilogue, 2U, 16U><<<grid, 64U, 0, stream>>>(w);
+    else if (s.lanes() >= 4U) wmma_walk_a8<Ops, Epilogue, 4U><<<grid, kThreads, 0, stream>>>(w);
     else if (s.lanes() == 2U) wmma_walk_a8<Ops, Epilogue, 2U><<<grid, kThreads, 0, stream>>>(w);
     else wmma_walk_a8<Ops, Epilogue, 1U><<<grid, kThreads, 0, stream>>>(w);
     return Runtime::last_error();
