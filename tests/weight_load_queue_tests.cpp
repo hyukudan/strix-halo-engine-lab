@@ -1,6 +1,8 @@
 #include "core/weight_load_queue.hpp"
 #include "core/weight_upload_batch.hpp"
 #include "core/weight_slice_loader.hpp"
+#include "strix/cuda/core/l2_policy.hpp"
+#include "strix/cuda/core/staged_upload.hpp"
 
 #include <array>
 
@@ -580,15 +582,26 @@ static void resident_slice_ranges() {
             loader.stats().upload_bytes == raw.size(), "resident load drains queued copies and preserves padding");
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 static void positioned_resident_reads() {
     namespace weight = strix::weight;
     struct TempFile {
-        std::string path = (std::filesystem::temp_directory_path() / "strix-resident-read-XXXXXX").string();
+        std::filesystem::path path;
         TempFile() {
-            const int fd = ::mkstemp(path.data());
+#if defined(__linux__)
+            std::string pattern = (std::filesystem::temp_directory_path() / "strix-resident-read-XXXXXX").string();
+            const int fd = ::mkstemp(pattern.data());
             if (fd < 0) throw std::runtime_error("could not create resident read fixture");
             ::close(fd);
+            path = std::move(pattern);
+#else
+            const auto stamp = static_cast<std::uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            path = std::filesystem::temp_directory_path() /
+                   ("strix-resident-read-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(stamp) + ".bin");
+            std::ofstream touch(path, std::ios::binary | std::ios::trunc);
+            if (!touch.good()) throw std::runtime_error("could not create resident read fixture");
+#endif
         }
         ~TempFile() {
             std::error_code ignored;
@@ -604,8 +617,14 @@ static void positioned_resident_reads() {
         require(out.good(), "write resident read fixture");
     }
     std::shared_ptr<const weight::Source> source;
-    require(static_cast<bool>(weight::open_source(file.path, source)), "open file-backed resident source");
+    require(static_cast<bool>(weight::open_source_path(file.path, source)), "open file-backed resident source");
     const auto named = weight::namespace_source(source, "resident");
+    const std::uint64_t align = weight::resident_source_alignment(*named);
+    require(align >= 1U && align <= 4096U && (align & (align - 1U)) == 0U,
+            "resident alignment is a power of two <= 4096");
+    const auto mem = weight::memory_source(std::as_bytes(std::span<const std::uint8_t>(expected.bytes(), 64U)));
+    require(weight::resident_source_alignment(*mem) == 1U, "memory source alignment stays 1");
+
     const weight::Slice slice{named, {117U, expected.size() - 117U}};
     for (const bool positioned : {false, true}) {
         std::vector<std::uint8_t> destination(static_cast<std::size_t>(slice.range.bytes));
@@ -620,6 +639,28 @@ static void positioned_resident_reads() {
                 std::memcmp(destination.data(), expected.bytes() + slice.range.offset, destination.size()) == 0,
                 "both resident read arms deliver every byte from the same indexed file");
     }
+    // Exercise aligned whole-page + unaligned tail concurrent reads via both FileSource and PositionedFile.
+    {
+        strix::cuda::core::PositionedFile pfile(file.path);
+        require(pfile.is_open(), "positioned file opened");
+        std::vector<std::thread> readers;
+        std::atomic<bool> ok{true};
+        for (unsigned t = 0; t < 4U; ++t) {
+            readers.emplace_back([&, t] {
+                const std::uint64_t off = std::uint64_t{t} * 4096U * 64U;
+                const std::size_t len = 4096U * 32U;
+                alignas(4096) std::array<std::uint8_t, 4096U * 32U> buf{};
+                pfile.read_exact(off, len, buf.data());
+                if (std::memcmp(buf.data(), expected.bytes() + off, len) != 0) ok.store(false);
+                std::array<std::uint8_t, 513U> tail{};
+                const std::uint64_t tail_off = expected.size() - tail.size();
+                pfile.read_exact(tail_off, tail.size(), tail.data());
+                if (std::memcmp(tail.data(), expected.bytes() + tail_off, tail.size()) != 0) ok.store(false);
+            });
+        }
+        for (auto& th : readers) th.join();
+        require(ok.load(), "concurrent PositionedFile aligned and tail reads match source bytes");
+    }
     {
         std::ofstream append(file.path, std::ios::binary | std::ios::app);
         append.put('x');
@@ -631,6 +672,42 @@ static void positioned_resident_reads() {
             "positioned staging rejects a changed file before publishing its bytes");
 }
 #endif
+
+static void staged_chunk_and_l2_policy_plans() {
+    const std::array<std::pair<std::uint64_t, std::size_t>, 2> ranges{{
+        {513U, 4096U * 5U + 700U},
+        {4096U * 10U, 4096U * 4U},
+    }};
+    const auto chunks = strix::cuda::core::plan_aligned_chunks(ranges, 4096U * 2U, 4096U);
+    require(chunks.size() >= 4U, "aligned chunk planner splits multi-page ranges");
+    std::array<std::size_t, 2> covered{0U, 0U};
+    for (const auto& c : chunks) {
+        require(c.range_index < ranges.size() && c.bytes > 0U && c.bytes <= 4096U * 2U, "chunk bounds valid");
+        require(c.range_offset == covered[c.range_index], "chunks are contiguous without gaps");
+        covered[c.range_index] += c.bytes;
+        const std::uint64_t file_off = ranges[c.range_index].first + c.range_offset;
+        if (c.range_offset > 0U && c.range_offset + c.bytes < ranges[c.range_index].second) {
+            require((file_off & 4095U) == 0U && (c.bytes & 4095U) == 0U,
+                    "interior chunks align to page boundaries for direct I/O");
+        }
+    }
+    require(covered[0] == ranges[0].second && covered[1] == ranges[1].second, "all range bytes covered");
+
+    namespace l2 = strix::cuda::core::l2;
+    const int anchor = 0;
+    require(!l2::plan_persisting_window(nullptr, 4096U, 65536U, 32768U).active, "null pointer fails closed");
+    require(!l2::plan_persisting_window(&anchor, 0U, 65536U, 32768U).active, "zero bytes fails closed");
+    require(!l2::plan_persisting_window(&anchor, 4096U, 0U, 32768U).active, "zero window fails closed");
+    require(!l2::plan_persisting_window(&anchor, 4096U, 65536U, 0U).active, "zero persisting budget fails closed");
+    const auto fit = l2::plan_persisting_window(&anchor, 16384U, 65536U, 32768U, 1.0F);
+    require(fit.active && fit.bytes == 16384U && fit.hit_ratio == 1.0F, "in-budget persisting window keeps full ratio");
+    const auto scaled = l2::plan_persisting_window(&anchor, 131072U, 65536U, 32768U, 1.0F);
+    require(scaled.active && scaled.bytes == 65536U && scaled.hit_ratio == 0.5F,
+            "oversized persisting window clamps to max_window and scales hit_ratio");
+    const auto stream_plan = l2::plan_streaming_window(&anchor, 131072U, 65536U);
+    require(stream_plan.active && stream_plan.bytes == 65536U && stream_plan.hit_ratio == 1.0F,
+            "streaming window clamps to max_window");
+}
 
 int main() {
 #ifdef _MSC_VER
@@ -655,9 +732,10 @@ int main() {
         small_budget_ranges();
         gguf_tensor_ranges();
         resident_slice_ranges();
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
         positioned_resident_reads();
 #endif
+        staged_chunk_and_l2_policy_plans();
     } catch (const std::exception& e) {
         std::cerr << "weight load queue tests: " << e.what() << "\n";
         return 1;
