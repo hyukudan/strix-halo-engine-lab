@@ -1366,6 +1366,77 @@ void test_head_agreement(const std::string& dir, const wei::Digest256& checkpoin
     refuses(id_a, id_f16, "head agreement: refuses wide=off vs wide=f16 mismatch");
 }
 
+void test_planned_device_bytes(const std::string& dir, const wei::Digest256& checkpoint) {
+    namespace fs = std::filesystem;
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    const std::string path = (fs::path(dir) / "ds41_planned.rotlut-pack").string();
+    (void)write_pack(path, checkpoint, {{"output.weight", "head", 6U}});
+
+    // Probe must NOT mutate process_declines() when a pack declines (wrong checkpoint / missing file).
+    strix::profile::process_declines().clear();
+    {
+        hy::Request bad;
+        bad.pack = path;
+        bad.checkpoint = digest_of("wrong checkpoint for probe");
+        bad.tier = hy::Tier::fast;
+        const hy::Overlay declined = hy::Overlay::probe(ds::kFamily, bad);
+        check(!declined.on(), "planned device bytes: probe declines wrong checkpoint");
+        check(strix::profile::process_declines().snapshot().empty(),
+              "planned device bytes: probe leaves process_declines empty");
+        check(hy::planned_device_bytes(declined, 64U) == 0U,
+              "planned device bytes: declined overlay plans 0 device bytes");
+        check(!hy::head_shape_admitted(declined, 64U, 256U),
+              "planned device bytes: declined overlay does not admit head shape");
+    }
+
+    // Valid DS41 head pack: verify exact HybridDevice::device_bytes() formula (matrix + A8 codes/scales + optional FP16).
+    hy::Request req;
+    req.pack = path;
+    req.checkpoint = checkpoint;
+    req.tier = hy::Tier::fast;
+    const hy::Overlay ov = hy::Overlay::probe(ds::kFamily, req);
+    check(ov.on(), "planned device bytes: probe admits valid DS41 head pack");
+    const hy::AdmittedSite* head = ov.head();
+    check(head != nullptr && head->bound, "planned device bytes: head is bound");
+    if (head != nullptr) {
+        check(hy::head_shape_admitted(ov, head->rows, head->columns),
+              "planned device bytes: matching (vocab, hidden) admitted");
+        check(!hy::head_shape_admitted(ov, head->rows + 1U, head->columns),
+              "planned device bytes: mismatched vocab refused");
+        check(!hy::head_shape_admitted(ov, head->rows, head->columns + 256U),
+              "planned device bytes: mismatched hidden refused");
+
+        const std::uint64_t mat_whole = wei::rot_lut::resident_bytes(head->bits, head->columns, head->rows);
+        const std::uint64_t mat_half = wei::rot_lut::resident_bytes(head->bits, head->columns, head->rows / 2U);
+        const std::uint64_t a8_16 = 16ULL * (head->columns / 4U) * 4U + 16ULL * (head->columns / 256U) * 4U;
+        const std::uint64_t a8_64 = 64ULL * (head->columns / 4U) * 4U + 64ULL * (head->columns / 256U) * 4U;
+        check(hy::planned_device_bytes(ov, 16U) == mat_whole + a8_16,
+              "planned device bytes: whole head + A8 scratch (16 rows)");
+        check(hy::planned_device_bytes(ov, 64U) == mat_whole + a8_64,
+              "planned device bytes: whole head + A8 scratch (64 rows)");
+        check(hy::planned_device_bytes(ov, 128U) == mat_whole + a8_64,
+              "planned device bytes: A8 scratch caps at kIntegerRows (64)");
+        check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{0U, head->rows / 2U}) == mat_half + a8_64,
+              "planned device bytes: windowed head counts window rows only");
+        check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{head->rows, 1U}) == 0U,
+              "planned device bytes: out-of-range head window returns 0");
+        check(hy::planned_device_bytes(ov, 0U) == 0U, "planned device bytes: 0 max_rows returns 0");
+
+        // Wide FP16 input pack included only for wide == f16 && max_rows >= kWideFromRows.
+        hy::Request req_f16 = req;
+        req_f16.wide = hy::WideRoute::f16;
+        const hy::Overlay ov_f16 = hy::Overlay::probe(ds::kFamily, req_f16);
+        check(hy::planned_device_bytes(ov_f16, 16U) == mat_whole + a8_16,
+              "planned device bytes: wide=f16 below kWideFromRows omits FP16 scratch");
+        check(hy::planned_device_bytes(ov_f16, 64U) == mat_whole + a8_64 + 64ULL * head->columns * 2U,
+              "planned device bytes: wide=f16 at 64 rows includes FP16 scratch");
+    }
+
+    // Exact DS41 production geometry check (V=129280, K=5120, 6-bit G32 = 507,296,768 B resident matrix).
+    check(wei::rot_lut::resident_bytes(6U, 5120U, 129280U) == 507296768ULL,
+          "planned device bytes: DS41 6-bit whole head resident_bytes == 507,296,768 B");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
@@ -1402,6 +1473,7 @@ int main() {
         test_ds41_routed(dir.string(), checkpoint);
         test_auto_plan_hybrid_roles(dir.string());
         test_head_agreement(dir.string(), checkpoint);
+        test_planned_device_bytes(dir.string(), checkpoint);
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

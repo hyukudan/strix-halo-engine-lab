@@ -164,10 +164,11 @@ public:
     [[nodiscard]] std::uint64_t trellis_bytes() const noexcept;
     [[nodiscard]] std::uint64_t trellis_library_bytes() const noexcept;
     // STRIX_HYBRID_ROT_LUT_PACK: what this forward's head step runs after load. "none" (no pack requested),
-    // "declined" (requested, the model's own head serves) or the bound pack's tag (its arithmetic identity '@' the
-    // first 16 hex digits of the pack content identity). The two ranks of a pair compare it at load and refuse a
-    // disagreement; a worker publishes it in its execution identity. trellis_bytes() includes the bound head's rows.
+    // "declined" (requested, the model's own head serves) or the bound pack's content-addressed head identity. The two
+    // ranks of a pair compare it at load and refuse a disagreement; a worker publishes it in its execution identity.
+    // hybrid_bytes() reports HybridDevice::device_bytes() plus any head_rows allocated solely for the hybrid head.
     [[nodiscard]] std::string hybrid_head_identity() const;
+    [[nodiscard]] std::uint64_t hybrid_bytes() const noexcept;
     BatchForward(const BatchForward&) = delete;
     BatchForward& operator=(const BatchForward&) = delete;
 
@@ -289,6 +290,7 @@ public:
     struct Footprint {
         std::uint64_t weights = 0, state_per_slot = 0, workspace = 0, pool = 0;
         std::uint64_t trellis = 0;  // trellis sites on top of the dense weights (they stay loaded), as trellis_bytes()
+        std::uint64_t hybrid = 0;   // hybrid rot-lut overlay (HybridDevice::device_bytes() + any non-HEADOUT head_rows)
     };
     [[nodiscard]] static Footprint footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options);
 

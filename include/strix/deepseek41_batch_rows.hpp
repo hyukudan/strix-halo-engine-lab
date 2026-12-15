@@ -242,6 +242,7 @@ struct BudgetVerdict {
 struct ForwardBytes {
     std::uint64_t weights = 0, trellis = 0, state_per_slot = 0, pool = 0, workspace = 0;
     std::uint32_t slots = 0;
+    std::uint64_t hybrid = 0;  // hybrid rot-lut overlay (HybridDevice::device_bytes() + any non-HEADOUT head_rows)
 };
 // The rank's ledger when the forward loads: its own entries, `held_at_load` (the device's total minus free bytes at
 // that moment: every owner already on the device, of this process or another), and `pending` (the owners the caller
@@ -251,6 +252,7 @@ struct ForwardBytes {
     Residency r;
     r.add("weights", f.weights);
     r.add("trellis", f.trellis);
+    if (f.hybrid != 0U) r.add("hybrid-rot-lut", f.hybrid);
     r.add("slot-state", f.state_per_slot * f.slots);
     r.add("kv-pool", f.pool);
     r.add("step-arena-" + std::to_string(rows) + "r", f.workspace);

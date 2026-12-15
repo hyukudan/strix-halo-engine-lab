@@ -226,22 +226,37 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     return out;
 }
 
-// The row buffer of a requested hybrid head (STRIX_HYBRID_ROT_LUT_PACK) at the configured step limit: the same
-// expression as the constructor's allocation. Reserved for the request; a pack that declines at load leaves it unused.
-std::uint64_t hybrid_head_rows_for(const TargetModel& model, const BatchForwardOptions& options) {
-    if (!strix::weight::hybrid_rot_lut::process_request().on()) return 0U;
+// Device bytes of an admitted hybrid rot-lut overlay head at the configured step limit: the resident HybridDevice
+// image + input packs (`planned_device_bytes`) plus any `head_rows` buffer not already owned by trellis HEADOUT.
+// Declined packs, unbound heads or mismatched shapes return {0, 0} (never charged to residency/footprint).
+struct HybridBytes {
+    std::uint64_t device = 0, head_rows = 0;
+    [[nodiscard]] std::uint64_t total() const noexcept { return device + head_rows; }
+};
+HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions& options, bool trellis_headout,
+                             const strix::weight::hybrid_rot_lut::Overlay& overlay) {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const auto& c = model.config;
+    if (!hy::head_shape_admitted(overlay, c.vocab_size, c.hidden_size)) return {};
+    const std::uint32_t W = BatchForward::configured_row_limit();
     const bool distributed = options.world == 2U;
-    const auto first = ds41::vocab_slice(model.config.vocab_size, 2U, distributed ? options.rank : 0U);
-    return std::uint64_t{distributed ? 1U : 2U} * BatchForward::configured_row_limit() * first.count * sizeof(float);
+    const std::uint32_t head_slices = distributed ? 1U : 2U;
+    const auto first = ds41::vocab_slice(c.vocab_size, 2U, distributed ? options.rank : 0U);
+    return {hy::planned_device_bytes(overlay, W),
+            ds41::extra_hybrid_head_rows_bytes(true, trellis_headout, head_slices, W, first.count)};
 }
 
-// This rank's residency ledger at the configured step limit: the footprint's terms (the step arena and the trellis
-// head rows are sized for that limit), the device bytes already held when the forward loads, and the owners the caller
-// declares it allocates afterwards.
-batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options, std::uint64_t held_at_load) {
+// This rank's residency ledger at the configured step limit: the footprint's terms (the step arena, the trellis
+// head rows and any admitted hybrid overlay are sized for that limit), the device bytes already held when the forward
+// loads, and the owners the caller declares it allocates afterwards.
+batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
+                                std::uint64_t held_at_load, const strix::weight::hybrid_rot_lut::Overlay& overlay) {
+    const auto tb = trellis_bytes_for(model, plan, options);
+    const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, overlay);
     batch_rows::ForwardBytes f;
     f.weights = resident_weight_bytes(model, plan, options);
-    f.trellis = trellis_bytes_for(model, plan, options).total() + hybrid_head_rows_for(model, options);
+    f.trellis = tb.total();
+    f.hybrid = hb.total();
     f.state_per_slot = slot_state_bytes(options);
     f.pool = pool_bytes_for(options);
     f.workspace = workspace_bytes_for(model, options);
@@ -252,10 +267,16 @@ batch_rows::Residency residency(const TargetModel& model, const Plan& plan, cons
 }  // namespace
 
 BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
+    namespace hy = strix::weight::hybrid_rot_lut;
     const auto model = validate_target(read_file(gguf));
     const auto plan = build_decode_plan(model, 0, options.layers);
+    const auto tb = trellis_bytes_for(model, plan, options);
+    const hy::Overlay overlay = hy::process_request().on()
+                                    ? hy::Overlay::probe(ds41::hybrid_rot_lut::kFamily, hy::process_request())
+                                    : hy::Overlay{};
+    const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, overlay);
     return {resident_weight_bytes(model, plan, options), slot_state_bytes(options), workspace_bytes_for(model, options),
-            pool_bytes_for(options), trellis_bytes_for(model, plan, options).total()};
+            pool_bytes_for(options), tb.total(), hb.total()};
 }
 
 BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForwardOptions& options) : impl_(std::make_unique<Impl>()) {
@@ -272,6 +293,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     // An unusable STRIX_DS41_RANK_BUDGET_MIB is refused at load, whatever the step limit (STRIX_DS41_BATCH_ROWS was
     // refused when the limit was resolved).
     (void)batch_rows::parse_budget_mib(::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"));
+    // Open and validate any requested hybrid rot-lut overlay on the host BEFORE budget admission so wide-batch
+    // residency includes the exact HybridDevice::device_bytes() (and excludes declined packs without re-opening later).
+    strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
+    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+        hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime, std::cerr);
+    }
     // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
     // greedy rows only, a route builder that takes the step's rows, and the rank's residency inside its budget.
     if (m.row_capacity > qualified_max_rows) {
@@ -292,7 +321,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         std::size_t free_bytes = 0, total_bytes = 0;
         check(hipMemGetInfo(&free_bytes, &total_bytes), "memory info");
         const std::uint64_t held = total_bytes > free_bytes ? std::uint64_t{total_bytes} - free_bytes : 0U;
-        const auto ledger = residency(m.model, m.plan, options, held);
+        const auto ledger = residency(m.model, m.plan, options, held, hybrid_overlay);
         const auto verdict = batch_rows::check_budget(ledger, rank_budget(total_bytes));
         if (!verdict.fits)
             throw std::runtime_error(wide + "exceeds the rank residency budget (" + batch_rows::describe(ledger, verdict) +
@@ -700,14 +729,11 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.workspace += HipTokenSamplerDevice::scratch_bytes(c.vocab_size, max_rows);
         }
     }
-    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+    if (hybrid_overlay.on()) {
         // The same binding as DeviceForward (the rank command line): the overlay's head as row windows of this
         // process's vocabulary slices. Every refusal is a strix-decline/v1 record of the shared contract; the
         // incumbent head then serves every lane.
-        namespace hy = strix::weight::hybrid_rot_lut;
-        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
-                                                          static_cast<unsigned>(W), std::cerr);
+        m.hybrid = strix::hip_rot_lut::HybridDevice::load(hybrid_overlay, static_cast<unsigned>(W), std::cerr);
         for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
             if (m.distributed() && r != options.rank) continue;
             const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
@@ -737,7 +763,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         const std::uint64_t head_rows_bytes = std::uint64_t{m.head_rows.n} * sizeof(float);
         m.hybrid_head_rows_bytes = ds41::extra_hybrid_head_rows_bytes(
             hybrid_head_on, m.headout, static_cast<std::uint32_t>(slices), static_cast<std::uint32_t>(W), slice_count);
-        m.trellis_device += head_rows_bytes;
+        if (m.headout) m.trellis_device += head_rows_bytes;
     }
     const std::size_t cols = m.model.engram.rows_per_token();
     m.erows = m.track<std::uint8_t>(std::size_t{m.model.engram.layer_ids.size()} * W * cols * 264U);
@@ -860,9 +886,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.slice_logits || options.gather_logits)
         m.logits_host.assign(std::size_t{W} * (options.gather_logits ? c.vocab_size : m.head_slice.count), 0.0F);
     check(hipStreamSynchronize(m.stream), "setup");
+    const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
+    const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay);
+    const bool hybrid_ok = m.hybrid.on()
+                               ? (m.hybrid.device_bytes() + m.hybrid_head_rows_bytes == expected_hybrid.total())
+                               : (m.hybrid_head_rows_bytes == 0U);
     if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(options) ||
         weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options) || pool_bytes() != pool_bytes_for(options) ||
-        m.trellis_device - m.hybrid_head_rows_bytes != trellis_bytes_for(m.model, m.plan, options).total())
+        m.trellis_device != expected_trellis.total() || !hybrid_ok)
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     m.control = Dev<std::uint8_t>(2U * control_bytes);
     if (m.distributed()) {

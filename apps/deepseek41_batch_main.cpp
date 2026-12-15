@@ -972,11 +972,12 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
             const auto f = BatchForward::footprint(a.model, o);
             const auto [free, total] = fwd.device_memory();
             const double mib = 1048576.0;
-            std::printf("footprint: weights %.1f + state %.1f x %u + workspace %.1f + pool %.1f + trellis %.1f = %.1f MiB; "
+            std::printf("footprint: weights %.1f + state %.1f x %u + workspace %.1f + pool %.1f + trellis %.1f + hybrid %.1f = %.1f MiB; "
                         "device in use %.1f MiB of %.1f (free %.1f)\n",
                         static_cast<double>(f.weights) / mib, static_cast<double>(f.state_per_slot) / mib, o.slots,
                         static_cast<double>(f.workspace) / mib, static_cast<double>(f.pool) / mib, static_cast<double>(f.trellis) / mib,
-                        static_cast<double>(f.weights + f.state_per_slot * o.slots + f.workspace + f.pool + f.trellis) / mib,
+                        static_cast<double>(f.hybrid) / mib,
+                        static_cast<double>(f.weights + f.state_per_slot * o.slots + f.workspace + f.pool + f.trellis + f.hybrid) / mib,
                         static_cast<double>(total - free) / mib, static_cast<double>(total) / mib, static_cast<double>(free) / mib);
         }
         if (o.pool_positions != 0U)

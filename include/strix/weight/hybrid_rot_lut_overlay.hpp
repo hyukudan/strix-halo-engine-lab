@@ -254,6 +254,9 @@ public:
     // Opens and admits the pack of `request` for `family`. Never throws for a decline. `log` receives the records.
     [[nodiscard]] static Overlay open(const Family& family, const Request& request, std::string_view regime,
                                       std::ostream& log);
+    // Host-only admission probe (footprint / capacity planning): identical admission rules to open(), without writing
+    // to stderr or mutating profile::process_declines().
+    [[nodiscard]] static Overlay probe(const Family& family, const Request& request);
 
     [[nodiscard]] bool on() const noexcept { return pack_ != nullptr; }
     [[nodiscard]] const rot_lut::PackSummary& summary() const noexcept { return summary_; }
@@ -280,6 +283,7 @@ public:
     [[nodiscard]] std::string describe() const;
 
 private:
+    static Overlay open_impl(const Family& family, const Request& request, std::string_view regime, std::ostream* log);
     std::shared_ptr<const LowbitPack> pack_;
     rot_lut::PackSummary summary_;
     std::vector<AdmittedSite> sites_;
@@ -578,6 +582,44 @@ inline std::string describe(const Family& family, const Resolution& resolution, 
         out += content_hex;
     }
     return out;
+}
+
+// Exact device bytes HybridDevice::load(overlay, max_rows, ..., head_rows) allocates: every bound non-routed matrix
+// (using head_rows.count for a windowed head, else site.rows) plus the A8 input pack (codes + scales for
+// min(max_rows, kIntegerRows)) and, when wide == WideRoute::f16 && max_rows >= kWideFromRows, the FP16 input pack.
+// Returns 0 when the overlay is off, has no bound non-routed site, max_rows == 0, or head_rows lies outside the head.
+[[nodiscard]] inline std::uint64_t planned_device_bytes(const Overlay& overlay, unsigned max_rows,
+                                                        RowWindow head_rows = {}) noexcept {
+    if (!overlay.on() || max_rows == 0U) return 0U;
+    std::uint64_t bytes = 0U;
+    std::uint32_t width = 0U;
+    std::size_t bound_count = 0U;
+    for (const auto& site : overlay.sites()) {
+        if (!site.bound || site.role == Role::routed_expert) continue;
+        const bool head = site.family_role == Role::head;
+        if (head && !head_rows.whole() && !inside(head_rows, site.rows)) return 0U;
+        const bool window = head && !head_rows.whole();
+        const std::uint64_t rows = window ? head_rows.count : site.rows;
+        bytes += rot_lut::resident_bytes(site.bits, site.columns, rows);
+        if (site.columns > width) width = site.columns;
+        ++bound_count;
+    }
+    if (bound_count == 0U) return 0U;
+    const unsigned integer_rows = max_rows < kIntegerRows ? max_rows : kIntegerRows;
+    const std::uint64_t code_bytes = std::uint64_t{integer_rows} * (width / 4U) * sizeof(std::uint32_t);
+    const std::uint64_t scale_bytes = std::uint64_t{integer_rows} * (width / 256U) * sizeof(float);
+    bytes += code_bytes + scale_bytes;
+    if (overlay.request().wide == WideRoute::f16 && max_rows >= kWideFromRows)
+        bytes += std::uint64_t{max_rows} * width * sizeof(std::uint16_t);
+    return bytes;
+}
+
+// True when `overlay` binds a vocabulary head matching the loaded model's (vocab, hidden) geometry.
+[[nodiscard]] inline bool head_shape_admitted(const Overlay& overlay, std::uint64_t vocab,
+                                              std::uint64_t hidden) noexcept {
+    if (!overlay.on()) return false;
+    const AdmittedSite* h = overlay.head();
+    return h != nullptr && h->bound && h->rows == vocab && h->columns == hidden;
 }
 
 // 256-bit SHA-256 digest of a canonical effective head identity string.

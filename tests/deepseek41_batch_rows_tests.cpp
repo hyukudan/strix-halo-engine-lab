@@ -313,6 +313,17 @@ void test_rank_residency() {
     EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib + 1U, pending), at).fits);
     pending.add("one-more-byte", 1U);
     EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib, pending), at).fits);
+
+    // Hybrid rot-lut overlay residency: omitted when 0, charged by name when admitted, and refuses budgets below total.
+    EXPECT(!has(alone, "hybrid-rot-lut", 0U));
+    rows::ForwardBytes with_hybrid = f;
+    with_hybrid.hybrid = 507296768ULL;  // DS41 6-bit G32 head resident matrix
+    const auto hy_ledger = rows::rank_residency(with_hybrid, 32U, 2U * gib, pending);
+    EXPECT(has(hy_ledger, "hybrid-rot-lut", with_hybrid.hybrid));
+    EXPECT(hy_ledger.total() == full.total() + 1U + with_hybrid.hybrid);
+    const auto hy_budget = rows::RankBudget{hy_ledger.total(), "override"};
+    EXPECT(rows::check_budget(hy_ledger, hy_budget).fits);
+    EXPECT(!rows::check_budget(hy_ledger, rows::RankBudget{hy_ledger.total() - 1U, "override"}).fits);
 }
 
 }  // namespace

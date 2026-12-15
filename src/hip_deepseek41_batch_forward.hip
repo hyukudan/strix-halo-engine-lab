@@ -84,6 +84,9 @@ std::string BatchForward::hybrid_head_identity() const {
         strix::weight::hybrid_rot_lut::process_request().on(),
         impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second);
 }
+std::uint64_t BatchForward::hybrid_bytes() const noexcept {
+    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes;
+}
 
 std::string BatchForward::overlay_description() const {
     if (!impl_->overlay) return {};

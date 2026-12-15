@@ -44,7 +44,7 @@ public:
         const auto f = native_footprint(context, slots, rank, world);
         if (f.trellis) throw std::invalid_argument("trellis: pre-load library workspace sizing unavailable");
         strix::deploy::Footprint out;
-        out.weights = f.weights;
+        out.weights = strix::deploy::checked_add(f.weights, f.hybrid);
         // BatchForward's state includes KV rings/carries. Charge the complete state to
         // KV first (never a linear extrapolation across compressed-cache boundaries).
         out.kv_total = strix::deploy::checked_add(strix::deploy::checked_mul(f.state_per_slot, slots), f.pool);
