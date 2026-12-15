@@ -96,6 +96,15 @@ shared planner's window at R rows. The target decides every committed token.
   width 8,192 with five rows), `q8_rows_kernel` reads the weight once for up to 8 rows and the activations
   from memory; per (row, output) it is the declared Q8_0 product, so the bits do not change
   (`STRIX_DS41_DSPARK_WIDE_ROWS=0|1|2`: off, when needed (default), every multi-row linear).
+- **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
+  drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
+  Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,
+  single-head domains and device-gated candidate chains. Ring attention, variable extra rows,
+  transfers and rank exchanges stay outside capture. A failed capture runs eagerly. Launch errors
+  propagate. Cohort receipts count graph segments under `draft` (single) and `draft_lanes`
+  (packed passes). Native batch reports draft totals at shutdown. The device test
+  `strix-hip-ds41-dspark-tests` needs both model files for the eager/replay comparison.
+  Pair identity and complete-workload timing remain open.
 - **Batched draft (opt-in, `STRIX_DS41_DSPARK_BATCH_1PASS=1`):** `DeviceDrafter::draft_batch` with two or more
   contexts runs one forward per pass of up to `STRIX_DS41_DSPARK_BATCH_LANES` contexts (default 16, at most 48)
   instead of one draft per context. The stateless operations (hyper-connection sites, norms, A8 quantization, the

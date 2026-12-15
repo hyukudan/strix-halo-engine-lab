@@ -64,7 +64,7 @@ struct DraftTimes {
 class DeviceDrafter {
 public:
     // Uploads every tensor the drafter reads (draft stages, the target's token embedding and output head).
-    explicit DeviceDrafter(const Weights& weights);
+    explicit DeviceDrafter(const Weights& weights, bool allow_graphs = true);
     ~DeviceDrafter();
     DeviceDrafter(const DeviceDrafter&) = delete;
     DeviceDrafter& operator=(const DeviceDrafter&) = delete;

@@ -32,7 +32,7 @@
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
 //       [--dspark DSPARK.gguf [--dspark-window controller|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
-//        [--dspark-max-inflight 4]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
+//        [--dspark-max-inflight 4] [--no-graphs]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
 //       [--hetero-listen HOST:PORT --hetero-token-file FILE [--hetero-cut 22] [--hetero-groups 2|1]]   (split decode, see below)
 //   strix-deepseek41-serve MODEL.gguf --describe-json: tensormeld/engine-describe-v1 (roles, capabilities, group mode and the
 //       model's parts descriptor, from the file header only)
@@ -282,6 +282,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // shared selector (strix/spec/selector/cohort_arms.hpp) without a drafter
     bool copy_windows = false;
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
+    bool allow_dspark_graphs = true;  // --no-graphs vetoes STRIX_DS41_DSPARK_GRAPHS on this rank
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
     std::uint32_t dspark_max_inflight = UINT32_MAX;
@@ -2004,7 +2005,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
     if (!a.dspark.empty() && a.dspark_ranks == 2U) {  // this rank drafts its half of the device-prefilled requests
         const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
         const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_dspark_graphs);
         strix::deepseek41::BatchSpecOptions so;
         so.vocabulary = a.dspark_vocab;
         so.rank = 1U;
@@ -2688,7 +2689,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (!a.dspark.empty()) {
             w = strix::ds41::dspark::load_weights(a.model, a.dspark);
             dspark_free_before = fwd.device_memory().first;
-            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_dspark_graphs);
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
@@ -4683,8 +4684,8 @@ namespace cohort_dspark = strix::ds41::dspark;
 // of a two-drafter pair allocates half of them, addressed by the slot's rank-local index.
 struct CohortDspark {
     using Owned = strix::deepseek41::serve::OwnedDraftSlots;
-    CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary)
-        : device(weights), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
+    CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary, bool allow_graphs)
+        : device(weights, allow_graphs), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
         device.set_sequences(owned.count());
     }
 
@@ -5012,7 +5013,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     if (const auto contexts = dspark_context_slots(a, rank); contexts != 0U) {  // a rank that owns no slot loads none
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
         const auto free_before = fwd.device_memory().first;
-        drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank), a.dspark_vocab);
+        drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank),
+                                                 a.dspark_vocab, a.allow_dspark_graphs);
         log_dspark_memory(rank, weights->weights, a, free_before, fwd.device_memory().first);
         std::fprintf(stderr, "rank %u: cohort DSpark contexts %u of %u slots (owner-local, drafter ranks %u)\n", rank, contexts, a.slots,
                      draft_ranks);
@@ -5589,6 +5591,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--dspark-window") a.dspark_window = next();
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();
+        else if (s == "--no-graphs") a.allow_dspark_graphs = false;
         else if (s == "--dspark-max-inflight") a.dspark_max_inflight = u32();
         else if (s == "--dspark-seed-rows") a.dspark_seed_rows = u32();
         else if (s == "--hetero-listen") a.hetero_listen = next();
