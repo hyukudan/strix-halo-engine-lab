@@ -170,10 +170,20 @@ public:
     void copy_f32_async(float* d, const float* s, std::size_t n) { std::memcpy(d, s, n * sizeof(float)); }
     void read_ids(const std::uint32_t* d, std::uint32_t n, std::uint32_t* h) { std::memcpy(h, d, n * sizeof(std::uint32_t)); }
     void read_f32(const float* d, std::size_t n, float* h) { std::memcpy(h, d, n * sizeof(float)); }
+    bool sample_verify_rows(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids) {
+        if (!strix::token_sampling_enabled(sampler.policy())) return false;
+        ++device_samples;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const auto off = std::size_t{row + i} * kVocab;
+            ids[i] = sampler.decide(std::span<const float>(logits_.data() + off, kVocab), first + i, nullptr).token;
+        }
+        return true;
+    }
 
     std::uint32_t bound = 0, configured = 0, passes = 0, multi_passes = 0, max_groups = 0, nextn_calls = 0;
     std::uint32_t prompt_passes = 0, widest_prompt = 0, round_draft_passes = 0, widest_verify = 0;
-    std::uint32_t grouped_prompts = 0, mixed_passes = 0;
+    std::uint32_t grouped_prompts = 0, mixed_passes = 0, device_samples = 0;
 
 private:
     struct NextnRows {
@@ -502,7 +512,25 @@ int main() {
             ++arms_run;
         }
     CHECK(arms_run == 6U && f.max_groups >= 4U && f.nextn_calls > 0U);
-    CHECK(f.prompt_passes == 2U * (1U + 4U + 8U) && f.widest_prompt == 20U + 13U * 7U);  // one pass per whole prompt
+    CHECK(be.samples_on_device());
+    {
+        strix::TokenSamplingPolicy sp;
+        sp.temperature = 0.8F;
+        sp.seed = 42U;
+        strix::TokenSampler sampler(sp);
+        std::vector<std::uint32_t> prompt{1, 2, 3};
+        be.prefill(0U, prompt, true);
+        std::uint32_t tok = 5U, top = 0U;
+        const sv::CohortGroup g{0U, 1U};
+        be.verify(std::span(&g, 1U), std::span(&tok, 1U), std::span(&top, 1U));
+        const auto prev_samples = f.device_samples;
+        const auto sampled = be.sample_row(0U, 0U, sampler, 3U);
+        CHECK(f.device_samples == prev_samples + 1U && sampled < kVocab);
+        const std::uint32_t keep = 1U;
+        be.commit(std::span(&keep, 1U));
+        be.release(0U);
+    }
+    CHECK(f.prompt_passes == 2U * (1U + 4U + 8U) + 1U && f.widest_prompt == 20U + 13U * 7U);  // one pass per whole prompt
     std::printf("hy4 slot engine prompt passes %u, widest prompt %u rows\n", f.prompt_passes, f.widest_prompt);
     std::printf("hy4 slot engine tests: PASS (passes %u, multi-group %u, widest %u groups, nextn calls %u)\n", f.passes,
                 f.multi_passes, f.max_groups, f.nextn_calls);

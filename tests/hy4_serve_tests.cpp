@@ -749,9 +749,17 @@ void request_tests() {
 // Publish one byte per token so both multibyte text and every marker cross
 // delivery boundaries. Exercise the actual serial owner and HTTP parser.
 struct ScriptEngine final : sv::GenerationEngine {
-    explicit ScriptEngine(std::string suffix, bool samples) : suffix_(std::move(suffix)), samples_(samples) {}
+    explicit ScriptEngine(std::string suffix, bool samples, bool transforms = false, bool budget = false)
+        : suffix_(std::move(suffix)), samples_(samples), transforms_(transforms), budget_(budget) {}
     std::uint64_t context_tokens() const override { return 8192U; }
     bool supports_sampling() const override { return samples_; }
+    bool supports_logit_transforms() const override { return transforms_; }
+    bool supports_sampled_transforms() const override { return samples_ && transforms_; }
+    bool supports_thinking_budget() const override { return budget_; }
+    bool supports_sampled_thinking_budget() const override { return samples_ && budget_; }
+    std::vector<std::string> constraint_execution_routes() const override {
+        return transforms_ || budget_ ? std::vector<std::string>{"serial-host"} : std::vector<std::string>{};
+    }
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         const auto prompt = ByteTokenizer{}.decode(job.prompt);
         const auto tag = [&](const char* name) { return "<" + std::string(name) + suffix_ + ">"; };
@@ -776,10 +784,20 @@ struct ScriptEngine final : sv::GenerationEngine {
             ++stats.generated_tokens;
         }
         stats.finish = "stop";
+        if (job.constraint && (job.constraint->thinking || job.constraint->transform.active())) {
+            sv::ConstraintVerdict verdict;
+            verdict.status = "complete";
+            verdict.accepting = true;
+            verdict.execution = "serial-host";
+            verdict.profile_rows = stats.generated_tokens;
+            stats.constraint = std::move(verdict);
+        }
         return stats;
     }
     std::string suffix_;
     bool samples_;
+    bool transforms_ = false;
+    bool budget_ = false;
 };
 
 struct Capture final : sv::HttpResponseWriter {
@@ -872,6 +890,74 @@ void streaming_tests() {
         const auto tool_stream = streamed(chat, tools);
         check(tool_stream.find("get_weather") != std::string::npos && tool_stream.find("Paris") != std::string::npos &&
                   tool_stream.find("<tool_call") == std::string::npos, "the tool frame stays out of text deltas");
+    }
+    // Verify --slots 1 serial engine advertising logit_transforms + thinking_budget accepts penalties and
+    // thinking-budget-v1 with HY4's dialect closing marker without HTTP 400.
+    {
+        struct MarkerTokenizer final : sv::ApiTokenizer {
+            std::string marker;
+            explicit MarkerTokenizer(std::string m) : marker(std::move(m)) {}
+            std::vector<std::uint32_t> encode(std::string_view text, bool) const override {
+                std::vector<std::uint32_t> out;
+                for (const char c : text) out.push_back(static_cast<unsigned char>(c));
+                return out;
+            }
+            std::string decode(std::span<const std::uint32_t> ids, bool = false) const override {
+                std::string out;
+                for (const auto id : ids) {
+                    if (id == 300U) out += marker;
+                    else if (id < 256U) out.push_back(static_cast<char>(id));
+                }
+                return out;
+            }
+            std::string token_bytes(std::uint32_t id) const override {
+                if (id == 300U) return marker;
+                if (id < 256U) return std::string(1U, static_cast<char>(id));
+                return {};
+            }
+            std::size_t vocab_size() const override { return 120832U; }
+            std::uint32_t eos_token() const override { return 120025U; }
+            TokenType type(std::uint32_t id) const override {
+                return (id == 300U || id == eos_token()) ? TokenType::control : TokenType::normal;
+            }
+            std::uint32_t find(std::string_view text) const override {
+                if (text == marker) return 300U;
+                if (text.size() == 1U) return static_cast<unsigned char>(text[0]);
+                return eos_token();
+            }
+        };
+        const auto serial_options = h::parse_options({});
+        h::PackFacts facts;
+        facts.dialect.suffix = ":opensource";
+        sv::ApiConfig config;
+        h::bind_api(config, serial_options, facts);
+        sv::SerialSessionService service(config, std::make_shared<MarkerTokenizer>(config.reasoning_end_marker),
+                                         std::make_unique<ScriptEngine>(facts.dialect.suffix, true, true, true));
+        std::jthread owner([&](std::stop_token stop) {
+            const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+            service.runtime().run();
+        });
+        const auto call = [&](const std::string& path, const std::string& fields, int status = 200) {
+            sv::HttpRequest request;
+            request.method = fields.empty() ? "GET" : "POST";
+            request.target = request.path = path;
+            request.headers.emplace_back("content-type", "application/json");
+            if (!fields.empty()) request.body = "{" + fields + "}";
+            Capture response;
+            service.handle(request, response);
+            check(response.status == status, path + " expected HTTP " + std::to_string(status) + " got " +
+                      std::to_string(response.status) + " " + response.body.substr(0, 256));
+            return response.body;
+        };
+        const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+        check(caps.find("penalties")->as_bool() && caps.find("logit_bias")->as_bool() &&
+                  caps.find("thinking_budget")->as_bool() &&
+                  caps.find("thinking_budget_policy")->as_string() == "thinking-budget-v1" &&
+                  caps.find("sampling")->find("sampled_transforms")->as_bool() &&
+                  caps.find("sampling")->find("sampled_thinking_budget")->as_bool(),
+              "serial --slots 1 capabilities advertise penalties, logit_bias, and thinking-budget-v1 with HY4 marker");
+        (void)call(chat, user + R"(,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":0.1)", 200);
+        (void)call(chat, user + R"(,"temperature":0.8,"seed":42,"repetition_penalty":1.1,"thinking_policy":"thinking-budget-v1","thinking_budget_tokens":64)", 200);
     }
 }
 

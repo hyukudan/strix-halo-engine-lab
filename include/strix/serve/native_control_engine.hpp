@@ -11,15 +11,17 @@ public:
     // batch: rows the native loop steps together (1 = one request per step).
     // embed_rows: the native turns read GenerationJob::embeds themselves, so jobs with virtual ids are admitted.
     NativeControlEngine(std::uint64_t context, std::uint32_t slots, std::string error, bool sampling = false,
-                        std::uint32_t batch = 1, bool embed_rows = false)
+                        std::uint32_t batch = 1, bool embed_rows = false, bool logit_transforms = false,
+                        bool thinking_budget = false)
         : error_(std::move(error)) {
         caps_.embed_rows = embed_rows;
         caps_.max_context = context;
         caps_.max_slots = slots;
         caps_.max_batch = batch;
         caps_.owner_control = true;
-        caps_.embed_rows = embed_rows;
         caps_.temperature = caps_.top_k = caps_.top_p = caps_.min_p = caps_.seed = sampling;
+        caps_.logit_transforms = logit_transforms;
+        caps_.thinking_budget = thinking_budget;
     }
 
     void prefill(std::span<const std::uint32_t>, session::KvHandle&) override { unsupported(); }

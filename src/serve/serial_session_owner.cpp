@@ -16,7 +16,8 @@ SerialSessionOwner::SerialSessionOwner(GenerationQueue& queue, GenerationEngine&
     std::function<void(const GenerationStats&)> observe)
     : native_(native),
       engine_(native.context_tokens(), 1, "serial native-control owner has no generic state execution",
-              native.supports_sampling(), 1U, native.supports_embed_rows()),
+              native.supports_sampling(), 1U, native.supports_embed_rows(),
+              native.supports_logit_transforms(), native.supports_thinking_budget()),
       leases_(1, 1, engine_.logical_hooks()),
       runtime_(queue, engine_, leases_, NativeControlEngine::retention_disabled(), owner_hooks(std::move(observe))) {}
 

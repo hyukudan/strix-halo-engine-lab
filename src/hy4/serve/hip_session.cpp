@@ -17,6 +17,7 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
 
@@ -258,6 +259,11 @@ public:
 
     std::uint64_t context_tokens() const override { return options_.context; }
     bool supports_sampling() const override { return kSerialSamples; }
+    bool supports_logit_transforms() const override { return true; }
+    bool supports_sampled_transforms() const override { return kSerialSamples; }
+    bool supports_thinking_budget() const override { return true; }
+    bool supports_sampled_thinking_budget() const override { return kSerialSamples; }
+    std::vector<std::string> constraint_execution_routes() const override { return {"serial-host"}; }
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         sv::GenerationStats stats;
@@ -281,6 +287,18 @@ public:
         sv::CohortRequest request;
         sv::bind_cohort_generation(job, request);
         request.sampler_options.acceptance = SampledAcceptance::coupled;
+        std::shared_ptr<sv::LogitTransformSelection> transform_selection;
+        if (const auto* spec = job.constraint.get(); spec != nullptr) {
+            if (spec->program || spec->logprobs)
+                throw std::invalid_argument("hy4_flash does not execute JSON grammar constraints or logprobs");
+            if (spec->thinking || spec->transform.active()) {
+                transform_selection = std::make_shared<sv::LogitTransformSelection>(
+                    job.constraint, request.prompt.size(), sv::make_job_sampler(job.sampling, request.sampler_options));
+                request.selection = transform_selection;
+                request.selection_reads_logits = true;
+                request.sampling = {};  // LogitTransformSelection owns every draw (penalties / logit_bias / thinking-budget-v1)
+            }
+        }
         if (available < job.max_tokens) request.context_tokens = available;
         request.cancelled = job.client_gone;
         request.publish = job.on_tokens;
@@ -291,6 +309,8 @@ public:
         if (!result.error.empty()) throw std::runtime_error(result.error);
         stats.finish = result.finish;
         stats.generated_tokens = result.ids.size();
+        if (transform_selection)
+            stats.constraint = transform_selection->verdict(result.finish, false, result.drafted > 0U);
         stats.prefill_ms = decoder.prompt_ms();
         stats.decode_ms = decoder.decode_ms();
         stats.cycles = result.steps;
@@ -443,6 +463,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     const auto schedule = layer_pair_schedule(group_policy, local->backend.prompt_group_capacity().burst_rows != 0U,
                                               windows ? native.context : width);
     sv::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     hooks.validate = [vocab = local->stage.vocab()](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.size() < 2U ||
             std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -565,6 +586,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     // replicated session does not carry yet.
     schedule.sampled_drafts = false;
     sv::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     hooks.validate = [vocab = local->forward.config().vocab](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.empty() ||
             std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))

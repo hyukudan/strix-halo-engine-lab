@@ -23,6 +23,7 @@
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/spec/selector/probe_policy.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <array>
@@ -254,6 +255,27 @@ public:
             return;
         }
         f_.read_f32(f_.rows_logits_device() + std::size_t{row} * cfg_.vocab, std::min<std::size_t>(out.size(), cfg_.vocab), out.data());
+    }
+    // GPU sampling hook for PackedSlotCohort (--slots > 1): avoids R x vocab D2H logit copies on sampled requests.
+    std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position)
+        requires requires(Fwd& f, std::span<std::uint32_t> ids) { f.sample_verify_rows(row, sampler, position, ids); } {
+        if (prompt_) {
+            return sampler.decide(f_.slot_prompt_logits(), position, nullptr).token;
+        }
+        std::uint32_t id{};
+        if (!f_.sample_verify_rows(row, sampler, position, std::span(&id, 1))) {
+            std::vector<float> host(cfg_.vocab);
+            read_slot_logits(row, host);
+            return sampler.decide(host, position, nullptr).token;
+        }
+        sampler.count(TokenDecision{id});
+        return id;
+    }
+    bool sample_slot_window(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
+                            std::span<std::uint32_t> ids)
+        requires requires(Fwd& f) { f.sample_verify_rows(row, sampler, first, ids); } {
+        if (prompt_) return false;
+        return f_.sample_verify_rows(row, sampler, first, ids);
     }
     void commit_slots(std::span<const std::uint32_t> keep) {
         f_.commit_slots(keep.data());

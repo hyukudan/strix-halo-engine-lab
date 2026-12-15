@@ -83,16 +83,23 @@ class CohortService final : public sv::SessionService {
         return config;
     }
 
+    static sv::CohortSessionHooks make_hooks(std::uint32_t vocab) {
+        sv::CohortSessionHooks hooks;
+        hooks.shared_thinking_budget = true;
+        hooks.validate = [vocab](const sv::GenerationJob& job) {
+            if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
+            if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");
+            if (job.prompt.size() < 2U ||
+                (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
+                throw std::invalid_argument("invalid hy4_flash prompt");
+        };
+        return hooks;
+    }
+
 public:
     CohortService(const Prepared& p, SessionAssets assets)
         : assets_(std::move(assets)), queue_(std::max(64U, p.options.slots)),
-          cohort_(queue_, *assets_.cohort, assets_.cohort_config, [vocab = assets_.vocab](const sv::GenerationJob& job) {
-              if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
-              if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");
-              if (job.prompt.size() < 2U ||
-                  (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
-                  throw std::invalid_argument("invalid hy4_flash prompt");
-          }),
+          cohort_(queue_, *assets_.cohort, assets_.cohort_config, make_hooks(assets_.vocab)),
           api_(configure(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.context_tokens,
                assets_.cohort->supports_final_logits()) {
         if (!p.options.prompt_u32.empty()) {
@@ -304,7 +311,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     sampling.set("policy", sv::Json("sampling-v1"));
     const bool cohort_logits = options.slots > 1U || options.tensor_pair;
     sampling.set("engine_samples", sv::Json(cohort_logits || kSerialSamples));
-    sampling.set("logit_transforms", sv::Json(cohort_logits));
+    sampling.set("logit_transforms", sv::Json(true));
+    sampling.set("thinking_budget", sv::Json(true));
     if (options.sessions) sampling.set("named_sessions_greedy_only", sv::Json(true));
     auto card = sv::Json::object();
     card.set("temperature", sv::Json(pack.card_temperature));

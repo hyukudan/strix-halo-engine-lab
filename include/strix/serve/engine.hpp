@@ -343,7 +343,10 @@ public:
     // The sampling modes this engine executes; others are rejected or downgraded by the API.
     [[nodiscard]] virtual bool supports_sampling() const { return false; }
     [[nodiscard]] virtual bool supports_constraints() const { return false; }
+    [[nodiscard]] virtual bool supports_logit_transforms() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_transforms() const { return false; }
     [[nodiscard]] virtual bool supports_thinking_budget() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_thinking_budget() const { return false; }
     // GenerationJob::embeds (prompts with provided rows, e.g. images): the serial owner admits them only when true.
     [[nodiscard]] virtual bool supports_embed_rows() const { return false; }
     [[nodiscard]] virtual std::vector<std::string> constraint_execution_routes() const { return {}; }
