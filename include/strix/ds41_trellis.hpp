@@ -187,6 +187,10 @@ public:
     // and before any graph capture; enqueue on an unreserved stream throws). Generic calls share scratch; split-K
     // counter banks are separate per stream, geometry, bits and submitted row count.
     void reserve(void* stream, std::uint32_t max_rows);
+    // Gives back `stream`'s workspace, staging and every plan bound to them (after synchronizing the stream), so an
+    // object that reserved its own stream on a shared context (the device prefill) can be destroyed and another
+    // reserve its stream later. No-op for a stream that holds no workspace.
+    void release(void* stream) noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;  // prepared weights
     // Reserved per-stream memory: x / y staging (8 rows of the widest site) and the library workspace.
     [[nodiscard]] std::uint64_t staging_bytes() const noexcept;
@@ -220,6 +224,12 @@ private:
 // workspace.
 void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
                             std::size_t y_stride, bool accumulate, void* stream);
+// The same products, every chunk staged through the stream's workspace (x copied in, y copied or added out): the
+// library sees one input and one output address per stream, so a prepared-plan build binds one plan per (site, row
+// count) however many row addresses a long run walks (the device prefill: thousands of 8-row chunks per site). A
+// chunk's rows are submitted with the same row count as enqueue_trellis_linear (same R class, same bits per row).
+void enqueue_trellis_linear_staged(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
+                                   std::size_t y_stride, bool accumulate, void* stream);
 
 // STRIX_DS41_TRELLIS_HEADOUT=1 (default off; read once): the trellis LM head's adapter without staging copies.
 // Also lets enqueue_trellis_linear submit a single-row chunk in place whatever its strides (one row is contiguous).
