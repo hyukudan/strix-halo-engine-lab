@@ -260,8 +260,14 @@ void test_classify() {
     // DeepSeek-V4.1 (GGUF names)
     check(role(ds::kFamily, "output.weight") == Role::head, "ds41 head");
     check(role(ds::kFamily, "blk.3.attn_q_b.weight") == Role::dense && role(ds::kFamily, "blk.40.attn_output_a.weight") == Role::dense &&
-              role(ds::kFamily, "blk.7.indexer.attn_q_b.weight") == Role::dense,
-          "ds41 attention projections are dense");
+              role(ds::kFamily, "blk.1.engram_kv.weight") == Role::dense,
+          "ds41 attention and engram_kv projections are dense");
+    check(role(ds::kFamily, "blk.7.indexer.attn_q_b.weight") == Role::unknown &&
+              role(ds::kFamily, "blk.2.indexer.proj.weight") == Role::unknown &&
+              role(ds::kFamily, "blk.2.attn_compressor_kv.weight") == Role::unknown &&
+              role(ds::kFamily, "blk.2.attn_compressor_gate.weight") == Role::unknown &&
+              role(ds::kFamily, "blk.1.engram_gate.weight") == Role::unknown,
+          "ds41 indexer, attn_compressor and engram_gate stay protected outside the overlay");
     check(role(ds::kFamily, "blk.3.ffn_gate_shexp.weight") == Role::shared_expert && role(ds::kFamily, "blk.3.ffn_down_shexp.weight") == Role::shared_expert,
           "ds41 shared expert");
     for (const char* bank : {"blk.3.ffn_gate_exps.weight", "blk.3.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"})
@@ -828,16 +834,22 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               ds::classify("layers.1.ffn.shared_experts.w2.weight").role == Role::shared_expert && ds::classify("layers.1.attn.wkv.weight").role == Role::dense &&
               ds::classify("output.weight").role == Role::head && ds::classify("lm_head.weight").role == Role::head &&
               ds::classify("head.weight").role == Role::head && ds::classify("blk.3.attn_q.weight").role == Role::dense &&
-              ds::classify("layers.2.indexer.wq_b.weight").role == Role::dense &&
-              ds::classify("layers.2.attn.indexer.wk.weight").role == Role::dense &&
-              ds::classify("layers.2.indexer.weights_proj.weight").role == Role::dense &&
+              ds::classify("blk.1.engram_kv.weight").role == Role::dense &&
+              ds::classify("layers.1.engram_kv.weight").role == Role::dense &&
+              ds::classify("blk.7.indexer.attn_q_b.weight").role == Role::unknown &&
+              ds::classify("blk.2.attn_compressor_kv.weight").role == Role::unknown &&
+              ds::classify("blk.2.attn_compressor_gate.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.wq_b.weight").role == Role::unknown &&
+              ds::classify("layers.2.attn.indexer.wk.weight").role == Role::unknown &&
+              ds::classify("layers.2.indexer.weights_proj.weight").role == Role::unknown &&
+              ds::classify("layers.2.attn.compressor_kv.weight").role == Role::unknown &&
               ds::classify("layers.1.attn_norm.weight").role == Role::unknown &&
               ds::classify("layers.2.indexer.k_norm.weight").role == Role::unknown &&
               ds::classify("layers.2.indexer.index_kpool_compress_ape.weight").role == Role::unknown &&
               ds::classify("layers.2.attn.sinks.weight").role == Role::unknown &&
               ds::classify("layers.1.ffn.gate.weight").role == Role::unknown &&
               ds::classify("blk.3.attn_q.weight#1").role == Role::unknown,
-          "ds41 classify: both namings (including lm_head, head and indexer)");
+          "ds41 classify: both namings (engram_kv dense; indexer and attn_compressor protected in BF16)");
     check(ds::routed_identity(hy::kRoutedBits) == ds::kRoutedIdentity325 && ds::routed_identity(hy::kRouted275Bits) == ds::kRoutedIdentity275 &&
               ds::routed_identity(6U).empty(),
           "ds41 routed identities by width");
@@ -1250,11 +1262,34 @@ void test_auto_plan_hybrid_roles(const std::string& dir) {
     check_family("ds41-gguf", ds::kFamily,
                  {"output.weight", "blk.0.attn_q_a.weight", "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_down_shexp.weight"},
                  ap::Mix::lut6, false);
-    // DS41 (released safetensors names: lm_head, attn, indexer, shared_experts, routed experts 275).
+    // DS41 (released safetensors names: lm_head, attn, engram_kv, shared_experts, routed experts 275; indexer/compressor excluded).
     check_family("ds41-safetensors", ds::kRoutedFamily,
-                 {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.2.indexer.wq_b.weight",
+                 {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.1.engram_kv.weight",
                   "layers.0.ffn.shared_experts.w1.weight", "layers.0.ffn.experts.0.w1.weight"},
                  ap::Mix::lut275_6, true);
+    // Verify auto_plan leaves indexer and attn_compressor untouched (protected in BF16).
+    {
+        const std::vector<std::pair<std::string, const SourceMatrix*>> items{
+            {"lm_head.weight", &m},
+            {"layers.2.indexer.wq_b.weight", &m},
+            {"blk.2.indexer.attn_q_b.weight", &m},
+            {"blk.2.attn_compressor_kv.weight", &m},
+            {"blk.2.attn_compressor_gate.weight", &m},
+        };
+        const std::string ckpt_path = dir + "/auto-ds41-protected.safetensors";
+        write_st(ckpt_path, items);
+        wei::PackCheckpoint ckpt;
+        check(static_cast<bool>(wei::PackCheckpoint::open(ckpt_path, ckpt)), "ds41 protected: open fixture");
+        ap::Options opts;
+        opts.mix = ap::Mix::lut275_6;
+        const ap::Plan plan = ap::make(ckpt,
+                                       ap::RoleClassifier([&](std::string_view tensor) {
+                                           return ap::hybrid_classification(ds::kRoutedFamily.classify(tensor).role);
+                                       }),
+                                       opts);
+        check(plan.lines.size() == 1U && plan.lines[0].tensor == "lm_head.weight" && plan.skipped.empty(),
+              "ds41 auto_plan protects indexer and attn_compressor in BF16");
+    }
     // GLM (module names: head, dense, shared-expert, MTP layer-45 drafter, routed-expert 325).
     check_family("glm", glm::kFamily,
                  {"lm_head.weight", "model.language_model.layers.3.self_attn.q_proj.weight",

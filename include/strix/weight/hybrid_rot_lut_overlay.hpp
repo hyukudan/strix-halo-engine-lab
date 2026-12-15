@@ -436,9 +436,11 @@ inline Site classify_gguf_names(std::string_view tensor) noexcept {
     const auto has = [&](std::string_view part) { return tensor.find(part) != std::string_view::npos; };
     if (tensor.ends_with("_exps.weight")) return {Role::routed_expert, 0U, 0U};
     if (tensor == "output.weight") return {Role::head, 0U, 0U};
-    if (has("norm") || has("ffn_gate_inp") || has("sinks") || has("embd") || !tensor.ends_with(".weight")) return {};
+    if (has("norm") || has("ffn_gate_inp") || has("sinks") || has("embd") || has(".indexer.") || has("attn_compressor_") ||
+        !tensor.ends_with(".weight"))
+        return {};
     if (tensor.ends_with("_shexp.weight")) return {Role::shared_expert, 0U, 0U};
-    if (tensor.starts_with("blk.") && (has(".attn_") || has(".attn.") || has(".ffn_") || has(".indexer."))) return {Role::dense, 0U, 0U};
+    if (tensor.starts_with("blk.") && (has(".attn_") || has(".attn.") || has(".ffn_") || has(".engram_kv."))) return {Role::dense, 0U, 0U};
     return {};
 }
 

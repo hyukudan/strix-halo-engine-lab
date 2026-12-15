@@ -108,17 +108,20 @@ namespace detail {
 
 // Both namings: a routed matrix by parse_routed; then the GGUF map, and for the released safetensors names the head
 // (lm_head.weight, head.weight), shared expert (layers.L.ffn.shared_experts.wN.weight), attention projections
-// (layers.L.attn.w*.weight) and sparse-attention indexer projections (layers.L.*indexer.*.weight, norms/sinks/ape excluded).
+// (layers.L.attn.w*.weight) and Engram KV projections (layers.L.engram_kv.weight). Sparse-attention indexer
+// projections (.indexer.) and KV compressor projections (attn_compressor_* / compressor) are excluded so they remain
+// in BF16 (protecting long-context block selection and KV compression).
 [[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
     if (parse_routed(tensor)) return {hy::Role::routed_expert, 0U, 0U};
     if (tensor.find('#') != std::string_view::npos) return {};
     if (const hy::Site site = hy::classify_gguf_names(tensor); site.role != hy::Role::unknown) return site;
     if (tensor == "lm_head.weight" || tensor == "head.weight") return {hy::Role::head, 0U, 0U};
     if (!tensor.starts_with("layers.") || !tensor.ends_with(".weight") || tensor.find("norm") != std::string_view::npos ||
-        tensor.find("sinks") != std::string_view::npos || tensor.find("_ape.") != std::string_view::npos)
+        tensor.find("sinks") != std::string_view::npos || tensor.find("_ape.") != std::string_view::npos ||
+        tensor.find(".indexer.") != std::string_view::npos || tensor.find("compressor") != std::string_view::npos)
         return {};
     if (tensor.find(".ffn.shared_experts.w") != std::string_view::npos) return {hy::Role::shared_expert, 0U, 0U};
-    if (tensor.find(".attn.w") != std::string_view::npos || tensor.find(".indexer.") != std::string_view::npos)
+    if (tensor.find(".attn.w") != std::string_view::npos || tensor.find(".engram_kv.") != std::string_view::npos)
         return {hy::Role::dense, 0U, 0U};
     return {};
 }
