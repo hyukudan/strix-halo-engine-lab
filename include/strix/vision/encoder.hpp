@@ -282,6 +282,7 @@ struct EncoderPlan {
     unsigned head_pad = 0;        // head dim as the attention core sees it (64 or 80)
     unsigned mlp_chunk_rows = 0;  // rows per MLP chunk
     std::size_t weight_bytes = 0, fixed_bytes = 0, mlp_bytes = 0;
+    std::size_t pinned_host_bytes = 0;
     std::size_t workspace_bytes() const { return fixed_bytes + mlp_bytes; }
 };
 bool hip_supported(const EncoderConfig&, std::string* why = nullptr);  // shapes the shared cores take

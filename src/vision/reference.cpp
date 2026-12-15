@@ -296,6 +296,7 @@ EncoderPlan plan(const EncoderConfig& c, unsigned rows, unsigned tiles, const En
     p.head_pad = g.dp;
     p.mlp_chunk_rows = g.chunk;
     p.weight_bytes = layout::weight_bytes(c);
+    p.pinned_host_bytes = g.patches + g.pos + 2U * g.trig;  // workspace prefix before x
     p.fixed_bytes = g.fixed();
     p.mlp_bytes = g.mlp();
     return p;

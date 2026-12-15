@@ -105,7 +105,9 @@ void memory_terms() {
     CHECK(m.splice_staging == 4096ULL * 5120U * 2U + 256U);
     CHECK(m.rows_per_image == std::uint64_t{adapter.max_span_rows()} * 5120U * 2U);
     CHECK(m.splice_growth == m.splice_staging);
-    CHECK(m.device_once() == m.tower_weights + m.tower_workspace + m.projector_panels + 2U * m.splice_staging);
+    CHECK(m.projector_workspace == (152ULL << 20U));
+    CHECK(m.pinned_host == 6075ULL * 1048576U / 100U);
+    CHECK(m.device_once() == m.tower_weights + m.tower_workspace + m.projector_panels + m.projector_workspace + 2U * m.splice_staging);
 
     const std::uint64_t GiB = 1ULL << 30U;
     serve::CapacityPool device{"device", 8 * GiB, 1 * GiB, {GiB / 4, 0}};
@@ -114,6 +116,7 @@ void memory_terms() {
     ds::add_vision_capacity(device, host, m, 4);
     const auto after = serve::report_slot_capacity({device, host});
     CHECK(device.headroom_bytes == 1 * GiB + m.device_once());
+    CHECK(host.headroom_bytes == GiB + m.pinned_host);
     CHECK(host.cost.retained_bytes == 1 * GiB + 4 * m.rows_per_image);
     CHECK(before.slots >= 2 && after.slots < before.slots && after.slots >= 1);
     CHECK(after.limiting == before.limiting);

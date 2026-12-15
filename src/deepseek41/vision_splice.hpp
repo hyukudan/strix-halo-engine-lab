@@ -35,12 +35,14 @@ struct VisionMemory {
     std::uint64_t tower_weights = 0;     // vision::plan: FP16 panels of the tower
     std::uint64_t tower_workspace = 0;   // vision::plan: fixed + MLP chunk buffers at the largest image
     std::uint64_t projector_panels = 0;  // aligner panels, built on the first projection (not in vision::plan)
+    std::uint64_t projector_workspace = 0;
+    std::uint64_t pinned_host = 0;
     std::uint64_t splice_staging = 0;    // DevicePrefill staging of provided rows, at its bound
     std::uint64_t splice_growth = 0;     // old allocation remains live while replacement is allocated
     // host, per image a lane references (EmbedTable rows; the EmbedCache has its own budget)
     std::uint64_t rows_per_image = 0;
     [[nodiscard]] std::uint64_t device_once() const noexcept {
-        return tower_weights + tower_workspace + projector_panels + splice_staging + splice_growth;
+        return tower_weights + tower_workspace + projector_panels + projector_workspace + splice_staging + splice_growth;
     }
 };
 
@@ -53,6 +55,10 @@ struct VisionMemory {
     m.tower_weights = p.weight_bytes;
     m.tower_workspace = p.workspace_bytes();
     m.projector_panels = adapter.projector_weight_elements() * 2U;
+    // Resident raster projector: px, py, pact, py2, and the two split operands.
+    const std::uint64_t x = c.aligner_inputs(), y = c.projection_size;
+    m.projector_workspace = sizeof(float) * c.max_image_tokens * (x + 4U * y + std::max(x, y));
+    m.pinned_host = p.pinned_host_bytes;
     m.splice_staging = session::embed_splice_staging_bytes(max_run_rows, c.projection_size) + 256U;
     m.splice_growth = m.splice_staging;  // conservative peak: both allocations can approach the bound
     m.rows_per_image = std::uint64_t{adapter.max_span_rows()} * c.projection_size * 2U;
@@ -64,6 +70,7 @@ struct VisionMemory {
 inline void add_vision_capacity(serve::CapacityPool& device, serve::CapacityPool& host, const VisionMemory& m,
                                 std::uint32_t images_per_slot) {
     device.headroom_bytes += m.device_once();
+    host.headroom_bytes += m.pinned_host;
     host.cost.retained_bytes += m.rows_per_image * images_per_slot;
 }
 
