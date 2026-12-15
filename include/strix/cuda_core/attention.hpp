@@ -374,6 +374,11 @@ private:
                                                        const __nv_bfloat16*, const __nv_bfloat16*, std::uint32_t,
                                                        std::uint32_t, float*, FlashPipe, unsigned*,
                                                        PreparedProjectedLaunch&, bool&);
+    friend cudaError_t prepare_prepared_bf16_projected(const AttentionDims&, const PreparedBf16Flash&,
+                                                       const PreparedBf16Projection&, const float*,
+                                                       attn::kv_grouped_rows::Pages, kv::Form, std::uint32_t,
+                                                       std::uint32_t, float*, FlashPipe, unsigned*,
+                                                       PreparedProjectedLaunch&, bool&);
     friend cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch&, cudaStream_t);
     FlashPipe pipe_ = FlashPipe::pad2;
     int smem_bytes_ = 0;
@@ -385,6 +390,8 @@ private:
     const float* q_ = nullptr;
     const __nv_bfloat16* k_cache_ = nullptr;
     const __nv_bfloat16* v_cache_ = nullptr;
+    attn::kv_grouped_rows::Pages pages_{};
+    kv::Form kv_form_ = kv::Form::bf16;
     std::uint32_t pos0_ = 0, rows_ = 0;
     float* out_ = nullptr;
     unsigned* failure_ = nullptr;
@@ -404,6 +411,13 @@ private:
                                                           std::uint32_t pos0, std::uint32_t rows, float* out,
                                                           FlashPipe pipe, unsigned* failure,
                                                           PreparedProjectedLaunch& launch, bool& declined);
+// Paged K/V form of the projected prompt flash: same projected bias chain and finite contract over page-addressed K/V.
+[[nodiscard]] cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                                          const PreparedBf16Projection& projection, const float* q,
+                                                          attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                                          std::uint32_t pos0, std::uint32_t rows, float* out,
+                                                          FlashPipe pipe, unsigned* failure,
+                                                          PreparedProjectedLaunch& launch, bool& declined);
 cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch& launch, cudaStream_t stream);
 
 // A whole projected append (K/V store, then the projected flash, then the finite check), prepared once: the flash
@@ -420,6 +434,11 @@ private:
                                                     const float*, __nv_bfloat16*, __nv_bfloat16*, std::uint32_t,
                                                     std::uint32_t, float*, FlashPipe, unsigned*,
                                                     PreparedProjectedAppend&, bool&);
+    friend cudaError_t prepare_append_prepared_bf16(const AttentionDims&, const PreparedBf16Flash&,
+                                                    const PreparedBf16Projection&, const float*, const float*,
+                                                    const float*, attn::kv_grouped_rows::Pages, kv::Form, kv::Writer,
+                                                    std::uint32_t, std::uint32_t, float*, FlashPipe, unsigned*,
+                                                    PreparedProjectedAppend&, bool&);
     friend cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend&, cudaStream_t, bool);
     PreparedProjectedLaunch launch_;
     AttentionDims dims_{};
@@ -429,6 +448,9 @@ private:
     const float* sinks_ = nullptr;
     __nv_bfloat16* k_cache_ = nullptr;
     __nv_bfloat16* v_cache_ = nullptr;
+    attn::kv_grouped_rows::Pages pages_{};
+    kv::Form kv_form_ = kv::Form::bf16;
+    kv::Writer kv_writer_ = kv::Writer::standard;
     std::uint32_t pos0_ = 0, rows_ = 0;
     bool wrapped_ = false;
     float* out_ = nullptr;
@@ -441,6 +463,13 @@ private:
                                                        const PreparedBf16Projection& projection, const float* q,
                                                        const float* k, const float* v, __nv_bfloat16* k_cache,
                                                        __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
+                                                       float* out, FlashPipe pipe, unsigned* failure,
+                                                       PreparedProjectedAppend& append, bool& declined);
+[[nodiscard]] cudaError_t prepare_append_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                                       const PreparedBf16Projection& projection, const float* q,
+                                                       const float* k, const float* v,
+                                                       attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                                       kv::Writer writer, std::uint32_t pos0, std::uint32_t rows,
                                                        float* out, FlashPipe pipe, unsigned* failure,
                                                        PreparedProjectedAppend& append, bool& declined);
 cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream,

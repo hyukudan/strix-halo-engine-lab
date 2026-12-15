@@ -1354,11 +1354,61 @@ cudaError_t prepare_append_prepared_bf16(const AttentionDims& d, const PreparedB
     return cudaSuccess;
 }
 
+cudaError_t prepare_append_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                         const PreparedBf16Projection& projection, const float* q, const float* k,
+                                         const float* v, attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                         kv::Writer writer, std::uint32_t pos0, std::uint32_t rows, float* out,
+                                         FlashPipe pipe, unsigned* failure, PreparedProjectedAppend& append,
+                                         bool& declined) {
+    namespace pk = attn_core::paged_kv;
+    append = {};
+    declined = true;
+    const pk::Append pk_append{pages, k, v, pos0, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped,
+                               failure, writer};
+    if (!pk::valid(pk_append)) return cudaSuccess;
+    if (auto status = prepare_prepared_bf16_projected(d, prepared, projection, q, pages, form, pos0, rows, out, pipe,
+                                                      failure, append.launch_, declined);
+        status != cudaSuccess || declined) return status;
+    const std::size_t kv_bytes = std::size_t{rows} * d.kv_heads * d.head_dim * sizeof(float);
+    if (!core::reads_disjoint_from_writes({{k, kv_bytes}, {v, kv_bytes}}, {{failure, sizeof(unsigned)}})) {
+        append = {};
+        declined = true;
+        return cudaSuccess;
+    }
+    append.dims_ = d;
+    append.q_ = q;
+    append.k_ = k;
+    append.v_ = v;
+    append.sinks_ = prepared.sinks;
+    append.pages_ = pages;
+    append.kv_form_ = form;
+    append.kv_writer_ = writer;
+    append.pos0_ = pos0;
+    append.rows_ = rows;
+    append.wrapped_ = prepared.wrapped;
+    append.out_ = out;
+    append.failure_ = failure;
+    return cudaSuccess;
+}
+
 cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream, bool kv_written) {
     if (!append.admitted()) return cudaErrorInvalidValue;  // never prepared, or the preparation was refused
     const auto hook = append_boundary_hook.load(std::memory_order_relaxed);  // read once per submission
-    auto status = kv_written ? cudaSuccess : kv_store_prepared_bf16(append.dims_, append.k_, append.v_, append.k_cache_, append.v_cache_, append.pos0_,
-                                         append.rows_, append.wrapped_, stream);
+    cudaError_t status = cudaSuccess;
+    if (!kv_written) {
+        if (append.pages_) {
+            namespace pk = attn_core::paged_kv;
+            const pk::Append pk_append{append.pages_, append.k_, append.v_, append.pos0_, append.rows_,
+                                       append.dims_.kv_heads, append.dims_.head_dim, append.dims_.max_positions,
+                                       append.wrapped_, append.failure_, append.kv_writer_};
+            status = attn::kv_grouped_rows::dispatch(append.kv_form_, [&]<kv::Form F>() {
+                return pk::enqueue<F>(pk_append, stream, nullptr);
+            }, cudaErrorNotSupported);
+        } else {
+            status = kv_store_prepared_bf16(append.dims_, append.k_, append.v_, append.k_cache_, append.v_cache_,
+                                            append.pos0_, append.rows_, append.wrapped_, stream);
+        }
+    }
     if (status != cudaSuccess) return status;
     if (hook) hook();  // test seam: null in production
     status = launch_prepared_bf16_projected(append.launch_, stream);
