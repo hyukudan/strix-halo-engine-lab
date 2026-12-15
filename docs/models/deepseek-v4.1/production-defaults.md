@@ -14,7 +14,8 @@ require a restart. Native bitwise identity and timing are pending.
   Groups longer than 16 repeat weight decoding for the next tile.
   Set to `0` for the original 32-row tiles.
 - `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
-  from 256 to 512 rows. The other experimental cap is `1024`. The memory estimate uses the same limit. This can
+  from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
+  The memory estimate uses the same limit. This can
   increase peak memory or reduce the admitted prompt capacity. Set to `256`
   to restore the original bound.
 

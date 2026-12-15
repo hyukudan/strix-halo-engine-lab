@@ -233,7 +233,7 @@ void clear_allocation_error() {
 
 // Layer-local views of the serial DS41 plan. Residuals, positions, cache
 // entries, index results, routes and x/y survive one or more boundaries and
-// stay outside. Only compact row-split W4A4 uses the shared arena planner.
+// stay outside. Compact row-split execution uses the shared arena planner.
 struct LayerTemps {
     Dev<std::uint8_t> arena;
     Dev<float> qr, kv, ckv, cscore, iq, iw, peer_kv, peer_ckv, peer_cscore;
@@ -488,7 +488,9 @@ std::uint32_t split_threshold(const PrefillOptions& options) {
 ds41::w4a4_cache::RowStorage prefill_row_storage(const PrefillOptions& o, std::size_t total, std::uint32_t split_min) {
     namespace gemm = ::strix::moe_core::expert_gemm;
     const bool split = o.world == 2U && o.row_split;
-    const bool compact = split && !o.expert_tp && !o.group_members && gemm::override_from_env() == gemm::Override::w4a4;
+    const bool external = o.hybrid_banks && o.hybrid_banks->covers_layers(o.first_layer, o.layers);
+    const bool compact = split && !o.group_members &&
+                         (external || (!o.expert_tp && gemm::override_from_env() == gemm::Override::w4a4));
     return ds41::w4a4_cache::row_storage(total, o.window_rows, split_min, split, compact);
 }
 
