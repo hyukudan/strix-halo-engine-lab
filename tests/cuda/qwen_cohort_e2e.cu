@@ -111,7 +111,7 @@ static void prefill(qp::Prefill& p, qp::SessionId s, const Prompt& pr, bool chun
     while (at < pr.n - 1) at = p.prefill_chunk(s, pr.tokens, pr.n - 1, at, 256);
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if (argc < 7) {
         std::fprintf(stderr, "usage: qwen_cohort_e2e tables rope max_positions tokens[,tokens2..] N G [gate|wide|bench]\n");
         return 1;
@@ -878,4 +878,7 @@ int main(int argc, char** argv) {
     std::printf("moe_rows %s\n", p.moe_rows_receipt_json().c_str());
     std::printf("%s\n", bad == 0 ? "COHORT GATE PASS" : "COHORT GATE FAIL");
     return bad == 0 ? 0 : 3;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "qwen_cohort_e2e: %s\n", e.what());
+    return 2;
 }
