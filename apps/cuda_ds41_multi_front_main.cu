@@ -36,7 +36,10 @@
 #include <unistd.h>
 #endif
 
+#include "strix/cuda/ds41_attention.hpp"
+#include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_prefill.hpp"
+#include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_weights.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/ds41_pipeline_multi.hpp"
@@ -328,7 +331,7 @@ int main(int argc, char** argv) {
     std::string stage, token_file, tiers, json_out;
     std::uint32_t cut = 22, slots = 8, sessions = 1;
     double connect_wait = 600.0;
-    bool spin = true, boost = true;
+    bool spin = true, boost = true, dsrtxk_on = true, fuse_on = true, pdl_on = true, attn_pf_on = true;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> std::string {
@@ -346,6 +349,12 @@ int main(int argc, char** argv) {
         else if (a == "--overlay") o.weights_overlay = next();
         else if (a == "--fuse-hc") o.decode_fuse_hc = true;
         else if (a == "--fuse-shared") o.decode_fuse_shared = true;
+        else if (a == "--fuse-off") fuse_on = false;
+        else if (a == "--dsrtxk-off") { dsrtxk_on = false; pdl_on = false; attn_pf_on = false; }
+        else if (a == "--no-pdl") pdl_on = false;
+        else if (a == "--pdl") pdl_on = true;
+        else if (a == "--no-attn-pf") attn_pf_on = false;
+        else if (a == "--attn-pf") attn_pf_on = true;
         else if (a == "--trellis-shexp") o.trellis_shexp = next();
         else if (a == "--connect-wait") connect_wait = std::stod(next());
         else if (a == "--sessions") sessions = u32();
@@ -355,6 +364,17 @@ int main(int argc, char** argv) {
         else if (a == "--eager") o.decode_graphs = false;
         else usage(("unknown option " + a).c_str());
     }
+    if (!fuse_on) o.decode_fuse_hc = o.decode_fuse_shared = false;
+    if (!dsrtxk_on) {
+        o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = false;
+        o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = false;
+    }
+    o.decode_pdl = pdl_on;
+    strix::ds41::cuda::set_q8_r1(dsrtxk_on);
+    strix::ds41::cuda::set_hc_norm_cluster(dsrtxk_on);
+    strix::ds41::cuda::set_router_v2_form(dsrtxk_on ? 2 : 0);
+    if (dsrtxk_on) strix::ds41::cuda::attn::set_attention_chunk_warps(4);
+    strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     if (stage.empty() || token_file.empty()) usage("--stage HOST:PORT and --token-file are required");
     if (slots == 0U || slots > 16U) usage("--slots in 1..16");
     std::vector<std::pair<std::string, std::uint16_t>> stages;

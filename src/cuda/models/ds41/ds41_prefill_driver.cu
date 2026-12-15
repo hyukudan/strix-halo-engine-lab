@@ -3960,9 +3960,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     const auto R = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t P = m.seq0().last_T;
     require(P >= 1U || m.fresh, "step after a run(), an import_state() or a reset_sequence()");
-    const bool sweep = !io.prompt_experts.empty();
+    const bool sweep = !io.prompt_experts.empty() || static_cast<bool>(io.prompt_layer_acquire);
     require(!sweep || (m.sweep && !io.moe_site && !io.sections_cut &&
-            io.prompt_experts.size() == std::size_t{o.end_layer} * c.n_routed_experts), "invalid prompt sweep binding");
+            (io.prompt_layer_acquire || io.prompt_experts.size() == std::size_t{o.end_layer} * c.n_routed_experts)),
+            "invalid prompt sweep binding");
     require(R >= 1U && R <= (sweep ? o.prompt_rows : o.decode_rows), "step exceeds phase row capacity");
     require(P + R <= o.max_positions, "step positions below max_positions");
     for (const auto t : tokens) require(t < c.vocab_size, "token outside the vocabulary");
@@ -4431,8 +4432,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.workspace = m.moe_ws.get();
             v.capacity = o.step_capacity();
             m.sweep->enqueue(v, *m.reader, m.extents[layer].offset,
-                io.prompt_experts.subspan(std::size_t{layer} * v.shape.experts, v.shape.experts),
-                shared_fork ? D.shared_join[layer]->e : nullptr, st);
+                io.prompt_layer_acquire
+                    ? std::span<const ExpertWeights>{}
+                    : io.prompt_experts.subspan(std::size_t{layer} * v.shape.experts, v.shape.experts),
+                shared_fork ? D.shared_join[layer]->e : nullptr, st, layer, io.prompt_layer_acquire);
         } else if (hooked) {  // the caller's routed-expert site (it enqueues the shared expert, or joins its side branch)
             op("moe_site");
             mark(layer, 2);

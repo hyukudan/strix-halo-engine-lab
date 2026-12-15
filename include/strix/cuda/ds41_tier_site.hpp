@@ -171,6 +171,11 @@ public:
     // Between tokens. A synchronous callback may read the held slots, and must finish all
     // consumers before it returns. Missing entries are supplied by the prompt streamer.
     void with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume);
+    // Per-layer prompt expert staging (P0-5): holds at most one layer at a time via ts_dg_make_resident so
+    // TS_TIER_PINNED experts DMA directly from RAM to VRAM (zero NVMe re-reads and no 40-layer TS_E_CAPACITY).
+    using PromptLayerAcquire = std::function<void(std::uint32_t, std::span<const std::uint32_t>,
+                                                  std::span<ExpertWeights>, cudaStream_t)>;
+    void with_prompt_layer_experts(const std::function<void(const PromptLayerAcquire&)>& consume);
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
 
 private:

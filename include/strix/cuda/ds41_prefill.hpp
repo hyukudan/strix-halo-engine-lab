@@ -184,30 +184,30 @@ struct CudaPrefillOptions {
     // segments (one launch per segment: [first, first Engram layer) and the rest + head), the positions, token ids
     // and Engram rows read by the graph's own copies from pinned host buffers. Captured per (rows, position bucket,
     // stop layer, io); the bucket bounds the indexer launches (blocks past a row's count exit at once: same bits).
-    // Exact launch fusions of decode sites only (each default off).
-    bool decode_fuse_hc = false;
-    bool decode_fuse_shared = false;  // two-launch shared at R1; wider rows retain the legacy plan
+    // Exact launch fusions of decode sites only (qualified bitwise on sm_120; PDL self-gates on sm_90+).
+    bool decode_fuse_hc = true;
+    bool decode_fuse_shared = true;  // two-launch shared at R1; wider rows retain the legacy plan
     // router of decode steps (and the predictor's route_other) as one launch with the weight rows streamed at full
     // width and the selection in the last block (cuda_ds41_router_v2.hpp, same bits); rows 1..8
-    bool decode_router_v2 = false;
+    bool decode_router_v2 = true;
     // dense Q8_0 GEMVs of decode steps launched with programmatic dependent launch, weight slab prefetched into L2
     // before the dependency wait (sm_90+; same bits)
-    bool decode_pdl = false;
+    bool decode_pdl = true;
     // o_b's two K-halves as one launch (Q8A8View::k_halves = 2; same bits as the write + accumulate pair)
-    bool decode_ob_one = false;
+    bool decode_ob_one = true;
     // with a moe_site hook, the shared expert on a side branch forked before the router and joined before the
     // site's combine (CudaMoeSite::shared_join); same bits
-    bool decode_shared_fork = false;
+    bool decode_shared_fork = true;
     // a layer's attention preparation (window write, compressor, indexer, selection) on a side branch forked
     // after q_norm, concurrent with q_b; joined before the attention kernels; same bits
-    bool decode_attn_fork = false;
+    bool decode_attn_fork = true;
     // the decode qa_kv GEMV (112 tiles) with the class split S = 1 instead of the automatic 2 (no
     // scratch + reduce kernel; the split is documented bit-preserving); same bits
-    bool decode_qakv_s1 = false;
+    bool decode_qakv_s1 = true;
     // with decode_ob_one, the attention site's hc_expand in o_b's epilogue (one launch fewer); same bits
-    bool decode_ob_expand = false;
+    bool decode_ob_expand = true;
     // with a moe_site hook, the FFN site's hc_expand in the site's combine (CudaMoeSite::hc_*); same bits
-    bool decode_moe_expand = false;
+    bool decode_moe_expand = true;
     bool decode_graphs = true;
     std::uint32_t decode_graph_warmup = 1;
     std::uint32_t decode_bucket = 512;              // positions per graph bucket
@@ -352,6 +352,12 @@ struct CudaStepIo {
     // Nonempty only for an eager prompt tile. [layer][expert], null gate = stream from file.
     // The owner holds every non-null slot until step completes.
     std::span<const ExpertWeights> prompt_experts;
+    // Per-layer prompt expert provider (replaces whole-model prompt_experts when set): called after layer's router
+    // finishes on `stream` with sorted unique expert ids, staging VRAM + TS_TIER_PINNED experts directly into VRAM
+    // (zero NVMe re-reads for pinned experts, one layer held at a time).
+    using PromptLayerAcquire = std::function<void(std::uint32_t, std::span<const std::uint32_t>,
+                                                  std::span<ExpertWeights>, cudaStream_t)>;
+    PromptLayerAcquire prompt_layer_acquire;
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
     // on site.stream with the one-device combine's bits. Steps with a hook run eagerly (unless moe_site_graphs) and never read

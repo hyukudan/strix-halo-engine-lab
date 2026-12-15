@@ -549,8 +549,7 @@ __global__ __launch_bounds__(kThreads) void canonical_kernel(const float* shared
 
 template <class Kernel>
 void set_smem(Kernel kernel, std::size_t bytes) {
-    if (bytes > 48U * 1024U)
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), bytes));
 }
 
 std::uint32_t pick_rows(std::uint32_t max_rows) { return max_rows <= 1U ? 1U : max_rows <= 2U ? 2U : max_rows <= 4U ? 4U : 8U; }

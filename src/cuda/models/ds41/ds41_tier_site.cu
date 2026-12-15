@@ -430,7 +430,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream);
             return;
         }
-        if (v1b3 && rows > 1U) enqueue_routed_gate_up_v1b(gu, stream);
+        if (v1b3) enqueue_routed_gate_up_v1b(gu, stream);
         else enqueue_routed_gate_up(gu, stream);
         if (v1b3) enqueue_routed_down_v3(d, stream);
         else enqueue_routed_down(d, stream);
@@ -604,38 +604,41 @@ std::vector<TierLayer> TierSite::collect() {
 #ifdef SS_DG_DISK_RECEIPTS
     t.disk_carried = now.disk_carried - m.before.disk_carried;
 #endif
+    if (now.device_timeouts != m.before.device_timeouts) throw std::runtime_error("ds41 tier site: device wait timeout (token not accepted)");
+    m.before = now;
+    if (!m.o.diag) {
+        m.last = t;
+        return {};
+    }
     ss_dg_boundary_timeline bt{};
     ts_check(ts_dg_boundary_timeline_sized(m.c, &bt, sizeof bt), "boundary timeline");
     t.boundary_sync_us = bt.sync_us;
     t.boundary_select_us = bt.select_us;
     t.boundary_upload_us = bt.upload_us;
     t.boundary_issue_us = bt.issue_us;
-    if (now.device_timeouts != m.before.device_timeouts) throw std::runtime_error("ds41 tier site: device wait timeout (token not accepted)");
-    m.before = now;
     std::vector<TierLayer> layers(m.L);
-    if (m.o.diag)
-        for (std::uint32_t l = 0; l < m.L; ++l) {
-            ss_dg_layer_timeline tl{};
-            ts_check(ts_dg_timeline_sized(m.c, static_cast<int>(l), &tl, sizeof tl), "timeline");
-            auto& o = layers[l];
-            o.ids = tl.ids;
-            o.misses = tl.misses;
-            o.covered = tl.covered;
-            o.fetched = tl.fetched;
-            o.prefetched = tl.prefetched;
-            o.seen_us = tl.seen_us;
-            o.serve_us = tl.serve_us;
-            o.demand_us = tl.demand_us;
-            o.pred_wait_us = tl.pred_wait_us;
-            o.prefetch_us = tl.prefetch_us;
-            o.predicted_true = tl.predicted_true;
-            o.dma_ms = tl.dma_ms;
-            o.covered_waits = tl.covered_waits;
-            o.gpu_demand_wait_us = tl.gpu_wait_us;
-            o.export_to_ready_us = tl.gpu_export_ready_us;
-            o.dma_first_ms = tl.dma_first_ms;
-            o.wb_left_ms = tl.wb_left_ms;
-        }
+    for (std::uint32_t l = 0; l < m.L; ++l) {
+        ss_dg_layer_timeline tl{};
+        ts_check(ts_dg_timeline_sized(m.c, static_cast<int>(l), &tl, sizeof tl), "timeline");
+        auto& o = layers[l];
+        o.ids = tl.ids;
+        o.misses = tl.misses;
+        o.covered = tl.covered;
+        o.fetched = tl.fetched;
+        o.prefetched = tl.prefetched;
+        o.seen_us = tl.seen_us;
+        o.serve_us = tl.serve_us;
+        o.demand_us = tl.demand_us;
+        o.pred_wait_us = tl.pred_wait_us;
+        o.prefetch_us = tl.prefetch_us;
+        o.predicted_true = tl.predicted_true;
+        o.dma_ms = tl.dma_ms;
+        o.covered_waits = tl.covered_waits;
+        o.gpu_demand_wait_us = tl.gpu_wait_us;
+        o.export_to_ready_us = tl.gpu_export_ready_us;
+        o.dma_first_ms = tl.dma_first_ms;
+        o.wb_left_ms = tl.wb_left_ms;
+    }
     m.last = t;
     return layers;
 }
@@ -775,6 +778,119 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
     for (int g : held) ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release prompt hits");
 #else
     consume(weights);
+#endif
+}
+
+void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLayerAcquire&)>& consume) {
+    auto& m = *impl_;
+    if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+#if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
+    const auto E = m.s.experts;
+    // Pinned host staging for per-layer slot_of (E * 4 B = 1.5 KiB) and abort flag (4 B), avoiding pageable sync copies.
+    struct PinnedSlots {
+        std::int32_t* slots = nullptr;
+        std::uint32_t* abort_flag = nullptr;
+        explicit PinnedSlots(std::size_t n) {
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&slots), n * sizeof(std::int32_t), cudaHostAllocDefault));
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&abort_flag), sizeof(std::uint32_t), cudaHostAllocDefault));
+        }
+        ~PinnedSlots() {
+            if (slots) (void)cudaFreeHost(slots);
+            if (abort_flag) (void)cudaFreeHost(abort_flag);
+        }
+        PinnedSlots(const PinnedSlots&) = delete;
+        PinnedSlots& operator=(const PinnedSlots&) = delete;
+    } pinned(E);
+
+    int held_layer = -1;
+    cudaStream_t last_stream = nullptr;
+    std::vector<std::int32_t> req;
+    req.reserve(E);
+    std::vector<std::uint8_t> in_vram(E);
+
+    const PromptLayerAcquire acquire = [&](std::uint32_t layer, std::span<const std::uint32_t> unique_ids,
+                                           std::span<ExpertWeights> out_resident, cudaStream_t stream) {
+        if (layer >= m.L || out_resident.size() != E) throw std::invalid_argument("ds41 tier site: invalid prompt layer");
+        last_stream = stream;
+        // ExpertSweep just synchronized on this layer's routed event on `stream`, so the previous held layer's MoE
+        // kernels on `stream` have already completed — release it now with zero extra device synchronization.
+        if (held_layer >= 0) {
+            ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+            held_layer = -1;
+        }
+        if (unique_ids.empty()) return;
+        req.clear();
+        for (const auto id : unique_ids) req.push_back(static_cast<std::int32_t>(id));
+        const int g = static_cast<int>(layer);
+        // Per-layer ts_dg_make_resident promotes TS_TIER_PINNED experts directly from DDR5 RAM via DMA (zero NVMe
+        // re-reads) and keeps at most one layer (<= 384 experts) held at a time, eliminating 40-layer TS_E_CAPACITY.
+        auto status = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(req.size()));
+        if (status == TS_E_CAPACITY) {
+            // Tiny arena fallback: prioritize currently VRAM-resident experts of this layer, then binary-search max prefix.
+            std::fill(in_vram.begin(), in_vram.end(), std::uint8_t{0});
+            for (const auto k : residency())
+                if (k / E == layer) in_vram[k % E] = 1U;
+            std::stable_partition(req.begin(), req.end(), [&](std::int32_t id) { return in_vram[static_cast<std::size_t>(id)] != 0U; });
+            std::size_t lo = 0, hi = req.size();
+            while (lo + 1U < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2U;
+                const auto s = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(mid));
+                if (s == TS_OK) {
+                    lo = mid;
+                    held_layer = g;
+                } else if (s == TS_E_CAPACITY) {
+                    hi = mid;
+                } else {
+                    ts_check(s, "hold prompt layer");
+                }
+            }
+            if (lo == 0U && !req.empty()) {
+                const auto s = ts_dg_make_resident(m.c, g, req.data(), 1);
+                if (s == TS_OK) {
+                    lo = 1U;
+                    held_layer = g;
+                } else if (s != TS_E_CAPACITY) {
+                    ts_check(s, "hold prompt layer");
+                }
+            }
+            req.resize(lo);
+        } else {
+            ts_check(status, "hold prompt layer");
+            held_layer = g;
+        }
+        if (req.empty()) return;
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(pinned.abort_flag, m.v.abort, sizeof(std::uint32_t), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(pinned.slots, m.v.slot_of + m.unit_base[layer],
+                                         std::size_t{E} * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (*pinned.abort_flag) throw std::runtime_error("aborted prompt expert view");
+        const auto part = [&](std::uint32_t slot, int i) {
+            const auto& p = m.v.parts[i];
+            return static_cast<const std::uint8_t*>(p.base) + std::size_t{slot} * p.stride;
+        };
+        for (const auto id : req) {
+            const auto slot = static_cast<std::uint32_t>(pinned.slots[id]);
+            if (slot >= m.v.slots || slot == m.v.guard_slot) throw std::runtime_error("missing held prompt expert");
+            out_resident[static_cast<std::size_t>(id)] = {part(slot, 0), part(slot, 1), part(slot, 2)};
+        }
+    };
+
+    try {
+        consume(acquire);
+    } catch (...) {
+        (void)cudaDeviceSynchronize();
+        if (held_layer >= 0) (void)ts_dg_keep(m.c, held_layer, nullptr, 0);
+        throw;
+    }
+    if (held_layer >= 0) {
+        if (last_stream) STRIX_CUDA_CHECK(cudaStreamSynchronize(last_stream));
+        else STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+        ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+    }
+#else
+    const PromptLayerAcquire empty_acquire = [](std::uint32_t, std::span<const std::uint32_t>,
+                                                std::span<ExpertWeights>, cudaStream_t) {};
+    consume(empty_acquire);
 #endif
 }
 

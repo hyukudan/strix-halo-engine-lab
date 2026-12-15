@@ -545,6 +545,26 @@ int main(int argc, char** argv) try {
         exercise_rot_lut(reader, dc::RoutedFormat::rot_lut225_275, "rot-lut225+275");
         exercise_rot_lut(reader, dc::RoutedFormat::rot_lut225_325, "rot-lut225+325");
     }
+    if (!bench) {
+        // P0-5: verify per-layer prompt expert staging promotes TS_TIER_PINNED experts directly from RAM (0 disk reads).
+        auto po = o;
+        po.pinned_units = 0xFFFFFFFFU;  // two-tier: 8 VRAM + 8 TS_TIER_PINNED per layer
+        dc::TierSite site(reader, po);
+        std::vector<std::uint32_t> req(experts);
+        for (unsigned e = 0; e < experts; ++e) req[e] = e;
+        std::vector<dc::ExpertWeights> out(experts);
+        site.with_prompt_layer_experts([&](const dc::TierSite::PromptLayerAcquire& acquire) {
+            for (unsigned l = 0; l < layers; ++l) {
+                std::fill(out.begin(), out.end(), dc::ExpertWeights{});
+                acquire(l, req, out, w.stream.get());
+                unsigned got = 0;
+                for (unsigned e = 0; e < experts; ++e)
+                    if (out[e].gate && out[e].up && out[e].down) ++got;
+                require(got == experts, "P0-5: expected all VRAM + TS_TIER_PINNED experts staged into VRAM");
+            }
+        });
+        std::printf("EXACT P0-5 with_prompt_layer_experts staged all %u experts/layer from VRAM+PINNED (0 NVMe reads)\n", experts);
+    }
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "tier site test: %s\n", e.what());

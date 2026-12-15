@@ -11,6 +11,7 @@
 // (Form 1, an x prefetch one step ahead, measured slower on the PRO (scores 14.2 vs 9.8 us): the
 // loop-carried registers stopped nvcc's 4-step unroll, so every step waited for its own L2 round trip.)
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/ptx.cuh"
 #include "../../core/route_pick_ordered.cuh"
 #include "../../core/route_select_ordered.cuh"
@@ -229,7 +230,7 @@ void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t
     const std::size_t smem = std::size_t{kWarpsPerBlock} * std::max(hidden, experts) * sizeof(float);
     const unsigned blocks = (experts + kWarpsPerBlock - 1U) / kWarpsPerBlock;
     auto go = [&](auto kernel) {
-        if (smem > 48U * 1024U) STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), smem));
         kernel<<<blocks, kWarpsPerBlock * 32U, smem, stream>>>(a);
     };
     // Keep only the twelve live keys per lane for the released router.

@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -87,10 +88,13 @@ private:
 // in two alternating groups, independent of the decode bank and its policy.
 class ExpertSweep {
 public:
+    using LayerAcquire = std::function<void(std::uint32_t, std::span<const std::uint32_t>,
+                                            std::span<ExpertWeights>, cudaStream_t)>;
     ExpertSweep(const MoeShape& shape, std::uint32_t rows, std::uint32_t group);
     ~ExpertSweep();
     void enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
-                 std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream);
+                 std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream,
+                 std::uint32_t layer_index = 0U, const LayerAcquire& acquire_layer = {});
     std::size_t pinned_bytes() const noexcept;
     std::size_t device_bytes() const noexcept;
 private:

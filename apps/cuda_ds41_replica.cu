@@ -94,6 +94,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
+#include "strix/ds41_memory_budget.hpp"
 #include "strix/ds41_rtx_schedule.hpp"
 #include "strix/ds41_rtx_budget.hpp"
 #include "strix/deepseek41/dspark/ds41_rtx_drafter_select.hpp"
@@ -287,6 +288,8 @@ struct DeviceScope {
 };
 
 double host_available_gib() {
+    const auto room = strix::ds41::host_memory_room();
+    if (room.known) return static_cast<double>(room.free_physical) / 1073741824.0;
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
@@ -352,7 +355,7 @@ int main(int argc, char** argv) {
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
     std::uint32_t pf_layer = 4, pf_token = 48, layers_arg = 40, pressure_free = 2, pressure_recent = 12;
     double arena_gib = -1.0, host_margin_gib = 6.0, max_pinned_gib = 68.0;
-    bool arena_auto = false;
+    bool arena_auto = true;
     double arena_headroom_gib = 1.5;
     // Three-tier expert placement (rtx::tier_plan; tierstream SS_DG_DISK_TIER): --vram-expert-gib = --arena-gib;
     // --ram-expert-gib G|auto = the pinned tier (spares and staging included; auto = what the host can pin now within
@@ -364,7 +367,9 @@ int main(int argc, char** argv) {
     double ram_expert_gib = -1.0, ram_inclusive_gib = 0.0;
     const char* file_tier_env = ::strix::levers::raw("STRIX_DS41_FILE_TIER");
     bool file_tier = !(file_tier_env && std::string(file_tier_env) == "0");
-    bool hits_first = strix::envcfg::flag("STRIX_DS41_TIER_HITS_FIRST", false);
+    const char* hits_first_env = ::strix::levers::raw("STRIX_DS41_TIER_HITS_FIRST");
+    const bool hits_first_explicit = hits_first_env && *hits_first_env;
+    bool hits_first = hits_first_explicit ? strix::envcfg::flag("STRIX_DS41_TIER_HITS_FIRST", false) : false;
     bool disk_queue_adapt = strix::envcfg::flag("STRIX_DS41_TIER_DISK_QUEUE_ADAPT", false);
     bool clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", false);
     bool revert_unused = strix::envcfg::flag("STRIX_DS41_TIER_REVERT_UNUSED", false);
@@ -403,6 +408,8 @@ int main(int argc, char** argv) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_RAM_TOTAL_GIB"); v && *v) ram_given = caps.ram_total_gib = total_gib_value("STRIX_DS41_RAM_TOTAL_GIB", v);
     std::string receipt, cache_kind = "tierstream";
     bool chat_logits = false, moe_v1b3 = false, router_form0 = false, qakv_auto = false, dsrtxk_on = true, fuse_on = true, flush_ready = false;
+    bool pdl_on = true, attn_pf_on = true, winpf_off = false;
+    std::optional<std::uint32_t> prompt_rows_override;
     std::uint32_t wb_alt = 0;  // --wb-alt N: chats phases alternate the spare target --spares / 0 every N decode tokens
     // window prefetch (tierstream winpf): on in phases whose name ends in 'w' (wforce<K>w, wforcep<K>w, spec<K>w,
     // schats<K>[b<B>][f<N>]w); --winpf-prior FILE (tierstream/hint-prior-v1), knobs below; --wb-defer = dg_wb_defer
@@ -445,6 +452,10 @@ int main(int argc, char** argv) {
     constexpr std::uint32_t kQualifySteps = 64;  // an exact phase qualifies only with at least this many compared steps
     bool timing = false;
     CudaPrefillOptions o;
+    // replica tracks dsrtxk_on / fuse_on / pdl_on explicitly so --dsrtxk-off / --fuse-off / --baseline clear cleanly.
+    o.decode_fuse_hc = o.decode_fuse_shared = false;
+    o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = false;
+    o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = o.decode_pdl = false;
     bool weight_dirs_given = false, weight_verify_given = false;
     o.engram_cache_mb = 512;  // decode Engram rows from RAM after their first read (the same bytes; storage stalls hit once)
     // --serve (design notes): the persistent worker; a request = the launch args + its runtime args
@@ -463,10 +474,11 @@ int main(int argc, char** argv) {
     bool q8_r1 = true, q8_r1_pad = false, router_pf_explicit = false, hc_cluster = false;
     const auto baseline = [&]() {
         session_config.off("baseline");
-        dsrtxk_on = fuse_on = false;
+        dsrtxk_on = fuse_on = pdl_on = attn_pf_on = false;
+        winpf_off = true;
         o.decode_fuse_hc = o.decode_fuse_shared = false;
         o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = false;
-        o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = moe_v1b3 = false;
+        o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = o.decode_pdl = moe_v1b3 = false;
         attn_warps = 0;
         records_inline = router_form0 = qakv_auto = true;
         router_pf_explicit = hc_cluster = false;
@@ -557,7 +569,7 @@ int main(int argc, char** argv) {
         else if (a == "--arena-gib") {
             const auto value = next();
             arena_auto = value == "auto";
-            if (!arena_auto) arena_gib = std::stod(value);
+            if (!arena_auto && value != "fixed") arena_gib = std::stod(value);
         }
         else if (a == "--arena-headroom-gib") arena_headroom_gib = std::stod(next());
         else if (a == "--spares") spares = u32();
@@ -673,6 +685,12 @@ int main(int argc, char** argv) {
         else if (a == "--winpf-prior-cap") winpf_knobs.prior_cap = u32();
         else if (a == "--winpf-prior-pmin") winpf_knobs.prior_pmin = std::stof(next());
         else if (a == "--winpf-revert") winpf_knobs.revert_unused = u32() != 0U;
+        else if (a == "--no-winpf") winpf_off = true;
+        else if (a == "--prompt-rows") {
+            const auto pr = u32();
+            if (pr > 128U) usage("--prompt-rows must be in 0..128");
+            prompt_rows_override = pr;
+        }
         else if (a == "--evict") {
             evict = next();
             if (const auto* error = rs::eviction_error(evict, TierSite::can_set_policy(), TierSite::can_auto_evict())) usage(error);
@@ -685,12 +703,15 @@ int main(int argc, char** argv) {
         else if (a == "--router-v2") o.decode_router_v2 = true;      // router v2 (bitwise, kern-bench router)
         else if (a == "--router-pf") { router_form0 = false; router_pf_explicit = true; }  // router v2 loads moved earlier (same bits)
         else if (a == "--router-pf0") router_form0 = true;  // router v2 form 0 (the earlier default)
-        else if (a == "--pdl") o.decode_pdl = true;                  // PDL + L2 prefetch for the dense GEMVs (sm_90+)
+        else if (a == "--pdl") { pdl_on = true; o.decode_pdl = true; }  // PDL + L2 prefetch for the dense GEMVs (sm_90+)
+        else if (a == "--no-pdl") { pdl_on = false; o.decode_pdl = false; }
         else if (a == "--pdl-np") {  // PDL for the dense GEMVs without the L2 weight prefetch (sm_90+)
+            pdl_on = true;
             o.decode_pdl = true;
             strix::ds41::cuda::set_q8_pdl_prefetch(false);
         }
         else if (a == "--pdl-regs") {  // PDL with the first step's weights in registers before the wait (sm_90+)
+            pdl_on = true;
             o.decode_pdl = true;
             strix::ds41::cuda::set_q8_pdl_mode(2);
         }
@@ -703,13 +724,14 @@ int main(int argc, char** argv) {
         else if (a == "--ob-one") o.decode_ob_one = true;            // o_b's two K-halves in one launch (same bits)
         else if (a == "--attn1") attn_warps = 1;                     // 1-warp attention blocks (same bits)
         else if (a == "--attn-h1") attn_warps = 4;                   // 1 head per warp, 4 per block (same bits)
-        else if (a == "--attn-pf") strix::ds41::cuda::attn::set_attention_prefetch(true);  // attention loads at once (same bits)
+        else if (a == "--attn-pf") attn_pf_on = true;  // attention loads at once (same bits)
+        else if (a == "--no-attn-pf") attn_pf_on = false;
         // clustered hc split/norm (sm_90+); same bits. The 25-warp partials stay: with the cluster the 5-warp form
         // measured slower on the PRO (hc mixes+norm 11.26 vs 10.88 us); --hc-partial5 keeps it opt-in
         else if (a == "--hc-cluster") hc_cluster = true;
         else if (a == "--hc-partial5") strix::ds41::cuda::set_hc_partial_warps(5);  // 5-warp hc partials (same bits)
         else if (a == "--moe-v1b3") moe_v1b3 = true;                  // v1b gate/up + v3 down (same bits)
-        else if (a == "--dsrtxk-off") dsrtxk_on = false;              // the nine dsrtxk options below off (baseline arm)
+        else if (a == "--dsrtxk-off") { dsrtxk_on = false; pdl_on = false; attn_pf_on = false; }  // the dsrtxk options off (baseline arm)
         else if (a == "--fuse-off") fuse_on = false;                  // --fuse-hc / --fuse-shared off
         else if (a == "--records-inline") records_inline = true;      // each step's record written before the next step (A/B)
         else if (a == "--serve-session-mib") {
@@ -995,11 +1017,14 @@ int main(int argc, char** argv) {
                       ((phases_arg == "auto" || !drafter_off) && ph.rfind("schats", 0) == 0);
         max_rows = windows ? 6U : 1U;
     }
+    // Enable hits_first automatically for multi-row verify windows (R >= 2) when not explicitly configured or baseline.
+    if (!hits_first_explicit && !baseline_arena && max_rows >= 2U) hits_first = true;
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
     const bool wide_prefill = prof.on("prompt_layer_major");
-    if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
-    o.prompt_rows = wide_prefill ? 128U : 0U;
+    if ((wide_prefill || (prompt_rows_override && *prompt_rows_override > 0U)) && layers_arg != 40U)
+        usage("wide prefill needs the full target");
+    o.prompt_rows = prompt_rows_override ? *prompt_rows_override : (wide_prefill ? 128U : 0U);
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
         const auto onoff = [](bool b) { return std::string(b ? "on" : "off"); };
@@ -1129,7 +1154,7 @@ int main(int argc, char** argv) {
         field("decode_moe_expand", dsrtxk_on || o.decode_moe_expand);
         field("moe_v1b3", dsrtxk_on || moe_v1b3);
         field("hc_cluster", dsrtxk_on || hc_cluster);
-        field("decode_pdl", o.decode_pdl);
+        field("decode_pdl", pdl_on || o.decode_pdl);
         str("winpf_prior", winpf_prior_file);
         field("winpf_l1_cap", winpf_knobs.l1_cap); field("winpf_pmin", winpf_knobs.l1_pmin);
         field("winpf_prior_cap", winpf_knobs.prior_cap); field("winpf_prior_pmin", winpf_knobs.prior_pmin);
@@ -1189,6 +1214,7 @@ int main(int argc, char** argv) {
     // all-hit 10.50 vs 12.62 ms/token; full-loop improvement +5.8..+10.8 %, all-hit 10.51 ms.
     // The flags above stay accepted; --dsrtxk-off / --fuse-off restore the measured baselines.
     if (fuse_on) o.decode_fuse_hc = o.decode_fuse_shared = true;
+    if (pdl_on) o.decode_pdl = true;
     if (dsrtxk_on) {
         o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = true;
         o.decode_ob_expand = o.decode_moe_expand = moe_v1b3 = true;
@@ -1208,6 +1234,7 @@ int main(int argc, char** argv) {
     if (router_form0) strix::ds41::cuda::set_router_v2_form(0);
     if (qakv_auto) o.decode_qakv_s1 = false;  // --qakv-auto wins over --qakv-s1 and the default  // --router-pf0 wins over --router-pf and the default
     if (attn_warps) strix::ds41::cuda::attn::set_attention_chunk_warps(attn_warps);
+    strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
     if (state_file.empty()) usage("--import-state is required");
     if (cache_kind != "tierstream") usage("--cache: tierstream (the replica's own cache was removed)");
@@ -1662,6 +1689,7 @@ int main(int argc, char** argv) {
             to.disk_staging = disk_staging;
             to.disk_queue = disk_queue;
             to.hits_first = hits_first;
+            to.diag = !timeline_out.empty() || census;
             to.disk_queue_adapt = disk_queue_adapt;
             to.bank_keep = bank_keep;
             to.clean_evict = clean_evict;
@@ -2222,14 +2250,15 @@ int main(int argc, char** argv) {
                                        bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
             progress(0U, count, windows);
-            const auto ingest = [&](std::span<const ExpertWeights> resident) {
-                const bool wide = !resident.empty();
+            const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
+                const bool wide = static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.moe_site = {};
                 prompt.moe_site_graphs = false;
-                prompt.prompt_experts = resident;
-                // The grouped sweep reads resident experts outside any tier token (with_prompt_experts refuses an
-                // open one), so it does not inherit the per-token site fences of io.
+                prompt.prompt_experts = {};
+                prompt.prompt_layer_acquire = acquire_layer;
+                // The grouped sweep stages VRAM and TS_TIER_PINNED experts per layer via tierstream
+                // outside any tier token, so it does not inherit the per-token site fences of io.
                 prompt.before_segments = {};
                 prompt.after_segments = {};
                 struct NoTierToken {
@@ -2257,7 +2286,7 @@ int main(int argc, char** argv) {
                 }
             };
             // The diagnostic census requires a TierSite transaction per window.
-            if (o.prompt_rows && !census && count > max_rows) tier->with_prompt_experts(ingest);
+            if (o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
             if (count) prefetch_row0(next);
             return next;
@@ -2763,7 +2792,7 @@ int main(int argc, char** argv) {
             const std::uint32_t occurrence = seen_phase[ph]++;  // repeated phases (bracketing) are summarised apart
             {  // window prefetch: on only in this phase if its name ends in 'w' (placement only: exact either way)
                 TierWinpf w = winpf_knobs;
-                w.enable = winpf_phase(ph);
+                w.enable = winpf_phase(ph) || (!winpf_off && !baseline_arena && !winpf_prior_file.empty());
                 tier->set_winpf(w);
             }
             engram_check_on = engram_check_env && ph.find("chats") == std::string::npos;

@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         f'd{d+1} ' + ' '.join(map(str, seen[8*d:8*d+8] + hits[8*d:8*d+8])) + '\n' for d in range(5)))
     prior_arg = os.environ.get('STRIX_DS41_CONFIG_PRIOR', str(prior) + ':0')
     keep_arg = os.environ.get('STRIX_DS41_CONFIG_KEEP', str(stats))
-    production = call(['--arena-gib', '74.8', '--spares', '96', '--host-spares', '48', '--predict', '8',
+    production = call(['--arena-gib', 'auto', '--spares', '96', '--host-spares', '48', '--predict', '8',
                        '--pressure-spares', '8', '--max-rows', '6', '--window', 'controller', '--controller-scope', 'chat',
                        '--draft-vocab', 'auto:' + str(vocab), '--draft-keep', '64', '--draft-keep-from', keep_arg,
                        '--controller-prior', prior_arg, '--controller-costs', '14.8,18.7,26.6,28.9,33.2,37.3,1.6',
@@ -152,7 +152,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--disk-prefetch', '--baseline'])['disk_prefetch'] is False
     assert diff(default, call(['--disk-staging', '4'])) == {'disk_staging'}
     # file reads in flight: default 4 (measured), env / flag, --baseline = one at a time
-    for knob in ('hits_first', 'disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
+    # hits_first: default on at max_rows >= 2 (exact), off via env=0 or --baseline
+    assert default['tier_hits_first'] == 1 and call(extra={'STRIX_DS41_TIER_HITS_FIRST': '0'})['tier_hits_first'] == 0
+    assert not call(['--baseline'], extra={'STRIX_DS41_TIER_HITS_FIRST': '1'})['tier_hits_first']
+    for knob in ('disk_queue_adapt', 'bank_keep', 'clean_evict', 'revert_unused'):
         key = 'tier_' + knob
         override = {'STRIX_DS41_' + key.upper(): '1'}
         assert not default[key] and call(extra=override)[key] == 1
@@ -215,11 +218,12 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     for key, value in expected.items():
         assert old[key] == value, (key, old[key], value)
     for key in ('decode_fuse_hc', 'decode_fuse_shared', 'decode_router_v2', 'decode_ob_one',
-                'decode_shared_fork', 'decode_attn_fork', 'decode_ob_expand', 'decode_moe_expand', 'moe_v1b3', 'hc_cluster'):
+                'decode_shared_fork', 'decode_attn_fork', 'decode_ob_expand', 'decode_moe_expand', 'moe_v1b3', 'hc_cluster',
+                'decode_pdl', 'tier_hits_first'):
         expected[key] = False
     assert old == dict(default, **expected), diff(old, dict(default, **expected))
     assert call(extra={'STRIX_DS41_RTX_BASELINE': '1'}) == old
-    for flags, keys in [(['--dsrtxk-off'], {'dsrtxk', 'router_form', 'qakv_s1', 'attn_warps', 'decode_router_v2', 'decode_ob_one', 'decode_shared_fork', 'decode_attn_fork', 'decode_ob_expand', 'decode_moe_expand', 'moe_v1b3', 'hc_cluster'}),
+    for flags, keys in [(['--dsrtxk-off'], {'dsrtxk', 'router_form', 'qakv_s1', 'attn_warps', 'decode_router_v2', 'decode_ob_one', 'decode_shared_fork', 'decode_attn_fork', 'decode_ob_expand', 'decode_moe_expand', 'moe_v1b3', 'hc_cluster', 'decode_pdl'}),
                         (['--fuse-off'], {'fuse', 'decode_fuse_hc', 'decode_fuse_shared'}), (['--records-inline'], {'records_inline'}),
                         (['--router-pf0'], {'router_form'}), (['--qakv-auto'], {'qakv_s1'}),
                         (['--q8-r1-off'], {'q8_r1'}), (['--q8-r1-pad'], {'q8_r1_pad'}),
@@ -231,7 +235,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--residency-seed', 'none'], {'residency_seed'}),
                         (['--controller-scope', 'run'], {'controller_scope'}),
                         (['--host-spares', '96'], {'host_spares'}),
-                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'auto'], {'arena_auto'})]:
+                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'})]:
         assert diff(default, call(flags)) == keys, flags
     assert diff(default, call(extra={'DG_LOAD_SERIAL': '1'})) == {'load_serial'}
     assert call(['--baseline'], extra={'DG_LOAD_SERIAL': '0'})['load_serial'] is False
@@ -246,7 +250,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                               (['--qakv-s1'], 'qakv_s1', True), (['--records-deferred'], 'records_inline', False),
                               (['--wb-defer'], 'wb_defer', True), (['--draft-keep', '64'], 'draft_keep', 64)]:
         assert call(['--baseline', *flags])[key] == value, flags
-    assert diff(default, call(['--arena-gib', '12'])) == {'arena_gib'}
+    assert diff(default, call(['--arena-gib', '12'])) == {'arena_gib', 'arena_auto'}
     assert call(['--draft-keep', '32', '--draft-keep-from', str(stats)])['arena_gib'] == 76.5
     assert call(['--draft-keep', '0'])['arena_gib'] == 71.5
     assert call(base=['MODEL', '--import-state', 'S', '--ref', 'R'])['arena_gib'] == 80

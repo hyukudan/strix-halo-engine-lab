@@ -53,12 +53,14 @@ struct ExpertSweep::Impl {
     DeviceBuffer<const std::uint8_t*> ptr_dev;
     PinnedBytes routes, permutation, ptr_host;
     ExpertStreamer::Event routed;
+    std::vector<ExpertWeights> layer_resident;
 
     Impl(const MoeShape& s, std::uint32_t rows, std::uint32_t g)
         : group(g), slots{Slot(g * s.expert_bytes(), g), Slot(g * s.expert_bytes(), g)},
           perm(s.experts), mapped(rows * s.top_k), ptr_dev(std::size_t{3U} * s.experts),
           routes(mapped.size() * 4U), permutation(perm.size() * 4U),
-          ptr_host(std::size_t{3U} * s.experts * sizeof(const std::uint8_t*)) {}
+          ptr_host(std::size_t{3U} * s.experts * sizeof(const std::uint8_t*)),
+          layer_resident(s.experts) {}
     ~Impl() { (void)cudaStreamSynchronize(copy.get()); }
 };
 
@@ -76,15 +78,16 @@ std::size_t ExpertSweep::device_bytes() const noexcept {
 }
 
 void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
-                          std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream) {
+                          std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream,
+                          std::uint32_t layer_index, const LayerAcquire& acquire_layer) {
     auto& m = *impl_;
     const auto& s = layer.shape;
     const auto n = layer.rows * s.top_k;
-    if (!n || n > m.mapped.size() || resident.size() != s.experts || s.experts != m.perm.size() ||
+    if (!n || n > m.mapped.size() || (!acquire_layer && resident.size() != s.experts) || s.experts != m.perm.size() ||
         m.group * s.expert_bytes() != m.slots[0].weights.size())
         throw std::invalid_argument("expert sweep geometry");
     // Only the route list crosses to the host. This fence also retires the
-    // preceding layer's permutation upload and final group on the same stream.
+    // preceding layer's permutation upload, MoE kernels and final group on the same stream.
     auto* ids = reinterpret_cast<std::uint32_t*>(m.routes.get());
     STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, layer.ids, n * 4U, cudaMemcpyDeviceToHost, stream));
     STRIX_CUDA_CHECK(cudaEventRecord(m.routed.e, stream));
@@ -92,11 +95,17 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
     std::sort(ids, ids + n);
     const auto count = static_cast<std::uint32_t>(std::unique(ids, ids + n) - ids);
     if (ids[count - 1U] >= s.experts) throw std::runtime_error("invalid prompt expert");
+    std::span<const ExpertWeights> eff_resident = resident;
+    if (acquire_layer) {
+        std::fill(m.layer_resident.begin(), m.layer_resident.end(), ExpertWeights{});
+        acquire_layer(layer_index, std::span<const std::uint32_t>(ids, count), m.layer_resident, stream);
+        eff_resident = m.layer_resident;
+    }
     // Partition VRAM-resident hits first (served directly via pointer tables with zero D2D copies on GGUF, C05;
     // on rot-lut275/325, staged contiguously in ping-pong slots via overlapped GDDR7 D2D alongside H2D/file hits).
     const bool direct_vram_ptrs = !s.is_rot_lut();
     const auto cold_begin = direct_vram_ptrs
-        ? std::stable_partition(ids, ids + count, [&](std::uint32_t id) { return resident[id].gate != nullptr; })
+        ? std::stable_partition(ids, ids + count, [&](std::uint32_t id) { return eff_resident[id].gate != nullptr; })
         : ids;
     const auto n_vram = static_cast<std::uint32_t>(cold_begin - ids);
     const auto n_cold = count - n_vram;
@@ -107,7 +116,7 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
     if (n_vram > 0U) {
         auto** h_ptrs = reinterpret_cast<const std::uint8_t**>(m.ptr_host.get());
         for (std::uint32_t j = 0; j < n_vram; ++j) {
-            const auto& hit = resident[ids[j]];
+            const auto& hit = eff_resident[ids[j]];
             if (!hit.up || !hit.down) throw std::invalid_argument("incomplete VRAM resident expert");
             if (reinterpret_cast<std::uintptr_t>(hit.down) % 16U)
                 throw std::invalid_argument("ds41 expert sweep: resident down weights not 16-byte aligned");
@@ -136,18 +145,23 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
         const std::uint32_t cold_index = index - vram_ranges;
         auto& slot = m.slots[m.next++ % 2U];
         const auto copy = m.copy.get();
+        const auto first = n_vram + cold_index * m.group, end = std::min(first + m.group, count);
+        bool needs_page = false;
+        for (auto i = first; i < end; ++i)
+            if (!eff_resident[ids[i]].host_gate) { needs_page = true; break; }
         if (slot.used) {
-            STRIX_CUDA_CHECK(cudaEventSynchronize(slot.ready.e));  // host page available
+            // Only synchronize host page reuse when this group writes into slot.page (file reads);
+            // direct H2D from pinned host_gate needs only device-side stream ordering on slot.consumed.
+            if (needs_page) STRIX_CUDA_CHECK(cudaEventSynchronize(slot.ready.e));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(copy, slot.consumed.e, 0));  // device weights available
         }
-        const auto first = n_vram + cold_index * m.group, end = std::min(first + m.group, count);
         const auto gate = s.gate_expert_bytes();
         auto* base = slot.weights.get();
         for (int part = 0; part < 3; ++part) {
             const auto bytes = part == 2 ? s.down_expert_bytes() : gate;
             for (auto i = first; i < end;) {
                 const auto id = ids[i];
-                const auto& hit = resident[id];
+                const auto& hit = eff_resident[id];
                 const auto at = part * gate * m.group + (i - first) * bytes;
                 if (hit.gate) {
                     // rot-lut VRAM-resident expert: overlapped GDDR7 D2D into contiguous tile bank.
@@ -164,7 +178,7 @@ void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint6
                 } else {
                     // Coalesce consecutive file-backed tensor slices without reading holes.
                     auto j = i + 1U;
-                    while (j < end && ids[j] == ids[j - 1U] + 1U && !resident[ids[j]].gate && !resident[ids[j]].host_gate) ++j;
+                    while (j < end && ids[j] == ids[j - 1U] + 1U && !eff_resident[ids[j]].gate && !eff_resident[ids[j]].host_gate) ++j;
                     const auto size = (j - i) * bytes;
                     const auto off = offsets[part] + id * bytes;
                     // Match file alignment or a direct read bounces every page. Leave
