@@ -124,6 +124,14 @@ std::string descriptor(const GgufExpertReader* r, const MoeShape& s, const std::
 struct TierSite::Impl {
     std::vector<std::unique_ptr<TierSite>> groups;
     std::vector<std::pair<unsigned, unsigned>> location;
+    // A previous prompt window supplies physical candidates only. The actual
+    // router union is always admitted independently, including on a cold miss.
+    struct PromptLayer {
+        Impl* next = nullptr;
+        unsigned index = 0;
+        std::vector<std::int32_t> demand;
+    };
+    std::vector<PromptLayer> prompt_layers;
     DeviceBuffer<unsigned> physical, exported;
     DeviceBuffer<int> logical_slots;
     TierSiteOptions o;
@@ -493,6 +501,16 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
         m.groups.push_back(std::make_unique<TierSite>(local, child));
         m.residents += m.groups.back()->device_experts();
     }
+    if (opt.prompt_rows > 256 && envcfg::flag("STRIX_CUDA_ROTLUT_PREFETCH", false, EnvFlagMatch::exact)) {
+        for (auto& site : m.groups) site->impl_->prompt_layers.resize(site->impl_->L);
+        for (unsigned l = 1; l < m.L; ++l) {
+            const auto [a, i] = m.location[l - 1];
+            const auto [b, j] = m.location[l];
+            auto& prev = m.groups.at(a)->impl_->prompt_layers.at(i);
+            prev.next = m.groups.at(b)->impl_.get();
+            prev.index = j;
+        }
+    }
 }
 
 void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
@@ -570,6 +588,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 }
             }
         } hold{m, st};
+        auto* history = prompt && rows > 256 && !m.prompt_layers.empty() ? &m.prompt_layers[l] : nullptr;
         if (prompt) {
             std::vector<std::int32_t> demand(rows * m.K);
             STRIX_CUDA_CHECK(cudaMemcpyAsync(demand.data(), m.exported.get(), demand.size() * sizeof(std::int32_t),
@@ -585,6 +604,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 throw std::invalid_argument("invalid prompt expert");
             ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
             hold.layer = g;
+            if (history) history->demand = std::move(demand);
         } else {
             ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
@@ -661,7 +681,23 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         {
             enqueue_resident_routes(rv, st);
         }
+        auto* next = history ? history->next : nullptr;
+        if (next && next->prompt_layers[history->index].demand.empty()) next = nullptr;
+        // Freeze the logical slot map before TierStream may republish any
+        // non-held entries in this arena. The walks only use the snapshot.
+        if (next == &m) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
         routed(st);
+        if (next) {
+            if (next == &m) STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_join[l]));
+            // make_resident drains only the cache transfer streams. L stays
+            // held on the compute stream while L+1 uses other budgeted slots.
+            // Release the speculative keep immediately: residency survives it.
+            const int layer = static_cast<int>(history->index);
+            const auto& ids_next = next->prompt_layers[history->index].demand;
+            const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
+            if (status == TS_OK) ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
+            else if (status != TS_E_CAPACITY) ts_check(status, "prefetch routed prompt");
+        }
         if (prompt) {
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
             ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release routed prompt");
