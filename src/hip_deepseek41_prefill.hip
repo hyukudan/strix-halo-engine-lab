@@ -1472,7 +1472,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         if (options.stream_experts || options.expert_tp != requested.expert_tp ||
             ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
             throw std::invalid_argument("ds41 prefill: routed rot-lut requires the resident batch partition without W4A4");
-        m.routed_rot_lut = options.hybrid_banks->share_banks();
+        const unsigned capacity = options.max_rows ? options.max_rows : options.max_positions;
+        m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
+        std::fprintf(stderr, "ds41 prefill rot-lut: rows=%u workspace_bytes=%llu\n",
+                     m.routed_rot_lut.capacity(), static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()));
     }
     for (unsigned l = 0; l < options.layers; ++l)
         if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))

@@ -1320,6 +1320,10 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
                   ds::routed_planned_device_bytes(mplan, 2U, kMixLayers, hidden, width, experts, 0U, experts, 1U, 0U, false, 16U, 6U) == 0U,
               "ds41 plan-time skip: routed_planned_device_bytes accounts exact mixed banks + workspace for active layer window");
         const std::uint64_t ws_tp = ds::routed_workspace_bytes(16U, 6U, 5120U, 1152U, 384U);
+        check(ds::routed_max_plan_groups(256U, 6U, 384U) == 433U &&
+              ds::routed_max_plan_groups(256U, 6U, 192U) == 241U &&
+              ds::routed_max_plan_groups(15U, 6U, 384U) == 91U,
+              "wide prefill CSR covers tiled TP, EP and untiled tails including sentinel");
         const std::uint64_t l0_tp = ds::routed_layer_bytes(mplan.layer_widths(0U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
         const std::uint64_t l1_tp = ds::routed_layer_bytes(mplan.layer_widths(1U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
         check(ws_tp > 0U &&

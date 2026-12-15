@@ -85,10 +85,12 @@ public:
     }
 
     // Separate streams share immutable bank storage only. Each enqueue sequence owns its plan and A8 workspace.
-    [[nodiscard]] State share_banks() const {
+    [[nodiscard]] State share_banks(unsigned prompt_rows) const {
         State view;
         if (!active()) return view;
         view.copy_geometry(*this);
+        view.max_rows_ = core::rot_lut325::prefill_window_rows(prompt_rows);
+        if (!view.max_rows_) throw std::invalid_argument("ds41 routed rot-lut: empty prefill workspace");
         view.banks_ = banks_;
         view.loaded_layers_ = loaded_layers_;
         view.identity_suffix_ = identity_suffix_;
