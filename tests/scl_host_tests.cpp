@@ -94,6 +94,12 @@ int main() {
     const std::vector<double> root{-0.6, -0.8};
     check(scl::choose_branch(root, std::vector<double>{-3.0, -3.0, -0.1, -0.1}, la).branch == 1, "continuation wins");
     check(scl::choose_branch(root, std::vector<double>{ninf, ninf, ninf, ninf}, la).branch == 0, "roots only");
+    check(scl::choose_branch(root, std::vector<double>{ninf, ninf, -3.0, -3.0}, la).branch == 1,
+          "unverified EOS cannot beat a verified continuation");
+    check(scl::choose_branch(root, std::vector<double>{-3.0, -3.0, ninf, ninf}, la).branch == 0,
+          "empty draft cannot win by truncation");
+    const auto common = scl::choose_branch(root, std::vector<double>{-0.4, -9.0, -0.3, ninf}, la);
+    check(common.branch == 0 && common.score == -0.5, "unequal prefixes compare the same verified rows");
     check(throws([&] { (void)scl::plan_lookahead(scratch, cand, std::vector<std::int32_t>{1}, la); }), "plan shape");
 
     // LoopCD.

@@ -213,7 +213,7 @@ struct LookaheadPlan {
 // Branch score: root log-probability (from the current final row) plus the verified log-probabilities of the
 // branch's next tokens (row r scores token r + 1 of the branch), normalised by the scored count. row_logprob holds
 // branches x (depth - 1) entries in plan order; -inf marks a row past the first verifier mismatch, which ends the
-// branch's scored prefix (a lone root is still comparable).
+// branch's scored prefix. Compare verified branches at their common depth. Use roots only if none was verified.
 struct BranchChoice {
     std::uint32_t branch = 0;
     double score = -std::numeric_limits<double>::infinity();
@@ -224,17 +224,21 @@ struct BranchChoice {
     const std::size_t tail = p.depth - 1;
     if (root_logprob.size() != p.branches || row_logprob.size() != p.branches * tail)
         throw std::invalid_argument("scl: choose_branch shape");
+    std::size_t common = 0;
+    for (std::size_t b = 0; b < p.branches; ++b) {
+        if (!std::isfinite(root_logprob[b])) continue;
+        std::size_t count = 0;
+        while (count < tail && std::isfinite(row_logprob[b * tail + count])) ++count;
+        if (count != 0 && (common == 0 || count < common)) common = count;
+    }
     BranchChoice best;
     for (std::uint32_t b = 0; b < p.branches; ++b) {
+        if (!std::isfinite(root_logprob[b])) continue;
+        // EOS and empty drafts supplied no target evidence.
+        if (common && !std::isfinite(row_logprob[b * tail])) continue;
         double sum = root_logprob[b];
-        std::size_t n = 1;
-        for (std::size_t r = 0; r < tail; ++r) {
-            const double v = row_logprob[b * tail + r];
-            if (!std::isfinite(v)) break;
-            sum += v;
-            ++n;
-        }
-        const double score = sum / static_cast<double>(n);
+        for (std::size_t r = 0; r < common; ++r) sum += row_logprob[b * tail + r];
+        const double score = sum / static_cast<double>(1 + common);
         if (score > best.score) best = {b, score};
     }
     return best;

@@ -8,7 +8,7 @@ on the final logit margin.
 | --- | --- |
 | `>= tau` | Keep the plain pick. |
 | `tau_branch <= margin < tau` | Reuse the model's head on the declared residual tap. Among tokens with `p >= plausible * p_max`, choose the highest `logp_final - alpha * logp_tap`. |
-| `< tau_branch` | Extend `b` candidate branches to `d` scored rows with the existing drafter. Run a scored target window per branch and discard it after scoring. Select the token from the branch with the highest mean verified log-probability. |
+| `< tau_branch` | Extend `b` candidate branches to `d` scored rows with the existing drafter. Run a scored target window per branch and discard it after scoring. Select the token from the branch with the highest mean log-probability over the common verified prefix. Exclude roots without a scored continuation unless all roots lack one. |
 
 Use `--scl off|on|on:key=value,...` or `STRIX_SCL`. The CLI takes precedence.
 Recognized keys are `tau`, `tau_branch`, `alpha`, `plausible`, `tap`, `b` (2–4),
