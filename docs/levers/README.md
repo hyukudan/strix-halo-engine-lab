@@ -2374,7 +2374,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPEC_FIXED_DEPTH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SPEC_FIXED_DEPTH_MIN_ACCEPT` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_FIXED_DEPTH_PRICED` | flag | off | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_SPEC_LAGGED_COMMIT` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_SPEC_LAGGED_COMMIT` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SPEC_MOE_VERIFY_COST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_PLAIN_SKIP` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_QUIESCE_RETIRED` | flag | site | unclassified | **UNDOCUMENTED** |
