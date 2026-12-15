@@ -5205,8 +5205,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
         }
     }
     m.hasher->reset();
-    std::vector<std::uint64_t> one(std::size_t{m.hasher->layers()} * m.hasher->columns());
-    for (const auto t : s.tokens) m.hasher->push(t, one);
+    for (const auto t : s.tokens) m.hasher->advance(t);
     m.rows_done = s.position;
     m.local_rows_done = 0;
     m.last_row_local = false;

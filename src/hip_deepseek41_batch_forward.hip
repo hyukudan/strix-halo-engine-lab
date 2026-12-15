@@ -333,8 +333,7 @@ void BatchForward::import_state(std::uint32_t slot, const AttentionState& s) {
         }
     }
     S.hasher->reset();
-    std::vector<std::uint64_t> one(std::size_t{S.hasher->layers()} * S.hasher->columns());
-    for (const auto t : s.tokens) S.hasher->push(t, one);
+    for (const auto t : s.tokens) S.hasher->advance(t);
     S.position = s.position;
     check(hipStreamSynchronize(m.stream), "import state");
 }
@@ -579,32 +578,33 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     while (engram_in_range < engram_layers && e.layer_ids[engram_in_range] < layer_end) ++engram_in_range;
     std::uint32_t engram_first = 0;  // a TAIL step reads layer_ids [engram_first, engram_in_range) only
     while (engram_first < engram_in_range && e.layer_ids[engram_first] < first_layer) ++engram_first;
-    std::vector<std::uint64_t> engram_rows(std::size_t{R} * engram_layers * cols);  // [row][engram layer][column]
-    {
-        std::vector<std::uint64_t> one(std::size_t{engram_layers} * cols);
-        for (std::uint32_t r = 0; r < R; ++r) {
-            m.slots[rows[r].slot].hasher->push(rows[r].token, one);
-            std::copy(one.begin(), one.end(), engram_rows.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * one.size()));
-        }
+    const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
+    const bool engram_peer_rows = engram_async && m.engram_from_lead;
+    const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;
+    const bool local_lookup = !rows_from_lead && engram_in_range > engram_first;
+    const auto per_token = std::size_t{engram_layers} * cols;
+    std::vector<std::uint64_t> engram_rows(local_lookup ? R * per_token : 0U);
+    for (std::uint32_t r = 0; r < R; ++r) {
+        auto& hasher = *m.slots[rows[r].slot].hasher;
+        if (local_lookup) hasher.push(rows[r].token, std::span(engram_rows).subspan(r * per_token, per_token));
+        else hasher.advance(rows[r].token);
     }
     // STRIX_DS41_ENGRAM_ASYNC (DeviceForward::step_window): layer li's rows in [row][column] order, read straight into
     // its pinned staging on a reusable persistent worker thread (engram::StepWorker); Op::engram of the layer waits for
     // them and uploads them. The previous step ended synchronised.
     // engram_io is declared last: on unwinding it waits for the worker before the requests it reads go away.
-    const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
-    std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
+    std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async && local_lookup ? engram_in_range : 0U);
     double engram_read_seconds = 0.0;
     engram::StepWorker::Active engram_io;
-    const bool engram_peer_rows = engram_async && m.engram_from_lead;
-    const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;  // this rank takes rank 0's rows
-    if (engram_async) {
+    if (engram_async && local_lookup) {
         for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
+            layer_requests[li].reserve(std::size_t{R} * cols);
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
-        if (!rows_from_lead && run_ahead_step) m.run_ahead_engram->publish(0U);
-        if (!rows_from_lead) engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
+        if (run_ahead_step) m.run_ahead_engram->publish(0U);
+        engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
             const auto t0 = std::chrono::steady_clock::now();
             std::uint32_t li = engram_first;
             try {
@@ -639,6 +639,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         if (m.engram_reader) {  // every Engram layer of the range, every row, in one batch from the NVMe (O_DIRECT)
             const auto t0 = std::chrono::steady_clock::now();
             std::vector<ds41::EngramRowRequest> requests;
+            requests.reserve(std::size_t{R} * engram_count * cols);
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t li = engram_first; li < engram_in_range; ++li)
                     for (std::uint32_t k = 0; k < cols; ++k) requests.push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
