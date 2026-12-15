@@ -579,6 +579,21 @@ static void check_priced_budget() {
     static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 8U, 1.0) == 3U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 12U, 1.0) == 2U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 24U, 1.0) == 1U);
+    const auto trial = CohortRegimes::resolve("on", "");
+    const auto measured = CohortRegimes::resolve("auto", "32:2:1");
+    require(measured.admitted_cap(measured.select(32U), 32U) == 1U);
+    for (unsigned w = 25U; w <= 64U; ++w)
+        require(trial.admitted_cap(trial.select(w), w) == (w <= 32U ? 3U : 1U));
+    strix::serve::CohortRegimePlanner planner;
+    const auto next = [&] { return planner.depth(CohortRegime::wide, 32U, 3U, 0.45); };
+    for (unsigned d = 1U; d <= 3U; ++d) {
+        require(next() == d);
+        for (unsigned i = 0; i < 10U; ++i)
+            planner.observe(CohortRegime::wide, 32U, d, d == 2U ? 1.0 : 2.0);
+    }
+    require(next() == 2U);
+    require(planner.depth(CohortRegime::wide, 32U, 1U, 0.9) == 1U);
+    require(planner.depth(CohortRegime::wide, 32U, 3U, 0.2) == 0U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.45) == 1U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.449) == 0U);
 }

@@ -156,7 +156,7 @@ selects one owner and the server then runs one request at a time.
 | 1–4 | The batched drafter offers 3–7 proposals where the owners and request budget fit. |
 | 5–8 | Compare proposal depths starting at one, within the admitted owner and request budget. A C8 round uses 16 physical rows with one proposal per lane and 32 with two or three. |
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
-| 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
+| 25–64 | Auto offers one proposal per lane at first-proposal acceptance of 0.45 or higher. Forced qualification (`STRIX_SERVE_COHORT_REGIMES=on`) also prices depths two and three by time per committed token at widths 25–32 when the lane windows and spare rows admit them. Four physical rows per lane exhaust the 128-row budget at width 32. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
 
 One wide verifier pass is not one weight sweep: each family streams its weights once per
 launch of its own tile. At 128 physical rows:
