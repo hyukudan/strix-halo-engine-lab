@@ -99,7 +99,21 @@ struct WireTrace : Trace {
 };
 #endif
 
+#include "minimax/serve/minimax_verified_rows.hpp"
 int main() {
+    {
+        struct Item { std::uint32_t token; };
+        Item rows[33]{};
+        std::uint32_t greedy[32]{};
+        using strix::minimax::serve::verified_rows;
+        if (verified_rows<Item>({rows, 32}, greedy) != 32U) return 1;
+        rows[31].token = 1;
+        if (verified_rows<Item>({rows, 32}, greedy) != 31U) return 1;
+        for (auto n : {0U, 33U}) {
+            try { (void)verified_rows<Item>({rows, n}, greedy); return 1; }
+            catch (const std::invalid_argument&) {}
+        }
+    }
     int bad = 0;
     const auto check = [&](bool ok) { if (!ok) { ++bad; std::cerr << "scheduler check failed\n"; } };
     {
