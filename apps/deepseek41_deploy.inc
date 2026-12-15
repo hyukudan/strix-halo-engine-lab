@@ -70,7 +70,7 @@ public:
             auto options = forward_options(selected, nullptr, rank);
             options.world = world;
             if (world == 1) options.tp_attention = false;
-            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers))
+            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers, &po.hybrid_overlay))
                 po.shared_weights.emplace(name, strix::weight::BorrowedShard{nullptr, bytes,
                     strix::ds41::expert_tp::shard_layout(name, world, rank, po.expert_tp, false)});
             out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));

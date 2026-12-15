@@ -980,6 +980,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options, &routed_plan) ||
         pool_bytes() != pool_bytes_for(m.model, options) || m.trellis_device != expected_trellis.total() || !hybrid_ok)
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
+    if (m.routed_rot_lut.active())
+        m.prefill_overlay = std::make_shared<strix::weight::hybrid_rot_lut::Overlay>(std::move(hybrid_overlay));
     m.control = Dev<std::uint8_t>(2U * control_bytes);
     if (m.distributed()) {
         {   // Each rank binds its own vocabulary slice of the hybrid head, and the cross-slice arg-max compares the two
@@ -1048,6 +1050,7 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     out.shared_weights = file_form_weights();
     out.expert_tp = m.expert_tp;
     out.hybrid_banks = m.routed_rot_lut.active() ? &m.routed_rot_lut : nullptr;
+    out.hybrid_overlay = m.prefill_overlay;
     out.hybrid_layers.clear();
     if (out.hybrid_banks) {
         out.hybrid_layers.resize(m.options.layers);
@@ -1058,13 +1061,14 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,
-        const BatchForwardOptions& options, std::vector<bool>* hybrid_layers) {
+        const BatchForwardOptions& options, std::vector<bool>* hybrid_layers,
+        std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* prefill_overlay) {
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay hybrid_ov = hy::process_request().on()
-                                      ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
-                                      : hy::Overlay{};
+    auto hybrid_ov = hy::process_request().on()
+                         ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
+                         : hy::Overlay{};
     const auto model = validate_batch_target(read_file(gguf), hybrid_ov);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {
@@ -1089,6 +1093,8 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
                             n.ends_with("attn_output_a.weight") || n.ends_with("attn_output_b.weight") || n == "output.weight" ||
                             n.ends_with("_shexp.weight"));
     });
+    if (prefill_overlay)
+        *prefill_overlay = hybrid_ov.on() ? std::make_shared<hy::Overlay>(std::move(hybrid_ov)) : nullptr;
     return sizes;
 }
 

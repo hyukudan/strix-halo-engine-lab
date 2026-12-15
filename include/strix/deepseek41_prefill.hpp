@@ -37,6 +37,7 @@ namespace strix::dist {
 class Communicator;
 }
 
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
 namespace strix::ds41::hip_routed_rot_lut { class State; }
 namespace strix::hip_rot_lut { struct MatrixView; }
 
@@ -160,6 +161,8 @@ struct PrefillOptions {
     weight::BorrowedShards shared_weights;
     // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
     std::vector<bool> hybrid_layers;
+    // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
+    std::shared_ptr<const weight::hybrid_rot_lut::Overlay> hybrid_overlay;
     const ds41::hip_routed_rot_lut::State* hybrid_banks = nullptr;
     const hip_rot_lut::MatrixView* hybrid_head = nullptr;  // rank-local HybridDevice window
     // Group pass (run_group): sequence states for up to group_members fresh short sequences of at most group_rows rows

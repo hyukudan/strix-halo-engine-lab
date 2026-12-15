@@ -14,6 +14,7 @@
 #include "strix/ds41_kv16_mirror.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/deepseek41_prefill_target.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -1466,7 +1467,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         throw std::invalid_argument("deepseek41 prefill: moe_chunk_rows a multiple of chunk_rows");
     if (options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
-    m.model = validate_target(read_file(gguf));
+    m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get());
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
     if (options.hybrid_banks) {
         if (options.stream_experts || options.expert_tp != requested.expert_tp ||
@@ -1909,7 +1910,7 @@ std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
 }
 std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o) {
     const bool tp = prefill_expert_tp(o);
-    const auto model = validate_target(read_file(gguf));
+    const auto model = validate_prefill_target(read_file(gguf), o.hybrid_layers, o.hybrid_overlay.get());
     const auto plan = build_decode_plan(model, o.first_layer, o.layers);
     const auto& c = model.config;
     std::map<std::string, std::uint64_t> sizes;

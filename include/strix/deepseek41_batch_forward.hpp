@@ -298,7 +298,8 @@ public:
     // may convert are left out). A deployment sizes the device prefill's own weights against it.
     [[nodiscard]] static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::filesystem::path& gguf,
                                                                                     const BatchForwardOptions& options,
-                                                                                    std::vector<bool>* hybrid_layers = nullptr);
+                                                                                    std::vector<bool>* hybrid_layers = nullptr,
+                                                                                    std::shared_ptr<const weight::hybrid_rot_lut::Overlay>* prefill_overlay = nullptr);
     [[nodiscard]] const TargetModel& model() const noexcept;
     // The decode identity: true when the routed experts run expert TP (ds41-expert-tp2-i1152-v1), false expert parallel.
     [[nodiscard]] bool expert_tp() const noexcept;

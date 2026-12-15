@@ -1,5 +1,6 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/deepseek41_prefill_target.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 #include "strix/weight/hybrid_rot_lut_agreement.hpp"
 #include "strix/deepseek41_plan.hpp"
@@ -278,6 +279,14 @@ void test_slim_target(const std::filesystem::path& path) {
     expect_invalid([&] { (void)validate_batch_target(info, {}); }, "absent overlay");
     const auto model = validate_batch_target(info, overlay);
     (void)build_decode_plan(model, 0, model.config.num_hidden_layers, true, true);
+    std::vector<bool> mask(model.config.num_hidden_layers, true);
+    const auto prefill = validate_prefill_target(info, mask, &overlay);
+    (void)build_decode_plan(prefill, 0, prefill.config.num_hidden_layers);
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, nullptr); }, "prefill without overlay");
+    mask.back() = false;
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "partial prefill", "full routed bank coverage");
+    mask.pop_back();
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "short prefill mask", "full routed bank coverage");
     fixture.set("deepseek41.slim.pack", std::string("wrong"));
     expect_invalid([&] { (void)validate_batch_target(fixture.info(), overlay); }, "wrong pack identity");
 }

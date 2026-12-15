@@ -254,6 +254,7 @@ struct BatchForward::Impl {
     // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
     // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
     ds41::hip_routed_rot_lut::State routed_rot_lut;
+    std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay> prefill_overlay;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept {
         return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size();
