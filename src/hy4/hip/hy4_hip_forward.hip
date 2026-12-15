@@ -60,6 +60,7 @@
 #include "core/hip_pair_gather.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "core/tp_join.hpp"
 #include "hy4/hy4_rot_lut.hpp"
 #include "moe_core/compact_route_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
@@ -310,6 +311,7 @@ struct Forward::Impl {
         std::uint32_t rank = 0, world = 1;
         Forward::TpGather gather;
         float* moe = nullptr;  // [2][slot] MoE gather buffer (tp::moe layout)
+        float* pick = nullptr;  // [2][2] 8 B per-rank split-argmax gather buffer ({best_val, best_idx})
         std::uint64_t calls = 0;
         // verify rows under TP (hy4_hip_rows.inc *_vrows_tp): two [2][rows_slot] swap buffers used alternately (a join's
         // slots are placed before the buffer is swapped again), this rank's routed slot ids of every row [verify_rows][top_k / 2]
@@ -1687,6 +1689,7 @@ struct Forward::Impl {
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
         if (tp.moe == nullptr) tp.moe = alloc<float>(2U * m);
+        if (tp.pick == nullptr) tp.pick = alloc<float>(4U);
         if (vr.max != 0U && tp.rows == nullptr) {  // the largest join of a verify pass, per rank: o, f, dense act, MoE slot
             tp.rows_slot = std::size_t{vr.max} * std::max({std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U,
                                                              std::size_t{c.dense_ff} / 2U, m});
@@ -2909,11 +2912,24 @@ struct Forward::Impl {
                 norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
                 const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
                 linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
-                if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
-                if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
-                    const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
-                    const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
-                    strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                if (tp.world == 2U && greedy) {
+                    // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
+                    // enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf detection via status).
+                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_finite_kernel, dim3(1U), dim3(1024U), 0U, s,
+                                       logits_d + vocab_rows.first, static_cast<unsigned>(vocab_rows.count),
+                                       static_cast<int>(vocab_rows.first), tp.pick + 2U * tp.rank);
+                    check(hipGetLastError(), "tp split argmax pick");
+                    tp_gather(tp.pick, 2U * sizeof(float));
+                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
+                                       tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
+                    check(hipGetLastError(), "tp split argmax join");
+                } else {
+                    if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
+                    if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
+                        const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
+                        const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
+                        strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                    }
                 }
             };
             run_vrows_stage(programs, last - first, run_head);

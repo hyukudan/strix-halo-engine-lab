@@ -46,7 +46,7 @@ namespace strix::hy4::hipbind::rows {
 // One slot's list and verification window. A packed pass may hold more rows:
 // the Q8 projections and device greedy each run in narrow windows.
 inline constexpr std::uint32_t kMaxVerifyRows = ::strix::decode::kQ8WindowRows;
-inline constexpr std::uint32_t kMaxServeSlots = 32;
+inline constexpr std::uint32_t kMaxServeSlots = 64;
 // Keep at least one full window beyond the live anchors.
 [[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
     return std::max(kMaxVerifyRows, slots + kMaxVerifyRows - 1U);

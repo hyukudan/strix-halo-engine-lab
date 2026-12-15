@@ -5,7 +5,7 @@ if(TARGET strix_cohort_session)
 endif()
 
 if(TARGET strix_cohort_session AND TARGET strix_qwen35_hip_engine)
-    add_executable(strix-hip-qwen35-serve apps/hip_qwen35_serve_main.cpp src/xport/hip_tp_serve_gather.hip)
+    add_executable(strix-hip-qwen35-serve apps/hip_qwen35_serve_main.cpp)
     set_target_properties(strix-hip-qwen35-serve PROPERTIES
         LINKER_LANGUAGE HIP HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_features(strix-hip-qwen35-serve PRIVATE cxx_std_20)

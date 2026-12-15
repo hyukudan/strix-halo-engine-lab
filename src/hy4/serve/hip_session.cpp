@@ -1,6 +1,5 @@
 #include "hy4/serve/session_service.hpp"
 
-#include "core/staged_tp_gather_hip.hpp"
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -9,6 +8,7 @@
 #include "hy4/serve/lane_request.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
+#include "strix/serve/hip_tp_gather.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/link.hpp"
@@ -511,7 +511,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
 struct TensorAssets {
     hb::ForwardOptions options;
     hb::Forward forward;
-    std::optional<core::StagedTpGatherHip> gather;
+    std::optional<sv::HipTpGather> gather;
     Lane lane;
 
     TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank, std::uint64_t window_band)
@@ -530,10 +530,13 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
-    auto link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
+    const bool use_channel = envcfg::flag("STRIX_TP_CHANNEL", true);
+    auto opened = pair::open_device_link(rank, "HY4_SERVE", options.pair_port, false);
+    local->gather.emplace(std::move(opened), rank, std::size_t{2} << 20U, local->forward.stream_handle(), use_channel);
+    auto& transport = local->gather->host_transport();
+    const dist::PairAbortOnUnwind abort(&transport, rank);
     {
-        const dist::PairAbortOnUnwind abort(link.get(), rank);
-        if (!link->supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
+        if (!transport.supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
         hello.model_sha256 = model.bytes;
         hello.profile = profile;
@@ -541,31 +544,28 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         hello.context = local->lane.max_positions();
         hello.slots = local->lane.lanes();
         hello.max_rows = local->lane.rows_per_forward();
-        hello.transport_capabilities = link->verifies_delivery() ? 0x80000000U : 0U;
+        hello.transport_capabilities = transport.verifies_delivery() ? 0x80000000U : 0U;
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
                           envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
                           envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
-                          decode.tensor_contract()};
-        (void)pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
+                          decode.tensor_contract(), use_channel ? 1U : 0U};
+        (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
-    local->gather.emplace(rank, std::move(link), std::size_t{2} << 20U);
-    auto& transport = local->gather->transport();
-    const dist::PairAbortOnUnwind abort(&transport, rank);
     std::string priced;
     if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
-        const auto cost = local->gather->measure_link(static_cast<hipStream_t>(local->forward.stream_handle()));
-        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+        const auto cost = local->gather->measure_link();
+        local->forward.enable_tp(rank, local->gather->callback());
         const auto trip_ms = pair::tp::trip_cost(cost).latency_ms;
         const auto gathers = local->forward.tp_gathers_per_step();
         const double step_ms = local->lane.price_collective(trip_ms, gathers);
         priced = " priced step_ms=" + std::to_string(step_ms) + " trip_ms=" + std::to_string(trip_ms) +
                  " gathers=" + std::to_string(gathers) + " link=" + cost.describe();
     } else {
-        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+        local->forward.enable_tp(rank, local->gather->callback());
     }
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation="
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=" << local->gather->route_name() << " slots=1 speculation="
               << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << priced
               << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)

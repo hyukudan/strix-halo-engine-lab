@@ -416,7 +416,7 @@ void packed_verify_boundaries() {
 }
 
 void wide_native_round() {
-    for (const std::uint32_t width : {1U, 2U, 4U, 7U, 8U, 9U, 16U, 32U}) {
+    for (const std::uint32_t width : {1U, 2U, 4U, 7U, 8U, 9U, 16U, 32U, 64U}) {
         for (const bool draft : {false, true}) {
             FakeForward f(true);
             Engine engine(f, kPromptRows);

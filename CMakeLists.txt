@@ -7424,7 +7424,7 @@ int main() { return 0; }"
     endif()
     # Shared Channel instantiation of the TP slot gathers (src/xport/tp_gather*.hpp): the pair gather link's channel route,
     # bound by every family's exact TP decode (qwen35 dense, hy4).
-    add_library(strix_tp_xport STATIC src/xport/tp_gather.hip)
+    add_library(strix_tp_xport STATIC src/xport/tp_gather.hip src/xport/hip_tp_serve_gather.hip)
     set_target_properties(strix_tp_xport PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_tp_xport PUBLIC strix_dist)
     target_include_directories(strix_tp_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")

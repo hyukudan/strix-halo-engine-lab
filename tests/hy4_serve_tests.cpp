@@ -110,7 +110,7 @@ void mixed_round_binding() {
     check(h::effective_config(h::parse_options(args), mtp).dump() == baseline,
           "mixed rounds off has byte-identical Hy4 config");
     env::apply(arms, arms.arms[1]);
-    for (const auto* count : {"9", "16", "32"}) {
+    for (const auto* count : {"9", "16", "32", "64"}) {
         const auto plain = h::parse_options(std::vector<std::string>{"--slots", count, "--no-mtp"});
         const auto plan = h::served_decode(plain, mtp);
         const auto document = h::effective_config(plain, mtp);
@@ -119,6 +119,10 @@ void mixed_round_binding() {
                   spec.find("verify_round_rows")->as_int() == plan.verify_rows && !spec.find("shared_row_cost")->as_bool(),
               "turning off mixed drafts preserves all admitted anchors and declines draft pricing");
     }
+    try {
+        (void)h::parse_options(std::vector<std::string>{"--slots", "65", "--no-mtp"});
+        check(false, "mixed rounds refuse slots above kMaxServeSlots (64)");
+    } catch (const std::invalid_argument&) {}
     const auto options = h::parse_options(args);
     sv::CohortConfig incumbent;
     incumbent.lane_speculation.enabled = true;

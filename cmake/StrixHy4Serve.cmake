@@ -9,7 +9,7 @@ if(TARGET strix_serve AND TARGET strix-weight AND TARGET strix_session_runtime A
     if(TARGET strix_hy4_hip)
         target_sources(strix_hy4_session_service PRIVATE "${_strix_session_root}/src/hy4/serve/hip_session.cpp")
         target_compile_definitions(strix_hy4_session_service PRIVATE STRIX_HY4_SERVE_HIP=1)
-        target_link_libraries(strix_hy4_session_service PRIVATE strix_hy4_hip strix_spec strix_dist)
+        target_link_libraries(strix_hy4_session_service PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport)
     endif()
     strix_session_warnings(strix_hy4_session_service)
     if(BUILD_TESTING)

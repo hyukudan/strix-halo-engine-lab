@@ -299,7 +299,7 @@ public:
         std::uint32_t* top_out = nullptr;
     };
     static constexpr std::uint32_t kMtpPassRows = 16U;  // shared compact draft head result slots
-    static constexpr std::uint32_t kMtpRoundFeed = 32U * 8U;
+    static constexpr std::uint32_t kMtpRoundFeed = 64U * 8U;
     [[nodiscard]] bool supports_mtp_round() const;
     void mtp_slot_rows(std::span<const MtpSlotRow> rows, bool post);
     std::uint32_t* mtp_round_feed();
