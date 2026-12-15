@@ -20,6 +20,7 @@ struct Request {
     Verb verb = Verb::help;
     std::string model, host, port, devices;
     std::uint32_t context = 0;
+    bool devices_init = false;
     bool json = false, dry_run = false;
     std::vector<std::string> args;
     support::Filter support_filter;

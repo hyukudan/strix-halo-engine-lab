@@ -322,7 +322,13 @@ Bound resolve(const Declaration* declaration, const std::vector<Visible>& all, c
 std::string default_devices_path() {
 #ifdef _WIN32
     const auto base = env("APPDATA");
-    return base.empty() ? std::string() : base + "\\strix\\devices.toml";
+    const auto user = base.empty() ? std::string() : base + "\\strix\\devices.toml";
+    std::error_code ec;
+    if (!user.empty() && (std::filesystem::exists(user, ec) || ec)) return user;
+    const auto common = env("ProgramData");
+    if (common.empty()) return user;
+    const auto system = common + "\\Strix\\devices.toml";
+    return user.empty() || std::filesystem::exists(system, ec) ? system : user;
 #else
     if (const auto xdg = env("XDG_CONFIG_HOME"); !xdg.empty()) return xdg + "/strix/devices.toml";
     const auto home = env("HOME");

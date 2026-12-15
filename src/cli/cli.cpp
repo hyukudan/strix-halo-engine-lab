@@ -38,6 +38,7 @@ namespace strix::cli {
 namespace {
 constexpr std::string_view usage =
     "Usage: strix --version | version | doctor [--json] | devices [--json]\n"
+    "       strix devices init [--output PATH]\n"
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
@@ -171,6 +172,10 @@ Request parse(const std::vector<std::string>& args) {
     else invalid("unknown command; see strix --help");
 
     const bool launch = r.verb == Verb::run || r.verb == Verb::serve;
+    if (r.verb == Verb::devices && i < args.size() && args[i] == "init") {
+        r.devices_init = true;
+        ++i;
+    }
     const bool allows_json = r.verb == Verb::doctor || r.verb == Verb::devices ||
         r.verb == Verb::models || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::support;
     if (launch || r.verb == Verb::inspect || r.verb == Verb::plan) {
@@ -188,7 +193,8 @@ Request parse(const std::vector<std::string>& args) {
             r.args.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
             break;
         }
-        if (allows_json && arg == "--json" && !r.json) r.json = true;
+        if (r.devices_init && arg == "--output" && r.devices.empty()) r.devices = value();
+        else if (allows_json && !r.devices_init && arg == "--json" && !r.json) r.json = true;
         else if (r.verb == Verb::support && arg == "--family" && r.support_filter.family.empty())
             r.support_filter.family = value();
         else if (r.verb == Verb::support && arg == "--backend" && r.support_filter.backend.empty())
@@ -586,6 +592,10 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
     case Verb::update:
     case Verb::rollback: out << "not available in this release\n"; return 2;
     case Verb::devices: {
+        if (req.devices_init) {
+            out << init_devices(req.devices) << '\n';
+            return 0;
+        }
         const auto result = devices();
         out << (req.json ? result.dump() : result.dump_spaced()) << '\n';
         return 0;

@@ -1,5 +1,7 @@
 #include "detail.hpp"
 
+#include <cstdio>
+
 #include "strix/deploy/memory_plan.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/device/intel_enumerator.hpp"
@@ -34,6 +36,51 @@ Json describe(const model_registry::Entry& entry, const std::filesystem::path& p
         throw std::invalid_argument("description name disagrees with the registry for " + entry.name);
     validate_description(entry, description);
     return profile::description_json(Value{std::move(description.fields)});
+}
+
+std::string devices_toml(const std::vector<device::Visible>& detected) {
+    if (detected.empty()) throw std::invalid_argument("devices init: no GPUs detected");
+    std::string text = "schema = \"strix-devices-v1\"\n";
+    std::size_t index = 0;
+    for (const auto& gpu : detected) {
+        text += "\n[devices.gpu" + std::to_string(index++) + "]\nkind = \"gpu\"\n";
+        const auto field = [&](const char* key, std::string_view value) {
+            if (!value.empty()) text += std::string(key) + " = " + Json(std::string(value)).dump() + "\n";
+        };
+        field("vendor", device::vendor_name(gpu.vendor));
+        field("uuid", gpu.uuid);
+        field("pci", gpu.pci);
+        field("name", gpu.name);
+        field("arch", gpu.arch);
+        if (gpu.memory_bytes) text += "memory_bytes = " + std::to_string(gpu.memory_bytes) + "\n";
+        text += "roles = [\"decode\", \"prefill\", \"replica\"]\n";
+    }
+    (void)device::parse_declaration(text);
+    return text;
+}
+
+std::string init_devices(std::string path) {
+    if (path.empty()) path = device::read_environment().devices_path;
+    if (path.empty()) path = device::default_devices_path();
+    if (path.empty()) throw std::invalid_argument("devices init: specify --output PATH");
+    std::vector<device::Visible> detected;
+    for (const auto& fact : deploy::probe_devices()) {
+        auto& gpu = detected.emplace_back();
+        gpu.pci = std::filesystem::canonical(fact.drm_device).filename().string();
+        gpu.arch = fact.gfx_target;
+        gpu.memory_bytes = fact.mem_total_bytes;
+    }
+    for (const auto& listing : {device::query_nvidia_smi(), device::query_xpu_smi()})
+        if (listing) detected.insert(detected.end(), listing->begin(), listing->end());
+    const auto text = devices_toml(detected);
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    auto* file = std::fopen(path.c_str(), "wbx");
+    if (!file) throw std::runtime_error("devices init: cannot create " + path + " (existing files are preserved)");
+    const auto written = std::fwrite(text.data(), 1, text.size(), file);
+    if (std::fclose(file) != 0 || written != text.size())
+        throw std::runtime_error("devices init: write failed for " + path);
+    return path;
 }
 
 Json devices() {

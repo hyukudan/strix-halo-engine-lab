@@ -1,4 +1,5 @@
 #include "strix/cli/cli.hpp"
+#include "strix/device/gate.hpp"
 #include "strix/cli/registry_root.hpp"
 #include "strix/pair/mode.hpp"
 #include "strix/profile/pair_mode.hpp"
@@ -120,6 +121,17 @@ void parsing() {
                                 "model path.gguf", "--json"});
     require(request.host == "::1" && request.port == "9000" && !request.json &&
             request.args == std::vector<std::string>{"model path.gguf", "--json"}, "passthrough boundary");
+    const auto init = parse({"devices", "init", "--output", "cards.toml"});
+    require(init.devices_init && init.devices == "cards.toml", "devices init output");
+    refuses([] { (void)parse({"devices", "--output", "cards.toml"}); }, "unexpected");
+    strix::device::Visible gpu;
+    gpu.pci = "0000:03:00.0";
+    gpu.arch = "gfx1151";
+    gpu.name = "GPU \"A\"";
+    const auto cards = strix::device::parse_declaration(devices_toml({gpu}));
+    require(cards.devices.size() == 1 && cards.devices.front().pci == gpu.pci &&
+            cards.devices.front().name == gpu.name && !cards.devices.front().planned, "round-trip detected GPU");
+    refuses([] { (void)devices_toml({}); }, "no GPUs");
     const auto pair = parse({"serve", "fixture-qwen", "--pair", "--replica", "first:8080",
                              "--replica", "second:8080", "--profile", "exact", "--print-effective-config"});
     require(pair.pair && pair.pair_replicas == std::vector<std::string>{"first:8080", "second:8080"} &&
