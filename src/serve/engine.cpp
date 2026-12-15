@@ -220,6 +220,7 @@ std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
     const std::lock_guard lock(mutex_);
     if (stopping_ || draining_ || entries_.size() >= max_queued_) return nullptr;
     enqueue_locked(std::move(job), ticket);
+    ready_.notify_one();
     return ticket;
 }
 
@@ -243,6 +244,7 @@ std::vector<std::shared_ptr<GenerationTicket>> GenerationQueue::submit_group(std
         }
         throw;
     }
+    ready_.notify_all();
     return tickets;
 }
 
@@ -264,7 +266,6 @@ void GenerationQueue::enqueue_locked(GenerationJob job, const std::shared_ptr<Ge
 #endif
     entries_.push_back({std::move(job), ticket, submitted});
     ++totals_.queued;
-    ready_.notify_one();
 }
 
 void GenerationQueue::wake_control() {
