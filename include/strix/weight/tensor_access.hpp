@@ -43,6 +43,8 @@ Status validate_tensor_schema(const TensorIndex&, const TensorSchema&, TensorSch
 
 class TensorLookup {
 public:
+    // Select a tower from a validated multi-shard checkpoint, retaining only its source slices.
+    Status open_safetensors_index(const std::string& path, const TensorSchema&, std::span<const std::string_view> prefixes);
     Status open_safetensors(const std::string& path, const TensorSchema&);
     Status open_safetensors(std::shared_ptr<const Source>, const TensorSchema&);
     Status bind(TensorIndex index, const TensorSchema&);

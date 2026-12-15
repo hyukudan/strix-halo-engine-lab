@@ -1,5 +1,7 @@
 #include "strix/vision/gguf_weights.hpp"
 
+#include "strix/weight/tensor_access.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -53,6 +55,42 @@ GgufWeights::GgufWeights(gguf::FileInfo info, std::vector<std::byte> bytes)
     : info_(std::move(info)), bytes_(std::make_shared<const std::vector<std::byte>>(std::move(bytes))),
       owner_(weight::view_source(*bytes_, bytes_)) {
     index();
+}
+
+GgufWeights GgufWeights::from_index(const std::filesystem::path& path, std::vector<gguf::TensorInfo> tensors,
+                                    std::span<const std::string_view> prefixes, const HostBudget& budget) {
+    std::ranges::sort(tensors, {}, &gguf::TensorInfo::name);
+    std::vector<weight::TensorSpec> specs;
+    for (const auto& t : tensors) {
+        if (t.ggml_type != 30 || t.dimensions.empty() || t.dimensions.size() > 4)
+            throw std::invalid_argument("vision: expected BF16 tensor " + t.name);
+        specs.push_back({t.name, "BF16", {t.dimensions.rbegin(), t.dimensions.rend()}});
+    }
+    weight::TensorLookup lookup;
+    const weight::TensorSchema schema{weight::Container::safetensors, "safetensors@1", specs, {}};
+    if (auto status = lookup.open_safetensors_index(path.string(), schema, prefixes); !status)
+        throw std::invalid_argument("vision index: " + status.detail);
+    gguf::FileInfo info;
+    info.tensors = std::move(tensors);
+    info.file_size = 0;
+    for (auto& t : info.tensors) {
+        t.byte_size = lookup.find(t.name)->payload.range.bytes;
+        if (t.byte_size > budget.max_bytes - info.file_size)
+            throw std::invalid_argument("vision index: over host budget");
+        t.relative_offset = t.absolute_offset = info.file_size;
+        info.file_size += t.byte_size;
+        t.absolute_end = info.file_size;
+    }
+    if ((budget.exact_bytes && budget.exact_bytes != info.file_size) || !std::in_range<std::size_t>(info.file_size))
+        throw std::invalid_argument("vision index: wrong payload size");
+    if (budget.admit) budget.admit(info);
+    std::vector<std::byte> bytes(static_cast<std::size_t>(info.file_size));
+    for (const auto& t : info.tensors) {
+        auto dst = std::span(bytes).subspan(t.absolute_offset, t.byte_size);
+        if (auto status = weight::read_slice(lookup.find(t.name)->payload, dst); !status)
+            throw std::runtime_error("vision index: " + t.name + ": " + status.detail);
+    }
+    return {std::move(info), std::move(bytes)};
 }
 
 void GgufWeights::index() {

@@ -36,6 +36,9 @@ public:
     // A file already in memory (tests, callers that hashed the bytes first).
     GgufWeights(gguf::FileInfo info, std::vector<std::byte> bytes);
 
+    // Compact BF16 image in name order. Input dimensions use the same contiguous-first convention as info().
+    static GgufWeights from_index(const std::filesystem::path&, std::vector<gguf::TensorInfo>,
+                                  std::span<const std::string_view> prefixes, const HostBudget& budget = {});
     bool has(std::string_view name) const override;
     Tensor tensor(std::string_view name) override;  // std::out_of_range when absent, std::invalid_argument when unusable
 

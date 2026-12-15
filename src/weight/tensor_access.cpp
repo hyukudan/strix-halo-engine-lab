@@ -1,5 +1,6 @@
 #include "strix/weight/tensor_access.hpp"
 #include "strix/weight/typed_slice.hpp"
+#include "strix/weight/pack_source.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -58,6 +59,19 @@ Status validate_tensor_schema(const TensorIndex& index, const TensorSchema& sche
         return {Error::malformed, "unexpected tensor " + std::string(remaining.begin()->first)};
     out = summary;
     return {Error::ok, {}};
+}
+
+Status TensorLookup::open_safetensors_index(const std::string& path, const TensorSchema& schema,
+                                             std::span<const std::string_view> prefixes) {
+    PackCheckpoint checkpoint;
+    if (auto status = PackCheckpoint::open(path, checkpoint); !status) return status;
+    TensorIndex index;
+    index.container = Container::safetensors;
+    index.schema = "safetensors@1";
+    for (const auto& t : checkpoint.tensors())
+        if (std::ranges::any_of(prefixes, [&](auto prefix) { return t.name.starts_with(prefix); }))
+            index.tensors.push_back(t);
+    return bind(std::move(index), schema);
 }
 
 Status TensorLookup::open_safetensors(const std::string& path, const TensorSchema& schema) {
