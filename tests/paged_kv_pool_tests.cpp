@@ -497,6 +497,42 @@ void check_trailer_does_not_overlap() {
     run(std::integral_constant<LayoutKind, LayoutKind::turbo_int8>{});
 }
 
+void check_forks() {
+    const auto layout = pkv::make_layout(LayoutKind::exact_bf16, {1, 1, 16, 16});
+    pkv::PagedKvIndexPool pool({layout, 5, 3});
+    pool.open(0);
+    require(pool.reserve(0, 192) && pool.append(0, 67), "prefix");
+    require(!pool.fork_prefix(0, 1), "pending trailer");
+    pool.seal(0, 16);
+    require(pool.fork_prefix(0, 1) && pool.fork_prefix(1, 2), "nested fork");
+    require(!pool.fork_prefix(0, 1) && !pool.fork_prefix(0, 0), "busy");
+    require(pool.used_pages() == 3 && pool.refcount(2) == 1 && pool.refcount(1) == 3 &&
+            pool.sealed_blocks(2) == 16, "only live pages shared");
+    std::vector<std::vector<unsigned char>> arena(5, std::vector<unsigned char>(layout.page_bytes, 42));
+    const auto epoch = pool.table_epoch(1);
+    require(!pool.append(1, 1) && !pool.append(1, 1, [](auto, auto){ return false; }) &&
+            pool.table_epoch(1) == epoch && pool.used_pages() == 3, "failed copy atomic");
+    unsigned copies = 0;
+    auto copy = [&](auto old, auto fresh) {
+        ++copies;
+        arena[fresh] = arena[old];
+        return true;
+    };
+    require(pool.append(1, 1, copy) && pool.table_epoch(1) != epoch, "tail detached");
+    arena[pool.page_of(1, 67)].back() = 9;
+    require(arena[pool.page_of(2, 66)].back() == 42 && pool.refcount(1) == 2, "isolated");
+    require(!pool.append(2, 64, copy) && copies == 1, "capacity preflight");
+    pool.truncate(0, 63);
+    require(pool.trim(0) == 2 && pool.append(0, 2, copy) && copies == 2, "parent rollback");
+    pool.close(0);
+    require(pool.append(2, 1) && pool.refcount(0) == 2, "last owner writes directly");
+    pool.truncate(2, 0);
+    require(pool.append(2, 65) && pool.page_of(2, 0) != pool.page_of(1, 0), "full overwrite");
+    pool.close(2);
+    pool.close(1);
+    require(pool.used_pages() == 0, "all pages released");
+}
+
 void check_lifecycle() {
     const auto layout = pkv::make_layout(LayoutKind::exact_bf16, kSmall);
     {   // Solo session: pages 0, 1, 2, ... in position order, the same ids after rollback and trim.
@@ -770,6 +806,7 @@ int main() {
         check_incremental_sealing();
         check_stale_trailer_rule();
         check_trailer_does_not_overlap();
+        check_forks();
         check_lifecycle();
         check_budget();
         check_v_hoist<LayoutKind::exact_bf16>(31U);

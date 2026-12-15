@@ -203,7 +203,7 @@ struct PoolConfig {
 class PagedKvIndexPool {
 public:
     explicit PagedKvIndexPool(const PoolConfig& config)
-        : config_(config), free_(config.capacity_pages), slots_(config.slots) {
+        : config_(config), free_(config.capacity_pages), slots_(config.slots), refs_(config.capacity_pages) {
         if (!valid(config.layout.geometry) || config.layout.page_bytes == 0U)
             throw std::invalid_argument("paged KV pool: layout");
         if (config.slots == 0U) throw std::invalid_argument("paged KV pool: no slots");
@@ -223,6 +223,23 @@ public:
     }
     [[nodiscard]] bool is_open(std::uint32_t slot) const { return at(slot).open; }
 
+    [[nodiscard]] std::uint32_t refcount(std::uint32_t page) const { return refs_.at(page); }
+
+    // Fork a quiescent frontier into a closed or freshly opened slot. Require
+    // complete blocks sealed so no shared trailer needs a subsequent store.
+    [[nodiscard]] bool fork_prefix(std::uint32_t src, std::uint32_t dst) {
+        const auto& from = live(src);
+        auto& to = at(dst);
+        if (src == dst || !to.table.empty() || from.sealed != from.length / kBlockTokens) return false;
+        to.table.assign(from.table.begin(), from.table.begin() + static_cast<std::ptrdiff_t>(pages_for(from.length)));
+        for (auto page : to.table) ++refs_[page];
+        to.open = true;
+        to.length = from.length;
+        to.sealed = from.sealed;
+        ++to.epoch;
+        return true;
+    }
+
     // Map pages for positions [0, tokens) without changing the length (sequential pre-reservation: a slot that
     // reserves its context up front keeps one contiguous run while other slots allocate). False, with nothing
     // changed, when the pool cannot supply the pages or the slot bound is exceeded.
@@ -234,17 +251,53 @@ public:
         const auto extra = want - static_cast<std::uint32_t>(s.table.size());
         if (extra > free_.free()) return false;
         s.table.reserve(want);
-        for (std::uint32_t i = 0; i < extra; ++i) s.table.push_back(free_.acquire());
+        for (std::uint32_t i = 0; i < extra; ++i) s.table.push_back(allocate());
         ++s.epoch;
         peak_pages_ = std::max(peak_pages_, free_.used());
         return true;
     }
 
-    // Append `count` positions (committed or draft rows). False, with nothing changed, when pages are missing.
-    [[nodiscard]] bool append(std::uint32_t slot, std::uint32_t count) {
+    // Writers must append before storing rows, then refresh the mirrored
+    // table on epoch change. Copy the whole partial image (including trailers)
+    // from old to fresh in arena order. reserve alone grants no write access.
+    using CopyPage = std::function<bool(std::uint32_t old_page, std::uint32_t fresh_page)>;
+    [[nodiscard]] bool append(std::uint32_t slot, std::uint32_t count, const CopyPage& copy = {}) {
         auto& s = live(slot);
+        if (!count) return true;
         const auto length = std::uint64_t{s.length} + count;
-        if (!reserve(slot, length)) return false;
+        if (length > config_.max_slot_tokens) return false;
+        const auto first = s.length >> kPageShift;
+        const auto want = static_cast<std::size_t>(pages_for(length));
+        const auto end = std::min(want, s.table.size());
+        std::size_t needed = want - end;
+        // A rollback can leave additional shared pages beyond the frontier.
+        for (auto i = first; i < end; ++i) needed += refs_[s.table[i]] > 1;
+        if (needed > free_.free()) return false;
+        s.table.reserve(want);
+        for (auto i = first; i < end; ++i) {
+            const auto old = s.table[i];
+            if (refs_[old] == 1) continue;
+            const bool partial = i == first && s.length % kPageTokens != 0;
+            if (partial && !copy) return false;
+            const auto fresh = allocate();
+            try {
+                if (partial && !copy(old, fresh)) {
+                    drop(fresh);
+                    return false;
+                }
+            } catch (...) {
+                drop(fresh);
+                throw;
+            }
+            s.table[i] = fresh;
+            drop(old);
+            ++s.epoch;
+        }
+        while (s.table.size() < want) {
+            s.table.push_back(allocate());
+            ++s.epoch;
+        }
+        peak_pages_ = std::max(peak_pages_, free_.used());
         s.length = static_cast<std::uint32_t>(length);
         return true;
     }
@@ -264,7 +317,7 @@ public:
         const auto keep = static_cast<std::uint32_t>(pages_for(s.length));
         const auto released = static_cast<std::uint32_t>(s.table.size()) - keep;
         if (released == 0U) return 0U;
-        for (auto i = s.table.size(); i > keep; --i) free_.release(s.table[i - 1U]);
+        for (auto i = s.table.size(); i > keep; --i) drop(s.table[i - 1U]);
         s.table.resize(keep);
         ++s.epoch;
         return released;
@@ -272,7 +325,7 @@ public:
 
     void close(std::uint32_t slot) {
         auto& s = live(slot);
-        for (const auto page : s.table) free_.release(page);
+        for (const auto page : s.table) drop(page);
         const auto epoch = s.epoch + 1U;
         s = Slot{};
         s.epoch = epoch;
@@ -357,9 +410,18 @@ private:
         return s;
     }
 
+    std::uint32_t allocate() {
+        const auto page = free_.acquire();
+        refs_[page] = 1;
+        return page;
+    }
+    void drop(std::uint32_t page) {
+        if (--refs_[page] == 0) free_.release(page);
+    }
     PoolConfig config_;
     PageFreeList free_;
     std::vector<Slot> slots_;
+    std::vector<std::uint32_t> refs_;
     std::uint32_t peak_pages_ = 0;
 };
 
