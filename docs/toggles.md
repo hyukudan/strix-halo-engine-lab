@@ -683,3 +683,4 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MOE_ROUTES_OUT` | qwen-rtx (shared MoE route tap) | off | FAST gate: record every router call's expert ids and weights to FILE; [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTES_IN` | qwen-rtx (shared MoE route tap) | off | FAST gate: replay recorded ids and weights call by call (layer, rows, top-k must match); [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTE_NULL` | qwen-rtx (shared MoE route tap) | off | FAST gate null control `LAYER[:SEED]`: layer's selected weights move by one FP32 ulp; [route tap](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTE_HIST` | shared MoE route tap | off | Calibration: per (layer, expert) routed rows, sum and sum of squares of the selected weights, written to FILE as `strix-route-hist/v1` JSON when the segment closes; never changes a route; [route tap](../include/strix/moe/route_file.hpp) |

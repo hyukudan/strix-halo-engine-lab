@@ -593,6 +593,41 @@ int main() {
         for (const auto& p : resolved) std::filesystem::remove(p);
         std::filesystem::remove(flat.out_path);
     }
+    // Route / mass histogram (STRIX_MOE_ROUTE_HIST): per (layer, expert) rows, sum of weights and of their squares,
+    // never changing a route; the live histogram equals the one read back from the recorded file.
+    {
+        RouteTapConfig c;
+        c.out_path = temp_file("hist.rte");
+        c.hist_path = temp_file("hist.json");
+        check(!c.stats_only(), "a histogram reads the weights (not ids only)");
+        std::vector<std::uint32_t> h0 = {3, 7, 3, 2}, h1 = {9, 3};
+        std::vector<float> g0 = {0.75F, 0.25F, 0.5F, 0.5F}, g1 = {0.6F, 0.4F};
+        const auto i0 = h0, i1 = h1;
+        const auto v0 = g0, v1 = g1;
+        strix::moe::RouteHistogram live;
+        {
+            RouteTap tap(c);
+            check(!tap.on_call(0, 2, 2, h0.data(), g0.data()), "a histogram does not change the routes");
+            check(!tap.on_call(1, 1, 2, h1.data(), g1.data()), "a histogram does not change the routes (2)");
+            check(h0 == i0 && h1 == i1 && g0 == v0 && g1 == v1, "ids and weights untouched");
+            live = tap.histogram();
+            check(tap.receipt().find("\"hist\":{\"path\":") != std::string::npos && tap.receipt().find("\"cells\":5}") != std::string::npos,
+                  "receipt names the histogram and its cells");
+            tap.write_histogram();
+        }
+        const auto cell = [&](std::uint32_t l, std::uint32_t e) { return live.cells.at({l, e}); };
+        check(live.calls == 2 && live.rows == 3 && live.cells.size() == 5, "histogram totals");
+        check(cell(0, 3).rows == 2 && cell(0, 3).mass == 1.25 && cell(0, 3).mass2 == 0.8125, "layer 0 expert 3: two rows, mass 1.25");
+        check(cell(0, 7).rows == 1 && cell(0, 2).rows == 1 && cell(1, 9).rows == 1 && cell(1, 3).rows == 1, "one row per other cell");
+        check(strix::moe::RouteTap::histogram_of_file(c.out_path) == live, "offline histogram of the record == live histogram");
+        std::ifstream f(c.hist_path);
+        std::string text;
+        std::getline(f, text);
+        check(text == live.json() && text.rfind("{\"format\":\"strix-route-hist/v1\",\"calls\":2,\"rows\":3,\"cells\":[[0,2,1,", 0) == 0,
+              "the written histogram is the JSON, in (layer, expert) order");
+        std::filesystem::remove(c.out_path);
+        std::filesystem::remove(c.hist_path);
+    }
     if (failures) return 1;
     std::printf("moe_route_file_tests: all passed\n");
     return 0;

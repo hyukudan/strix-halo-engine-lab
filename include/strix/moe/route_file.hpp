@@ -27,6 +27,12 @@
 //                               "route":..,"format":..,"expert_bytes":..,"calls":..,"rows":..,"assignments":..,
 //                               "u_sum":..,"pad16":..,"pad64":..,"union_bytes":..}] (u_sum x expert_bytes per call).
 //                               A server also returns the receipt in its status view (route_stats_status()).
+//   STRIX_MOE_ROUTE_HIST=FILE   route / mass histogram (never changes ids or weights): per (layer, expert) the routed
+//                               rows, the sum of the selected weights (mass) and the sum of their squares, after
+//                               replay and null; written to FILE as one strix-route-hist/v1 JSON object when the
+//                               segment closes (process exit, or the next "{seq}" segment; "{seq}" is resolved as for
+//                               the route files). The receipt gains "hist":{"path":..,"cells":..}. A recorded
+//                               strix-route-file/v1 gives the same histogram offline (RouteTap::histogram_of_file).
 //
 // File strix-route-file/v1 (little-endian): 16-byte header "STXROUT1", u32 version 1, u32 0; then per call
 // u32 layer, u32 rows, u32 top_k, u32 0, u32 ids[rows * top_k], f32 weights[rows * top_k] (row-major).
@@ -53,6 +59,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strix/env_flags.hpp"
@@ -119,6 +126,53 @@ inline RouteCallStats route_call_stats(const std::uint32_t* ids, std::uint32_t r
     std::vector<std::uint32_t> scratch;
     return route_call_stats(ids, rows, top_k, scratch);
 }
+
+// Route / mass histogram strix-route-hist/v1 (plain data, pure): per (layer, expert) the rows routed to the expert,
+// the sum of their selected weights (mass) and of the squared weights, accumulated in call order in FP64. A requant
+// or placement study reads which experts carry the mass of a workload; the moments of an expert's inputs weigh by it.
+struct RouteExpertMass {
+    std::uint64_t rows = 0;
+    double mass = 0.0, mass2 = 0.0;
+    bool operator==(const RouteExpertMass&) const = default;
+};
+struct RouteHistogram {
+    std::map<std::pair<std::uint32_t, std::uint32_t>, RouteExpertMass> cells;  // (layer, expert)
+    std::uint64_t calls = 0, rows = 0;
+    // ids / weights: one router call, rows x top_k row-major.
+    void add(std::uint32_t layer, std::uint32_t call_rows, std::uint32_t top_k, const std::uint32_t* ids, const float* weights) {
+        ++calls;
+        rows += call_rows;
+        const std::size_t n = std::size_t{call_rows} * top_k;
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& c = cells[{layer, ids[i]}];
+            const double w = weights[i];
+            ++c.rows;
+            c.mass += w;
+            c.mass2 += w * w;
+        }
+    }
+    // {"format":"strix-route-hist/v1","calls":..,"rows":..,"cells":[[layer,expert,rows,mass,mass2],...]} in
+    // (layer, expert) order; masses printed with 17 significant digits (round-trip).
+    [[nodiscard]] std::string json() const {
+        std::string s = "{\"format\":\"strix-route-hist/v1\",\"calls\":" + std::to_string(calls) + ",\"rows\":" + std::to_string(rows) +
+                        ",\"cells\":[";
+        bool first = true;
+        char number[64];
+        for (const auto& [key, c] : cells) {
+            s += first ? "[" : ",[";
+            first = false;
+            s += std::to_string(key.first) + "," + std::to_string(key.second) + "," + std::to_string(c.rows) + ",";
+            std::snprintf(number, sizeof(number), "%.17g", c.mass);
+            s += number;
+            s += ",";
+            std::snprintf(number, sizeof(number), "%.17g", c.mass2);
+            s += number;
+            s += "]";
+        }
+        return s + "]}";
+    }
+    bool operator==(const RouteHistogram&) const = default;
+};
 
 // Accumulated sums (plain data). Layer rows carry pad16 / pad64; width rows are keyed by the call's row count.
 struct RouteStatsSums {
@@ -194,13 +248,14 @@ struct RouteStats {
 
 struct RouteTapConfig {
     std::string out_path, in_path;
+    std::string hist_path;  // STRIX_MOE_ROUTE_HIST: reads ids and weights, never writes them back
     bool null_on = false;
     bool stats_on = false;
     std::uint32_t null_layer = 0;
     std::uint64_t null_seed = 0;
-    bool active() const { return !out_path.empty() || !in_path.empty() || null_on || stats_on; }
-    // Statistics only: the tap never writes ids or weights back and reads only the ids.
-    bool stats_only() const { return stats_on && out_path.empty() && in_path.empty() && !null_on; }
+    bool active() const { return !out_path.empty() || !in_path.empty() || null_on || stats_on || !hist_path.empty(); }
+    // Statistics only: the tap never writes ids or weights back and reads only the ids (a histogram reads the weights).
+    bool stats_only() const { return stats_on && out_path.empty() && in_path.empty() && !null_on && hist_path.empty(); }
 };
 
 // "L:SEED" (or "L", seed 0); refuses anything else.
@@ -224,15 +279,18 @@ inline RouteTapConfig route_tap_config_from_env() {
     if (const char* v = envcfg::text("STRIX_MOE_ROUTES_IN"); v && *v) c.in_path = v;
     if (const char* v = envcfg::text("STRIX_MOE_ROUTE_NULL"); v && *v) parse_route_null(v, c);
     c.stats_on = envcfg::flag("STRIX_MOE_ROUTE_STATS", false, EnvFlagMatch::exact);
+    if (const char* v = envcfg::text("STRIX_MOE_ROUTE_HIST"); v && *v) c.hist_path = v;
     if (!c.out_path.empty() && c.out_path == c.in_path)
         throw std::invalid_argument("STRIX_MOE_ROUTES_OUT and STRIX_MOE_ROUTES_IN name the same file");
+    if (!c.hist_path.empty() && (c.hist_path == c.out_path || c.hist_path == c.in_path))
+        throw std::invalid_argument("STRIX_MOE_ROUTE_HIST names a route file");
     return c;
 }
 
 class RouteTap {
 public:
     explicit RouteTap(RouteTapConfig config)
-        : out_pattern_(config.out_path), in_pattern_(config.in_path), config_(std::move(config)) {
+        : out_pattern_(config.out_path), in_pattern_(config.in_path), hist_pattern_(config.hist_path), config_(std::move(config)) {
         open_segment(0);
     }
     RouteTap(const RouteTap&) = delete;
@@ -241,7 +299,7 @@ public:
     bool active() const { return config_.active(); }
     const RouteTapConfig& config() const { return config_; }
     // True when a path names "{seq}": route_tap_sequence() then starts a new segment per prompt.
-    bool segmented() const { return has_seq(out_pattern_) || has_seq(in_pattern_); }
+    bool segmented() const { return has_seq(out_pattern_) || has_seq(in_pattern_) || has_seq(hist_pattern_); }
     std::uint64_t sequence() const { return seq_; }
 
     // Starts sequence `seq` (call before the prompt's first router call). Segmented: the current segment prints its
@@ -250,6 +308,7 @@ public:
     template <class Sink> void sequence(std::uint64_t seq, Sink&& sink) {
         if (!active() || !segmented() || seq == seq_) return;
         sink(receipt());
+        write_histogram();
         std::lock_guard<std::mutex> lock(mutex_);
         if (out_.is_open()) {
             out_.close();
@@ -264,10 +323,21 @@ public:
         rechunked_calls_ = tail_unreferenced_ = tail_dropped_ = 0;
         pending_.clear();
         stats_ = RouteStats{};
+        hist_ = RouteHistogram{};
         seq_ = seq;
         open_segment(seq);
     }
     const RouteStats& stats() const { return stats_; }  // not locked: read after the calls
+    const RouteHistogram& histogram() const { return hist_; }  // not locked: read after the calls
+    // Writes the current segment's histogram to its STRIX_MOE_ROUTE_HIST file (no-op without one). The process tap
+    // calls it at exit and when a "{seq}" segment closes.
+    void write_histogram() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (config_.hist_path.empty()) return;
+        std::ofstream f(config_.hist_path, std::ios::binary | std::ios::trunc);
+        f << hist_.json() << '\n';
+        if (!f) throw std::runtime_error("route tap: cannot write the histogram " + config_.hist_path);
+    }
 
     // ids / weights: host copies of one router call, rows x top_k row-major. Returns true when they were changed
     // (replay or null): the backend must copy them back before the experts read them.
@@ -334,6 +404,7 @@ public:
             null_index_ += n;
         }
         if (out_.is_open() && !in_.is_open()) record_call(h, n, ids, weights);
+        if (!config_.hist_path.empty()) hist_.add(layer, rows, top_k, ids, weights);  // what the experts read
         if (config_.stats_on) {  // the ids the experts will read (after replay)
             const RouteCallView* view = RouteViewScope::current();
             const std::uint32_t live = view ? std::min(view->live_rows, rows) : rows;  // leading rows; the rest pad
@@ -396,6 +467,8 @@ public:
             s += ",\"null\":{\"layer\":" + std::to_string(config_.null_layer) + ",\"seed\":" + std::to_string(config_.null_seed) +
                  ",\"nudged\":" + std::to_string(nudged_) + "}";
         if (config_.stats_on) s += ",\"stats\":" + stats_json();
+        if (!config_.hist_path.empty())
+            s += ",\"hist\":{\"path\":" + quote(config_.hist_path) + ",\"cells\":" + std::to_string(hist_.cells.size()) + "}";
         return s + "}";
     }
 
@@ -413,6 +486,25 @@ public:
             if (!stream) throw std::runtime_error("route tap: truncated record IDs in " + path);
             visitor(h, std::span<const std::uint32_t>(ids));
         });
+    }
+
+    // Offline: the histogram of a recorded strix-route-file/v1 (every record, ids and weights as written).
+    static RouteHistogram histogram_of_file(const std::string& path) {
+        RouteHistogram hist;
+        std::vector<std::uint32_t> ids;
+        std::vector<float> weights;
+        scan_records(path, [&](std::ifstream& stream, const RouteRecordHeader& h, std::uint64_t count) {
+            if (count > ids.max_size() ||
+                count > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(std::uint32_t))
+                throw std::runtime_error("route tap: record too large in " + path);
+            ids.resize(static_cast<std::size_t>(count));
+            weights.resize(static_cast<std::size_t>(count));
+            stream.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(count * sizeof(std::uint32_t)));
+            stream.read(reinterpret_cast<char*>(weights.data()), static_cast<std::streamsize>(count * sizeof(float)));
+            if (!stream) throw std::runtime_error("route tap: truncated record in " + path);
+            hist.add(h.layer, h.rows, h.top_k, ids.data(), weights.data());
+        });
+        return hist;
     }
 
     // The process tap (environment switches, read once). Prints its receipt on stderr at exit when active.
@@ -441,6 +533,7 @@ private:
     void open_segment(std::uint64_t seq) {
         config_.out_path = segment_path(out_pattern_, seq);
         config_.in_path = segment_path(in_pattern_, seq);
+        config_.hist_path = segment_path(hist_pattern_, seq);
         if (!config_.out_path.empty()) {
             out_.open(config_.out_path, std::ios::binary | std::ios::trunc);
             if (!out_) throw std::runtime_error("route tap: cannot create " + config_.out_path);
@@ -640,7 +733,7 @@ private:
         return scan_records(path, [](std::ifstream&, const RouteRecordHeader&, std::uint64_t) {});
     }
 
-    std::string out_pattern_, in_pattern_;  // as configured ("{seq}" unresolved)
+    std::string out_pattern_, in_pattern_, hist_pattern_;  // as configured ("{seq}" unresolved)
     RouteTapConfig config_;                  // the current segment's resolved paths
     std::uint64_t seq_ = 0;
     std::mutex mutex_;
@@ -666,6 +759,7 @@ private:
     std::map<std::uint32_t, LayerRows> pending_;
     RouteStats stats_;
     std::vector<std::uint32_t> stats_scratch_;
+    RouteHistogram hist_;
 };
 
 namespace detail {
@@ -675,7 +769,13 @@ struct RouteTapProcess {
     RouteTapProcess(const RouteTapProcess&) = delete;
     RouteTapProcess& operator=(const RouteTapProcess&) = delete;
     ~RouteTapProcess() {
-        if (tap.active()) print_receipt(tap.receipt());
+        if (!tap.active()) return;
+        print_receipt(tap.receipt());
+        try {
+            tap.write_histogram();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strix-route-file/v1: %s\n", e.what());
+        }
     }
     static void print_receipt(const std::string& receipt) { std::fprintf(stderr, "strix-route-file/v1 %s\n", receipt.c_str()); }
 };

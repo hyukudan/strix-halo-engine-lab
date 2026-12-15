@@ -1343,6 +1343,7 @@
 {"STRIX_MOE_ROUTES_IN", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},
 {"STRIX_MOE_ROUTES_OUT", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},
 {"STRIX_MOE_ROUTE_CENSUS", "text", "site", "unclassified", "docs/engine/kernels/moe-route-prune.md"},
+{"STRIX_MOE_ROUTE_HIST", "text", "site", "unclassified", "docs/engine/lowbit-calibration.md"},
 {"STRIX_MOE_ROUTE_INLINE", "flag", "off", "unclassified", ""},
 {"STRIX_MOE_ROUTE_NULL", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_MOE_ROUTE_STATS", "flag", "off", "diagnostic", "docs/optimizations.json"},
