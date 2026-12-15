@@ -55,6 +55,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -156,7 +157,17 @@ struct BoundMatrix {
     Stage stage = Stage::head;
     std::optional<std::uint32_t> expert{};  // BANK#EXPERT entries
     std::string bank;                       // classifier key
+    unsigned bits = 0;                      // 4, 6 (matrix) | 325 (tiles325) | 275 (tiles275)
     PackMatrix matrix;
+    PackTiles tiles325;
+    PackTiles275 tiles275;
+
+    [[nodiscard]] bool is_pair() const noexcept { return pair_width(bits); }
+    [[nodiscard]] std::string_view tensor_name() const noexcept {
+        if (bits == kPairBits) return tiles325.tensor;
+        if (bits == kPair275Bits) return tiles275.tensor;
+        return matrix.tensor;
+    }
 };
 
 struct Binding {
@@ -173,7 +184,7 @@ struct Binding {
     }
     [[nodiscard]] const BoundMatrix* find(std::string_view tensor) const noexcept {
         for (const auto& m : matrices)
-            if (m.matrix.tensor == tensor) return &m;
+            if (m.tensor_name() == tensor) return &m;
         return nullptr;
     }
     // Expert `expert` of a bank packed as BANK#EXPERT entries.
@@ -239,9 +250,27 @@ struct Binding {
         if (const auto status = source(entry.tensor, matrix_source); !status)
             throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
                                         status.detail);
-        if (const auto status = bind_matrix(*pack, entry.tensor, matrix_source, bound.matrix); !status)
-            throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
-                                        status.detail);
+        const unsigned bits = width_of(entry.storage);
+        if (pair_width(bits)) {
+            if (*stage != Stage::moe)
+                throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor +
+                                            " is a pair-format entry for a non-moe stage");
+            std::optional<Slice> slice;
+            if (const auto status = pack->find(entry.tensor, entry.storage, matrix_source, slice); !status)
+                throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
+                                            status.detail);
+            const auto status = bits == kPairBits ? bind_tiles(*pack, entry.tensor, bound.tiles325)
+                                                  : bind_tiles(*pack, entry.tensor, bound.tiles275);
+            if (!status)
+                throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
+                                            status.detail);
+            bound.bits = bits;
+        } else {
+            if (const auto status = bind_matrix(*pack, entry.tensor, matrix_source, bound.matrix); !status)
+                throw std::invalid_argument(std::string(kPackEnv) + " (" + summary.tag + "): " + entry.tensor + ": " +
+                                            status.detail);
+            bound.bits = bound.matrix.bits;
+        }
         ++out.bound[static_cast<std::size_t>(bound.stage)];
         out.matrices.push_back(std::move(bound));
     }
@@ -425,6 +454,53 @@ struct Discovery {
     // Names first: a checkpoint with no pack beside it is never opened or hashed here.
     if (sibling_pack_candidates(checkpoint_path).empty()) return {};
     const auto found = discover_sibling_pack(checkpoint_path, request.tier, log, [&](Digest256& out) {
+        const auto status = open();
+        out = digest;
+        return status;
+    }, request.family);
+    if (!found.found()) return {};
+    Request bound = request;
+    bound.pack = found.pack;
+    try {
+        return bind_pack(bound, digest, source, log);
+    } catch (const std::invalid_argument& error) {
+        profile::record_decline({std::string(kPackEnv), found.summary.tag, "incumbent", profile::DeclineOrigin::load, {},
+            "sibling pack " + found.pack + " does not bind: " + error.what()}, log);
+        return {};
+    }
+}
+
+// Multi-part GGUF binding: opens all parts via PackCheckpoint::open_parts so split GGUF checkpoints bind
+// identically to single-file checkpoints (including sibling discovery next to parts.front()).
+[[nodiscard]] inline Binding bind_pack(const Request& request, std::span<const std::filesystem::path> parts,
+    std::ostream& log) {
+    if (request.pack.empty() || pack_switch_off(request.pack)) return {};
+    if (parts.empty()) throw std::invalid_argument(std::string(kPackEnv) + ": checkpoint has no parts");
+    if (parts.size() == 1U) return bind_pack(request, parts.front().string(), log);
+    const bool discover = pack_switch_auto(request.pack);
+    if (discover && (request.baseline || (request.tier != profile::Name::fast && request.tier != profile::Name::turbo)))
+        return {};
+    if (request.baseline) throw std::invalid_argument(tier_refusal("turbo", request.pack, request.tier, true));
+    PackCheckpoint checkpoint;
+    Digest256 digest{};
+    const auto open = [&]() -> Status {
+        if (const auto status = PackCheckpoint::open_parts(parts, checkpoint); !status)
+            return {status.code, "index " + parts.front().string() + " (" + std::to_string(parts.size()) + " parts): " +
+                                     status.detail};
+        if (const auto status = checkpoint.digest(digest); !status)
+            return {status.code, "checkpoint digest: " + status.detail};
+        return {};
+    };
+    const SourceResolver source = [&checkpoint](std::string_view tensor, PackMatrixSource& out) {
+        return resolve_pack_matrix(checkpoint, tensor, out);
+    };
+    if (!discover) {
+        if (const auto status = open(); !status) throw std::invalid_argument(std::string(kPackEnv) + ": " + status.detail);
+        return bind_pack(request, digest, source, log);
+    }
+    const std::string anchor = parts.front().string();
+    if (sibling_pack_candidates(anchor).empty()) return {};
+    const auto found = discover_sibling_pack(anchor, request.tier, log, [&](Digest256& out) {
         const auto status = open();
         out = digest;
         return status;

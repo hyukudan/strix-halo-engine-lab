@@ -3,13 +3,18 @@
 #include "strix/weight/admission.hpp"
 #include "strix/weight/formats/microscaled_matrix.hpp"
 
+#include <filesystem>
+#include <span>
+
 namespace strix::weight {
 
-// One file (safetensors or GGUF), a checkpoint directory, or its safetensors index JSON. Opening
-// indexes headers only; content identity is an explicit full checkpoint read.
+// One file (safetensors or GGUF), a split multi-part GGUF, a checkpoint directory, or its safetensors index JSON.
+// Opening indexes headers only; content identity is an explicit full checkpoint read.
 class PackCheckpoint {
 public:
     static Status open(const std::string& path, PackCheckpoint& out);
+    // Open an explicit ordered list of GGUF parts (or a single file/directory when parts.size() == 1).
+    static Status open_parts(std::span<const std::filesystem::path> parts, PackCheckpoint& out);
     [[nodiscard]] const std::vector<RawTensor>& tensors() const noexcept { return tensors_; }
     [[nodiscard]] const RawTensor* find(std::string_view name) const;
     Status digest(Digest256& out) const;

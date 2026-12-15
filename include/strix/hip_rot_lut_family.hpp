@@ -51,7 +51,7 @@ public:
         if (!binding.enabled()) return out;
         out.tag_ = binding.summary.tag;
         for (const auto& bound : binding.matrices) {
-            if (!binding.consumes(bound.stage)) continue;
+            if (!binding.consumes(bound.stage) || bound.is_pair()) continue;
             DeviceEntry entry;
             entry.tensor = bound.matrix.tensor;
             entry.bank = bound.bank;

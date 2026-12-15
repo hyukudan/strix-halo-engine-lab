@@ -180,14 +180,21 @@ void test_family_maps() {
               !hy4::rot_lut_stage("blk.x.ffn_up.weight") && !hy4::rot_lut_stage("blk..ffn_up.weight") &&
               !hy4::rot_lut_stage("per_layer_token_embd.weight") && !hy4::rot_lut_stage("blk.3.attn_q_a.weight"),
         "Hy4: norms, the router, the embedding and undeclared projections have no stage");
-    check(hy4::kRotLutStageForms == fam::stage_bit(Stage::head),
-        "Hy4 binds the head stage form only (dense and routed classes stay declined)");
+    check(hy4::kRotLutStageForms ==
+              (fam::stage_bit(Stage::head) | fam::stage_bit(Stage::dense) | fam::stage_bit(Stage::moe)),
+        "Hy4 binds head, dense, and moe stage forms");
     {
+        const auto parsed = hy4::parse_hy4_routed_entry("blk.17.ffn_down_exps.weight#42");
+        check(parsed && parsed->layer == 17U && parsed->expert == 42U && parsed->matrix == 2U,
+              "Hy4 routed entry parser decodes layer, expert, and matrix");
+        check(!hy4::parse_hy4_routed_entry("blk.17.ffn_down.weight#42") &&
+                  !hy4::parse_hy4_routed_entry("blk.17.ffn_gate_exps.weight"),
+              "Hy4 routed entry parser rejects non-expert names");
         const auto request = hy4::rot_lut_request(strix::profile::Name::fast, "pack");
-        check(request.stage_forms == fam::stage_bit(Stage::head) && request.family == hy4::kRotLutFamily &&
-                  (request.stage_forms & fam::stage_bit(Stage::dense)) == 0U &&
-                  (request.stage_forms & fam::stage_bit(Stage::moe)) == 0U,
-            "Hy4 request carries the head form");
+        check(request.stage_forms == hy4::kRotLutStageForms && request.family == hy4::kRotLutFamily &&
+                  (request.stage_forms & fam::stage_bit(Stage::dense)) != 0U &&
+                  (request.stage_forms & fam::stage_bit(Stage::moe)) != 0U,
+            "Hy4 request carries head, dense, and moe forms");
         fam::Binding binding;
         check(hy4::rot_lut_route(nullptr).empty() && hy4::rot_lut_route(&binding).empty(),
             "Hy4: no pack adds nothing to an execution identity");
@@ -431,46 +438,40 @@ void test_families(const std::string& dir) {
         check(bound.enabled() && bound.bound[0] == 1U && bound.bound[1] == 1U && bound.bound[2] == 1U &&
                   bound.find_expert("blk.4.ffn_up_exps.weight", 9U) != nullptr,
             "Hy4 binds head, dense and expert entries");
-        check(bound.consumes(fam::Stage::head) && !bound.consumes(fam::Stage::dense) && !bound.consumes(fam::Stage::moe) &&
-                  !contains(out.str(), "hy4-flash has no rot-lut head") && contains(out.str(), "hy4-flash has no rot-lut dense") &&
-                  contains(out.str(), "hy4-flash has no rot-lut moe"),
-            "Hy4 consumes the head class and declines the dense and routed classes by name");
+        check(bound.consumes(fam::Stage::head) && bound.consumes(fam::Stage::dense) && bound.consumes(fam::Stage::moe) &&
+                  !contains(out.str(), "hy4-flash has no rot-lut"),
+            "Hy4 consumes head, dense, and routed classes without declines");
         check(contains(bound.receipt(strix::hy4::kRotLutFamily), "head=1:consumed") &&
-                  contains(bound.receipt(strix::hy4::kRotLutFamily), "dense=1:declined") &&
-                  contains(bound.receipt(strix::hy4::kRotLutFamily), "moe=1:declined"),
-            "Hy4 receipt states the consumed and the declined classes");
-        check(strix::hy4::rot_lut_route(&bound) == "|rot-lut-head=" + bound.summary.tag,
-            "Hy4: a consumed head pack is part of the execution identity");
+                  contains(bound.receipt(strix::hy4::kRotLutFamily), "dense=1:consumed") &&
+                  contains(bound.receipt(strix::hy4::kRotLutFamily), "moe=1:consumed"),
+            "Hy4 receipt states all consumed classes");
+        check(strix::hy4::rot_lut_route(&bound) == "|rot-lut-head+dense+moe=" + bound.summary.tag,
+            "Hy4: all consumed stages are part of the execution identity");
         {
-            // A pack without the head class: nothing is consumed and no identity moves.
+            // A pack covering only dense: consumed and recorded in execution identity.
             const auto dense_path = dir + "/hy4-dense.pack";
             check(write_pack(dense_path, checkpoint, {{"blk.4.ffn_down.weight", "dense", &dense, 6U}}), "write the Hy4 dense pack");
             std::ostringstream quiet;
             const auto dense_only = fam::bind_pack(strix::hy4::rot_lut_request(Name::fast, dense_path), checkpoint.digest,
                 checkpoint.resolver(), quiet);
-            check(dense_only.enabled() && !dense_only.consumes(fam::Stage::head) && strix::hy4::rot_lut_route(&dense_only).empty(),
-                "Hy4: a pack without the head consumes nothing");
+            check(dense_only.enabled() && !dense_only.consumes(fam::Stage::head) && dense_only.consumes(fam::Stage::dense) &&
+                      strix::hy4::rot_lut_route(&dense_only) == "|rot-lut-dense=" + dense_only.summary.tag,
+                "Hy4: a dense-only pack is consumed and reflected in route identity");
         }
         check(contains(refusal_of([&] {
                   static_cast<void>(fam::bind_pack(strix::hy4::rot_lut_request(Name::standard, path), checkpoint.digest,
                       checkpoint.resolver(), out));
               }), "FAST or TURBO"),
             "Hy4: EXACT refuses the pack");
-        // The launch hook: off without the switch; a split pack is refused by name.
+        // The launch hook: off without the switch; off spellings bind nothing on any part count.
         const std::vector<std::filesystem::path> one{"model.gguf"}, two{"a.gguf", "b.gguf"};
         check(!strix::hy4::bind_rot_lut_pack(one, Name::fast, out).enabled(), "Hy4 launch hook: off by default");
         check(strix::hy4::forward_rot_lut_pack(one, Name::fast, out) == nullptr,
             "Hy4 forward hook: no binding object without the switch (the incumbent forward)");
-        check(contains(refusal_of([&] { static_cast<void>(strix::hy4::bind_rot_lut_pack(two, Name::fast, out, path)); }), "2 GGUF parts"),
-            "Hy4 launch hook: a split checkpoint is refused by name");
-        // The off spellings bind nothing on any part count; `auto` on a split checkpoint declines, never throws.
         for (const char* off : {"0", "off", "OFF", "false", "no", "none"})
             check(!strix::hy4::bind_rot_lut_pack(two, Name::fast, out, off).enabled() &&
                       !strix::hy4::bind_rot_lut_pack(one, Name::fast, out, off).enabled(),
                 "Hy4 launch hook: an off spelling binds nothing");
-        std::ostringstream split;
-        check(!strix::hy4::bind_rot_lut_pack(two, Name::fast, split, "auto").enabled() && contains(split.str(), "2 GGUF parts"),
-            "Hy4 launch hook: auto on a split checkpoint is a recorded decline");
         std::ostringstream quiet;
         check(!strix::hy4::bind_rot_lut_pack(two, Name::standard, quiet, "auto").enabled() && quiet.str().empty(),
             "Hy4 launch hook: auto on a split checkpoint is silent on a tier discovery does not look at");
@@ -764,6 +765,58 @@ void test_discovery(const std::filesystem::path& root) {
         check(p225.lines.size() == 1U + experts && expert225_bytes != 0U &&
                   p225.payload_bytes == head6_bytes + experts * expert225_bytes,
               "rank-3 bank 225+6: payload_bytes sums every expert (not expert 0 only)");
+    }
+    // Multi-part split GGUF: PackCheckpoint::open_parts and PackCheckpoint::open(part1) produce identical digests and
+    // bind tensors across shards through strix::hy4::bind_rot_lut_pack (no parts.size() != 1U block).
+    {
+        const auto split_dir = dir / "hy4-split";
+        std::filesystem::create_directories(split_dir);
+        const auto part1 = split_dir / "hy4-split-00001-of-00002.gguf";
+        const auto part2 = split_dir / "hy4-split-00002-of-00002.gguf";
+        write_gguf_bf16(part1.string(), {{"output.weight", {256U, 4U}}});
+        write_gguf_bf16(part2.string(), {{"blk.0.ffn_down.weight", {256U, 4U}}});
+        const std::vector<std::filesystem::path> parts{part1, part2};
+        wei::PackCheckpoint by_parts, by_first;
+        wei::Digest256 d_parts{}, d_first{};
+        check(static_cast<bool>(wei::PackCheckpoint::open_parts(parts, by_parts)) &&
+                  static_cast<bool>(wei::PackCheckpoint::open(part1.string(), by_first)) &&
+                  static_cast<bool>(by_parts.digest(d_parts)) && static_cast<bool>(by_first.digest(d_first)) &&
+                  d_parts.bytes == d_first.bytes && by_parts.find("output.weight") != nullptr &&
+                  by_parts.find("blk.0.ffn_down.weight") != nullptr,
+              "split GGUF: PackCheckpoint::open_parts and open(part1) share composite digest and index both shards");
+        wei::PackMatrixSource s_head, s_dense;
+        check(static_cast<bool>(wei::resolve_pack_matrix(by_parts, "output.weight", s_head)) &&
+                  static_cast<bool>(wei::resolve_pack_matrix(by_parts, "blk.0.ffn_down.weight", s_dense)),
+              "split GGUF: resolve_pack_matrix finds tensors across parts");
+        wei::Digest256 h_src{}, d_src{};
+        std::vector<float> h_w, d_w;
+        check(static_cast<bool>(s_head.decode(h_w, &h_src)) && static_cast<bool>(s_dense.decode(d_w, &d_src)),
+              "split GGUF: decode source tensors");
+        const auto split_pack = (split_dir / "hy4-split-00001-of-00002.rotlut-pack").string();
+        {
+            const std::array<std::string_view, 2U> names{"output.weight", "blk.0.ffn_down.weight"};
+            wei::LowbitPackWriter writer(d_parts, split_pack, names, wei::PackVersion::checked);
+            const auto add_lut6 = [&](const std::string& name, const std::string& role, std::uint32_t r, std::uint32_t c,
+                                      const wei::Digest256& src_digest, std::vector<float>& w_f32) {
+                rl::build::Recipe recipe;
+                recipe.bits = 6U;
+                recipe.threads = 2U;
+                auto coded = rl::build::code_matrix(w_f32, r, c, {}, recipe);
+                rl::build::add_matrix(writer, name, role, src_digest, {}, std::move(coded));
+            };
+            add_lut6("output.weight", "head", 4U, 256U, h_src, h_w);
+            add_lut6("blk.0.ffn_down.weight", "dense", 4U, 256U, d_src, d_w);
+            check(static_cast<bool>(writer.finish()), "split GGUF: write checked rot-lut pack");
+        }
+        std::ostringstream log;
+        const auto bound = strix::hy4::bind_rot_lut_pack(parts, Name::fast, log, split_pack);
+        check(bound.enabled() && bound.consumes(fam::Stage::head) && bound.consumes(fam::Stage::dense) &&
+                  bound.find("output.weight") != nullptr && bound.find("blk.0.ffn_down.weight") != nullptr,
+              "split GGUF: Hy4 bind_rot_lut_pack binds tensors across multi-part GGUF shards");
+        std::ostringstream auto_log;
+        const auto auto_bound = strix::hy4::bind_rot_lut_pack(parts, Name::fast, auto_log, "auto");
+        check(auto_bound.enabled() && auto_bound.summary.tag == bound.summary.tag,
+              "split GGUF: Hy4 bind_rot_lut_pack(auto) discovers and binds sibling pack");
     }
 
     // Packs beside the checkpoint: a 6-bit one (FAST) and a 4+6 one (TURBO only).

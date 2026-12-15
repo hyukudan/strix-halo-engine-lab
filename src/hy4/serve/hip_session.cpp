@@ -662,8 +662,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
     // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
     native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
-    if (options.tensor_pair && native.rot_lut && native.rot_lut->consumes(::strix::hy4::rot_lut_family::Stage::head))
-        throw std::invalid_argument("--tp2 does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or --pair-cut");
+    if (options.tensor_pair && native.rot_lut && !::strix::hy4::rot_lut_route(native.rot_lut.get()).empty())
+        throw std::invalid_argument("--tp2 does not bind STRIX_ROT_LUT_PACK: one node or --pair-cut");
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     ::strix::hy4::require_unbound_levers(resolved->resolution.profile, std::cerr);
     const auto load_profile = forward_profile(resolved->resolution);

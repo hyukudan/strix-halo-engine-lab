@@ -9,6 +9,7 @@
 #include "strix/weight/formats/exl3_dense.hpp"
 #include "strix/weight/formats/fp8_block.hpp"
 #include "strix/weight/formats/microscaled.hpp"
+#include "strix/weight_pack.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -175,12 +176,51 @@ Status PackCheckpoint::open(const std::string& path, PackCheckpoint& out) {
                 entries.push_back({tensor.name, owners[i], tensor.payload.range.bytes});
             }
             if (const auto s = validate_safetensors_manifest(entries, json); !s) return s;
+        } else if (gguf) {
+            const auto split = weight_pack::gguf_parts(input.string());
+            if (split.size() > 1U) {
+                std::vector<fs::path> parts;
+                parts.reserve(split.size());
+                for (const auto& p : split) parts.emplace_back(p);
+                return open_parts(parts, out);
+            }
+            std::shared_ptr<const Source> source;
+            if (const auto s = open_source(input.string(), source, input.filename().string()); !s) return s;
+            if (const auto s = add_shard(std::move(source)); !s) return s;
         } else {
             std::shared_ptr<const Source> source;
             if (const auto s = open_source(input.string(), source, input.filename().string()); !s) return s;
             if (const auto s = add_shard(std::move(source)); !s) return s;
         }
         std::ranges::sort(result.tensors_, {}, &RawTensor::name);
+        out = std::move(result);
+        return ok;
+    } catch (const std::exception& error) {
+        return {Error::malformed, error.what()};
+    }
+}
+
+Status PackCheckpoint::open_parts(std::span<const std::filesystem::path> parts, PackCheckpoint& out) {
+    if (parts.empty()) return {Error::malformed, "checkpoint has no parts"};
+    if (parts.size() == 1U) return open(parts.front().string(), out);
+    try {
+        PackCheckpoint result;
+        for (const auto& part : parts) {
+            if (part.extension() != ".gguf")
+                return {Error::unknown_format, part.string() + ": multi-part checkpoints must be GGUF shards"};
+            std::shared_ptr<const Source> source;
+            if (const auto s = open_source(part.string(), source, part.filename().string()); !s) return s;
+            TensorIndex index;
+            if (const auto s = index_gguf(source, index); !s)
+                return {s.code, source->shard_name() + ": " + s.detail};
+            result.tensors_.insert(result.tensors_.end(), std::make_move_iterator(index.tensors.begin()),
+                                   std::make_move_iterator(index.tensors.end()));
+            result.shards_.push_back(std::move(source));
+        }
+        std::ranges::sort(result.tensors_, {}, &RawTensor::name);
+        for (std::size_t i = 1; i < result.tensors_.size(); ++i)
+            if (result.tensors_[i].name == result.tensors_[i - 1U].name)
+                return {Error::malformed, "duplicate tensor across GGUF parts: " + result.tensors_[i].name};
         out = std::move(result);
         return ok;
     } catch (const std::exception& error) {
@@ -198,7 +238,19 @@ Status PackCheckpoint::digest(Digest256& out) const {
     const auto fingerprint = [](const auto& source, auto& value) {
         return digest_slice({source, {0, source->size()}}, value);
     };
-    if (!manifest_) return fingerprint(shards_.front(), out);
+    if (!manifest_) {
+        if (shards_.size() == 1U) return fingerprint(shards_.front(), out);
+        constexpr std::string_view tag = "strix-pack-sharded-gguf/v1";
+        core::Sha256 hash;
+        hash.update(tag.data(), tag.size());
+        Digest256 shard_digest{};
+        for (const auto& shard : shards_) {
+            if (const auto s = fingerprint(shard, shard_digest); !s) return s;
+            append(hash, shard_digest);
+        }
+        out = {hash.finish()};
+        return ok;
+    }
     constexpr std::string_view tag = "strix-pack-sharded-checkpoint/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());

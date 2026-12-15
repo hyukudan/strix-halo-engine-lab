@@ -57,13 +57,18 @@
 
 #include <cstdio>
 #include <fstream>
+#include "core/hip_pair_gather.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "hy4/hy4_rot_lut.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/hip_rot_lut275_launcher.hpp"
+#include "strix/hip_rot_lut325_launcher.hpp"
 #include "strix/hip_rot_lut_family.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "xport/bf16_wire_hip.hpp"
@@ -317,13 +322,26 @@ struct Forward::Impl {
     // batched prompt (prompt_rows > 0): [rows][...] workspaces of one window; attn_k_b re-laid 256 wide per layer
     std::uint32_t rmax = 0;
     std::uint64_t prompt_window_band = 0;  // 0 = unbounded; >0 = longest prompt admitted to prompt windows
-    // STRIX_ROT_LUT_PACK head stage (ForwardOptions::rot_lut; shared launcher strix/hip_rot_lut_family.hpp): the resident
-    // output.weight matrix, the view the head launches read and the A8 input pack scratch of up to rot_rows input rows.
+    // STRIX_ROT_LUT_PACK head, dense, and routed MoE stages (ForwardOptions::rot_lut; shared launchers
+    // strix/hip_rot_lut_family.hpp, strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp).
     std::shared_ptr<const strix::weight::rot_lut::family::Binding> rot_binding;
     strix::hip_rot_lut::family::DevicePack rot_pack;
     strix::hip_rot_lut::MatrixView rot_head{};
+    std::unordered_map<std::string, strix::hip_rot_lut::MatrixView> rot_dense;
     strix::hip_rot_lut::family::DecodeScratch rot_scratch{};
-    std::uint32_t rot_rows = 0;
+    std::uint32_t rot_rows = 0, rot_cols = 0;
+    struct RotMoeLayer {
+        unsigned bits = 0;  // 0: incumbent, 325: rot-lut325, 275: rot-lut275
+        std::uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
+    };
+    std::vector<RotMoeLayer> rot_moe_layers;
+    struct RotMoeWork {
+        std::uint32_t cap_rows = 0;
+        std::int8_t *x_codes = nullptr, *a_codes = nullptr;
+        float *x_steps = nullptr, *act = nullptr, *a_steps = nullptr, *pair_out = nullptr, *raw_tile = nullptr;
+        std::uint32_t *plan_count = nullptr, *plan_experts = nullptr, *plan_begins = nullptr;
+        std::uint32_t *plan_rows = nullptr, *plan_inverse = nullptr;
+    } rot_moe;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy shared by the output.weight projection sites
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
@@ -813,33 +831,273 @@ struct Forward::Impl {
         if (round) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, outputs, y, s);
         check(hipGetLastError(), "linear epilogue launch");
     }
-    // STRIX_ROT_LUT_PACK head stage: uploads the pack's output.weight matrix when the binding consumes the head class and
-    // this rank holds the head, and sizes the input pack scratch for the widest head pass (one step row, the verify
-    // rows). A pack that does not cover the head, or a stage without the head, leaves the incumbent head in place.
+    // STRIX_ROT_LUT_PACK head, dense, and routed MoE stages: uploads G32 (rot-lut4/6) head and dense matrices via
+    // shared DevicePack and assembles contiguous per-layer rot-lut325 / rot-lut275 expert banks for walk_a8, releasing
+    // replaced incumbent device tensors to avoid double residency.
     void build_rot_lut() {
         namespace fam = strix::weight::rot_lut::family;
-        if (!rot_binding || !rot_binding->consumes(fam::Stage::head) || last != c.layers || w.find("output.weight") == w.end())
-            return;
-        if (rot_binding->find("output.weight") == nullptr) return;
-        rot_pack = strix::hip_rot_lut::family::DevicePack::upload(*rot_binding);
-        rot_head = rot_pack.view("output.weight");
-        if (rot_head.rows != c.vocab || rot_head.columns != c.hidden || c.hidden % 256U != 0U)
-            throw std::runtime_error("hy4 hip forward: rot-lut head matrix is not [vocab][hidden] of this pack");
-        rot_rows = std::max<std::uint32_t>(1U, vr.max);
-        rot_scratch.codes = alloc<std::uint32_t>(strix::hip_rot_lut::a8_code_words(rot_rows, c.hidden));
-        rot_scratch.scales = alloc<float>(strix::hip_rot_lut::a8_scales(rot_rows, c.hidden));
-        report.queue_line += "decode head rot-lut identity=" + rot_pack.tag() + " rows=" + std::to_string(rot_head.rows) +
-                             " bits=" + std::to_string(rot_head.bits) + " device_GiB=" +
-                             std::to_string(static_cast<double>(rot_pack.device_bytes()) / 1073741824.0) + "\n";
+        if (!rot_binding || !rot_binding->enabled()) return;
+        const bool want_head = rot_binding->consumes(fam::Stage::head) && last == c.layers && w.find("output.weight") != w.end() &&
+                               rot_binding->find("output.weight") != nullptr;
+        const bool want_dense = rot_binding->consumes(fam::Stage::dense);
+        const bool want_moe = rot_binding->consumes(fam::Stage::moe);
+        if (!want_head && !want_dense && !want_moe) return;
+
+        if (want_head || want_dense) {
+            rot_pack = strix::hip_rot_lut::family::DevicePack::upload(*rot_binding);
+            std::uint32_t max_cols = 0U;
+            if (want_head) {
+                rot_head = rot_pack.view("output.weight");
+                if (rot_head.rows != c.vocab || rot_head.columns != c.hidden || c.hidden % 256U != 0U)
+                    throw std::runtime_error("hy4 hip forward: rot-lut head matrix is not [vocab][hidden] of this pack");
+                max_cols = std::max(max_cols, c.hidden);
+                if (!nx.on) {
+                    auto& ow = w.at("output.weight");
+                    free_device(ow.p);
+                    ow.p = nullptr;
+                }
+            }
+            if (want_dense) {
+                for (const auto& entry : rot_pack.entries()) {
+                    if (entry.stage != fam::Stage::dense) continue;
+                    const auto it = w.find(entry.tensor);
+                    if (it == w.end()) continue;  // another rank's layer in pipeline split
+                    const auto view = entry.matrix.view();
+                    if (view.rows == 0U || view.columns == 0U || view.columns % 256U != 0U)
+                        throw std::runtime_error("hy4 hip forward: rot-lut dense matrix " + entry.tensor + " width not multiple of 256");
+                    if (it->second.dims.size() != 2U || it->second.dims[0] != view.columns || it->second.dims[1] != view.rows)
+                        throw std::runtime_error("hy4 hip forward: rot-lut dense matrix " + entry.tensor + " shape mismatch");
+                    rot_dense.emplace(entry.tensor, view);
+                    max_cols = std::max(max_cols, view.columns);
+                }
+            }
+            if (max_cols != 0U) {
+                rot_cols = max_cols;
+                rot_rows = std::min<std::uint32_t>(std::max<std::uint32_t>(1U, std::max(vr.max, rmax)),
+                                                   strix::hip_rot_lut::kMaxRowsInteger);
+                rot_scratch.codes = alloc<std::uint32_t>(strix::hip_rot_lut::a8_code_words(rot_rows, rot_cols));
+                rot_scratch.scales = alloc<float>(strix::hip_rot_lut::a8_scales(rot_rows, rot_cols));
+            }
+            if (rot_head.rows != 0U) {
+                report.queue_line += "decode head rot-lut identity=" + rot_pack.tag() + " rows=" + std::to_string(rot_head.rows) +
+                                     " bits=" + std::to_string(rot_head.bits) + " device_GiB=" +
+                                     std::to_string(static_cast<double>(rot_pack.device_bytes()) / 1073741824.0) + "\n";
+            }
+            if (!rot_dense.empty()) {
+                report.queue_line += "dense rot-lut identity=" + rot_pack.tag() + " matrices=" + std::to_string(rot_dense.size()) + "\n";
+            }
+        }
+
+        if (want_moe && c.experts <= 512U && c.latent % 64U == 0U && c.expert_ff % 64U == 0U) {
+            const std::size_t per_layer = std::size_t{c.experts} * 3U;
+            std::vector<std::vector<const fam::BoundMatrix*>> found(c.layers);
+            std::vector<std::size_t> count(c.layers, 0U);
+            std::vector<unsigned> layer_bits(c.layers, 0U);
+            std::vector<bool> bad(c.layers, false);
+            for (const auto& m : rot_binding->matrices) {
+                if (m.stage != fam::Stage::moe || !m.is_pair()) continue;
+                const auto parsed = strix::hy4::parse_hy4_routed_entry(m.tensor_name());
+                if (!parsed || parsed->layer >= c.layers || parsed->layer < first || parsed->layer >= last) continue;
+                if (dense_of(parsed->layer) || parsed->expert >= c.experts) {
+                    bad[parsed->layer] = true;
+                    continue;
+                }
+                const bool wide = parsed->matrix != 2U;
+                const std::uint32_t want_r = wide ? c.expert_ff : c.latent;
+                const std::uint32_t want_c = wide ? c.latent : c.expert_ff;
+                const bool shape_ok = m.bits == strix::weight::rot_lut::kPairBits
+                    ? (m.tiles325.shape.rows == want_r && m.tiles325.shape.columns == want_c)
+                    : (m.tiles275.shape.rows == want_r && m.tiles275.shape.columns == want_c);
+                if (!shape_ok || (layer_bits[parsed->layer] != 0U && layer_bits[parsed->layer] != m.bits)) {
+                    bad[parsed->layer] = true;
+                    continue;
+                }
+                if (found[parsed->layer].empty()) found[parsed->layer].assign(per_layer, nullptr);
+                auto& slot = found[parsed->layer][std::size_t{parsed->expert} * 3U + parsed->matrix];
+                if (slot == nullptr) ++count[parsed->layer];
+                slot = &m;
+                layer_bits[parsed->layer] = m.bits;
+            }
+            rot_moe_layers.resize(c.layers);
+            std::uint32_t replaced_layers = 0U;
+            std::uint64_t bank_total_bytes = 0U;
+            for (std::uint32_t l = first; l < last; ++l) {
+                if (bad[l] || count[l] != per_layer || layer_bits[l] == 0U) continue;
+                const unsigned bits = layer_bits[l];
+                const auto upload_bank = [&](unsigned matrix_kind) -> std::uint8_t* {
+                    const bool wide = matrix_kind != 2U;
+                    const std::uint32_t rows = wide ? c.expert_ff : c.latent;
+                    const std::uint32_t cols = wide ? c.latent : c.expert_ff;
+                    std::size_t total = 0U;
+                    std::vector<std::uint8_t> host;
+                    if (bits == strix::weight::rot_lut::kPairBits) {
+                        const strix::core::rot_lut325::Shape bank{rows, cols, c.experts};
+                        total = static_cast<std::size_t>(bank.bytes());
+                        host.resize(total);
+                        const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut325::Shape{rows, cols, 1U}.bytes());
+                        for (std::uint32_t e = 0U; e < c.experts; ++e) {
+                            const auto* entry = found[l][std::size_t{e} * 3U + matrix_kind];
+                            std::copy(entry->tiles325.tiles.begin(), entry->tiles325.tiles.end(),
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{e} * per_expert));
+                        }
+                    } else {
+                        const strix::core::rot_lut275::Shape bank{rows, cols, c.experts};
+                        total = static_cast<std::size_t>(bank.bytes());
+                        host.resize(total);
+                        const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut275::Shape{rows, cols, 1U}.bytes());
+                        for (std::uint32_t e = 0U; e < c.experts; ++e) {
+                            const auto* entry = found[l][std::size_t{e} * 3U + matrix_kind];
+                            std::copy(entry->tiles275.tiles.begin(), entry->tiles275.tiles.end(),
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{e} * per_expert));
+                        }
+                    }
+                    auto* dev_ptr = alloc<std::uint8_t>(total);
+                    check(hipMemcpy(dev_ptr, host.data(), total, hipMemcpyHostToDevice), "rot-lut moe bank upload");
+                    bank_total_bytes += total;
+                    return dev_ptr;
+                };
+                rot_moe_layers[l].bits = bits;
+                rot_moe_layers[l].gate = upload_bank(0U);
+                rot_moe_layers[l].up = upload_bank(1U);
+                rot_moe_layers[l].down = upload_bank(2U);
+                for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                    const auto it = w.find(blk(l, suffix));
+                    if (it != w.end() && it->second.p != nullptr) {
+                        free_device(it->second.p);
+                        it->second.p = nullptr;
+                    }
+                }
+                ++replaced_layers;
+            }
+            if (replaced_layers != 0U) {
+                const std::uint32_t tile_cap = std::max<std::uint32_t>(
+                    std::max<std::uint32_t>(1U, vr.max), rmax ? std::min<std::uint32_t>(rmax, 256U) : 1U);
+                const std::size_t pairs = std::size_t{tile_cap} * c.top_k;
+                const std::size_t groups_cap = std::min(pairs, std::size_t{c.experts} + pairs / strix::core::rot_lut325::kWmmaChunk) + 1U;
+                rot_moe.cap_rows = tile_cap;
+                rot_moe.x_codes = alloc<std::int8_t>(std::size_t{tile_cap} * c.latent);
+                rot_moe.x_steps = alloc<float>(std::size_t{tile_cap} * c.latent / strix::core::rot_lut325::kGroup);
+                rot_moe.act = alloc<float>(pairs * c.expert_ff);
+                rot_moe.a_codes = alloc<std::int8_t>(pairs * c.expert_ff);
+                rot_moe.a_steps = alloc<float>(pairs * c.expert_ff / strix::core::rot_lut325::kGroup);
+                rot_moe.pair_out = alloc<float>(pairs * c.latent);
+                if (rmax != 0U) rot_moe.raw_tile = alloc<float>(pairs * c.latent);
+                rot_moe.plan_count = alloc<std::uint32_t>(1U);
+                rot_moe.plan_experts = alloc<std::uint32_t>(groups_cap);
+                rot_moe.plan_begins = alloc<std::uint32_t>(groups_cap + 1U);
+                rot_moe.plan_rows = alloc<std::uint32_t>(pairs);
+                rot_moe.plan_inverse = alloc<std::uint32_t>(pairs);
+                report.queue_line += "moe rot-lut identity=" + rot_binding->summary.tag +
+                                     " layers=" + std::to_string(replaced_layers) + " device_GiB=" +
+                                     std::to_string(static_cast<double>(bank_total_bytes) / 1073741824.0) + "\n";
+            }
+        }
     }
-    // The head of R input rows from the rot-lut matrix: y[R][vocab] (tight rows). False when `name` is not the bound
-    // head. The integer evaluation is one identity for every row count, so a verify row carries the step's bits.
-    bool rot_head_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
-                       float* y, bool round, const float* bias) {
-        if (rot_head.rows == 0U || name != "output.weight") return false;
-        if (width != rot_head.columns || outputs != rot_head.rows || R == 0U || R > rot_rows || round || bias != nullptr)
-            throw std::runtime_error("hy4 hip forward: rot-lut head outside its contract");
-        check(strix::hip_rot_lut::family::project_rows(rot_head, x, R, rot_scratch, y, s), "rot-lut head");
+    [[nodiscard]] bool rot_moe_active(std::uint32_t l) const noexcept {
+        return l < rot_moe_layers.size() && rot_moe_layers[l].bits != 0U;
+    }
+    // Evaluate R rows of routed experts for layer l via shared walk_a8 (rot-lut325 or rot-lut275, occ=16, 0 B scratch).
+    // Writes slot-ordered raw expert outputs into raw_out [R][top_k][latent].
+    void experts_rot_lut(std::uint32_t l, std::uint32_t R, const float* z_in, const std::uint32_t* ids_in, float* raw_out) {
+        namespace pair325 = strix::core::rot_lut325;
+        namespace pair275 = strix::core::rot_lut275;
+        namespace gpu325 = strix::hip_rot_lut325;
+        namespace gpu275 = strix::hip_rot_lut275;
+        namespace compact = strix::moe_core::expert_batch_decode;
+        const auto& layer = rot_moe_layers[l];
+        const std::uint32_t K = c.top_k, I = c.expert_ff, L = c.latent, E = c.experts;
+        const bool clamped = std::isfinite(c.swiglu_limit);
+        for (std::uint32_t row0 = 0U; row0 < R; row0 += rot_moe.cap_rows) {
+            const std::uint32_t tile_r = std::min(rot_moe.cap_rows, R - row0);
+            const std::uint32_t P = tile_r * K;
+            const std::size_t x_codes = std::size_t{tile_r} * L;
+            const std::size_t a_codes = std::size_t{P} * I;
+            const std::size_t out_floats = std::size_t{P} * L;
+            const float* const z_tile = z_in + std::size_t{row0} * L;
+            const std::uint32_t* const ids_tile = ids_in + std::size_t{row0} * K;
+            float* const raw_tile = raw_out + std::size_t{row0} * K * L;
+            check(gpu325::stage_a8({tile_r, L, {z_tile, x_codes}, {rot_moe.x_codes, x_codes},
+                                    {rot_moe.x_steps, x_codes / pair325::kGroup}}, s),
+                  "rot-lut moe input stage");
+            const bool use_wmma = tile_r >= 16U;
+            const std::uint32_t chunk = tile_r == 1U ? 1U : (use_wmma ? pair325::kWmmaChunk : 4U);
+            const std::uint32_t max_groups =
+                tile_r == 1U ? P : (use_wmma ? std::min(P, E + P / pair325::kWmmaChunk) : std::min(P, E));
+            if (tile_r > 1U) {
+                const compact::CompactRoutes routes{ids_tile, nullptr, P, K, 0U, E};
+                const compact::CompactOutput plan{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins,
+                                                  rot_moe.plan_rows, nullptr, rot_moe.plan_inverse, nullptr, nullptr,
+                                                  0U, use_wmma ? pair325::kWmmaChunk : 0U, false};
+                check(compact::enqueue_compact<512U, 512U>(routes, plan, s), "rot-lut moe compact plan");
+            }
+            const pair325::PairList wide_pairs = tile_r == 1U
+                ? pair325::PairList{nullptr, ids_tile, nullptr, nullptr, P, P, false}
+                : pair325::PairList{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins, rot_moe.plan_rows, max_groups, P, false};
+            const pair325::PairList down_pairs = tile_r == 1U
+                ? pair325::PairList{nullptr, ids_tile, nullptr, nullptr, P, P, true}
+                : pair325::PairList{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins, nullptr, max_groups, P, true};
+            float* const down_dst = tile_r == 1U ? raw_tile : rot_moe.pair_out;
+            if (layer.bits == strix::weight::rot_lut::kPairBits) {
+                const pair325::Shape wide{I, L, E}, down{L, I, E};
+                const pair325::WalkA8Launch gate_up{wide, {{layer.gate, wide.bytes()}, {layer.up, wide.bytes()}}, tile_r,
+                                                    {rot_moe.x_codes, x_codes}, {rot_moe.x_steps, x_codes / pair325::kGroup},
+                                                    {rot_moe.act, a_codes}, wide_pairs, chunk};
+                check(clamped ? gpu325::swiglu_clamped_a8(gate_up, c.swiglu_limit, s) : gpu325::swiglu_a8(gate_up, s),
+                      "rot-lut325 moe gate/up walk");
+                check(gpu325::stage_a8({P, I, {rot_moe.act, a_codes}, {rot_moe.a_codes, a_codes},
+                                        {rot_moe.a_steps, a_codes / pair325::kGroup}}, s),
+                      "rot-lut325 moe act stage");
+                check(gpu325::project_a8({down, {{layer.down, down.bytes()}, {}}, P,
+                                          {rot_moe.a_codes, a_codes}, {rot_moe.a_steps, a_codes / pair325::kGroup},
+                                          {down_dst, out_floats}, down_pairs, chunk}, s),
+                      "rot-lut325 moe down walk");
+            } else {
+                const pair275::Shape wide{I, L, E}, down{L, I, E};
+                const pair275::WalkA8Launch gate_up{wide, {{layer.gate, wide.bytes()}, {layer.up, wide.bytes()}}, tile_r,
+                                                    {rot_moe.x_codes, x_codes}, {rot_moe.x_steps, x_codes / pair275::kGroup},
+                                                    {rot_moe.act, a_codes}, wide_pairs, chunk};
+                check(clamped ? gpu275::swiglu_clamped_a8(gate_up, c.swiglu_limit, s) : gpu275::swiglu_a8(gate_up, s),
+                      "rot-lut275 moe gate/up walk");
+                check(gpu325::stage_a8({P, I, {rot_moe.act, a_codes}, {rot_moe.a_codes, a_codes},
+                                        {rot_moe.a_steps, a_codes / pair275::kGroup}}, s),
+                      "rot-lut275 moe act stage");
+                check(gpu275::project_a8({down, {{layer.down, down.bytes()}, {}}, P,
+                                          {rot_moe.a_codes, a_codes}, {rot_moe.a_steps, a_codes / pair275::kGroup},
+                                          {down_dst, out_floats}, down_pairs, chunk}, s),
+                      "rot-lut275 moe down walk");
+            }
+            if (tile_r > 1U) {
+                strix::core::enqueue_gather_rows_by_inverse_f32(rot_moe.pair_out, rot_moe.plan_inverse, P, L, raw_tile, s);
+                check(hipGetLastError(), "rot-lut moe pair gather");
+            }
+        }
+    }
+    // Evaluate R input rows of a bound rot-lut head or dense projection: y[R][outputs] (tight rows).
+    // Returns false when `name` is not bound in rot_head / rot_dense.
+    bool rot_linear_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
+                         float* y, bool round, const float* bias) {
+        strix::hip_rot_lut::MatrixView view{};
+        if (rot_head.rows != 0U && name == "output.weight") {
+            view = rot_head;
+        } else if (!rot_dense.empty()) {
+            const auto it = rot_dense.find(name);
+            if (it != rot_dense.end()) view = it->second;
+        }
+        if (view.rows == 0U) return false;
+        if (width != view.columns || outputs != view.rows || R == 0U || rot_rows == 0U || width > rot_cols)
+            throw std::runtime_error("hy4 hip forward: rot-lut matrix " + name + " outside its contract");
+        for (std::uint32_t first_row = 0U; first_row < R;) {
+            const std::uint32_t take = std::min(R - first_row, rot_rows);
+            check(strix::hip_rot_lut::family::project_rows(
+                      view, x + std::size_t{first_row} * width, take, rot_scratch,
+                      y + std::size_t{first_row} * outputs, s),
+                  "rot-lut linear");
+            first_row += take;
+        }
+        if (round || bias != nullptr) {
+            glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, std::size_t{R} * outputs, y, s);
+            check(hipGetLastError(), "rot-lut linear epilogue");
+        }
         return true;
     }
     // FAST weights.head.q8_0@1: transcode BF16 output.weight to Q8_0 once at load and immediately free the 742 MB BF16
@@ -1299,7 +1557,7 @@ struct Forward::Impl {
     }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
-        if (rot_head_rows(name, x, width, outputs, 1U, y, round, bias)) return;
+        if (rot_linear_rows(name, x, width, outputs, 1U, y, round, bias)) return;
         const auto& tw = t(name);
         if (head_q8 != nullptr && name == "output.weight") {
             if (tw.dims.at(0) != width) throw std::runtime_error("hy4 hip forward: shape of " + name);
@@ -1343,11 +1601,10 @@ struct Forward::Impl {
         const auto& tw = t(name);
         if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs || r.first + r.count > outputs)
             throw std::runtime_error("hy4 hip forward: shape of " + name);
-        if (rot_head.rows != 0U && name == "output.weight") {  // one node: the whole range (enable_tp refuses the pack)
-            if (r.first != 0U || r.count != outputs) throw std::logic_error("hy4 hip forward: rot-lut head under a row share");
-            static_cast<void>(rot_head_rows(name, x, width, outputs, 1U, y, round, nullptr));
+        if (r.first == 0U && r.count == outputs && rot_linear_rows(name, x, width, outputs, 1U, y, round, nullptr))
             return;
-        }
+        if (rot_head.rows != 0U && name == "output.weight")
+            throw std::logic_error("hy4 hip forward: rot-lut head under a row share");
         // The step() decode head reads its vocabulary rows here (whole range on one node, a half under TP): the FAST head copy
         // applies to it exactly as to linear("output.weight").
         const bool q8_head = head_q8 != nullptr && name == "output.weight";
@@ -1677,6 +1934,7 @@ struct Forward::Impl {
         const std::uint32_t h = c.hidden;
         const std::string pn = plain ? blk(l, plain) : std::string(), gn = blk(l, gate_name), un = blk(l, up_name);
         const auto plain_ok = [&](const std::string& name, std::uint32_t outputs) {
+            if (rot_dense.count(name) != 0U) return false;
             const auto& tw = t(name);
             if (tw.dims.at(0) != h || tw.bytes != row_bytes(tw.type, h) * outputs) throw std::runtime_error("hy4 hip forward: shape of " + name);
             return tw.type == 8U && strix::decode::original_q8_only(q6.sources, iu4.sources, {tw.p});
@@ -1734,7 +1992,9 @@ struct Forward::Impl {
             float* const raw = par ? tp.moe + m.raw_mine : rawdots;
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
-            if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U) {  // next-token block (BF16 or compact Q8_0/Q4_0)
+            if (!par && rot_moe_active(l)) {
+                experts_rot_lut(l, 1U, z, sid, raw);
+            } else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U) {  // next-token block (BF16 or compact Q8_0/Q4_0)
                 experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
                 const std::uint64_t I = c.expert_ff;
@@ -1895,10 +2155,11 @@ struct Forward::Impl {
     // y[r] = W x[r] (+ bias): Q8_0 on the A8 rows GEMM, other types on the dense rows launcher; BF16 output when round.
     void linear_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R, float* y,
                      bool round = true, const float* bias = nullptr) {
+        a8_drop(y);
+        if (rot_linear_rows(name, x, width, outputs, R, y, round, bias)) return;
         const auto& tw = t(name);
         if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs)
             throw std::runtime_error("hy4 hip forward: shape of " + name);
-        a8_drop(y);
         if (tw.type == 8U) {
             if (window_q8_f16 && round && strix::core::prompt_projection::try_q8_f16(
                     {tw.p, x, y, width, outputs, R, width, outputs, bias, true}, s))
@@ -1932,6 +2193,11 @@ struct Forward::Impl {
     void linear_rows_pre(const std::string& name, const Pre& op, Separate&& separate, float* x, std::uint32_t width, std::uint32_t outputs,
                          std::uint32_t R, float* y) {
         const std::uint32_t pitch = strix::a8_row_pitch(width);
+        if (rot_dense.count(name) != 0U) {
+            separate();
+            linear_rows(name, x, width, outputs, R, y);
+            return;
+        }
         const auto& weight = t(name);
         if (window_q8_f16 && weight.type == 8U && strix::core::prompt_projection::supports_q8_f16(
                 {weight.p, x, y, width, outputs, R, width, outputs})) {
@@ -2303,15 +2569,25 @@ struct Forward::Impl {
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(pr.rlog, t(blk(l, "exp_probs_b.bias")).f(), pr.ids, pr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, pr.ids, pr.rw, s);
             linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
-            check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
-            experts_rows(l, R);
-            if (pr.compact_dots) {
-                strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
+            if (rot_moe_active(l)) {
+                for (std::uint32_t row0 = 0U; row0 < R; row0 += rot_moe.cap_rows) {
+                    const std::uint32_t tile_r = std::min(rot_moe.cap_rows, R - row0);
+                    float* const tile_raw = rot_moe.raw_tile != nullptr ? rot_moe.raw_tile : pr.rawdots;
+                    experts_rot_lut(l, tile_r, pr.z + std::size_t{row0} * L, pr.ids + std::size_t{row0} * K, tile_raw);
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        pr.rw + std::size_t{row0} * K, tile_raw, nullptr, pr.acc + std::size_t{row0} * L, tile_r, s);
+                }
             } else {
-                if (!pf_store_epilogue)
-                    glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
-                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
-                    pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+                check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
+                experts_rows(l, R);
+                if (pr.compact_dots) {
+                    strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
+                } else {
+                    if (!pf_store_epilogue)
+                        glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+                }
             }
             linear_rows(blk(l, "ffn_routed_up.weight"), pr.acc, c.latent, h, R, pr.routed);
             linear_rows(blk(l, "ffn_gate_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.g);

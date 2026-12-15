@@ -898,8 +898,8 @@ int run(int argc, char** argv) {
     // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
     if (!print_config) {
         o.rot_lut = strix::hy4::forward_rot_lut_pack(o.parts, profile.profile, std::cerr);
-        if (tp_rank >= 0 && o.rot_lut && o.rot_lut->consumes(strix::hy4::rot_lut_family::Stage::head))
-            throw std::invalid_argument("--tp-rank does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or the layer pair");
+        if (tp_rank >= 0 && o.rot_lut && !strix::hy4::rot_lut_route(o.rot_lut.get()).empty())
+            throw std::invalid_argument("--tp-rank does not bind STRIX_ROT_LUT_PACK: one node or the layer pair");
     }
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     if (!print_config) strix::hy4::require_unbound_levers(profile.profile, std::cerr);

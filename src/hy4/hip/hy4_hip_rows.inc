@@ -193,7 +193,7 @@ void linear_vrows(const std::string& name, const float* x, std::uint32_t width, 
         linear(name, x, width, outputs, y, round, bias);
         return;
     }
-    if (rot_head_rows(name, x, width, outputs, R, y, round, bias)) return;  // the step's rot-lut head, R rows
+    if (rot_linear_rows(name, x, width, outputs, R, y, round, bias)) return;  // the step's rot-lut head/dense, R rows
     const auto& tw = t(name);
     // The FAST head copy (head_q8) is the step's decode head (linear("output.weight")): the verify rows read the same Q8_0
     // rows through the shared q8 rows form, so a row stays bitwise the step at that position with the copy on too.
@@ -631,6 +631,7 @@ bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, s
     static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
     if (!enabled || R < 2U || R > strix::decode::kQ8WindowRows || count == 0U || first_out > ff || count > ff - first_out ||
         c.hidden % 32U != 0U) return false;
+    if (rot_dense.count(blk(l, gate_name)) != 0U || rot_dense.count(blk(l, up_name)) != 0U) return false;
     const auto& wg = t(blk(l, gate_name));
     const auto& wu = t(blk(l, up_name));
     const auto pitch = row_bytes(8U, c.hidden);
@@ -673,7 +674,9 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
         const bool kquant_down = t(blk(l, "ffn_down_exps.weight")).type == 12U || t(blk(l, "ffn_down_exps.weight")).type == 14U;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
-        if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
+        if (rot_moe_active(l))
+            experts_rot_lut(l, R, vr.z, vr.ids, vr.rawdots);
+        else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
