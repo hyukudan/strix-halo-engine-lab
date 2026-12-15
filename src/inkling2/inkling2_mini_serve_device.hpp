@@ -142,8 +142,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool spec_blocked = !serve::windows_in_split_round(row_plan.verify_pass, slot_cap, split_spec_default);
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
-    const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
-        (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
+    const auto promotion = profile::promotion_scope((!kServeHip && mini_promotion_key_wanted()) ||
+        mini_tensor_promotion_key_wanted() || (!kServeHip && !kMiniCudaSp4Bands.empty()),
+        probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
     auto weight_options = opt.weight_options;
     const auto cohort_extent = kServeHip ? weight::WeightLoadExtent{opt.context, slot_cap} : extent;
@@ -506,11 +507,12 @@ inline MiniServeCohort make_mini_device_cohort(
             Cohort::PrefillPolicy policy;
             if (!kMiniProfile.ladder.empty()) {
                 const auto select_prompt = [options = weight_options, device = scope.device_class,
-                                            product = scope.cost_device, context = opt.context, chunk, route](
+                                            product = scope.cost_device, context = opt.context, chunk, route, promotion](
                                                std::uint64_t tokens, std::uint64_t positions, bool receipt,
                                                profile::Resolution* selected) {
-                    const auto run = mini_served_prompt_execution({product, context, chunk}, kServeHip && route,
-                                                                  tokens, positions);
+                    const auto run = mini_served_prompt_execution(
+                        {product, context, chunk, kMiniBuildBackend, &promotion}, kServeHip && route,
+                        tokens, positions);
                     return mini_prompt_moe(options, device, tokens, receipt, selected, run);
                 };
                 // Resolve the request's MoE arithmetic class and explicit A4W4 projection selection together.
