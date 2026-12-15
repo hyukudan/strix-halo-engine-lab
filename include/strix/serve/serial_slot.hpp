@@ -57,6 +57,10 @@ public:
         score_count_ = 0;
     }
 
+    void set_serial_score_demand(bool read) {
+        if constexpr (requires { phases_.score_demand(engine_, read); }) phases_.score_demand(engine_, read);
+    }
+
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        std::uint32_t eager, std::span<std::uint32_t> top) {
         if (groups.size() != 1U || groups.front().slot != 0U || groups.front().rows != tokens.size() ||
@@ -106,9 +110,14 @@ public:
     }
 
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
-        if (row < first_score_ || row - first_score_ >= score_count_ || out.size() != vocab() || !rows_.logits)
+        if (row < first_score_ || row - first_score_ >= score_count_ || out.size() != vocab())
             throw std::invalid_argument("serial slot score row is unavailable");
         auto source = rows_;
+        if (!source.logits) {
+            if constexpr (requires { phases_.recover_scores(engine_, source, score_count_); })
+                phases_.recover_scores(engine_, source, score_count_);
+            if (!source.logits) throw std::invalid_argument("serial slot score row is unavailable");
+        }
         source.logits += std::size_t{row - first_score_} * vocab();
         engine_.read_logits(source, 1U, out.data());
     }

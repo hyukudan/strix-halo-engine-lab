@@ -68,7 +68,7 @@ struct Native {
         pending.clear();
     }
 
-    bool split = false;
+    bool split = false, read_scores = true;
     std::vector<std::uint32_t> seen, pending;
     std::array<std::uint32_t, 4> picks{};
     std::array<float, 8> logits{};
@@ -80,6 +80,7 @@ struct Events {
 
 struct Phases {
     Events& events;
+    void score_demand(Native& engine, bool read) const { engine.read_scores = read; }
     void begin_prompt(Native& engine) const {
         engine.split = false;
         engine.seen.clear();
@@ -137,6 +138,10 @@ void serial_lane() {
     lane.read_slot_logits(1U, logits);
     check(logits == std::array{3.0F, -3.0F}, "prefill score offset");
 
+    lane.set_serial_score_demand(false);
+    check(!native.read_scores, "greedy requests a pick");
+    lane.set_serial_score_demand(true);
+    check(native.read_scores, "sampling restores scores");
     const std::array window{4U, 7U};
     lane.forward_slots(group, window, 0U, picks);
     check(picks == std::array{0U, 1U} && events.split == 1U && events.drain == 1U, "first split window");

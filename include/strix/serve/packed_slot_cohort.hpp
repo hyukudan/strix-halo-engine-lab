@@ -250,6 +250,10 @@ private:
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
         for (const auto& prompt : prompts)
             if (prompt.first) engine_.reset_slot(prompt.lane);
+        if constexpr (requires { engine_.set_serial_score_demand(true); }) {
+            // Serial decode has one group. The replica protocol carries reads_scores on both ranks.
+            if (groups.size() == 1U && prompts.empty()) engine_.set_serial_score_demand(groups.front().reads_scores);
+        }
         const auto eager = static_cast<std::uint32_t>(prompts.size());
         const auto picks = std::span(picks_).first(ids_.size());
         const bool want_head = emits_first_ || !groups.empty();
