@@ -1322,7 +1322,7 @@ inline profile::Entry mini_request_lowbit_head(MiniWeightOptions& options, std::
 // route line saying why. An explicit setting stands. `print`: the route line on stderr.
 inline bool mini_decode_split_in_regime(const MiniWeightOptions& options, std::string_view device,
                                         weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                        bool print = true) {
+                                        bool print = true, bool* explicit_out = nullptr) {
     auto inputs = options.tier;
     // Both keys outlive the resolution (Regime holds views).
     const auto execution = mini_decode_execution(run, extent);
@@ -1330,10 +1330,23 @@ inline bool mini_decode_split_in_regime(const MiniWeightOptions& options, std::s
     inputs.regime = {profile::Phase::decode, extent.context, extent.lanes, device, execution};
     inputs.regime.promotion_execution = promoted;
     const auto decoded = resolve_mini_weight_profile(options, inputs);
-    if (const auto* entry = decoded.find(kMiniDecodeSplit); print && entry != nullptr && !entry->ladder.empty())
+    const auto* entry = decoded.find(kMiniDecodeSplit);
+    if (explicit_out != nullptr)
+        *explicit_out = entry != nullptr &&
+                        (entry->status == profile::Status::explicit_env ||
+                         entry->status == profile::Status::explicit_cli);
+    if (print && entry != nullptr && !entry->ladder.empty())
         std::cerr << entry->ladder << '\n';
     if (!promoted.empty()) mini_print_promotion_receipt(decoded, profile::Phase::decode);
     return mini_decode_split(decoded);
+}
+
+// Plain-row decode split admission on a drafting load: an explicit STRIX_INKLING_DECODE_SPLIT=1 stands (including
+// with DFlash2/DSpark and above 8,473 positions for long-context decode or qualification); the automatic unspeculated
+// band row declines while a drafter is bound.
+[[nodiscard]] constexpr bool mini_plain_decode_split_admitted(bool decode_split, bool explicit_split,
+                                                              bool drafting) noexcept {
+    return decode_split && (explicit_split || !drafting);
 }
 
 // The decode-regime decision of the SP4 head column as a recorded decline (strix/profile/decline.hpp), for the

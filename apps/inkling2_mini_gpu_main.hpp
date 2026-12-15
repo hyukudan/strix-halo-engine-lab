@@ -186,7 +186,7 @@ public:
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& tier_env = {},
                      bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
                      spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false,
-                     const dflash_rot_lut::PackRequest& dflash_rot_lut = {})
+                     const dflash_rot_lut::PackRequest& dflash_rot_lut = {}, bool decode_split_explicit = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -269,10 +269,11 @@ public:
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
         if (plain_program && !tensor_formats.target() && !integer.active() && !combine_image && !levers.prepared_round_fold) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
-            // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
-            // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
-            // mean 0.967x), so a drafting load keeps the tier below (EXACT bits) on its one-row steps.
-            const bool split = decode_split && !dspark && !dflash;
+            // The decode split's automatic band row was timed without speculation. With a drafter the split moves the
+            // trajectory and the drafter's acceptance with it and measured no gain on short prompts (ink_rtx s4, block
+            // drafter, 5 prompts: geometric mean 0.967x), so the automatic band keeps the tier below (EXACT bits) on its
+            // one-row steps; an explicit STRIX_INKLING_DECODE_SPLIT=1 stands (e.g. long-context > 8K or qualification).
+            const bool split = mini_plain_decode_split_admitted(decode_split, decode_split_explicit, dspark || dflash);
             if (decode_split && !split)
                 strix::profile::record_decline({std::string(kMiniDecodeSplit), "1", "0",
                                                 strix::profile::DeclineOrigin::conflict, {},
@@ -287,6 +288,7 @@ public:
 #else
         (void)plain_program;
         (void)decode_split;
+        (void)decode_split_explicit;
 #endif
         // Calibration statistics (off unless STRIX_CALIB_MOMENTS=FILE): the prompt's attention / output-projection /
         // head input rows accumulate into strix/weight/calib_moments.hpp second moments, written after each prefill.
@@ -1131,7 +1133,9 @@ int main(int argc, char** argv) {
                 const auto selected = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
                                                                load.positions, false);
                 if (!selected.ladder.empty()) std::cerr << selected.ladder << '\n';
-                const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
+                bool decode_split_explicit = false;
+            const bool decode_split =
+                mini_decode_split_in_regime(parsed_weights, device, extent, run, true, &decode_split_explicit);
                 loaded = resolve_weights(extent);
                 const auto moe = mini_prompt_moe(parsed_weights, device, load.prompt_tokens, false, &options.tier, run);
                 auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
@@ -1176,7 +1180,9 @@ int main(int argc, char** argv) {
                 load.positions, kMiniWeightBackend == strix::weight::Backend::hip,
                 serial_greedy ? kMiniProfile : kMiniProfileWithoutSerialGate);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
+            bool decode_split_explicit = false;
+            const bool decode_split =
+                mini_decode_split_in_regime(parsed_weights, device, extent, run, true, &decode_split_explicit);
             loaded = resolve_weights(extent);
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,
@@ -1211,7 +1217,7 @@ int main(int argc, char** argv) {
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
                             mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention,
-                            options.dflash_rot_lut);
+                            options.dflash_rot_lut, decode_split_explicit);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });
