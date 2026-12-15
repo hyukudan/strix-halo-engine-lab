@@ -1210,6 +1210,7 @@ struct ApiService::Impl {
             else {
                 const auto& off = config.thinking_off_efforts;
                 if (std::find(off.begin(), off.end(), effort) != off.end()) input.enable_thinking = false;
+                else if (!kwarg("enable_thinking")) input.enable_thinking = true;
                 input.reasoning_effort = effort;
             }
         }
@@ -1787,17 +1788,19 @@ struct ApiService::Impl {
             const auto* options = body.find("strix");
             const auto* mode = options ? options->find("think_loop_guard") : nullptr;
             const auto* cap = options ? options->find("max_thinking_tokens") : nullptr;
+            if (const auto* t = body.find("thinking"); !cap && t && t->is_object()) cap = t->find("budget_tokens");
             if (mode && (!mode->is_string() || (mode->as_string() != "off" && mode->as_string() != "on")))
                 throw ApiError(400, "invalid_request_error", "expected on or off", "strix.think_loop_guard");
             const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()) : std::nullopt;
             if (cap && (!limit || !*limit || *limit > UINT32_MAX || (mode && mode->as_string() == "off")))
                 throw ApiError(400, "invalid_request_error", "expected a positive budget with guard enabled", "strix.max_thinking_tokens");
             const auto end = tokenizer->find(config.reasoning_end_marker);
-            if ((!mode || mode->as_string() != "off") && end < tokenizer->vocab_size() &&
-                std::find(job.stop_tokens.begin(), job.stop_tokens.end(), end) == job.stop_tokens.end()) {
+            if ((!mode || mode->as_string() != "off") &&
+                thinking_closure_usable(*tokenizer, job.stop_tokens, config.reasoning_end_marker)) {
                 const auto* kwargs = body.find("chat_template_kwargs");
                 const auto* effort = kwargs ? kwargs->find("reasoning_effort") : nullptr;
                 if (!effort) effort = body.find("reasoning_effort");
+                if (const auto* output = body.find("output_config"); !effort && output) effort = output->find("effort");
                 const auto word = effort && effort->is_string() ? effort->as_string() : std::string{};
                 const auto numeric = exact_integer(effort && effort->is_number() ? effort->number_source() : word);
                 const auto level = numeric ? static_cast<unsigned>(*numeric) :
@@ -1811,7 +1814,7 @@ struct ApiService::Impl {
                     if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
                 }
                 job.sampling.history = std::make_shared<ThinkingLoopGuard>(end, budget, loop_metrics,
-                    std::move(boundaries), std::move(breakers));
+                    std::move(boundaries), std::move(breakers), job.stop_tokens);
             }
         }
         if (config.session_error_envelope && config.sessions_enabled) {
@@ -2887,9 +2890,11 @@ struct ApiService::Impl {
         if (choice_type && choice_type->is_string() && choice_type->as_string() == "none") chat.set("tool_choice", Json("none"));
         if (const auto* v = body.find("output_config"); v && !v->is_null()) {  // null members are absent
             if (!v->is_object()) throw ApiError(400, "invalid_request_error", "output_config must be an object", "output_config");
-            for (const auto& [key, value] : v->as_object())
-                if (!value.is_null())
-                    throw ApiError(400, "invalid_request_error", "output_config." + key + " is not supported by this server yet", "output_config." + key);
+            for (const auto& [key, value] : v->as_object()) {
+                if (value.is_null()) continue;
+                if (key == "effort" && config.thinking_loop_guard) chat.set("reasoning_effort", value);
+                else throw ApiError(400, "invalid_request_error", "output_config." + key + " is not supported by this server yet", "output_config." + key);
+            }
         }
         if (const auto* tools = body.find("tools"); tools && tools->is_array() && tools->size()) {
             Json converted = Json::array();
@@ -2903,7 +2908,7 @@ struct ApiService::Impl {
             }
             chat.set("tools", std::move(converted));
         }
-        thinking = config.default_thinking;
+        thinking = config.default_thinking || chat.find("reasoning_effort");
         if (const auto* t = body.find("thinking"); t && t->is_object())
             if (const auto* type = t->find("type"); type && type->is_string()) {
                 if (type->as_string() != "enabled" && type->as_string() != "disabled")
@@ -2929,12 +2934,13 @@ struct ApiService::Impl {
         std::string note;
         const auto sampling_params = sampling(body, note);
         if (const auto* t = body.find("thinking"); thinking && t && t->is_object() && t->find("budget_tokens")) {
-            if (sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
+            const bool guarded = config.thinking_loop_guard && sampling_params.requested_sample;
+            if (!guarded && sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
                 throw ApiError(400, "invalid_request_error", "positive temperature with thinking.budget_tokens requires enforced sampled_thinking_budget (see /v1/capabilities)", "thinking.budget_tokens");
             if (config.engine_thinking_budget && config.enforce_anthropic_thinking_budget) {
                 Json options = Json::object(); options.set("thinking_policy", Json("thinking-budget-v1"));
                 options.set("max_thinking_tokens", *t->find("budget_tokens")); chat.set("strix", std::move(options));
-            } else note += std::string(note.empty() ? "" : "; ") + "thinking.budget_tokens not enforced: thinking ends by itself or at max_tokens"
+            } else if (!guarded) note += std::string(note.empty() ? "" : "; ") + "thinking.budget_tokens not enforced: thinking ends by itself or at max_tokens"
                 + (config.engine_thinking_budget ? " (the server enforces it with --http-anthropic-thinking-budget enforce)" : "");
         }
         const auto stops = stop_strings(body.find("stop_sequences"));

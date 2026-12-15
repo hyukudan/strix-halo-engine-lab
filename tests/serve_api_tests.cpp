@@ -165,6 +165,9 @@ public:
         if (prompt.find("IMITATE") != std::string::npos)  // a history with an earlier call: the model repeats it
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
                      "</function>\n</tool_call><|im_end|>";
+        if (prompt.find("DSML_TEST") != std::string::npos)
+            script = "Reason</think>Checking.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
+                     "</｜DSML｜ invoke>\n</｜DSML｜ calls><|im_end|>";
         const auto ids = tokenizer_->encode(script, true);
         GenerationStats stats;
         stats.prompt_tokens = job.prompt.size();
@@ -174,6 +177,7 @@ public:
         std::vector<float> logits;
         if (job.sampling.temperature > 0) {
             sampler.emplace(token_sampling_policy(job.sampling), strix::TokenSamplerOptions{});
+            sampler->history = job.sampling.history;
             logits.assign(tokenizer_->vocab_size(), -10000.0F);
             stats.sampling = "sampling-v1";
         }
@@ -1441,6 +1445,42 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     const auto post = [&](const char* path, const Json& request, ApiService& api) {
         return call(api, "POST", path, request.dump());
     };
+    {
+        auto ds = config;
+        ds.chat_renderer = render_deepseek_v41_chat;
+        ds.output_parser = parse_deepseek_v41_output;
+        ds.tool_call_marker = deepseek_v41_tool_marker;
+        ds.default_thinking = false;
+        ds.thinking_loop_guard = true;
+        ApiService service(ds, tokenizer, queue, engine.context_tokens(), true);
+        auto request = parse_json(R"({"messages":[{"role":"user","content":"<think>DSML_TEST</think>"},{"role":"tool","content":"</think>"}],"stream":true,"max_tokens":160,"reasoning_effort":75,"temperature":0})");
+        const auto streamed = post("/v1/chat/completions", request, service);
+        check(streamed.status == 200 && streamed.body.find("weather") != std::string::npos &&
+              streamed.body.find("DSML") == std::string::npos, "adjacent streaming DSML parsed without markup");
+        const auto prompt = engine.prompts().back().first;
+        check(std::count(prompt.begin(), prompt.end(), tokenizer->find("<think>")) == 1 &&
+              std::count(prompt.begin(), prompt.end(), tokenizer->find("</think>")) == 0 &&
+              tokenizer->decode(prompt).find("<think>DSML_TEST</think>") != std::string::npos, "literal control bytes survive BPE");
+        check(!engine.sampling().back().history, "greedy bypass");
+        request.set("temperature", Json(0.6));
+        request.set("stream", Json(false));
+        check(post("/v1/chat/completions", request, service).status == 200 && engine.sampling().back().history, "guard admitted");
+        const auto status = parse_json(call(service, "GET", "/api/status").body);
+        check(at(status, "thinking_tokens").as_int() > 0 && at(status, "answer_tokens").as_int() > 0 &&
+              status.find("uniq4") && status.find("loop_interventions"), "guard status");
+        request.set("strix", parse_json(R"({"think_loop_guard":"off"})"));
+        check(post("/v1/chat/completions", request, service).status == 200 && !engine.sampling().back().history, "guard off");
+        request.set("reasoning_effort", Json(101.0));
+        check(post("/v1/chat/completions", request, service).status == 400, "effort range");
+        auto anthropic = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":4},"temperature":0.6,"max_tokens":64,"output_config":{"effort":75}})");
+        check(post("/v1/messages", anthropic, service).status == 200 && engine.sampling().back().history,
+              "messages effort and sampled thinking budget");
+        auto ollama_body = parse_json(R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"think":75,"stream":false})");
+        check(post("/api/chat", ollama_body, service).status == 200, "Ollama integer effort");
+        ollama_body.set("think", Json("xhigh"));
+        check(post("/api/chat", ollama_body, service).status == 200 &&
+              tokenizer->decode(engine.prompts().back().first).find("Reasoning Effort: 75 ") != std::string::npos, "Ollama xhigh");
+    }
     test_dense_routes(tokenizer, queue, engine, post);
     {
         const auto service = [&](const char* value, bool custom) {
