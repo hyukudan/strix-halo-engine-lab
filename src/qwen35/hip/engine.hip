@@ -178,8 +178,10 @@ void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipS
 // adapter sites that read the layer's input norm as ONE stacked launch (strix/core/loop_lora_group.hpp). Same weights,
 // same per-output sums, same bits; two launches fewer per adapter layer visit.
 bool loop_lora_group(unsigned rows) {
-    static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
+    // Record the default-on one-row policy in the lever inventory. Wider
+    // windows require a user-supplied 1 even when that policy defaults on.
     static const bool multi = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", false);
+    static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
     return rows == 1U ? on : multi;  // multi-row is explicit until device identity is established
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.

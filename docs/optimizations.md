@@ -1792,8 +1792,9 @@ three A matrices as one stacked projection of that input and each B on its slice
 issues one A launch instead of three. The plan, the stacked matrix and the admission rule are shared host code
 (`include/strix/core/loop_lora_group.hpp`); the engine uploads the stacked rows once and binds its dense family.
 
-- **Preconditions:** A changed loop depth with a depth adapter; a one-row window; a layer with at least two adapter sites
-  on its input norm whose A matrices share the input width. Windows of more rows (prompt, verify) run site by site.
+- **Preconditions:** A changed loop depth and at least two adapter sites with the same input norm and width.
+  One-row windows group by default. Wider windows require explicit `STRIX_LOOP_LORA_GROUP=1` and space
+  for the stacked projection and a contiguous member slice. Each B reads its own packed rows.
 - **Fallback notice:** None. The site-by-site form computes the same values.
 - **Exactness evidence:** The dense family computes each output row from that row's weights and the shared input, so a
   stacked row holds the value of the single projection. `strix-loop-lora-group-tests` compares both forms bit for bit

@@ -7,6 +7,7 @@
 // form relies on; the test then checks that the stacked layout hands every B projection the operands it had.
 #include "strix/core/loop_lora_group.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -153,6 +154,31 @@ void test_admission() {
     static_assert(lora_input_group_runs(LoraInputGroup{}, 1U, 1U, true) == false);
 }
 
+void test_window_slices() {
+    Rng rng{0x85abcdULL};
+    for (bool gdn : {false, true}) {
+        const auto layer = layer_pack(rng, gdn, 128U, {32U, 16U, 48U}, 2U);
+        const auto group = plan_lora_input_group(layer, gdn);
+        const auto stacked = stack_lora_input_a(layer, group);
+        constexpr unsigned n = 17U;
+        std::vector<float> x(n * group.inputs), t(n * group.rows);
+        for (auto& v : x) v = rng.next();
+        for (unsigned r = 0; r < n; ++r)
+            dense_store(stacked, std::span(x).subspan(r * group.inputs, group.inputs),
+                        std::span(t).subspan(r * group.rows, group.rows));
+        for (const auto& member : group.members) {
+            const auto* site = layer.find(member.site);
+            std::vector<float> contiguous(n * member.rank), reference(n * member.rank);
+            for (unsigned r = 0; r < n; ++r) {
+                dense_store(site->a, std::span(x).subspan(r * group.inputs, group.inputs),
+                            std::span(reference).subspan(r * member.rank, member.rank));
+                std::copy_n(t.data() + r * group.rows + member.first, member.rank, contiguous.data() + r * member.rank);
+            }
+            check(same_bits(reference, contiguous), "multi-row B input bits across sweep boundary");
+        }
+    }
+}
+
 void test_stack() {
     Rng rng{0xabcdef0123456789ULL};
     const auto layer = layer_pack(rng, false, 128U, {32U, 16U, 48U}, 2U);
@@ -229,6 +255,7 @@ void test_identity() {
 int main() {
     test_plan();
     test_admission();
+    test_window_slices();
     test_stack();
     test_identity();
     if (failures) return 1;
