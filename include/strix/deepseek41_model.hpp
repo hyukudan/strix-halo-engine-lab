@@ -16,6 +16,8 @@
 // DeepSeek V4.1 Flash (GGUF architecture "deepseek41") and its speculative draft ("deepseek41-dspark"):
 // configuration, Engram hash contract, per-layer attention attributes, the exact tensor inventory derived
 // from the configuration, the manifest and file admission by SHA-256. Host only; nothing here executes.
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+
 namespace strix::deepseek41 {
 
 // Retain the numeric metadata arrays this model needs (the compressed-token map has one entry per token).
@@ -121,6 +123,8 @@ struct ExpectedTensor {
 // Full structural validation (metadata cross-checks, Engram contract, inventory: no missing, extra or
 // mismatched tensor). Throws std::invalid_argument naming the first violation.
 [[nodiscard]] TargetModel validate_target(const gguf::FileInfo& info);
+// Only for consumers that skip every routed bank in both the residency plan and the upload loop.
+[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay);
 [[nodiscard]] DraftModel validate_draft(const gguf::FileInfo& info, const Config& target);
 
 // The image tower file (`general.architecture = deepseek4-vision`): a pre-norm ViT (RMSNorm, fused qkv with bias,

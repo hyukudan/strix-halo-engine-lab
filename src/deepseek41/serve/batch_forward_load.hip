@@ -309,12 +309,12 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const auto model = validate_target(read_file(gguf));
-    const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
-    const auto tb = trellis_bytes_for(model, plan, options);
     const hy::Overlay hybrid_ov = hy::process_request().on()
                                       ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
                                       : hy::Overlay{};
+    const auto model = validate_batch_target(read_file(gguf), hybrid_ov);
+    const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    const auto tb = trellis_bytes_for(model, plan, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, hybrid_ov, &routed_plan);
     return {resident_weight_bytes(model, plan, options, &routed_plan), slot_state_bytes(model, options),
@@ -332,8 +332,6 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         throw std::invalid_argument("deepseek41 batch forward: world 2 needs a communicator and rank 0 or 1");
     if (options.slots == 0U || options.slots > BatchForward::max_slots) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
-    m.model = validate_target(read_file(gguf));
-    m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
     // An unusable STRIX_DS41_RANK_BUDGET_MIB is refused at load, whatever the step limit (STRIX_DS41_BATCH_ROWS was
     // refused when the limit was resolved).
     (void)batch_rows::parse_budget_mib(::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"));
@@ -345,8 +343,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (strix::weight::hybrid_rot_lut::process_request().on()) {
         namespace hy = strix::weight::hybrid_rot_lut;
         hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request(), hybrid_regime, std::cerr);
-        routed_plan = plan_routed_for(m.model, hybrid_overlay);
     }
+    m.model = validate_batch_target(read_file(gguf), hybrid_overlay);
+    m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    routed_plan = plan_routed_for(m.model, hybrid_overlay);
     // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
     // greedy rows only, a route builder that takes the step's rows, and the rank's residency inside its budget.
     if (m.row_capacity > qualified_max_rows) {
@@ -1062,10 +1062,10 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const auto model = validate_target(read_file(gguf));
     const hy::Overlay hybrid_ov = hy::process_request().on()
                                       ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
                                       : hy::Overlay{};
+    const auto model = validate_batch_target(read_file(gguf), hybrid_ov);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {
         hybrid_layers->assign(options.layers, false);

@@ -1,6 +1,8 @@
 #include "strix/deepseek41_model.hpp"
 
 #include "strix/model_content_hash.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -688,7 +690,7 @@ std::vector<ExpectedTensor> expected_draft_tensors(const Config& c) {
     return out;
 }
 
-TargetModel validate_target(const gguf::FileInfo& info) {
+static TargetModel target_contract(const gguf::FileInfo& info) {
     require(meta_text(info, "general.architecture") == "deepseek41", "general.architecture must be deepseek41");
     TargetModel model;
     model.config = parse_config_json(meta_text(info, "deepseek41.config"));
@@ -697,7 +699,33 @@ TargetModel validate_target(const gguf::FileInfo& info) {
     cross_check(info, model.config);
     model.layers = layer_attributes(model.config);
     model.engram = engram_contract(info, model.config);
+    return model;
+}
+
+TargetModel validate_target(const gguf::FileInfo& info) {
+    auto model = target_contract(info);
     model.manifest = manifest_of(info, expected_target_tensors(model.config), "deepseek41");
+    return model;
+}
+
+TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay) {
+    if (!info.find_metadata("deepseek41.slim.pack")) return validate_target(info);
+    auto model = target_contract(info);
+    const auto& c = model.config;
+    auto expected = expected_target_tensors(c);
+    for (auto& t : expected)
+        if (t.role == TensorRole::moe_expert) t.dimensions = {256, 1, 1};  // One legal block, never a fallback bank.
+    model.manifest = manifest_of(info, expected, "deepseek41");
+    require(overlay.on() && overlay.request().checkpoint.has_value(), "slim target requires a routed overlay");
+    namespace hy = weight::hybrid_rot_lut;
+    require(meta_text(info, "deepseek41.slim.pack") == hy::content_hex(overlay.content_identity()), "slim pack identity mismatch");
+    require(meta_text(info, "deepseek41.slim.checkpoint") == hy::content_hex(*overlay.request().checkpoint),
+            "slim checkpoint mismatch");
+    const auto plan = ds41::hybrid_rot_lut::plan_routed(overlay.sites(), c.num_hidden_layers, c.n_routed_experts,
+                                                       c.hidden_size, c.moe_intermediate_size);
+    for (const auto& t : expected)
+        if (t.role == TensorRole::moe_expert)
+            require(ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(plan, t.name), "unbound slim bank " + t.name);
     return model;
 }
 

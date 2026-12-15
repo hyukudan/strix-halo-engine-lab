@@ -1,4 +1,8 @@
 #include "strix/deepseek41_model.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/weight/rot_lut_pack_build.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
+#include "strix/deepseek41_plan.hpp"
 #include "strix/ds41_prepared_load.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/levers.hpp"
@@ -238,6 +242,46 @@ Fixture small_draft() {
     return f;
 }
 
+void test_slim_target(const std::filesystem::path& path) {
+    namespace wei = strix::weight;
+    namespace hy = wei::hybrid_rot_lut;
+    namespace build = wei::rot_lut::build;
+    using namespace strix::deepseek41;
+    auto fixture = small_target();
+    std::vector<std::string> names;
+    for (unsigned l = 0; l < 4; ++l)
+        for (unsigned e = 0; e < 4; ++e)
+            for (unsigned w = 1; w <= 3; ++w)
+                names.push_back("layers." + std::to_string(l) + ".ffn.experts." + std::to_string(e) + ".w" +
+                                std::to_string(w) + ".weight");
+    const std::vector<std::string_view> views(names.begin(), names.end());
+    wei::Digest256 checkpoint{};
+    checkpoint.bytes.fill(17);
+    wei::LowbitPackWriter writer(checkpoint, path.string(), views, wei::PackVersion::checked);
+    std::vector<float> weights(256 * 256, 0.125F);
+    const auto matrix = build::code_plain_pair_matrix<build::PairFormat275>(weights, 256, 256);
+    for (const auto& name : names)
+        build::add_matrix(writer, name, "routed-expert", checkpoint, {}, build::CodedMatrix(matrix));
+    if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
+    hy::Request request;
+    request.pack = path.string();
+    request.checkpoint = checkpoint;
+    request.tier = hy::Tier::turbo;
+    request.routed275 = true;
+    const auto overlay = hy::Overlay::probe(strix::ds41::hybrid_rot_lut::kRoutedFamily, request);
+    fixture.set("deepseek41.slim.pack", overlay.content_hex());
+    fixture.set("deepseek41.slim.checkpoint", std::string(64, '1'));
+    for (auto& t : fixture.tensors)
+        if (t.name.ends_with("_exps.weight")) t.dimensions = {256, 1, 1};
+    const auto info = fixture.info();
+    expect_invalid([&] { (void)validate_target(info); }, "standalone slim target");
+    expect_invalid([&] { (void)validate_batch_target(info, {}); }, "absent overlay");
+    const auto model = validate_batch_target(info, overlay);
+    (void)build_decode_plan(model, 0, model.config.num_hidden_layers, true, true);
+    fixture.set("deepseek41.slim.pack", std::string("wrong"));
+    expect_invalid([&] { (void)validate_batch_target(fixture.info(), overlay); }, "wrong pack identity");
+}
+
 void test_prepared_pack() {
     namespace fs = std::filesystem;
     namespace prepared = strix::ds41::prepared;
@@ -248,6 +292,7 @@ void test_prepared_pack() {
         fs::path path;
         ~Cleanup() { std::error_code error; fs::remove_all(path, error); }
     } cleanup{root};
+    test_slim_target(root / "test.rotlut-pack");
     const auto file = root / "target.gguf";
     const auto fixture = small_target();
     const auto target = strix::deepseek41::validate_target(fixture.info());
@@ -353,8 +398,25 @@ strix::ModelContentIdentity identity_from_hex(std::string_view hex) {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     using namespace strix::deepseek41;
+    if (argc == 4 && std::string_view(argv[1]) == "--slim-header") {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const auto info = read_file(argv[2]);
+        // The entire physical manifest is checked before the mandatory overlay guard.
+        expect_invalid([&] { (void)validate_batch_target(info, {}); }, "slim manifest", "requires a routed overlay");
+        strix::weight::LowbitPack pack;
+        if (const auto status = strix::weight::LowbitPack::inspect(argv[3], pack); !status)
+            throw std::runtime_error(status.detail);
+        const auto matches = [&](const char* key, const auto& digest) {
+            const auto* entry = info.find_metadata(key);
+            expect(entry && entry->string_value == hy::content_hex(digest), key);
+        };
+        matches("deepseek41.slim.pack", pack.identity());
+        matches("deepseek41.slim.checkpoint", pack.checkpoint());
+        std::cout << "header only: " << info.tensors.size() << " tensors, " << pack.entries().size() << " pack entries\n";
+        return failures ? 1 : 0;
+    }
     test_prepared_pack();
 
     // GGUF reader: numeric arrays are retained only on request (the default reader keeps summaries).
