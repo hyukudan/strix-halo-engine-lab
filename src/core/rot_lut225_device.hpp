@@ -22,6 +22,10 @@ struct Pair225 {
         return {reinterpret_cast<const uint4*>(t)[lane],
                 reinterpret_cast<const std::uint16_t*>(t + kScaleOffset)[lane]};
     }
+    __device__ static __forceinline__ Words load_global(const std::uint8_t* t, unsigned lane) {
+        return {walk::load_ro(reinterpret_cast<const uint4*>(t) + lane),
+                walk::load_ro(reinterpret_cast<const std::uint16_t*>(t + kScaleOffset) + lane)};
+    }
 
     template <class Ops, unsigned Rows>
     __device__ static __forceinline__ void strip(const Ops& ops, float (&sum)[Rows], unsigned first, unsigned second,

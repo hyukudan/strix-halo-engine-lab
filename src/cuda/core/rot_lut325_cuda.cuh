@@ -5,6 +5,8 @@
 
 #include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
+#include "cuda/arch/capability.hpp"
+#include "cuda/core/common.cuh"
 
 #include <type_traits>
 
@@ -82,11 +84,20 @@ struct Warp32Of {
         for (unsigned m = 0; m < M; ++m) {
             const auto* src = reinterpret_cast<const uint4*>(tiles[m] + offset);
             auto* dst = panel_words + m * words;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            for (unsigned i = threadIdx.x; i < words; i += blockDim.x)
+                ::strix::cuda_core::cp_async_16(dst + i, src + i, true);
+#else
             for (unsigned i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+#endif
             tiles[m] = reinterpret_cast<const std::uint8_t*>(dst);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        ::strix::cuda_core::cp_async_wait_all();
+#endif
         __syncthreads();
     }
+    __device__ static __forceinline__ void pdl_wait() { (void)::strix::cuda_core::pdl_wait(); }
     using Format = typename Tables::Format;
     float x, y;
     template <class T>
@@ -156,6 +167,13 @@ struct Runtime {
     using Stream = cudaStream_t;
     static constexpr Error invalid = cudaErrorInvalidValue, success = cudaSuccess;
     static Error last_error() { return cudaGetLastError(); }
+    static unsigned multiprocessor_count() { return ::strix::cuda::arch::multiprocessor_count(); }
+    template <class... KArgs, class... Args>
+    static Error launch_pdl(void (*kernel)(KArgs...), Grid grid, unsigned block, std::size_t smem, Stream stream,
+                            Args... args) {
+        return ::strix::cuda_core::launch_pdl_smem_if(::strix::cuda::arch::has_pdl(), kernel, grid, dim3(block), smem,
+                                                      stream, args...);
+    }
 };
 
 }  // namespace strix::cuda::core::rot_lut325
