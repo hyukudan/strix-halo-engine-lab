@@ -33,4 +33,18 @@ __global__ void combine_pairs(const float* pairs, const float* coefficients, con
     output[at] = shared ? sum + shared[at] : sum;
 }
 
+// Scatter expert-major pair outputs back to their original assignment slot indices (slots[p] = r * top_k + k),
+// for active pairs p < begins[*group_count] (when group_count/begins are set, else all max_pairs).
+template <class Ops>
+__global__ void scatter_pairs(const float* pairs, const unsigned* slots, const unsigned* group_count,
+                              const unsigned* begins, float* output, unsigned max_pairs, unsigned width) {
+    const unsigned p = blockIdx.y;
+    const unsigned active = (group_count && begins) ? begins[*group_count] : max_pairs;
+    if (p >= active || p >= max_pairs) return;
+    const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= width) return;
+    const unsigned slot = slots[p];
+    output[std::size_t{slot} * width + n] = pairs[std::size_t{p} * width + n];
+}
+
 }  // namespace strix::moe_core::rot_lut325

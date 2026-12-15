@@ -36,6 +36,7 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -250,6 +251,9 @@ struct BatchForward::Impl {
     // lane and for a cohort alike. The routed expert banks are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     std::vector<std::pair<ds41::VocabSlice, ::strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
+    // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept {
         return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size();

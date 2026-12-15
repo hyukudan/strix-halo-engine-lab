@@ -195,6 +195,43 @@ struct CombineLaunch {
     }
 };
 
+// Scatter expert-major pair outputs [max_pairs, width] back to original assignment slot indices (slots[p] = r * top_k + k),
+// for active pairs p < begins[*group_count] (when group_count and begins are set, else all max_pairs).
+struct ScatterPairsLaunch {
+    unsigned max_pairs{}, width{};
+    std::span<const float> projected;
+    const std::uint32_t* slots{};
+    const std::uint32_t* group_count{};
+    const std::uint32_t* begins{};
+    std::span<float> out;
+
+    [[nodiscard]] bool valid() const noexcept {
+        if (!max_pairs || max_pairs > 65535U || !width || !slots) return false;
+        const auto n = std::uint64_t{max_pairs} * width;
+        return n <= SIZE_MAX && projected.size() == n && out.size() >= n &&
+               ((group_count == nullptr) == (begins == nullptr));
+    }
+};
+
+// Expert-major compact route plan for pair walks over experts [first, end) (bank index = expert - first).
+struct CompactPairsLaunch {
+    const std::uint32_t* ids{};
+    unsigned assignments{}, top_k{};
+    unsigned first{}, end{};
+    unsigned tile_rows{};  // 0 for one group per active expert, kWmmaChunk (32) for WMMA tiles
+    std::uint32_t* count{};
+    std::uint32_t* experts{};
+    std::uint32_t* begins{};
+    std::uint32_t* rows{};
+    std::uint32_t* slots{};
+    std::uint32_t* inverse{};
+
+    [[nodiscard]] bool valid() const noexcept {
+        return ids && assignments && top_k && end > first && (end - first) <= 512U &&
+               count && experts && begins && rows;
+    }
+};
+
 // Default tile burst per wave for the integer walk, and a backend-neutral selector that trims the burst when a
 // smaller value materially reduces CTA wave-tail quantization on the active device's CU/SM count (never hardcoded).
 inline constexpr unsigned kWalkWaves = 4U;

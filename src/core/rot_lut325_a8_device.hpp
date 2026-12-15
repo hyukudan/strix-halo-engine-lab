@@ -365,4 +365,13 @@ typename Runtime::Error launch_combine_pairs(const CombineLaunch& a, typename Ru
     return Runtime::last_error();
 }
 
+template <class Ops, class Runtime>
+typename Runtime::Error launch_scatter_pairs(const ScatterPairsLaunch& a, typename Runtime::Stream stream) {
+    if (!a.valid()) return Runtime::invalid;
+    moe_core::rot_lut325::scatter_pairs<Ops><<<typename Runtime::Grid(1 + (a.width - 1) / kThreads, a.max_pairs), kThreads, 0,
+                                               stream>>>(a.projected.data(), a.slots, a.group_count, a.begins,
+                                                         a.out.data(), a.max_pairs, a.width);
+    return Runtime::last_error();
+}
+
 }  // namespace strix::core::rot_lut325::device

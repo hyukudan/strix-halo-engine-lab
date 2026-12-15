@@ -1207,6 +1207,42 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
         for (std::size_t i = 0; i < y_sum.size(); ++i) y_sum[i] = y_r0[i] + y_r1[i];
         check(std::memcmp(y_full.data(), y_sum.data(), y_full.size() * sizeof(float)) == 0,
               "ds41 intra-layer mix (w1/w3@275 + w2@325): Expert-TP2 rank0 + rank1 partials match full-width bit for bit");
+
+        // Plan-time skip, planned device bytes and identity suffix for DS41 HIP routed wiring (P0.1).
+        check(ds::parse_gguf_routed_bank_layer("blk.0.ffn_gate_exps.weight") == 0U &&
+                  ds::parse_gguf_routed_bank_layer("blk.39.ffn_up_exps.weight") == 39U &&
+                  ds::parse_gguf_routed_bank_layer("blk.14.ffn_down_exps.weight") == 14U &&
+                  !ds::parse_gguf_routed_bank_layer("blk.14.ffn_down_shexp.weight").has_value() &&
+                  !ds::parse_gguf_routed_bank_layer("blk.14.ffn_gate_exps.weight#0").has_value() &&
+                  !ds::parse_gguf_routed_bank_layer("output.weight").has_value(),
+              "ds41 plan-time skip: parse_gguf_routed_bank_layer matches rank-3 GGUF routed banks only");
+        check(ds::routed_plan_skips_gguf_bank(mplan, "blk.0.ffn_gate_exps.weight") &&
+                  ds::routed_plan_skips_gguf_bank(mplan, "blk.0.ffn_down_exps.weight") &&
+                  ds::routed_plan_skips_gguf_bank(mplan, "blk.1.ffn_up_exps.weight") &&
+                  !ds::routed_plan_skips_gguf_bank(mplan, "blk.2.ffn_gate_exps.weight") &&
+                  !ds::routed_plan_skips_gguf_bank(mplan, "blk.3.ffn_down_exps.weight") &&
+                  !ds::routed_plan_skips_gguf_bank(mplan, "blk.0.ffn_gate_shexp.weight"),
+              "ds41 plan-time skip: replaced layers skip incumbent GGUF _exps.weight; unreplaced and shared stay loaded");
+        const std::uint64_t ws_ep = ds::routed_workspace_bytes(16U, 6U, hidden, width, experts);
+        const std::uint64_t l0_ep = ds::routed_layer_bytes(mplan.layer_widths(0U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
+        const std::uint64_t l1_ep = ds::routed_layer_bytes(mplan.layer_widths(1U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
+        check(ws_ep > 0U &&
+                  ds::routed_planned_device_bytes(mplan, 0U, kMixLayers, hidden, width, experts, 0U, experts, 1U, 0U, false, 16U, 6U) ==
+                      l0_ep + l1_ep + ws_ep &&
+                  ds::routed_planned_device_bytes(mplan, 2U, kMixLayers, hidden, width, experts, 0U, experts, 1U, 0U, false, 16U, 6U) == 0U,
+              "ds41 plan-time skip: routed_planned_device_bytes accounts exact mixed banks + workspace for active layer window");
+        const std::uint64_t ws_tp = ds::routed_workspace_bytes(16U, 6U, 5120U, 1152U, 384U);
+        const std::uint64_t l0_tp = ds::routed_layer_bytes(mplan.layer_widths(0U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
+        const std::uint64_t l1_tp = ds::routed_layer_bytes(mplan.layer_widths(1U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
+        check(ws_tp > 0U &&
+                  ds::routed_planned_device_bytes(mplan, 0U, kMixLayers, 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true, 16U, 6U) ==
+                      l0_tp + l1_tp + ws_tp,
+              "ds41 plan-time skip: full DS41 TP2 dimensions exact mixed banks + workspace");
+        const std::string id_tp = ds::routed_identity_suffix(mplan, 0U, kMixLayers, mo.overlay.content_hex(), true);
+        const std::string id_ep = ds::routed_identity_suffix(mplan, 0U, kMixLayers, mo.overlay.content_hex(), false);
+        const std::string id_none = ds::routed_identity_suffix(mplan, 2U, kMixLayers, mo.overlay.content_hex(), true);
+        check(!id_tp.empty() && !id_ep.empty() && id_tp != id_ep && id_none.empty(),
+              "ds41 routed identity suffix: distinct between TP and EP, empty when no active layer is replaced");
     }
 }
 

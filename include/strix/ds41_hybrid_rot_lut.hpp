@@ -248,6 +248,103 @@ struct RoutedLayerBytes {
     return {wb, wb, db};
 }
 
+// Layer index of a rank-3 GGUF routed expert bank tensor ("blk.L.ffn_{gate,up,down}_exps.weight"), or nullopt.
+[[nodiscard]] constexpr std::optional<unsigned> parse_gguf_routed_bank_layer(std::string_view tensor) noexcept {
+    if (!tensor.starts_with("blk.")) return std::nullopt;
+    std::string_view rest = tensor.substr(4U);
+    const auto dot1 = rest.find('.');
+    if (dot1 == std::string_view::npos) return std::nullopt;
+    unsigned layer = 0U;
+    if (!detail::number(rest.substr(0U, dot1), layer)) return std::nullopt;
+    rest.remove_prefix(dot1 + 1U);
+    const auto dot2 = rest.find('.');
+    if (dot2 == std::string_view::npos) return std::nullopt;
+    unsigned matrix = 0U;
+    if (!detail::matrix_of(rest.substr(0U, dot2), kRoutedBankNames, matrix)) return std::nullopt;
+    if (rest.substr(dot2 + 1U) != "weight") return std::nullopt;
+    return layer;
+}
+
+[[nodiscard]] inline bool routed_plan_skips_gguf_bank(const hy::RoutedPlan& plan, std::string_view tensor) noexcept {
+    if (plan.replaced == 0U) return false;
+    const auto layer = parse_gguf_routed_bank_layer(tensor);
+    return layer.has_value() && plan.replaces(*layer);
+}
+
+[[nodiscard]] constexpr std::size_t routed_max_plan_groups(unsigned max_rows, unsigned top_k, unsigned bank_experts) noexcept {
+    const std::size_t max_pairs = std::size_t{max_rows} * top_k;
+    if (max_pairs == 0U || bank_experts == 0U) return 0U;
+    const std::size_t tiled = std::size_t{bank_experts} + max_pairs / 32U;
+    return (max_pairs < tiled ? max_pairs : tiled) + 1U;
+}
+
+[[nodiscard]] constexpr std::uint64_t routed_workspace_bytes(unsigned max_rows, unsigned top_k, unsigned hidden,
+                                                             unsigned inter, unsigned bank_experts) noexcept {
+    if (max_rows == 0U || top_k == 0U || hidden == 0U || inter == 0U || bank_experts == 0U ||
+        hidden % core::rot_lut_pair::kGroup != 0U || inter % core::rot_lut_pair::kGroup != 0U)
+        return 0U;
+    const std::uint64_t pairs = std::uint64_t{max_rows} * top_k;
+    const std::uint64_t groups_cap = routed_max_plan_groups(max_rows, top_k, bank_experts);
+    std::uint64_t bytes = 0U;
+    bytes += std::uint64_t{max_rows} * hidden * sizeof(std::int8_t);                               // x_codes
+    bytes += std::uint64_t{max_rows} * (hidden / core::rot_lut_pair::kGroup) * sizeof(float);      // x_steps
+    bytes += pairs * inter * sizeof(float);                                                        // act
+    bytes += pairs * inter * sizeof(std::int8_t);                                                  // a_codes
+    bytes += pairs * (inter / core::rot_lut_pair::kGroup) * sizeof(float);                         // a_steps
+    bytes += pairs * hidden * sizeof(float);                                                       // pair_out
+    bytes += (1U + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
+    return bytes;
+}
+
+[[nodiscard]] inline std::uint64_t routed_planned_device_bytes(const hy::RoutedPlan& plan, unsigned first_layer, unsigned layers,
+                                                               unsigned hidden, unsigned expert_width, unsigned experts,
+                                                               unsigned expert_first, unsigned expert_end, unsigned world,
+                                                               unsigned rank, bool expert_tp, unsigned max_rows,
+                                                               unsigned top_k) noexcept {
+    if (plan.replaced == 0U || first_layer >= layers) return 0U;
+    std::uint64_t banks = 0U;
+    unsigned active = 0U;
+    for (unsigned l = first_layer; l < layers; ++l) {
+        if (!plan.replaces(l)) continue;
+        const auto rb = routed_layer_bytes(plan.layer_widths(l), hidden, expert_width, experts, expert_first, expert_end,
+                                           world, rank, expert_tp);
+        if (!rb.valid()) return 0U;
+        banks += rb.total();
+        ++active;
+    }
+    if (active == 0U) return 0U;
+    const unsigned inter = expert_tp ? (expert_width / world) : expert_width;
+    const unsigned bank_experts = expert_tp ? experts : (expert_end > expert_first ? expert_end - expert_first : 0U);
+    return banks + routed_workspace_bytes(max_rows, top_k, hidden, inter, bank_experts);
+}
+
+// Deterministic identity suffix for pair agreement and prefix-cache separation; empty when no active layer is replaced.
+[[nodiscard]] inline std::string routed_identity_suffix(const hy::RoutedPlan& plan, unsigned first_layer, unsigned layers,
+                                                        std::string_view pack_content_hex, bool expert_tp) {
+    if (plan.replaced == 0U || first_layer >= layers) return {};
+    std::uint64_t mask = 0U;
+    std::uint32_t h = 0x52343131U;
+    unsigned active = 0U;
+    for (unsigned l = first_layer; l < layers; ++l) {
+        if (!plan.replaces(l)) continue;
+        ++active;
+        if (l < 64U) mask |= (std::uint64_t{1U} << l);
+        const auto lw = plan.layer_widths(l);
+        h = (h ^ l) * 16777619U;
+        h = (h ^ lw.gate_up) * 16777619U;
+        h = (h ^ lw.down) * 16777619U;
+    }
+    if (active == 0U) return {};
+    h = (h ^ (expert_tp ? 1U : 0U)) * 16777619U;
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = ";routed=" + std::string(pack_content_hex) + ":n" + std::to_string(active) + ":m";
+    for (int shift = 60; shift >= 0; shift -= 4) out.push_back(hex[(mask >> static_cast<unsigned>(shift)) & 15U]);
+    out += ":w";
+    for (int shift = 28; shift >= 0; shift -= 4) out.push_back(hex[(h >> static_cast<unsigned>(shift)) & 15U]);
+    out += expert_tp ? ":tp" : ":ep";
+    return out;
+}
+
 // Which layers the pack replaces (the shared rule, this family's names). Every layer [0, layers) of the target is a
 // MoE layer; a layer is replaced when every expert x 3 routed matrices of the model is a bound pair site of the
 // checkpoint shape, with gate/up sharing one pair width and down using either admitted pair width. A rank reads its own

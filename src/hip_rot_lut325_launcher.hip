@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 
 #include "core/hip_rot_lut325_kernels.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
 #include "strix/moe/declared_exp.hpp"
 
@@ -40,6 +41,20 @@ hipError_t swiglu_clamped_a8(const core::rot_lut325::WalkA8Launch& args, float l
 }
 hipError_t combine_pairs(const core::rot_lut325::CombineLaunch& args, hipStream_t stream) {
     return device::launch_combine_pairs<Wave32, Runtime>(args, stream);
+}
+hipError_t scatter_pairs(const core::rot_lut325::ScatterPairsLaunch& args, hipStream_t stream) {
+    return device::launch_scatter_pairs<Wave32, Runtime>(args, stream);
+}
+hipError_t compact_pairs(const core::rot_lut325::CompactPairsLaunch& args, hipStream_t stream) {
+    if (!args.valid()) return hipErrorInvalidValue;
+    namespace compact = moe_core::expert_batch_decode;
+    const compact::CompactRoutes routes{args.ids, nullptr, args.assignments, args.top_k, args.first, args.end};
+    const compact::CompactOutput out{args.count, args.experts, args.begins, args.rows, args.slots,
+                                     args.inverse, nullptr, nullptr, args.first, args.tile_rows, false};
+    const unsigned range = args.end - args.first;
+    if (range <= 256U) return compact::enqueue_compact<256U, 256U>(routes, out, stream);
+    if (range <= 384U) return compact::enqueue_compact<384U, 384U>(routes, out, stream);
+    return compact::enqueue_compact<512U, 512U>(routes, out, stream);
 }
 
 }  // namespace strix::hip_rot_lut325

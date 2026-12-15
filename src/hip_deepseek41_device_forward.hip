@@ -25,6 +25,7 @@
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
@@ -294,6 +295,7 @@ struct DeviceForward::Impl {
     // head_rows). The routed expert banks are never in the overlay.
     strix::hip_rot_lut::HybridDevice hybrid;
     std::vector<std::pair<ds41::VocabSlice, strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept { return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size(); }
     [[nodiscard]] const ds41::VocabSlice& head_row_slice(std::size_t k) const noexcept {
@@ -577,6 +579,23 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         }
         m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, options.world, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
     }
+    // Open any requested hybrid rot-lut overlay BEFORE loading weights so replaced routed expert layers skip their
+    // incumbent _exps.weight allocations at plan time (0 B double residency).
+    strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
+    strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
+    const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const auto& cfg = m.model.config;
+        hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request(), hybrid_regime, std::cerr);
+        if (hybrid_overlay.on()) {
+            routed_plan = ds41::hybrid_rot_lut::plan_routed(hybrid_overlay.sites(), cfg.num_hidden_layers,
+                                                            cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size);
+            if (routed_plan.replaced != 0U && options.stream_experts)
+                throw std::invalid_argument(std::string("deepseek41 device forward: ") + hy::kRoutedEnv +
+                                            " cannot be combined with stream_experts");
+        }
+    }
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)
         for (const auto& w : s.weights)
@@ -593,6 +612,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         fp8_classes = ds41::parse_fp8_site_classes(options.native_fp8_sites);
     }
     for (const auto& n : names) {
+        if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         const auto* t = m.tensors.at(n);
         if (checkpoint) {  // native FP8 site weight: the checkpoint's codes and block exponents instead of the Q8_0 tensor
             const auto cls = ds41::fp8_site_class(n);
@@ -965,29 +985,46 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.high = Dev<float>(W * H);
     m.h = Dev<float>(W * H);
     m.logits = Dev<float>(W * c.vocab_size);  // [row][vocab]
-    if (options.head && strix::weight::hybrid_rot_lut::process_request().on()) {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        // Every refusal is a strix-decline/v1 record of the shared contract; the incumbent head then serves the step.
-        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
-                                                          static_cast<unsigned>(W), std::cerr);
-        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
-            if (m.distributed() && r != options.rank) continue;
-            const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
-            const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
-            if (!window) {  // nothing is half bound
-                m.hybrid_head.clear();
-                m.hybrid = {};
-                break;
+    if (hybrid_overlay.on()) {
+        m.routed_rot_lut.load(hybrid_overlay, routed_plan, 0U, options.layers, c.hidden_size, c.moe_intermediate_size,
+                              c.n_routed_experts, m.expert_first, m.expert_end, options.world, options.rank, m.expert_tp,
+                              static_cast<unsigned>(W), c.num_experts_per_tok, hybrid_regime, std::cerr);
+        if (m.routed_rot_lut.active()) {
+            for (auto& s : m.plan.steps) {
+                if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {
+                    for (const auto& w : s.weights)
+                        if (m.weights.contains(w))
+                            throw std::logic_error("deepseek41 device forward: double residency on replaced routed tensor " + w);
+                    s.identity = std::string(
+                        ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(static_cast<unsigned>(s.layer))));
+                }
             }
-            m.hybrid_head.emplace_back(sl, window);
+            std::fprintf(stderr, "deepseek41 device forward: routed rot-lut on (%s, %u/%u layers replaced, %s, %.3f GiB banks + %.2f MiB ws; incumbent banks skipped)\n",
+                         hybrid_overlay.summary().tag.c_str(), m.routed_rot_lut.loaded_layers(), options.layers,
+                         m.expert_tp ? "expert-tp" : "expert-parallel",
+                         static_cast<double>(m.routed_rot_lut.bank_bytes()) / 1073741824.0,
+                         static_cast<double>(m.routed_rot_lut.workspace_bytes()) / 1048576.0);
         }
-        if (!m.hybrid_head.empty()) {
-            for (auto& s : m.plan.steps)
-                if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
-            std::fprintf(stderr, "deepseek41 device forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
-                                 "resident next to the model's head; routed experts unchanged)\n",
-                         m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+        if (options.head) {
+            m.hybrid = strix::hip_rot_lut::HybridDevice::load(hybrid_overlay, static_cast<unsigned>(W), std::cerr);
+            for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+                if (m.distributed() && r != options.rank) continue;
+                const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
+                const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
+                if (!window) {  // nothing is half bound
+                    m.hybrid_head.clear();
+                    m.hybrid = {};
+                    break;
+                }
+                m.hybrid_head.emplace_back(sl, window);
+            }
+            if (!m.hybrid_head.empty()) {
+                for (auto& s : m.plan.steps)
+                    if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
+                std::fprintf(stderr, "deepseek41 device forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
+                                     "resident next to the model's head)\n",
+                             m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+            }
         }
     }
     if (!m.hybrid_head.empty()) m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
@@ -1163,8 +1200,9 @@ std::size_t DeviceForward::cb4_tensors() const noexcept {
 std::string DeviceForward::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }
 std::string DeviceForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
-        impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
-        impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second);
+               impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
+               impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
+           impl_->routed_rot_lut.identity_suffix();
 }
 
 std::string DeviceForward::storage_description() const {
@@ -1565,6 +1603,9 @@ void DeviceForward::collect_op_timing(const std::vector<double>& exchange) {
                     ++used;
                 }
             }
+        }
+        if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {
+            o.weight_bytes += m.routed_rot_lut.layer_expert_bytes(static_cast<unsigned>(s.layer)) * used;
         }
         for (const auto& w : s.weights) {
             if (const auto t = m.trellis_bytes.find(w); t != m.trellis_bytes.end()) {  // trellis site: this rank's prepared bytes
@@ -2918,6 +2959,10 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             // routes of this rank's experts [expert_first, expert_end) from the router's device ids
             const auto bv = route_view();
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
+            if (m.routed_rot_lut.replaces(layer)) {
+                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                break;
+            }
             const ds41::RoutesView gate_routes{m.built.experts.p, m.built.begins.p, m.built.rows.p, m.built.slots.p, R * K, R, m.built.counts.p};
             const ds41::RoutesView down_routes{m.built.experts.p, m.built.begins.p, m.built.slots.p, m.built.slots.p, R * K, R, m.built.counts.p};
             // expert TP: this rank's 1152 intermediate rows of every expert and its 5-block down rows (ds41_expert_tp.hpp)

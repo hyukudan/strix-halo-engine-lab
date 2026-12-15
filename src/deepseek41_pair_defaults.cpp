@@ -529,9 +529,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // unset. The shared resolver with this run's tier, for one rank and for the pair alike; the device forward opens
         // the pack and gates it with the tier exported here (its load writes the decline record of a refused tier).
         namespace hy = strix::weight::hybrid_rot_lut;
-        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kFamily, env, r.profile->profile, baseline);
+        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kRoutedFamily, env, r.profile->profile, baseline);
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
-        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kFamily, hybrid));
+        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kRoutedFamily, hybrid));
     }
     {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
         // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set
