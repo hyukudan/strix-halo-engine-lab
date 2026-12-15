@@ -91,6 +91,12 @@ private:
     RouteCounters* previous_;
 };
 
+// Include the caller's route in a reusable graph binding. Launch counters
+// belong to the route under which the executable was installed.
+[[nodiscard]] inline GraphRoute current_graph_route() noexcept {
+    return route_counter_detail::route;
+}
+
 class GraphRouteScope {
 public:
     explicit GraphRouteScope(GraphRoute route) noexcept : previous_(std::exchange(route_counter_detail::route, route)) {}
