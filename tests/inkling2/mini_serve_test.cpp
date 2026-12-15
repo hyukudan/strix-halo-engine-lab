@@ -2010,6 +2010,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             {{lo - 1U, 1U}, "sm_120", false}, {{hi + 1U, 1U}, "sm_120", false}, {{lo, 8U}, "sm_120", false},
             {{lo, 1U}, "gfx1151", false},     {{lo, 1U}, "", false},
         };
+        // The band is sealed on the CUDA execution without any HIP tier-default preset member: start from a clean
+        // preset environment (earlier HIP FAST / TURBO resolutions in this process export fast-wide / turbo-wide).
+        const PresetEnvRestore restore_band;
+        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) set_env(std::string(member.env).c_str(), nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
