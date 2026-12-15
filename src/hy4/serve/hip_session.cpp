@@ -55,8 +55,9 @@ public:
     // window_band: the longest prompt that takes the prompt windows (hy4 profile prompt_window_band); a longer one
     // runs the verify rows. Unbounded for every route that resolved its cells at its longest prompt.
     Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo,
-         std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound)
-        : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band) {}
+         std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound, double* cached_solo_step_ms = nullptr)
+        : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band),
+          cached_solo_step_ms_(cached_solo_step_ms) {}
 
     std::uint32_t lanes() const override { return 1U; }
     std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
@@ -210,9 +211,16 @@ private:
         if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
         target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
     }
-    // One node: the Arbiter's verify seeds from the plain step at the lane's speculation start.
+    // One node: the Arbiter's verify seeds from the plain step measured once per service (cached across HTTP requests).
     void price_step(std::uint32_t anchor) {
-        rows::seed_spec_options(prices_, spec::probe_verify_step(forward_, anchor).value(), 1U);
+        double step_ms = 0.0;
+        if (cached_solo_step_ms_ != nullptr && *cached_solo_step_ms_ > 0.0) {
+            step_ms = *cached_solo_step_ms_;
+        } else {
+            step_ms = spec::probe_verify_step(forward_, anchor).value();
+            if (cached_solo_step_ms_ != nullptr) *cached_solo_step_ms_ = step_ms;
+        }
+        rows::seed_spec_options(prices_, step_ms, 1U);
     }
 
     hb::Forward& forward_;
@@ -231,6 +239,7 @@ private:
     std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
     std::uint64_t window_band_ = ::strix::hy4::profile::kNoPromptBound;
+    double* cached_solo_step_ms_ = nullptr;
 };
 
 class Engine final : public sv::GenerationEngine {
@@ -239,6 +248,7 @@ class Engine final : public sv::GenerationEngine {
     bool speculation_;
     std::string block_source_;
     std::uint64_t window_band_;
+    double cached_solo_step_ms_ = 0.0;
 
 public:
     Engine(hb::ForwardOptions options, bool speculation, std::string block_source,
@@ -259,7 +269,7 @@ public:
         const auto available = options_.context - static_cast<std::uint32_t>(job.prompt.size());
         const auto length = std::min(available, job.max_tokens);
         const bool speculative = speculation_ && length > 1U && available - length >= rows::kMaxVerifyRows;
-        Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_);
+        Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_, &cached_solo_step_ms_);
         sv::CohortConfig config;
         config.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms
         config.max_draft = 0;

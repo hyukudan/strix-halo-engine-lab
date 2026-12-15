@@ -25,6 +25,7 @@
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
+#include "core/hip_topk_candidates.hpp"
 #include "core/q8_0_transpose.hpp"
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
@@ -376,6 +377,7 @@ struct Forward::Impl {
         float *g = nullptr, *up = nullptr, *act = nullptr, *rlog = nullptr, *rw = nullptr, *z = nullptr, *acc = nullptr, *routed = nullptr,
               *shared = nullptr;
         std::uint32_t *ids = nullptr, *status = nullptr;
+        std::uint64_t* layer_fault = nullptr;  // [layers] folded first non-zero status per MoE layer (avoids 41 syncs/window)
         std::int8_t *mcodes = nullptr, *dcodes = nullptr;
         float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *rawdots = nullptr;
         std::uint16_t* compact_dots = nullptr;
@@ -412,6 +414,7 @@ struct Forward::Impl {
     std::map<std::uint32_t, EngramWindow> engram_windows;
     const bool engram_stagger = strix::envcfg::flag("STRIX_ENGRAM_STAGGER", false, strix::EnvFlagMatch::exact);
     std::vector<std::uint32_t> status_host;
+    std::vector<std::uint64_t> layer_fault_host;
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
     struct Nextn {
@@ -691,7 +694,9 @@ struct Forward::Impl {
         pr.z = alloc<float>(R * L); pr.zb = alloc<std::uint16_t>(R * L);
         pr.mcodes = alloc<std::int8_t>(R * L); pr.mdeltas = alloc<float>(R * L / 32U); pr.msums = alloc<std::int32_t>(R * L / 32U);
         pr.status = alloc<std::uint32_t>(R);
+        pr.layer_fault = alloc<std::uint64_t>(c.layers);
         status_host.resize(R);
+        layer_fault_host.assign(c.layers, 0ULL);
         pr.hout = alloc<float>(R * K * 2U * I);
         pr.dcodes = alloc<std::int8_t>(R * K * I); pr.ddeltas = alloc<float>(R * K * I / 32U); pr.dsums = alloc<std::int32_t>(R * K * I / 32U);
         if (compact_dots) pr.compact_dots = alloc<std::uint16_t>(R * K * L);
@@ -2176,12 +2181,10 @@ struct Forward::Impl {
         const auto clear = a8::raw_slot_clear_words(c.latent, wg.type, wu.type, wd.type, form, w4a4 != nullptr);
         kr::enqueue_prefill(rq, v, R, clear, wg.p, wu.p, wd.type, wd.p, s, form, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
-        const std::span status{status_host.data(), R};
-        check(hipMemcpyAsync(status.data(), pr.status, status.size_bytes(), hipMemcpyDeviceToHost, s), "expert rows status read");
-        check(hipStreamSynchronize(s), "expert rows status sync");
-        if (const auto fault = a8::first_prefill_fault(status); fault.mask)
-            throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
-                                     std::to_string(fault.mask) + " at window row " + std::to_string(fault.row));
+        // Fold per-row expert status on device into pr.layer_fault[l]; checked once at the end of prefill_window
+        // instead of stalling the GPU with 41 hipStreamSynchronize calls per window.
+        strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
+        check(hipGetLastError(), "expert rows status fold launch");
     }
 
     void ffn_rows(std::uint32_t l, std::uint32_t R) {  // pr.xn -> pr.f
@@ -2262,6 +2265,7 @@ struct Forward::Impl {
         const auto window = engram_windows.find(p0);
         if (prefetch_next && window == engram_windows.end()) prefetch_next();
         auto mark = std::chrono::steady_clock::now();
+        check(hipMemsetAsync(pr.layer_fault, 0, std::size_t{c.layers} * sizeof(std::uint64_t), s), "expert layer fault clear");
         const std::size_t n = 4U * std::size_t{c.hidden};
         if (first == 0U) {
             const auto& te = t("token_embd.weight");
@@ -2305,8 +2309,18 @@ struct Forward::Impl {
             check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
         }
         check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
+        check(hipMemcpyAsync(layer_fault_host.data(), pr.layer_fault, std::size_t{c.layers} * sizeof(std::uint64_t),
+                             hipMemcpyDeviceToHost, s), "expert layer fault read");
         check(hipStreamSynchronize(s), "window sync");
         sync_time(times.head, mark);
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (layer_fault_host[l] != 0ULL) {
+                const auto mask = static_cast<std::uint32_t>(layer_fault_host[l] & 0xffffffffULL);
+                const auto row = static_cast<std::uint32_t>(layer_fault_host[l] >> 32U);
+                throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
+                                         std::to_string(mask) + " at window row " + std::to_string(row));
+            }
+        }
         if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (prompt window)");
     }
 

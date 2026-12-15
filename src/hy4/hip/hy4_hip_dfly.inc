@@ -123,15 +123,14 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         df.confidence_device = alloc<float>(R - 1U);
         df.confidence_host = static_cast<float*>(df.confidence_pin.get((R - 1U) * sizeof(float), hipHostMallocDefault));
     }
-    df.logits_host = static_cast<float*>(df.logits_pin.get((R - 1U) * std::size_t{c.vocab} * sizeof(float), hipHostMallocDefault));
     if (df.device_chain) {
         const auto id_count = (R - 1U) * df.cand;
         df.ids_device = alloc<std::uint32_t>(id_count);
         df.picks_device = alloc<HipGreedyRowsReply>(R - 1U);
-        df.ids_host = static_cast<std::uint32_t*>(df.ids_pin.get(id_count * sizeof(std::uint32_t), hipHostMallocDefault));
         df.picks_host = static_cast<HipGreedyRowsReply*>(
             df.picks_pin.get((R - 1U) * sizeof(HipGreedyRowsReply), hipHostMallocDefault));
     } else {
+        df.logits_host = static_cast<float*>(df.logits_pin.get((R - 1U) * std::size_t{c.vocab} * sizeof(float), hipHostMallocDefault));
         df.scores_host = static_cast<float*>(df.scores_pin.get(std::size_t{df.cand} * sizeof(float), hipHostMallocDefault));
     }
     // The uncorrected ranking only chooses the 256 candidates (the corrected rescoring reads the head's own rows): it reads
@@ -269,8 +268,14 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         v.out = vr.logits;
         launch_hip_dense_rows(v, s);
     }
-    check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
-    check(hipStreamSynchronize(s), "dfly logits sync");
+    if (df.device_chain) {
+        // Select top-256 candidates per slot directly on GPU (eliminates 3.38 MB D2H logits copy, mid-block sync, and CPU heap).
+        strix::core::enqueue_topk_candidates_f32(vr.logits, k, c.vocab, df.cand, df.ids_device, s);
+        check(hipGetLastError(), "dfly device topk candidates");
+    } else {
+        check(hipMemcpyAsync(df.logits_host, vr.logits, std::size_t{k} * c.vocab * sizeof(float), hipMemcpyDeviceToHost, s), "dfly logits");
+        check(hipStreamSynchronize(s), "dfly logits sync");
+    }
     // the hidden_correction chain: slot j reads y_j' = y_j + C(E(prev), y_j), prev = the anchor, then the slot j-1 pick
     const auto& head = t("output.weight");
     const HipEmbeddingTable head_rows = head_q8 != nullptr ? HipEmbeddingTable{head_q8, 8U, c.hidden, c.vocab}
@@ -293,8 +298,14 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         linear("dfly.hc_down", df.act, h, h, df.hc);
         glu::launch_epilogue<glu::Round::bf16>(df.hc, yj, h, h, df.hc, s);       // y_j' = bf(y_j + C)
         if (confidence) linear("dfly.confidence.weight", df.hc, h, 1U, df.confidence_device + j, false);
-        dfly_candidates(df.logits_host + std::size_t{j} * c.vocab);               // host, overlaps the launches above
-        launch_hip_embedding_rows(head_rows, HipActivationStorage::bf16, df.cand_ids, df.cand_rows, c.hidden, s);
+        const auto offset = std::size_t{j} * df.cand;
+        if (df.device_chain) {
+            launch_hip_embedding_device_rows(head_rows, HipActivationStorage::bf16, df.ids_device + offset, df.cand,
+                                             df.cand_rows, c.hidden, s);
+        } else {
+            dfly_candidates(df.logits_host + std::size_t{j} * c.vocab);
+            launch_hip_embedding_rows(head_rows, HipActivationStorage::bf16, df.cand_ids, df.cand_rows, c.hidden, s);
+        }
         HipDenseRowsView v;
         v.x = df.hc;
         v.input = HipActivationStorage::fp32;
@@ -308,10 +319,6 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
             check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
                                  hipMemcpyDeviceToHost, s), "dfly confidence");
         if (df.device_chain) {
-            const auto offset = std::size_t{j} * df.cand;
-            std::copy(df.cand_ids.begin(), df.cand_ids.end(), df.ids_host + offset);
-            check(hipMemcpyAsync(df.ids_device + offset, df.ids_host + offset, std::size_t{df.cand} * sizeof(std::uint32_t),
-                                 hipMemcpyHostToDevice, s), "dfly candidate ids");
             enqueue_hip_indexed_greedy(df.scores, df.ids_device + offset, df.cand, df.picks_device + j, s);
             continue;
         }

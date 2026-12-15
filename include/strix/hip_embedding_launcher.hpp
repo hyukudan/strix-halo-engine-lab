@@ -79,6 +79,10 @@ void launch_hip_embedding_rows(const HipEmbeddingTable& table, HipActivationStor
 // device-token rule of launch_hip_mtp_embedding_device: its producer rejects it).
 void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivationStorage output,
     const std::uint32_t* device_id, void* out, void* stream);
+// Gather `count` rows indexed by device_ids[0..count) directly on device (no host copy or sync).
+// Out-of-vocabulary words follow the single-row rule (clamp to row 0).
+void launch_hip_embedding_device_rows(const HipEmbeddingTable& table, HipActivationStorage output,
+    const std::uint32_t* device_ids, std::uint32_t count, void* out, std::uint64_t pitch, void* stream);
 
 // Image rows splice of the embedding stage (shared by every family; the CUDA form is strix/cuda/image_rows.hpp): while
 // a scope lives on this thread, the token-embedding launches of the compiled execution replace the looked-up row of
