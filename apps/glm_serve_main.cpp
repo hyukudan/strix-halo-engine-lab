@@ -2548,9 +2548,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             vision_stack = gs::make_vision_stack(vision_file, [&tokenizer](const std::string& text) { return tokenizer->encode(text, true); },
                                                  config.vision.media.limits, vision_tower_request, device_tower);
             config.vision.adapters = {vision_stack->bridge};
-            // Image prompts never enter the prefix cache or a session, so no cached state holds virtual ids of an
-            // earlier interner epoch: nothing to withdraw.
-            config.vision.on_epoch = [](std::uint64_t) {};
+            config.vision.on_epoch = [&lead](std::uint64_t) { lead.clear_prefix_cache(); };
             std::fprintf(stderr, "strix serve: image input on, tower on the %s: %s, arithmetic %s (vision %s)\n",
                          vision_stack->tower.device ? "device" : "host CPU", vision_stack->tower.reason.c_str(),
                          vision_stack->encoder->arithmetic(), vision_stack->adapter->identity().c_str());

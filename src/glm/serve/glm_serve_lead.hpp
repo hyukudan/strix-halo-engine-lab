@@ -21,6 +21,7 @@
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
 #include "strix/session/embed_rows.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/session/mark_plan.hpp"
 #include "glm/serve/glm_session_owner.hpp"
 #include "strix/serve/glm_chat.hpp"
@@ -378,6 +379,8 @@ private:
         double prefill_ms = 0, restore_ms = 0;
         std::uint64_t hit_tokens = 0;
         strix::serve::KeepKind hit_kind = strix::serve::KeepKind::prompt_end;
+        std::vector<std::uint32_t> image_key;
+        const std::vector<std::uint32_t>& cache_key() const { return image_key.empty() ? request->prompt : image_key; }
         std::vector<std::uint32_t> emitted;  // reply tokens (only with prefix_reply_store)
         std::optional<double> first_token_ms;
         bool mtp_ok = false;  // prefilled with the MTP bootstrap
@@ -540,13 +543,7 @@ private:
                 return reject(400, "invalid_request", "temperature: sessions require greedy selection");
         }
         if (n == 0) return reject(400, "invalid_request", "empty prompt");
-        // An image prompt (virtual ids, GenerationJob::embeds) is prefilled by the pair itself and never enters the
-        // prefix cache: handles are process-local, so a key of virtual ids means nothing on the other rank.
         const bool image = job.embeds != nullptr;
-        if (image) {
-            if (!job.session.empty() || !job.session_id.empty())
-                return reject(400, "invalid_request", "image input does not take sessions");
-        }
         if (n >= cfg_.capacity)
             return reject(400, "context_length_exceeded",
                           "prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(cfg_.capacity) + " positions");
@@ -577,9 +574,10 @@ private:
         const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
                                   n >= 2 && n >= cfg_.import_min_tokens;
         // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
-        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route && !image ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
-        if (cfg_.prefix_cache_bytes && !image) {
-            const auto* e = import_route ? nullptr : prefix_cache_->lookup(request(p.a).prompt, p.a.mtp_ok, cfg_.prefix_identity);
+        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
+        if (cfg_.prefix_cache_bytes) {
+            if (image) p.a.image_key = strix::vision::image_cache_key(request(p.a).prompt, request(p.a).embeds);
+            const auto* e = import_route ? nullptr : prefix_cache_->lookup(p.a.cache_key(), p.a.mtp_ok, cfg_.prefix_identity);
             const std::uint64_t held = e ? e->id : 0;
             if (held) (void)prefix_cache_->acquire(held);  // the entry being restored cannot be a pressure victim
             relieve_pressure();
@@ -801,7 +799,7 @@ private:
             return;
         }
         // Native FAST snapshots must never restore WMMA state on an unmatched request.
-        if (cfg_.prefix_cache_bytes && !request(p.a).embeds && !p.a.wmma_prefill) store_prefix(p);
+        if (cfg_.prefix_cache_bytes && !p.a.wmma_prefill) store_prefix(p);
         const auto ready = cfg_.prefix_cache_bytes ? Clock::now() : t1;
         const std::uint32_t slot = p.slot;
         Active a = std::move(p.a);
@@ -909,7 +907,7 @@ private:
     // Keying on prompt + y0 missed every chat follow-up: the generation prompt ends inside "<think>" and the next
     // request renders that turn as "<think></think>...", so its token n is "</think>", not y0.
     void store_prefix(Prefilling& p) {
-        auto key = request(p.a).prompt;
+        auto key = p.a.cache_key();
         (void)store_snapshot(p.slot, p.a.mtp_ok, key.size(), false, key);
     }
 
@@ -917,7 +915,7 @@ private:
     // prompt rows [0, root) (the chunk boundary every chunked prefill has; with MTP the drafter row root - 1 is the
     // chunk-boundary case of store_prefix). Key = those ids. Refusal is counted, never an error.
     void store_root(Prefilling& p) {
-        const auto& prompt = request(p.a).prompt;
+        const auto& prompt = p.a.cache_key();
         std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(p.root));
         const bool ok = store_snapshot(p.slot, p.a.mtp_ok, p.root, false, key);
         p.root = 0;
@@ -939,14 +937,13 @@ private:
         const std::string w = why;
         if (w != "stop" && w != "length") return;  // cancelled / context / failed: not a committed reply
         const auto& prompt = request(a).prompt;
-        if (request(a).embeds) return;  // an image prompt has no cache key (admit)
         const bool exact = !a.mtp_ok && a.imported == 0 && a.generated >= 2 && a.emitted.size() == a.generated &&
                            a.pos == prompt.size() + a.emitted.size() - 1 && a.pos < cfg_.capacity;
         if (!exact) {
             if (a.generated >= 2) { std::lock_guard<std::mutex> l(m_); ++stats_.prefix_reply_skipped; }
             return;
         }
-        auto key = prompt;
+        auto key = a.cache_key();
         key.insert(key.end(), a.emitted.begin(), a.emitted.end() - 1);
         (void)store_snapshot(slot, false, a.pos, true, key);
     }

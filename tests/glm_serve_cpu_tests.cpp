@@ -1750,10 +1750,11 @@ void import_route_receipts() {
 // the producer's tokens equal its run without a root; a restore that reached the root stores none.
 // Image prompts on the pair: the lead flags each prefill chunk that holds virtual ids, the embed frame of its spans
 // follows the tokens, and the follower prefills the same rows. Tokens must not depend on chunking or on MTP, image
-// prompts must stay out of the prefix cache, and the rows must matter (the same ids as plain tokens give other text).
+// prompts must reuse the projected prefix, and the rows must matter (the same ids as plain tokens give other text).
 struct ImageRun {
     std::vector<std::uint32_t> image, text, repeat;
     std::string error, session_error;
+    std::uint64_t turns_hit = 0;
     std::uint64_t rows0 = 0, rows1 = 0, frames0 = 0, frames1 = 0, bytes0 = 0, prefix_stores = 0, prefix_lookups = 0;
     std::uint64_t first_frame_bytes = 0;
     bool logs_equal = false, chunked = false;
@@ -1862,7 +1863,11 @@ ImageRun image_run(bool mtp, unsigned chunk, bool neighbour, unsigned units_rows
                 out.repeat = collect(submit(prompt, true, 12));
                 if (busy) (void)collect(busy);
                 out.text = collect(submit(plain, false, 12));
-                (void)collect(submit(prompt, true, 12, "conversation-1"), &out.session_error);
+                auto turn = prompt;
+                turn.insert(turn.end(), {123U, 456U, 789U});
+                const auto hits = lead.stats().prefix_hits;
+                (void)collect(submit(turn, true, 12, "conversation-1"), &out.session_error);
+                out.turns_hit = lead.stats().prefix_hits - hits;
             } catch (const std::exception& e) {
                 driver_error = e.what();
             }
@@ -1902,14 +1907,14 @@ void image_prompts() {
     CHECK(whole.logs_equal && whole.rows0 == 80 && whole.rows1 == 80);  // two image requests, 40 rows each, on both ranks
     CHECK(whole.frames0 == 2 && whole.frames1 == 2);
     CHECK(whole.first_frame_bytes > span_bytes && whole.bytes0 < whole.first_frame_bytes + 1024);  // the rows travel once
-    CHECK(whole.prefix_stores == 0 && whole.prefix_lookups == 0);       // an image prompt has no cache key
-    CHECK(whole.session_error.find("image input does not take sessions") != std::string::npos);
+    CHECK(whole.prefix_stores == 1 && whole.prefix_lookups == 1);
+    CHECK(whole.session_error.empty() && whole.turns_hit == 1);
     struct Case { bool mtp; unsigned chunk; bool neighbour; unsigned units; };
     for (const Case k : {Case{true, 0, false, 0}, Case{false, 16, true, 0}, Case{true, 16, true, 0}, Case{true, 16, true, 64}}) {
         const ImageRun r = image_run(k.mtp, k.chunk, k.neighbour, k.units);
         CHECK(r.error.empty() && r.image == whole.image && r.repeat == whole.image && r.text == whole.text);
         CHECK(r.logs_equal && r.rows0 == 80 && r.rows1 == 80 && r.frames0 == r.frames1);
-        CHECK(r.prefix_stores == 0 && r.prefix_lookups == 0);
+        CHECK(r.prefix_stores >= 1 && r.prefix_lookups >= 1 && r.turns_hit == 1);
         CHECK(r.first_frame_bytes > span_bytes && r.bytes0 < r.first_frame_bytes + 8192);
         if (k.neighbour && k.units == 0) CHECK(r.chunked && r.frames0 > 2);  // one frame per chunk that holds image rows
     }
