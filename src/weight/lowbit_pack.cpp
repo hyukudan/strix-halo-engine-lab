@@ -2,6 +2,7 @@
 
 #include "core/sha256.hpp"
 #include "strix/lowprec/q6p32.hpp"
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
@@ -55,7 +56,8 @@ bool supported(FormatId id) {
 std::optional<FormatId> parse_format(std::string_view name, std::uint32_t version) {
     for (const auto id : {kQ4G64WeightStorage, kQ6G64WeightStorage, kQ6P32WeightStorage, kSP4TWeightStorage,
                           kSP4WeightStorage, kSP3WeightStorage, kSP2WeightStorage, kRotLut4G32WeightStorage,
-                          kRotLut6G32WeightStorage, kRotLut325WeightStorage, kRotLut275WeightStorage})
+                          kRotLut6G32WeightStorage, kRotLut325WeightStorage, kRotLut275WeightStorage,
+                          kRotLut225WeightStorage})
         if (name == id.name && version == id.revision) return id;
     return std::nullopt;
 }
@@ -165,11 +167,14 @@ Status expected_bytes(FormatId storage, std::uint64_t rows, std::uint64_t column
     if (is_rot_lut_storage(storage)) return rot_lut_payload_bytes(storage, rows, columns, bytes);
     if (is_rot_lut_pair_storage(storage)) {
         // One matrix of complete tiles: K a multiple of 64, and rows a multiple of the rows one tile spans.
-        const std::string name = is_rot_lut275_storage(storage) ? "rot-lut275" : "rot-lut325";
+        const std::string name = is_rot_lut225_storage(storage) ? "rot-lut225"
+                               : is_rot_lut275_storage(storage) ? "rot-lut275" : "rot-lut325";
         if (rows > UINT32_MAX || columns > UINT32_MAX)
             return fail(Error::unsupported_shape, name + " matrix dimensions exceed the resident range");
         const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
-        bytes = is_rot_lut275_storage(storage) ? core::rot_lut275::Shape{r, k, 1U}.bytes() : core::rot_lut325::Shape{r, k, 1U}.bytes();
+        bytes = is_rot_lut225_storage(storage) ? core::rot_lut225::Shape{r, k, 1U}.bytes()
+              : is_rot_lut275_storage(storage) ? core::rot_lut275::Shape{r, k, 1U}.bytes()
+                                               : core::rot_lut325::Shape{r, k, 1U}.bytes();
         return bytes != 0U ? kOk : fail(Error::unsupported_shape, "a " + name + " matrix needs complete 64-column groups and tiles");
     }
     if (storage == kQ6P32WeightStorage) {
@@ -272,6 +277,7 @@ std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Heade
         if (is_rot_lut_storage(storage)) return "a rot-lut entry carries its own tensor header, not a Strix pack header";
         if (is_rot_lut325_storage(storage)) return "a rot-lut325 entry carries no header";
         if (is_rot_lut275_storage(storage)) return "a rot-lut275 entry carries no header";
+        if (is_rot_lut225_storage(storage)) return "a rot-lut225 entry carries no header";
         return storage == kQ6P32WeightStorage ? "a Q6P32 entry carries no header" : "a q4_g64 / q6_g64 entry carries no header";
     }
     if (!header) return "a Strix pack entry needs its tensor header";

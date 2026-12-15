@@ -47,9 +47,14 @@ inline constexpr FormatId kRotLut275WeightStorage{"strix.rot_lut275_h64", 1};
 [[nodiscard]] inline bool is_rot_lut275_storage(FormatId id) noexcept {
     return id.revision == 1U && id.name == kRotLut275WeightStorage.name;
 }
-// Either H64 pair storage.
+// The 2.25-bit member of the H64 pair tiles (strix/core/rot_lut225.hpp): the same entry form, pack-only.
+inline constexpr FormatId kRotLut225WeightStorage{"strix.rot_lut225_h64", 1};
+[[nodiscard]] inline bool is_rot_lut225_storage(FormatId id) noexcept {
+    return id.revision == 1U && id.name == kRotLut225WeightStorage.name;
+}
+// Any H64 pair storage.
 [[nodiscard]] inline bool is_rot_lut_pair_storage(FormatId id) noexcept {
-    return is_rot_lut325_storage(id) || is_rot_lut275_storage(id);
+    return is_rot_lut325_storage(id) || is_rot_lut275_storage(id) || is_rot_lut225_storage(id);
 }
 inline constexpr std::uint64_t plain_linear = 1ull << 0;
 inline constexpr std::uint64_t quantized_linear = 1ull << 1;

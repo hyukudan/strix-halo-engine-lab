@@ -8,6 +8,7 @@
 // A further pair format adds its trait here (codebook, nearest rule, seeds and the code bytes of a lane) and a case
 // in the two dispatches; the bodies are shared.
 #include "cuda/core/rot_lut_pair_coder.cuh"
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 
@@ -18,10 +19,12 @@ namespace {
 
 namespace r325 = strix::core::rot_lut325;
 namespace r275 = strix::core::rot_lut275;
+namespace r225 = strix::core::rot_lut225;
 namespace pd = pair_device;
 
-constexpr bool same_levels(const std::array<int, 16>& device, const std::array<std::int8_t, 16>& host) {
-    for (std::size_t i = 0; i < 16U; ++i)
+template <std::size_t N>
+constexpr bool same_levels(const std::array<int, N>& device, const std::array<std::int8_t, N>& host) {
+    for (std::size_t i = 0; i < N; ++i)
         if (device[i] != host[i]) return false;
     return true;
 }
@@ -31,7 +34,7 @@ constexpr bool same_levels(const std::array<int, 16>& device, const std::array<s
 #define STRIX_R325_LEVELS_Y 34, 35, 12, 13, 89, 124, 60, 64, -34, -35, -12, -13, -89, -124, -60, -64
 __constant__ int kX325[16]{STRIX_R325_LEVELS_X};
 __constant__ int kY325[16]{STRIX_R325_LEVELS_Y};
-static_assert(same_levels({STRIX_R325_LEVELS_X}, r325::kX) && same_levels({STRIX_R325_LEVELS_Y}, r325::kY));
+static_assert(same_levels<16>({STRIX_R325_LEVELS_X}, r325::kX) && same_levels<16>({STRIX_R325_LEVELS_Y}, r325::kY));
 #undef STRIX_R325_LEVELS_X
 #undef STRIX_R325_LEVELS_Y
 
@@ -40,9 +43,18 @@ static_assert(same_levels({STRIX_R325_LEVELS_X}, r325::kX) && same_levels({STRIX
 #define STRIX_R275_LEVELS_Y 14, 44, 81, 127, 18, 58, 88, 24, -14, -44, -81, -127, -18, -58, -88, -24
 __constant__ int kX275[16]{STRIX_R275_LEVELS_X};
 __constant__ int kY275[16]{STRIX_R275_LEVELS_Y};
-static_assert(same_levels({STRIX_R275_LEVELS_X}, r275::kX) && same_levels({STRIX_R275_LEVELS_Y}, r275::kY));
+static_assert(same_levels<16>({STRIX_R275_LEVELS_X}, r275::kX) && same_levels<16>({STRIX_R275_LEVELS_Y}, r275::kY));
 #undef STRIX_R275_LEVELS_X
 #undef STRIX_R275_LEVELS_Y
+
+// r225::kX / r225::kY (8 signed levels per coordinate: nibble = (sign_x << 3) | (sign_y << 2) | mag_pair).
+#define STRIX_R225_LEVELS_X 26, 30, 59, 102, -26, -30, -59, -102
+#define STRIX_R225_LEVELS_Y 26, 72, 127, 39, -26, -72, -127, -39
+__constant__ int kX225[8]{STRIX_R225_LEVELS_X};
+__constant__ int kY225[8]{STRIX_R225_LEVELS_Y};
+static_assert(same_levels<8>({STRIX_R225_LEVELS_X}, r225::kX) && same_levels<8>({STRIX_R225_LEVELS_Y}, r225::kY));
+#undef STRIX_R225_LEVELS_X
+#undef STRIX_R225_LEVELS_Y
 
 __device__ constexpr unsigned word_offset325(unsigned lane, unsigned word) {
     return word < 4U ? 16U * lane + 4U * word : 16U * r325::kLanes + 8U * lane + 4U * (word - 4U);
@@ -143,6 +155,47 @@ struct Device275 {
     }
 };
 
+// The 2.25-bit format as the device bodies read it (the host's is r225::PairCodebook, strix/core/rot_lut225.hpp).
+// One nibble per pair (no mask plane): sign_x = bit 3, sign_y = bit 2, mag_pair = bits 0..1.
+struct Device225 {
+    static constexpr unsigned kPairCodes = r225::kPairCodes, kTileBytes = r225::kTileBytes, kScaleOffset = r225::kScaleOffset;
+    static constexpr unsigned kMagic = r225::kMagic;
+    static constexpr double kSeedRms = r225::PairCodebook::kSeedRms, kSeedPeak = r225::PairCodebook::kSeedPeak,
+                            kSeedFlat = r225::PairCodebook::kSeedFlat, kSeedTail = r225::PairCodebook::kSeedTail;
+
+    __device__ static int level_x(unsigned code) { return kX225[((code >> 1U) & 4U) | (code & 3U)]; }
+    __device__ static int level_y(unsigned code) { return kY225[code & 7U]; }
+    __device__ static unsigned with_signs(unsigned code, bool x_negative, bool y_negative) {
+        return (code & 3U) | (x_negative ? 8U : 0U) | (y_negative ? 4U : 0U);
+    }
+    __device__ static unsigned nearest(double a, double b, double scale) {
+        unsigned code = 0U;
+        double distance = CUDART_INF;
+        for (unsigned c = 0U; c < 4U; ++c) {
+            const double dx = a - scale * kX225[c], dy = b - scale * kY225[c];
+            const double d = dx * dx + dy * dy;
+            if (d < distance) {
+                distance = d;
+                code = c;
+            }
+        }
+        return code;
+    }
+    __device__ static void store(std::uint8_t* tile, unsigned lane, const pd::Codes& group) {
+        unsigned words[4]{};
+        if (group.scale) {
+            for (unsigned strip = 0U; strip < 8U; ++strip)
+                for (unsigned j = 0U; j < 4U; ++j) {
+                    const unsigned code = group.code[4U * strip + j] & 15U;
+                    words[strip / 2U] |= code << (8U * j + 4U * (strip & 1U));
+                }
+        }
+        for (unsigned w = 0U; w < 4U; ++w)
+            for (unsigned b = 0U; b < 4U; ++b)
+                tile[r225::kNibbleBytes * lane + 4U * w + b] = static_cast<std::uint8_t>(words[w] >> (8U * b));
+    }
+};
+
 }  // namespace
 
 namespace device {
@@ -151,6 +204,7 @@ int code_plain(PairFormat format, const PlainRequest& request, PlainResult& out,
     switch (format) {
     case PairFormat::rot_lut325: return pd::run_plain<Device325>(request, out, detail);
     case PairFormat::rot_lut275: return pd::run_plain<Device275>(request, out, detail);
+    case PairFormat::rot_lut225: return pd::run_plain<Device225>(request, out, detail);
     }
     detail = "unknown pair format";
     return kDeviceError;
@@ -213,6 +267,7 @@ int calib_code(CalibSession* s, PairFormat format, const CalibRequest& request, 
     switch (format) {
     case PairFormat::rot_lut325: return pd::run_calib<Device325>(*s, request, out, detail);
     case PairFormat::rot_lut275: return pd::run_calib<Device275>(*s, request, out, detail);
+    case PairFormat::rot_lut225: return pd::run_calib<Device225>(*s, request, out, detail);
     }
     detail = "unknown pair format";
     return kDeviceError;

@@ -144,7 +144,7 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|225+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] "
     "[--jobs N] [--cuda|--cuda-fast|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
@@ -202,7 +202,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 325+6, 275+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes 4+6, 325+6, 275+6, 225+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -268,9 +268,13 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
-        if (f[1] != "4" && f[1] != "6" && f[1] != "325" && f[1] != "275")
-            bad("BITS must be 4, 6, 325 (rot-lut325, 3.25 bit per weight) or 275 (rot-lut275, 2.75 bit per weight)");
-        line.bits = f[1] == "4" ? 4U : f[1] == "6" ? 6U : f[1] == "325" ? rl::kPairBits : rl::kPair275Bits;
+        if (f[1] != "4" && f[1] != "6" && f[1] != "325" && f[1] != "275" && f[1] != "225")
+            bad("BITS must be 4, 6, 325 (rot-lut325, 3.25 bit per weight), 275 (rot-lut275, 2.75) or 225 (rot-lut225, 2.25)");
+        line.bits = f[1] == "4"   ? 4U
+                  : f[1] == "6"   ? 6U
+                  : f[1] == "325" ? rl::kPairBits
+                  : f[1] == "275" ? rl::kPair275Bits
+                                  : rl::kPair225Bits;
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
@@ -422,6 +426,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
             if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
             continue;
         }
+        if (wei::is_rot_lut225_storage(e.storage)) {
+            rl::PackTiles225 tiles;
+            if (const auto status = rl::bind_tiles(pack, e.tensor, tiles); !status) throw std::runtime_error(status.detail);
+            continue;
+        }
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
@@ -429,11 +438,11 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
                  pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
                  summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
-                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"lut275_entries\":%zu,\"weights\":%llu,"
+                "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"lut325_entries\":%zu,\"lut275_entries\":%zu,\"lut225_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
                 json(path).c_str(), summary.identity.c_str(), summary.tag.c_str(), hex(pack.identity()).c_str(),
                 hex(pack.checkpoint()).c_str(), checkpoint ? "true" : "false", std::string(summary.first_gate).c_str(),
-                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries, summary.lut275_entries,
+                summary.lut4_entries, summary.lut6_entries, summary.lut325_entries, summary.lut275_entries, summary.lut225_entries,
                 static_cast<unsigned long long>(summary.weights),
                 static_cast<unsigned long long>(summary.payload_bytes), summary.bits_per_weight());
     return 0;
@@ -591,7 +600,9 @@ int build(const Args& a, const Job& job) {
                 rl::hip_pack::code_pair_matrix(w, source.rows, source.columns, options, hip_pair, line.bits);
                 out.coded = rl::build::pair_coded_matrix_of_result(line.bits, w, source.rows, source.columns, std::move(hip_pair));
             } else {
-                out.coded = line.bits == rl::kPair275Bits
+                out.coded = line.bits == rl::kPair225Bits
+                    ? rl::build::code_plain_pair_matrix<rl::build::PairFormat225>(w, source.rows, source.columns)
+                    : line.bits == rl::kPair275Bits
                     ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns)
                     : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, source.rows, source.columns);
             }
@@ -721,7 +732,10 @@ int build(const Args& a, const Job& job) {
         }
         const auto code_started = Clock::now();
         if (pair && use_gpu_factor) {
-            out.coded = line.bits == rl::kPair275Bits
+            out.coded = line.bits == rl::kPair225Bits
+                ? rl::build::code_pair_matrix_resident<rl::build::PairFormat225>(*calib_device, w, source.rows, source.columns,
+                                                                                 gpu_factor_identity_error, recipe)
+                : line.bits == rl::kPair275Bits
                 ? rl::build::code_pair_matrix_resident<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns,
                                                                                  gpu_factor_identity_error, recipe)
                 : rl::build::code_pair_matrix_resident<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns,
@@ -733,9 +747,13 @@ int build(const Args& a, const Job& job) {
                 options.device = a.cuda_device;
                 calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
             }
-            out.coded = line.bits == rl::kPair275Bits
+            out.coded = line.bits == rl::kPair225Bits
+                ? rl::build::code_pair_matrix<rl::build::PairFormat225>(*calib_device, w, source.rows, source.columns, factor, recipe)
+                : line.bits == rl::kPair275Bits
                 ? rl::build::code_pair_matrix<rl::build::PairFormat275>(*calib_device, w, source.rows, source.columns, factor, recipe)
                 : rl::build::code_pair_matrix<rl::build::PairFormat325>(*calib_device, w, source.rows, source.columns, factor, recipe);
+        } else if (line.bits == rl::kPair225Bits) {
+            out.coded = rl::build::code_pair_matrix<rl::build::PairFormat225>(w, source.rows, source.columns, *factor, recipe);
         } else if (line.bits == rl::kPair275Bits) {
             out.coded = rl::build::code_pair_matrix<rl::build::PairFormat275>(w, source.rows, source.columns, *factor, recipe);
         } else if (pair) {

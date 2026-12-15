@@ -713,7 +713,11 @@ void test_discovery(const std::filesystem::path& root) {
               ap::parse_mix("275+6") == ap::Mix::lut275_6 && ap::parse_mix("6+275") == ap::Mix::lut275_6 &&
               ap::mix_name(ap::Mix::lut275_6) == "275+6" && !ap::parse_mix("275") &&
               ap::bits_of(ap::Mix::lut275_6, fam::Stage::moe) == rl::kPair275Bits && ap::bits_of(ap::Mix::lut275_6, fam::Stage::dense) == 6U &&
-              ap::bits_of(ap::Mix::lut275_6, fam::Stage::head) == 6U,
+              ap::bits_of(ap::Mix::lut275_6, fam::Stage::head) == 6U &&
+              ap::parse_mix("225+6") == ap::Mix::lut225_6 && ap::parse_mix("6+225") == ap::Mix::lut225_6 &&
+              ap::mix_name(ap::Mix::lut225_6) == "225+6" && !ap::parse_mix("225") &&
+              ap::bits_of(ap::Mix::lut225_6, fam::Stage::moe) == rl::kPair225Bits && ap::bits_of(ap::Mix::lut225_6, fam::Stage::dense) == 6U &&
+              ap::bits_of(ap::Mix::lut225_6, fam::Stage::head) == 6U,
         "mix words");
     check(ap::generic_stage("blk.3.ffn_up_exps.weight") == fam::Stage::moe && ap::generic_stage("output.weight") == fam::Stage::head &&
               ap::generic_stage("blk.3.attn_q.weight") == fam::Stage::dense && !ap::generic_stage("blk.3.attn_norm.weight") &&
@@ -753,6 +757,13 @@ void test_discovery(const std::filesystem::path& root) {
         check(p275.lines.size() == 1U + experts && expert275_bytes != 0U &&
                   p275.payload_bytes == head6_bytes + experts * expert275_bytes,
               "rank-3 bank 275+6: payload_bytes sums every expert (not expert 0 only)");
+        ap::Options o225;
+        o225.mix = ap::Mix::lut225_6;
+        const auto p225 = ap::make(gguf_ckpt, [](std::string_view t) { return ap::generic_stage(t); }, o225);
+        const std::uint64_t expert225_bytes = rl::pair_payload_bytes(rl::kPair225Bits, rows, cols);
+        check(p225.lines.size() == 1U + experts && expert225_bytes != 0U &&
+                  p225.payload_bytes == head6_bytes + experts * expert225_bytes,
+              "rank-3 bank 225+6: payload_bytes sums every expert (not expert 0 only)");
     }
 
     // Packs beside the checkpoint: a 6-bit one (FAST) and a 4+6 one (TURBO only).

@@ -66,10 +66,13 @@ std::vector<float> matrix(std::size_t rows, std::size_t columns, unsigned seed) 
 
 // The CPU plain coder of the width under test.
 rl::build::CodedMatrix cpu_code(std::span<const float> w, std::size_t rows, std::size_t columns) {
-    return g_bits == rl::kPair275Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, rows, columns)
+    return g_bits == rl::kPair225Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat225>(w, rows, columns)
+         : g_bits == rl::kPair275Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, rows, columns)
                                       : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, rows, columns);
 }
-std::string format_name() { return g_bits == rl::kPair275Bits ? "rot-lut275" : "rot-lut325"; }
+std::string format_name() {
+    return g_bits == rl::kPair225Bits ? "rot-lut225" : g_bits == rl::kPair275Bits ? "rot-lut275" : "rot-lut325";
+}
 
 rl::hip_pack::PairCoderResult gpu_code(std::span<const float> w, std::size_t rows, std::size_t columns,
                                        std::size_t chunk_bytes = std::size_t{256} << 20U) {
@@ -269,7 +272,7 @@ int main(int argc, char** argv) {
     if (hipGetDeviceProperties(&prop, g_device) == hipSuccess) std::printf("device %d: %s (%s)\n", g_device, prop.name, prop.gcnArchName);
 
     try {
-        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits}) {
+        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits, rl::kPair225Bits}) {
             g_bits = bits;
             check_case(32, 64, 1U);      // one group per row: L=1, 32 rows per tile
             check_case(32, 256, 2U);     // L=4
@@ -300,6 +303,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("rot-lut325 / rot-lut275 HIP coders: all checks passed\n");
+    std::printf("rot-lut325 / rot-lut275 / rot-lut225 HIP coders: all checks passed\n");
     return 0;
 }

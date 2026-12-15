@@ -52,18 +52,24 @@ unsigned g_bits = rl::kPairBits;  // the plain format under test, by its width w
 
 // The CPU side of the plain format under test.
 rl::build::CodedMatrix cpu_code(std::span<const float> w, std::size_t rows, std::size_t columns) {
-    return g_bits == rl::kPair275Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, rows, columns)
+    return g_bits == rl::kPair225Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat225>(w, rows, columns)
+         : g_bits == rl::kPair275Bits ? rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, rows, columns)
                                       : rl::build::code_plain_pair_matrix<rl::build::PairFormat325>(w, rows, columns);
 }
 rl::build::CodedMatrix cpu_finish(std::span<const float> w, std::size_t rows, std::size_t columns, std::vector<std::uint8_t> payload) {
-    return g_bits == rl::kPair275Bits ? rl::build::pair_coded_matrix_of<rl::build::PairFormat275>(w, rows, columns, std::move(payload))
+    return g_bits == rl::kPair225Bits ? rl::build::pair_coded_matrix_of<rl::build::PairFormat225>(w, rows, columns, std::move(payload))
+         : g_bits == rl::kPair275Bits ? rl::build::pair_coded_matrix_of<rl::build::PairFormat275>(w, rows, columns, std::move(payload))
                                       : rl::build::pair_coded_matrix_of<rl::build::PairFormat325>(w, rows, columns, std::move(payload));
 }
 std::vector<std::uint8_t> cpu_pack(std::span<const float> w, std::size_t rows, std::size_t columns) {
     const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
-    return g_bits == rl::kPair275Bits ? rl::build::PairFormat275::plain({r, k, 1U}, w) : rl::build::PairFormat325::plain({r, k, 1U}, w);
+    return g_bits == rl::kPair225Bits ? rl::build::PairFormat225::plain({r, k, 1U}, w)
+         : g_bits == rl::kPair275Bits ? rl::build::PairFormat275::plain({r, k, 1U}, w)
+                                      : rl::build::PairFormat325::plain({r, k, 1U}, w);
 }
-std::string format_name() { return g_bits == rl::kPair275Bits ? "rot-lut275" : "rot-lut325"; }
+std::string format_name() {
+    return g_bits == rl::kPair225Bits ? "rot-lut225" : g_bits == rl::kPair275Bits ? "rot-lut275" : "rot-lut325";
+}
 
 void fail(const std::string& what) {
     std::fprintf(stderr, "FAIL %s\n", what.c_str());
@@ -624,7 +630,7 @@ int main(int argc, char** argv) {
     std::printf("device %d: %s (sm_%d%d)\n", g_device, prop.name, prop.major, prop.minor);
 
     try {
-        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits}) {
+        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits, rl::kPair225Bits}) {
             g_bits = bits;
             check_case(32, 64, 1U);      // one group per row: L=1, 32 rows per tile
             check_case(32, 256, 2U);     // L=4
@@ -643,9 +649,11 @@ int main(int argc, char** argv) {
         g_bits = rl::kPairBits;
         check_calibrated_cases<rl::build::PairFormat325>();
         check_calibrated_cases<rl::build::PairFormat275>();
+        check_calibrated_cases<rl::build::PairFormat225>();
         check_cuda_fast_cases<rl::build::PairFormat325>();
         check_cuda_fast_cases<rl::build::PairFormat275>();
-        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits}) {
+        check_cuda_fast_cases<rl::build::PairFormat225>();
+        for (const unsigned bits : {rl::kPairBits, rl::kPair275Bits, rl::kPair225Bits}) {
             g_bits = bits;
             if (run_bench) {
                 if (shapes.empty()) shapes = {{2304, 5120}, {5120, 2304}};
@@ -657,6 +665,7 @@ int main(int argc, char** argv) {
             for (const auto& [r, c] : calib_shapes) {
                 bench_calibrated<rl::build::PairFormat325>(r, c);
                 bench_calibrated<rl::build::PairFormat275>(r, c);
+                bench_calibrated<rl::build::PairFormat225>(r, c);
             }
         }
     } catch (const std::exception& e) {
@@ -666,6 +675,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("rot-lut325 / rot-lut275 CUDA coders (plain and calibrated): all checks passed\n");
+    std::printf("rot-lut325 / rot-lut275 / rot-lut225 CUDA coders (plain and calibrated): all checks passed\n");
     return 0;
 }

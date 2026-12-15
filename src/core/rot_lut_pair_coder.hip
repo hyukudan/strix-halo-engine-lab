@@ -10,6 +10,7 @@
 // A second kernel adds the groups of each row in order, so the host reads 16 bytes per row instead of decoding the
 // matrix again. The source streams through the device in slabs of whole tile rows (PairCoderOptions::max_chunk_bytes),
 // ping-pong on two streams, so device memory is bounded independently of the matrix size.
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 #include "strix/core/rot_lut_pair_fit.hpp"
@@ -292,6 +293,9 @@ template int code_pairs<core::rot_lut325::PairCodebook>(std::span<const float>, 
                                                         const device_pack::PairCoderOptions&, device_pack::PairCoderResult&,
                                                         std::string&);
 template int code_pairs<core::rot_lut275::PairCodebook>(std::span<const float>, unsigned, unsigned,
+                                                        const device_pack::PairCoderOptions&, device_pack::PairCoderResult&,
+                                                        std::string&);
+template int code_pairs<core::rot_lut225::PairCodebook>(std::span<const float>, unsigned, unsigned,
                                                         const device_pack::PairCoderOptions&, device_pack::PairCoderResult&,
                                                         std::string&);
 

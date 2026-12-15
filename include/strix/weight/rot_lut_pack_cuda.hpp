@@ -46,7 +46,7 @@ void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t co
                       const PairCoderOptions& options, PairCoderResult& out, unsigned bits = 325U);
 
 // The pair formats with a device coder.
-enum class PairDeviceFormat : unsigned { rot_lut325 = 0, rot_lut275 = 1 };
+enum class PairDeviceFormat : unsigned { rot_lut325 = 0, rot_lut275 = 1, rot_lut225 = 2 };
 
 struct PairCalibOptions {
     int device = 0;

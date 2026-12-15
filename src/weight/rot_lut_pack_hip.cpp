@@ -1,5 +1,6 @@
 #include "strix/weight/rot_lut_pack_hip.hpp"
 
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 
@@ -19,6 +20,8 @@ extern template int code_pairs<core::rot_lut325::PairCodebook>(std::span<const f
                                                                const PairCoderOptions&, PairCoderResult&, std::string&);
 extern template int code_pairs<core::rot_lut275::PairCodebook>(std::span<const float>, unsigned, unsigned,
                                                                const PairCoderOptions&, PairCoderResult&, std::string&);
+extern template int code_pairs<core::rot_lut225::PairCodebook>(std::span<const float>, unsigned, unsigned,
+                                                               const PairCoderOptions&, PairCoderResult&, std::string&);
 #endif
 
 bool compiled() noexcept {
@@ -35,7 +38,9 @@ void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t co
     const auto shape = device_pack::pair_matrix_shape(w, rows, columns, bits, "HIP coder");
 #ifdef STRIX_ROT_LUT_PACK_HIP_ENABLED
     std::string detail;
-    const int status = bits == 275U
+    const int status = bits == 225U
+        ? code_pairs<core::rot_lut225::PairCodebook>(w, shape.rows, shape.columns, options, out, detail)
+        : bits == 275U
         ? code_pairs<core::rot_lut275::PairCodebook>(w, shape.rows, shape.columns, options, out, detail)
         : code_pairs<core::rot_lut325::PairCodebook>(w, shape.rows, shape.columns, options, out, detail);
     switch (status) {

@@ -134,6 +134,9 @@ Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles& ou
 Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles275& out) {
     return bind_pair_tiles(pack, tensor, kPair275Bits, out);
 }
+Status bind_tiles(const LowbitPack& pack, std::string_view tensor, PackTiles225& out) {
+    return bind_pair_tiles(pack, tensor, kPair225Bits, out);
+}
 
 Status summarise(const LowbitPack& pack, PackSummary& out) {
     out = {};
@@ -144,22 +147,29 @@ Status summarise(const LowbitPack& pack, PackSummary& out) {
     for (const auto& e : pack.entries()) {
         if (const auto status = entry_admitted(e); !status) return status;
         const unsigned bits = width_of(e.storage);
-        ++(bits == kPairBits ? s.lut325_entries : bits == kPair275Bits ? s.lut275_entries : bits == 4U ? s.lut4_entries : s.lut6_entries);
+        ++(bits == kPairBits      ? s.lut325_entries
+           : bits == kPair275Bits ? s.lut275_entries
+           : bits == kPair225Bits ? s.lut225_entries
+           : bits == 4U           ? s.lut4_entries
+                                  : s.lut6_entries);
         s.weights += e.rows * e.columns;
         s.payload_bytes += e.bytes;
     }
     const bool g32 = s.lut4_entries + s.lut6_entries != 0U;
     if (g32) s.identity = std::string(s.lut4_entries == 0U ? kLut6Identity : s.lut6_entries == 0U ? kLut4Identity : kMixedIdentity);
-    if (s.lut325_entries + s.lut275_entries != 0U) {
-        const bool both = s.lut325_entries != 0U && s.lut275_entries != 0U;
-        const std::string label = both ? "rot-lut275+325" : std::string(pair_name(s.lut275_entries != 0U ? kPair275Bits : kPairBits));
-        s.identity = g32 ? label + "+" + s.identity
-                   : both ? std::string(kPairBothIdentity)
-                          : std::string(identity_of(s.lut275_entries != 0U ? kPair275Bits : kPairBits));
+    if (s.lut325_entries + s.lut275_entries + s.lut225_entries != 0U) {
+        std::string label;
+        const auto add_width = [&](const char* w) {
+            label += label.empty() ? std::string("rot-lut") + w : std::string("+") + w;
+        };
+        if (s.lut225_entries != 0U) add_width("225");
+        if (s.lut275_entries != 0U) add_width("275");
+        if (s.lut325_entries != 0U) add_width("325");
+        s.identity = g32 ? label + "+" + s.identity : label + "-h64-pair-v1";
     }
     s.tag = s.identity + "@" + hex16(pack.identity());
     // The pair widths are below the 4-bit width, whose gate is TURBO: the same first gate until a receipt says FAST.
-    s.first_gate = s.lut4_entries == 0U && s.lut325_entries == 0U && s.lut275_entries == 0U ? "fast" : "turbo";
+    s.first_gate = s.lut4_entries == 0U && s.lut325_entries == 0U && s.lut275_entries == 0U && s.lut225_entries == 0U ? "fast" : "turbo";
     out = std::move(s);
     return kOk;
 }

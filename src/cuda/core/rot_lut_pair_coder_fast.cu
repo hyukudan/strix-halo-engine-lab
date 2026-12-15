@@ -7,6 +7,7 @@
 // Compiled with --fmad=true in its own translation unit so the default bit-exact --cuda coder (rot_lut_pair_coder.cu,
 // --fmad=false) remains 100% untouched.
 // Home: shared (CUDA kernel bodies of the pair formats' host packers).
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 #include "strix/core/rot_lut_pair.hpp"
@@ -33,6 +34,7 @@ namespace fast_device {
 namespace rp = strix::core::rot_lut_pair;
 namespace r325 = strix::core::rot_lut325;
 namespace r275 = strix::core::rot_lut275;
+namespace r225 = strix::core::rot_lut225;
 namespace half = strix::weight::ieee_half;
 using device::kDeviceError, device::kNonFinite, device::kOk, device::kOverflow;
 
@@ -40,8 +42,9 @@ inline constexpr unsigned kGroup = rp::kGroup, kPairs = rp::kPairs, kWarp = 32U,
 inline constexpr unsigned kNone = 0xffffffffU;
 inline constexpr unsigned kFastWarps = 8U;
 
-constexpr bool same_levels(const std::array<int, 16>& dev, const std::array<std::int8_t, 16>& host) {
-    for (std::size_t i = 0; i < 16U; ++i)
+template <std::size_t N>
+constexpr bool same_levels(const std::array<int, N>& dev, const std::array<std::int8_t, N>& host) {
+    for (std::size_t i = 0; i < N; ++i)
         if (dev[i] != host[i]) return false;
     return true;
 }
@@ -50,7 +53,7 @@ constexpr bool same_levels(const std::array<int, 16>& dev, const std::array<std:
 #define STRIX_FAST_R325_Y 34, 35, 12, 13, 89, 124, 60, 64, -34, -35, -12, -13, -89, -124, -60, -64
 __constant__ int kFastX325[16]{STRIX_FAST_R325_X};
 __constant__ int kFastY325[16]{STRIX_FAST_R325_Y};
-static_assert(same_levels({STRIX_FAST_R325_X}, r325::kX) && same_levels({STRIX_FAST_R325_Y}, r325::kY));
+static_assert(same_levels<16>({STRIX_FAST_R325_X}, r325::kX) && same_levels<16>({STRIX_FAST_R325_Y}, r325::kY));
 #undef STRIX_FAST_R325_X
 #undef STRIX_FAST_R325_Y
 
@@ -58,9 +61,17 @@ static_assert(same_levels({STRIX_FAST_R325_X}, r325::kX) && same_levels({STRIX_F
 #define STRIX_FAST_R275_Y 14, 44, 81, 127, 18, 58, 88, 24, -14, -44, -81, -127, -18, -58, -88, -24
 __constant__ int kFastX275[16]{STRIX_FAST_R275_X};
 __constant__ int kFastY275[16]{STRIX_FAST_R275_Y};
-static_assert(same_levels({STRIX_FAST_R275_X}, r275::kX) && same_levels({STRIX_FAST_R275_Y}, r275::kY));
+static_assert(same_levels<16>({STRIX_FAST_R275_X}, r275::kX) && same_levels<16>({STRIX_FAST_R275_Y}, r275::kY));
 #undef STRIX_FAST_R275_X
 #undef STRIX_FAST_R275_Y
+
+#define STRIX_FAST_R225_X 26, 30, 59, 102, -26, -30, -59, -102
+#define STRIX_FAST_R225_Y 26, 72, 127, 39, -26, -72, -127, -39
+__constant__ int kFastX225[8]{STRIX_FAST_R225_X};
+__constant__ int kFastY225[8]{STRIX_FAST_R225_Y};
+static_assert(same_levels<8>({STRIX_FAST_R225_X}, r225::kX) && same_levels<8>({STRIX_FAST_R225_Y}, r225::kY));
+#undef STRIX_FAST_R225_X
+#undef STRIX_FAST_R225_Y
 
 struct Device325Fast {
     static constexpr unsigned kPairCodes = r325::kPairCodes;
@@ -112,6 +123,35 @@ struct Device275Fast {
         for (unsigned c = 0U; c < 8U; ++c) {
             const float dx = a - scale * static_cast<float>(kFastX275[c]);
             const float dy = b - scale * static_cast<float>(kFastY275[c]);
+            const float d = dx * dx + dy * dy;
+            if (d < distance) {
+                distance = d;
+                code = c;
+            }
+        }
+        return code;
+    }
+};
+
+struct Device225Fast {
+    static constexpr unsigned kPairCodes = r225::kPairCodes;
+    static constexpr float kSeedRms = static_cast<float>(r225::PairCodebook::kSeedRms);
+    static constexpr float kSeedPeak = static_cast<float>(r225::PairCodebook::kSeedPeak);
+    static constexpr float kSeedFlat = static_cast<float>(r225::PairCodebook::kSeedFlat);
+    static constexpr float kSeedTail = static_cast<float>(r225::PairCodebook::kSeedTail);
+
+    __device__ static int level_x(unsigned code) { return kFastX225[((code >> 1U) & 4U) | (code & 3U)]; }
+    __device__ static int level_y(unsigned code) { return kFastY225[code & 7U]; }
+    __device__ static unsigned with_signs(unsigned code, bool x_neg, bool y_neg) {
+        return (code & 3U) | (x_neg ? 8U : 0U) | (y_neg ? 4U : 0U);
+    }
+    __device__ static unsigned nearest(float a, float b, float scale) {
+        unsigned code = 0U;
+        float distance = CUDART_INF_F;
+#pragma unroll
+        for (unsigned c = 0U; c < 4U; ++c) {
+            const float dx = a - scale * static_cast<float>(kFastX225[c]);
+            const float dy = b - scale * static_cast<float>(kFastY225[c]);
             const float d = dx * dx + dy * dy;
             if (d < distance) {
                 distance = d;
@@ -1333,6 +1373,7 @@ int fast_calib_code(FastCalibSession* s, PairFormat format, const CalibRequest& 
     switch (format) {
     case PairFormat::rot_lut325: return fast_device::run_calib_fast<fast_device::Device325Fast>(*s, request, out, detail);
     case PairFormat::rot_lut275: return fast_device::run_calib_fast<fast_device::Device275Fast>(*s, request, out, detail);
+    case PairFormat::rot_lut225: return fast_device::run_calib_fast<fast_device::Device225Fast>(*s, request, out, detail);
     }
     detail = "unknown pair format";
     return kDeviceError;

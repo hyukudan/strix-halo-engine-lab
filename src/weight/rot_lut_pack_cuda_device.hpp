@@ -14,7 +14,7 @@ namespace strix::weight::rot_lut::cuda_pack::device {
 inline constexpr int kOk = 0, kNonFinite = 1, kOverflow = 2, kDeviceError = -1;
 
 // The H64 pair formats with a device coder (strix/core/rot_lut_pair.hpp).
-enum class PairFormat : unsigned { rot_lut325 = 0, rot_lut275 = 1 };  // cuda_pack::PairDeviceFormat's values
+enum class PairFormat : unsigned { rot_lut325 = 0, rot_lut275 = 1, rot_lut225 = 2 };  // cuda_pack::PairDeviceFormat's values
 
 // Plain coder: the format's pack image of w (rows x columns, source basis), streamed in slabs of whole tile rows.
 // row_error / row_energy (rows entries): per row, the sum over its groups in order of the sum over the group's 64

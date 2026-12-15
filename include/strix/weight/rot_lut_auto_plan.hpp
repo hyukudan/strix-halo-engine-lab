@@ -6,6 +6,7 @@
 //   mix "4+6"     routed expert banks 4-bit, dense projections and the vocabulary head 6-bit (rot-lut4+6-g32-v1)
 //   mix "325+6"   routed expert banks rot-lut325 (3.25-bit), dense projections and the vocabulary head 6-bit
 //   mix "275+6"   routed expert banks rot-lut275 (2.75-bit), dense projections and the vocabulary head 6-bit
+//   mix "225+6"   routed expert banks rot-lut225 (2.25-bit), dense projections and the vocabulary head 6-bit
 //   mix "6"       every matrix 6-bit (rot-lut6-g32-v1, the FAST candidate)
 //   mix "4"       every matrix 4-bit (rot-lut4-g32-v1)
 //
@@ -39,11 +40,12 @@
 
 namespace strix::weight::rot_lut::auto_plan {
 
-enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut6, lut4 };
+enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut225_6, lut6, lut4 };
 [[nodiscard]] constexpr std::optional<Mix> parse_mix(std::string_view text) noexcept {
     if (text == "4+6" || text == "6+4" || text == "mixed") return Mix::lut4_6;
     if (text == "325+6" || text == "6+325" || text == "pair+6") return Mix::lut325_6;
     if (text == "275+6" || text == "6+275") return Mix::lut275_6;
+    if (text == "225+6" || text == "6+225") return Mix::lut225_6;
     if (text == "6") return Mix::lut6;
     if (text == "4") return Mix::lut4;
     return std::nullopt;
@@ -52,6 +54,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut6, lut4 };
     return mix == Mix::lut4_6   ? "4+6"
          : mix == Mix::lut325_6 ? "325+6"
          : mix == Mix::lut275_6 ? "275+6"
+         : mix == Mix::lut225_6 ? "225+6"
          : mix == Mix::lut6     ? "6"
                                 : "4";
 }
@@ -60,6 +63,7 @@ enum class Mix : std::uint8_t { lut4_6, lut325_6, lut275_6, lut6, lut4 };
     if (mix == Mix::lut4) return 4U;
     if (mix == Mix::lut325_6) return stage == family::Stage::moe ? kPairBits : 6U;
     if (mix == Mix::lut275_6) return stage == family::Stage::moe ? kPair275Bits : 6U;
+    if (mix == Mix::lut225_6) return stage == family::Stage::moe ? kPair225Bits : 6U;
     return stage == family::Stage::moe ? 4U : 6U;
 }
 

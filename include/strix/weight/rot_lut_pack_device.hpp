@@ -3,6 +3,7 @@
 // What the optional device accelerators of the plain H64 pair coder share (strix/weight/rot_lut_pack_cuda.hpp,
 // strix/weight/rot_lut_pack_hip.hpp): the slab budget, the result and the host-side shape check. Backend-neutral.
 // Home: shared (host packing).
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 
@@ -33,10 +34,11 @@ struct PairCoderResult {
     double weight_error = 0.0, weight_energy = 0.0;
 };
 
-// The format name of a pair width word (325: rot-lut325, 275: rot-lut275), or std::invalid_argument for any other.
+// The format name of a pair width word (325: rot-lut325, 275: rot-lut275, 225: rot-lut225), or std::invalid_argument.
 inline std::string pair_format_name(unsigned bits) {
-    if (bits != 325U && bits != 275U) throw std::invalid_argument("rot-lut pair device coder: width word must be 325 or 275");
-    return bits == 275U ? "rot-lut275" : "rot-lut325";
+    if (bits != 325U && bits != 275U && bits != 225U)
+        throw std::invalid_argument("rot-lut pair device coder: width word must be 325, 275 or 225");
+    return bits == 225U ? "rot-lut225" : bits == 275U ? "rot-lut275" : "rot-lut325";
 }
 
 // The checked [rows, columns] of a pair matrix of width `bits`, or std::invalid_argument as the CPU coder throws for
@@ -51,7 +53,9 @@ inline PairMatrixSize pair_matrix_shape(std::span<const float> w, std::size_t ro
     if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
         throw std::invalid_argument(name + ": bad matrix size");
     const auto r = static_cast<std::uint32_t>(rows), k = static_cast<std::uint32_t>(columns);
-    const std::size_t bytes = bits == 275U ? core::rot_lut275::Shape{r, k, 1U}.bytes() : core::rot_lut325::Shape{r, k, 1U}.bytes();
+    const std::size_t bytes = bits == 225U ? core::rot_lut225::Shape{r, k, 1U}.bytes()
+                            : bits == 275U ? core::rot_lut275::Shape{r, k, 1U}.bytes()
+                                           : core::rot_lut325::Shape{r, k, 1U}.bytes();
     if (bytes == 0U) throw std::invalid_argument(name + ": a matrix needs complete 64-column groups and tiles");
     return {r, k, bytes};
 }

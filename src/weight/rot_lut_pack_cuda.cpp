@@ -11,7 +11,10 @@ namespace strix::weight::rot_lut::cuda_pack {
 
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
 namespace {
-std::string format_name(PairDeviceFormat format) { return format == PairDeviceFormat::rot_lut275 ? "rot-lut275" : "rot-lut325"; }
+std::string format_name(PairDeviceFormat format) {
+    return format == PairDeviceFormat::rot_lut225 ? "rot-lut225"
+         : format == PairDeviceFormat::rot_lut275 ? "rot-lut275" : "rot-lut325";
+}
 }  // namespace
 #endif
 
@@ -36,7 +39,8 @@ void code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t co
     device::PlainRequest request{w.data(), shape.rows, shape.columns, options.device, options.max_chunk_bytes};
     device::PlainResult result{out.payload.data(), row_error.data(), row_energy.data(), 0, 0};
     std::string detail;
-    const auto format = bits == 275U ? device::PairFormat::rot_lut275 : device::PairFormat::rot_lut325;
+    const auto format = bits == 225U ? device::PairFormat::rot_lut225
+                      : bits == 275U ? device::PairFormat::rot_lut275 : device::PairFormat::rot_lut325;
     const int status = device::code_plain(format, request, result, detail);
     out.chunks = result.chunks;
     out.peak_device_bytes = result.peak_device_bytes;
@@ -130,7 +134,8 @@ void PairCalibDevice::code_rows_resident(PairDeviceFormat format, std::span<cons
     if (!impl_->options.fast) throw std::logic_error("rot-lut pair CUDA fast calibrated coder: code_rows_resident requires fast=true");
     if (rows == 0U || rows > UINT32_MAX || columns == 0U || columns % core::rot_lut_pair::kGroup != 0U || w.size() != rows * columns)
         throw std::invalid_argument("rot-lut pair calib: rows > 0 and width a multiple of 64");
-    if (format != PairDeviceFormat::rot_lut325 && format != PairDeviceFormat::rot_lut275)
+    if (format != PairDeviceFormat::rot_lut325 && format != PairDeviceFormat::rot_lut275 &&
+        format != PairDeviceFormat::rot_lut225)
         throw std::invalid_argument("rot-lut pair CUDA calibrated coder: unknown pair format");
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
     if (impl_->gpu_k != columns) throw std::invalid_argument("rot-lut pair calib: resident factor width mismatch");
@@ -189,7 +194,8 @@ void PairCalibDevice::code_rows(PairDeviceFormat format, std::span<const float> 
     if (rows == 0U || rows > UINT32_MAX || k == 0U || k % core::rot_lut_pair::kGroup != 0U || w.size() != rows * k ||
         factor->h.size() != k * k || factor->u.size() != k * k)
         throw std::invalid_argument("rot-lut pair calib: rows > 0 and a factor of a width that is a multiple of 64");
-    if (format != PairDeviceFormat::rot_lut325 && format != PairDeviceFormat::rot_lut275)
+    if (format != PairDeviceFormat::rot_lut325 && format != PairDeviceFormat::rot_lut275 &&
+        format != PairDeviceFormat::rot_lut225)
         throw std::invalid_argument("rot-lut pair CUDA calibrated coder: unknown pair format");
 #ifdef STRIX_ROT_LUT_PACK_CUDA_ENABLED
     std::string detail;

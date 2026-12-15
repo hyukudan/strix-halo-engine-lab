@@ -247,6 +247,7 @@ int main() {
     try {
         test_format<build::PairFormat325, strix::core::rot_lut325::View>("rot-lut325");
         test_format<build::PairFormat275, strix::core::rot_lut275::View>("rot-lut275");
+        test_format<build::PairFormat225, strix::core::rot_lut225::View>("rot-lut225");
     } catch (const std::exception& e) {
         std::cerr << "rot-lut pair calib: " << e.what() << '\n';
         return 1;
