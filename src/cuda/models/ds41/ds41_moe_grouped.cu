@@ -2,6 +2,7 @@
 
 #include "../../core/launch_smem.hpp"
 #include "ds41_moe_device.cuh"
+#include "strix/cuda/core/rot_lut225.hpp"
 #include "strix/cuda/core/rot_lut275.hpp"
 #include "strix/cuda/core/rot_lut325.hpp"
 
@@ -741,10 +742,17 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
              {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
             s.limit, stream));
-    } else {
+    } else if (s.gate_up_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ws_shape{s.inter, s.hidden, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::swiglu_clamped_a8(
+            {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+            s.limit, stream));
+    } else {
+        const ::strix::core::rot_lut225::Shape ws_shape{s.inter, s.hidden, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
              {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
             s.limit, stream));
@@ -762,10 +770,17 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
             {ds_shape, {{weights.down, b}, {}}, pairs,
              {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
             stream));
-    } else {
+    } else if (s.down_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ds_shape{s.hidden, s.inter, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::project_a8(
+            {ds_shape, {{weights.down, b}, {}}, pairs,
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+            stream));
+    } else {
+        const ::strix::core::rot_lut225::Shape ds_shape{s.hidden, s.inter, bank_experts};
+        const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
              {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
             stream));

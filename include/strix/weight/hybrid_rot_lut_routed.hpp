@@ -32,7 +32,7 @@ struct RoutedName {
 struct RoutedRule {
     unsigned experts = 0;
     std::uint32_t hidden = 0, expert_width = 0;  // gate / up [expert_width, hidden], down [hidden, expert_width]
-    bool lut325 = true, lut275 = false;          // the pair widths the family's routed launch reads
+    bool lut325 = true, lut275 = false, lut225 = false;  // the pair widths the family's routed launch reads
     std::string_view incumbent;                  // the incumbent storage, for decline lines ("EXL3")
     std::string_view switch_name = kRoutedEnv;
 };
@@ -75,10 +75,18 @@ template <class Parse, class LayerDefect>
     std::vector<LayerPairWidths> width;
     std::vector<std::string> defect;
     const auto admitted_width = [&](unsigned bits) {
-        return (bits == kRoutedBits && rule.lut325) || (bits == kRouted275Bits && rule.lut275);
+        return (bits == kRoutedBits && rule.lut325) || (bits == kRouted275Bits && rule.lut275) ||
+               (bits == kRouted225Bits && rule.lut225);
     };
-    const std::string widths_text =
-        rule.lut325 && rule.lut275 ? "rot-lut325 or rot-lut275" : rule.lut275 ? "rot-lut275" : "rot-lut325";
+    std::string widths_text;
+    const auto add_width_name = [&](const char* w) {
+        if (!widths_text.empty()) widths_text += " or ";
+        widths_text += w;
+    };
+    if (rule.lut325) add_width_name("rot-lut325");
+    if (rule.lut275) add_width_name("rot-lut275");
+    if (rule.lut225) add_width_name("rot-lut225");
+    if (widths_text.empty()) widths_text = "rot-lut325";
     for (const auto& site : sites) {
         if (site.role != Role::routed_expert) continue;
         const std::optional<RoutedName> name = parse(std::string_view(site.tensor));

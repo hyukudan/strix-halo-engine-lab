@@ -64,8 +64,12 @@ std::string descriptor(const GgufExpertReader& r, const MoeShape& s, const std::
                        const std::vector<std::array<std::uint64_t, 3>>& custom_offsets, const weight::Source* verify) {
     const std::uint64_t bytes[3] = {s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
     const char* names[3] = {"gate", "up", "down"};
-    const char* gu_fmt = s.gate_up_bits() == 325U ? "x-rot-lut325" : s.gate_up_bits() == 275U ? "x-rot-lut275" : "IQ2_XXS";
-    const char* dn_fmt = s.down_bits() == 325U ? "x-rot-lut325" : s.down_bits() == 275U ? "x-rot-lut275" : "Q2_K";
+    const char* gu_fmt = s.gate_up_bits() == 325U ? "x-rot-lut325"
+                       : s.gate_up_bits() == 275U ? "x-rot-lut275"
+                       : s.gate_up_bits() == 225U ? "x-rot-lut225" : "IQ2_XXS";
+    const char* dn_fmt = s.down_bits() == 325U ? "x-rot-lut325"
+                       : s.down_bits() == 275U ? "x-rot-lut275"
+                       : s.down_bits() == 225U ? "x-rot-lut225" : "Q2_K";
     const char* formats[3] = {gu_fmt, gu_fmt, dn_fmt};
     const bool use_custom = !custom_offsets.empty();
     if (use_custom && custom_offsets.size() < layers)

@@ -561,7 +561,7 @@ std::string hybrid_request_identity() {
     }
     return "|hybrid " + content + " roles " + hy::roles_text(request.roles) +
            (request.wide == hy::WideRoute::f16 ? " wide f16" : "") +
-           ((request.routed || request.routed275) ? " routed " + std::string(hy::routed_word(request)) : std::string{});
+           (request.routed_any() ? " routed " + std::string(hy::routed_word(request)) : std::string{});
 }
 
 // Use the same namespace in the pair hello, execution identity and both persistent tiers.

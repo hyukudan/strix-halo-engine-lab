@@ -13,6 +13,7 @@
 //  - the gate/up epilogue is swiglu_clamped (declared_exp) then quantize_a8 per 32 outputs;
 //  - the combine is y = (shared + low) + high over the row's slots in ascending expert id, low = ids < split.
 
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 #include "strix/cuda/ds41_common.hpp"
@@ -30,6 +31,9 @@ enum class RoutedFormat : std::uint8_t {
     rot_lut275 = 1,      // gate/up/down rot-lut275 (704 B/tile; 12,165,120 B/expert at DS41 5120x2304)
     rot_lut325 = 2,      // gate/up/down rot-lut325 (832 B/tile; 14,376,960 B/expert at DS41 5120x2304)
     rot_lut275_325 = 3,  // intra-layer mixed: gate/up rot-lut275 + down rot-lut325 (12,902,400 B/expert)
+    rot_lut225 = 4,      // gate/up/down rot-lut225 (576 B/tile; 9,953,280 B/expert at DS41 5120x2304)
+    rot_lut225_275 = 5,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut275 (10,690,560 B/expert)
+    rot_lut225_325 = 6,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut325 (11,427,840 B/expert)
 };
 
 // Geometry of the routed experts of one layer. hidden and inter are multiples of 256.
@@ -43,20 +47,26 @@ struct MoeShape {
     [[nodiscard]] constexpr bool is_rot_lut() const noexcept { return format != RoutedFormat::gguf_iq2_q2k; }
     [[nodiscard]] constexpr unsigned gate_up_bits() const noexcept {
         return format == RoutedFormat::rot_lut325 ? 325U
-             : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut275_325) ? 275U : 0U;
+             : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut275_325) ? 275U
+             : (format == RoutedFormat::rot_lut225 || format == RoutedFormat::rot_lut225_275 ||
+                format == RoutedFormat::rot_lut225_325) ? 225U : 0U;
     }
     [[nodiscard]] constexpr unsigned down_bits() const noexcept {
-        return format == RoutedFormat::rot_lut275 ? 275U
-             : (format == RoutedFormat::rot_lut325 || format == RoutedFormat::rot_lut275_325) ? 325U : 0U;
+        return (format == RoutedFormat::rot_lut225) ? 225U
+             : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut225_275) ? 275U
+             : (format == RoutedFormat::rot_lut325 || format == RoutedFormat::rot_lut275_325 ||
+                format == RoutedFormat::rot_lut225_325) ? 325U : 0U;
     }
     [[nodiscard]] std::uint64_t gate_row_bytes() const noexcept { return std::uint64_t{hidden} / 256U * 66U; }  // IQ2_XXS
     [[nodiscard]] std::uint64_t down_row_bytes() const noexcept { return std::uint64_t{inter} / 256U * 84U; }   // Q2_K
     [[nodiscard]] std::uint64_t gate_expert_bytes() const noexcept {
+        if (gate_up_bits() == 225U) return ::strix::core::rot_lut225::Shape{inter, hidden, 1U}.bytes();
         if (gate_up_bits() == 275U) return ::strix::core::rot_lut275::Shape{inter, hidden, 1U}.bytes();
         if (gate_up_bits() == 325U) return ::strix::core::rot_lut325::Shape{inter, hidden, 1U}.bytes();
         return gate_row_bytes() * inter;
     }
     [[nodiscard]] std::uint64_t down_expert_bytes() const noexcept {
+        if (down_bits() == 225U) return ::strix::core::rot_lut225::Shape{hidden, inter, 1U}.bytes();
         if (down_bits() == 275U) return ::strix::core::rot_lut275::Shape{hidden, inter, 1U}.bytes();
         if (down_bits() == 325U) return ::strix::core::rot_lut325::Shape{hidden, inter, 1U}.bytes();
         return down_row_bytes() * hidden;

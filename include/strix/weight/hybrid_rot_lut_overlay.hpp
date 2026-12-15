@@ -164,18 +164,30 @@ struct Request {
     std::optional<Digest256> checkpoint, pin;
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
-    bool routed = false;              // kRoutedEnv=rot-lut325|rot-lut275+325|auto: bind rot-lut325 routed-expert entries
-    bool routed275 = false;           // kRoutedEnv=rot-lut275|rot-lut275+325|auto: bind rot-lut275 routed-expert entries
+    bool routed = false;              // kRoutedEnv=rot-lut325|...|auto: bind rot-lut325 routed-expert entries
+    bool routed275 = false;           // kRoutedEnv=rot-lut275|...|auto: bind rot-lut275 routed-expert entries
+    bool routed225 = false;           // kRoutedEnv=rot-lut225|...|auto: bind rot-lut225 routed-expert entries
     bool exact_opt_in = false;
     Tier tier = Tier::exact;
     [[nodiscard]] bool on() const noexcept { return !pack.empty(); }
+    [[nodiscard]] bool routed_any() const noexcept { return routed || routed275 || routed225; }
 };
 
-[[nodiscard]] constexpr std::string_view routed_word(bool routed325, bool routed275) noexcept {
-    return routed325 && routed275 ? "rot-lut275+325" : routed275 ? "rot-lut275" : routed325 ? "rot-lut325" : "off";
+[[nodiscard]] constexpr std::string_view routed_word(bool routed325, bool routed275, bool routed225 = false) noexcept {
+    const unsigned m = (routed225 ? 1U : 0U) | (routed275 ? 2U : 0U) | (routed325 ? 4U : 0U);
+    switch (m) {
+        case 1U: return "rot-lut225";
+        case 2U: return "rot-lut275";
+        case 3U: return "rot-lut225+275";
+        case 4U: return "rot-lut325";
+        case 5U: return "rot-lut225+325";
+        case 6U: return "rot-lut275+325";
+        case 7U: return "rot-lut225+275+325";
+        default: return "off";
+    }
 }
 [[nodiscard]] constexpr std::string_view routed_word(const Request& r) noexcept {
-    return routed_word(r.routed, r.routed275);
+    return routed_word(r.routed, r.routed275, r.routed225);
 }
 
 using Lookup = std::function<const char*(const char*)>;
@@ -201,6 +213,7 @@ struct Family {
     RoleMask bound = 0;               // roles of the other matrices this build has a launch site for
     bool routed_site = false;         // the build has a routed launch on rot-lut325 banks (the routed replacement)
     bool routed275_site = false;      // the same on rot-lut275 banks
+    bool routed225_site = false;      // the same on rot-lut225 banks
     // Whether a matrix the family classifies as `family_role`, labelled `label` in the pack, has a launch site.
     [[nodiscard]] constexpr bool launches(Role family_role, Role label) const noexcept {
         return family_role == Role::head ? (head_serves & mask(label)) != 0U : (bound & mask(family_role) & mask(label)) != 0U;
@@ -242,9 +255,10 @@ struct AdmittedSite {
     std::uint32_t rows = 0, columns = 0;
     bool bound = false;  // the family has a launch site for the role and the request selects it
 };
-// Width word of a rot-lut325 site (AdmittedSite::bits), as in the pack tools.
+// Width words of routed pair sites (AdmittedSite::bits), as in the pack tools.
 inline constexpr unsigned kRoutedBits = rot_lut::kPairBits;
 inline constexpr unsigned kRouted275Bits = rot_lut::kPair275Bits;  // the same for a rot-lut275 site
+inline constexpr unsigned kRouted225Bits = rot_lut::kPair225Bits;  // the same for a rot-lut225 site
 
 // An open, admitted overlay (or none). Every refusal is one strix-decline/v1 record written to `log` and to the
 // process log; the object is then off and the family keeps its incumbent matrices.
@@ -273,9 +287,10 @@ public:
     [[nodiscard]] const std::string& regime() const noexcept { return regime_; }
     // Maps a bound site (the checked container verifies its payload digest on this first access).
     [[nodiscard]] Status bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const;
-    // The same for a routed site: the tiles of one expert matrix, by the site's pair width (rot-lut325, rot-lut275).
+    // The same for a routed site: the tiles of one expert matrix, by the site's pair width (rot-lut325, rot-lut275, rot-lut225).
     [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) const;
     [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles275& out) const;
+    [[nodiscard]] Status bind_tiles(const AdmittedSite& site, rot_lut::PackTiles225& out) const;
     // Admitted routed-expert sites, and how many of them are bound.
     [[nodiscard]] std::size_t routed_sites() const noexcept { return routed_sites_; }
     [[nodiscard]] std::size_t routed_bound() const noexcept { return routed_bound_; }
@@ -478,11 +493,23 @@ inline Request request_from(const Lookup& env) {
         const std::string_view routed = parameters[5].value;
         if (routed == "rot-lut325") request.routed = true;
         else if (routed == "rot-lut275") request.routed275 = true;
-        else if (routed == "rot-lut275+325" || routed == "rot-lut325+275" || routed == "auto") {
+        else if (routed == "rot-lut225") request.routed225 = true;
+        else if (routed == "rot-lut275+325" || routed == "rot-lut325+275") {
             request.routed = true;
             request.routed275 = true;
+        } else if (routed == "rot-lut225+275" || routed == "rot-lut275+225") {
+            request.routed225 = true;
+            request.routed275 = true;
+        } else if (routed == "rot-lut225+325" || routed == "rot-lut325+225") {
+            request.routed225 = true;
+            request.routed = true;
+        } else if (routed == "rot-lut225+275+325" || routed == "rot-lut325+275+225" || routed == "auto") {
+            request.routed = true;
+            request.routed275 = true;
+            request.routed225 = true;
         } else if (routed != "off") {
-            detail::reject(kRoutedEnv, routed, "expected off, rot-lut325, rot-lut275, rot-lut275+325 or auto");
+            detail::reject(kRoutedEnv, routed,
+                           "expected off, rot-lut325, rot-lut275, rot-lut225, a '+' mix (e.g. rot-lut225+275+325) or auto");
         }
     }
     return request;
@@ -556,12 +583,13 @@ inline std::string describe(const Family& family, const Resolution& resolution, 
     if (!r.on()) return out + " off";
     const bool want325 = r.routed && family.routed_site;
     const bool want275 = r.routed275 && family.routed275_site;
+    const bool want225 = r.routed225 && family.routed225_site;
     return out + (include_path ? " pack=" + r.pack : std::string()) + " tier=" + std::string(tier_word(r.tier)) +
            " roles=" + roles_text(r.roles) +
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
            (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
-           ((want325 || want275)
-                ? std::string(routed_word(want325, want275)) + " (requested; in place of " + std::string(family.routed_storage) + ")"
+           ((want325 || want275 || want225)
+                ? std::string(routed_word(want325, want275, want225)) + " (requested; in place of " + std::string(family.routed_storage) + ")"
                 : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
 }

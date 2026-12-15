@@ -7,6 +7,7 @@
 // launchers (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp).
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/hip_check.hpp"
+#include "strix/hip_rot_lut225_launcher.hpp"
 #include "strix/hip_rot_lut275_launcher.hpp"
 #include "strix/hip_rot_lut325_launcher.hpp"
 #include "strix/profile/decline.hpp"
@@ -115,6 +116,8 @@ public:
             hidden, expert_width, total_experts, expert_first, expert_end, world, rank, expert_tp);
         const auto g275 = hrl::routed_geometry<core::rot_lut275::Shape>(
             hidden, expert_width, total_experts, expert_first, expert_end, world, rank, expert_tp);
+        const auto g225 = hrl::routed_geometry<core::rot_lut225::Shape>(
+            hidden, expert_width, total_experts, expert_first, expert_end, world, rank, expert_tp);
 
         std::uint64_t max_stage = 0U;
         unsigned active = 0U;
@@ -165,11 +168,16 @@ public:
                         if (const auto status = overlay.bind_tiles(site, tiles); !status)
                             throw std::runtime_error("ds41 routed rot-lut325 bind: " + status.detail);
                         hrl::slice_routed_matrix(tiles.view(), g325, mat, out);
-                    } else {
+                    } else if (bits == hy::kRouted275Bits) {
                         rl::PackTiles275 tiles;
                         if (const auto status = overlay.bind_tiles(site, tiles); !status)
                             throw std::runtime_error("ds41 routed rot-lut275 bind: " + status.detail);
                         hrl::slice_routed_matrix(tiles.view(), g275, mat, out);
+                    } else {
+                        rl::PackTiles225 tiles;
+                        if (const auto status = overlay.bind_tiles(site, tiles); !status)
+                            throw std::runtime_error("ds41 routed rot-lut225 bind: " + status.detail);
+                        hrl::slice_routed_matrix(tiles.view(), g225, mat, out);
                     }
                 }
                 hip_check_prefixed("ds41 routed rot-lut: ",
@@ -293,12 +301,19 @@ private:
                 rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut325: ", hip_rot_lut325::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
-        } else {
+        } else if (lb.widths.gate_up == hy::kRouted275Bits) {
             const core::rot_lut275::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut275::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
                 rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut275: ", hip_rot_lut275::swiglu_clamped_a8(w, limit, stream),
+                               "gate/up walk");
+        } else {
+            const core::rot_lut225::Shape s{inter_, hidden_, bank_experts_};
+            const core::rot_lut225::WalkA8Launch w{
+                s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
+                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
+            hip_check_prefixed("ds41 routed rot-lut225: ", hip_rot_lut225::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         }
     }
@@ -311,12 +326,18 @@ private:
                 s, {{lb.down, static_cast<std::size_t>(lb.bytes.down)}, {}}, pairs_n,
                 {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}, {out, y_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut325: ", hip_rot_lut325::project_a8(w, stream), "down walk");
-        } else {
+        } else if (lb.widths.down == hy::kRouted275Bits) {
             const core::rot_lut275::Shape s{hidden_, inter_, bank_experts_};
             const core::rot_lut275::WalkA8Launch w{
                 s, {{lb.down, static_cast<std::size_t>(lb.bytes.down)}, {}}, pairs_n,
                 {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}, {out, y_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut275: ", hip_rot_lut275::project_a8(w, stream), "down walk");
+        } else {
+            const core::rot_lut225::Shape s{hidden_, inter_, bank_experts_};
+            const core::rot_lut225::WalkA8Launch w{
+                s, {{lb.down, static_cast<std::size_t>(lb.bytes.down)}, {}}, pairs_n,
+                {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}, {out, y_n}, pairs, chunk};
+            hip_check_prefixed("ds41 routed rot-lut225: ", hip_rot_lut225::project_a8(w, stream), "down walk");
         }
     }
 

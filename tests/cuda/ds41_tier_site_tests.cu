@@ -244,6 +244,15 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
     } else if (fmt == dc::RoutedFormat::rot_lut325) {
         require(g_bytes == 4792320ULL && d_bytes == 4792320ULL && shape.expert_bytes() == 14376960ULL,
                 "rot-lut325 DS41 exact expert byte count (14,376,960 B)");
+    } else if (fmt == dc::RoutedFormat::rot_lut225) {
+        require(g_bytes == 3317760ULL && d_bytes == 3317760ULL && shape.expert_bytes() == 9953280ULL,
+                "rot-lut225 DS41 exact expert byte count (9,953,280 B)");
+    } else if (fmt == dc::RoutedFormat::rot_lut225_275) {
+        require(g_bytes == 3317760ULL && d_bytes == 4055040ULL && shape.expert_bytes() == 10690560ULL,
+                "rot-lut225+275 DS41 exact mixed expert byte count (10,690,560 B)");
+    } else if (fmt == dc::RoutedFormat::rot_lut225_325) {
+        require(g_bytes == 3317760ULL && d_bytes == 4792320ULL && shape.expert_bytes() == 11427840ULL,
+                "rot-lut225+325 DS41 exact mixed expert byte count (11,427,840 B)");
     } else {
         require(g_bytes == 4055040ULL && d_bytes == 4792320ULL && shape.expert_bytes() == 12902400ULL,
                 "rot-lut275+325 DS41 exact mixed expert byte count (12,902,400 B)");
@@ -258,6 +267,11 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
         if (bits == 325U) {
             const auto img = strix::core::rot_lut325::pack({rows, cols, 1U}, w);
             const auto b = strix::core::rot_lut325::bytes(img);
+            return {b.begin(), b.end()};
+        }
+        if (bits == 225U) {
+            const auto img = strix::core::rot_lut225::pack({rows, cols, 1U}, w);
+            const auto b = strix::core::rot_lut225::bytes(img);
             return {b.begin(), b.end()};
         }
         const auto img = strix::core::rot_lut275::pack({rows, cols, 1U}, w);
@@ -357,6 +371,18 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             } else if (fmt == dc::RoutedFormat::rot_lut325) {
                 strix::ds41::hybrid_rot_lut::routed_reference(
                     strix::core::rot_lut325::View::open(g_span), strix::core::rot_lut325::View::open(u_span),
+                    strix::core::rot_lut325::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            } else if (fmt == dc::RoutedFormat::rot_lut225) {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut225::View::open(g_span), strix::core::rot_lut225::View::open(u_span),
+                    strix::core::rot_lut225::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            } else if (fmt == dc::RoutedFormat::rot_lut225_275) {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut225::View::open(g_span), strix::core::rot_lut225::View::open(u_span),
+                    strix::core::rot_lut275::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
+            } else if (fmt == dc::RoutedFormat::rot_lut225_325) {
+                strix::ds41::hybrid_rot_lut::routed_reference(
+                    strix::core::rot_lut225::View::open(g_span), strix::core::rot_lut225::View::open(u_span),
                     strix::core::rot_lut325::View::open(d_span), x_row, 1U, zero_id, 1U, shape.limit, out_span);
             } else {
                 strix::ds41::hybrid_rot_lut::routed_reference(
@@ -515,6 +541,9 @@ int main(int argc, char** argv) try {
         exercise_rot_lut(reader, dc::RoutedFormat::rot_lut275, "rot-lut275");
         exercise_rot_lut(reader, dc::RoutedFormat::rot_lut325, "rot-lut325");
         exercise_rot_lut(reader, dc::RoutedFormat::rot_lut275_325, "rot-lut275+325");
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut225, "rot-lut225");
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut225_275, "rot-lut225+275");
+        exercise_rot_lut(reader, dc::RoutedFormat::rot_lut225_325, "rot-lut225+325");
     }
     return 0;
 } catch (const std::exception& e) {

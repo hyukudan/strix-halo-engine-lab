@@ -30,7 +30,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
-| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325`, `rot-lut275`, `rot-lut275+325`, `rot-lut325+275`, `auto` | Bind the pack's routed-expert entries of the selected pair width(s) in place of the family's routed banks (a family with a routed launch site for the width only; first gate TURBO). Default `off`. |
+| `STRIX_HYBRID_ROT_LUT_ROUTED` | `off`, `rot-lut325`, `rot-lut275`, `rot-lut225`, `+` mixes (e.g. `rot-lut225+275+325`), `auto` | Bind the pack's routed-expert entries of the selected pair width(s) in place of the family's routed banks (a family with a routed launch site for the width only; first gate TURBO). Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
 | `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
 | `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |

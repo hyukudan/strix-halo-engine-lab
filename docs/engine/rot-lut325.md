@@ -339,6 +339,30 @@ banks at 2.75 bits and dense projections and the head 6-bit. `--cuda`
 codes plain entries of either pair width on the device, byte for byte the
 host coder's payload. A pack with a 2.75-bit entry has first gate TURBO.
 
+## RotLUT-2.25
+
+`rot-lut225-h64-pair-v1` (storage `strix.rot_lut225_h64@1`,
+[codec](../../include/strix/core/rot_lut225.hpp)) is the 2.25-bit member
+of the same H64 pair family (`kMagic = 0x01323252`, `R22` revision 1). A
+pair takes one 4-bit nibble (`(sign_x << 3) | (sign_y << 2) | (mag & 3)`)
+with no mask plane. One tile holds 2048 weights in 576 bytes (`9 x 64 B`):
+
+| Bytes | Per lane | Content |
+|---|---|---|
+| `[0, 512)` | 16 | the 32 pair nibbles (`uint4`); pair `4 * strip + j` in byte `4 * (strip / 2) + j`, low nibble for an even strip |
+| `[512, 576)` | 2 | the field: binary16 group scale and tag bits |
+
+A pair is one of 16 points: four first-quadrant magnitude pairs fitted
+offline (Lloyd with least-squares group scale and a diagonal point) to
+H64-rotated MXFP4 and Gaussian groups, mirrored independently by both
+signs. Each coordinate reads an 8-entry signed register table through a
+single `prmt.b32` (CUDA `sm_120`) or `v_perm_b32` (HIP `gfx1151`)
+instruction with no mask plane or XOR, feeding `__dp4a`,
+`v_dot4_i32_iu8`, or `v_wmma_i32_16x16x16_iu8` with zero scratch on
+`gfx1151`. In a pack, plan width word `225` and `--auto 225+6` select
+`rot-lut225` (including mixed `225+275+325` packs), with CPU, `--cuda`,
+`--cuda-fast`, and `--hip` coder support. First gate is TURBO.
+
 ## Testing
 
 Run `ctest --test-dir build -R "rot-lut(325|275|-pair)" --output-on-failure` for

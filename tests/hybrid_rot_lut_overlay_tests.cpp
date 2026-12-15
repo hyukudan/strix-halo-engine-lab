@@ -128,6 +128,11 @@ wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpo
                                   rl::build::code_plain_pair_matrix<rl::build::PairFormat275>(w, m.rows, m.columns));
             continue;
         }
+        if (e.bits == rl::kPair225Bits) {  // the same as rot-lut225 tiles
+            rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {},
+                                  rl::build::code_plain_pair_matrix<rl::build::PairFormat225>(w, m.rows, m.columns));
+            continue;
+        }
         rl::build::Recipe recipe;
         recipe.bits = e.bits;
         recipe.threads = 1;
@@ -206,16 +211,32 @@ void test_request() {
         check(!hy::request_from(lookup(env)).routed, "routed replacement off by word");
         check(bad(hy::kRoutedEnv, "rot-lut4") && bad(hy::kRoutedEnv, "1"), "unknown routed forms refused");
         env[hy::kRoutedEnv] = "rot-lut275";
-        check(hy::request_from(lookup(env)).routed275 && !hy::request_from(lookup(env)).routed, "the 2.75-bit routed replacement is its own word");
-        for (const char* mixed_word : {"rot-lut275+325", "rot-lut325+275", "auto"}) {
+        check(hy::request_from(lookup(env)).routed275 && !hy::request_from(lookup(env)).routed &&
+                  !hy::request_from(lookup(env)).routed225,
+              "the 2.75-bit routed replacement is its own word");
+        env[hy::kRoutedEnv] = "rot-lut225";
+        check(hy::request_from(lookup(env)).routed225 && !hy::request_from(lookup(env)).routed &&
+                  !hy::request_from(lookup(env)).routed275,
+              "the 2.25-bit routed replacement is its own word");
+        for (const char* mixed_word : {"rot-lut275+325", "rot-lut325+275"}) {
             env[hy::kRoutedEnv] = mixed_word;
             const hy::Request mr = hy::request_from(lookup(env));
-            check(mr.routed && mr.routed275 && hy::routed_word(mr) == "rot-lut275+325",
+            check(mr.routed && mr.routed275 && !mr.routed225 && hy::routed_word(mr) == "rot-lut275+325",
                   std::string("mixed routed selector word: ") + mixed_word);
         }
-        check(hy::routed_word(false, false) == "off" && hy::routed_word(true, false) == "rot-lut325" &&
-                  hy::routed_word(false, true) == "rot-lut275" && hy::routed_word(true, true) == "rot-lut275+325",
-              "routed_word covers all four routed combinations");
+        for (const char* all_word : {"rot-lut225+275+325", "rot-lut325+275+225", "auto"}) {
+            env[hy::kRoutedEnv] = all_word;
+            const hy::Request mr = hy::request_from(lookup(env));
+            check(mr.routed && mr.routed275 && mr.routed225 && hy::routed_word(mr) == "rot-lut225+275+325",
+                  std::string("all-widths routed selector word: ") + all_word);
+        }
+        check(hy::routed_word(false, false, false) == "off" && hy::routed_word(true, false, false) == "rot-lut325" &&
+                  hy::routed_word(false, true, false) == "rot-lut275" && hy::routed_word(false, false, true) == "rot-lut225" &&
+                  hy::routed_word(true, true, false) == "rot-lut275+325" &&
+                  hy::routed_word(false, true, true) == "rot-lut225+275" &&
+                  hy::routed_word(true, false, true) == "rot-lut225+325" &&
+                  hy::routed_word(true, true, true) == "rot-lut225+275+325",
+              "routed_word covers all eight routed combinations");
         const Env alone{{hy::kRoutedEnv, "rot-lut325"}};
         check(throws_invalid([&] { (void)hy::request_from(lookup(alone)); }), "the routed switch without the pack is refused by name");
     }
@@ -815,9 +836,11 @@ void test_routed(const std::string& dir, const wei::Digest256& checkpoint) {
 // The serving family (kFamily) declares no routed site and refuses the same pack.
 void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) {
     namespace ds = strix::ds41::hybrid_rot_lut;
-    check(!ds::kFamily.routed_site && !ds::kFamily.routed275_site, "ds41: the serving family declares no routed site");
-    check(ds::kRoutedFamily.routed_site && ds::kRoutedFamily.routed275_site && ds::kRoutedFamily.head_serves == ds::kFamily.head_serves,
-          "ds41: the routed family reads both pair widths and serves the same head");
+    check(!ds::kFamily.routed_site && !ds::kFamily.routed275_site && !ds::kFamily.routed225_site,
+          "ds41: the serving family declares no routed site");
+    check(ds::kRoutedFamily.routed_site && ds::kRoutedFamily.routed275_site && ds::kRoutedFamily.routed225_site &&
+              ds::kRoutedFamily.head_serves == ds::kFamily.head_serves,
+          "ds41: the routed family reads all three pair widths and serves the same head");
     const auto a = ds::parse_routed("blk.7.ffn_up_exps.weight#19");
     const auto b = ds::parse_routed("layers.42.ffn.experts.255.w2.weight");
     const auto c = ds::parse_routed("layers.0.ffn.experts.3.w3");
@@ -937,9 +960,10 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
         for (const char* word : {"rot-lut275+325", "auto"}) {
             const Env env{{hy::kPackEnv, path}, {hy::kCheckpointEnv, hex(checkpoint)}, {hy::kRoutedEnv, word}, {hy::kTierEnv, "turbo"}};
             const hy::Resolution res = hy::resolve(ds::kRoutedFamily, lookup(env), profile::Name::turbo, false);
+            const std::string want_word = std::string_view(word) == "auto" ? "rot-lut225+275+325" : "rot-lut275+325";
             check(res.request.routed && res.request.routed275 &&
-                      hy::describe(ds::kRoutedFamily, res).find("routed=rot-lut275+325 (requested; in place of ") != std::string::npos,
-                  std::string("ds41 routed describe names rot-lut275+325 for ") + word);
+                      hy::describe(ds::kRoutedFamily, res).find("routed=" + want_word + " (requested; in place of ") != std::string::npos,
+                  std::string("ds41 routed describe names ") + want_word + " for " + word);
             const hy::Resolution glm_res = hy::resolve(strix::glm::hybrid_rot_lut::kFamily, lookup(env), profile::Name::turbo, false);
             check(hy::describe(strix::glm::hybrid_rot_lut::kFamily, glm_res).find("routed=rot-lut325 (requested; in place of ") != std::string::npos,
                   std::string("glm routed describe caps to supported rot-lut325 for ") + word);
@@ -1106,8 +1130,57 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
         static auto bytes(const strix::core::rot_lut275::Image& i) { return strix::core::rot_lut275::bytes(i); }
         static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut275::View::open(b); }
     };
+    struct S225 {
+        static auto shape(unsigned r, unsigned c, unsigned e) { return strix::core::rot_lut225::Shape{r, c, e}; }
+        static auto pack(strix::core::rot_lut225::Shape s, std::span<const float> w) { return strix::core::rot_lut225::pack(s, w); }
+        static auto bytes(const strix::core::rot_lut225::Image& i) { return strix::core::rot_lut225::bytes(i); }
+        static auto open(std::span<const std::uint8_t> b) { return strix::core::rot_lut225::View::open(b); }
+    };
+    check_tp2_slice(S225{}, "ds41 tp2 rot-lut225");
     check_tp2_slice(S275{}, "ds41 tp2 rot-lut275");
     check_tp2_slice(S325{}, "ds41 tp2 rot-lut325");
+
+    // Three-width routed pack (225 + 275 + 325) and intra-layer 225+275 / 225+325 mix.
+    {
+        constexpr unsigned kTriLayers = 3U;
+        std::vector<Entry> tri_entries{{"output.weight", "head", 6U, 16U, 512U}};
+        for (unsigned l = 0; l < kTriLayers; ++l)
+            for (unsigned e = 0; e < experts; ++e)
+                for (unsigned m = 0; m < 3U; ++m) {
+                    const unsigned bits = l == 0U ? rl::kPair225Bits
+                                        : l == 1U ? (m != 2U ? rl::kPair225Bits : rl::kPair275Bits)
+                                                  : (m != 2U ? rl::kPair225Bits : rl::kPairBits);
+                    tri_entries.push_back(
+                        {name(l, e, m), "routed-expert", bits, m != 2U ? width : hidden, m != 2U ? hidden : width});
+                }
+        const std::string tri_path = dir + "/ds41-routed-225-275-325.rotlut-pack";
+        (void)write_pack(tri_path, checkpoint, tri_entries);
+        hy::Request req = request_for(tri_path, checkpoint, hy::Tier::turbo);
+        req.routed = req.routed275 = req.routed225 = true;
+        const Opened to = open(ds::kRoutedFamily, req);
+        const auto tplan = ds::plan_routed(to.overlay.sites(), kTriLayers, experts, hidden, width);
+        check(to.overlay.on() && to.overlay.summary().lut225_entries == 14U && to.overlay.summary().lut275_entries == 2U &&
+                  to.overlay.summary().lut325_entries == 2U &&
+                  to.overlay.summary().identity == "rot-lut225+275+325+rot-lut6-g32-v1" &&
+                  to.overlay.describe().find("routed-expert:18 matrices(rot-lut225+275+325,18 bound)") != std::string::npos &&
+                  tplan.replaced == 3U && tplan.width(0U) == hy::kRouted225Bits &&
+                  tplan.gate_up_width(1U) == hy::kRouted225Bits && tplan.down_width(1U) == hy::kRouted275Bits &&
+                  tplan.gate_up_width(2U) == hy::kRouted225Bits && tplan.down_width(2U) == hy::kRoutedBits,
+              "ds41 225+275+325: three-width pack summary, describe, uniform 225 and intra-layer 225+275/325 admitted");
+        const auto b225 = ds::routed_layer_bytes(hy::LayerPairWidths{hy::kRouted225Bits, hy::kRouted225Bits},
+                                                 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true);
+        const std::uint64_t mat_w = 5120ULL * 1152U * 384U;
+        check(b225.valid() && b225.gate == mat_w / 2048U * 576U && b225.down == b225.gate &&
+                  ds::routed_identity(hy::kRouted225Bits) == ds::kRoutedIdentity225 &&
+                  ds::routed_identity(hy::LayerPairWidths{hy::kRouted225Bits, hy::kRouted275Bits}) == ds::kRoutedIdentity225_275 &&
+                  ds::routed_identity(hy::LayerPairWidths{hy::kRouted225Bits, hy::kRoutedBits}) == ds::kRoutedIdentity225_325,
+              "ds41 225: routed_layer_bytes (576 B/tile) and identities");
+        // Verify PackTiles225 bind_tiles on layer 0.
+        rl::PackTiles225 tiles225;
+        check(static_cast<bool>(to.overlay.bind_tiles(*tplan.layers[0U][0U], tiles225)) &&
+                  tiles225.shape == strix::core::rot_lut225::Shape{width, hidden, 1U},
+              "ds41 225: overlay.bind_tiles(PackTiles225)");
+    }
 
     // Intra-layer asymmetric pair widths (P0.2):
     //   layer 0: gate/up @ 275 + down @ 325 (admitted)
@@ -1388,7 +1461,11 @@ void test_auto_plan_hybrid_roles(const std::string& dir) {
         const std::string pack_path = dir + "/auto-" + tag + ".rotlut-pack";
         (void)write_pack(pack_path, ckpt_digest, entries);
         hy::Request req = request_for(pack_path, ckpt_digest, hy::Tier::turbo);
-        if (include_routed) req.routed = (mix == ap::Mix::lut325_6), req.routed275 = (mix == ap::Mix::lut275_6);
+        if (include_routed) {
+            req.routed = (mix == ap::Mix::lut325_6);
+            req.routed275 = (mix == ap::Mix::lut275_6);
+            req.routed225 = (mix == ap::Mix::lut225_6);
+        }
         const Opened opened = open(family, req);
         check(opened.overlay.on() && opened.overlay.sites().size() == entries.size(),
               tag + ": Overlay::open admits the auto-planned pack without role mismatch: " + opened.log);
@@ -1408,6 +1485,10 @@ void test_auto_plan_hybrid_roles(const std::string& dir) {
                  {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.1.engram_kv.weight",
                   "layers.0.ffn.shared_experts.w1.weight", "layers.0.ffn.experts.0.w1.weight"},
                  ap::Mix::lut275_6, true);
+    check_family("ds41-safetensors-225", ds::kRoutedFamily,
+                 {"lm_head.weight", "layers.0.attn.wq_a.weight", "layers.1.engram_kv.weight",
+                  "layers.0.ffn.shared_experts.w1.weight", "layers.0.ffn.experts.0.w1.weight"},
+                 ap::Mix::lut225_6, true);
     // Verify auto_plan leaves indexer and attn_compressor untouched (protected in BF16).
     {
         const std::vector<std::pair<std::string, const SourceMatrix*>> items{
