@@ -52,6 +52,10 @@ struct ReaderOptions {
     unsigned ring_depth = 256;              // reads in flight on the queue (0: worker threads)
 };
 
+// Shared default CLOCK payload cache budget for Engram row readers: min(MemAvailable / 64, requested MiB),
+// governed by STRIX_ENGRAM_PAYLOAD_CACHE_MIB (default 256 MiB, 0 disables caching, max 2048 MiB).
+[[nodiscard]] std::uint64_t default_payload_cache_budget(std::uint64_t default_mib = 256U);
+
 class RowReader {
 public:
     RowReader(const std::filesystem::path& file, std::vector<Table> tables, const ReaderOptions& options);

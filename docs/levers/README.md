@@ -689,6 +689,7 @@ Removal candidates, not proven dead.
 | `STRIX_DSRTX_STEP0_STATE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_EAGER_CODE_LOAD` | text | site | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | flag | site | unclassified | `docs/engine/kernels/q4k-a8g32-native-gate-up.md` |
+| `STRIX_ENGRAM_PAYLOAD_CACHE_MIB` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_STAGGER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ENGRAM_WINDOW_READ` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DRAFT_DEPTH` | text | site | profile | **UNDOCUMENTED** |
@@ -1231,6 +1232,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_FIRST` | flag | on | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |
+| `STRIX_HY4_MTP_COMPACT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_A8_PRODUCER` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_ROUTER_WMMA` | text | site | profile | `docs/models/hy4-flash/README.md` |

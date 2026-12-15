@@ -391,6 +391,10 @@ struct Forward::Impl {
         std::uint32_t* qtail = nullptr;  // q_image: [k] = row of query row k's rope tail in pr.qt read as rope-wide rows
         std::uint8_t *erows = nullptr, *gate_off = nullptr;
         float *e = nullptr, *kvout = nullptr;
+        // Shared temporary sliding-window ring sized for prompt windows (rmax = 4096 -> 8,192 rows = 9 MiB total),
+        // decoupling per-slot persistent SWA rings (1,024 rows = 33.75 MiB/slot) from prompt_rows (8x UMA savings).
+        std::uint16_t* swa_latent = nullptr;
+        std::uint32_t swa_ring = 0;
     } pr;
     // pf_a8_producer: A8 rows already stored for the FP32 rows [rows][width] at x (by the norm that wrote x, or by a pre-op
     // quantiser for rows never written as FP32). q8a8_rows takes a row range of a live slot instead of quantising; a slot is
@@ -452,6 +456,16 @@ struct Forward::Impl {
         mem.emplace_back(count * sizeof(T));
         return mem.back().as<T>();
     }
+    bool free_device(const void* p) {
+        if (!p) return false;
+        for (auto it = mem.begin(); it != mem.end(); ++it) {
+            if (it->p == p) {
+                mem.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
 
     const Tensor& t(const std::string& name) const {
         const auto it = w.find(name);
@@ -492,7 +506,9 @@ struct Forward::Impl {
                 if (ti.name == "per_layer_token_embd.weight") {  // the Engram table stays in host pages: read by row
                     engram_reader = std::make_unique<strix::engram::RowReader>(
                         part, std::vector<strix::engram::Table>{{ti.absolute_offset, ti.dimensions.at(1)}},
-                        strix::engram::ReaderOptions{.row_bytes = static_cast<std::uint32_t>(ti.dimensions.at(0))});
+                        strix::engram::ReaderOptions{
+                            .row_bytes = static_cast<std::uint32_t>(ti.dimensions.at(0)),
+                            .payload_cache_bytes = strix::engram::default_payload_cache_budget()});
                     continue;
                 }
                 if (!wanted(ti.name)) continue;
@@ -600,17 +616,18 @@ struct Forward::Impl {
         pf_store_epilogue = strix::envcfg::flag("STRIX_HY4_PF_STORE_EPILOGUE", true);
         pf_mha = strix::envcfg::flag("STRIX_HY4_PF_MHA", false);
         pf_a8_producer = strix::envcfg::flag("STRIX_HY4_PF_A8_PRODUCER", true);
-        const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // rows a launch / verify pass may write (ring sizes)
+        const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // indexed token ring sized for prompt/verify
+        const std::uint32_t swa_rows = std::max<std::uint32_t>(1U, vr.max);  // persistent SWA ring decoupled from rmax (1024 rows)
         state_launch_rows = launch_rows;
         std::vector<std::uint32_t> seq(context + 1U);
         std::iota(seq.begin(), seq.end(), 0U);
         check(hipMemcpy(iota, seq.data(), seq.size() * 4U, hipMemcpyHostToDevice), "iota upload");
         check(hipMemset(flag, 0, 4), "flag clear");
-        // caches: the plan's layouts (sliding ring / indexed by position), one position per launch
+        // caches: the plan's layouts (compact sliding ring / indexed by position)
         latent.assign(c.layers, nullptr);
         latent_rows.assign(c.layers, {});
         for (std::uint32_t l = first; l < last; ++l) {
-            const auto k = layer_caches(c, l, context, launch_rows);
+            const auto k = layer_caches(c, l, context, c.indexed[l] == 0U ? swa_rows : launch_rows);
             latent_rows[l] = k.latent;
             latent[l] = alloc<std::uint16_t>(k.latent_rows * k.latent.width);
             state_regions.push_back({"latent." + std::to_string(l), latent[l], std::size_t{k.latent_rows} * k.latent.width * 2U});
@@ -718,6 +735,8 @@ struct Forward::Impl {
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
         pr.erows = alloc<std::uint8_t>(R * eh); pr.gate_off = alloc<std::uint8_t>(R);
         pr.e = alloc<float>(R * eh); pr.kvout = alloc<float>(R * 5U * h);
+        pr.swa_ring = strix::attn::cache_rows::window_ring(c.window, rmax);
+        pr.swa_latent = alloc<std::uint16_t>(std::size_t{pr.swa_ring} * row);
         std::vector<std::uint32_t> slot4(group_cap + 1U);
         for (std::size_t g4 = 0; g4 < slot4.size(); ++g4) slot4[g4] = static_cast<std::uint32_t>(g4 * kIdxRatio);
         pr.iota4 = alloc<std::uint32_t>(slot4.size());
@@ -823,13 +842,16 @@ struct Forward::Impl {
         check(strix::hip_rot_lut::family::project_rows(rot_head, x, R, rot_scratch, y, s), "rot-lut head");
         return true;
     }
-    // FAST weights.head.q8_0@1: the BF16 output head gets a Q8_0 copy at load (shared transcode core::convert_bf16_q8_0,
-    // ggml quantize_row_q8_0_ref rule, host reference core/iu4_onfly.hpp). The last prompt row, step, verify rows
-    // and drafter calls through linear("output.weight") or its row forms use this same copy with FP32 inputs.
+    // FAST weights.head.q8_0@1: transcode BF16 output.weight to Q8_0 once at load and immediately free the 742 MB BF16
+    // source so no duplicate output.weight buffer remains resident in UMA.
     void build_head_q8() {
         if (rot_head.rows != 0U) return;  // the rot-lut head replaces the decode head: no Q8_0 copy is made
         if (!head_q8_on || w.find("output.weight") == w.end()) return;
-        const auto& tw = t("output.weight");
+        const auto tw = t("output.weight");
+        if (tw.type == 8U) {
+            head_q8 = tw.p;
+            return;
+        }
         if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 head q8: BF16 [K % 32] head");
         const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
         const std::size_t bytes = row_bytes(8U, K) * N;
@@ -838,9 +860,59 @@ struct Forward::Impl {
               "head q8 convert");
         check(hipStreamSynchronize(s), "head q8 convert sync");
         head_q8 = d;
+        w["output.weight"] = Tensor{d, 8U, tw.dims, bytes};
+        const bool freed = free_device(tw.p);
         report.queue_line += "decode head weights.head.q8_0@1 source_GiB=" + std::to_string(static_cast<double>(tw.bytes) / 1073741824.0) +
                              " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) +
+                             " freed_source=" + (freed ? "1" : "0") +
                              " input=f32 sites=prompt_last,step,verify,shared_draft_head\n";
+    }
+    // Drafter-only compaction of blk.<layers> (blk.42) MTP routed experts: existing Q4_K_M packs ship blk.42 experts
+    // unquantized in BF16 (6.97 GiB). Transcode BF16 -> Q4_0 (~1.97 GiB, -5.00 GiB UMA) or Q8_0 (~3.71 GiB) at load
+    // and free the BF16 source immediately. Pre-quantized checkpoints (Q4_K/Q6_K/Q8_0/Q4_0) are left untouched.
+    // Target tokens are unaffected (MTP is strictly a drafter verified by the target). Governed switch: STRIX_HY4_MTP_COMPACT.
+    void compact_nextn_experts() {
+        if (!nx.on) return;
+        const char* raw = strix::envcfg::text("STRIX_HY4_MTP_COMPACT");
+        const std::string_view mode = (raw != nullptr && *raw != '\0') ? std::string_view(raw) : std::string_view("q4_0");
+        if (mode == "off" || mode == "0" || mode == "bf16") return;
+        const std::uint32_t dst_type = (mode == "q8_0" || mode == "q8") ? 8U
+                                     : (mode == "q4_0" || mode == "q4" || mode == "1") ? 2U : 0U;
+        if (dst_type == 0U)
+            throw std::invalid_argument("STRIX_HY4_MTP_COMPACT expects q4_0, q8_0 or off, got: " + std::string(mode));
+        const std::uint32_t L = c.layers;
+        std::uint64_t src_bytes = 0, dst_bytes = 0;
+        std::size_t converted = 0;
+        for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            const std::string name = blk(L, suffix);
+            const auto it = w.find(name);
+            if (it == w.end() || it->second.type != kTypeBf16 || it->second.dims.size() != 3U) continue;
+            const auto tw = it->second;
+            const auto K = static_cast<std::uint32_t>(tw.dims[0]);
+            const auto rows_total = static_cast<std::uint64_t>(tw.dims[1]) * tw.dims[2];
+            if (K % 32U != 0U || rows_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) continue;
+            const std::size_t out_bytes = row_bytes(dst_type, K) * rows_total;
+            auto* d = alloc<std::uint8_t>(out_bytes);
+            if (dst_type == 2U)
+                check(strix::core::convert_bf16_q4_0(reinterpret_cast<const std::uint16_t*>(tw.p),
+                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
+                      "mtp compact q4_0 convert");
+            else
+                check(strix::core::convert_bf16_q8_0(reinterpret_cast<const std::uint16_t*>(tw.p),
+                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
+                      "mtp compact q8_0 convert");
+            check(hipStreamSynchronize(s), "mtp compact sync");
+            it->second = Tensor{d, dst_type, tw.dims, out_bytes};
+            (void)free_device(tw.p);
+            src_bytes += tw.bytes;
+            dst_bytes += out_bytes;
+            ++converted;
+        }
+        if (converted != 0U) {
+            report.queue_line += "mtp blk." + std::to_string(L) + " compact=" + std::string(mode) +
+                                 " tensors=" + std::to_string(converted) +
+                                 " saved_GiB=" + std::to_string(static_cast<double>(src_bytes - dst_bytes) / 1073741824.0) + "\n";
+        }
     }
     // pf_router_wmma: one FP16 image per FP32 router of this rank (shared moe_core::router_f16_wmma::convert_weights, RNE).
     // A router that is not FP32 [hidden][experts] (STRIX_HY4_ROUTER_BF16 compacts it) keeps the exact rows path, by name.
@@ -1662,7 +1734,7 @@ struct Forward::Impl {
             float* const raw = par ? tp.moe + m.raw_mine : rawdots;
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
-            if (wg.type == kTypeBf16) {  // the next-token block: BF16 slices by the shared dense rows (the A8 form has no BF16)
+            if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U) {  // next-token block (BF16 or compact Q8_0/Q4_0)
                 experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
                 const std::uint64_t I = c.expert_ff;
@@ -2029,10 +2101,11 @@ struct Forward::Impl {
     // Expanded MHA (FAST). The norm already rounded each latent to BF16. Widening the committed
     // ring restores its FP32 bits even after an owner change, prefix restore or scalar lead.
     // The current rows' store and both consumers of this one A8 pack share the same stream.
-    void attention_mha_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R) {
+    void attention_mha_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R, std::uint16_t* lat_buf,
+                            strix::attn::cache_rows::Rows lat_spec) {
         using MP = SwaMhaPolicy;
         const auto keys = cr::aligned_window<kMhaKeyTile>(strix::attn_core::mask::window_lo(p0, c.window), p0 + R);
-        const cr::WindowPrefix<MP::kLat> input{latent[l], latent_rows[l], keys};
+        const cr::WindowPrefix<MP::kLat> input{lat_buf, lat_spec, keys};
         if (!input.valid()) throw std::logic_error("hy4 hip forward: expanded keys exceed the retained latent ring");
         const std::uint32_t kl = MP::kLat, H = MP::kHeads;
         const strix::ops::a8::Rows packed{pr.codes, pr.deltas, pr.sums, strix::a8_row_pitch(kl)};
@@ -2043,8 +2116,8 @@ struct Forward::Impl {
         };
         expand(kb_t[l], H * MP::kNope, mha_k);
         expand(t(blk(l, "attn_v_b.weight")).p, H * MP::kDim, mha_v);
-        const MP::Args a{pr.qv, mha_k, mha_v, latent[l], t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0,
-                         c.window, latent_rows[l].ring - 1U, keys};
+        const MP::Args a{pr.qv, mha_k, mha_v, lat_buf, t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0,
+                         c.window, lat_spec.ring - 1U, keys};
         strix::attn_core::dense::launch<MP>(a, H, s);
         check(hipGetLastError(), "mha flash rows launch");
     }
@@ -2073,11 +2146,37 @@ struct Forward::Impl {
             check(hipMemcpy2DAsync(pr.ckv, row * 4U, pr.ckn, kl * 4U, kl * 4U, R, hipMemcpyDeviceToDevice, s), "latent scatter");
         }
         rp::launch<rp::Round::bf16>({pr.ckv, R, 1U, row, row, kl, rope / 2U, cs, sn, pp, false}, s);
-        check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
+        // Compact persistent SWA ring (1,024 rows) + shared temporary prompt ring (8,192 rows):
+        // stage halo [halo_lo, p0) + R new rows into pr.swa_latent, attend, and persist trailing rows into latent[l].
+        std::uint16_t* active_lat = latent[l];
+        cr::Rows active_spec = latent_rows[l];
+        if (!idx && pr.swa_latent != nullptr && latent_rows[l].ring < pr.swa_ring) {
+            active_lat = pr.swa_latent;
+            active_spec = {row, pr.swa_ring};
+            const std::uint32_t win_lo = strix::attn_core::mask::window_lo(p0, c.window);
+            const std::uint32_t halo_lo = pf_mha ? (win_lo & ~(kMhaKeyTile - 1U)) : win_lo;
+            const std::uint32_t src_ring = latent_rows[l].ring;
+            for (std::uint32_t q = halo_lo; q < p0;) {
+                const std::uint32_t s_off = q & (src_ring - 1U);
+                const std::uint32_t d_off = q & (pr.swa_ring - 1U);
+                const std::uint32_t chunk = std::min({p0 - q, src_ring - s_off, pr.swa_ring - d_off});
+                check(hipMemcpyAsync(pr.swa_latent + std::size_t{d_off} * row, latent[l] + std::size_t{s_off} * row,
+                                     std::size_t{chunk} * row * sizeof(std::uint16_t), hipMemcpyDeviceToDevice, s),
+                      "swa halo stage");
+                q += chunk;
+            }
+            check(dcr::store_rows({pr.ckv, row, pp, 0U, R, active_spec, active_lat, flag}, s), "latent prompt ring store");
+            const std::uint32_t tail = std::min(R, src_ring);
+            const std::uint32_t tail_off = R - tail;
+            check(dcr::store_rows({pr.ckv + std::size_t{tail_off} * row, row, pp + tail_off, 0U, tail, latent_rows[l], latent[l], flag}, s),
+                  "latent compact ring commit");
+        } else {
+            check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
+        }
         if (idx) index_keys_rows(l, p0, R);
         const std::size_t n = std::size_t{R} * H * vd;
         if (pf_mha && !idx) {  // expanded-MHA form (FAST lever): pr.qv + the latent rows -> pr.o FP32
-            attention_mha_rows(l, p0, R);
+            attention_mha_rows(l, p0, R, active_lat, active_spec);
         } else {
             // absorbed query per head: K_b image (256 wide; the rope tail meets zero weights) x the q head row, batched over heads
             if (q_image) {
@@ -2107,7 +2206,7 @@ struct Forward::Impl {
                     strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (R - nd) * DsaSpec::kGroups, s, kIndexListStride);
                 }
             } else {
-                SwaPolicy::Args a{latent[l], nullptr, nullptr, 0U, p0, c.window, latent_rows[l].ring - 1U, pr.qt, sinks, pr.olat};
+                SwaPolicy::Args a{active_lat, nullptr, nullptr, 0U, p0, c.window, active_spec.ring - 1U, pr.qt, sinks, pr.olat};
                 strix::attn_core::sparse::launch_flash_rows<SwaPolicy, 32U>(a, R * SwaSpec::kGroups, s, std::min(p0 + R, c.window));
             }
             check(hipGetLastError(), "flash rows launch");
@@ -2857,22 +2956,26 @@ struct Forward::Impl {
         return nx.logits;
     }
 
-    // The shared MTP draft head over a Q8_0 (Q4_0) copy of every output.weight row (BF16 source), built at first use.
+    // The shared MTP draft head over output.weight (reusing Q8_0 head_q8 directly with 0 extra bytes when q8 is selected,
+    // or building compact Q4_0 directly from Q8_0/BF16 without requiring a duplicate BF16 output.weight).
     strix::HipMtpDraftHead& draft_head() {
         auto& slot = nx.head == NextnHead::q4 ? nx.q4 : nx.q8;
         if (!slot) {
             const auto& head = t("output.weight");
-            if (head.type != kTypeBf16 || head.dims.size() != 2U || head.dims[0] != c.hidden || head.dims[1] != c.vocab)
-                throw std::runtime_error("hy4 hip forward: the q8 / q4 draft head gathers a BF16 output.weight [vocab][hidden]");
+            const bool is_q8 = head.type == 8U;
+            if ((!is_q8 && head.type != kTypeBf16) || head.dims.size() != 2U || head.dims[0] != c.hidden || head.dims[1] != c.vocab)
+                throw std::runtime_error("hy4 hip forward: the q8 / q4 draft head needs BF16 or Q8_0 output.weight [vocab][hidden]");
             strix::HipMtpDraftHeadConfig cfg;
             cfg.hidden_size = c.hidden;
             cfg.vocab_size = c.vocab;
             cfg.max_depth = nx.round_feed ? std::min(vr.max, Forward::kMtpPassRows) : 1U;
-            cfg.full = false;
-            cfg.source = strix::HipMtpDraftHeadSource::bf16;
+            cfg.source = is_q8 ? strix::HipMtpDraftHeadSource::q8_0 : strix::HipMtpDraftHeadSource::bf16;
             cfg.q4 = nx.head == NextnHead::q4;
-            cfg.base_tokens.resize(c.vocab);
-            for (std::uint32_t i = 0; i < c.vocab; ++i) cfg.base_tokens[i] = i;  // every row: ids identity
+            cfg.full = is_q8 && !cfg.q4;  // reuse resident Q8_0 head directly (0 extra bytes)
+            if (!cfg.full) {
+                cfg.base_tokens.resize(c.vocab);
+                for (std::uint32_t i = 0; i < c.vocab; ++i) cfg.base_tokens[i] = i;  // every row: ids identity
+            }
             slot = std::make_unique<strix::HipMtpDraftHead>(head.p, std::move(cfg), static_cast<void*>(s));
         }
         return *slot;
@@ -3154,6 +3257,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
         throw std::invalid_argument("hy4 hip forward: the next-token block needs a whole-model rank of a pack that carries it");
     check(hipStreamCreateWithFlags(&impl_->s, hipStreamNonBlocking), "stream");
     impl_->load(o.parts);
+    impl_->compact_nextn_experts();
     impl_->allocate();
     impl_->build_rot_lut();
     impl_->build_head_q8();

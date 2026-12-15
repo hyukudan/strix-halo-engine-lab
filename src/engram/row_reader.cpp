@@ -1,9 +1,11 @@
 #include "strix/engram/row_reader.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/file_snapshot.hpp"
 #include "core/direct_row_fetch.hpp"
 
 #include <chrono>
 #include <algorithm>
+#include <fstream>
 
 #include <cerrno>
 #include <cstdlib>
@@ -420,6 +422,24 @@ ReaderStats RowReader::stats() const {
         s.cache_evictions = cache_->evictions;
     }
     return s;
+}
+
+std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
+    const auto mib = ::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", default_mib, 0U, 2048U);
+    if (mib == 0U) return 0U;
+    std::uint64_t budget = mib << 20U;
+#if !defined(_WIN32)
+    std::ifstream info("/proc/meminfo");
+    std::string key, unit;
+    std::uint64_t kib = 0;
+    while (info >> key >> kib >> unit) {
+        if (key == "MemAvailable:") {
+            budget = std::min<std::uint64_t>(budget, (kib * 1024ULL) / 64ULL);
+            break;
+        }
+    }
+#endif
+    return budget;
 }
 
 } // namespace strix::engram
