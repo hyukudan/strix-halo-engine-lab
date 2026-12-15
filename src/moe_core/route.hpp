@@ -47,7 +47,11 @@ __device__ __forceinline__ void route_topk(const Policy& policy) {
 // -inf, which would otherwise silently become a zero-probability expert).
 __device__ __forceinline__ float route_input_logit(float z, bool) { return z; }
 __device__ __forceinline__ float route_input_logit(float z, moe::Expansion) {
+#if defined(_MSC_VER) && defined(__CUDACC__) && !defined(__HIPCC__)
     return isfinite(z) ? z : __builtin_bit_cast(float, std::uint32_t{0x7fc00000U});
+#else
+    return __builtin_isfinite(z) ? z : __builtin_bit_cast(float, std::uint32_t{0x7fc00000U});
+#endif
 }
 
 __device__ __forceinline__ void publish_softmax_selection(bool normalize, std::uint32_t,
