@@ -72,6 +72,7 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
     const auto known = known_.find(digest);
     if (known != known_.end()) {
         if (known->second.layout.role.size() > budget) over_budget(known->second.layout.role.size());
+        known->second.last_use = ++clock_;
         lease = interner_.find(digest);
         if (lease) {
             bump(&Stats::lease_hits);
@@ -151,7 +152,13 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
         }
         span.grid_h = k.grid_h;
         span.grid_w = k.grid_w;
-        if (known_.size() >= kKnownCap) known_.clear();
+        // Another thread may have published this digest during host preprocessing.
+        if (known_.size() >= kKnownCap && !known_.contains(digest)) {
+            known_.erase(std::min_element(known_.begin(), known_.end(), [](const auto& a, const auto& b) {
+                return a.second.last_use < b.second.last_use;
+            }));
+        }
+        k.last_use = ++clock_;
         known_[digest] = std::move(k);
     }
     span.layout = lease.ids();

@@ -318,6 +318,32 @@ int main(int argc, char** argv) {
         CHECK(again.cache_hit && concurrent.stats().lease_hits == 1U);
     }
 
+    // Refresh the oldest layout just before overflow. It must survive, while the
+    // next oldest must pass through host preprocessing again.
+    {
+        ImageToy local(tower);
+        session::EmbedInterner handles;
+        EmbedCache entries;
+        ApiMediaOptions options;
+        options.placeholder = "<image>";
+        options.max_rows = 64;
+        options.lm_width = 8;
+        ApiMediaBridge bounded(local, backend, tower.w, &entries, handles, options);
+        auto item = item_of(png, 0);
+        const auto visit = [&](unsigned index) {
+            item.digest[0] = static_cast<std::uint8_t>(index);
+            item.digest[1] = static_cast<std::uint8_t>(index >> 8U);
+            (void)bounded.encode(item, 64);
+        };
+        for (unsigned i = 0; i < 4096; ++i) visit(i);
+        visit(0);
+        visit(4096);
+        visit(0);
+        CHECK(local.decoded == 4097U);
+        visit(1);
+        CHECK(local.decoded == 4098U);
+    }
+
     // SerialMedia: tensors the adapter read from the weight source stay valid after construction and at encode time
     // (regression: the source was a constructor local, so every such view dangled).
     {
