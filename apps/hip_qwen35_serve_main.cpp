@@ -539,6 +539,7 @@ int main(int argc, char** argv) {
             if (q::hip_profile::finish(q::hip_profile::App::decode, arithmetic.prefill, options.inspect,
                                        &arithmetic.decode_kv.kv, plan.dump())) return 0;
             q::HipEngineOptions engine;
+            engine.loop_adapter = true;
             engine.max_positions = options.engine.max_positions;
             engine.packed_paged_kv = false;
             q::hip_profile::apply_window(q::hip_profile::App::decode, arithmetic.prefill, options.prefill);

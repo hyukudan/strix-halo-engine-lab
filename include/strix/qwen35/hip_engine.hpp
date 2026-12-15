@@ -77,6 +77,7 @@ struct HipEngineOptions {
     // cache instead of re-streaming it per 8 rows; Q8_0 / BF16 keep 16-row sweeps; exact decode attention, GDN dims rows =
     // window). Every row is bitwise the 16-row result by construction (and by the tickets above).
     bool wide_exact = true;
+    bool loop_adapter = false;  // planned before load, so native-only flash buffers can be omitted
     bool prefill_allocation = false;  // FAST/TURBO CLI opt-in to the packbits projection allowlist
     // Owned layer range [layer_begin, layer_end) of a multi-rank layer split (layer_end 0 = every layer: one rank, today's
     // engine). Only the owned layers' weights, KV cache and recurrent state are loaded; the embedding is loaded when the

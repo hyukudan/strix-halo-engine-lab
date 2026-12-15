@@ -620,7 +620,7 @@ void HipEngine::Impl::loop_add(float* acc, const float* rhs, std::size_t count) 
 
 // A visit has its own recurrent state and folded adapter slot. Only its position-independent FFN can replay.
 void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad,
-                                 LoopWindow& window) {
+                                 LoopWindow& window, bool cache_only) {
     using S = core::AdapterSite;
     const unsigned l = visit.physical_layer, slot = visit.pass ? visit.pass - 1U : 0U;
     // Materialize x in the producing FFN before the anchor, every pass boundary (m_prev or loopcd),
@@ -659,6 +659,11 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
         loop_lora_inputs(ad, false, slot, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+        if (cache_only) {
+            attn_core::dense_decode::launch_kv<256>(p, kk, vv, reinterpret_cast<const float*>(y.knorm.data),
+                                                    y.k_cache, y.v_cache, stream);
+            return;
+        }
         attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
                                              reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
         linear(y.o, ctx, proj, n, stream, wide, iu4);
@@ -706,7 +711,7 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
 // before each core layer the mixer over rmsnorm(m), then the layer on its own state with the LoRA scale of the pass.
 // After the last pass the extrapolation from m of the previous pass (thinking rows), then the coda and the head.
 HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                      bool packed) {
+                      bool packed, bool last_kv_only) {
     if (packed || first != 0U || last != cfg.layers)
         throw std::invalid_argument("looped depth: one lane over the whole model only");
     static_assert(kMaxRows <= core::ThinkingRows::mask_rows);
@@ -768,7 +773,12 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
         } else if (P.is_core(l)) {
             ad = nullptr;  // pass 0 of the core range is stock
         }
-        loop_layer(visit, n, pos, ad, window);
+        const bool cache_only = last_kv_only && v + 1U == P.visits() && l >= P.end;
+        loop_layer(visit, n, pos, ad, window, cache_only);
+        if (cache_only) {
+            ++prefill_kv_windows;
+            break;
+        }
         if (l + 1U == P.first && pass == 0U) {  // anchor a and the anchor half of the entry projection (once per window)
             HK(hipMemcpyAsync(lp.anchor, x, row_bytes, hipMemcpyDeviceToDevice, stream));
             rmsnorm(lp.anchor, lp.norm_a, H, core::kAdapterNormEps, lp.na, n, stream);
@@ -812,7 +822,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                      const ResidentDecodeRow* resident, bool last_kv_only) {
     if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
     if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
-    if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
+    if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty(), last_kv_only);
     if (first >= last || first < own_begin || last > own_end)
         throw std::invalid_argument("layer range must be non-empty and inside the owned range");
     if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))

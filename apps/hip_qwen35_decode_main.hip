@@ -332,6 +332,7 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
+    opt.loop_adapter = looped;
     if (!looped) opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.base_profile());
     opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.base_profile());
     opt.max_positions = maxpos;

@@ -736,7 +736,7 @@ void HipEngine::Impl::load(const std::string& path) {
             load_a4(RS, unsigned(maxin), std::nullopt);
         }
         // flash attention of the wide windows: geometry the shared adapter is instantiated for (Dim 256, GQA group 6)
-        if (D == 256U && cfg.heads == 6U * cfg.kv_heads) {
+        if (!opt.loop_adapter && D == 256U && cfg.heads == 6U * cfg.kv_heads) {
             vt_stride = (opt.max_positions + 15U) / 16U * 16U;
             for (unsigned l = own_begin; l < own_end; ++l)
                 if (gdn_index[l] == ~0U) alloc0(&L[l].v_t, std::size_t(KW) * vt_stride * 2U);
@@ -933,8 +933,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     next.ta = rows(rank_max);
     next.t = rows(rank_max);
     next.t_floats = mul(rank_max, RS);
-    next.g = rows(I);
-    next.u = rows(I);
+    // Adapter and ordinary FFNs are mutually exclusive within a visit on the same stream.
+    next.g = wide.g ? wide.g : rows(I);
+    next.u = wide.u ? wide.u : rows(I);
     if (RS > core::ThinkingRows::mask_rows) {
         next.think_dev = next.loop_alloc<std::uint8_t>(RS);
         void* host = nullptr;

@@ -10,7 +10,7 @@ namespace strix::qwen35 {
 
 HipRowsOut HipEngine::Impl::prefill(const std::uint32_t* tokens, unsigned n, LogitRows want,
                    std::span<const std::uint32_t> taps) {
-    if (!opt.prefill_liveness || tp.on || lp.on || stage_begin != 0U || stage_end != cfg.layers)
+    if (!opt.prefill_liveness || tp.on || stage_begin != 0U || stage_end != cfg.layers)
         return run(tokens, n, want, false);
     const bool final_kv = gdn_index[cfg.layers - 1U] == ~0U;
     const auto plan = plan_prefill_window(cfg.layers, final_kv, want, mtp.ok, taps);

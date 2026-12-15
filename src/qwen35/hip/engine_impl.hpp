@@ -730,10 +730,10 @@ struct HipEngine::Impl {
                           const std::array<float*, core::kLoraInputSites>& outs, unsigned n);
     void loop_add(float* acc, const float* rhs, std::size_t count);
 
-    void loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window);
+    void loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window, bool cache_only);
 
     HipRowsOut run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                          bool packed);
+                          bool packed, bool last_kv_only = false);
 
     struct ResidentDecodeRow {
         const std::uint32_t* input = nullptr;
