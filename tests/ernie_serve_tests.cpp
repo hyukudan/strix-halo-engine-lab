@@ -566,12 +566,18 @@ void score_demand() {
     const Case presence{{1.5, 0, 1, {}}, {0, 2}, {1, 2, 1, 1, 1}};
     const Case frequency{{0, 0.6, 1, {}}, {0, 2}, {1, 1, 2, 1, 2, 1}};
     const Case repetition{{0, 0, 2, {}}, {0, 1}, {2, 1, 1, 1}};
-    const Case bias{{0, 0, 1, {{2U, 1.5}}}, {0, 2}, {2, 2, 2}};
+    // Avoid GCC 13's maybe-uninitialized diagnostic for the nested vector aggregate.
+    const auto biased = [](unsigned id, double value) {
+        sv::LogitTransform policy{};
+        policy.bias.emplace_back(id, value);
+        return policy;
+    };
+    const Case bias{biased(2U, 1.5), {0, 2}, {2, 2, 2}};
     const Case plain{{}, {0, 2}, {1, 1, 1}};
     const Case scored{{}, {3, 1}, {3, 3}, true};
     // An old scored row has its peak on 3. Biasing 1 by 0.5 selects 1
     // only on the fresh row, and biasing 2 by 1.5 flips its raw winner.
-    const Case fresh{{0, 0, 1, {{1U, 0.5}}}, {0, 2}, {1}};
+    const Case fresh{biased(1U, 0.5), {0, 2}, {1}};
     const Case sampled_bias{bias.policy, bias.prompt, bias.expected, true};
     const auto run = [&](std::initializer_list<Case> cases, bool ids_only) {
         FakeSlot* slot = nullptr;
