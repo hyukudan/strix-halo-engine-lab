@@ -3128,14 +3128,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         if (P0 == 0U) m.hasher->reset();
         if (m.hasher->positions() != P0) throw std::logic_error("deepseek41 prefill: Engram history out of step");
         const std::uint32_t per_token = m.hasher->layers() * engram_cols;
-        std::vector<std::uint64_t> ids(std::size_t{T} * per_token), one(per_token);  // [row][layer][column] of this run (a group pass: of every member's rows)
+        // Windows enumerate local rows in token order. Keep history for every position, table IDs only for this rank.
+        std::vector<std::uint64_t> ids(std::size_t{Tn} * per_token);
+        std::size_t next_local = 0;
         // Gate only: plain history is the negative control; a full padding sequence is the dead-row oracle.
         std::optional<ds41::EngramHasher> plain_hasher;
-        std::vector<std::uint64_t> padding_row, plain_row;
+        std::vector<std::uint64_t> padding_row, plain_row, oracle_row;
         bool dead_matches = true, dead_differs = false;
         if (m.options.verify_embed_extras && !embeds.empty()) {
             plain_hasher = *m.hasher;
             plain_row.resize(per_token);
+            oracle_row.resize(per_token);
             ds41::EngramHasher padding(m.model.engram);
             const auto all = padding.hash_sequence(std::vector<std::uint32_t>(m.model.engram.max_ngram_size, m.model.engram.pad_id));
             padding_row.assign(all.end() - per_token, all.end());
@@ -3146,16 +3149,24 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (seg_row0[sg] == t) m.hasher->reset();
             }
             // a provided (image) row is a dead n-gram position
-            m.hasher->push(!embed_extras.empty() && embed_extras[t] != 0U ? ds41::engram_dead_token(tokens[t]) : tokens[t], one);
+            const auto token = !embed_extras.empty() && embed_extras[t] != 0U ? ds41::engram_dead_token(tokens[t]) : tokens[t];
+            const bool owned = next_local < global_row.size() && global_row[next_local] == t;
+            if (!owned && !plain_hasher) {
+                m.hasher->advance(token);
+                continue;
+            }
+            auto one = owned ? std::span(ids).subspan(next_local * per_token, per_token) : std::span(oracle_row);
+            m.hasher->push(token, one);
+            if (owned) ++next_local;
             if (plain_hasher) {
                 plain_hasher->push(tokens[t], plain_row);
                 if (embed_extras[t] != 0U) {
-                    dead_matches = dead_matches && one == padding_row;
-                    dead_differs = dead_differs || one != plain_row;
+                    dead_matches = dead_matches && std::equal(one.begin(), one.end(), padding_row.begin());
+                    dead_differs = dead_differs || !std::equal(one.begin(), one.end(), plain_row.begin());
                 }
             }
-            std::copy(one.begin(), one.end(), ids.begin() + static_cast<std::ptrdiff_t>(std::size_t{t} * per_token));
         }
+        if (next_local != Tn) throw std::logic_error("deepseek41 prefill: unordered Engram window rows");
         result.embed_dead_hash_checked = dead_matches && dead_differs;
         requests.reserve(m.engram_requests(Tn));
         for (std::uint32_t li = 0; li < m.model.engram.layer_ids.size(); ++li) {
@@ -3163,7 +3174,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             engram_layers.push_back(li);
             for (std::uint32_t t = 0; t < Tn; ++t)  // this rank's rows
                 for (std::uint32_t k = 0; k < engram_cols; ++k)
-                    requests.push_back({li, ids[std::size_t{global_row[t]} * per_token + li * engram_cols + k]});
+                    requests.push_back({li, ids[std::size_t{t} * per_token + li * engram_cols + k]});
         }
         // lookahead: this rank's Engram rows of the next run (its history continues this run's), read after this run's own
         m.engram_ahead_requests.clear();
@@ -3173,13 +3184,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const bool split_next = m.distributed() && m.options.row_split && Tx >= m.split_min_rows;
             const auto next_rows = rank_global_rows(split_next, Tx, W, me);
             ds41::EngramHasher h = *m.hasher;
-            std::vector<std::uint64_t> nids(std::size_t{Tx} * per_token);
+            std::vector<std::uint64_t> nids(next_rows.size() * per_token);
+            std::size_t local = 0;
             for (std::uint32_t t = 0; t < Tx; ++t) {
-                h.push(engram_next[t], one);
-                std::copy(one.begin(), one.end(), nids.begin() + static_cast<std::ptrdiff_t>(std::size_t{t} * per_token));
+                if (local < next_rows.size() && next_rows[local] == t) {
+                    h.push(engram_next[t], std::span(nids).subspan(local * per_token, per_token));
+                    ++local;
+                } else h.advance(engram_next[t]);
             }
             for (const auto li : engram_layers)
-                for (const auto t : next_rows)
+                for (std::size_t t = 0; t < next_rows.size(); ++t)
                     for (std::uint32_t k = 0; k < engram_cols; ++k)
                         m.engram_ahead_requests.push_back({li, nids[std::size_t{t} * per_token + li * engram_cols + k]});
         }
