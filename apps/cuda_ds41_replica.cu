@@ -1269,8 +1269,8 @@ int main(int argc, char** argv) {
     if (attn_warps) strix::ds41::cuda::attn::set_attention_chunk_warps(attn_warps);
     strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
-    // A standalone pack chat can start at position zero without importing a different arithmetic identity.
-    const bool fresh_chat = pairs && !serving && state_file.empty() &&
+    // A pack chat can start at position zero without importing a different arithmetic identity.
+    const bool fresh_chat = pairs && state_file.empty() &&
         std::ranges::all_of(split(phase_list(), ','), [](const auto& phase) {
             return phase.starts_with("chats") || phase.starts_with("schats");
         });
@@ -1363,7 +1363,10 @@ int main(int argc, char** argv) {
     if (layers_arg < 40 && ref_file.empty()) usage("smoke phases need --ref (its fed tokens)");
     if (any_chats && (chats_arg.empty() || seqs_file.empty())) usage("chats phases need --chats and --seqs-file");
     // fixtures before any load: the reference covers every compared position, the chats exist
-    if (g_serving || state_file != imported_path) {  // the worker re-reads it for every request (content, not path)
+    if (fresh_chat && (!state_file.empty() || !std::ranges::all_of(phases, [](const auto& ph) {
+            return ph.starts_with("chats") || ph.starts_with("schats");
+        }))) usage("fresh routed workers accept only position-zero chats without imported state");
+    if (!fresh_chat && (g_serving || state_file != imported_path)) {  // the worker re-reads it for every request (content, not path)
         session_seed_holder.before_replace(imported0,session_config.enabled,state_file);
         imported0 = strix::deepseek41::load_attention_state(state_file);
         session_seed_holder.after_replace(state_file);
