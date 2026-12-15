@@ -4,6 +4,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
+#include "strix/profile/rot_lut.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
@@ -89,6 +90,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         HttpServerConfig config;
         ServeShell::NativeRequest request;
         bool list = false, inspect = false, family_inspect = false;
+        std::string rot_lut_request;
         std::optional<pair::StartupMode> pair_mode;
         std::optional<Json> pair_receipt;   // a mode the shell resolved for a family whose engine does not read it
         std::optional<std::uint32_t> device_count;
@@ -100,7 +102,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             const std::string arg = argv[i];
             if (arg == "--") { while (++i < argc) family_args.emplace_back(argv[i]); break; }
             if (arg == "--help" || arg == "-h") {
-                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
+                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
@@ -125,6 +127,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             else if (arg == "--registry") registry = value(i);
             else if (arg == "--model") model = value(i);
             else if (arg == "--description") description = value(i);
+            else if (profile::rot_lut::option(arg))
+                profile::rot_lut::take(rot_lut_request, arg, [&] { return value(i); });
             else if (pair::is_mode_option(arg))
                 pair::take_mode(pair_mode, arg, [&] { return value(i); });
             else if ((arg == "--pair" || arg == "--cluster" || arg == "--replicas")) {
@@ -286,6 +290,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return 0;
         }
         if (request.pair || !request.pair_replicas.empty()) {
+            if (!rot_lut_request.empty()) throw std::invalid_argument("--rot-lut is a worker option");
             if (!request.pair) throw std::invalid_argument("--replica requires --pair");
             if (request.moe_expansion.given()) throw std::invalid_argument("set MoE width when launching each worker");
             if (!request.vision.empty())
@@ -307,6 +312,11 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             request.moe_expansion.inherit(selection.arguments);
             if (request.backend.empty()) request.backend = std::move(local.backend);
         }
+        profile::rot_lut::Scope rot_lut;
+        const auto& rot_asset = request.asset.empty() && !selection.arguments.empty()
+            ? selection.arguments.front() : request.asset;
+        rot_lut.apply(rot_lut_request, selection.model.family, rot_asset, request.tier,
+                      &selection.description, selection.arguments, out);
         if (pair_mode) {
             if (request.asset.empty() && selection.arguments.empty())
                 throw std::invalid_argument("--pair-mode requires an engine asset");

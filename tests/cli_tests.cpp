@@ -3,6 +3,7 @@
 #include "strix/cli/registry_root.hpp"
 #include "strix/pair/mode.hpp"
 #include "strix/profile/pair_mode.hpp"
+#include "strix/profile/rot_lut.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
@@ -121,6 +122,36 @@ void parsing() {
                                 "model path.gguf", "--json"});
     require(request.host == "::1" && request.port == "9000" && !request.json &&
             request.args == std::vector<std::string>{"model path.gguf", "--json"}, "passthrough boundary");
+    require(parse({"run", "fixture-qwen", "--rot-lut", "auto"}).rot_lut == "auto" &&
+            parse({"serve", "fixture-qwen", "--rot-lut=off"}).rot_lut == "off" &&
+            parse({"run", "fixture-qwen", "--rot-lut-pack", "my pack"}).rot_lut == "my pack", "rot-lut aliases");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--rot-lut="}); }, "requires");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--rot-lut=auto", "--rot-lut-pack", "p"}); }, "duplicate");
+    namespace regular = strix::weight::rot_lut::family;
+    namespace hybrid = strix::weight::hybrid_rot_lut;
+    const auto read = [](const char* key) {
+        const auto* v = strix::levers::raw(key);
+        return std::string(v ? v : "");
+    };
+    const auto old = read(regular::kPackEnv), old_hybrid = read(hybrid::kPackEnv);
+    std::ostringstream log;
+    {
+        strix::profile::rot_lut::Scope outer;
+        outer.apply("test.pack", "qwen", "", {}, nullptr, {}, log);
+        require(read(regular::kPackEnv) == "test.pack" && read(hybrid::kPackEnv).empty(), "manifest pack");
+        for (auto family : {"glm5", "deepseek41", "minimax"}) {
+            strix::profile::rot_lut::Scope inner;
+            inner.apply("overlay.pack", family, "", {}, nullptr, {}, log);
+            require(read(regular::kPackEnv).empty() && read(hybrid::kPackEnv) == "overlay.pack", "hybrid pack");
+            strix::profile::rot_lut::Scope disabled;
+            disabled.apply("off", family, "", {}, nullptr, {}, log);
+            require(read(hybrid::kPackEnv).empty(), "off overrides environment");
+        }
+        strix::profile::rot_lut::Scope discovery;
+        discovery.apply("auto", "qwen", "", {}, nullptr, {}, log);
+        require(read(regular::kPackEnv) == "off", "auto without sibling");
+    }
+    require(read(regular::kPackEnv) == old && read(hybrid::kPackEnv) == old_hybrid, "restore pack environment");
     const auto init = parse({"devices", "init", "--output", "cards.toml"});
     require(init.devices_init && init.devices == "cards.toml", "devices init output");
     refuses([] { (void)parse({"devices", "--output", "cards.toml"}); }, "unexpected");

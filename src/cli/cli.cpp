@@ -9,6 +9,7 @@
 #include "strix/serve/router_options.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
+#include "strix/profile/rot_lut.hpp"
 #include "detail.hpp"
 
 #include <algorithm>
@@ -42,7 +43,7 @@ constexpr std::string_view usage =
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
-    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
+    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
     "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
@@ -223,6 +224,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
         else if (launch && arg == "--vision" && r.vision.empty()) r.vision = value();
+        else if (launch && profile::rot_lut::option(arg)) profile::rot_lut::take(r.rot_lut, arg, value);
         else if (launch && pair::is_mode_option(arg)) {
             std::optional<pair::StartupMode> mode;
             if (!r.pair_mode.empty()) invalid("duplicate --pair-mode");
@@ -422,6 +424,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             // effective configuration, so the shell receives the request unchanged.
             if (!req.loop.empty()) cmd.args.insert(cmd.args.end(), {"--loop", req.loop});
             if (!req.loop_exit.empty()) cmd.args.insert(cmd.args.end(), {"--loop-exit", req.loop_exit});
+            if (!req.rot_lut.empty()) cmd.args.insert(cmd.args.end(), {"--rot-lut", req.rot_lut});
             if (!req.vision.empty()) cmd.args.insert(cmd.args.end(), {"--vision", req.vision});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
@@ -466,7 +469,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
         if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
             invalid("--pair requires 2..64 --replica endpoints");
-        if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
+        if (!req.rot_lut.empty() || !req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
@@ -534,6 +537,15 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
     if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
+    profile::rot_lut::Scope rot_lut;
+    if (!req.rot_lut.empty() && command.launch_kind != model::LaunchKind::service_shell) {
+        if (req.dry_run) out << "# --rot-lut " << req.rot_lut << '\n';
+        else {
+            const auto& asset = !req.asset.empty() ? req.asset :
+                alias(entry, req.model) && !req.args.empty() ? req.args.front() : req.model;
+            rot_lut.apply(req.rot_lut, entry.family, asset, req.profile, description, req.args, out);
+        }
+    }
     if (command.preset) loop.report(command.preset->config);
     // A pair mode the launcher resolved leaves its receipt on every path, as strix-serve does: a member of the
     // effective configuration this launcher prints, else a `pair-mode {...}` line in front of what follows.

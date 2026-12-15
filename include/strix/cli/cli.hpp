@@ -34,7 +34,7 @@ struct Request {
     bool print_effective_config = false;
     std::string backend;
     std::string asset, topology, rank;
-    std::string pair_mode;
+    std::string pair_mode, rot_lut;
     // run/serve: whole-model devices available (--device-count N; --devices stays the device-file option of strix plan and of engines) and an explicit multi-device form (--placement).
     std::uint32_t device_count = 0;
     std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
