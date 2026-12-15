@@ -5,6 +5,7 @@
 #include "strix/cuda/core/rot_lut325.hpp"
 #include "strix/weight/hybrid_rot_lut_routed.hpp"
 
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,12 @@
 #include <vector>
 
 namespace strix::cuda::core {
+
+// Only explicit tiled prefill can select the experimental integer tensor schedule.
+inline bool routed_prefill_imma() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_ROTLUT_IMMA", false, EnvFlagMatch::exact);
+    return enabled;
+}
 
 // Resident banks or explicit eager staging of the selected slots. The caller supplies its accounted buffer type and
 // owns the ordered combine, including any shared experts and residuals.

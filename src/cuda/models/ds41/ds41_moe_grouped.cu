@@ -2,9 +2,7 @@
 
 #include "../../core/launch_smem.hpp"
 #include "ds41_moe_device.cuh"
-#include "strix/cuda/core/rot_lut225.hpp"
-#include "strix/cuda/core/rot_lut275.hpp"
-#include "strix/cuda/core/rot_lut325.hpp"
+#include "strix/cuda/core/rot_lut_routed.hpp"
 
 #include "strix/ds41_formats.hpp"
 
@@ -732,6 +730,7 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
     const std::size_t a_n = std::size_t{pairs} * s.inter;
     const std::size_t y_n = std::size_t{pairs} * s.hidden;
     // The shared walk checks actual list density and K-panel storage.
+    const bool imma = tiled_prompt && ::strix::cuda::core::routed_prefill_imma();
     const unsigned chunk = rows == 1U ? 1U : tiled_prompt ? ::strix::core::rot_lut325::kWmmaChunk : 4U;
 
     const ::strix::core::rot_lut325::PairList wide_pairs{
@@ -741,21 +740,21 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     } else if (s.gate_up_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ws_shape{s.inter, s.hidden, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     } else {
         const ::strix::core::rot_lut225::Shape ws_shape{s.inter, s.hidden, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     }
 
@@ -769,21 +768,21 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     } else if (s.down_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ds_shape{s.hidden, s.inter, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     } else {
         const ::strix::core::rot_lut225::Shape ds_shape{s.hidden, s.inter, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     }
 
