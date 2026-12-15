@@ -123,6 +123,30 @@ void test_sizes() {
     CHECK(pb::candidate_table(total, positions, w, 9U, true).bytes() < (std::uint64_t{130} << 20U));
 }
 
+// 4. Rows without the row split (world 1): the residual streams hold every row again, 352 KiB per row instead of the
+//    split's 272 KiB; the pair's default statement is unchanged (its measured coefficient and totals).
+void test_unsplit_rows() {
+    CHECK(pb::row_scratch_bytes(true) == (std::uint64_t{272} << 10U));
+    CHECK(pb::row_scratch_bytes(false) == (std::uint64_t{352} << 10U));
+    for (const std::uint32_t rows : {2048U, 4096U, 8192U, 16384U}) {
+        pb::PieceShape pair{.capacity_rows = rows, .context = 131072U};
+        pb::PieceShape one = pair;
+        one.row_split = false;
+        const auto bp = pb::piece_budget(pair), b1 = pb::piece_budget(one);
+        const std::uint64_t total_rows = pb::run_rows(rows, 131072U, 8U);
+        CHECK(bp.rows == total_rows * (std::uint64_t{272} << 10U));  // the pair's statement as before
+        CHECK(b1.rows == total_rows * (std::uint64_t{352} << 10U));
+        CHECK(b1.rows - bp.rows == total_rows * (std::uint64_t{80} << 10U));
+        CHECK(b1.caches == bp.caches && b1.lanes == bp.lanes && b1.fixed == bp.fixed);
+        CHECK(b1.candidates >= bp.candidates);  // every window of the run on the one rank
+        std::printf("rows %5u: pair (split) %.2f GiB, world 1 (unsplit) %.2f GiB\n", rows, static_cast<double>(bp.total()) / 1073741824.0,
+                    static_cast<double>(b1.total()) / 1073741824.0);
+    }
+    // 8,192 rows at a 131,072-position context: the unsplit statement is at least 4 GiB (the split one stated ~3.4 GiB)
+    pb::PieceShape eight{.capacity_rows = 8192U, .context = 131072U, .row_split = false};
+    CHECK(pb::piece_budget(eight).total() > (std::uint64_t{4} << 30U));
+}
+
 }  // namespace
 
 int main() {
@@ -130,6 +154,7 @@ int main() {
     test_solo_slots();
     test_group_slots(rng);
     test_sizes();
+    test_unsplit_rows();
     if (failures != 0) {
         std::fprintf(stderr, "ds41 prefill budget tests: %d failure(s)\n", failures);
         return 1;

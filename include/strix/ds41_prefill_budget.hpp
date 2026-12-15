@@ -89,16 +89,24 @@ struct PieceShape {
     std::uint32_t capacity_rows = 0;
     std::uint32_t context = 0;
     std::uint32_t window_rows = 8, lanes = 4, split_min = 9;  // PrefillOptions' defaults
-    bool row_split = true;                                    // the pair's default route (one rank's windows and rows)
+    bool row_split = true;                                    // the pair's default route (one rank's windows and rows);
+                                                              // false: world 1, every row on this rank (352 KiB/row)
 };
 // Measured coefficients of the row buffers (deepseek41 shapes, row split, default window rows, no slabs): 272 KiB per
 // row and 1,229 MiB of buffers that follow neither the rows nor the context (6.37 GiB at 16,384 rows and 11.69 GiB at
 // 32,768 rows, context 49,152, while the residual streams still held every row: 80 KiB per row more). The 1,229 MiB
 // were fitted with that context's caches and lanes inside (54 MiB); they stay, so the itemised terms only add.
 inline constexpr std::uint64_t kRowScratchBytes = std::uint64_t{272} << 10U;
+// Without the row split (world 1, or a two-rank run in the tensor-parallel form) the residual streams hold every row
+// of the run: the 80 KiB per row the split's local-row streams save are allocated again (352 KiB per row).
+inline constexpr std::uint64_t kRowStreamBytes = std::uint64_t{80} << 10U;
+inline constexpr std::uint64_t kRowScratchUnsplitBytes = kRowScratchBytes + kRowStreamBytes;
+[[nodiscard]] constexpr std::uint64_t row_scratch_bytes(bool row_split) noexcept {
+    return row_split ? kRowScratchBytes : kRowScratchUnsplitBytes;
+}
 inline constexpr std::uint64_t kFixedScratchBytes = std::uint64_t{1229} << 20U;
 struct PieceBudget {
-    std::uint64_t rows = 0;        // capacity-scaled: (capacity + 4 windows) x kRowScratchBytes
+    std::uint64_t rows = 0;        // capacity-scaled: (capacity + 4 windows) x row_scratch_bytes(row_split)
     std::uint64_t candidates = 0;  // capacity x context: candidate_table
     std::uint64_t caches = 0;      // context-scaled: cache_bytes
     std::uint64_t lanes = 0;       // context-scaled: lane_bytes
@@ -109,7 +117,7 @@ struct PieceBudget {
 [[nodiscard]] constexpr PieceBudget piece_budget(const PieceShape& s) noexcept {
     const std::size_t total = run_rows(s.capacity_rows, s.context, s.window_rows), positions = cache_positions(s.context, s.window_rows);
     PieceBudget b;
-    b.rows = static_cast<std::uint64_t>(total) * kRowScratchBytes;
+    b.rows = static_cast<std::uint64_t>(total) * row_scratch_bytes(s.row_split);
     b.candidates = candidate_table(total, positions, s.window_rows, s.split_min, s.row_split).bytes();
     b.caches = cache_bytes(positions);
     b.lanes = lane_bytes(positions, s.window_rows, s.lanes);

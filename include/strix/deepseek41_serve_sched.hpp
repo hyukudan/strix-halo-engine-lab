@@ -151,14 +151,16 @@ inline Options options_from_env(bool device_prefill) {
 // decoder cone, so fewer, larger pieces are faster (pieces are bitwise-exact for any size).
 // prefill_piece_bytes: the device prefill's scratch for a capacity of `rows` rows per run at a conversation context of
 // `context` positions, itemised by ds41::prefill_budget::piece_budget (the statements DevicePrefill allocates from):
-// the row buffers (272 KiB per row, measured), the candidate bit rows (rows x context), the KV / index caches and the
-// lanes' score and key rows (context alone) and 1.2 GiB that follow neither. The context is the longest conversation,
-// not a prompt length: at 1,048,576 positions the context-scaled part is 1.25 GiB whatever the piece.
-[[nodiscard]] constexpr ds41::prefill_budget::PieceBudget prefill_piece_budget(std::uint32_t rows, std::uint32_t context) noexcept {
-    return ds41::prefill_budget::piece_budget({.capacity_rows = rows, .context = context});
+// the row buffers (272 KiB per row with the pair's row split, measured; 352 KiB per row without it, world 1), the
+// candidate bit rows (rows x context), the KV / index caches and the lanes' score and key rows (context alone) and
+// 1.2 GiB that follow neither. The context is the longest conversation, not a prompt length: at 1,048,576 positions the
+// context-scaled part is 1.25 GiB whatever the piece. row_split: the pair's default (true); world 1 passes false.
+[[nodiscard]] constexpr ds41::prefill_budget::PieceBudget prefill_piece_budget(std::uint32_t rows, std::uint32_t context,
+                                                                               bool row_split = true) noexcept {
+    return ds41::prefill_budget::piece_budget({.capacity_rows = rows, .context = context, .row_split = row_split});
 }
-[[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context) noexcept {
-    return prefill_piece_budget(rows, context).total();
+[[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context, bool row_split = true) noexcept {
+    return prefill_piece_budget(rows, context, row_split).total();
 }
 struct AutoPrefillRoom {
     std::uint64_t device_free = 0, mem_available = 0;  // after the batch forward's weights (mem_available 0: unknown)
@@ -169,6 +171,7 @@ struct AutoPrefillRoom {
     // prefill_piece_bytes itemises (auto_wide_pieces); the context is inside the budget, not a condition of it
     bool wide_pieces = false;
     std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
+    bool row_split = true;                // the prefill's rows split between two ranks; false: world 1 (every row here)
 };
 // 32768-row pieces are no longer a candidate: with the deferred decoder cone of non-final pieces they measured slower
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
@@ -198,13 +201,13 @@ template <class Env>
         room -= hold;
     }
     if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces) {
-        const auto bytes = prefill_piece_bytes(whole, context);
+        const auto bytes = prefill_piece_bytes(whole, context, r.row_split);
         if (r.whole_row_savings < bytes && bytes - r.whole_row_savings <= room) return whole;
     }
     for (const auto rows : kAutoPrefillRows)
-        if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context) <= room) return rows;
+        if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context, r.row_split) <= room) return rows;
     const std::uint32_t fallback = std::max<std::uint32_t>(32U, std::min(kAutoPrefillFallback, context / 8U * 8U));
-    return prefill_piece_bytes(fallback, context) <= room ? fallback : 0U;
+    return prefill_piece_bytes(fallback, context, r.row_split) <= room ? fallback : 0U;
 }
 // --prefill-rows auto: the default plan's piece size under an auto capacity (the measured pieces, at most 16,384 rows).
 [[nodiscard]] constexpr std::uint32_t auto_piece_rows(std::uint32_t capacity_rows) noexcept {
