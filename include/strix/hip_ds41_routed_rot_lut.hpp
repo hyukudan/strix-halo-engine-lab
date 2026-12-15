@@ -98,6 +98,14 @@ public:
         return view;
     }
     [[nodiscard]] unsigned capacity() const noexcept { return max_rows_; }
+    [[nodiscard]] bool covers_layers(unsigned first, unsigned end) const noexcept {
+        for (unsigned l = first; l < end; ++l)
+            if (!replaces(l)) return false;
+        return first < end;
+    }
+    [[nodiscard]] std::uint64_t prompt_workspace_bytes(unsigned rows) const noexcept {
+        return hrl::routed_workspace_bytes(rows, top_k_, hidden_, inter_, bank_experts_);
+    }
 
     // Loads every replaced layer in [first_layer, layers) from `overlay` according to `plan` and allocates the
     // routed pair workspace. Leaves this object inactive (0 device bytes) if no active layer is replaced.

@@ -905,12 +905,25 @@ void PrefillMoe::pad_activations(std::uint32_t rows, void* stream) {
 }
 
 PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
-                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace)
+                       std::uint32_t chunk_rows, std::uint32_t first, std::uint32_t end, std::uint64_t slot_workspace, bool external_only)
     : w_(weights), top_k_(top_k), experts_(experts), split_(split), chunk_rows_(chunk_rows), first_(first), end_(end ? end : experts) {
     if (top_k == 0U || top_k > 16U || experts == 0U || chunk_rows == 0U || first_ >= end_ || end_ > experts || !w_.valid_source() ||
          w_.hidden == 0U || w_.inter == 0U || (w_.down_width != 0U && (w_.down_width < w_.inter || w_.down_width % 32U != 0U)))
         throw std::invalid_argument("ds41 prefill MoE configuration is inconsistent");
     if (w_.down_width == 0U) w_.down_width = w_.inter;
+    if (external_only) {
+        if (!w_.external_slots || slot_workspace)
+            throw std::invalid_argument("ds41 prefill: external-only scratch requires external slots");
+        external_only_ = true;
+        const auto layout = prefill_external_layout(chunk_rows, top_k, w_.hidden);
+        scratch_bytes_ = layout.bytes;
+        check(hipMalloc(&memory_, layout.bytes), "prefill external MoE slots");
+        auto* base = static_cast<unsigned char*>(memory_);
+        routes_.order = reinterpret_cast<std::uint32_t*>(base + layout.o_order);
+        routes_.low_counts = reinterpret_cast<std::uint32_t*>(base + layout.o_low);
+        raw_ = reinterpret_cast<float*>(base + layout.o_raw);
+        return;
+    }
     const std::uint64_t owned = end_ - first_;
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
@@ -941,7 +954,7 @@ PrefillMoe::~PrefillMoe() {
     if (joint_) (void)hipFree(joint_);
 }
 void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
-    if (!weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
+    if ((external_only_ && !weights.external_slots) || !weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
         (weights.down_width != 0U ? weights.down_width : weights.inter) != w_.down_width ||
         weights.gate_up_format != w_.gate_up_format || weights.down_format != w_.down_format)
         throw std::invalid_argument("ds41 prefill MoE: set_weights needs the same geometry and formats");
@@ -1065,8 +1078,7 @@ void PrefillMoe::enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk
 void PrefillMoe::enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream) {
     if (first_ != 0U || end_ != experts_ || !in.ids || !in.weights || !in.shared || !y || in.rows == 0U || in.rows > chunk_rows_)
         throw std::invalid_argument("ds41 prefill MoE slot combine needs every expert and one chunk of rows");
-    routes_.sparse_max = 0U;  // the order and low counts only
-    enqueue_build_prefill_expert_assignments(in.ids, in.rows, top_k_, experts_, split_, selected_batch_rows(in.rows), routes_, stream, first_, end_);
+    route_order(in.ids, in.rows, stream);
     CombineView c;
     c.raw = raw_; c.shared = in.shared; c.weights = in.weights;
     c.order = routes_.order; c.low_counts = routes_.low_counts; c.rows = in.rows; c.top_k = top_k_; c.hidden = w_.hidden;
@@ -1074,7 +1086,7 @@ void PrefillMoe::enqueue_combine_slots(const PrefillMoeInputs& in, float* y, voi
     strix::ds41::enqueue_combine(c, stream);
 }
 void PrefillMoe::down_from_slots(const PrefillMoeInputs& in, void* stream) {
-    if (!in.ids || in.rows == 0U || in.rows > chunk_rows_)
+    if (external_only_ || !in.ids || in.rows == 0U || in.rows > chunk_rows_)
         throw std::invalid_argument("ds41 prefill MoE down from slots: one chunk of rows with routes");
     const std::uint32_t owned = end_ - first_, slots = in.rows * top_k_;
     // h [slot][inter] -> A8 rows at the activations' stride (slots of other ranks' experts are quantised too and never read)

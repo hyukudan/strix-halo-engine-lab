@@ -589,6 +589,7 @@ struct PrefillGroupPlan {
 struct DevicePrefill::Impl : LayerTemps {
     PrefillOptions options;
     ds41::hip_routed_rot_lut::State routed_rot_lut;
+    bool external_moe_only = false;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -1162,7 +1163,7 @@ struct DevicePrefill::Impl : LayerTemps {
                                                                     std::uint64_t prefix = 0U) const {
         const auto& c = model.config;
         return std::make_unique<ds41::PrefillMoe>(w, c.num_experts_per_tok, c.n_routed_experts,
-            expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix);
+            expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix, external_moe_only);
     }
     [[nodiscard]] ds41::w4a4_cache::MoeStorage moe_storage() const {
         if (!moe || !moe_persist) return {};
@@ -1474,6 +1475,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             throw std::invalid_argument("ds41 prefill: routed rot-lut requires the resident batch partition without W4A4");
         const unsigned capacity = options.max_rows ? options.max_rows : options.max_positions;
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
+        m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
         std::fprintf(stderr, "ds41 prefill rot-lut: rows=%u workspace_bytes=%llu\n",
                      m.routed_rot_lut.capacity(), static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()));
     }
@@ -1910,7 +1912,8 @@ std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
     const auto total = std::size_t{o.max_rows} + 4U * o.window_rows;
     return prefill_row_storage(o, total, split_threshold(o)).saved_bytes(total);
 }
-std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o) {
+std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o,
+                                                std::uint64_t* hybrid_scratch) {
     const bool tp = prefill_expert_tp(o);
     const auto model = validate_target(read_file(gguf));
     const auto plan = build_decode_plan(model, o.first_layer, o.layers);
@@ -1923,6 +1926,19 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
             if (w.find("engram_embd") == std::string::npos && !skip_prefill_weight(o, w)) names.insert(w);
     const auto experts = tp ? c.n_routed_experts
         : strix::plan::uniform_rank_cut(c.n_routed_experts, std::max(1U, o.world));
+    if (hybrid_scratch) {
+        *hybrid_scratch = 0U;
+        if (const auto* banks = o.hybrid_banks) {
+            const unsigned base = o.moe_chunk_rows ? o.moe_chunk_rows : 4096U;
+            const auto rows = core::rot_lut325::prefill_window_rows(std::min(base, o.max_rows ? o.max_rows : o.max_positions));
+            const auto slots = banks->covers_layers(o.first_layer, o.layers)
+                ? ds41::prefill_external_layout(rows, c.num_experts_per_tok, c.hidden_size)
+                : ds41::prefill_moe_layout(base, c.num_experts_per_tok, experts, c.hidden_size,
+                    tp ? ds41::expert_tp::half : c.moe_intermediate_size,
+                    tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U);
+            *hybrid_scratch = banks->prompt_workspace_bytes(rows) + slots.bytes;
+        }
+    }
     const auto head = o.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, o.rank).count : c.vocab_size;
     std::uint64_t need = 0;
     for (const auto& n : names) {  // the constructor's rules: the expert range (or TP part), the vocabulary slice, shared tensors
@@ -4622,8 +4638,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 auto& scratch = m.moe_persist ? m.moe : layer_moe;
                 // Voted W4A4 already owns the arena. On the ordinary path
                 // establish the base window before attempting optional growth.
-                if (!scratch) scratch = make_moe(admitted_w4a4 ? desired_rows : base_rows);
-                if (!moe_growth_failed && scratch->chunk_rows() < desired_rows) {
+                // Only a fully external partition can keep a compact arena across layers.
+                // Consume each window before reusing its slots on the same stream.
+                if (!scratch) scratch = make_moe(m.external_moe_only ? m.routed_rot_lut.capacity() :
+                                                 (admitted_w4a4 ? desired_rows : base_rows));
+                if (!m.external_moe_only && !moe_growth_failed && scratch->chunk_rows() < desired_rows) {
                     check(hipStreamSynchronize(st), "moe window grow");
                     const auto owned = m.distributed() ? m.expert_end - m.expert_first : c.n_routed_experts;
                     const auto bytes = ds41::prefill_moe_layout(desired_rows, K, owned, w.hidden, w.inter, w.down_width).bytes;
@@ -4737,7 +4756,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         const std::size_t at = std::size_t{r0 + p0} * H;
                         xport::ds41_exchange_half_sum(prefill_wire, cs, own + at, other + at,
                             std::size_t{pn} * H * 4U,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, (r0 + p0) / C}, [] {});
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, (r0 + p0) / std::min(C, MC)}, [] {});
                     }
                     check(hipEventRecord(m.half_received, cs), "half received");
                     check(hipStreamWaitEvent(st, m.half_received, 0), "half join");

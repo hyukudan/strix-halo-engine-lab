@@ -23,7 +23,7 @@ const profile::Resolution& profile_resolution() { static const profile::Resoluti
 }
 namespace strix::ds41::expert_tp { bool enabled_from_env() { return false; } }
 namespace strix::deepseek41 {
-std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path&, const PrefillOptions&) { return 2ULL << 30; }
+std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path&, const PrefillOptions&, std::uint64_t*) { return 2ULL << 30; }
 }
 namespace {
 struct Args {

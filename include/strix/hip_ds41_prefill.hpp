@@ -186,7 +186,8 @@ struct PrefillMoeInputs {
 class PrefillMoe {
 public:
     PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
-               std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0, std::uint64_t slot_workspace = 0U);
+               std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0, std::uint64_t slot_workspace = 0U,
+               bool external_only = false);
     ~PrefillMoe();
     PrefillMoe(const PrefillMoe&) = delete;
     PrefillMoe& operator=(const PrefillMoe&) = delete;
@@ -261,6 +262,7 @@ private:
     std::uint64_t scratch_bytes_ = 0, slot_workspace_bytes_ = 0;
     double window_mean_ = 5.0;
     bool select_hist_ = true;
+    bool external_only_ = false;
     void* memory_ = nullptr;
     PrefillExpertAssignmentsBuffers routes_{};
     std::int8_t* act_codes_ = nullptr;

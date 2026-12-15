@@ -98,6 +98,19 @@ struct SuffixReplayPlan {
 struct PrefillMoeLayout {
     std::uint64_t o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, bytes;
 };
+// External producers publish raw slots directly. Only the canonical
+// per-row order and split counts are needed by either combine form.
+[[nodiscard]] constexpr PrefillMoeLayout prefill_external_layout(std::uint32_t rows, std::uint32_t top_k,
+                                                                  std::uint32_t hidden) noexcept {
+    const auto align = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
+    const auto slots = std::uint64_t{rows} * top_k;
+    PrefillMoeLayout layout{};
+    layout.o_low = align(slots * sizeof(std::uint32_t));
+    layout.o_raw = layout.o_low + align(std::uint64_t{rows} * sizeof(std::uint32_t));
+    layout.bytes = layout.o_raw + align(slots * hidden * sizeof(float));
+    return layout;
+}
+
 inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32_t top_k,
     std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width,
     std::uint64_t slot_workspace = 0U) {

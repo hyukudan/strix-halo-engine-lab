@@ -345,6 +345,10 @@ void test_bounded_plan() {
 }
 
 int main() {
+    constexpr auto external = strix::ds41::prefill_external_layout(256U, 6U, 5120U);
+    static_assert(external.o_order == 0U && external.o_low == 6144U && external.o_raw == 7168U);
+    static_assert(external.bytes == 31464448U);
+    static_assert(strix::ds41::prefill_external_layout(1U, 6U, 5120U).o_raw == 512U);
     test_routes();
     test_plan();
     test_moe_schedule();

@@ -4635,7 +4635,7 @@ serve::PrefillAdmission auto_prefill_rows(const Args& a, BatchForward& fwd, stri
         o.max_rows = std::min(sc::kAutoPrefillRows[0], a.context);
         // + the group pass's member states (0 unless STRIX_SERVE_PREFILL_GROUP groups): allocated at construction like
         // the own weights, outside prefill_piece_bytes (one-sequence buffers only)
-        room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o) + strix::deepseek41::DevicePrefill::group_state_bytes(o);
+        room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o, &room.hybrid_scratch) + strix::deepseek41::DevicePrefill::group_state_bytes(o);
         if (a.vision_peak) room.own_weights += a.vision_peak(rank, a.context);
         // the drafter is already loaded (its host copy freed): device free and MemAvailable include it, no reservation
         room.wide_pieces = sc::auto_wide_pieces([](const char* k) {
