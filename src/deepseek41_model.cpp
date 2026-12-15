@@ -692,6 +692,8 @@ TargetModel validate_target(const gguf::FileInfo& info) {
     require(meta_text(info, "general.architecture") == "deepseek41", "general.architecture must be deepseek41");
     TargetModel model;
     model.config = parse_config_json(meta_text(info, "deepseek41.config"));
+    if (info.find_metadata("general.source.revision"))
+        model.config.source_revision = meta_text(info, "general.source.revision");
     cross_check(info, model.config);
     model.layers = layer_attributes(model.config);
     model.engram = engram_contract(info, model.config);
@@ -798,7 +800,35 @@ VisionModel validate_vision(const gguf::FileInfo& info) {
     return m;
 }
 
+VisionConfig vision_config_1214() {
+    VisionConfig c;
+    c.num_hidden_layers = 32;
+    c.hidden_size = 1024;
+    c.num_attention_heads = 16;
+    c.intermediate_size = 2816;
+    c.patch_size = 14;
+    c.downsample_ratio = 3;
+    c.projection_size = 5120;
+    c.max_image_tokens = 1024;
+    c.min_pixels = 295936;
+    c.image_token_id = 129264;
+    c.language_layers = 40;
+    c.language_experts = 384;
+    c.rope_theta = 10000.0;
+    c.rms_norm_eps = 1e-6;
+    c.checkpoint_variant = "v4.1-flash";
+    c.source_revision = pinned_source_revision_1214;
+    return c;
+}
+
+VisionModel indexed_vision_1214(const gguf::FileInfo& info) {
+    auto c = vision_config_1214();
+    return {c, manifest_of(info, expected_vision_tensors(c), "deepseek4-vision")};
+}
+
 void require_vision_matches_target(const VisionConfig& v, const Config& t) {
+    require(admitted_source_revision(t.source_revision) && v.source_revision == t.source_revision,
+            "vision source revision differs from the language model or is unknown");
     require(v.image_token_id == t.image_token_id, "vision image token id differs from the language model");
     require(v.image_token_id < t.vocab_size, "vision image token id is outside the vocabulary");
     require(v.projection_size == t.hidden_size, "vision projection width differs from the language hidden size");

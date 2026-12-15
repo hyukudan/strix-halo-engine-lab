@@ -5,6 +5,7 @@
 // (strix/vision/encoder.hpp) and the shared preprocessing (strix/vision/preprocess.hpp).
 #include "strix/deepseek41_model.hpp"
 #include "strix/vision/adapter.hpp"
+#include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/preprocess.hpp"
 
 #include <array>
@@ -12,6 +13,13 @@
 #include <string>
 
 namespace strix::deepseek41 {
+
+struct VisionAsset {
+    vision::GgufWeights source;
+    VisionModel model;
+    std::string digest;
+};
+VisionAsset load_vision_asset(const std::filesystem::path&, const Config* target, bool unpinned = false);
 
 // What the checkpoint does not state. Each field is part of the adapter identity, so a correction after a comparison
 // with the upstream processor invalidates cached rows and prefix entries by construction.

@@ -31,6 +31,7 @@ struct RopeScaling {
 
 // `text_config` of the `deepseek41.config` JSON (the full upstream configuration embedded in the file).
 struct Config {
+    std::string source_revision;
     std::uint32_t vocab_size = 0, hidden_size = 0, moe_intermediate_size = 0, num_hidden_layers = 0;
     std::uint32_t num_attention_heads = 0, num_key_value_heads = 0, head_dim = 0, qk_rope_head_dim = 0;
     std::uint32_t q_lora_rank = 0, o_lora_rank = 0, o_groups = 0;
@@ -148,6 +149,8 @@ struct VisionModel {
 // Strict: architecture, every metadata key with its type, value ranges, the pinned source revision and the exact
 // BF16 tensor inventory. Throws std::invalid_argument naming the first violation.
 [[nodiscard]] VisionModel validate_vision(const gguf::FileInfo& info);
+[[nodiscard]] VisionModel indexed_vision_1214(const gguf::FileInfo& info);
+[[nodiscard]] VisionConfig vision_config_1214();
 // The tower must belong to the admitted language model: image token id, width, layer and expert counts.
 void require_vision_matches_target(const VisionConfig& vision, const Config& target);
 

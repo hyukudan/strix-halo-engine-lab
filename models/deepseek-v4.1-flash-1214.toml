@@ -223,3 +223,14 @@ join = "reduce"
 expert_join = "slots"
 reduce_reference_world = 2
 drafter = true
+
+[vision]
+depth = 32
+hidden_size = 1024
+num_heads = 16
+intermediate_size = 2816
+patch_size = 14
+spatial_merge_size = 3
+out_hidden_size = 5120
+projector_type = "aligner"
+image_token_id = 129264

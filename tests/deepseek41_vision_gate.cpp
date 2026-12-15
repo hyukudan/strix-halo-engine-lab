@@ -248,7 +248,7 @@ int run(int argc, char** argv) {
     std::string model, ref, backend_name = "host", only, diagnose_names, bench_png, dump_dir, rounding = "none";
     unsigned host_max_patches = 200, bench_reps = 3;
     int bench_prepare = -1;  // -1 none, 0 prepare_backend, 1 prepare_backend + warm-up
-    bool split = false, no_split = false, unpinned = false;
+    bool load_only = false, split = false, no_split = false, unpinned = false;
     std::optional<unsigned> attn_terms;  // omission preserves the governed environment/default selection
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -257,6 +257,7 @@ int run(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") model = next();
+        else if (a == "--load-only") load_only = true;
         else if (a == "--ref") ref = next();
         else if (a == "--backend") backend_name = next();
         else if (a == "--only") only = next();
@@ -274,8 +275,8 @@ int run(int argc, char** argv) {
         else if (a == "--rounding") rounding = next();
         else throw std::invalid_argument("unknown option " + a);
     }
-    if (model.empty() || (ref.empty() && bench_png.empty()))
-        throw std::invalid_argument("usage: --model FILE.gguf (--ref DIR | --bench FILE.png [--reps N]) [--backend host|hip]");
+    if (model.empty() || (ref.empty() && bench_png.empty() && !load_only) || (load_only && (!ref.empty() || !bench_png.empty() || backend_name != "host")))
+        throw std::invalid_argument("usage: --model FILE_OR_DIR (--load-only | --ref DIR | --bench FILE.png [--reps N]) [--backend host|hip]");
     const bool device = backend_name == "hip";
     if (!device && backend_name != "host") throw std::invalid_argument("--backend host|hip");
 #ifdef STRIX_DS41_VISION_GATE_HIP
@@ -291,30 +292,22 @@ int run(int argc, char** argv) {
     if ((device || !diagnose_names.empty()) && rounding != "none")
         throw std::invalid_argument("--rounding models the device on the host backend");
 
-    // Admission: the pinned byte count and SHA-256, then the strict structural validation.
     auto t0 = Clock::now();
-    // The pinned length is checked on the open file, before a byte of it is read into memory.
-    vision::HostBudget budget;
-    if (!unpinned) budget.exact_bytes = ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes;
-    vision::GgufWeights source{std::filesystem::path(model), ds::vision_reader_limits(), budget};
-    const double read_ms = ms_since(t0);
-    t0 = Clock::now();
-    const ModelContentIdentity sha = sha256_bytes_fast(std::span<const std::byte>(source.bytes()));
-    // --unpinned: a development tower with the same structure (never a gate result).
-    if (!unpinned) ds::admit_file(ds::PinnedFileKind::vision_bf16, source.bytes().size(), sha);
-    const ds::VisionModel vm = ds::validate_vision(source.info());
-    std::printf("%s %s: %zu bytes, sha256 ok, %zu tensors (read %.0f ms, hash+validate %.0f ms)\n", unpinned ? "UNPINNED" : "admitted",
-                unpinned ? "development file" : std::string(ds::pinned_file(ds::PinnedFileKind::vision_bf16).file_name).c_str(),
-                source.bytes().size(),
-                vm.manifest.tensors.size(), read_ms, ms_since(t0));
-
-    ds::VisionAdapter adapter(vm.config, model_content_identity_hex(sha));
+    auto [source, vm, digest] = ds::load_vision_asset(model, nullptr, unpinned);
+    std::printf("%s revision %s: %zu bytes, %zu tensors, sha256 %s (read and validate %.0f ms)\n",
+                unpinned ? "UNPINNED" : "admitted", vm.config.source_revision.c_str(), source.bytes().size(),
+                vm.manifest.tensors.size(), digest.c_str(), ms_since(t0));
+    ds::VisionAdapter adapter(vm.config, digest);
     vision::EncoderWeights weights;
     adapter.bind(source, weights);
     const vision::EncoderConfig cfg = adapter.config();
     vision::validate(cfg, weights);
     std::printf("identity %s\n", adapter.identity().c_str());
 
+    if (load_only) {
+        std::puts("Host binding validated. No encoder or fidelity gate run.");
+        return 0;
+    }
     std::unique_ptr<vision::EncoderBackend> backend;
 #ifdef STRIX_DS41_VISION_GATE_HIP
     vision::Encoder* gpu = nullptr;

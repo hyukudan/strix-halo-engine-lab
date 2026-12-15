@@ -1,4 +1,5 @@
 #include "vision_adapter.hpp"
+#include "strix/model_content_hash.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -43,6 +44,46 @@ void copy_row(const vision::Tensor& row, std::uint16_t* dst, std::size_t width) 
 }
 
 }  // namespace
+
+VisionAsset load_vision_asset(const std::filesystem::path& path, const Config* target, bool unpinned) {
+    const bool indexed = std::filesystem::is_directory(path) || path.filename() == "model.safetensors.index.json";
+    VisionModel model;
+    auto read = [&]() -> vision::GgufWeights {
+        vision::HostBudget budget;
+        if (indexed) {
+            const auto c = vision_config_1214();
+            if (target) require_vision_matches_target(c, *target);
+            std::vector<gguf::TensorInfo> table;
+            for (const auto& t : expected_vision_tensors(c))
+                table.push_back({t.name, t.dimensions, t.ggml_type});
+            constexpr std::string_view prefixes[]{"vision.", "aligner.", "image_"};
+            budget.exact_bytes = 970536960;
+            budget.admit = [&](const auto& header) { model = indexed_vision_1214(header); };
+            return vision::GgufWeights::from_index(path, std::move(table), prefixes, budget);
+        }
+        budget.admit = [&](const auto& header) {
+            const auto c = validate_vision(header).config;
+            if (target) require_vision_matches_target(c, *target);
+            if (!unpinned && c.source_revision == pinned_source_revision &&
+                header.file_size != pinned_file(PinnedFileKind::vision_bf16).bytes)
+                bad("wrong pinned vision byte count");
+        };
+        return vision::GgufWeights(path, vision_reader_limits(), budget);
+    };
+    auto source = read();
+    const auto sha = sha256_bytes_fast(std::span<const std::byte>(source.bytes()));
+    const auto digest = model_content_identity_hex(sha);
+    if (indexed) {
+        // SHA-256 of the 266 released BF16 payloads concatenated in lexicographic tensor-name order.
+        if (digest != "a4b10695662acf1a48be9473b4cfb7bba55e463235b3c34147a34016f4bb7277")
+            bad("indexed tower does not match the 1214 payload digest");
+    } else {
+        model = validate_vision(source.info());
+        if (target) require_vision_matches_target(model.config, *target);
+        if (!unpinned) admit_vision_file(model.config, source.bytes().size(), sha);
+    }
+    return {std::move(source), std::move(model), digest};
+}
 
 std::string VisionRecipe::id() const {
     // Exact float bits: two recipes that differ in the last place normalise pixels differently, so they are two keys.

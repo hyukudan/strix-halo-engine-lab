@@ -268,6 +268,7 @@ void test_validate() {
     CHECK(bad([&](File& f) { f.set(a + "feed_forward_length", std::uint32_t{25}); }, "unexpected dimensions"));
 
     ds::Config target;
+    target.source_revision = m.config.source_revision;
     target.image_token_id = 5;
     target.vocab_size = 64;
     target.hidden_size = 40;
@@ -279,6 +280,8 @@ void test_validate() {
         edit(t);
         return throws([&] { ds::require_vision_matches_target(m.config, t); });
     };
+    CHECK(mismatch([](ds::Config& t) { t.source_revision = ds::pinned_source_revision_1214; }));
+    CHECK(mismatch([](ds::Config& t) { t.source_revision.clear(); }));
     CHECK(mismatch([](ds::Config& t) { t.image_token_id = 6; }));
     CHECK(mismatch([](ds::Config& t) { t.vocab_size = 5; }));
     CHECK(mismatch([](ds::Config& t) { t.hidden_size = 48; }));

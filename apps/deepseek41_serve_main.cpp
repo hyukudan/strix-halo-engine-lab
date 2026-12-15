@@ -26,7 +26,7 @@
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
 //       [--connect-timeout 60] [--peer-timeout 60]
 //       [--serve-route auto|native|cohort] [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0]
-//       [--vision VISION.gguf]
+//       [--vision VISION.gguf|CHECKPOINT_DIR]
 //       [--prefix-cache-mb 512] [--prefix-cache-ceiling-mb M] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
@@ -838,22 +838,10 @@ std::unique_ptr<VisionStack> make_vision_stack(const Args& a, const strix::deeps
                                                const serve::media::Limits& limits) {
     namespace ds = strix::deepseek41;
     namespace vis = strix::vision;
-    vis::HostBudget budget;
-    budget.admit = [&](const strix::gguf::FileInfo& header) {
-        const auto vm = ds::validate_vision(header);
-        ds::require_vision_matches_target(vm.config, target);
-        if (vm.config.source_revision == ds::pinned_source_revision) {
-            const auto& pin = ds::pinned_file(ds::PinnedFileKind::vision_bf16);
-            if (header.file_size != pin.bytes)
-                throw std::invalid_argument(std::string(pin.file_name) + ": byte count differs from the admitted file");
-        }
-    };
-    auto st = std::make_unique<VisionStack>(vis::GgufWeights{std::filesystem::path(a.vision), ds::vision_reader_limits(), budget});
-    const auto sha = strix::sha256_bytes_fast(std::span<const std::byte>(st->source.bytes()));
-    st->model = ds::validate_vision(st->source.info());
-    ds::require_vision_matches_target(st->model.config, target);
-    ds::admit_vision_file(st->model.config, st->source.bytes().size(), sha);
-    st->adapter = std::make_unique<ds::VisionAdapter>(st->model.config, strix::model_content_identity_hex(sha));
+    auto asset = ds::load_vision_asset(a.vision, &target);
+    auto st = std::make_unique<VisionStack>(std::move(asset.source));
+    st->model = std::move(asset.model);
+    st->adapter = std::make_unique<ds::VisionAdapter>(st->model.config, asset.digest);
     st->adapter->bind(st->source, st->weights);
     const vis::EncoderConfig cfg = st->adapter->config();
     vis::validate(cfg, st->weights);
