@@ -391,6 +391,8 @@ public:
     // The job was submitted after the instrumentation armed (GenerationJob::observed; fixed before the job is queued) and
     // its armed period did not expire before it finished (the queue clears it then, before finishing the ticket).
     [[nodiscard]] bool observed() const noexcept { return observed_; }
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> first_token_at() const;
+    [[nodiscard]] std::optional<double> measured_first_token_ms() const;
     std::atomic<std::uint64_t> queue_position_{0};
 private:
     void notify();
@@ -419,6 +421,8 @@ private:
     std::atomic<bool> visibility_requested_{false};
     std::atomic<bool> cancelled_{false};
     bool observed_ = false;
+    std::optional<std::chrono::steady_clock::time_point> first_token_at_;
+    std::optional<double> measured_first_token_ms_;
     std::uint64_t submitted_queue_position_ = 0;
     std::uint64_t period_ = 0;  // observe_period() at submit
     friend class GenerationQueue;
@@ -583,6 +587,7 @@ public:
     void shutdown();
     [[nodiscard]] QueueSnapshot snapshot() const;
     [[nodiscard]] ObserveSnapshot observed() const;
+    [[nodiscard]] ObserveSnapshot latency() const;
 private:
     std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
@@ -591,7 +596,9 @@ private:
         const std::function<void()>& overtake_blocked = {},
         bool* blocked = nullptr);
     static bool still_observed(GenerationTicket& ticket) noexcept;
-    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error) noexcept;
+    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error,
+        std::optional<double> fallback_first_token_ms = std::nullopt) noexcept;
+    static void add_observed(ObserveSnapshot& target, const ObserveDelta& d) noexcept;
     void observe_locked(const ObserveDelta& d) noexcept;
     struct Entry { GenerationJob job; std::shared_ptr<GenerationTicket> ticket; std::chrono::steady_clock::time_point submitted; std::uint32_t overtakes = 0; };
     mutable std::mutex mutex_;
@@ -607,6 +614,7 @@ private:
     std::function<void()> idle_control_;
     QueueSnapshot totals_;
     ObserveSnapshot observed_;
+    ObserveSnapshot latency_;
 };
 
 }  // namespace strix::serve

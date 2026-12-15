@@ -116,7 +116,7 @@ function rW(s,hl){
  $('kds').textContent=hd&&hd.count?`n=${hd.count} · p50 ${F(hq(hd,.5))} · p95 ${F(hq(hd,.95))}`:(la?`${la.output_tokens||0} tok/${F(la.decode_ms,0)}ms`:'no samples');
  $('kp').textContent=la?F(la.prefill_tok_s,0)+' tok/s':'-';
  $('kps').textContent=la?`${la.prompt_tokens||0} (${la.reused_tokens||la.cached_tokens||0} cache)`:'-';
- const lt=la&&la.first_token_ms!=null?la.first_token_ms:null;
+ const lt=la&&(la.first_token_ms??la.ttft_ms)!=null?(la.first_token_ms??la.ttft_ms):null;
  $('kt').textContent=lt!=null?F(lt,1)+' ms':(ht&&ht.count?F(1e3*ht.sum/ht.count,1)+' ms':'-');
  $('kts').textContent=ht&&ht.count?`n=${ht.count} · p50 ${F(hq(ht,.5)*1e3,0)} · p95 ${F(hq(ht,.95)*1e3,0)} ms`:'no TTFT';
  const cp=s.capacity||{},sl=s.slots||{},q=s.queue||{};
@@ -147,7 +147,7 @@ function rW(s,hl){
   if(tr.mean_exchange_us!=null)xr.push(['Mean',F(tr.mean_exchange_us,0)+' us']);else if(tr.bytes_sent!=null)xr.push(['Sent',G(tr.bytes_sent)]);
   KV($('xk'),xr);
  }else $('xk').innerHTML='';
- $('rt').innerHTML=rs.length?rs.slice(0,20).map(r=>`<tr><td class="m">${E((r.id||'').slice(0,16))}</td><td>${E(r.route||'')}</td><td>${E(r.status||'')}</td><td>${r.prompt_tokens||0} (${r.reused_tokens||r.cached_tokens||0})</td><td>${r.output_tokens||0}</td><td>${r.first_token_ms!=null?F(r.first_token_ms,1)+' ms':'-'}</td><td>${F(r.prefill_tok_s,0)}</td><td>${F(r.decode_tok_s,1)}</td><td>${r.mtp_proposed?F(100*(r.mtp_accepted||0)/r.mtp_proposed,0)+'%':'-'}</td></tr>`).join(''):'<tr><td colspan="9" class="s">No requests</td></tr>';
+ $('rt').innerHTML=rs.length?rs.slice(0,20).map(r=>{const tt=r.first_token_ms??r.ttft_ms;return`<tr><td class="m">${E((r.id||'').slice(0,16))}</td><td>${E(r.route||'')}</td><td>${E(r.status||'')}</td><td>${r.prompt_tokens||0} (${r.reused_tokens||r.cached_tokens||0})</td><td>${r.output_tokens||0}</td><td>${tt!=null?F(tt,1)+' ms':'-'}</td><td>${F(r.prefill_tok_s,0)}</td><td>${F(r.decode_tok_s,1)}</td><td>${r.mtp_proposed?F(100*(r.mtp_accepted||0)/r.mtp_proposed,0)+'%':'-'}</td></tr>`;}).join(''):'<tr><td colspan="9" class="s">No requests</td></tr>';
 }
 function rR(s){
  $('vw').classList.add('h');$('vr').classList.remove('h');

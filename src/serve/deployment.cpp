@@ -6,6 +6,20 @@
 
 namespace strix::serve {
 
+std::string profile_from_execution_identity(std::string_view identity) {
+    constexpr std::string_view prefix = "strix-worker-v1|";
+    if (!identity.starts_with(prefix)) return {};
+    auto rest = identity.substr(prefix.size());
+    for (int part = 0; part < 2; ++part) {
+        const auto sep = rest.find('|');
+        if (sep == std::string_view::npos) return {};
+        rest.remove_prefix(sep + 1U);
+    }
+    const auto sep = rest.find('|');
+    const auto tier = sep == std::string_view::npos ? rest : rest.substr(0, sep);
+    return std::string(tier);
+}
+
 std::string worker_execution_identity(std::string_view family, std::string_view weights, std::string_view tier,
     std::string_view levers) {
     const auto part = [](std::string_view value, const char* name) {
@@ -129,7 +143,14 @@ void deployment_status(Json& status, const DeploymentCallbacks& callbacks,
     }
     status.set("capacity", std::move(capacity));
     status.set("worker_instance_id", Json(worker_instance_id()));
-    if (callbacks.execution_identity) status.set("execution_identity", Json(callbacks.execution_identity()));
+    if (callbacks.execution_identity) {
+        const auto identity = callbacks.execution_identity();
+        status.set("execution_identity", Json(identity));
+        if (!status.find("profile")) {
+            if (const auto tier = profile_from_execution_identity(identity); !tier.empty())
+                status.set("profile", Json(tier));
+        }
+    }
     if (callbacks.phase_prompt_rows) status.set("phase_prompt_rows", std::uint64_t{callbacks.phase_prompt_rows});
     if (callbacks.cluster && callbacks.cluster->acquire && callbacks.execution_identity) {
         status.set("cluster", cluster_worker_json(callbacks.cluster->worker));

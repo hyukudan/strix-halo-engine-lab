@@ -198,6 +198,11 @@ void test_histograms() {
     check(std::abs(at(ttft, "sum").as_double() - 120.075) < 1e-9, "ttft sum seconds");
     const auto& dec = at(at(s, "latency"), "decode_tok_s");
     check(at(dec, "count").as_int() == 2, "decode count: done with > 1 token");
+    const auto& ob = at(s, "observed");
+    check(at(at(ob, "ttft_seconds"), "count").as_int() == 3 &&
+              at(at(ob, "ttft_seconds"), "buckets").as_array().size() == 11U &&
+              at(at(ob, "decode_tokens_per_second"), "count").as_int() == 2,
+          "canonical observed alias alongside latency");
     const auto& list = at(s, "requests").as_array();
     check(at(list[0], "first_token_ms").as_double() == 0.0, "first_token_ms 0 kept");
     check(at(at(list[0], "draft"), "accepted").as_int() == 13 && at(list[0], "mtp_proposed").as_int() == 21, "draft counts");

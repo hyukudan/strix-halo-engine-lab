@@ -62,6 +62,38 @@ struct ClusterBinding {
     std::function<Json()> status{};
 };
 
+struct DeviceMemoryStatus {
+    std::uint64_t device_total_bytes = 0;
+    std::optional<std::uint64_t> device_free_bytes;
+    std::optional<std::uint64_t> device_used_bytes;
+    std::uint64_t weights_bytes = 0;
+    std::uint64_t kv_state_bytes = 0;
+    std::uint64_t workspace_bytes = 0;
+    std::optional<bool> unified_memory;
+};
+
+struct SpeculationStatus {
+    bool enabled = false;
+    std::string kind;     // "mtp" | "dspark" | "dflash2" | "dfly2" | "lookup" | "multi"
+    std::string profile;
+    std::uint64_t cycles = 0;
+    std::uint64_t proposed = 0;
+    std::uint64_t accepted = 0;
+};
+
+struct TransportStatus {
+    std::uint32_t world = 1;
+    std::uint32_t rank = 0;
+    std::string mode;
+    std::string link;
+    std::optional<bool> peer_responsive;
+    std::uint64_t exchanges = 0;
+    std::uint64_t bytes_sent = 0;
+    std::optional<double> mean_exchange_us;
+};
+
+[[nodiscard]] std::string profile_from_execution_identity(std::string_view identity);
+
 // Bind Plan::to_json() and Plan::hash() without depending on deployment resolver types.
 // Install before serving; callbacks must be safe on concurrent HTTP threads.
 struct DeploymentCallbacks {

@@ -185,7 +185,7 @@ Json details() {
 }
 
 Json model_entry(const Served& served) {
-    return obj({{"name", Json(served.model_id)}, {"model", Json(served.model_id)}, {"size", Json(0)}, {"digest", Json("")},
+    return obj({{"name", Json(served.model_id)}, {"model", Json(served.model_id)}, {"size", Json(served.size_bytes)}, {"digest", Json("")},
         {"details", details()}});
 }
 
@@ -275,7 +275,7 @@ Json tags(const Served& served, std::int64_t modified_unix) {
 Json ps(const Served& served) {
     auto entry = model_entry(served);
     entry.set("expires_at", Json("9999-12-31T23:59:59Z"));  // resident for the life of the server
-    entry.set("size_vram", Json(0));
+    entry.set("size_vram", Json(served.size_vram_bytes));
     entry.set("context_length", Json(served.context_tokens));
     Json models = Json::array(); models.push(std::move(entry));
     return obj({{"models", std::move(models)}});

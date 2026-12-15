@@ -202,6 +202,12 @@ struct ApiConfig {
     // Engine members added to /api/status (memory, slots, group) and lines added to /metrics.
     std::function<void(Json& status)> status_extra;
     std::function<std::string()> metrics_extra;
+    // Optional canonical status metadata (additive to strix-serve-status-v1).
+    std::string profile_name;     // e.g. "exact", "fast", "turbo", "quality"
+    std::string reference_class;  // e.g. "EXACT", "BASE"
+    std::function<std::optional<DeviceMemoryStatus>()> device_memory_provider;
+    std::function<std::optional<SpeculationStatus>()> speculation_provider;
+    std::function<std::optional<TransportStatus>()> transport_provider;
     // POST /admin/drain (authenticated): stop admitting and finish what runs; /health answers 503 "draining" after it.
     // Optional engine notification; shared admission draining is always installed.
     std::function<void()> on_drain;

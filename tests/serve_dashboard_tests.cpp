@@ -5,6 +5,7 @@
 
 #include <iostream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -155,6 +156,146 @@ int main() try {
             check(doc.find("replicas") && doc.find("replicas")->is_array() && doc.find("replicas")->size() == 2U,
                   std::string("ReplicaProxy GET ") + path + " replicas array");
         }
+    }
+
+    // 3. P0.2 normalized status fields, always-on TTFT/latency histograms, and Ollama memory bytes
+    {
+        observe_disarm();
+        GenerationQueue queue;
+        ApiConfig config;
+        config.model_id = "norm-model";
+        config.profile_name = "fast";
+        config.reference_class = "EXACT";
+        config.stop_tokens = {tok->find("<|im_end|>")};
+        config.device_memory_provider = [] {
+            DeviceMemoryStatus m;
+            m.device_total_bytes = 128ULL * 1024ULL * 1024ULL * 1024ULL;
+            m.device_free_bytes = 96ULL * 1024ULL * 1024ULL * 1024ULL;
+            m.weights_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+            m.kv_state_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+            m.workspace_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+            m.unified_memory = true;
+            return std::optional<DeviceMemoryStatus>(m);
+        };
+        config.speculation_provider = [] {
+            SpeculationStatus sp;
+            sp.enabled = true;
+            sp.kind = "dspark";
+            sp.profile = "fast";
+            sp.cycles = 10;
+            sp.proposed = 40;
+            sp.accepted = 30;
+            return std::optional<SpeculationStatus>(sp);
+        };
+        config.transport_provider = [] {
+            TransportStatus tr;
+            tr.world = 2;
+            tr.rank = 0;
+            tr.mode = "tp2";
+            tr.link = "usb4gpu";
+            tr.peer_responsive = true;
+            tr.exchanges = 128;
+            tr.bytes_sent = 65536;
+            tr.mean_exchange_us = 42.5;
+            return std::optional<TransportStatus>(tr);
+        };
+        ApiService api(config, tok, queue, 8192, false);
+
+        // Run one generation completely unarmed: latency histograms + first_token_ms must populate without observe_arm.
+        std::thread worker([&] {
+            auto taken = queue.take(true);
+            if (!taken) return;
+            auto ids = tok->encode("hi", false);
+            ids.push_back(tok->find("<|im_end|>"));
+            (void)taken->job.on_tokens(ids);
+            GenerationStats st;
+            st.prompt_tokens = taken->job.prompt.size();
+            st.generated_tokens = ids.size();
+            st.prefill_ms = 5.0;
+            st.decode_ms = 20.0;
+            st.first_token_ms = 12.5;
+            st.cycles = 2;
+            st.proposed = 4;
+            st.accepted = 3;
+            st.finish = "stop";
+            queue.finish(*taken, st);
+        });
+
+        HttpRequest post;
+        post.method = "POST";
+        post.path = "/v1/completions";
+        post.body = R"({"prompt":"Hello","max_tokens":4})";
+        Sink post_sink;
+        api.handle(post, post_sink);
+        worker.join();
+        check(post_sink.status == 200, "P0.2 unarmed completion succeeded");
+        check(!observe_armed(), "P0.2 completion did not arm instrumentation");
+
+        HttpRequest st_req;
+        st_req.method = "GET";
+        st_req.path = "/api/status";
+        Sink st_sink;
+        api.handle(st_req, st_sink);
+        const auto doc = parse_json(st_sink.body);
+        check(doc.find("profile") && doc.find("profile")->as_string() == "fast", "P0.2 status profile");
+        check(doc.find("reference_class") && doc.find("reference_class")->as_string() == "EXACT", "P0.2 reference_class");
+        check(doc.find("latency") && doc.find("latency")->find("ttft_seconds") &&
+              doc.find("latency")->find("ttft_seconds")->find("count")->as_int() == 1,
+              "P0.2 unarmed always-on latency.ttft_seconds histogram populated");
+        check(doc.find("latency")->find("decode_tokens_per_second") &&
+              doc.find("latency")->find("decode_tokens_per_second")->find("count")->as_int() == 1,
+              "P0.2 unarmed always-on latency.decode_tokens_per_second histogram populated");
+        const auto& rec = doc.find("requests")->as_array().at(0);
+        check(rec.find("first_token_ms") && rec.find("first_token_ms")->as_double() == 12.5,
+              "P0.2 unarmed ring record keeps engine first_token_ms");
+        check(rec.find("mtp_cycles")->as_int() == 2 && rec.find("mtp_proposed")->as_int() == 4 &&
+              rec.find("mtp_accepted")->as_int() == 3,
+              "P0.2 legacy mtp_* aliases preserved");
+        const auto* mem = doc.find("memory");
+        check(mem && mem->find("device_total_bytes")->as_int() == static_cast<std::int64_t>(128ULL << 30) &&
+              mem->find("device_used_bytes")->as_int() == static_cast<std::int64_t>(32ULL << 30) &&
+              mem->find("unified_memory")->as_bool(),
+              "P0.2 canonical memory block");
+        const auto* spec = doc.find("speculation");
+        check(spec && spec->find("enabled")->as_bool() && spec->find("kind")->as_string() == "dspark" &&
+              spec->find("acceptance_rate")->as_double() == 0.75,
+              "P0.2 canonical speculation block");
+        const auto* tr = doc.find("transport");
+        check(tr && tr->find("world")->as_int() == 2 && tr->find("link")->as_string() == "usb4gpu" &&
+              tr->find("peer_responsive")->as_bool() && tr->find("mean_exchange_us")->as_double() == 42.5,
+              "P0.2 canonical transport block");
+
+        // Ollama /api/tags and /api/ps reflect real device memory bytes from device_memory_provider
+        HttpRequest tags_req;
+        tags_req.method = "GET";
+        tags_req.path = "/api/tags";
+        Sink tags_sink;
+        api.handle(tags_req, tags_sink);
+        const auto tags_doc = parse_json(tags_sink.body);
+        check(tags_doc.find("models")->as_array().at(0).find("size")->as_int() == static_cast<std::int64_t>(24ULL << 30),
+              "P0.2 ollama /api/tags size from device_memory_provider");
+
+        HttpRequest ps_req;
+        ps_req.method = "GET";
+        ps_req.path = "/api/ps";
+        Sink ps_sink;
+        api.handle(ps_req, ps_sink);
+        const auto ps_doc = parse_json(ps_sink.body);
+        check(ps_doc.find("models")->as_array().at(0).find("size_vram")->as_int() == static_cast<std::int64_t>(30ULL << 30),
+              "P0.2 ollama /api/ps size_vram from device_memory_provider");
+
+        // Execution identity auto-populates profile when profile_name is empty
+        ApiConfig id_cfg;
+        id_cfg.model_id = "id-model";
+        bind_worker_execution_identity(id_cfg.deployment, "hy4", "sha", "turbo", "kv=bf16");
+        ApiService id_api(id_cfg, tok, queue, 4096, false);
+        Sink id_sink;
+        id_api.handle(st_req, id_sink);
+        const auto id_doc = parse_json(id_sink.body);
+        check(id_doc.find("profile") && id_doc.find("profile")->as_string() == "turbo",
+              "P0.2 profile inferred from execution_identity");
+
+        queue.shutdown();
     }
 
     std::cout << "serve dashboard tests: failures=" << failures << '\n';

@@ -344,6 +344,7 @@ struct RecentRequest {
     // when observed); the response body's id when an inbound X-Request-Id names the record
     bool armed = false;
     std::optional<double> first_token_ms;
+    std::optional<double> ttft_ms;
     std::uint64_t imported = 0;
     std::string response_id;
     std::string power;  // strix-power-receipt-v1 of the request (empty: no readable power source)
@@ -504,6 +505,7 @@ struct ApiService::Impl {
     std::condition_variable failed_health;
     bool failed_health_served = false;
     std::uint64_t requests_total = 0, requests_failed = 0;
+    std::uint64_t spec_cycles_total = 0, spec_proposed_total = 0, spec_accepted_total = 0;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     // The shared power sampler runs from server start (a device bind has usually started it already).
     const bool power_started = (power::start_process_sampler(), true);
@@ -934,6 +936,9 @@ struct ApiService::Impl {
         const std::lock_guard lock(mutex);
         ++requests_total;
         if (entry.status == "error") ++requests_failed;
+        spec_cycles_total += entry.cycles;
+        spec_proposed_total += entry.proposed;
+        spec_accepted_total += entry.accepted;
         recent.push_front(std::move(entry));
         while (recent.size() > config.recent_requests) recent.pop_back();
     }
@@ -1084,6 +1089,14 @@ struct ApiService::Impl {
         s.context_tokens = context_tokens;
         s.thinking = config.default_thinking;
         for (const auto& entry : media_kinds) if (entry.kind == "image") s.images = true;
+        if (config.device_memory_provider) {
+            if (const auto mem = config.device_memory_provider()) {
+                const auto used = mem->device_used_bytes.value_or(
+                    mem->weights_bytes + mem->kv_state_bytes + mem->workspace_bytes);
+                s.size_bytes = mem->weights_bytes ? mem->weights_bytes : used;
+                s.size_vram_bytes = used ? used : s.size_bytes;
+            }
+        }
         return s;
     }
     void ollama_api(const HttpRequest& request, HttpResponseWriter& response) {
@@ -1533,6 +1546,7 @@ struct ApiService::Impl {
     // Drives one ticket: decodes tokens to text, applies stop strings, hands text to `on_text`.
     struct Outcome { std::string text; GenerationStats stats; std::string finish; std::string matched; std::string error; std::uint64_t output_tokens = 0;
         std::vector<std::uint32_t> token_ids; bool observed = false;
+        std::optional<double> measured_first_token_ms;
         std::optional<RepetitionReport> repetition;
         Json scores = Json::array(), answer_scores = Json::array();
         std::shared_ptr<const ConstraintSpec> constraint; std::string reasoning; std::shared_ptr<GenerationOutput> family; bool streamed_tools = false;
@@ -1671,6 +1685,7 @@ struct ApiService::Impl {
         }
         if (api_request_scope) api_request_scope->terminal();
         out.stats = ticket->stats();
+        out.measured_first_token_ms = ticket->measured_first_token_ms();
         if (out.family || config.timed_completion_envelope) out.output_tokens = out.stats.generated_tokens;
         out.observed = ticket->observed();
         out.error = ticket->error();
@@ -3041,7 +3056,9 @@ struct ApiService::Impl {
         entry.cycles = o.stats.cycles; entry.accepted = o.stats.accepted; entry.proposed = o.stats.proposed;
         entry.queue_ms = o.stats.queue_ms; entry.prefill_ms = o.stats.prefill_ms; entry.decode_ms = o.stats.decode_ms;
         entry.imported = o.stats.imported_tokens;  // every record (its prefill rate); reported as a field only when observed
-        if (o.observed) { entry.armed = true; entry.first_token_ms = o.stats.first_token_ms; }
+        entry.first_token_ms = o.stats.first_token_ms;
+        entry.ttft_ms = o.stats.first_token_ms ? o.stats.first_token_ms : o.measured_first_token_ms;
+        if (o.observed) entry.armed = true;
         entry.power = o.power;  // the receipt drive() built: the same text the response carried
         record(entry);
     }
@@ -3056,11 +3073,14 @@ struct ApiService::Impl {
         const auto q = queue.snapshot();
         const bool armed = observe_armed();
         const auto ob = armed ? queue.observed() : ObserveSnapshot{};
+        const auto lat = queue.latency();
         Json out = Json::object();
         out.set("schema", Json("strix-serve-status-v1"));
         if (config.capabilities) out.set("capabilities_id", Json(capabilities_id));
         out.set("model", Json(config.model_id));
         out.set("engine", Json(config.engine_description));
+        if (!config.profile_name.empty()) out.set("profile", Json(config.profile_name));
+        if (!config.reference_class.empty()) out.set("reference_class", Json(config.reference_class));
         out.set("context_tokens", Json(context_tokens));
         out.set("uptime_seconds", Json(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()));
         std::lock_guard lock(mutex);
@@ -3092,6 +3112,9 @@ struct ApiService::Impl {
                 e.set("computed_tokens", Json(r.output != 0U && r.prompt > restored ? r.prompt - restored : std::uint64_t{0}));
                 e.set("first_token_ms", r.first_token_ms ? Json(*r.first_token_ms) : Json());
                 if (!r.response_id.empty()) e.set("response_id", Json(r.response_id));
+            } else {
+                if (r.first_token_ms) e.set("first_token_ms", Json(*r.first_token_ms));
+                if (r.ttft_ms) e.set("ttft_ms", Json(*r.ttft_ms));
             }
             if (with_power && !r.power.empty()) e.set("power", parse_json(r.power));
             list.push(std::move(e));
@@ -3101,6 +3124,13 @@ struct ApiService::Impl {
             Json instance_json = Json::object();
             instance_json.set("id", Json(instance)); instance_json.set("start_time", Json(start_unix));
             out.set("instance", std::move(instance_json));
+        }
+        {  // lightweight always-on latency histograms (populated from process start without observe_arm)
+            Json l = Json::object();
+            l.set("requests", Json(lat.requests));
+            l.set("ttft_seconds", histogram_json(lat.ttft_seconds, ttft_seconds_bounds));
+            l.set("decode_tokens_per_second", histogram_json(lat.decode_tokens_per_second, decode_tok_s_bounds));
+            out.set("latency", std::move(l));
         }
         if (armed) {
             out.set("armed", Json(true));
@@ -3114,7 +3144,70 @@ struct ApiService::Impl {
             o.set("decode_tokens_per_second", histogram_json(ob.decode_tokens_per_second, decode_tok_s_bounds));
             out.set("observed", std::move(o));
         }
+        const auto sc = spec_cycles_total, sp = spec_proposed_total, sa = spec_accepted_total;
         if (config.status_extra) config.status_extra(out);
+        if (!out.find("memory") && config.device_memory_provider) {
+            if (const auto mem = config.device_memory_provider()) {
+                Json m = Json::object();
+                m.set("device_total_bytes", Json(mem->device_total_bytes));
+                m.set("device_free_bytes", mem->device_free_bytes ? Json(*mem->device_free_bytes) : Json());
+                const auto used = mem->device_used_bytes ? *mem->device_used_bytes
+                    : (mem->device_total_bytes && mem->device_free_bytes && mem->device_total_bytes >= *mem->device_free_bytes
+                        ? mem->device_total_bytes - *mem->device_free_bytes
+                        : mem->weights_bytes + mem->kv_state_bytes + mem->workspace_bytes);
+                m.set("device_used_bytes", Json(used));
+                m.set("weights_bytes", Json(mem->weights_bytes));
+                m.set("kv_state_bytes", Json(mem->kv_state_bytes));
+                m.set("workspace_bytes", Json(mem->workspace_bytes));
+                if (mem->unified_memory) m.set("unified_memory", Json(*mem->unified_memory));
+                out.set("memory", std::move(m));
+            }
+        }
+        if (!out.find("speculation")) {
+            if (config.speculation_provider) {
+                if (const auto spec = config.speculation_provider()) {
+                    Json s = Json::object();
+                    s.set("enabled", Json(spec->enabled));
+                    if (!spec->kind.empty()) s.set("kind", Json(spec->kind));
+                    if (!spec->profile.empty()) s.set("profile", Json(spec->profile));
+                    s.set("cycles", Json(spec->cycles));
+                    s.set("proposed", Json(spec->proposed));
+                    s.set("accepted", Json(spec->accepted));
+                    s.set("acceptance_rate", Json(spec->proposed ? static_cast<double>(spec->accepted) / static_cast<double>(spec->proposed) : 0.0));
+                    out.set("speculation", std::move(s));
+                }
+            } else if (sp != 0U || sc != 0U) {
+                Json s = Json::object();
+                s.set("enabled", Json(true));
+                s.set("cycles", Json(sc));
+                s.set("proposed", Json(sp));
+                s.set("accepted", Json(sa));
+                s.set("acceptance_rate", Json(sp ? static_cast<double>(sa) / static_cast<double>(sp) : 0.0));
+                out.set("speculation", std::move(s));
+            }
+        }
+        if (!out.find("transport")) {
+            if (config.transport_provider) {
+                if (const auto tr = config.transport_provider(); tr && tr->world > 1U) {
+                    Json t = Json::object();
+                    t.set("world", Json(static_cast<std::uint64_t>(tr->world)));
+                    t.set("rank", Json(static_cast<std::uint64_t>(tr->rank)));
+                    if (!tr->mode.empty()) t.set("mode", Json(tr->mode));
+                    if (!tr->link.empty()) t.set("link", Json(tr->link));
+                    if (tr->peer_responsive) t.set("peer_responsive", Json(*tr->peer_responsive));
+                    t.set("exchanges", Json(tr->exchanges));
+                    t.set("bytes_sent", Json(tr->bytes_sent));
+                    if (tr->mean_exchange_us) t.set("mean_exchange_us", Json(*tr->mean_exchange_us));
+                    out.set("transport", std::move(t));
+                }
+            } else if (const auto* pt = config.pair_transport) {
+                Json t = Json::object();
+                t.set("world", Json(std::uint64_t{2}));
+                t.set("rank", Json(std::uint64_t{0}));
+                t.set("peer_responsive", Json(pt->peer_recently_responsive()));
+                out.set("transport", std::move(t));
+            }
+        }
         // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
         deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
         return out;
