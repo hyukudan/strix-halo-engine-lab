@@ -120,13 +120,26 @@ float product(WeightFormat format, std::span<const std::uint8_t> row, const A8Ac
     return product_mxfp4(row, x, width);
 }
 
+void reference_expert_activation(const ExpertTensors& t, const A8Activation& x, std::uint32_t expert, float* gate, float* up,
+                                 float* act) {
+    const std::uint64_t gate_row = t.gate_row_bytes(), gate_stride = gate_row * t.inter;
+    for (std::uint32_t o = 0; o < t.inter; ++o) {
+        const auto at = expert * gate_stride + o * gate_row;
+        const float g = product(t.gate_up_format, t.gate.subspan(at, gate_row), x, t.hidden);
+        const float u = product(t.gate_up_format, t.up.subspan(at, gate_row), x, t.hidden);
+        if (gate != nullptr) gate[o] = g;
+        if (up != nullptr) up[o] = u;
+        act[o] = swiglu_clamped(g, u, t.limit);
+    }
+}
+
 WindowReference reference_window(const ExpertTensors& t, const std::vector<A8Activation>& x, const WindowRoutes& routes,
                                  std::span<const float> weights, std::span<const float> shared, std::uint32_t top_k) {
     const auto slots = weights.size(), rows = slots / top_k;
     if (rows == 0U || rows * top_k != slots || x.size() < rows || shared.size() != rows * t.hidden)
         throw std::invalid_argument("ds41 window reference inputs are inconsistent");
-    const auto gate_row = t.gate_row_bytes(), down_row = t.down_row_bytes();
-    const auto gate_stride = gate_row * t.inter, down_stride = down_row * t.hidden;
+    const auto down_row = t.down_row_bytes();
+    const auto down_stride = down_row * t.hidden;
     WindowReference out;
     out.gate.assign(slots * t.inter, 0.0F); out.up.assign(slots * t.inter, 0.0F);
     out.activation.resize(slots); out.raw.assign(slots * t.hidden, 0.0F);
@@ -135,13 +148,8 @@ WindowReference reference_window(const ExpertTensors& t, const std::vector<A8Act
         for (auto i = routes.begins[j]; i < routes.begins[j + 1U]; ++i) {
             const auto row = routes.rows[i], slot = routes.slots[i];
             std::vector<float> act(t.inter);
-            for (std::uint32_t o = 0; o < t.inter; ++o) {
-                const auto at = expert * gate_stride + o * gate_row;
-                const float g = product(t.gate_up_format, t.gate.subspan(at, gate_row), x[row], t.hidden);
-                const float u = product(t.gate_up_format, t.up.subspan(at, gate_row), x[row], t.hidden);
-                out.gate[slot * t.inter + o] = g; out.up[slot * t.inter + o] = u;
-                act[o] = swiglu_clamped(g, u, t.limit);
-            }
+            reference_expert_activation(t, x[row], static_cast<std::uint32_t>(expert), out.gate.data() + std::size_t{slot} * t.inter,
+                                        out.up.data() + std::size_t{slot} * t.inter, act.data());
             out.activation[slot] = quantize_a8(act);
             for (std::uint32_t o = 0; o < t.hidden; ++o)
                 out.raw[slot * t.hidden + o] = product(t.down_format, t.down.subspan(expert * down_stride + o * down_row, down_row),
