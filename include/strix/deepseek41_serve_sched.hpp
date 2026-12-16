@@ -188,6 +188,21 @@ template <class Env>
     return env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
            env("STRIX_DS41_PREFILL_FP16_DENSE") != "1" && env("STRIX_DS41_PREFILL_BF16_ATTN") != "1" && env("STRIX_DS41_PREFILL_EXPERT_TP").empty();
 }
+[[nodiscard]] constexpr std::uint64_t prefill_scratch_room(const AutoPrefillRoom& r) noexcept {
+    std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
+    for (const auto hold : {r.own_weights, r.drafter, r.margin, r.hybrid_scratch}) {
+        if (hold >= room) return 0U;
+        room -= hold;
+    }
+    return room;
+}
+
+[[nodiscard]] constexpr bool fixed_group_fits(const AutoPrefillRoom& r, std::uint64_t group_bytes,
+                                              std::uint32_t rows, std::uint32_t context) noexcept {
+    const auto room = prefill_scratch_room(r);
+    return group_bytes <= room && prefill_piece_bytes(rows, context, r.row_split) <= room - group_bytes;
+}
+
 // The largest candidate (at most the context) whose scratch fits in min(device free, MemAvailable) less the prefill's
 // own weights, the drafter's peak and the margin; else min(2048, the context) (at least 32 rows, a multiple of 8) when that
 // fits too; else 0: no piece size fits (the serve refuses before READY instead of overcommitting into the margin).
@@ -196,11 +211,7 @@ template <class Env>
 // 1,290 tok/s in two exact pieces; the tier rows now run D1 alone above 8,192); it comes first when it is wider than the default pieces and fits under the same rule (wide_pieces).
 // The capacity it returns is not the default piece size: auto_piece_rows keeps the measured pieces for other requests.
 [[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r, std::uint32_t whole_rows = 0U) noexcept {
-    std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
-    for (const auto hold : {r.own_weights, r.drafter, r.margin, r.hybrid_scratch}) {
-        if (hold >= room) return 0U;
-        room -= hold;
-    }
+    const auto room = prefill_scratch_room(r);
     if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces) {
         const auto bytes = prefill_piece_bytes(whole, context, r.row_split);
         if (r.whole_row_savings < bytes && bytes - r.whole_row_savings <= room) return whole;

@@ -917,7 +917,34 @@ std::vector<std::uint32_t> engram_prompt(std::span<const std::uint32_t> prompt,
 class SlotPrefill {
 public:
     SlotPrefill(const Args& a, BatchForward& fwd, strix::dist::Communicator* comm, std::uint32_t rank) : a_(a), fwd_(fwd) {
-        const auto o = slot_prefill_options(a, fwd, comm, rank);
+        auto o = slot_prefill_options(a, fwd, comm, rank);
+        // Fixed wide runs only reserved the piece scratch before the drafter loaded.
+        // Vote even when this rank has grouping off. Both ranks must agree before
+        // allocating member state or choosing a group-dependent workspace layout.
+        if (!a.prefill_rows_auto && BatchForward::resolved_row_limit().wide() && a.transport != "emulate") {
+            namespace sc = strix::deepseek41::sched;
+            std::uint64_t admit = 0, peer = 0;
+            if (o.group_members != 0U) {
+                sc::AutoPrefillRoom room;
+                room.device_free = fwd.device_memory().first;
+                room.mem_available = mem_available_mb() << 20U;
+                room.row_split = o.world == 2U && o.row_split;
+                room.own_weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o, &room.hybrid_scratch);
+                if (a.vision_peak) room.own_weights += a.vision_peak(rank, a.context);
+                const auto group = strix::deepseek41::DevicePrefill::group_state_bytes(o);
+                admit = sc::fixed_group_fits(room, group, o.max_rows, a.context) ? 1U : 0U;
+                std::fprintf(stderr, "rank %u: fixed prefill room_bytes=%llu piece_bytes=%llu group_bytes=%llu admit=%llu\n",
+                             rank, static_cast<unsigned long long>(sc::prefill_scratch_room(room)),
+                             static_cast<unsigned long long>(sc::prefill_piece_bytes(o.max_rows, a.context, room.row_split)),
+                             static_cast<unsigned long long>(group), static_cast<unsigned long long>(admit));
+            }
+            if (!a.single())
+                fwd.exchange_host(std::as_bytes(std::span{&admit, 1}), std::as_writable_bytes(std::span{&peer, 1}));
+            if (o.group_members && (!admit || (!a.single() && !peer))) {
+                std::fprintf(stderr, "rank %u: prefill_group off (fixed capacity, local or peer refusal)\n", rank);
+                o.group_members = o.group_rows = 0U;
+            }
+        }
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
         if (a.prefix_cache_mb != 0U) {
             // The configured size or a startup error that names the holder: never a smaller or an empty cache
@@ -4753,6 +4780,7 @@ struct CohortEngineOps {
     std::vector<bool> d1_prefix;       // only the paired ordinary D1 route may re-enter D1 on a continuation
     std::vector<bool> d1_nonreusable;  // bounded replay / W4A4: slot state cannot be published to the prefix cache
     std::vector<BatchRow> step_rows;
+    const bool trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
     // time between consecutive steps: busy gaps split into DSpark drafting, prompt prefill and the host residual (the
     // shared scheduler's own cost per step); idle gaps (no slot reserved, or 1 s and longer) kept apart
@@ -4939,7 +4967,14 @@ struct CohortEngineOps {
             h = prompt;
             d1_prefix.at(slot) = out.reusable_d1;
             d1_nonreusable.at(slot) = out.d1 && !out.reusable_d1;
+            const auto before_seed = trace_steps ? Clock::now() : start;
             seed(slot, out.seed);
+            if (trace_steps) {
+                const auto end = Clock::now();
+                std::fprintf(stderr, "cohort fresh rank=%u slot=%u rows=%zu prefill_host_ms=%.3f seed_host_ms=%.3f\n",
+                             rank, slot, tokens.size(), std::chrono::duration<double, std::milli>(before_seed - start).count(),
+                             std::chrono::duration<double, std::milli>(end - before_seed).count());
+            }
             dog.progress();
             return out.next_token;
         }
@@ -5212,7 +5247,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
             return request.traits.empty() || room.fits(request.traits.front());
         };
     }
-    scheduling.trace_steps = strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
+    scheduling.trace_steps = ops.trace_steps;
     std::fprintf(stderr, "rank %u: cohort prompt pieces: %s rows=%u share=%.1f%s\n", rank,
                  scheduling.prompt_slice_decoding != 0U ? "on" : "off", scheduling.prompt_slice_decoding,
                  scheduling.prompt_share,

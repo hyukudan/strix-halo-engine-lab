@@ -339,6 +339,18 @@ void auto_rows() {
         sc::AutoPrefillRoom hybrid;
         hybrid.hybrid_scratch = 41823632U + 31464448U;
         hybrid.device_free = hybrid.margin + sc::prefill_piece_bytes(4096U, 49152U) + hybrid.hybrid_scratch;
+        {
+            auto fixed = hybrid;
+            fixed.device_free += fixed.own_weights + fixed.drafter + 100U;
+            fixed.mem_available = fixed.device_free;
+            expect(sc::fixed_group_fits(fixed, 100U, 4096U, 49152U), "group fits at boundary");
+            --fixed.mem_available;
+            expect(!sc::fixed_group_fits(fixed, 100U, 4096U, 49152U), "host one byte short");
+            fixed.mem_available = 0U;
+            --fixed.device_free;
+            expect(!sc::fixed_group_fits(fixed, 100U, 4096U, 49152U), "device one byte short");
+            expect(!sc::fixed_group_fits(fixed, UINT64_MAX, 4096U, 49152U), "group cannot wrap");
+        }
         expect(sc::auto_prefill_rows(49152U, hybrid) == 4096U, "hybrid arena fits exactly");
         ++hybrid.hybrid_scratch;
         expect(sc::auto_prefill_rows(49152U, hybrid) == 2048U, "hybrid arena cannot spend the margin");
