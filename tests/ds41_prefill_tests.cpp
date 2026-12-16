@@ -1,4 +1,5 @@
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_engram_overlap.hpp"
 #include "strix/core/rot_lut325_launch.hpp"
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/ds41_memory_budget.hpp"
@@ -397,6 +398,39 @@ void test_bounded_plan() {
 }
 
 int main() {
+    {
+        using Plan = strix::ds41::EngramOverlap;
+        Plan plan{512, 512, 512, 5 * Plan::slice, {21, 22}};
+        expect(plan.prefix(0, 0) == 512 && plan.prefix(0, 1) == 128 &&
+               !plan.prefix(0, 2) && !plan.prefix(1, 0), "Engram partial quarter");
+        struct Row { unsigned table, row; };
+        const std::vector<Row> ids{{0, 1}, {1, 2}};
+        auto actual = ids;
+        expect(plan.matches(512, plan.tokens, ids, actual), "Engram continuation");
+        const std::vector<std::uint32_t> changed{21, 23};
+        expect(!plan.matches(512, changed, ids, actual) && !plan.matches(0, plan.tokens, ids, actual) &&
+               !plan.matches(513, plan.tokens, ids, actual), "Engram new sequence or position");
+        actual[1].row++;
+        expect(!plan.matches(512, plan.tokens, ids, actual), "Engram changed history");
+        plan.done = 4 * plan.piece + Plan::slice;
+        expect(plan.prefix(0, 3) == 512 && plan.prefix(1, 0) == 128, "Engram second layer");
+        for (plan.done = 0; plan.done < 2 * Plan::quarters * plan.piece; plan.done += Plan::slice) {
+            const auto [layer, quarter, row] = plan.next();
+            expect(layer < 2 && quarter < 4 && row + Plan::slice <= plan.piece &&
+                   plan.prefix(layer, quarter) == row, "Engram bounded next slice");
+        }
+        expect(plan.next().layer == 2, "Engram stops after both layers");
+        plan.done = 0;
+        expect(!plan.matches(512, plan.tokens, ids, ids), "Engram invalidated");
+        std::vector<std::uint8_t> payload(528, 0);
+        payload.back() = 134;
+        expect(Plan::safe(payload), "Engram finite range");
+        payload.back()++;
+        expect(!Plan::safe(payload), "Engram late overflow risk");
+        payload.back() = 100;
+        payload[265] = 255;
+        expect(!Plan::safe(payload), "Engram negative NaN");
+    }
     constexpr auto spare = 2064U * 4U * 5120U;
     constexpr auto offset = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120);
     static_assert(offset * 4U >= 2080U * 5120U * 17U / 16U && offset + 1024U * 6U * 5120U <= spare);

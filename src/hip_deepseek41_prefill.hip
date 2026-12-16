@@ -41,6 +41,7 @@
 #include <charconv>
 #include <optional>
 #include "strix/ds41_engram.hpp"
+#include "strix/ds41_engram_overlap.hpp"
 #include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -897,6 +898,16 @@ struct DevicePrefill::Impl : LayerTemps {
     std::vector<ds41::EngramRowRequest> engram_ahead_requests;
     std::vector<std::uint8_t> engram_ahead_out;
     std::thread engram_ahead;
+    struct ProjectionCache {
+        Dev<float> output, input;
+        Dev<std::uint8_t> rows;
+        Dev<std::uint16_t> tile;
+        std::uint8_t* pinned = nullptr;
+        std::atomic<bool> ready{false};
+        ds41::EngramOverlap pending;
+        ~ProjectionCache() { if (pinned) (void)strix::host_pin::release(pinned); }
+    };
+    std::unique_ptr<ProjectionCache> engram_projection;
     void join_engram_ahead() {
         if (engram_ahead.joinable()) engram_ahead.join();
     }
@@ -2782,6 +2793,10 @@ std::uint32_t DevicePrefill::positions() const noexcept { return impl_->rows_don
 
 PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std::uint32_t start, bool d1_resume) {
     auto& m = *impl_;
+    const bool chain_piece = m.d1_piece_total != 0U;
+    using Ahead = ds41::EngramOverlap;
+    Ahead incoming, outgoing;
+    if (m.engram_projection) incoming = std::exchange(m.engram_projection->pending, {});
     m.d1_piece_total = 0;
     if (m.options.fast_dense) (void)m.prepare_draft_images();
     // this object's FAST dense / MoE precision for every dispatch of the run (thread of the run: caller or task worker)
@@ -3472,8 +3487,25 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // same kernels: bitwise identical. Default on; STRIX_DS41_ENGRAM_PIECE_READ=0: one block per layer / first + rest.
     std::size_t engram_piece_blocks = 0;  // blocks per layer (0: off)
     std::uint32_t engram_piece_rows = 0;
+    constexpr auto shape = ds41::dense_geometry::kGeometry;
+    constexpr unsigned quarter = shape.engram_rows / Ahead::quarters;
+    constexpr std::size_t per_layer = std::size_t{Ahead::capacity} * shape.engram_rows;
+    constexpr std::size_t ahead_row_bytes = shape.engram_columns / 256U * 264U;
+    constexpr std::size_t pinned_bytes = 2U * Ahead::capacity * ahead_row_bytes;
+    constexpr std::size_t tile_elements = std::size_t{quarter} * shape.engram_columns;
+    constexpr std::size_t extra = 2U * per_layer * sizeof(float) + pinned_bytes + tile_elements * 2U +
+        Ahead::slice * (ahead_row_bytes + shape.engram_columns * sizeof(float)) + 4U * 256U;
+    static_assert(extra <= 512U * 1024U * 1024U);
     m.join_engram_ahead();  // the previous run's lookahead: its rows are in the payload cache (or it failed: read below)
-    const std::vector<std::uint32_t> engram_next = std::exchange(m.engram_next, {});
+    const bool project = [&] {
+        if (!overlap_input || !m.staged_gather || !m.pack || (d1_resume && !chain_piece) || !embeds.empty() ||
+            !ds41::fast_profile::overlap_engram(m.options.fast_engram)) return false;
+        const auto& startup = pair_defaults::profile_resolution();
+        const auto* mode = ::strix::levers::raw("STRIX_DS41_ENGRAM_F16_PF");
+        return (startup.profile == strix::profile::Name::fast || startup.is_turbo()) && !(mode && *mode == '0');
+    }();
+    if (!project && m.engram_projection) m.engram_projection.reset();
+    auto engram_next = std::exchange(m.engram_next, {});
     {
         const auto t0 = std::chrono::steady_clock::now();
         if (P0 == 0U) m.hasher->reset();
@@ -3528,6 +3560,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     requests.push_back({li, ids[std::size_t{t} * per_token + li * engram_cols + k]});
         }
         // lookahead: this rank's Engram rows of the next run (its history continues this run's), read after this run's own
+        if (!project || !Tn || incoming.rows != Tn || incoming.piece != std::min(C, Tn) ||
+            !incoming.matches(P0, tokens, m.engram_ahead_requests, requests)) incoming.done = 0;
         m.engram_ahead_requests.clear();
         if (grp == nullptr && !engram_next.empty() && !requests.empty() && m.engram_reader && m.engram_reader->payload_cache()) {  // without a cache nothing is reused
             if (rank_global_rows(split, T, W, me, owners) != global_row) throw std::logic_error("deepseek41 prefill: Engram lookahead row map");
@@ -3535,6 +3569,33 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const bool split_next = m.distributed() && m.options.row_split && Tx >= m.split_min_rows;
             const auto next_rows = rank_global_rows(split_next, Tx, W, me,
                 ds41::prefill_tuning::window_owners(Tx, W, full_split && !m.options.cone));
+            // Separate allocations: the ordinary Engram temporaries alias live FFN storage.
+            const auto local_count = static_cast<unsigned>(next_rows.size());
+            const auto piece = std::min(C, local_count);
+            if (project && local_count <= Ahead::capacity && piece && piece % Ahead::slice == 0 &&
+                engram_layers.size() <= 2U && std::ranges::all_of(engram_layers, [&](auto li) {
+                    return m.options.shared_engram_f8.contains("blk." + std::to_string(m.model.engram.layer_ids[li]) + ".engram_kv.weight");
+                })) {
+                if (!m.engram_projection) {
+                    std::size_t available = 0, total = 0;
+                    if (hipMemGetInfo(&available, &total) == hipSuccess && available >= 2U * extra) {
+                        auto cache = std::make_unique<Impl::ProjectionCache>();
+                        cache->output = Dev<float>(2U * per_layer);
+                        cache->input = Dev<float>(Ahead::slice * shape.engram_columns);
+                        cache->rows = Dev<std::uint8_t>(Ahead::slice * ahead_row_bytes);
+                        cache->tile = Dev<std::uint16_t>(tile_elements);
+                        check(strix::host_pin::allocate(reinterpret_cast<void**>(&cache->pinned), pinned_bytes, hipHostMallocDefault),
+                              "engram lookahead pinned");
+                        m.engram_projection = std::move(cache);
+                    }
+                }
+                if (m.engram_projection) {
+                    m.engram_projection->ready.store(false, std::memory_order_relaxed);
+                    outgoing.start = P0 + T;
+                    outgoing.rows = local_count;
+                    outgoing.piece = piece;
+                }
+            }
             ds41::EngramHasher h = *m.hasher;
             std::vector<std::uint64_t> nids(next_rows.size() * per_token);
             std::size_t local = 0;
@@ -3549,10 +3610,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (std::uint32_t k = 0; k < engram_cols; ++k)
                         m.engram_ahead_requests.push_back({li, nids[std::size_t{t} * per_token + li * engram_cols + k]});
         }
+        if (outgoing.piece) outgoing.tokens = std::move(engram_next);
+        auto* const projection = outgoing.piece ? m.engram_projection.get() : nullptr;
         static strix::lever_cache<bool> ahead_log_cache{[] { return strix::envcfg::flag("STRIX_DS41_ENGRAM_LOOKAHEAD_LOG", false); }};
         const bool ahead_log = ahead_log_cache.get();
         const auto own_stats = ahead_log && m.engram_reader ? m.engram_reader->stats() : ds41::EngramReaderStats{};
-        const auto start_ahead = [&m, P0, T, own_stats, ahead_log] {  // after this run's own read (the reader serves one caller at a time)
+        const auto start_ahead = [&m, P0, T, own_stats, ahead_log, projection] {  // after this run's own read (the reader serves one caller at a time)
             if (ahead_log && m.engram_reader) {
                 const auto s = m.engram_reader->stats();
                 std::fprintf(stderr, "engram lookahead: run at %u, %u rows: own read %llu requests, %llu cache hits, %llu misses, %.3f s busy; next run %zu requests\n",
@@ -3563,11 +3626,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             }
             if (m.engram_ahead_requests.empty()) return;
             try {  // no thread: the next run reads its rows itself
-                m.engram_ahead = std::thread([&m, ahead_log] {
+                m.engram_ahead = std::thread([&m, ahead_log, projection] {
                     const auto t0 = std::chrono::steady_clock::now();
                     try {
-                        m.engram_ahead_out.resize(m.engram_ahead_requests.size() * 264U);
-                        m.engram_reader->read(m.engram_ahead_requests, m.engram_ahead_out);
+                        const auto size = m.engram_ahead_requests.size() * 264U;
+                        if (projection) {
+                            std::span payload(projection->pinned, size);
+                            m.engram_reader->read(m.engram_ahead_requests, payload);
+                            if (Ahead::safe(payload)) projection->ready.store(true, std::memory_order_release);
+                        } else {
+                            m.engram_ahead_out.resize(size);
+                            m.engram_reader->read(m.engram_ahead_requests, m.engram_ahead_out);
+                        }
                     } catch (...) {  // a warm-up only: the next run reads what the cache misses
                     }
                     if (ahead_log) std::fprintf(stderr, "engram lookahead: next run's %zu requests read in %.3f s\n", m.engram_ahead_requests.size(), seconds_since(t0));
@@ -3641,6 +3711,41 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         result.engram_seconds = seconds_since(t0);
     }
+    const auto packed_quarter = [&](const auto* weights, unsigned q, std::uint16_t* tile,
+                                    const float* input, float* output, unsigned rows, bool unpack) {
+        ds41::F16RowsView view;
+        view.width = view.x_stride = shape.engram_columns;
+        view.count = quarter;
+        view.out_stride = shape.engram_rows;
+        view.x = input;
+        view.out = output + q * quarter;
+        view.weight = tile;
+        view.rows = rows;
+        if (unpack) {
+            const auto* src = weights + std::size_t{q} * quarter * ds41::f8_row_bytes(view.width);
+            core::mxfp8_quant::unpack_rows_f16<_Float16><<<dim3((view.width + 255U) / 256U, quarter), 256, 0, st>>>(
+                src, view.width, tile);
+            check(hipGetLastError(), "unpack Engram projection");
+        }
+        ds41::enqueue_engram_f16_rows(view, st, m.options.fast_engram);
+    };
+    // st orders the preceding injection before reuse of its cache slot. Only
+    // publish a ticket after a successful run. No host wait on speculative I/O.
+    bool consumed[2]{};
+    const auto project_slice = [&] {
+        if (!outgoing.piece || !m.engram_projection->ready.load(std::memory_order_acquire)) return;
+        auto& cache = *m.engram_projection;
+        const auto [slot, q, r] = outgoing.next();
+        if (slot >= engram_layers.size() || (incoming.prefix(slot, 0) && !consumed[slot])) return;
+        const auto id = m.model.engram.layer_ids[engram_layers[slot]];
+        const auto* weights = m.options.shared_engram_f8.at("blk." + std::to_string(id) + ".engram_kv.weight");
+        const auto* src = cache.pinned + (slot * outgoing.rows + r) * ahead_row_bytes;
+        check(hipMemcpyAsync(cache.rows.p, src, Ahead::slice * ahead_row_bytes, hipMemcpyHostToDevice, st), "engram ahead rows");
+        ds41::enqueue_engram_rows_bf16(cache.rows.p, Ahead::slice * engram_cols, cache.input.p, st);
+        packed_quarter(weights, q, cache.tile.p, cache.input.p,
+                       cache.output.p + slot * per_layer + r * shape.engram_rows, Ahead::slice, r == 0);
+        outgoing.done += Ahead::slice;
+    };
     const auto join_engram = [&](std::uint32_t layer, std::uint32_t row = 0xFFFFFFFFU) {  // row: the piece starting there
         if (!engram_job.valid()) return;
         if (layer != 0xFFFFFFFFU && (engram_piece_blocks != 0U) != (row != 0xFFFFFFFFU)) return;  // pieces: joined per piece
@@ -3658,11 +3763,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         result.engram_wait_seconds += seconds_since(t0); // host submission/wait only, not a device timing
     };
-    const auto engram_slice = [&](std::uint32_t layer) -> const std::uint8_t* {  // [token][column] x 264 B of an Engram layer
+    const auto engram_slot = [&](std::uint32_t layer) {
         const auto& ids = m.model.engram.layer_ids;
         const auto li = static_cast<std::uint32_t>(std::find(ids.begin(), ids.end(), layer) - ids.begin());
-        const auto at = static_cast<std::size_t>(std::find(engram_layers.begin(), engram_layers.end(), li) - engram_layers.begin());
-        return engram_data + at * std::size_t{Tn} * engram_cols * 264U;
+        return static_cast<unsigned>(std::find(engram_layers.begin(), engram_layers.end(), li) - engram_layers.begin());
     };
 
     Dev<std::uint32_t> run_tokens;  // overlap off: allocated per run
@@ -3857,7 +3961,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             break;
         case Op::engram: {  // encoder layers only: every row
             join_engram(layer);
-            const std::uint8_t* erow = engram_slice(layer);
+            const auto slot = engram_slot(layer);
+            const auto* erow = engram_data + slot * std::size_t{Tn} * engram_cols * 264U;
             // pieces of E rows (C; a task: its engram_rows, every kernel here is per row: same bits); task units: one per
             // piece (padded to the rank with more pieces)
             const std::uint32_t E = m.task != nullptr && m.task->opt.engram_rows != 0U ? std::min(m.task->opt.engram_rows, C) : C;
@@ -3872,38 +3977,36 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 cut(PrefillUnitLevel::finest, s.layer, "engram");
                 ++engram_cut;
                 join_engram(layer, r0);  // piece blocks: this chunk's rows only (else joined above)
-                check(hipMemcpyAsync(m.erows.p, erow + std::size_t{r0} * engram_cols * 264U, std::size_t{n} * engram_cols * 264U,
-                                     hipMemcpyHostToDevice, st), "engram rows");
-                ds41::enqueue_engram_rows_bf16(m.erows.p, n * engram_cols, m.emb.p, st);
-                ds41::F16RowsView v;
-                const auto name = p + "engram_kv.weight";
-                v.width = engram_cols * 256U;
-                v.count = H * (hc + 1U);
-                v.x = m.emb.p;
-                v.rows = n;
-                v.x_stride = v.width;
-                v.out_stride = v.count;
-                v.out = m.ekv.p;
-                if (const auto packed = m.options.shared_engram_f8.find(name); packed != m.options.shared_engram_f8.end()) {
-                    // Same stream, same full output stride. Only the independent output columns are tiled.
-                    v.count /= 4U;
-                    v.weight = m.engram_tile.p;
-                    for (unsigned first = 0; first < v.out_stride; first += v.count) {
-                        const auto* src = packed->second + std::size_t{first} * ds41::f8_row_bytes(v.width);
-                        core::mxfp8_quant::unpack_rows_f16<_Float16><<<dim3((v.width + 255U) / 256U, v.count), 256, 0, st>>>(
-                            src, v.width, m.engram_tile.p);
-                        check(hipGetLastError(), "unpack Engram projection");
-                        v.out = m.ekv.p + first;
+                const bool cached = !r0 && incoming.prefix(slot, 0);
+                float* const kv = cached ? m.engram_projection->output.p + slot * per_layer : m.ekv.p;
+                if (!cached || incoming.prefix(slot, Ahead::quarters - 1U) < n) {
+                    check(hipMemcpyAsync(m.erows.p, erow + std::size_t{r0} * engram_cols * 264U, std::size_t{n} * engram_cols * 264U,
+                                         hipMemcpyHostToDevice, st), "engram rows");
+                    ds41::enqueue_engram_rows_bf16(m.erows.p, n * engram_cols, m.emb.p, st);
+                    const auto name = p + "engram_kv.weight";
+                    if (const auto packed = m.options.shared_engram_f8.find(name); packed != m.options.shared_engram_f8.end()) {
+                        for (unsigned q = 0; q < Ahead::quarters; ++q) {
+                            const unsigned first = cached ? incoming.prefix(slot, q) : 0U;
+                            if (first < n)
+                                packed_quarter(packed->second, q, m.engram_tile.p, m.emb.p + first * shape.engram_columns,
+                                               kv + first * shape.engram_rows, n - first, true);
+                        }
+                    } else {
+                        ds41::F16RowsView v;
+                        v.width = v.x_stride = engram_cols * 256U;
+                        v.count = v.out_stride = H * (hc + 1U);
+                        v.x = m.emb.p;
+                        v.rows = n;
+                        v.out = kv;
+                        v.weight = m.devh(name);
                         ds41::enqueue_engram_f16_rows(v, st, m.options.fast_engram);
                     }
-                } else {
-                    v.weight = m.devh(name);
-                    ds41::enqueue_engram_f16_rows(v, st, m.options.fast_engram);
                 }
-                ds41::enqueue_engram_inject(stream_now() + std::size_t{r0} * stream_row, m.ekv.p, m.devf(p + "engram_q_norm.weight"),
+                ds41::enqueue_engram_inject(stream_now() + std::size_t{r0} * stream_row, kv, m.devf(p + "engram_q_norm.weight"),
                                             m.devf(p + "engram_k_norm.weight"), n, H, 1e-20F, st,
                                             m.image_rows_set ? m.image_rows.p + r0 : nullptr);  // image rows: gate 0 (upstream)
             }
+            if (incoming.done) consumed[slot] = true;
             for (; engram_cut < engram_most; ++engram_cut) cut(PrefillUnitLevel::finest, s.layer, "engram.pad");
             if (!m.overlap) check(hipStreamSynchronize(st), "engram");  // overlap: pinned rows, alive until the run's end
             if (!image_before.empty() || !text_before.empty())
@@ -5275,7 +5378,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     }
                     if (moe_input_rows > 0U) {  // staged at the router: already on the wire
                         // Local routed codes and scales must also be ready on st.
-                        if (staged_on_comm) join_gather();
+                        if (staged_on_comm) {
+                            if (!deferred_shared && outgoing.piece) project_slice();
+                            join_gather();
+                        }
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         if (np) {
                             hipLaunchKernelGGL(unpack_rows_kernel, dim3(np), dim3(256), 0, st, moe_input_pack, recv);
@@ -5719,6 +5825,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     }
 #endif
     result.seconds = seconds_since(t_run);
+    if (outgoing.done) m.engram_projection->pending = std::move(outgoing);
     return result;
 }
 
@@ -5807,6 +5914,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
             }
         }
     }
+    if (m.engram_projection) m.engram_projection->pending = {};
     m.hasher->reset();
     for (const auto t : s.tokens) m.hasher->advance(t);
     m.rows_done = s.position;
