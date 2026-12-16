@@ -213,6 +213,10 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
+// Keep bit 0 compatible with FP32-only peers. Bit 1 requires bilateral admission.
+inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4) {
+    return eligible ? (fast_moe && requested && usb4 ? 3U : 1U) : 0U;
+}
 // The peer prefix crosses while the remaining peer and all local rows share one pass.
 // Both ranks must have voted for the full bank and the same two-message protocol.
 inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own) {

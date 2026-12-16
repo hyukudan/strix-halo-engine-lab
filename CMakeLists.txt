@@ -9594,7 +9594,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     strix_target_warnings(strix-deepseek41-requant-eval)
     # several requests per forward step (BatchForward), its gate/measurement app and the DeepSeek HTTP server
     # the DS41 Channel (xport::Channel<prefill_xport::Traits>): prefill lease and decode exchanges (STRIX_DS41_DECODE_XPORT)
-    add_library(strix_ds41_xport STATIC src/hip_deepseek41_prefill_xport.hip)
+    add_library(strix_ds41_xport STATIC src/hip_deepseek41_prefill_xport.hip src/xport/bf16_exchange.hip)
     target_link_libraries(strix_ds41_xport PUBLIC strix_dist)
     target_include_directories(strix_ds41_xport PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_xport)

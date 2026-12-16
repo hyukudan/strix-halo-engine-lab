@@ -135,6 +135,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_FAST_SINGLE_OB", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_SHARED_A8", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_HC_BF16", PrefillLeverClass::construct},
+    {"STRIX_DS41_FAST_HALF_BF16", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_DENSE", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_FAST_DENSE_BATCH", PrefillLeverClass::cached},  // scheduling only (batched o_a groups), same bits
     {"STRIX_DS41_FAST_DENSE_MIN_ROWS", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once

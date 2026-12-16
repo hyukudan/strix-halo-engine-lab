@@ -871,7 +871,11 @@ void test_namespace() {
         unsetenv(v);
     const auto base = ds::prefix_namespace_from_env(false);
     const auto d1 = ds::prefix_namespace_from_env(false, true);
-    const auto draft = strix::ds41::fast_profile::draft_arms().identity();
+    auto arms = strix::ds41::fast_profile::draft_arms();
+    const auto draft = arms.identity();
+    arms.want_half_bf16 = !arms.want_half_bf16;
+    expect(arms.identity() != draft && (arms.identity().find("+half_bf16") != std::string::npos) == arms.want_half_bf16,
+           "BF16 peer half has a distinct D1 identity");
     expect(base.text.find("arms=") == std::string::npos &&
            (draft.empty() ? d1.text.find("arms=") == std::string::npos : d1.text.find("arms=" + draft + ";") != std::string::npos),
            "draft arms belong only to their D1 namespace");

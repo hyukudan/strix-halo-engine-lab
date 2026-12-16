@@ -286,6 +286,12 @@ void test_moe_schedule() {
     expect(moe_joint_layer(2048, 2048, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2049, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
+    using strix::ds41::joint_wire_offer;
+    constexpr auto bf = joint_wire_offer(true, true, true, true);
+    static_assert(bf == 3U && (bf & joint_wire_offer(false, true, true, true)) == 0U);
+    static_assert((bf & joint_wire_offer(true, false, true, true)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, false, true)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, true, false)) == 1U);
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048) == 512);
     static_assert(!joint_lead_rows(false, 2048, 2048));
