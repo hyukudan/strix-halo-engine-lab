@@ -128,19 +128,14 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_F16_WIDE", PrefillLeverClass::reload},
     {"STRIX_DS41_FAST_ATTN", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_FAST_ATTN_Q16", PrefillLeverClass::reload},  // static once per process (hip_deepseek41_prefill.hip)
-    {"STRIX_DS41_FAST_PROJECTION_WMMA", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_ROUTER_WMMA", PrefillLeverClass::construct},
-    {"STRIX_DS41_FLASH_POST_HEAD", PrefillLeverClass::cached},
-    {"STRIX_DS41_FAST_DENSE_A8", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_SINGLE_OB", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_SHARED_A8", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_HC_BF16", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_FULL_PEER_LEAD", PrefillLeverClass::construct},
-    {"STRIX_DS41_FAST_HALF_BF16", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_DENSE", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
+    {"STRIX_DS41_FAST_DENSE_A8", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_DENSE_BATCH", PrefillLeverClass::cached},  // scheduling only (batched o_a groups), same bits
     {"STRIX_DS41_FAST_DENSE_MIN_ROWS", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_FAST_ENGRAM", PrefillLeverClass::reload},  // startup pair resolver exports the Engram policy
+    {"STRIX_DS41_FAST_FULL_PEER_LEAD", PrefillLeverClass::construct},
+    {"STRIX_DS41_FAST_HALF_BF16", PrefillLeverClass::construct},
+    {"STRIX_DS41_FAST_HC_BF16", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_I4", PrefillLeverClass::reload},  // startup pair resolver derives FAST_MOE from IU4; use explicit per-object precision for resident A/B
     {"STRIX_DS41_FAST_I4_SCOPE", PrefillLeverClass::reload},
     {"STRIX_DS41_FAST_MOE", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
@@ -148,7 +143,12 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_FAST_MOE_F16", PrefillLeverClass::reload},  // startup pair resolver / profile table row (MoE FP16 operands)
     {"STRIX_DS41_FAST_MOE_ORDER", PrefillLeverClass::runtime},  // getenv on every call
     {"STRIX_DS41_FAST_PREFILL", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
+    {"STRIX_DS41_FAST_PROJECTION_WMMA", PrefillLeverClass::construct},
+    {"STRIX_DS41_FAST_ROUTER_WMMA", PrefillLeverClass::construct},
     {"STRIX_DS41_FAST_SHARED", PrefillLeverClass::reload},  // startup pair resolver / profile table row (shared expert FAST)
+    {"STRIX_DS41_FAST_SHARED_A8", PrefillLeverClass::construct},
+    {"STRIX_DS41_FAST_SINGLE_OB", PrefillLeverClass::construct},
+    {"STRIX_DS41_FLASH_POST_HEAD", PrefillLeverClass::cached},
     {"STRIX_DS41_FP16_CACHE", PrefillLeverClass::reload},
     {"STRIX_DS41_FP16_CACHE_READONLY", PrefillLeverClass::reload},
     {"STRIX_DS41_FP16_TUNE", PrefillLeverClass::reload},
@@ -219,6 +219,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_MOE_V2_SIGNS", PrefillLeverClass::reload},
     {"STRIX_DS41_PREFILL_MOE_WINDOW_CAP", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_OVERLAP", PrefillLeverClass::construct},
+    {"STRIX_DS41_PREFILL_OVERLAP_ENGRAM", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_OVERLAP_INPUT", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_A8_FUSED", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_B_ONE", PrefillLeverClass::runtime},

@@ -416,6 +416,7 @@
 {"STRIX_DS41_PREFILL_MOE_V2_SIGNS", "text", "site", "unclassified", ""},
 {"STRIX_DS41_PREFILL_MOE_WINDOW_CAP", "number", "site", "unclassified", "docs/results.es.md"},
 {"STRIX_DS41_PREFILL_OVERLAP", "text", "site", "unclassified", ""},
+{"STRIX_DS41_PREFILL_OVERLAP_ENGRAM", "flag", "off", "exact", ""},
 {"STRIX_DS41_PREFILL_OVERLAP_INPUT", "flag", "site", "exact", "docs/ds41-prefill-tuning.md"},
 {"STRIX_DS41_PREFILL_O_A8_FUSED", "flag", "on", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_DS41_PREFILL_O_B_ONE", "text", "site", "unclassified", "docs/measured-gains.es.md"},
