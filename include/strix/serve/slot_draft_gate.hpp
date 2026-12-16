@@ -22,6 +22,15 @@
 namespace strix::serve {
 
 struct SlotDraftGateConfig {
+    // Structural ceiling, independent of acceptance sampling and trial arms.
+    std::uint32_t busy_lanes = 0U;
+    std::uint32_t busy_rows = 0U;
+    [[nodiscard]] std::uint32_t limit_rows(std::uint32_t lanes, std::uint32_t anchors,
+                                           std::uint32_t budget) const noexcept {
+        if (!enabled || !busy_rows || lanes < busy_lanes) return budget;
+        return std::min(budget, std::max(anchors, busy_rows));
+    }
+
     bool enabled = false;
     // Minimum decoding lanes in the round before per-slot gating engages.
     std::uint32_t min_lanes = 4U;

@@ -5046,6 +5046,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto regime_lanes = (startup_trial || co_forward || !riders.empty()) ? std::span<const std::uint32_t>{}
         : std::span<const std::uint32_t>(decode_ids);
     verify_budget = backend_.decode_round_rows(regime_lanes, verify_budget);
+    verify_budget = config_.slot_draft_gate.limit_rows(std::max(live_lanes, width), width, verify_budget);
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.
