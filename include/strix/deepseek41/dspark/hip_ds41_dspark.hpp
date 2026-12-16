@@ -65,7 +65,8 @@ class DeviceDrafter {
 public:
     // Uploads every tensor the drafter reads (draft stages, the target's token embedding and output head).
     explicit DeviceDrafter(const Weights& weights);
-    DeviceDrafter(const Weights& weights, bool allow_graphs);
+    // A borrowed target embedding must outlive the drafter and its captured graphs.
+    DeviceDrafter(const Weights& weights, bool allow_graphs, const std::uint16_t* borrowed_token_embd = nullptr);
     ~DeviceDrafter();
     DeviceDrafter(const DeviceDrafter&) = delete;
     DeviceDrafter& operator=(const DeviceDrafter&) = delete;

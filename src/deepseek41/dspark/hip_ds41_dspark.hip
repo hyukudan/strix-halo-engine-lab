@@ -511,7 +511,8 @@ struct DeviceDrafter::Impl {
     hipStream_t stream{};
     DeviceQ8 main_proj, output;
     Buffer<float> main_norm, final_norm, confidence;
-    Buffer<std::uint16_t> transition_token_embedding, markov_head, token_embd;
+    Buffer<std::uint16_t> transition_token_embedding, markov_head, owned_embedding;
+    const std::uint16_t* token_embd;
     DeviceStage stage[stages];
     std::uint64_t next = 0;
     std::uint64_t start = 0;  // the first position with an appended row (skip_to); attention never reads before it
@@ -785,10 +786,12 @@ struct DeviceDrafter::Impl {
         return ctx;
     }
 
-    explicit Impl(const Weights& w)
+    Impl(const Weights& w, const std::uint16_t* borrowed)
         : main_proj(w.main_proj), output(w.output), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
           confidence(upload_span(w.confidence)), transition_token_embedding(upload_span(w.transition_token_embedding.bits)), markov_head(upload_span(w.markov_head.bits)),
-          token_embd(upload_span(w.token_embd.bits)) {
+          owned_embedding(w.token_embd.bits.empty() ? Buffer<std::uint16_t>{} : upload_span(w.token_embd.bits)),
+          token_embd(w.token_embd.bits.empty() ? borrowed : owned_embedding.data) {
+        if (!token_embd) throw std::invalid_argument("DSpark missing target embedding");
         if (memlog_on()) {
             const auto f = footprint(w, 1U);
             std::uint64_t stage_bytes = 0;
@@ -1504,7 +1507,7 @@ struct DeviceDrafter::Impl {
             submit(Part::query, rows, lanes, si, first_request, 0U, [&] {
                 if (si == 0U)
                     for (std::uint32_t li = 0U; li < lanes; ++li)
-                        enqueue_embed_block(token_embd.data, lane_tokens + std::size_t{first_request + li} * token_words, block_size,
+                        enqueue_embed_block(token_embd, lane_tokens + std::size_t{first_request + li} * token_words, block_size,
                                             b.streams.data + std::size_t{li} * block_size * stream_width, stream);
                 enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
                                  b.attn_mix.data, stream);
@@ -1599,7 +1602,8 @@ struct DeviceDrafter::Impl {
 };
 
 DeviceDrafter::DeviceDrafter(const Weights& weights) : DeviceDrafter(weights, true) {}
-DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs) : impl_(std::make_unique<Impl>(weights)) {
+DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs, const std::uint16_t* borrowed_token_embd)
+    : impl_(std::make_unique<Impl>(weights, borrowed_token_embd)) {
     impl_->graphs &= allow_graphs;
 }
 DeviceDrafter::~DeviceDrafter() = default;
@@ -2113,7 +2117,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         auto& s = m.stage[si];
         std::uint8_t* const entries = capture ? m.chain_entries(si) : m.block_entries.data;  // capture: kept for block 2
         m.submit(Impl::Part::query, rows, 0U, si, capture, 0U, [&] {
-            if (si == 0U) enqueue_embed_block(m.token_embd.data, m.tokens.data, rows, m.streams.data, m.stream);
+            if (si == 0U) enqueue_embed_block(m.token_embd, m.tokens.data, rows, m.streams.data, m.stream);
             enqueue_hc_mixes(m.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, m.mix_scratch.data, m.attn_mix.data,
                              m.stream);
             enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);

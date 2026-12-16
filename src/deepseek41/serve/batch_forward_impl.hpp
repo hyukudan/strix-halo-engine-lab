@@ -392,7 +392,7 @@ struct BatchForward::Impl {
     // (ds41-expert-tp2-i1152-v1, ds41_expert_tp.hpp); expert_first/end then cover all experts.
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
-    std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::EngramRowReader> engram_reader;
     engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its

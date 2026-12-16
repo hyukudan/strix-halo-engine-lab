@@ -4,6 +4,7 @@
 // Without --iters, use one timed launch per arm/round at rows >=1024; five balanced rounds.
 #include "strix/hip_ds41_layer.hpp"
 #include "hip_ds41_engram_diag.hpp"
+#include "../src/core/mxfp8_quant.hpp"
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
@@ -40,6 +41,27 @@ template <class T> struct Device {
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 };
+void check_unpack() {
+    constexpr unsigned cols = 256, stride = cols + cols / 32U;
+    std::vector<std::uint8_t> packed(2U * stride);
+    std::vector<std::uint16_t> expected(2U * cols), actual(expected.size());
+    for (unsigned r = 0; r < 2U; ++r) {
+        auto* row = packed.data() + r * stride;
+        std::fill(row + cols, row + stride, static_cast<std::uint8_t>(127U + r));
+        for (unsigned i = 0; i < cols; ++i) {
+            row[i] = static_cast<std::uint8_t>((i & 127U) == 127U ? 0x80U : i);
+            const float value = strix::core::mxfp8_quant::decode(row, cols, i);
+            expected[r * cols + i] = std::bit_cast<std::uint16_t>(static_cast<_Float16>(value));
+        }
+    }
+    Device<std::uint8_t> src(packed.size());
+    Device<std::uint16_t> dst(actual.size());
+    check(hipMemcpy(src.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "upload packed rows");
+    strix::core::mxfp8_quant::unpack_rows_f16<_Float16><<<dim3(1, 2), 256>>>(src.p, cols, dst.p);
+    check(hipMemcpy(actual.data(), dst.p, actual.size() * sizeof(actual[0]), hipMemcpyDeviceToHost), "read unpacked rows");
+    if (expected != actual || actual[128] != 0x8000U) throw std::runtime_error("MXFP8 unpack mismatch");
+}
+
 struct Events {
     hipEvent_t a{}, b{};
     Events() { check(hipEventCreate(&a), "event a"); check(hipEventCreate(&b), "event b"); }
@@ -408,6 +430,25 @@ int main(int argc, char** argv) try {
     check(hipMemcpy(x.p, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice), "inputs");
     F16RowsView v;
     v.weight = w.p; v.width = width; v.count = count; v.x = x.p; v.x_stride = width; v.out_stride = count; v.out = a.p;
+    if (!timing) {
+        check_unpack();
+        for (const unsigned rows : {1U, 48U, 64U})
+            for (const bool fast : {false, true}) {
+                v.rows = rows;
+                enqueue_engram_f16_rows(v, nullptr, fast);
+                auto part = v;
+                part.count = count / 4U;
+                if (engram_f16_pf_admitted(part) != engram_f16_pf_admitted(v))
+                    throw std::runtime_error("Engram slice changed admission");
+                for (unsigned first = 0; first < count; first += part.count) {
+                    part.weight = v.weight + std::size_t{first} * width;
+                    part.out = b.p + first;
+                    enqueue_engram_f16_rows(part, nullptr, fast);
+                }
+                check(hipDeviceSynchronize(), "Engram slice sync");
+                if (!equal(v.out, b.p, std::size_t{rows} * count)) throw std::runtime_error("Engram slice mismatch");
+            }
+    }
     // Pin admission independently of byte equality: falling back everywhere would pass equality too.
     for (const unsigned rows : {1U, 16U, 31U, 32U, 33U, 48U, 64U, 1024U, 8192U, 8193U}) {
         v.rows = rows;

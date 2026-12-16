@@ -32,6 +32,7 @@
 #include "strix/profile/decline.hpp"
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
+#include "core/mxfp8_quant.hpp"
 #include "core/hip_host_ready.hpp"
 #include "core/layer_read_ahead.hpp"
 #include "core/hip_prompt_projection.hpp"
@@ -52,6 +53,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_w4a4_cache.hpp"
 #include "strix/exec/arena.hpp"
+#include "strix/ds41_packed.hpp"
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
@@ -248,7 +250,8 @@ struct LayerTemps {
     Dev<float> odeltas, oldeltas;
     Dev<std::int32_t> osums, olsums;
     Dev<std::uint8_t> erows;
-    Dev<float> emb, ekv;
+    Dev<float> emb, ekv, sh_gate, sh_up;
+    Dev<std::uint16_t> engram_tile;
     Dev<std::uint32_t> pack_send, pack_recv;
     Dev<std::int8_t> sh_codes;
     Dev<float> sh_deltas;
@@ -282,6 +285,9 @@ struct LayerTemps {
 
         // Host Engram read-ahead uses separate pinned storage. The device
         // copies, lookup and projection all precede attention on the main stream.
+        // Register a distinct lifetime. An arbitrary q offset may overlap live emb or ekv.
+        if (!opts.shared_engram_f8.empty())
+            temp(engram_tile, H * (c.hc_mult + 1U) / 4U * cols * 256U, engram, engram);
         temp(erows, C * cols * 264U, engram, engram);
         temp(emb, C * cols * 256U, engram, engram);
         temp(ekv, C * H * (c.hc_mult + 1U), engram, engram);
@@ -305,6 +311,11 @@ struct LayerTemps {
         temp(olcodes, C * OL, attention, attention);
         temp(oldeltas, C * OL / 32U, attention, attention);
         temp(olsums, C * OL / 32U, attention, attention);
+        if (compact) {
+            const auto elements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * I;
+            temp(sh_gate, elements, ffn, ffn);
+            temp(sh_up, elements, ffn, ffn);
+        }
         temp(scores, R * c.n_routed_experts, ffn, ffn);
         temp(sh_codes, R * I, ffn, ffn);
         temp(sh_deltas, R * I / 32U, ffn, ffn);
@@ -325,12 +336,20 @@ struct LayerTemps {
                 temp(pack_send, R * words, ffn, attention);
                 temp(pack_recv, R * words, ffn, attention);
             }
-            if (opts.tp_attention) {
+            // Below the split threshold TP uses only half of q and o, one bank.
+            // Keep the full views for split runs and use their tails for TP.
+            if (opts.tp_attention && (!opts.row_split || QH / 2U < H)) {
                 temp(y_own, C * H, attention, attention);
                 temp(y_other, C * H, attention, attention);
             }
         }
-        if (!compact) return {};
+        const auto bind_tp = [&] {
+            if (opts.world == 2U && opts.tp_attention && opts.row_split && QH / 2U >= H) {
+                y_own = Dev<float>::borrow(q.p + C * (QH / 2U), C * H);
+                y_other = Dev<float>::borrow(o.p + C * (QH / 2U), C * H);
+            }
+        };
+        if (!compact) { bind_tp(); return {}; }
         auto plan = ::strix::exec::Arena::plan(views);
         if (raw_elements) {
             // The input unpack joins before the first half pass. Slots live through
@@ -343,6 +362,7 @@ struct LayerTemps {
         if (plan_only) return plan;
         arena = Dev<std::uint8_t>(plan.total_bytes);
         for (const auto& a : plan.allocations) bind[a.lifetime.id](arena.p + a.offset);
+        bind_tp();
         return plan;
     }
 };
@@ -618,7 +638,7 @@ struct DevicePrefill::Impl : LayerTemps {
     std::unique_ptr<Mapped> file;
     std::map<std::string, const ManifestTensor*> tensors;
     std::map<std::string, Dev<std::uint8_t>> weights;
-    std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::EngramRowReader> engram_reader;
     // the routed-expert MoE of every layer (one scratch; STRIX_DS41_PREFILL_MOE_PERSIST=0: one object per layer)
     bool moe_window_auto = false;
     std::unique_ptr<ds41::PrefillMoe> moe;
@@ -974,7 +994,8 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::int8_t> gcodes;
     Dev<std::int32_t> gsums;
     Dev<ds41::ArgmaxCandidate> gpartial, gcand_own, gcand_other, gcand0, gcand1, gbest;
-    Dev<float> gseed_local[3], gseed_peer[3];   // seed rows of all members packed in member order (this rank's, the peer's)
+    // Capture packed local rows here until the final layer, then reorder in place via idle q/o.
+    Dev<float> group_seed[3];
     // Every row-count threshold of a fresh run that can change its bits (route_class): bit 0 the row-split attention
     // (world 2: rows >= split_min_rows), bit 1 the joint MoE pass (rows <= joint_max_rows or STRIX_DS41_PREFILL_JOINT=1),
     // bit 2 a call of at least dense_min_rows rows (the q_b / o_a dense kernels)
@@ -1035,8 +1056,6 @@ struct DevicePrefill::Impl : LayerTemps {
     strix::session::EmbedSplice embed_next, embed_run;
     Dev<std::uint16_t> embed_stage;
     bool image_rows_set = false;
-    // FAST shared expert (ds41-shared-f16-v1): FP32 gate / up of one pass of at most kSharedFastRows rows (allocated on first use)
-    Dev<float> sh_gate, sh_up;
     const unsigned fast_shared_min_rows = ds41::fast_profile::dense_min_rows();
     // head (last row)
     Dev<float> h, logits, quality_h, quality_logits;
@@ -1608,6 +1627,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                 bytes = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
             else if (exps) bytes = bytes / c.n_routed_experts * (m.expert_end - m.expert_first) * (options.stream_experts ? 2U : 1U);
             else if (n == "output.weight") bytes = bytes / c.vocab_size * m.head_slice.count;
+            if (options.shared_router_bf16.contains(n) || options.shared_engram_f8.contains(n)) {
+                shared += bytes;
+                continue;
+            }
             const auto it = options.shared_weights.find(n);
             if (!(options.stream_experts && exps) && it != options.shared_weights.end() &&
                 it->second.borrow(bytes, prefill_layout(options, n, m.expert_tp))) shared += bytes;
@@ -1640,6 +1663,23 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         for (const auto& n : names) {
             const auto* t = m.tensors.at(n);
             const auto* over = m.overlay ? m.overlay->find(n) : nullptr;
+            if (const auto it = options.shared_router_bf16.find(n); it != options.shared_router_bf16.end()) {
+                if (!it->second || over || !n.ends_with("ffn_gate_inp.weight"))
+                    throw std::invalid_argument("ds41 prefill: invalid borrowed BF16 router " + n);
+                m.weights.emplace(n, Dev<std::uint8_t>::borrow(it->second, t->byte_size / 2U));
+                continue;
+            }
+            if (const auto it = options.shared_engram_f8.find(n); it != options.shared_engram_f8.end()) {
+                constexpr auto geometry = ds41::dense_geometry::kGeometry;
+                static_assert(geometry.engram_rows % (4U * 256U) == 0U);
+                if (!it->second || over || !n.ends_with("engram_kv.weight") ||
+                    c.hidden_size * (c.hc_mult + 1U) != geometry.engram_rows ||
+                    m.model.engram.rows_per_token() * 256U != geometry.engram_columns)
+                    throw std::invalid_argument("ds41 prefill: invalid borrowed MXFP8 projection " + n);
+                const auto bytes = geometry.engram_rows * ds41::f8_row_bytes(geometry.engram_columns);
+                m.weights.emplace(n, Dev<std::uint8_t>::borrow(it->second, bytes));
+                continue;
+            }
             if (over != nullptr && options.stream_experts && n.ends_with("_exps.weight"))
                 throw std::invalid_argument("deepseek41 prefill: streamed experts read the model file, not an overlay's experts");
             std::uint64_t offset = over != nullptr ? over->absolute_offset : t->absolute_offset, bytes = t->byte_size;
@@ -1706,7 +1746,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             if (l >= options.first_layer && l < options.layers) has_active_engram = true;
         }
         if (has_active_engram)
-            m.engram_reader = std::make_unique<ds41::EngramRowReader>(gguf, std::move(tables), 96U, options.engram_direct_io);
+            m.engram_reader = options.shared_engram_reader ? options.shared_engram_reader :
+                std::make_shared<ds41::EngramRowReader>(gguf, std::move(tables), 96U, options.engram_direct_io);
     }
 
     namespace attn = ds41::attn;
@@ -1923,8 +1964,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             sq.prefill_capacity = static_cast<std::uint32_t>(Pg + W + attn::kWindow);
             sq.prefill_ring = Dev<std::uint8_t>(std::size_t{sq.prefill_capacity} * attn::kWindowEntryBytes);
             sq.prefill_ring.zero(m.stream);
-            if (options.draft_rows != 0U)
-                for (auto& s : sq.seed) s = Dev<float>(std::size_t{options.draft_rows} * hc * H);
         }
         const auto other_slice = ds41::vocab_slice(c.vocab_size, 2U, 1U - options.rank);
         m.gh = Dev<float>(N * H);
@@ -1940,11 +1979,18 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.gcand0 = Dev<ds41::ArgmaxCandidate>(N);
         m.gcand1 = Dev<ds41::ArgmaxCandidate>(N);
         m.gbest = Dev<ds41::ArgmaxCandidate>(N);
-        if (options.draft_rows != 0U)
-            for (int j = 0; j < 3; ++j) {
-                m.gseed_local[j] = Dev<float>(N * options.draft_rows * hc * H);
-                m.gseed_peer[j] = Dev<float>(N * options.draft_rows * hc * H);
+        if (options.draft_rows != 0U) {
+            const auto member = std::min<std::size_t>(Pg, options.draft_rows) * hc * H;
+            // Each exchange transfers max(own, peer) rows in both directions. Each side
+            // fits one group chunk, even when every short first window belongs to rank 0.
+            const auto packed = std::min(N * member, C * hc * H);
+            if (packed > m.q.n || packed > m.o.n) throw std::logic_error("group seed exceeds attention workspace");
+            for (unsigned j = 0; j < 3U; ++j) {
+                m.group_seed[j] = Dev<float>(N * member);
+                for (std::size_t sg = 0; sg < N; ++sg)
+                    m.group[sg].seed[j] = Dev<float>::borrow(m.group_seed[j].p + sg * member, member);
             }
+        }
         if (m.options.fast_attention && m.options.fast_attention_flash) {
             const auto ratio = m.min_ratio();
             std::size_t deferred = 0;
@@ -2080,6 +2126,7 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
         if (exps && tp) bytes = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
         else if (exps) bytes = bytes / c.n_routed_experts * experts * (o.stream_experts ? 2U : 1U);
         else if (n == "output.weight") bytes = bytes / c.vocab_size * head;
+        if (o.shared_router_bf16.contains(n) || o.shared_engram_f8.contains(n)) continue;
         const auto it = o.shared_weights.find(n);
         if (o.stream_experts && exps) need += bytes;
         else if (it == o.shared_weights.end() || !it->second.matches(bytes, prefill_layout(o, n, tp))) need += bytes;
@@ -3032,8 +3079,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
     const std::uint32_t seed_own = Tn - seed_l0;
     // Group pass seeds: member sg's last min(draft_rows, rows) rows. This rank's rows of them (a suffix of the member's
-    // local rows: local row gs_l0[sg], gs_own[sg] rows) are packed in member order into gseed_local, the peer's (gs_peer[sg]
-    // rows) arrive in gseed_peer in the same order; every member's rows then go to its own seed in position order.
+    // local rows: local row gs_l0[sg], gs_own[sg] rows) are packed in member order into group_seed, the peer's (gs_peer[sg]
+    // rows) arrive in o in the same order; every member's rows then go to its own seed in position order.
     const std::uint32_t gseed_rows = grp != nullptr ? m.options.draft_rows : 0U;
     std::vector<std::uint32_t> gs_n(nseg, 0U), gs_begin(nseg, 0U), gs_l0(nseg, 0U), gs_own(nseg, 0U), gs_peer(nseg, 0U);
     std::uint32_t gs_own_total = 0, gs_peer_total = 0;
@@ -3186,9 +3233,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // group pass: every member's seed rows of captured layer j into its own seed in position order (one exchange for all members)
     const auto assemble_group_seed = [&](std::uint32_t j) {
         const std::size_t rb = std::size_t{hc} * H * 4U;
+        // All layer work has joined. Preserve local rows before scattering into the same
+        // allocation. The gather waits for this copy and joins before either view is reused.
+        if (gs_own_total)
+            check(hipMemcpyAsync(m.q.p, m.group_seed[j].p, gs_own_total * rb, hipMemcpyDeviceToDevice, st), "group seed staging");
         if (split) {
+            // The wire pads to the larger count. Do not send stale attention data.
+            if (gs_peer_total > gs_own_total)
+                check(hipMemsetAsync(m.q.p + std::size_t{gs_own_total} * hc * H, 0,
+                                     (gs_peer_total - gs_own_total) * rb, st), "group seed padding");
             start_gather();
-            exchange_rows(m.gseed_local[j].p, gs_own_total, m.gseed_peer[j].p, gs_peer_total, rb, 1100U + j);
+            exchange_rows(m.q.p, gs_own_total, m.o.p, gs_peer_total, rb, 1100U + j);
             join_gather();
         }
         std::uint32_t own = 0, other = 0;
@@ -3196,7 +3251,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             for (std::uint32_t g = gs_begin[sg]; g < seg_rows[sg];) {
                 const std::uint32_t end = split ? std::min(seg_rows[sg], (g / W + 1U) * W) : seg_rows[sg];
                 const bool mine = !split || (g / W) % 2U == me;
-                const auto* src = mine ? m.gseed_local[j].p + std::size_t{own} * hc * H : m.gseed_peer[j].p + std::size_t{other} * hc * H;
+                const auto* src = mine ? m.q.p + std::size_t{own} * hc * H : m.o.p + std::size_t{other} * hc * H;
                 check(hipMemcpyAsync(m.group[sg].seed[j].p + std::size_t{g - gs_begin[sg]} * hc * H, src, std::size_t{end - g} * rb,
                                      hipMemcpyDeviceToDevice, st), "seed order");
                 (mine ? own : other) += end - g;
@@ -3737,7 +3792,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                      hipMemcpyHostToDevice, st), "engram rows");
                 ds41::enqueue_engram_rows_bf16(m.erows.p, n * engram_cols, m.emb.p, st);
                 ds41::F16RowsView v;
-                v.weight = m.devh(p + "engram_kv.weight");
+                const auto name = p + "engram_kv.weight";
                 v.width = engram_cols * 256U;
                 v.count = H * (hc + 1U);
                 v.x = m.emb.p;
@@ -3745,7 +3800,22 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 v.x_stride = v.width;
                 v.out_stride = v.count;
                 v.out = m.ekv.p;
-                ds41::enqueue_engram_f16_rows(v, st, m.options.fast_engram);
+                if (const auto packed = m.options.shared_engram_f8.find(name); packed != m.options.shared_engram_f8.end()) {
+                    // Same stream, same full output stride. Only the independent output columns are tiled.
+                    v.count /= 4U;
+                    v.weight = m.engram_tile.p;
+                    for (unsigned first = 0; first < v.out_stride; first += v.count) {
+                        const auto* src = packed->second + std::size_t{first} * ds41::f8_row_bytes(v.width);
+                        core::mxfp8_quant::unpack_rows_f16<_Float16><<<dim3((v.width + 255U) / 256U, v.count), 256, 0, st>>>(
+                            src, v.width, m.engram_tile.p);
+                        check(hipGetLastError(), "unpack Engram projection");
+                        v.out = m.ekv.p + first;
+                        ds41::enqueue_engram_f16_rows(v, st, m.options.fast_engram);
+                    }
+                } else {
+                    v.weight = m.devh(name);
+                    ds41::enqueue_engram_f16_rows(v, st, m.options.fast_engram);
+                }
                 ds41::enqueue_engram_inject(stream_now() + std::size_t{r0} * stream_row, m.ekv.p, m.devf(p + "engram_q_norm.weight"),
                                             m.devf(p + "engram_k_norm.weight"), n, H, 1e-20F, st,
                                             m.image_rows_set ? m.image_rows.p + r0 : nullptr);  // image rows: gate 0 (upstream)
@@ -4713,7 +4783,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     std::uint32_t at = 0;
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         if (gs_own[sg] != 0U)
-                            check(hipMemcpyAsync(m.gseed_local[j].p + std::size_t{at} * stream_row, stream_now() + std::size_t{gs_l0[sg]} * stream_row,
+                            check(hipMemcpyAsync(m.group_seed[j].p + std::size_t{at} * stream_row, stream_now() + std::size_t{gs_l0[sg]} * stream_row,
                                                  std::size_t{gs_own[sg]} * stream_row * 4U, hipMemcpyDeviceToDevice, st), "seed rows");
                         at += gs_own[sg];
                     }
@@ -4736,7 +4806,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             }
             ds41::RouterView v;
             v.x = m.x.p + std::size_t{o0} * H;
-            v.weight = m.devf(s.weights[0]);
+            if (m.options.shared_router_bf16.contains(s.weights[0])) v.weight_bf16 = m.devh(s.weights[0]);
+            else v.weight = m.devf(s.weights[0]);
             v.bias = m.devf(s.weights[1]);
             v.bias_image = m.devf(s.weights[2]);
             v.image_rows = m.image_rows.p + o0;
@@ -5707,8 +5778,8 @@ std::uint64_t DevicePrefill::group_state_bytes(const PrefillOptions& o) {
         if (r.owns_index) per_member += pg * attn::kTopK * 4U + pg * 4U + 512U;
     }
     per_member += (pg + o.window_rows + attn::kWindow) * attn::kWindowEntryBytes + 256U;  // the window ring
-    // the draft seed (3 layers x draft_rows x hc x hidden floats; hc 4, hidden 8192 as a bound): the member's, and its share of the packed rows
-    per_member += std::uint64_t{o.draft_rows} * 3U * 4U * 8192U * 4U * 3U;
+    // Three member slices (hc 4, hidden 8192 as a bound). Packed rows reuse these and attention scratch.
+    per_member += std::min(pg, std::uint64_t{o.draft_rows}) * 3U * 4U * 8192U * 4U;
     // head scratch per member: the last row, its quantisation, the logits blocks (both vocabulary slices), candidates
     per_member += 8192U * 4U * 2U + 8192U + 8192U / 32U * 8U + 2U * 65536U * 4U * 2U + 1024U;
     // ds41-attn-bf16flash-v1: the member's BF16 mirrors (prepare_flash_mirrors): the window ring and the compressed entries

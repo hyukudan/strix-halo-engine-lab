@@ -477,6 +477,18 @@ void check_unit(BatchForward& fwd, std::uint32_t rank, strix::deepseek41::sched:
     if (peer.command != ack.command || !(mine == other)) poisoned(rank, "prefill task: unit completion differs between ranks");
 }
 
+// Mirror token_embd_device() before the forward exists. DSpark always reads the base
+// embedding, even when the target has a replacement. An empty span excludes its upload
+// from both footprint() and pending residency.
+bool plans_borrowed_embedding(const Args& a) {
+    if (!a.hetero_listen.empty()) return false;
+    const auto* path = strix::envcfg::lookup_unrecorded("STRIX_DS41_OVERLAY");
+    if (path && *path)
+        for (const auto& t : strix::gguf::read_file(path).tensors)
+            if (t.name == "token_embd.weight") return false;
+    return true;
+}
+
 // The drafter contexts this rank allocates (sched::dspark_context_slots): one per slot on a drafting rank of the
 // native route, the slots this rank owns on the cohort route; 0 = no drafter on this rank.
 std::uint32_t dspark_context_slots(const Args& a, std::uint32_t rank) {
@@ -506,7 +518,7 @@ strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::u
     strix::deepseek41::batch_rows::Residency pending;
     if (a.vision_peak) pending.add("vision", a.vision_peak(rank, a.prefill_rows_auto ? a.context : std::min(a.context, a.prefill_rows)));
     if (dspark_context_slots(a, rank) != 0U)
-        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a, rank));
+        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark, plans_borrowed_embedding(a))->weights, a, rank));
     if (a.device_prefill && !a.prefill_rows_auto)
         pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context, !a.single()));
     return pending;
@@ -2062,9 +2074,9 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     std::uint64_t dspark_free_before = 0;  // device free memory before the drafter (0: no drafter on this rank)
     if (!a.dspark.empty() && a.dspark_ranks == 2U) {  // this rank drafts its half of the device-prefilled requests
-        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
+        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr);
         const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs);
+        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         strix::deepseek41::BatchSpecOptions so;
         so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
@@ -2749,9 +2761,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     if (!a.dspark.empty() || a.copy_windows) {
         std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
         if (!a.dspark.empty()) {
-            w = strix::ds41::dspark::load_weights(a.model, a.dspark);
+            w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr);
             dspark_free_before = fwd.device_memory().first;
-            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs);
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
@@ -4757,7 +4769,7 @@ namespace cohort_dspark = strix::ds41::dspark;
 struct CohortDspark {
     using Owned = strix::deepseek41::serve::OwnedDraftSlots;
     CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary, bool allow_graphs)
-        : device(weights, allow_graphs), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
+        : device(weights, allow_graphs, fwd.token_embd_device()), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
         device.set_sequences(owned.count());
     }
 
@@ -5100,7 +5112,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     if (draft_ranks != 0U) dog.pause(true);
     std::unique_ptr<CohortDspark> drafter;
     if (const auto contexts = dspark_context_slots(a, rank); contexts != 0U) {  // a rank that owns no slot loads none
-        const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
+        const auto weights = cohort_dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr);
         const auto free_before = fwd.device_memory().first;
         drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank),
                                                  a.dspark_vocab, a.allow_graphs);
@@ -5592,7 +5604,7 @@ void describe(const Args& a) {
     serve::Json ranks = serve::Json::array();
     // --dspark: the drafter on rank 0, and on rank 1 too with --dspark-ranks 2 (weights, scratch, a.slots contexts, staging)
     std::shared_ptr<const strix::ds41::dspark::LoadedWeights> dw;
-    if (!a.dspark.empty()) dw = strix::ds41::dspark::load_weights(a.model, a.dspark);
+    if (!a.dspark.empty()) dw = strix::ds41::dspark::load_weights(a.model, a.dspark, plans_borrowed_embedding(a));
     for (std::uint32_t r = 0; r < a.world; ++r) {
         const auto f = Ds41FootprintProvider(a).native_footprint(a.context, a.slots, r, a.world);
         serve::Json mem = serve::Json::object();

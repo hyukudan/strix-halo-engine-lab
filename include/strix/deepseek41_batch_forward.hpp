@@ -296,6 +296,8 @@ public:
     // device prefill in the same process reads them instead of loading a second copy (PrefillOptions::shared_weights).
     // Tensors held in another form (the F8 Engram KV, the BF16 routers, packed overlay sites) are left out.
     [[nodiscard]] weight::BorrowedShards file_form_weights() const;
+    // Borrow the unmodified target F16 table. Null on later stages and embedding overlays.
+    [[nodiscard]] const std::uint16_t* token_embd_device() const noexcept;
     void share_prefill_weights(PrefillOptions&) const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load
     // may convert are left out). A deployment sizes the device prefill's own weights against it. trellis_replaced:

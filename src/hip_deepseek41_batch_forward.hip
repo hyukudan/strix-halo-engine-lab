@@ -79,6 +79,12 @@ std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
 std::string BatchForward::trellis_identity() const { return impl_->trellis_announced; }
 std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trellis_device; }
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
+const std::uint16_t* BatchForward::token_embd_device() const noexcept {
+    if (impl_->overlay && impl_->overlay->find("token_embd.weight")) return nullptr;
+    const auto it = impl_->weights.find("token_embd.weight");
+    return it == impl_->weights.end() ? nullptr : reinterpret_cast<const std::uint16_t*>(it->second.p);
+}
+
 std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                strix::weight::hybrid_rot_lut::process_request().on(),

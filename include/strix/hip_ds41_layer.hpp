@@ -338,7 +338,8 @@ void enqueue_f16_rows(const F16RowsView& view, void* stream);
 void enqueue_f16_step_rows(const F16RowsView& view, void* stream);
 // The same for two views over the same rows: each part through enqueue_f16_rows_pair.
 void enqueue_f16_step_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream);
-// Engram prefill projection (F16 6144 -> 25600, first 0, 32..8192 rows (default admission below), 16-byte aligned x / weights, valid strides): a 48 x 64
+// Engram prefill projection (F16 6144 -> 25600 or a 6400-column tile with full output stride,
+// first 0, 32..8192 rows, 16-byte aligned x / weights, valid strides): a 48 x 64
 // LDS tile that prefetches the next slab into registers (the bits of enqueue_f16_rows for finite F16 weights; a NaN weight
 // gives NaN in both, possibly with another payload). Default on; STRIX_DS41_ENGRAM_F16_PF=0
 // (read on every call) restores enqueue_f16_rows, which also serves every other view.

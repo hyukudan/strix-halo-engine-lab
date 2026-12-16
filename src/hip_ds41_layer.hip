@@ -2581,7 +2581,13 @@ static EngramWideFlag& engram_wide_flag(void* stream) {
 }
 
 bool engram_f16_pf_supported(const F16RowsView& v) noexcept {
-    return v.weight && !v.weight_f8 && v.x && v.out && core::dense_sites::engram_prefill_shape(dense_geometry::kGeometry, dense_geometry::kPolicy, v.width, v.count, v.first, v.rows) &&
+    // Lossless packed prefill presents one quarter of the projection at a time.
+    // Keep the full projection's tile and WMMA eligibility for these aligned windows.
+    constexpr auto full = dense_geometry::kGeometry.engram_rows;
+    const bool quarter = v.out_stride == full && v.count == full / 4U && v.count % 256U == 0U;
+    return v.weight && !v.weight_f8 && v.x && v.out &&
+           core::dense_sites::engram_prefill_shape(dense_geometry::kGeometry, dense_geometry::kPolicy, v.width,
+                                                   quarter ? full : v.count, v.first, v.rows) &&
            v.x_stride >= v.width && v.x_stride % 4U == 0U && v.out_stride >= v.count &&
            (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U;
 }

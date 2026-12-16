@@ -51,7 +51,7 @@ Q8WeightGrid q8(const LoadedWeights& m, const std::string& name, std::uint32_t w
 
 } // namespace
 
-std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft) {
+std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft, bool borrow_target_embed) {
     auto m = std::make_unique<LoadedWeights>();
     const char* stage_names[] = {"hc_attn_fn.weight", "hc_attn_base.weight", "hc_attn_scale.weight", "attn_norm.weight", "hc_ffn_fn.weight",
                                  "hc_ffn_base.weight", "hc_ffn_scale.weight", "ffn_norm.weight", "attn_sinks.weight", "attn_q_a.weight",
@@ -73,7 +73,14 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
                                     "', draft='" +
                                     (draft_rev.empty() ? std::filesystem::path(draft).filename().string() : draft_rev) + "')");
     load(*m, draft, draft_file, names);
-    load(*m, target, target_file, {"token_embd.weight", "output.weight"});
+    load(*m, target, target_file, {"output.weight"});
+    if (borrow_target_embed) {
+        const auto& tensors = target_file.tensors;
+        const auto it = std::find_if(tensors.begin(), tensors.end(), [](const auto& t) { return t.name == "token_embd.weight"; });
+        if (it == tensors.end() || it->ggml_type != 1U || it->dimensions != std::vector<std::uint64_t>{hidden, vocab} ||
+            it->byte_size != std::uint64_t{hidden} * vocab * sizeof(std::uint16_t))
+            throw std::runtime_error("DSpark requires the target F16 token embedding");
+    } else load(*m, target, target_file, {"token_embd.weight"});
     auto& w = m->weights;
     const auto& L = *m;
     w.main_proj = q8(L, "mtp.0.main_proj.weight", main_width);
@@ -82,7 +89,7 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
     w.transition_token_embedding = f16(L, "mtp.2.markov_head.embed.weight", markov_rank);
     w.markov_head = f16(L, "mtp.2.markov_head.head.weight", markov_rank);
     w.confidence = f32(L, "mtp.2.confidence_head.proj.weight");
-    w.token_embd = f16(L, "token_embd.weight", hidden);
+    w.token_embd = borrow_target_embed ? F16Matrix{{}, hidden, vocab} : f16(L, "token_embd.weight", hidden);
     w.output = q8(L, "output.weight", hidden);
     for (std::uint32_t s = 0; s < stages; ++s) {
         const std::string p = "mtp." + std::to_string(s) + ".";

@@ -118,6 +118,15 @@ __device__ __forceinline__ Operands decode_form(const Raw<Format>& raw, const un
 // weights are staged in LDS 256 elements at a time and every lane keeps the 64 chains of its tile, so
 // each (row, expert) is formed by exactly the decode chain and tree.
 constexpr unsigned prouter_rows = 16U, prouter_experts = 16U, prouter_chunk = 256U, prouter_threads = 128U, prouter_group = 4U;
+// BatchForward packs only F32 values whose low half is zero. Widen before
+// the existing LDS store so every dot product retains its evaluation order.
+__device__ __forceinline__ float4 router_weight4(const RouterView& v, unsigned long long i) {
+    if (!v.weight_bf16) return *reinterpret_cast<const float4*>(v.weight + i);
+    const uint2 b = *reinterpret_cast<const uint2*>(v.weight_bf16 + i);
+    return {__uint_as_float(b.x << 16U), __uint_as_float(b.x & 0xffff0000U),
+            __uint_as_float(b.y << 16U), __uint_as_float(b.y & 0xffff0000U)};
+}
+
 __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(RouterView view) {
     alignas(16) __shared__ float xs[prouter_rows][prouter_chunk];
     alignas(16) __shared__ float ws[prouter_experts][prouter_chunk];
@@ -146,7 +155,7 @@ __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(
                     xv4[t] = row < view.rows && k < n ? *reinterpret_cast<const float4*>(view.x + static_cast<unsigned long long>(row) * view.hidden + c0 + k)
                                                       : float4{0.0F, 0.0F, 0.0F, 0.0F};
                     wv4[t] = expert < view.experts && k < n
-                                 ? *reinterpret_cast<const float4*>(view.weight + static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
+                                 ? router_weight4(view, static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
                                  : float4{0.0F, 0.0F, 0.0F, 0.0F};
                 }
 #pragma unroll
@@ -161,7 +170,10 @@ __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(
                 const unsigned r = i / prouter_chunk, k = i % prouter_chunk;
                 const unsigned row = row0 + r, expert = expert0 + r;
                 xs[r][k] = row < view.rows && k < n ? view.x[static_cast<unsigned long long>(row) * view.hidden + c0 + k] : 0.0F;
-                ws[r][k] = expert < view.experts && k < n ? view.weight[static_cast<unsigned long long>(expert) * view.hidden + c0 + k] : 0.0F;
+                const auto index = static_cast<unsigned long long>(expert) * view.hidden + c0 + k;
+                ws[r][k] = expert < view.experts && k < n
+                    ? (view.weight_bf16 ? __uint_as_float(static_cast<unsigned>(view.weight_bf16[index]) << 16U) : view.weight[index])
+                    : 0.0F;
             }
         }
         __syncthreads();
@@ -225,7 +237,7 @@ __global__ __launch_bounds__(prouter2_threads) void prefill_router_scores_v2_ker
             xv4[t] = row < view.rows && k < n ? *reinterpret_cast<const float4*>(view.x + static_cast<unsigned long long>(row) * view.hidden + c0 + k)
                                               : float4{0.0F, 0.0F, 0.0F, 0.0F};
             wv4[t] = expert < view.experts && k < n
-                         ? *reinterpret_cast<const float4*>(view.weight + static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
+                         ? router_weight4(view, static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
                          : float4{0.0F, 0.0F, 0.0F, 0.0F};
         }
     };
@@ -627,7 +639,8 @@ PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpert
 }
 
 void enqueue_prefill_router(const RouterView& view, void* stream) {
-    if (!view.x || !view.weight || !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
+    if (!view.x || (!view.weight && !view.weight_bf16) || reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U != 0U ||
+        !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
         view.hidden % 32U != 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U || view.top_k > 16U ||
         view.top_k > view.experts || (view.image_rows && !view.bias_image))
         throw std::invalid_argument("ds41 prefill router view is inconsistent");
