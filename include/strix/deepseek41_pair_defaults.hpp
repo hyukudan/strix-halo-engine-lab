@@ -194,6 +194,15 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
     bool image_rows, bool disk_state, bool pinned = false) noexcept {
     return at < end && end == prompt_tokens && !image_rows && (pinned || (at == 0U && !disk_state));
 }
+// Only capacity cuts of cold text can start a piece chain. Later pieces inherit the
+// first paired vote, including a short tail outside the standalone D1 band.
+[[nodiscard]] constexpr bool served_d1_piece(PromptBand band, bool turbo, std::uint32_t at, std::uint32_t end,
+    std::uint32_t total, std::uint32_t capacity, bool previous_d1, bool image_rows, bool disk_state,
+    std::uint32_t budget) noexcept {
+    return turbo && band.covers(total) && total > capacity && capacity >= 4096U &&
+           !image_rows && !disk_state && budget == 0U && (at == 0U || previous_d1) &&
+           at < end && end <= total && end - at <= capacity && (end == total || end % 8U == 0U);
+}
 // In-run checkpoints widen the decoder cone without cutting a piece. The no-capture planner also
 // uses this limit as an absolute block boundary, so round the full length even on a suffix hit.
 [[nodiscard]] constexpr std::uint32_t served_piece_rows(std::uint32_t piece_rows, std::uint32_t capacity_rows,

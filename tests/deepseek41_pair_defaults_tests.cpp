@@ -808,6 +808,22 @@ void test_d1_request_profile() {
                           "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
                 }
                 const auto band = pd::whole_prompt_band(*startup.profile);
+                auto bounded = served;
+                bounded.max_rows = 4096;
+                const bool turbo = startup.profile->is_turbo();
+                const bool voted = resolve(11935, bounded).find("d1_prefill")->value == "1";
+                bool admitted = false;
+                unsigned at = 0;
+                for (const auto end : {4096U, 8192U, 11935U}) {
+                    admitted = pd::served_d1_piece(band, turbo, at, end, 11935, 4096, admitted, false, false, 0) && voted;
+                    check(admitted == turbo, "only TURBO admits all capacity pieces including the 3743-row tail");
+                    at = end;
+                }
+                check(!pd::served_d1_piece(band, turbo, 4096, 8192, 11935, 4096, false, false, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, true, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, true, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, false, 1),
+                      "native continuations, images, disk and bounded ticks cannot start D1 pieces");
                 const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
                 check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
                       "the 2048-row capacity fallback still serves the short prompt as a whole");

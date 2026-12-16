@@ -1288,7 +1288,14 @@ public:
             if (!ptask_ && pin_end_ > at_ && end < pin_end_) end = pin_end_;
             if (ptask_ ? end != piece_end_ : (end <= at_ || end > N || (end != N && end % 8U != 0U)))
                 throw std::runtime_error("prefill task: bad unit end " + std::to_string(end));
-            // Once any scheduled unit cuts this run, later units cannot reclassify its native state as D1.
+            namespace pd = strix::deepseek41::pair_defaults;
+            const auto& startup = pd::profile_resolution();
+            const bool chain = pd::served_d1_piece(pd::whole_prompt_band(startup), startup.is_turbo(), at_, end, N,
+                std::min(sp_.a_.prefill_rows, sp_.a_.context), out_.d1, embeds_ != nullptr,
+                !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty() ||
+                    (sp_.cache_ && capture_.scheduled && !snapshots_.defer_on_admission), budget);
+            if (out_.d1 && !chain) throw std::logic_error("prefill task: interrupted D1 piece chain");
+            // Cached D1 prefixes still require a whole tick.
             if (budget != 0U || end != N) {
                 if (hit_.route == strix::deepseek41::kPrefixD1 && hit_.resume)
                     throw std::logic_error("prefill task: D1 prefix requested outside a whole tick");
@@ -1297,7 +1304,7 @@ public:
             const auto t1 = Clock::now();
             const std::uint32_t from = at_;
             // the first unit of a request in the tier's band names why it skips the whole-prompt admission (never silent)
-            if (!ptask_ && out_.route.empty())
+            if (!chain && !ptask_ && out_.route.empty())
                 if (const char* why = strix::deepseek41::pair_defaults::served_route_decline(at_, end, N,
                         strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()),
                         embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), budget != 0U, pinned_))
@@ -1339,7 +1346,17 @@ public:
                 const auto run_piece = embeds_ ? resolve_piece(piece) : piece;
                 const bool whole = strix::deepseek41::pair_defaults::served_full_prompt(at_, end, N, embeds_ != nullptr,
                     !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), pinned_);
-                if (whole) {
+                if (chain) {
+                    r_ = at_ == 0U ? sp_.prefill_->run_full_prompt(prompt_, snapshots_, {}, end)
+                                    : sp_.prefill_->extend_d1_piece(run_piece, at_);
+                    out_.d1 = r_.d1_admitted;
+                    if (out_.d1) {
+                        capture_ = {};
+                        points_.clear();
+                    }
+                    out_.reusable_d1 = false;
+                    out_.route = r_.profile_route;
+                } else if (whole) {
                     const strix::deepseek41::PrefillPrefix prefix{pinned_ ? sp_.a_.prefix_block : 0U, at_};
                     r_ = sp_.prefill_->run_full_prompt(prompt_, snapshots_, prefix);
                     out_.d1 = r_.d1_admitted;
@@ -1409,6 +1426,7 @@ public:
             return at_ == N;
         }
         [[nodiscard]] bool mid_piece() const noexcept override { return ptask_ != nullptr; }
+        [[nodiscard]] bool d1_chain() const noexcept { return out_.d1 && !done(); }
         [[nodiscard]] std::uint32_t piece_end() const noexcept override { return ptask_ ? piece_end_ : at_; }
         [[nodiscard]] std::uint32_t unit_position() const noexcept { return ptask_ ? ptask_->units_done() : 0U; }
         // rank 0: resumable units of the current piece predicted to fit in budget_ms (1 before the piece's task exists)
@@ -3744,10 +3762,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // A resumable task stopped inside a piece continues that piece, including while idle.
     const auto run_unit = [&](std::uint32_t budget_rows, bool decoding) {
         auto& at = *active;
+        // A voted D1 chain yields between pieces. A resumable native task cannot consume its state.
+        if (at.task->d1_chain()) budget_rows = 0U;
         const std::uint32_t end = at.task->mid_piece() ? at.task->piece_end()
                                                        : strix::deepseek41::sched::next_unit_end(at.task->rows(), at.task->default_ends(), budget_rows, kMinRows);
         const bool others_waiting = std::any_of(running.begin(), running.end(), [&](const auto& r) { return r->device_prefill && r.get() != at.r; });
-        const std::uint32_t budget = strix::deepseek41::sched::tick_budget(sched, decoding, others_waiting,
+        const std::uint32_t budget = at.task->d1_chain() ? 0U : strix::deepseek41::sched::tick_budget(sched, decoding, others_waiting,
             [&](double ms) { return at.task->units_within(ms); });
         Control c;
         c.command = static_cast<std::uint32_t>(Command::prefill_unit);
@@ -5470,7 +5490,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
             const std::uint32_t top = std::min(band.max, admitted.context);
             std::string why = strix::deepseek41::pair_defaults::prefill_profile_decline(
                 strix::deepseek41::pair_defaults::profile_resolution(), o, top, strix::device::hip_cost_device_identity(), true);
-            if (why.empty() && admitted.prefill_rows < top)
+            const bool piece_vote = strix::deepseek41::pair_defaults::profile_resolution().is_turbo() &&
+                admitted.prefill_rows >= 4096U && admitted.prefix_dir.empty() && admitted.session_dir.empty();
+            if (why.empty() && admitted.prefill_rows < top && !piece_vote)
                 why = "capacity " + std::to_string(admitted.prefill_rows) + " rows below the band's " + std::to_string(top) + ": longer prompts are cut";
             if (why.empty() && !admitted.session_dir.empty()) why = "session directory: band prompts keep the previous route";
             if (why.empty() && !admitted.prefix_dir.empty() && (!admitted.prefix_inrun || admitted.prefix_inrun_reach))
