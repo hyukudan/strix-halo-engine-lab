@@ -325,8 +325,8 @@ struct LayerTemps {
         temp(sh_sums, R * I / 32U, shared_first, ffn);
         temp(shared, R * H, sum, ffn);
         if (opts.world == 2U) {
-            // The input gather can overlap the shared expert. Its unpack
-            // joins before the first half pass. The sum (including fused
+            // Staged input can overlap the shared expert or a local half pass.
+            // Unpack precedes every peer read. The sum (including fused
             // hc_post) reads all terms before the next layer starts.
             temp(half_own, storage.local * H, sum, sum);
             temp(half_other, storage.local * H, sum, sum);
@@ -5260,13 +5260,25 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // the MoE input of the peer's output rows; this rank's half of the peer's rows first, sent while this
                     // rank's own rows run; the peer's half of this rank's rows comes back; y = (shared + low) + high
                     const std::uint32_t np = Tp - local_of(peer, R0.o0), p0 = compact_input ? 0U : Tp - np;
+                    const bool joint = want_joint && (!w.external_slots ||
+                        (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
+                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no, half_bf16);
                     if (w.external_slots) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
                     }
+                    auto joint_own = in;
                     if (moe_input_rows > 0U) {  // staged at the router: already on the wire
                         // Local routed codes and scales must also be ready on st.
                         if (staged_on_comm) join_gather();
+                        // The producer event covers staging and pack, not the host transfer.
+                        // With shared work reserved for the tail, run a local suffix now.
+                        // [peer tail; own prefix] stays contiguous for the joint pass.
+                        if (half_bf16 && lead && staged_on_comm && deferred_shared) {
+                            joint_own.rows -= std::min(512U, lead);
+                            half_piece(view(in, joint_own.rows), 0U,
+                                       m.half_own.p + std::size_t{joint_own.rows} * H);
+                        }
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         if (np) {
                             hipLaunchKernelGGL(unpack_rows_kernel, dim3(np), dim3(256), 0, st, moe_input_pack, recv);
@@ -5293,11 +5305,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     pin.deltas = m.peer_xdeltas.p + std::size_t{p0} * H / (w.external_slots ? 64U : 32U);
                     // both ranks send max(np, no) rows (the same message size); staged: in one message
                     const std::uint32_t nmax = std::max(np, no);
-                    const bool joint = want_joint && (!w.external_slots ||
-                        (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
                     const std::size_t half_bytes = std::size_t{nmax} * H * 4U;
                     const dist::Tag half_tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U};
-                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no, half_bf16);
                     if (lead) {
                         // Each post precedes independent work on st. Finish before reusing the wire.
                         // Pack into the idle receive slice. Its FP32 source is then dead and
@@ -5320,7 +5329,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         const std::size_t at = std::size_t{lead} * H;
                         half_piece(view(pin, 0U, lead), 0U, m.half_other.p);
                         exchange_slice(0U, at, half_tag, [&] {
-                            moe.enqueue_half_joint(view(pin, lead), in, moe_half, m.half_other.p + at,
+                            moe.enqueue_half_joint(view(pin, lead), joint_own, moe_half, m.half_other.p + at,
                                                    m.half_own.p, st, nullptr, &slot_pass, nullptr);
                         });
                         const auto tail = std::size_t{np} * H - at;
