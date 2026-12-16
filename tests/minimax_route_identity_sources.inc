@@ -429,7 +429,7 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/slot_sum.hpp", 0x264a844039b8c775ULL},
-{"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
+{"src/moe_core/split_trellis_kernels.hpp", 0xe23d6ee1f790dcc5ULL},
 {"src/moe_core/swiglu_h_tiles.hpp", 0x82970088829256acULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
