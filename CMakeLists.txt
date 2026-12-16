@@ -9916,7 +9916,7 @@ endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_prefill_hip STATIC src/hip_ds41_prefill.hip)
     target_link_libraries(strix_ds41_prefill_hip PUBLIC strix_ds41_prefill strix_ds41_hip strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
-    target_include_directories(strix_ds41_prefill_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
+    target_include_directories(strix_ds41_prefill_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
     # Two-rank prefill of one MoE layer (expert halves, half sums exchanged per chunk).
     add_executable(strix-ds41-prefill-pair apps/ds41_prefill_pair_main.hip)
     target_link_libraries(strix-ds41-prefill-pair PRIVATE strix_ds41_prefill_hip strix_ds41_hip strix_dist strix_core)
