@@ -167,7 +167,8 @@ way as the other backends.
   GID index is fixed in code or launch files; GID indices change when addresses are added or removed. The
   settings below override the choice.
 - **Waits**: a wait for a completion spins on the completion queue for `STRIX_RDMA_SPIN_US`, then blocks on the
-  completion channel until the NIC raises an event, so an idle rank uses no CPU.
+  completion channel until the NIC raises an event, so an idle rank uses no CPU. A wait for a message larger than
+  `STRIX_RDMA_SPIN_MAX_KIB` blocks at once, without the spin.
 - **Requirements**: Linux, an RDMA-capable NIC configured for RoCE v2, rdma-core (the `infiniband/verbs.h`
   headers and `libibverbs` at build time, the user-space provider for the NIC at run time), and a locked-memory
   limit large enough for the two registered slots (`ulimit -l unlimited`, or `LimitMEMLOCK=infinity` for a
@@ -178,13 +179,15 @@ way as the other backends.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..2048: one message is one work request, at most 2 GiB). It must hold the largest single message; a larger one fails at send naming this setting. Both slots are pinned for the life of the transport. |
+| `STRIX_RDMA_SLOT_MIB` | 256 | Size of each registered message slot in MiB (1..2048: one message is one work request, at most 2 GiB). A larger message is split into consecutive slot-sized big-path writes, each acknowledged by the peer before the next is posted; this fallback copies every chunk through the registered slots and does not overlap chunks, so it is a correctness path, not a fast one. Both slots are pinned for the life of the transport. |
 | `STRIX_RDMA_WINDOW_MIB` | 4 | One message-window slot in MiB (0..256; 0 disables the window: every message then takes the registered-slot path exactly as version 1). Must be at most `STRIX_RDMA_SLOT_MIB` and match on both ranks; the handshake checks it. |
 | `STRIX_RDMA_WINDOW_SLOTS` | 4 | Message-window slots per direction (2..16; no power-of-two requirement — the receiver keeps its own 64-bit sequence and checks the immediate against it). Must match on both ranks; the handshake checks it. |
+| `STRIX_RDMA_SPIN_MAX_KIB` | 1024 | Largest message, in KiB, whose completion wait spins for `STRIX_RDMA_SPIN_US`; a wait for a larger message blocks on completion events at once (0..2097152; 0 spins at every size, the earlier behaviour). Not yet measured on a device: window messages between this cap and `STRIX_RDMA_WINDOW_MIB` lose the spin. |
 | `STRIX_RDMA_SPIN_US` | 10 | Microseconds a wait polls the completion queue before blocking on completion events (0..1000000; 0 blocks at once). A longer spin keeps one core per rank busy during every wait that outlasts it. Measured 2026-12-13 (DS41 decode A/B, 25G pair): 300-1000 saves ~4-5 us per 20 KB+ exchange at the transport (probe p50, -15% at 20 KB) but converts to only ~+0.5-0.8% engine decode, at ~+9% engine CPU over the study; output token-identical in every arm. |
 | `STRIX_RDMA_DIRECT` | 1 | Zero-copy registered regions (see above). 0: no region is registered and every message takes the window or big path, exactly as before. Must match on both ranks (registration is collective); the handshake checks it. |
 | `STRIX_RDMA_DIRECT_MIN_BYTES` | 32768 | Smaller messages keep the ordinary path on both ranks (little copy to save; the grant costs a work request). |
-| `STRIX_RDMA_DIRECT_WAIT_US` | 5 | How long a sender waits for a missing grant before taking the ordinary path (0..1000; 0: never waits). |
+| `STRIX_RDMA_DIRECT_WAIT_US` | 5 | How long a sender waits for a missing grant before taking the ordinary path (0..1000; 0: never waits, which also turns `STRIX_RDMA_DIRECT_LARGE_WAIT_MS` off). |
+| `STRIX_RDMA_DIRECT_LARGE_WAIT_MS` | 50 | After `STRIX_RDMA_DIRECT_WAIT_US`, a same-size exchange larger than one window slot whose grant this rank has already sent waits up to this many milliseconds (capped by the transport timeout) for the peer's grant, in 50 us sleeps between non-blocking receive polls; it leaves early when the peer's ordinary-path message for this exchange arrives (0..10000; 0: no wait, the earlier behaviour). Not yet measured on a device. |
 | `STRIX_RDMA_GPU_DIRECT` | unset | GPU-direct beside the host transport (see above). Unset: attempted, both ranks decline together if either cannot (host path only, with a receipt line); `0`: off; any other value (`1`): required (a decline fails the open). |
 | `STRIX_RDMA_GPU_DEPTH` | 4 | GPU-direct slots per direction (2..32). Must match on both ranks; the setup checks it. |
 | `STRIX_RDMA_GPU_SLOT_MIB` | 8 | One GPU-direct slot in MiB (1..1024), the device exchange's capacity; the communicator chunks larger messages. Must match on both ranks; the setup checks it. |

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -43,6 +44,15 @@ void expect(bool ok, const std::string& what) {
     }
 }
 bool mentions(const std::string& text, const std::string& word) { return text.find(word) != std::string::npos; }
+
+void set_env(const char* key, const char* value) {
+#ifdef _WIN32
+    (void)_putenv_s(key, value ? value : "");
+#else
+    if (value) (void)::setenv(key, value, 1);
+    else (void)::unsetenv(key);
+#endif
+}
 
 void test_gid() {
     const auto gid = rp::ipv4_mapped_gid("192.0.2.7");
@@ -549,8 +559,97 @@ void test_port_link_gbps() {
     expect(rp::rdma_port_link_gbps(1U, 0U) == 0U, "unknown speed -> 0");
 }
 
+void test_spin_direct_and_chunking() {
+    // Size-aware wait spin: spins at or below 1 MiB, blocks immediately above 1 MiB.
+    expect(rp::effective_spin_us(300, 0) == 300, "0-byte message spins");
+    expect(rp::effective_spin_us(300, 64) == 300, "small decode message spins");
+    expect(rp::effective_spin_us(300, rp::kSpinMaxBytes) == 300, "exact 1 MiB threshold spins");
+    expect(rp::effective_spin_us(300, rp::kSpinMaxBytes + 1) == 0, "above 1 MiB blocks immediately");
+    expect(rp::effective_spin_us(300, std::size_t{332} << 20U) == 0, "332 MiB prefill transfer blocks");
+    expect(rp::effective_spin_us(0, 64) == 0, "spin_us=0 disables spinning for all sizes");
+    expect(rp::effective_spin_us(300, std::size_t{332} << 20U, 0) == 300, "max_bytes=0 disables size cap");
+
+    // Large direct grant wait predicate.
+    constexpr std::size_t kWin = std::size_t{4} << 20U;
+    expect(rp::should_wait_large_direct_grant(kWin + 1, kWin + 1, kWin, 10, 10), "large symmetric self-granted waits");
+    expect(rp::should_wait_large_direct_grant(std::size_t{332} << 20U, std::size_t{332} << 20U, kWin, 12, 10),
+           "332 MiB with grant > seq waits");
+    expect(!rp::should_wait_large_direct_grant(kWin, kWin, kWin, 10, 10), "window-sized transfer uses short spin");
+    expect(!rp::should_wait_large_direct_grant(kWin + 1, kWin + 2, kWin, 10, 10), "asymmetric sizes do not wait");
+    expect(!rp::should_wait_large_direct_grant(kWin + 1, kWin + 1, kWin, 9, 10), "ungranted local seq does not wait");
+    expect(!rp::should_wait_large_direct_grant(0, 0, 0, 1, 1), "empty transfer does not wait");
+    expect(rp::should_wait_large_direct_grant(65536, 65536, 0, 5, 5), "window disabled treats any nonzero as big");
+
+    // Big-path chunking arithmetic & validation.
+    constexpr std::size_t kSlot = std::size_t{256} << 20U;
+    constexpr std::size_t k332 = 332595328U;
+    expect(rp::big_chunk_count(0, kSlot) == 1U, "0 bytes is 1 chunk");
+    expect(rp::big_chunk_count(kSlot, kSlot) == 1U, "exact slot size is 1 chunk");
+    expect(rp::big_chunk_count(k332, kSlot) == 2U, "332.6 MB over 256 MiB is 2 chunks");
+    expect(rp::big_chunk_bytes(k332, kSlot) == kSlot, "first chunk is full slot");
+    expect(rp::big_chunk_bytes(k332 - kSlot, kSlot) == k332 - kSlot, "second chunk is remainder");
+    expect(rp::big_chunk_count(kSlot * 2 + 1, kSlot) == 3U, "512 MiB + 1 is 3 chunks");
+    expect(rp::big_chunk_count(~std::size_t{0}, kSlot) == 1U + ((~std::size_t{0} - 1U) / kSlot),
+           "big_chunk_count does not overflow near SIZE_MAX");
+
+    expect(rp::is_valid_big_chunk(true, kSlot, k332, kSlot), "full slot big-path chunk accepted");
+    expect(rp::is_valid_big_chunk(true, k332 - kSlot, k332 - kSlot, kSlot, true), "final big-path continuation accepted");
+    expect(rp::is_valid_big_chunk(false, k332, k332, kSlot, false), "single full-size direct write accepted");
+    expect(!rp::is_valid_big_chunk(false, k332 - kSlot, k332 - kSlot, kSlot, true),
+           "non-big-path continuation (window or direct) rejected mid-chunk");
+    expect(!rp::is_valid_big_chunk(false, kSlot, k332, kSlot), "non-big-path short chunk rejected");
+    expect(!rp::is_valid_big_chunk(true, kSlot - 1, k332, kSlot), "short non-final big chunk rejected");
+    expect(!rp::is_valid_big_chunk(true, kSlot + 1, k332, kSlot), "oversized chunk rejected");
+}
+
+// The two runtime switches of the size-aware spin and the large direct grant wait: defaults, the off value that
+// restores the incumbent behaviour, explicit values, and strict parsing (a bad value names the variable).
+void test_spin_and_large_wait_switches() {
+    set_env("STRIX_RDMA_SPIN_MAX_KIB", nullptr);
+    expect(rp::spin_max_bytes_from_env() == rp::kSpinMaxBytes, "STRIX_RDMA_SPIN_MAX_KIB unset: 1 MiB cap");
+    set_env("STRIX_RDMA_SPIN_MAX_KIB", "0");
+    const std::size_t off = rp::spin_max_bytes_from_env();
+    expect(off == 0, "STRIX_RDMA_SPIN_MAX_KIB=0: no cap");
+    expect(rp::effective_spin_us(10, std::size_t{332} << 20U, off) == 10, "STRIX_RDMA_SPIN_MAX_KIB=0 spins at every size");
+    set_env("STRIX_RDMA_SPIN_MAX_KIB", "4096");
+    const std::size_t four = rp::spin_max_bytes_from_env();
+    expect(four == std::size_t{4} << 20U, "STRIX_RDMA_SPIN_MAX_KIB=4096: 4 MiB cap");
+    expect(rp::effective_spin_us(10, std::size_t{4} << 20U, four) == 10, "a 4 MiB window message spins under a 4 MiB cap");
+    expect(rp::effective_spin_us(10, (std::size_t{4} << 20U) + 1, four) == 0, "above the 4 MiB cap blocks at once");
+    set_env("STRIX_RDMA_SPIN_MAX_KIB", "lots");
+    bool threw = false;
+    try { (void)rp::spin_max_bytes_from_env(); } catch (const std::invalid_argument& e) {
+        threw = mentions(e.what(), "STRIX_RDMA_SPIN_MAX_KIB");
+    }
+    expect(threw, "a malformed STRIX_RDMA_SPIN_MAX_KIB fails by name");
+    set_env("STRIX_RDMA_SPIN_MAX_KIB", nullptr);
+
+    set_env("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", nullptr);
+    expect(rp::direct_large_wait_ms_from_env() == rp::kLargeDirectGrantWaitMs, "STRIX_RDMA_DIRECT_LARGE_WAIT_MS unset: 50 ms");
+    set_env("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", "0");
+    expect(rp::direct_large_wait_ms_from_env() == 0, "STRIX_RDMA_DIRECT_LARGE_WAIT_MS=0 reads as off");
+    set_env("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", "200");
+    expect(rp::direct_large_wait_ms_from_env() == 200, "STRIX_RDMA_DIRECT_LARGE_WAIT_MS=200");
+    set_env("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", "-1");
+    threw = false;
+    try { (void)rp::direct_large_wait_ms_from_env(); } catch (const std::invalid_argument& e) {
+        threw = mentions(e.what(), "STRIX_RDMA_DIRECT_LARGE_WAIT_MS");
+    }
+    expect(threw, "an out-of-range STRIX_RDMA_DIRECT_LARGE_WAIT_MS fails by name");
+    set_env("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", nullptr);
+
+    // The wait bound: off when either switch is off, else capped by the transport timeout.
+    expect(rp::large_direct_grant_wait_ms(50, 5, 30000) == 50, "default: 50 ms wait");
+    expect(rp::large_direct_grant_wait_ms(0, 5, 30000) == 0, "STRIX_RDMA_DIRECT_LARGE_WAIT_MS=0: no wait");
+    expect(rp::large_direct_grant_wait_ms(50, 0, 30000) == 0, "STRIX_RDMA_DIRECT_WAIT_US=0 also turns the wait off");
+    expect(rp::large_direct_grant_wait_ms(50, 5, 20) == 20, "the wait never outlasts the transport timeout");
+    expect(rp::large_direct_grant_wait_ms(50, 5, 0) == 0, "no timeout budget: no wait");
+}
+
 int main() try {
     test_port_link_gbps();
+    test_spin_direct_and_chunking();
+    test_spin_and_large_wait_switches();
     test_gid();
     test_host_immediate();
     test_host_handshake();

@@ -2151,6 +2151,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_YARN_MTP` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_RDMA_DEV` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_DIRECT_LARGE_WAIT_MS` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT_MIN_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT_WAIT_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
@@ -2165,6 +2166,7 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_QP_TIMEOUT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SGID_IP` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_SPIN_MAX_KIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SPIN_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_WINDOW_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_WINDOW_SLOTS` | number | site | unclassified | `docs/engine/transport/communicator.md` |

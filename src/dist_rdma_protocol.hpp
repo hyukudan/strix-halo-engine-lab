@@ -5,6 +5,8 @@
 // compiles for real only where rdma-core is present; what lives here is what both ranks must compute identically,
 // or what a peer's data is checked against, so a change here changes the protocol: both ranks run the same build.
 
+#include "strix/env_flags.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -138,6 +140,60 @@ constexpr HostPath host_path(std::uint32_t imm) noexcept {
 }
 constexpr bool host_sequence_matches(std::uint32_t imm, std::uint64_t expected) noexcept {
     return (imm & kImmSequence) == static_cast<std::uint32_t>(expected & kImmSequence);
+}
+
+// Size-aware wait spin: spin on short waits (decode collectives, control votes) where CQ polling saves
+// completion-channel wake-up latency, and block immediately on large transfers (> max_bytes) whose wire time
+// is milliseconds so CPU spinning does not steal APU power budget from the GPU. max_bytes == 0 spins at every
+// size (the incumbent behaviour). kSpinMaxBytes is the default of STRIX_RDMA_SPIN_MAX_KIB.
+inline constexpr std::size_t kSpinMaxBytes = std::size_t{1} << 20U;  // 1 MiB
+[[nodiscard]] constexpr long effective_spin_us(long spin_us, std::size_t bytes,
+                                               std::size_t max_bytes = kSpinMaxBytes) noexcept {
+    return (spin_us > 0 && (max_bytes == 0 || bytes <= max_bytes)) ? spin_us : 0;
+}
+
+// STRIX_RDMA_SPIN_MAX_KIB (default 1024 = kSpinMaxBytes; 0 = spin at every size): the largest message, in KiB,
+// whose completion wait spins for STRIX_RDMA_SPIN_US before blocking. Returns bytes; 0 means no cap.
+[[nodiscard]] inline std::size_t spin_max_bytes_from_env() {
+    return envcfg::number<std::size_t>("STRIX_RDMA_SPIN_MAX_KIB", kSpinMaxBytes >> 10U, 0, std::size_t{1} << 21U)
+           << 10U;
+}
+
+// Low-CPU grant wait cap for large zero-copy transfers (> window_slot_bytes) where falling back to the
+// synchronous big path costs multiple large host memcpys plus an acknowledgement round trip.
+// kLargeDirectGrantWaitMs is the default of STRIX_RDMA_DIRECT_LARGE_WAIT_MS.
+inline constexpr long kLargeDirectGrantWaitMs = 50L;
+// STRIX_RDMA_DIRECT_LARGE_WAIT_MS (default 50; 0 = off, the incumbent behaviour): how long such an exchange parks
+// for the peer's grant after the STRIX_RDMA_DIRECT_WAIT_US spin (which, at 0, turns this wait off as well).
+[[nodiscard]] inline long direct_large_wait_ms_from_env() {
+    return envcfg::number<long>("STRIX_RDMA_DIRECT_LARGE_WAIT_MS", kLargeDirectGrantWaitMs, 0, 10000);
+}
+// The bound of that wait: 0 (no wait) when either switch is off, else the configured wait capped by the
+// transport timeout.
+[[nodiscard]] constexpr long large_direct_grant_wait_ms(long configured_ms, long direct_wait_us,
+                                                        long timeout_ms) noexcept {
+    if (configured_ms <= 0 || direct_wait_us <= 0 || timeout_ms <= 0) return 0;
+    return configured_ms < timeout_ms ? configured_ms : timeout_ms;
+}
+[[nodiscard]] constexpr bool should_wait_large_direct_grant(std::size_t out_bytes, std::size_t in_bytes,
+                                                            std::size_t window_slot_bytes, std::uint64_t grant,
+                                                            std::uint64_t sequence) noexcept {
+    return out_bytes > 0 && out_bytes == in_bytes && out_bytes > window_slot_bytes && grant >= sequence;
+}
+
+// Big-path chunking for messages larger than the registered RDMA slot (slot_bytes). Both ranks agree on
+// slot_bytes during handshake, so chunk boundaries match without changing the wire protocol.
+[[nodiscard]] constexpr std::size_t big_chunk_bytes(std::size_t remaining, std::size_t slot_bytes) noexcept {
+    return (slot_bytes == 0 || remaining <= slot_bytes) ? remaining : slot_bytes;
+}
+[[nodiscard]] constexpr std::size_t big_chunk_count(std::size_t bytes, std::size_t slot_bytes) noexcept {
+    return (bytes == 0 || slot_bytes == 0) ? 1U : 1U + (bytes - 1U) / slot_bytes;
+}
+[[nodiscard]] constexpr bool is_valid_big_chunk(bool big_path, std::size_t received_bytes, std::size_t remaining,
+                                                std::size_t slot_bytes, bool continuation = false) noexcept {
+    if (continuation && !big_path) return false;
+    if (received_bytes == remaining) return true;
+    return big_path && slot_bytes > 0 && received_bytes == slot_bytes && received_bytes < remaining;
 }
 
 // What the handshake compares; the environment can differ per rank, so a mismatch must fail at open, by name.
