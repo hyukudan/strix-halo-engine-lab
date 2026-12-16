@@ -552,6 +552,42 @@ void test_controller() {
 // Batch window controller: cost model, stage 1 (who drafts) and stage 2 (rows) under the row budget, exploration,
 // per-request survival, and a toy batch whose every request must end with its greedy tokens.
 void test_batch_controller() {
+    const auto price = expert_window("expert:100");
+    expect(price.marginal_bytes(1, 2) > price.marginal_bytes(5, 6) &&
+           price.marginal_bytes(5, 6) > 1.4e9 && price.marginal_bytes(1, 2) < 1.6e9,
+           "pair S2 marginal bytes shrink with the union across all layers");
+    expect(price.seconds(1, 6, 0.1) == 0.1 && expert_window("controller").seconds(1, 6, 0.01) == 0.01,
+           "measured cost dominates, ordinary controller unchanged");
+    for (const auto* bad : {"expert:", "expert:0", "expert:-1", "expert:20x"}) {
+        bool refused = false;
+        try { (void)expert_window(bad); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "invalid expert bandwidth refused");
+    }
+    const auto depth = [&](unsigned hits, bool enabled) {
+        BatchWindowController model(1);
+        BatchWindowController::Costs costs;
+        costs.plain[1] = 0.038F;
+        costs.draft = 0.008F;
+        costs.row = 0.004F;
+        if (enabled) model.set_expert_window(price);
+        model.set_costs(costs);
+        BatchWindowController::BinTable seen{}, accepted{};
+        for (auto& row : seen) row.fill(100U);
+        for (auto& row : accepted) row.fill(hits);
+        model.seed(seen, accepted);
+        const std::uint32_t lane = 0, cap = 6;
+        const Draft draft{};
+        return model.choose_rows({&lane, 1}, {&cap, 1}, cap, {true}, {&draft, 1}).front() - 1U;
+    };
+    // Synthetic conditional survival. At 70%, expected tokens for depths 1..3
+    // are 1.70, 2.19, 2.533 against approximately 62, 77, 93 ms.
+    expect(depth(70, true) == 2U && depth(70, false) > 2U, "prose optimum shortens to two drafts");
+    expect(depth(99, true) == 5U, "high survival code keeps the full block");
+    WindowController single;
+    single.set_expert_window(price);
+    expect(std::abs(single.verify_cost(2) - single.verify_cost(1) - price.seconds(1, 2, 0.0)) < 1e-9,
+           "single window applies the same union floor");
+
     BatchWindowController w(4);
     BatchWindowController::Costs c;
     c.plain[1] = 0.0383F, c.plain[2] = 0.0465F, c.plain[4] = 0.0604F;

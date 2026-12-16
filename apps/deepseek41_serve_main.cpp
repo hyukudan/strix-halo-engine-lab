@@ -32,7 +32,7 @@
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
-//       [--dspark DSPARK.gguf [--dspark-window controller|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
+//       [--dspark DSPARK.gguf [--dspark-window controller|expert:GBps|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
 //        [--dspark-max-inflight 4] [--no-graphs]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
 //       [--hetero-listen HOST:PORT --hetero-token-file FILE [--hetero-cut 22] [--hetero-groups 2|1]]   (split decode, see below)
 //   strix-deepseek41-serve MODEL.gguf --describe-json: tensormeld/engine-describe-v1 (roles, capabilities, group mode and the
@@ -2048,6 +2048,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         const auto free_before = dspark_free_before = fwd.device_memory().first;
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs);
         strix::deepseek41::BatchSpecOptions so;
+        so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.rank = 1U;
         so.world = 2U;
@@ -2736,6 +2737,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
+        so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
         so.align = a.prefix_session ? a.prefix_block : 0U;
@@ -5141,6 +5143,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.local_slot_proposal_rounds = serve::local_slot_proposal_rounds_enabled();
     cc.keep_draft_probes = strix::spec::continuous_draft_probes_enabled();
     cc.decode_route = a.decode_route;
+    cc.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
     cc.native_calibration = strix::envcfg::flag("STRIX_DS41_DSPARK_CALIB", serve_warm_on());
     cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
     cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
@@ -5794,12 +5797,16 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (a.cohort_lane_spec && strix::serve::lane_spec_by_regime("STRIX_DS41_LANE_SPEC") &&
         a.dspark_max_inflight == UINT32_MAX)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
+    const auto expert = strix::ds41::dspark::expert_window(a.dspark_window);
+    if (expert.bytes_per_second && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
+                                    (a.cohort() && !a.cohort_lane_spec)))
+        throw std::invalid_argument("expert:GBps needs two-rank DSpark on the native or automatic singleton route");
     if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
-        if (a.dspark_window != "controller" &&
+        if (!expert.bytes_per_second && a.dspark_window != "controller" &&
             (a.dspark_window.size() != 7U || !a.dspark_window.starts_with("fixed:") ||
              a.dspark_window.back() < '2' || a.dspark_window.back() > '6'))
-            throw std::invalid_argument("--dspark-window is controller or fixed:2..6 on the cohort route");
+            throw std::invalid_argument("--dspark-window is controller, expert:GBps (automatic singleton) or fixed:2..6");
     }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     if (!a.vision.empty()) {

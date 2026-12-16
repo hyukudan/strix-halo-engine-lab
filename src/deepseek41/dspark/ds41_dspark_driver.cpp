@@ -6,6 +6,7 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -75,7 +76,25 @@ void SurvivalController::observe(const Draft& d, std::uint32_t verified, std::ui
     }
 }
 
+spec::ExpertWindow expert_window(std::string_view mode) {
+    if (!mode.starts_with("expert:")) return {};
+    mode.remove_prefix(7);
+    unsigned gbps = 0;
+    const auto end = mode.data() + mode.size();
+    const auto parsed = std::from_chars(mode.data(), end, gbps);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !gbps)
+        throw std::invalid_argument("expert:GBps requires a positive integer bandwidth per rank");
+    // Three projections, S2 nominal mean bits/weight, equal pair partition.
+    return {384U, 6U, 3.0 * 5120 * 2304 * 40 * (3.02 / 8.0) / 2.0, gbps * 1e9};
+}
+
 double WindowController::verify_cost(std::uint32_t rows) const {
+    const double fitted = fitted_verify_cost(rows);
+    if (rows <= 1U || !expert_.bytes_per_second) return fitted;
+    return std::max(fitted, fitted_verify_cost(1U) + expert_.seconds(1U, rows, 0.0));
+}
+
+double WindowController::fitted_verify_cost(std::uint32_t rows) const {
     std::array<double, max_rows + 1U> v{};
     for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>(costs_.verify[r]);
     const auto x = static_cast<double>(rows);
@@ -215,12 +234,13 @@ double BatchWindowController::step_cost(std::span<const std::uint32_t> rows, std
     const double plain = plain_cost(n);
     // defaults until measured: a window row ~13 % of a one-request step, a draft ~20 %, append + commit 1.5 ms
     const double row = costs_.row > 0.0F ? costs_.row : 0.13 * plain_cost(1U);
-    if (drafting == 0U) return plain + row * (total - n);
+    const double verify = plain + expert_.seconds(n, total, row * (total - n));
+    if (drafting == 0U) return verify;
     const double draft = costs_.draft > 0.0F ? costs_.draft : 0.2 * plain_cost(1U);
     const double extra = costs_.draft > 0.0F ? costs_.extra : 0.0015;  // measured drafts: `extra` as given (0 = inside the walls)
     const std::uint32_t drafters = std::max(costs_.drafters, 1U);
-    if (drafting == 1U && costs_.coop > 0.0F) return plain + row * (total - n) + costs_.coop + extra * n;
-    return plain + row * (total - n) + draft * ((drafting + drafters - 1U) / drafters) + (drafters > 1U ? costs_.round : 0.0F) + extra * n;
+    if (drafting == 1U && costs_.coop > 0.0F) return verify + costs_.coop + extra * n;
+    return verify + draft * ((drafting + drafters - 1U) / drafters) + (drafters > 1U ? costs_.round : 0.0F) + extra * n;
 }
 
 double BatchWindowController::probability(std::uint32_t depth, float confidence) const {
@@ -479,8 +499,9 @@ WindowPolicy window_policy_from_env() {
     const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_WINDOW");
     if (!v || !*v) return p;
     const std::string s(v);
-    if (s == "controller") {
+    if (s == "controller" || s.starts_with("expert:")) {
         p.controller = std::make_shared<WindowController>();
+        p.controller->set_expert_window(expert_window(s));
     } else if (s.rfind("fixed:", 0) == 0) {
         p.drafts = static_cast<std::uint32_t>(std::stoul(s.substr(6)));
         if (p.drafts > block_size) throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW=fixed:N needs N <= 5");
@@ -498,7 +519,7 @@ WindowPolicy window_policy_from_env() {
         }
         if (survival) p.survival = std::make_shared<SurvivalController>(p.cost);
     } else {
-        throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW must be fixed:N, auto[:c0,..,c5], survival[:c0,..,c5] or controller");
+        throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW must be fixed:N, auto[:c0,..,c5], survival[:c0,..,c5], controller or expert:GBps");
     }
     return p;
 }

@@ -91,6 +91,7 @@ struct CohortDecoderConfig {
     ::strix::serve::DecodeRoute decode_route = ::strix::serve::DecodeRoute::cohort;
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
+    spec::ExpertWindow expert_window{};
     // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
     // the same collective calls. Off = one call per sampled row.
     bool sample_batch = false;
@@ -615,6 +616,7 @@ class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy
 public:
     explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
         : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows) {
+        controller_.set_expert_window(config.expert_window);
         if (config.native_calibration) controller_.seed_serving_prior();
     }
 

@@ -20,6 +20,8 @@
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/spec/chain_window.hpp"
+#include "strix/spec/expert_window.hpp"
+#include <string_view>
 
 #include <algorithm>
 #include <array>
@@ -114,6 +116,9 @@ private:
 //    step, 1 / verify[1]. One exploration scheme: the first windows sweep k = 5, 4, 3, 2, 1 once (every size gets a
 //    measured cost); afterwards every 16th decision explores: a drafted window when single steps lead, else the
 //    window size with the fewest cost samples.
+// Explicit pair S2 prior, expert:GBps (decimal bandwidth per rank).
+[[nodiscard]] spec::ExpertWindow expert_window(std::string_view mode);
+
 class WindowController {
 public:
     static constexpr std::uint32_t bins = 8, max_rows = block_size + 1U, explore_every = 16;
@@ -126,6 +131,7 @@ public:
         costs_ = s.costs; seen_ = s.seen; hits_ = s.hits;
         decisions_ = s.decisions; sweep_ = s.sweep; explore_ = s.explore;
     }
+    void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
     [[nodiscard]] bool draft_next();
@@ -150,6 +156,8 @@ public:
     void set_explore_every(std::uint32_t n) noexcept { explore_every_ = n; }
 
 private:
+    [[nodiscard]] double fitted_verify_cost(std::uint32_t rows) const;
+    spec::ExpertWindow expert_;
     Costs costs_;
     std::array<std::array<std::uint32_t, bins>, block_size> seen_{}, hits_{};
     std::uint64_t decisions_ = 0;
@@ -188,6 +196,7 @@ public:
         float coop = 0.0F;
     };
     explicit BatchWindowController(std::uint32_t slots);
+    void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
     // A new request in `slot`: its own survival history is forgotten.
@@ -219,6 +228,7 @@ private:
     // drafter calls (drafting < 0: one per request with more than one row)
     [[nodiscard]] std::vector<std::uint32_t> search(const std::vector<std::vector<double>>& expected, std::span<const std::uint32_t> limit,
                                                     std::uint32_t budget, int drafting) const;
+    spec::ExpertWindow expert_;
     Costs costs_;
     std::array<std::array<std::uint32_t, WindowController::bins>, block_size> seen_{}, hits_{};  // pooled, by confidence
     std::vector<std::array<std::uint32_t, block_size>> slot_seen_, slot_hits_;

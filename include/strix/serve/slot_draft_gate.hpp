@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/expert_window.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -135,8 +136,7 @@ struct SlotDraftGateResult {
         return price;
     }
     if (cfg.routed_experts != 0U && cfg.active_experts != 0U && cfg.active_experts < cfg.routed_experts) {
-        const double p_miss = 1.0 - static_cast<double>(cfg.active_experts) / static_cast<double>(cfg.routed_experts);
-        const double miss_pow = std::pow(p_miss, static_cast<double>(lanes));
+        const double miss_pow = spec::ExpertWindow{cfg.routed_experts, cfg.active_experts}.missed(lanes);
         const double touched = static_cast<double>(cfg.routed_experts) * (1.0 - miss_pow);
         const double delta_touched = static_cast<double>(cfg.active_experts) * miss_pow;
         price.plain_cost = std::max(0.0, cfg.dense_expert_ratio) + touched;

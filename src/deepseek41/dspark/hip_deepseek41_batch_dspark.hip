@@ -96,6 +96,7 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
     if (options_.rank == 0U) std::fprintf(stderr, "dspark: cost calibration %s\n", calib_ ? "on" : "off (old estimator)");
     if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
+    controller_.set_expert_window(options_.expert_window);
     if (calib_) controller_.seed_serving_prior();
     prompts_.resize(slots);
     positions_.assign(slots, 0U);

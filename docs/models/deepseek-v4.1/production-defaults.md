@@ -34,7 +34,11 @@ require a restart. Native bitwise identity and timing are pending.
   from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
   The memory estimate uses the same limit. This can
   increase peak memory or reduce the admitted prompt capacity. Set to `256`
-  to restore the original bound.
+  to restore the original bound. The startup line `ds41 rot-lut prefill`
+  reports the allocated workspace rows and the separate MoE chunk. Leave
+  the MoE chunk automatic for D1. An explicit 4096-row chunk fails its
+  `moe-window` check even though automatic mode also resolves to 4096.
+  Check the request route after both ranks vote.
 
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.

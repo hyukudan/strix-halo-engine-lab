@@ -208,6 +208,23 @@ shared planner's window at R rows. The target decides every committed token.
   drafts correct) from 8 confidence bins, learned online from verify outcomes; the window maximizes expected
   tokens per cost, with periodic full windows for exploration.
 
+### Experimental expert traffic estimate
+
+For the balanced two-rank 275+325 pack, use `--dspark-window expert:GBps`
+on native serve or the automatic singleton path. The rank driver takes
+`STRIX_DS41_DSPARK_WINDOW=expert:GBps`. Replace `GBps` with a positive
+integer giving sustained decimal GB/s per rank. Restore `controller`
+on serve or unset the rank driver variable to return to its fixed default.
+
+The model assumes independent uniform top-6 sets from 384 experts. After
+`b` base rows, expanding to `r` rows adds an expected
+`384 * ((1-6/384)^b - (1-6/384)^r)` experts per layer. Price their three
+projections across 40 layers at a nominal 3.02 bits per weight and half
+the traffic per rank. Use this transfer time as a floor on incremental
+verification cost. The controller still maximizes expected committed
+tokens per second and retains exploration. The estimate ignores route
+correlation, rank imbalance and cache residency. Device qualification is pending.
+
 ## Speculative driver and flags
 
 `ds41_dspark_driver.hpp`: `SpeculativeTarget` (step a token, give the drafter's input row of that step),
