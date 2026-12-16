@@ -71,7 +71,7 @@ void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uin
 
 // Router of T rows (any count): the decode router's declared arithmetic per row (RouterView of
 // hip_ds41_formats.hpp: scores, ids and weights of every row equal enqueue_router's bitwise).
-void enqueue_prefill_router(const RouterView& view, void* stream);
+void enqueue_prefill_router(const RouterView& view, void* stream, std::uint16_t* image = nullptr, unsigned* flags = nullptr);
 [[nodiscard]] PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& buffers, std::uint32_t rows, std::uint32_t top_k,
                                                     std::uint32_t experts, std::uint32_t batch_rows);
 

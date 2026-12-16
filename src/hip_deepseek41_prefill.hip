@@ -1043,6 +1043,9 @@ struct DevicePrefill::Impl : LayerTemps {
     std::uint32_t seed_rows = 0, seed_first = 0;
     // row buffers (max_positions rows unless noted)
     Dev<float> streams[2];
+    Dev<std::uint16_t> router_image;
+    Dev<unsigned> router_flags;
+    bool projection_wmma = false;
     int cur = 0;
     bool identity_pre = true;
     Dev<ds41::HcMix> mix_attn, mix_ffn;
@@ -1841,6 +1844,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // the residual streams hold local rows only (every access is by local row): with the row split one rank's windows of
     // a split run, or a whole run below split_min_rows (the half sums' bound below); otherwise every row
     const auto split_stream_rows = storage.split, stream_rows = storage.local;
+    // Draft numerical arms, scoped to this prefill instance.
+    m.projection_wmma = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
+    if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false)) {
+        m.router_image = Dev<std::uint16_t>(H * c.n_routed_experts);
+        m.router_flags = Dev<unsigned>(stream_rows + 1U);
+    }
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
     if (options.draft_rows != 0U) {
@@ -4004,6 +4013,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.x_stride = width;
                     v.out_stride = count;
                     v.out = out + std::size_t{r0} * count;
+                    v.prefill_wmma = m.projection_wmma && !m.dense_exact;
                     ds41::enqueue_f16_rows(v, st);
                 };
                 if (r.owns_kv) {
@@ -4840,7 +4850,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             v.scores = m.scores.p;
             v.ids = route_ids;
             v.weights = route_weights;
-            ds41::enqueue_prefill_router(v, st);
+            ds41::enqueue_prefill_router(v, st, m.dense_exact ? nullptr : m.router_image.p, m.router_flags.p);
             if (m.options.trace) trace_router = download(route_ids, std::size_t{no} * K, st);
             if (split) begin_moe_input(R0, o0, no, layer);  // the MoE input of this rank's rows is ready; the shared expert runs while it crosses
             if (m.options.routing_loads) {  // per-expert entries of this layer's output rows

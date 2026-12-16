@@ -17,6 +17,7 @@
 #include "strix/lever_cache.hpp"
 
 #include "moe_core/route_block_scores.hpp"
+#include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_core/grouped_integer_decode.hpp"
 #include "moe_core/grouped_a8_f16.hpp"
 #include "moe_core/class_tree.hpp"
@@ -638,7 +639,14 @@ PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpert
     return v;
 }
 
-void enqueue_prefill_router(const RouterView& view, void* stream) {
+__global__ void prefill_score_logits(float* scores, unsigned experts) {
+    for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
+        float& z = scores[static_cast<std::size_t>(blockIdx.x) * experts + e];
+        z = router_score(z);
+    }
+}
+
+void enqueue_prefill_router(const RouterView& view, void* stream, std::uint16_t* image, unsigned* flags) {
     if (!view.x || (!view.weight && !view.weight_bf16) || reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U != 0U ||
         !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
         view.hidden % 32U != 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U || view.top_k > 16U ||
@@ -653,7 +661,14 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
     // STRIX_DS41_PREFILL_ROUTER_V2 (read per call; default on, =0 off): the v2 scores kernel, the same bits
     const char* v2_env = ::strix::levers::raw("STRIX_DS41_PREFILL_ROUTER_V2");
     const bool v2 = !(v2_env && v2_env[0] == '0') && v.wide_stage; // 16-byte staging admitted (alignment, hidden % 4)
-    if (v2) {
+    namespace router = strix::moe_core::router_f16_wmma;
+    if (image && flags && v.weight && !v.weight_bf16 && v.wide_stage && v.rows >= fast_profile::dense_min_rows() &&
+        router::supported(v.rows, v.hidden, v.experts)) {
+        check(hipMemsetAsync(flags, 0, (v.rows + 1ULL) * sizeof(unsigned), queue), "router flags");
+        router::hip::convert_weights(v.weight, image, std::size_t{v.hidden} * v.experts, flags + v.rows, queue);
+        router::hip::logits(v.x, image, v.weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, flags + v.rows);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_score_logits, dim3(v.rows), dim3(256), 0, queue, v.scores, v.experts);
+    } else if (v2) {
         // experts fastest: the blocks of one row tile run together and share its activations in the L2
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_scores_v2_kernel, dim3((view.experts + prouter2_experts - 1U) / prouter2_experts,
                            (view.rows + prouter2_rows - 1U) / prouter2_rows), dim3(prouter2_threads), 0, queue, v);

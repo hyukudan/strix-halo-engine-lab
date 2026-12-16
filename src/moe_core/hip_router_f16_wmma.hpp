@@ -61,17 +61,27 @@ __global__ __launch_bounds__(kThreads) void exact_rows_kernel(const float* __res
     });
 }
 
+// Stream-ordered conversion can defer the overflow check until the row fallback.
+template <int = 0>
+__global__ void mark_overflow_rows(unsigned* flags, unsigned rows, const unsigned* overflow) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows && *overflow) flags[r] = 1U;
+}
+
 inline core::f16_dense_tall::MatrixForm form() { return core::f16_dense_tall::MatrixForm::narrow4; }
 
 // y[r][e] (stride experts) of x[r][in] (stride in). w16: convert_weights(w) without overflow; flags: rows uint32 of
 // zeroed device memory (left zero). A shape outside supported() or a launch error throws.
 inline void logits(const float* x, const std::uint16_t* w16, const float* w, float* y, std::uint32_t rows, std::uint32_t in,
-                   std::uint32_t experts, unsigned* flags, hipStream_t s) {
+                   std::uint32_t experts, unsigned* flags, hipStream_t s, const unsigned* overflow = nullptr) {
     namespace tall = core::f16_dense_tall;
     if (!supported(rows, in, experts) || w16 == nullptr || w == nullptr || flags == nullptr)
         throw std::invalid_argument("router f16 wmma: unsupported shape or missing operand");
     const tall::Guarded<tall::RawStore> store{tall::RawStore{}, flags};
     tall::launch_matrix<true>(form(), x, rows, reinterpret_cast<const _Float16*>(w16), in, experts, y, experts, store, s);
+    if (overflow) {
+        STRIX_HIP_LAUNCH(Rdna3Layout, mark_overflow_rows<0><<<(rows + kThreads - 1U) / kThreads, kThreads, 0, s>>>(flags, rows, overflow));
+    }
     STRIX_HIP_LAUNCH(Rdna3Layout, exact_rows_kernel<0><<<(rows + kFallbackSpan - 1U) / kFallbackSpan, kThreads, 0, s>>>(
                                       x, w, y, rows, in, experts, flags));
     const hipError_t e = hipGetLastError();

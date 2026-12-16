@@ -2532,6 +2532,16 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
         hip_check(hipGetLastError(), "F16 rows launch");
         return;
     }
+    if (v.prefill_wmma && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
+        v.width % 128U == 0U && v.count % 16U == 0U && v.x_stride == v.width && v.out_stride == v.count &&
+        std::uint64_t{v.rows} * v.width < (1ULL << 30U) &&
+        ((reinterpret_cast<std::uintptr_t>(v.x) | reinterpret_cast<std::uintptr_t>(v.weight)) & 15U) == 0U) {
+        namespace tall = strix::core::f16_dense_tall;
+        tall::launch_matrix<true>(tall::MatrixForm::narrow4, v.x, v.rows, reinterpret_cast<const _Float16*>(v.weight),
+                                  v.width, v.count, v.out, v.out_stride, tall::RawStore{}, as_stream(stream));
+        hip_check(hipGetLastError(), "F16 prefill projection WMMA");
+        return;
+    }
     // prefill rows: the LDS-tiled kernel, else the many-rows kernel (same lane classes, same bits)
     const bool tiled = v.width % f16t_slab == 0U && v.x_stride % 4U == 0U && (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U &&
                        (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U && v.width % 8U == 0U;

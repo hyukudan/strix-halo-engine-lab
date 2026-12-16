@@ -340,6 +340,8 @@
 {"STRIX_DS41_FAST_I4_SCOPE", "text", "site", "unclassified", "docs/toggles.es.md"},
 {"STRIX_DS41_FAST_MOE_DOWN_ROWS", "text", "site", "unclassified", "docs/models/deepseek-v4.1/README.es.md"},
 {"STRIX_DS41_FAST_MOE_ORDER", "flag", "on", "unclassified", "docs/measured-gains.es.md"},
+{"STRIX_DS41_FAST_PROJECTION_WMMA", "flag", "off", "unclassified", ""},
+{"STRIX_DS41_FAST_ROUTER_WMMA", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_FILE_TIER", "text", "site", "profile", "docs/models/deepseek-v4.1/rtx-standalone.md"},
 {"STRIX_DS41_FP16_CACHE", "text", "site", "unclassified", "docs/amd-approximate-prefill.md"},
 {"STRIX_DS41_FP16_CACHE_READONLY", "flag", "off", "unclassified", "docs/amd-approximate-prefill.md"},
