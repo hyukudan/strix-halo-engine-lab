@@ -1120,6 +1120,23 @@ Every policy response includes `strix.thinking` with `policy`, requested `max_th
 `answer_room_tokens`, `closure` (`natural` or `forced`), committed `reasoning_tokens`, and `forced_ids`.
 `status` and an optional `reason` distinguish incomplete output. Stream terminal metadata includes these fields
 even with `--http-stream-receipts off`. Reasoning and answer split on the committed end-thinking token ID.
+The DeepSeek V4.1 cohort binds this policy for greedy and sampled requests.
+Its closure consists of the end-thinking control alone. Messages budgets are
+enforced on that route. With the named policy and no explicit cap, the effort
+budget reserves answer space. The template and both budget paths use
+`none` (thinking disabled), `minimal` (25), `low` (50), `medium` (62),
+`high` and `xhigh` (75), `max` (100), or integers 1 through 100.
+Nominal limits are 1536 through level 30, 3072 through 55, 8192 through 80
+and 24576 above 80, bounded by the request's remaining room.
+
+The separate `thinking_loop_guard` capability describes the token-changing
+`think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
+thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
+Explicit hard budgets remain independent. Penalties and bias precede the
+guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
+`exact_loop`, `ngram_loop`, or `off` when no closure was observed.
+
 `GET /v1/capabilities` advertises `thinking_budget` and `thinking_budget_policy` only for an executing route.
 
 For `/v1/messages`, `thinking: {"type":"enabled","budget_tokens":2048}` selects the same policy and default

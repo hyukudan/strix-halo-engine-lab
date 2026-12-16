@@ -175,6 +175,7 @@
 #include "strix/serve/final_logit_rows.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/deepseek_chat.hpp"
@@ -2713,13 +2714,15 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
                                              sampling_defaults::top_p, sampling_defaults::min_p);
         config.infer_filter_temperature = true;
         const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
-        config.thinking_loop_guard = !baseline || !*baseline || baseline[0] == '0';
+        config.thinking_loop_guard = serve::thinking_guard_enabled(profile.profile, baseline);
     }
     config.stop_tokens.clear();
     for (const auto stop : sampling_defaults::stop_tokens)
         config.stop_tokens.push_back(static_cast<std::uint32_t>(stop));
     if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(), eos) == config.stop_tokens.end())
         config.stop_tokens.push_back(eos);
+    config.reasoning_closure_suffix.clear();
+    config.numeric_reasoning_effort = true;
     config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
     config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
     config.tool_call_marker = serve::deepseek_v41_tool_marker;
@@ -5244,6 +5247,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     if (replica.handoff) pair.bind_handoff(hooks, queue);
     // P1-7: CohortEngineOps::Checkpoint carries the reusable-D1 bit and hooks.retention.identity hashes
     // the resolved profile (EXACT/FAST/TURBO are already isolated). Do not disable Prefix Cache for
@@ -5293,6 +5297,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     serve::ApiConfig config;
     configure_pair_http(config, a, tokenizer->eos_token(), fwd.expert_tp(), true);
     cohort.configure_api(config);
+    config.enforce_anthropic_thinking_budget = config.engine_thinking_budget;
     // Only the forward owner reads the allocator. A detachable worker supplies
     // its own reservation-aware snapshot, including queued shadow capacity.
     const auto capacity = [&queue, &ops, slots = a.slots, positions = a.pool] {

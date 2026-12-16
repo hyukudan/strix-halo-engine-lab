@@ -1,4 +1,5 @@
 #include <cmath>
+#include "strix/serve/reasoning_effort.hpp"
 #include "strix/serve/ollama.hpp"
 
 #include "strix/env_flags.hpp"
@@ -175,13 +176,12 @@ void format_into(const Json* format, Json& body) {
 void think_into(const Json* think, Json& body) {
     if (!think || think->is_null()) return;
     if (think->is_bool()) body.set("chat_template_kwargs", obj({{"enable_thinking", *think}}));
-    else if ((think->is_string() && (think->as_string() == "low" || think->as_string() == "medium" ||
-              think->as_string() == "high" || think->as_string() == "xhigh" || think->as_string() == "max")) ||
+    else if ((think->is_string() && effort_level(think->as_string())) ||
              (think->is_number() && think->as_double() >= 1 && think->as_double() <= 100 &&
               std::floor(think->as_double()) == think->as_double())) {
         body.set("chat_template_kwargs", obj({{"enable_thinking", Json(true)}}));
         body.set("reasoning_effort", *think);
-    } else bad("invalid_field", "think must be boolean, low, medium, high, xhigh, max or an integer 1..100");
+    } else bad("invalid_field", "think must be boolean, none, minimal, low, medium, high, xhigh, max or an integer 1..100");
 }
 
 Json details() {

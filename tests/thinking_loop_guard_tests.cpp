@@ -10,6 +10,14 @@ static void check(bool ok) {
 
 int main() {
     using namespace strix::serve;
+    using strix::profile::Name;
+    check(!thinking_guard_enabled(Name::standard, nullptr));
+    for (auto tier : {Name::fast, Name::turbo}) {
+        check(thinking_guard_enabled(tier, nullptr));
+        check(!thinking_guard_enabled(tier, "1"));
+    }
+    check(effort_level("minimal") == 25 && effort_level("medium") == 62 && effort_level("none") == 0);
+    check(effort_level("100") == 100 && !effort_level("101") && !effort_level("0"));
     for (double temperature : {0., 0.6}) {
         SamplingParameters params;
         params.temperature = temperature;
@@ -40,6 +48,7 @@ int main() {
         }
         check(guard.patch().force == close);
         guard.commit(close);
+        check(std::string_view(guard.closure_reason()) == "exact_loop");
         for (unsigned j = 0; j < 256; ++j) guard.commit(1);
         check(!guard.patch().size && guard.patch().force == UINT32_MAX);
     }

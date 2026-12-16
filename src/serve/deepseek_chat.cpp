@@ -1,4 +1,5 @@
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 
 #include <algorithm>
 #include <map>
@@ -281,20 +282,10 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
         }
     }
     // ---- mode, effort, dropped reasoning ----
-    const bool thinking = input.enable_thinking.value_or(true);
-    std::string effort = "75";
-    if (input.reasoning_effort) {
-        const auto& e = *input.reasoning_effort;
-        if (e == "low") effort = "50";
-        else if (e == "medium") effort = "62";
-        else if (e == "high") effort = "75";
-        else if (e == "xhigh") effort = "75";
-        else if (e == "max") effort = "100";
-        else if (!e.empty() && e.size() <= 3U && std::all_of(e.begin(), e.end(), [](char ch) { return ch >= '0' && ch <= '9'; }) &&
-                 std::stoi(e) >= 1 && std::stoi(e) <= 100)
-            effort = std::to_string(std::stoi(e));
-        else raise("Invalid reasoning effort " + e + ": low, medium, high, xhigh, max or an integer in [1, 100]");
-    }
+    const auto level = effort_level(input.reasoning_effort.value_or("high"));
+    if (!level) raise("Invalid reasoning effort: expected a supported name or integer 1..100");
+    const bool thinking = input.enable_thinking.value_or(true) && *level != 0;
+    const auto effort = std::to_string(*level);
     bool drop_thinking = !input.preserve_thinking.value_or(false);
     for (const auto& m : ms)
         if (m.tools.is_array()) drop_thinking = false;

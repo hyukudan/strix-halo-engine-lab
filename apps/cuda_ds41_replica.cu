@@ -3504,6 +3504,11 @@ int main(int argc, char** argv) {
                         if (sampler && i + 1U < chat_steps) prefetch_row0(next);
                         outv.push_back(next);
                     }
+                    if (guard_requested) {
+                        const auto* guard = static_cast<const strix::serve::ThinkingLoopGuard*>(sampler->history.get());
+                        emit("{\"event\":\"thinking\",\"closure_reason\":" +
+                             rs::json_str(guard ? guard->closure_reason() : "off") + "}");
+                    }
                     io.transform_last_row = {};
                     if (wb_alt) {
                         spare_now = spares;
@@ -4193,7 +4198,7 @@ int main(int argc, char** argv) {
                         // Spool chats carry token IDs. Only an actual open marker admits the guard.
                         const auto* guard_baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
                         if (any_chats && !qual && qual_dump.empty() && !baseline_arena &&
-                            prof.name == rprof::Name::fast && (!guard_baseline || !*guard_baseline || *guard_baseline == '0')) {
+                            strix::serve::thinking_guard_enabled(prof.name, guard_baseline)) {
                             if (!guard_tokenizer) guard_tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
                             if (strix::serve::thinking_closure_usable(*guard_tokenizer, {})) {
                                 for (const auto& c : split(chats_arg, ','))

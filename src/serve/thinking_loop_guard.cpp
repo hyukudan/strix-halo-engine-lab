@@ -1,10 +1,9 @@
 #include "thinking_loop_guard.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 
 namespace strix::serve {
 unsigned ThinkingLoopGuard::budget(unsigned limit, unsigned effort, unsigned requested) noexcept {
-    const auto reserve = std::min(limit / 2, std::clamp(limit / 4, 256U, 2048U));
-    const auto nominal = effort <= 30 ? 1536U : effort <= 55 ? 3072U : effort <= 80 ? 8192U : 24576U;
-    return std::min(requested ? requested : nominal, limit - reserve);
+    return effort_budget(limit, effort, requested);
 }
 
 std::unique_ptr<SamplingHistory> ThinkingLoopGuard::preview() const {
@@ -25,7 +24,12 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
         return;
     }
     if (metrics_ && (cycle_ || (limit_ && count_ > limit_ * 0.75))) ++metrics_->interventions;
-    if (token == close_) { closed_ = true; return; }
+    if (token == close_) {
+        reason_ = force_reason();
+        if (!reason_) reason_ = "natural";
+        closed_ = true;
+        return;
+    }
     boundary_ = std::find(boundaries_.begin(), boundaries_.end(), token) != boundaries_.end();
     dry_.push(token, std::find(breakers_.begin(), breakers_.end(), token) != breakers_.end());
     bool repeating = false;
@@ -52,6 +56,7 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
         grams_[slot] = next;
     }
     collapsed_ = count_ >= 128 && uniq4() < 0.42F ? collapsed_ + 1 : 0;
+    repeating_ = repeating;
     cycle_ = repeating || collapsed_ >= 96 ? cycle_ + 1 : 0;
     if (metrics_) {
         ++metrics_->thinking;
@@ -59,10 +64,16 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
     }
 }
 
+const char* ThinkingLoopGuard::force_reason() const noexcept {
+    if (limit_ && count_ >= limit_) return "budget";
+    if (cycle_ > 16) return repeating_ ? "exact_loop" : "ngram_loop";
+    return nullptr;
+}
+
 LogitPatch ThinkingLoopGuard::patch() const noexcept {
     LogitPatch out;
     if (closed_) return out;
-    if ((limit_ && count_ >= limit_) || cycle_ > 16) {
+    if (force_reason()) {
         out.force = close_;
         return out;
     }

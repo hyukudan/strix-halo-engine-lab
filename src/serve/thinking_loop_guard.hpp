@@ -25,7 +25,11 @@ public:
     LogitPatch patch() const noexcept override;
     std::unique_ptr<SamplingHistory> preview() const override;
     float uniq4() const noexcept;
+    const char* closure_reason() const noexcept { return reason_ ? reason_ : "off"; }
 private:
+    const char* force_reason() const noexcept;
+    const char* reason_ = nullptr;
+    bool repeating_ = false;
     using Gram = std::array<unsigned, 4>;
     unsigned close_, limit_, count_ = 0, distinct_ = 0, collapsed_ = 0, cycle_ = 0;
     bool closed_ = false, boundary_ = false;
