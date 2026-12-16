@@ -61,10 +61,9 @@ void check_rows(std::size_t rows) {
 }  // namespace
 
 RopeRow rope_row(RopeKind kind, std::uint64_t position) {
-    constexpr strix::attn::HybridYarn yarn{65536.0, 16.0, 32.0, 1.0};
     RopeRow r{};
-    strix::attn::hybrid_rope_row(position, kind == RopeKind::window ? 10000.0 : 160000.0,
-        kind == RopeKind::compressed ? &yarn : nullptr, r.c, r.s);
+    strix::attn::hybrid_rope_row(position, kind == RopeKind::window ? kWindowTheta : kCompressedTheta,
+        kind == RopeKind::compressed ? &kCompressedYarn : nullptr, r.c, r.s);
     return r;
 }
 

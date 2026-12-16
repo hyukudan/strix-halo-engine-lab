@@ -802,11 +802,13 @@ void decode_handoff(const Args& a, const std::vector<std::uint32_t>& prompt,
                     strix::deepseek41::PrefillOptions o, bool print) {
     namespace ds = strix::deepseek41;
     ds::AttentionState state;
-    std::array<char, 256> request{}, peer{};
+    std::array<char, 512> request{}, peer{};
     std::exception_ptr failure;
     try {
-        state = ds::handoff::load(a.import_state, prompt, a.suffix_replay, a.asset_id);
-        const auto key = ds::handoff::metadata(state, prompt, a.suffix_replay, a.asset_id) + " " + std::to_string(a.ttft_decode);
+        (void)ds::handoff::cut(prompt, a.suffix_replay, o.window_rows);
+        const auto identity = ds::handoff::identify(a.asset_id, a.model, "file");
+        state = ds::handoff::load(a.import_state, prompt, a.suffix_replay, identity);
+        const auto key = ds::handoff::metadata(state, prompt, a.suffix_replay, identity) + " " + std::to_string(a.ttft_decode);
         if (key.size() >= request.size()) throw std::invalid_argument("oversized handoff identity");
         std::copy(key.begin(), key.end(), request.begin());
     } catch (...) { failure = std::current_exception(); }

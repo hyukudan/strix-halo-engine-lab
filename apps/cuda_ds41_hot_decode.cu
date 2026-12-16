@@ -133,7 +133,9 @@ int export_prompt(int argc, char** argv) {
         prompt.push_back(ho::number(token.substr(start, token.find_last_not_of(" \t\r\n") - start + 1U)));
     }
     if (!in.eof()) usage("cannot read prompt");
-    o.max_positions = static_cast<std::uint32_t>(ho::cut(prompt, replay));
+    o.max_positions = static_cast<std::uint32_t>(ho::cut(prompt, replay, o.window_rows));
+    const auto identity = ho::identify(asset, argv[1], o.engram);
+    (void)ho::header(identity);
     o.moe_chunk_rows = std::min(o.moe_chunk_rows, o.pass_rows);
     ko.pack = k2_pack_from(pack);
     K2Experts bank;
@@ -158,7 +160,7 @@ int export_prompt(int argc, char** argv) {
     const auto result = pre.run(std::span<const std::uint32_t>(prompt).first(o.max_positions));
     const auto state = pre.export_state();
     if (state.next_token != result.next_token) throw std::runtime_error("export prediction mismatch");
-    ho::save(file, state, prompt, replay, asset);
+    ho::save(file, state, prompt, replay, identity);
     std::printf("export position %u last %u next %u replay %u digest %016llx\n", state.position,
                 state.tokens.back(), state.next_token, replay, static_cast<unsigned long long>(state.digest()));
     return 0;
