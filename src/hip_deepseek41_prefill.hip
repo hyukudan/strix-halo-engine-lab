@@ -253,11 +253,13 @@ struct LayerTemps {
     Dev<std::int8_t> sh_codes;
     Dev<float> sh_deltas;
     Dev<std::int32_t> sh_sums;
-    Dev<float> scores, shared, half_own, half_other, half_recv;
+    Dev<float> scores, shared, half_own, half_other, half_recv, external_raw;
+    std::uint64_t raw_growth = 0;
 
     ::strix::exec::ArenaPlan allocate_layer_temps(const ::strix::deepseek41::TargetModel& target,
                                                  const ::strix::deepseek41::PrefillOptions& opts,
-                                                 ds41::w4a4_cache::RowStorage storage, unsigned banks, bool compact) {
+                                                 ds41::w4a4_cache::RowStorage storage, unsigned banks, bool compact, std::size_t raw_elements = 0,
+                                                 bool plan_only = false) {
         namespace attn = ds41::attn;
         const auto& c = target.config;
         const std::size_t R = storage.exchange, C = opts.chunk_rows, H = c.hidden_size, I = c.moe_intermediate_size;
@@ -330,6 +332,15 @@ struct LayerTemps {
         }
         if (!compact) return {};
         auto plan = ::strix::exec::Arena::plan(views);
+        if (raw_elements) {
+            // The input unpack joins before the first half pass. Slots live through
+            // the combine alongside shared and all three half outputs.
+            temp(external_raw, raw_elements, sum, sum);
+            auto wide = ::strix::exec::Arena::plan(views);
+            raw_growth = wide.total_bytes > plan.total_bytes ? wide.total_bytes - plan.total_bytes : 0U;
+            plan = std::move(wide);
+        }
+        if (plan_only) return plan;
         arena = Dev<std::uint8_t>(plan.total_bytes);
         for (const auto& a : plan.allocations) bind[a.lifetime.id](arena.p + a.offset);
         return plan;
@@ -821,7 +832,7 @@ struct DevicePrefill::Impl : LayerTemps {
 
     // row_split MoE: PrefillMoe::enqueue_half_joint (one route build and expert pass over the peer's and this rank's
     // rows; opt-in, STRIX_DS41_PREFILL_JOINT=1. Default: two passes, peer rows first; P11: joint -4 % at 2K, 0 at 16K)
-    bool moe_joint = false;
+    bool moe_joint = false, wide_joint = false;
     // stream_experts: the rank's slice (offset, bytes) of every layer's routed-expert tensors, two layer slots and the
     // thread filling the next one
     std::filesystem::path gguf;
@@ -909,9 +920,8 @@ struct DevicePrefill::Impl : LayerTemps {
         for (const auto& role : roles) if (role.ratio != 0U && (ratio == 0U || role.ratio < ratio)) ratio = role.ratio;
         return ratio;
     }
-    // the mirrors of the solo sequence and of every group member (a member's: its prefill_capacity ring slots, its
-    // group_rows / ratio + 1 compressed entries; one pair per member, reused by every layer as the solo pair is)
-    void prepare_flash_mirrors() {
+    // Only run_group requests member mirrors. Keep them for later passes.
+    void prepare_flash_mirrors(unsigned members = 0) {
         const std::uint32_t ratio = min_ratio();
         const auto make = [&](std::uint32_t capacity, std::size_t compressed_rows, Dev<std::uint16_t>& ring16_out,
                               Dev<std::uint16_t>& kv16_out) {
@@ -924,7 +934,10 @@ struct DevicePrefill::Impl : LayerTemps {
             kv16_out = std::move(compressed_mirror);
         };
         make(prefill_capacity, options.max_positions, ring16, kv16);
-        for (auto& sq : group) make(sq.prefill_capacity, 0U, sq.ring16, sq.kv16);
+        for (unsigned i = 0; i < members; ++i) {
+            auto& sq = group[i];
+            make(sq.prefill_capacity, 0U, sq.ring16, sq.kv16);
+        }
         // The flash runs join on the main stream before attention hc_post.
         // On the external route the inactive residual is free for this entire phase.
         const auto flash_partial_elems = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
@@ -1073,6 +1086,11 @@ struct DevicePrefill::Impl : LayerTemps {
         overlap = !(v != nullptr && v[0] == '0');
         split_min_rows = split_threshold(req);
         joint_max_rows = req.joint_max_rows;
+        // A wide external bank can take a whole split piece without
+        // overriding the D1 admission contract for ordinary MoE windows.
+        wide_joint = req.hybrid_banks && req.joint_max_rows == PrefillOptions{}.joint_max_rows &&
+                     !::strix::levers::raw("STRIX_DS41_PREFILL_JOINT") &&
+                     !::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS");
         if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
             joint_max_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         dense_q_a = true, dense_kv = true, dense_q_b = false, dense_o_a = false;  // the member defaults
@@ -1527,11 +1545,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                                         "partition without stream_experts, rot-lut banks or W4A4");
         if (!options.k2_experts->covers_layers(options.first_layer, options.layers))
             throw std::invalid_argument("ds41 prefill: the trellis routed bank does not cover the prefill's layers");
-        // Its own routed workspace: kRoutedPassRows rows per pass (a pass streams each routed expert once per
-        // kRowChunk of its rows; about 381 KB of split partials per (row, slot): 64 rows = 147 MiB at DS41); the MoE
-        // scratch keeps the configured window.
-        constexpr std::uint32_t kRoutedPassRows = 64U;
-        m.k2 = options.k2_experts->share(kRoutedPassRows);
+        // All layers use external slots. Allocate the routed workspace after
+        // the fixed buffers so the admission snapshot includes their cost.
+        m.external_moe_only = true;
     }
     for (unsigned l = 0; l < options.layers; ++l)
         if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))
@@ -1541,7 +1557,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             const auto l = static_cast<unsigned>(step.layer);
             if (m.routed_rot_lut.replaces(l))
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
-            else if (m.k2.replaces(l)) step.identity = m.k2.identity();
+            else if (options.k2_experts && options.k2_experts->replaces(l)) step.identity = options.k2_experts->identity();
         }
     }
     m.file = std::make_unique<Mapped>(gguf);
@@ -1783,15 +1799,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto split_stream_rows = storage.split, stream_rows = storage.local;
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
-    if (m.routed_rot_lut.active()) {
-        const auto rows = m.routed_rot_lut.capacity();
-        if (m.external_moe_only)
-            m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, rows, c.num_experts_per_tok, c.hidden_size);
-        std::fprintf(stderr, "ds41 rot-lut prefill: workspace rows=%u bytes=%llu moe chunk=%u auto=%u raw=%s\n",
-                     rows, static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()),
-                     m.external_moe_only ? rows : options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U,
-                     m.slot_offset ? "residual" : "allocated");
-    }
     if (options.draft_rows != 0U) {
         if (options.layers < 4U) throw std::invalid_argument("deepseek41 prefill: draft_rows needs at least 4 layers");
         for (int j = 0; j < 3; ++j) {
@@ -1822,7 +1829,22 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         std::fprintf(stderr, "deepseek41 prefill q_b requested=%u banks=%u extra_bytes=%zu\n",
             m.early_q_b_chunks, m.q_banks, std::size_t{m.q_banks - 1U} * C * QH * sizeof(float));
     }
-    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T);
+    const auto bank_rows = m.routed_rot_lut.capacity();
+    if (m.external_moe_only && bank_rows)
+        m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, bank_rows, c.num_experts_per_tok, c.hidden_size);
+    const auto raw_elements = m.external_moe_only && !m.slot_offset ? bank_rows * K * H : 0U;
+    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T, raw_elements);
+    if (bank_rows) {
+        const auto raw_bytes = bank_rows * K * H * sizeof(float);
+        const auto saved = (m.slot_offset || m.external_raw.p) && raw_bytes > m.raw_growth ? raw_bytes - m.raw_growth : 0U;
+        std::fprintf(stderr, "ds41 rot-lut prefill: workspace rows=%u bytes=%llu moe chunk=%u auto=%u raw=%s "
+                     "raw_saved_bytes=%llu arena_growth_bytes=%llu wide_joint=%u\n",
+                     bank_rows, static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()),
+                     m.external_moe_only ? bank_rows : options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U,
+                     m.slot_offset ? "residual" : m.external_raw.p ? "arena" : "allocated",
+                     static_cast<unsigned long long>(saved), static_cast<unsigned long long>(m.raw_growth),
+                     m.wide_joint && m.external_moe_only && bank_rows >= 2048U ? 1U : 0U);
+    }
     if (m.distributed()) {
         const auto split_rows = storage.split;
         if (options.row_split) {
@@ -1923,10 +1945,33 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                 m.gseed_local[j] = Dev<float>(N * options.draft_rows * hc * H);
                 m.gseed_peer[j] = Dev<float>(N * options.draft_rows * hc * H);
             }
-        if (m.options.fast_attention && m.options.fast_attention_flash) m.prepare_flash_mirrors();  // the members' BF16 mirrors
+        if (m.options.fast_attention && m.options.fast_attention_flash) {
+            const auto ratio = m.min_ratio();
+            std::size_t deferred = 0;
+            for (const auto& sq : m.group) {
+                const auto rows = sq.prefill_capacity - options.window_rows - attn::kWindow;
+                deferred += (std::size_t{sq.prefill_capacity} + (ratio ? rows / ratio + 1U : 0U)) *
+                            attn::kHeadDim * sizeof(std::uint16_t) + 512U;
+            }
+            std::fprintf(stderr, "ds41 flash: group_members=%zu deferred_bytes=%zu\n", m.group.size(), deferred);
+        }
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
+    if (options.k2_experts) {
+        const auto wanted = envcfg::number<std::uint32_t>("STRIX_DS41_K2_PREFILL_ROWS", 512U, 64U, 1024U);
+        const auto rows = std::min({wanted, options.moe_chunk_rows, options.max_rows ? options.max_rows : options.max_positions});
+        const auto mem = m.w4a4_memory();
+        const auto pending = m.pending_shared_bytes();
+        const auto room = mem ? mem->available() : 0U;
+        const auto budget = room > pending ? room - pending : 0U;
+        const auto slot_bytes = ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes;
+        m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes);
+        m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
+        std::fprintf(stderr, "ds41 k2 prefill: requested=%u rows=%u bytes=%llu budget=%llu raw=%s\n",
+                     wanted, m.k2.max_rows(), static_cast<unsigned long long>(m.k2.workspace_bytes()),
+                     static_cast<unsigned long long>(budget), m.slot_offset ? "residual" : "allocated");
+    }
     if (!m.routed_rot_lut.active() && !m.k2.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
         const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
             return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
@@ -2016,6 +2061,13 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
             const bool borrowed = external && ds41::prefill_slot_offset(storage.local * c.hc_mult * c.hidden_size,
                 storage.exchange, rows, c.num_experts_per_tok, c.hidden_size);
             *hybrid_scratch = banks->prompt_workspace_bytes(rows) + (borrowed ? slots.o_raw : slots.bytes);
+            if (external && !borrowed && storage.exchange < total) {
+                // One q bank is the minimum attention storage available for reuse.
+                LayerTemps temps;
+                temps.allocate_layer_temps(model, o, storage, 1U, true,
+                    std::size_t{rows} * c.num_experts_per_tok * c.hidden_size, true);
+                *hybrid_scratch = banks->prompt_workspace_bytes(rows) + slots.o_raw + temps.raw_growth;
+            }
             if (o.world == 2U && o.row_split && external)
                 *hybrid_scratch += ds41::prefill_joint_layout(rows, c.num_experts_per_tok, c.hidden_size).bytes;
         }
@@ -4825,7 +4877,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 auto w = m.moe_weights(layer);
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
-                if (m.slot_offset) w.borrowed_raw = m.streams[1 - m.cur].p + m.slot_offset;
+                if (m.external_raw.p) w.borrowed_raw = m.external_raw.p;
+                else if (m.slot_offset) w.borrowed_raw = m.streams[1 - m.cur].p + m.slot_offset;
                 // Window size is arithmetic-independent (S4 on/off hashes equal). A rank-local
                 // allocation fallback changes timing only; no cross-rank exchange is needed.
                 const std::uint32_t pass_rows = std::max(no, split ? Tp - local_of(peer, R0.o0) : 0U);
@@ -4844,7 +4897,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // establish the base window before attempting optional growth.
                 // Only a fully external partition can keep a compact arena across layers.
                 // Consume each window before reusing its slots on the same stream.
-                if (!scratch) scratch = make_moe(m.external_moe_only ? m.routed_rot_lut.capacity() :
+                if (!scratch) scratch = make_moe(m.k2.active() ? m.k2.max_rows() : m.external_moe_only ? m.routed_rot_lut.capacity() :
                                                  (admitted_w4a4 ? desired_rows : base_rows));
                 if (!m.external_moe_only && !moe_growth_failed && scratch->chunk_rows() < desired_rows) {
                     check(hipStreamSynchronize(st), "moe window grow");
@@ -5017,6 +5070,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // joint expert pass: the run rule (joint_sel: T <= joint_max_rows, or the group pass) or, with the joint-layer lever, the LAYER's rows
                     // (np + no, the same on both ranks): the cone layers' second pass reads every expert again for few rows
                     const bool want_joint = m.moe_joint || joint_sel ||
+                        (m.wide_joint && m.external_moe_only && m.routed_rot_lut.capacity() >= 2048U) ||
                         (prefill_joint_layer() && ds41::moe_joint_layer(np, no, prefill_joint_layer_rows()));
                     const bool joint = want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
@@ -5678,9 +5732,6 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
     const auto& o = m.options;
     if (!group_options_supported(o))
         throw std::logic_error(std::string("deepseek41 prefill: run_group declined: ") + group_decline_reason(o));
-    if (m.options.fast_attention && m.options.fast_attention_flash)
-        for (std::uint32_t i = 0; i < n; ++i)
-            if (m.group[i].ring16.p == nullptr) throw std::logic_error("deepseek41 prefill: run_group: flash-member-mirror-missing");
     if (!m.embed_next.empty()) throw std::invalid_argument("deepseek41 prefill: run_group refuses an embedding splice");
     if (!m.snap_next.empty()) throw std::invalid_argument("deepseek41 prefill: run_group refuses snapshot points");
     const std::uint32_t max_rows = o.max_rows != 0U ? o.max_rows : o.max_positions;
@@ -5727,11 +5778,21 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
                 plan.dense[std::size_t{l} * ds41::kDenseSites + site] = prefill_plan::common_route(ptr, o.rank, l, site, mismatch);
         if (mismatch) throw std::logic_error("deepseek41 prefill: run_group: member-dense-dispatch-mismatch (equal classes, different routes)");
     }
+    // Vote a failed allocation in the existing contract exchange so the peer
+    // cannot enter a layer collective alone. Zero is never a valid version.
+    std::exception_ptr mirror_failure;
+    if (o.fast_attention && o.fast_attention_flash) {
+        try {
+            m.prepare_flash_mirrors(n);
+        } catch (...) {
+            mirror_failure = std::current_exception();
+        }
+    }
     if (m.distributed()) {  // both ranks: the same contract, members and canonical plans before the first layer collective
         std::uint32_t rows_fnv = 2166136261U;
         for (const auto r : plan.seg_rows) rows_fnv = (rows_fnv ^ r) * 16777619U;
         const auto dense_fingerprint = prefill_plan::fingerprint(member_plans);
-        const std::array<std::uint32_t, 10> mine{ds41::kGroupContractVersion, n, cls & 0xFFU, rows_fnv, m.options.fast_dense ? 1U : 0U,
+        const std::array<std::uint32_t, 10> mine{mirror_failure ? 0U : ds41::kGroupContractVersion, n, cls & 0xFFU, rows_fnv, m.options.fast_dense ? 1U : 0U,
                                                 m.options.fast_moe ? 1U : 0U,
                                                 m.options.fast_attention ? (m.options.fast_attention_flash ? 2U : 1U) : 0U,
                                                 m.options.bf16_attention ? 1U : 0U,
@@ -5740,8 +5801,9 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
         std::array<std::uint32_t, 10> other{};
         m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
                                               dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x67727031U, n});
-        if (other != mine) throw std::runtime_error("deepseek41 prefill: run_group: the ranks disagree on the group contract / members / dense plans");
+        if (!mirror_failure && other != mine) throw std::runtime_error("deepseek41 prefill: run_group: the ranks disagree on the group contract / members / dense plans");
     }
+    if (mirror_failure) std::rethrow_exception(mirror_failure);
     m.defer_next = 0;  // exact levers off in a group pass: decoder deferral, Engram lookahead (snapshot points refused above)
     m.engram_next.clear();
     m.group_results.clear();

@@ -212,6 +212,41 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         HIP_OK(hipFree(dws));
         k2::free_layer(L);
     }
+    // Mixed bank, uneven expert groups and a tail on every pass width.
+    // Compare every unweighted slot before any cancellation in the combine.
+    if (cs.uniform == 0U) {
+        constexpr unsigned rows = 1031U;
+        k2::Experts bank;
+        bank.load({dir, 0U, 1U, g, kTopK, 64U, false});
+        std::vector<float> input(std::size_t{rows} * g.hidden);
+        for (auto& value : input) value = dist(rng);
+        std::vector<std::uint32_t> routes(rows * kTopK);
+        for (unsigned r = 0; r < rows; ++r) {
+            routes[r * kTopK] = r % kExperts;
+            routes[r * kTopK + 1U] = (r + 1U + r % 2U) % kExperts;
+        }
+        float *source, *slots;
+        std::uint32_t* route;
+        const auto count = input.size() * kTopK;
+        HIP_OK(hipMalloc(&source, input.size() * sizeof(float)));
+        HIP_OK(hipMalloc(&route, routes.size() * sizeof(*route)));
+        HIP_OK(hipMalloc(&slots, count * sizeof(float)));
+        HIP_OK(hipMemcpy(source, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(route, routes.data(), routes.size() * sizeof(*route), hipMemcpyHostToDevice));
+        bank.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
+        const auto reference = download(slots, count);
+        for (unsigned width : {64U, 512U, 1024U}) {
+            auto wide = bank.share_prefill(width == 64U ? 1024U : width, width == 64U ? 0U : UINT64_MAX, 0U);
+            HIP_OK(hipMemset(slots, 0xff, count * sizeof(float)));
+            wide.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
+            const auto actual = download(slots, count);
+            if (wide.max_rows() != width || std::memcmp(reference.data(), actual.data(), count * sizeof(float))) {
+                std::fprintf(stderr, "K2GPU prefill mismatch requested=%u admitted=%u\n", width, wide.max_rows());
+                same_routed = false;
+            }
+        }
+        HIP_OK(hipFree(source)); HIP_OK(hipFree(route)); HIP_OK(hipFree(slots));
+    }
     std::vector<double> ref(ny, 0.0);
     for (unsigned r = 0; r < kRows; ++r) {
         const std::vector<double> xd(x.begin() + static_cast<std::ptrdiff_t>(r * g.hidden), x.begin() + static_cast<std::ptrdiff_t>((r + 1) * g.hidden));

@@ -36,6 +36,12 @@ class TrellisPack;
 
 namespace strix::ds41::k2 {
 
+// Preserve the reference pass as the last allocation attempt. The caller
+// bounds the request by both prompt capacity and the MoE window.
+constexpr std::uint32_t smaller_pass(std::uint32_t rows) noexcept {
+    return rows > 512U ? 512U : rows > 256U ? 256U : rows > 128U ? 128U : rows > 64U ? 64U : 0U;
+}
+
 inline constexpr const char* identity = "ds41-expert-k2-v1";
 inline constexpr const char* identity_k1 = "ds41-expert-k1-v1";
 inline constexpr const char* identity_mixed = "ds41-expert-k21-v1";

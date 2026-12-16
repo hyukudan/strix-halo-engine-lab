@@ -49,6 +49,20 @@ require a restart. Native bitwise identity and timing are pending.
   `moe-window` check even though automatic mode also resolves to 4096.
   Check the request route after both ranks vote.
 
+With full external coverage, a 2048- or 4096-row bank requests a joint
+pass for pieces that fit. Set `STRIX_DS41_PREFILL_JOINT=0` to restore the
+ordinary threshold policy. Raw slots use the inactive residual when possible,
+then the compact layer arena. Startup reports net slot bytes saved against a
+separate allocation and the bytes deferred until group flash attention runs.
+The group admission estimate still reserves all members.
+
+Single-node HIP trellis prefill requests 512 rows by default.
+`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 1024.
+Restart to change it. Prompt capacity, the MoE window and available memory
+can reduce it. The startup line reports the admitted width. Use 64 for the
+reference comparison. Wider passes retain eight-row expert tiles and are
+pending device parity and throughput checks.
+
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.
 When all layers use external banks, a requested joint pass must fit the

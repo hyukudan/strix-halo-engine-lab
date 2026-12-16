@@ -335,6 +335,9 @@ void test_lever() {
 }  // namespace
 
 int main() {
+    using strix::ds41::k2::smaller_pass;
+    static_assert(smaller_pass(1024) == 512 && smaller_pass(512) == 256 && smaller_pass(256) == 128);
+    static_assert(smaller_pass(129) == 128 && smaller_pass(128) == 64 && smaller_pass(64) == 0 && smaller_pass(7) == 0);
     test_lane_window();
     test_split_plan();
     test_pack();
