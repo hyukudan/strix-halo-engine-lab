@@ -1533,7 +1533,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // An explicit WINDOW takes precedence. Selection happens before any scratch allocation
     // or row-owner map is built, and stays fixed for this DevicePrefill's lifetime.
     const bool large_slabs = ds41::prefill_tuning::enabled("STRIX_DS41_PREFILL_SLABS");
-    if (large_slabs && options.window_rows == PrefillOptions{}.window_rows &&
+    if (large_slabs && options.world == 2U && pair_defaults::whole_prompt_band(pair_defaults::profile_resolution()).max != 0U) {
+        std::fprintf(stderr, "deepseek41 prefill: ignoring STRIX_DS41_PREFILL_SLABS because the D1 band requires window_rows=8\n");
+    } else if (large_slabs && options.window_rows == PrefillOptions{}.window_rows &&
         (::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW") == nullptr || !*::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"))) {
         const auto rows = options.max_rows != 0U ? options.max_rows : options.max_positions;
         options.window_rows = ds41::prefill_tuning::attention_rows(rows, options.chunk_rows, ds41::attn::kHeads,

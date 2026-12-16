@@ -522,10 +522,8 @@ __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3
     if ((part & 1U) == 0U) out.qs[h][part / 2] = s;
     if (tid < kIdxHeads) out.w[tid] = v.w[r * kIdxHeads + tid] * kIdxWeightScale;
 }
-// Scores: thread = position; its key decoded once, then every row in turn (each row's arithmetic unchanged). The
-// rows' quantised queries are wave-uniform and no global store precedes their reads, so they come in with scalar
-// loads (the dot products take them as scalar operands); scores wait in LDS and are stored after every kMaxRows rows
-// (calls of up to kMaxCallRows rows: the key is still decoded once).
+// Each thread decodes one position for its block's group of up to kMaxRows queries.
+// Queries are wave-uniform. Buffer scores in LDS until all scalar query loads finish.
 // With IndexView::candidates (a candidate user) position t is scored for row r only if its block is one of the row's
 // candidates, and its key is read only if some row scores it; every other score stays unwritten (select never reads it).
 __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint3 bid) {
@@ -541,9 +539,11 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
         return t < (v.pos[r] + 1U) / v.ratio &&
                (cand == nullptr || bits::test(cand + r * cand_stride, static_cast<std::uint32_t>(t / v.block_size)));
     };
+    const unsigned r0 = bid.y * kMaxRows;
+    const unsigned nr = v.rows - r0 < kMaxRows ? v.rows - r0 : kMaxRows;
     if (cand != nullptr) {
         bool any = false;
-        for (unsigned r = 0; r < v.rows && !any; ++r) any = wanted(r);
+        for (unsigned r = r0; r < r0 + nr && !any; ++r) any = wanted(r);
         if (!any) return;
     }
     const QPrep* prep = static_cast<const QPrep*>(v.qprep);
@@ -560,32 +560,28 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
 #pragma unroll
     for (unsigned b = 0; b < 4; ++b) ks[b] = e8m0_value(static_cast<std::uint8_t>(sc >> (8U * b)));
 #pragma unroll 1
-    for (unsigned r0 = 0; r0 < v.rows; r0 += kMaxRows) {
-        const unsigned nr = v.rows - r0 < kMaxRows ? v.rows - r0 : kMaxRows;
-#pragma unroll 1
-        for (unsigned rr = 0; rr < nr; ++rr) {
-            if (cand != nullptr && !wanted(r0 + rr)) continue;
-            const QPrep& q = prep[r0 + rr];
-            float score = 0.0F;
+    for (unsigned rr = 0; rr < nr; ++rr) {
+        if (cand != nullptr && !wanted(r0 + rr)) continue;
+        const QPrep& q = prep[r0 + rr];
+        float score = 0.0F;
 #pragma unroll 2
-            for (unsigned h = 0; h < kIdxHeads; ++h) {
-                float term[4];
+        for (unsigned h = 0; h < kIdxHeads; ++h) {
+            float term[4];
 #pragma unroll
-                for (unsigned b = 0; b < 4; ++b) {
-                    int dot = 0;
+            for (unsigned b = 0; b < 4; ++b) {
+                int dot = 0;
 #pragma unroll
-                    for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
-                    term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * ks[b]) * 0.25F;
-                }
-                const float d = ((term[0] + term[1]) + term[2]) + term[3];
-                score = fmaf(fmaxf(d, 0.0F), q.w[h], score);
+                for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
+                term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * ks[b]) * 0.25F;
             }
-            out_s[rr][tid] = score;
+            const float d = ((term[0] + term[1]) + term[2]) + term[3];
+            score = fmaf(fmaxf(d, 0.0F), q.w[h], score);
         }
-        for (unsigned rr = 0; rr < nr; ++rr) {
-            const unsigned r = r0 + rr;
-            if (cand != nullptr ? wanted(r) : t < (v.pos[r] + 1U) / v.ratio) v.scores[r * v.max_count + t] = out_s[rr][tid];
-        }
+        out_s[rr][tid] = score;
+    }
+    for (unsigned rr = 0; rr < nr; ++rr) {
+        const unsigned r = r0 + rr;
+        if (cand != nullptr ? wanted(r) : t < (v.pos[r] + 1U) / v.ratio) v.scores[r * v.max_count + t] = out_s[rr][tid];
     }
 }
 
@@ -1614,7 +1610,7 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
         const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
         idx::launch<Bf16Index, true>(v, split, groups, stream);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows), dim3(256), 0, stream, v);
     }
     hip_check(hipGetLastError(), "ds41 index scores");
 }
@@ -1928,7 +1924,7 @@ void enqueue_index_scores_segments(std::span<const IndexView> views, hipStream_t
     }, [](const IndexView& v) { return v.max_count == 0U ? dim3(0) : dim3(v.rows); });
     for_segments(views, [&](const SegmentBatch<IndexView>& b) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
-    }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U); });
+    }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows); });
     hip_check(hipGetLastError(), "ds41 index scores (segments)");
 }
 void enqueue_select_direct_segments(std::span<const SelectView> views, hipStream_t stream) {

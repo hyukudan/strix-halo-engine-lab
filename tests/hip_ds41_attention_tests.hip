@@ -250,6 +250,15 @@ void index_and_select(std::uint64_t last, unsigned rows, unsigned ratio, unsigne
     bool ok = true;
     for (unsigned r = 0; r < rows; ++r) ok = ok && std::memcmp(&ds[std::size_t{r} * max_count], scores[r].data(), scores[r].size() * 4) == 0;
     expect(ok, "index scores rows " + std::to_string(rows) + " count " + std::to_string(max_count));
+    if (!bench && rows > a::kMaxRows) {
+        check(hipMemset(dscores.p, 0xff, dscores.n * sizeof(float)));
+        g::enqueue_index_scores_segments(std::span<const g::IndexView>(&iv, 1), nullptr);
+        check(hipDeviceSynchronize());
+        const auto segmented = dscores.get();
+        for (unsigned r = 0; r < rows; ++r)
+            expect(std::memcmp(&segmented[std::size_t{r} * max_count], scores[r].data(), scores[r].size() * sizeof(float)) == 0,
+                   "segmented index scores row " + std::to_string(r));
+    }
     const std::uint32_t nb = (max_count + bs - 1) / bs;
     const std::size_t nw = g::candidate_words(max_count, bs);  // the pool: one bit per block, rows of nw words
     Dev<std::uint32_t> dcand(std::size_t{rows} * nw);
@@ -1287,7 +1296,8 @@ int main() {
                 for (unsigned heads : {32U, 64U})
                     for (bool fused : {false, true}) slab_attention(rows,heads,fused);
             for (unsigned rows : {65U, 128U, 256U}) { caches(1,519,0,rows); caches(2,519,0,rows); }
-            index_and_select(90,65,1,64,8,8,false);
+            for (unsigned rows : {1U, 8U, 9U, 64U, 65U, 128U, 256U})
+                index_and_select(518, rows, 1, 64, 8, 8, false);
             std::puts(failures==0?"large attention slab checks PASS":"FAILED");
             return failures?1:0;
         }

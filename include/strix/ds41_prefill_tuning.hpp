@@ -28,11 +28,10 @@ constexpr WindowOwners window_owners(unsigned rows, unsigned width, bool full) {
     return {full && width >= 64U && rows >= 256U && rows % (2U * width) == 0U ? rows / (2U * width) : 0U};
 }
 
-// Resource-based candidates, not a measured performance table. Not wired into dispatch:
-// the split-K prefill kernels stay the policy until a workload campaign selects one.
+// Opt-in slab ceilings, further limited by chunk divisibility and lane scratch.
 constexpr unsigned attention_rows(unsigned positions, unsigned chunk_rows, unsigned heads,
                                   unsigned context_positions = 0U, unsigned lanes = 4U) {
-    unsigned rows = positions >= 8192U && heads >= 32U ? 256U : positions >= 1024U ? 128U : 64U;
+    unsigned rows = positions >= 65536U && heads >= 32U ? 256U : positions >= 16384U ? 128U : 8U;
     const std::uint64_t context = context_positions ? context_positions : positions;
     // The current caller allocates partials for 64 heads even with head TP.
     // Bound all attention-lane scratch to 2 GiB (scores + keys + query prep +

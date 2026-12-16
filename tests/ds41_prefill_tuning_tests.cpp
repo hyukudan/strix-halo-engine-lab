@@ -3,13 +3,14 @@
 #include <initializer_list>
 
 using namespace strix::ds41::prefill_tuning;
-static_assert(attention_rows(516, 1024, 64) == 64);
-static_assert(attention_rows(2048, 1024, 64) == 128);
-static_assert(attention_rows(8192, 1024, 64) == 256);
-static_assert(attention_rows(8192, 192, 64) == 64);
-static_assert(attention_rows(8192, 24, 64) == 8);
-static_assert(attention_rows(8192, 1024, 64, 1048576) == 32);
-static_assert(attention_rows(8192, 1024, 64, 1048576, 16) == 8);
+static_assert(attention_rows(16383, 1024, 64) == 8);
+static_assert(attention_rows(65535, 1024, 64) == 128);
+static_assert(attention_rows(16384, 1024, 64) == 128);
+static_assert(attention_rows(65536, 1024, 64) == 256);
+static_assert(attention_rows(65536, 192, 64) == 64);
+static_assert(attention_rows(65536, 24, 64) == 8);
+static_assert(attention_rows(65536, 1024, 64, 1048576) == 32);
+static_assert(attention_rows(65536, 1024, 64, 1048576, 16) == 8);
 static_assert(dense_outputs(5120, 1792, 1024) == 16);
 static_assert(dense_outputs(1280, 32768, 1024) == 32);
 static_assert(moe_rows(5120, 1280, 4096, 6, 384) == 16);
