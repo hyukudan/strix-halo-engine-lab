@@ -139,7 +139,7 @@ __device__ __forceinline__ void window_write_body(const WindowView& v, const uin
     DS41_TIMED(0U);
     const unsigned r = bid.x;
     const auto slot = v.pos[r] % v.capacity;
-    window_entry(v.kv + r * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + slot * kWindowEntryBytes,
+    window_entry(v.kv + std::size_t{r} * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + slot * kWindowEntryBytes,
                  mirror ? mirror + slot * kHeadDim : nullptr);
 }
 
@@ -201,8 +201,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     [[maybe_unused]] uint4 ahead[kAheadSteps][8];
     float x[16];
     if (v.ratio == 2U) {
-        const float* kv = v.kv + r * kHeadDim + 16 * lane;
-        const float* sc = v.score + r * kHeadDim + 16 * lane;
+        const float* kv = v.kv + std::size_t{r} * kHeadDim + 16 * lane;
+        const float* sc = v.score + std::size_t{r} * kHeadDim + 16 * lane;
         if (wave == 0U && r + 1U == v.rows) {  // the pending group after the last row
             const bool pending = (p % 2U) == 0U;
             if constexpr (Fast) {   // both rows read unconditionally, then stored: no load-to-store round trip per element
@@ -224,8 +224,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
         }
         if ((p % 2U) == 0U) return;  // uniform over the block (no barrier passed yet)
         if (wave == 0U) {
-            const float* kv0 = r > 0U ? v.kv + (r - 1U) * kHeadDim + 16 * lane : v.state_in + 16 * lane;
-            const float* sc0 = r > 0U ? v.score + (r - 1U) * kHeadDim + 16 * lane : v.state_in + kHeadDim + 16 * lane;
+            const float* kv0 = r > 0U ? v.kv + std::size_t{r - 1U} * kHeadDim + 16 * lane : v.state_in + 16 * lane;
+            const float* sc0 = r > 0U ? v.score + std::size_t{r - 1U} * kHeadDim + 16 * lane : v.state_in + kHeadDim + 16 * lane;
             float a0[16], b0[16], a1[16], b1[16];
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) { a0[i] = kv0[i]; b0[i] = sc0[i]; a1[i] = kv[i]; b1[i] = sc[i]; }
@@ -241,7 +241,7 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
         }
     } else if (wave == 0U) {
 #pragma unroll
-        for (unsigned i = 0; i < 16; ++i) x[i] = v.kv[r * kHeadDim + 16 * lane + i];
+        for (unsigned i = 0; i < 16; ++i) x[i] = v.kv[std::size_t{r} * kHeadDim + 16 * lane + i];
         DS41_CMARK(0U);
     }
     if (wave == 0U) {
@@ -1571,6 +1571,11 @@ void enqueue_window_write(const WindowView& v, hipStream_t stream) {
     check_window(v);
     enqueue_window_slab(v, nullptr, stream);
 }
+void enqueue_window_write_bulk(const WindowView& v, hipStream_t stream, std::uint16_t* mirror) {
+    if (v.rows == 0U || v.capacity < kWindow || v.rows > v.capacity) throw std::invalid_argument("ds41 window write bulk: rows/capacity");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
+    hip_check(hipGetLastError(), "ds41 window write bulk");
+}
 int compress_ahead_mode = -1;  // set_compress_ahead: 0 / 1; -1 = STRIX_DS41_COMPRESS_AHEAD
 void set_compress_ahead(int mode) { compress_ahead_mode = mode; }
 int compress_fast_mode = -1;  // set_compress_fast: 0 / 1; -1 = STRIX_DS41_COMPRESS_FAST
@@ -1594,6 +1599,14 @@ void enqueue_compress(const CompressView& v, hipStream_t stream) {
     else if (form == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<true, false>), dim3(v.rows), dim3(128), 0, stream, v);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 compress");
+}
+void enqueue_compress_bulk(const CompressView& v, hipStream_t stream) {
+    if (v.rows == 0U || (v.ratio != 1U && v.ratio != 2U)) throw std::invalid_argument("ds41 compress bulk: rows/ratio");
+    const int form = compress_form();
+    if (form == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, true>), dim3(v.rows), dim3(128), 0, stream, v);
+    else if (form == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<true, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    hip_check(hipGetLastError(), "ds41 compress bulk");
 }
 static void check_index(const IndexView& v) {
     check_rows(v.rows);
