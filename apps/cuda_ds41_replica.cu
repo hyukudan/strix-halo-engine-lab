@@ -1001,7 +1001,7 @@ int main(int argc, char** argv) {
             emit("{\"event\":\"draft_keep\",\"keep\":64,\"source\":\"builtin\"}");
         } else if (draft_keep != 0U) {  // expert pruning: the N most routed per stage in the stats file (ties: lower id)
             namespace dsp = strix::ds41::dspark;
-            const std::uint32_t E = dsp::experts, S = dsp::stages;
+            const std::uint32_t E = dsp::max_experts, S = dsp::stages;
             std::vector<double> cnt(std::size_t{S} * E, 0.0);
             std::ifstream kf(draft_keep_from);
             std::string line;
