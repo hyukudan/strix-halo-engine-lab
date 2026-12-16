@@ -140,6 +140,39 @@ constexpr bool host_sequence_matches(std::uint32_t imm, std::uint64_t expected) 
     return (imm & kImmSequence) == static_cast<std::uint32_t>(expected & kImmSequence);
 }
 
+// Size-aware wait spin: spin on short waits (decode collectives, control votes) where CQ polling saves
+// completion-channel wake-up latency, and block immediately on large transfers (> max_bytes) whose wire time
+// is milliseconds so CPU spinning does not steal APU power budget from the GPU.
+inline constexpr std::size_t kSpinMaxBytes = std::size_t{1} << 20U;  // 1 MiB
+[[nodiscard]] constexpr long effective_spin_us(long spin_us, std::size_t bytes,
+                                               std::size_t max_bytes = kSpinMaxBytes) noexcept {
+    return (spin_us > 0 && (max_bytes == 0 || bytes <= max_bytes)) ? spin_us : 0;
+}
+
+// Low-CPU grant wait cap for large zero-copy transfers (> window_slot_bytes) where falling back to the
+// synchronous big path costs multiple large host memcpys plus an acknowledgement round trip.
+inline constexpr long kLargeDirectGrantWaitMs = 50L;
+[[nodiscard]] constexpr bool should_wait_large_direct_grant(std::size_t out_bytes, std::size_t in_bytes,
+                                                            std::size_t window_slot_bytes, std::uint64_t grant,
+                                                            std::uint64_t sequence) noexcept {
+    return out_bytes > 0 && out_bytes == in_bytes && out_bytes > window_slot_bytes && grant >= sequence;
+}
+
+// Big-path chunking for messages larger than the registered RDMA slot (slot_bytes). Both ranks agree on
+// slot_bytes during handshake, so chunk boundaries match without changing the wire protocol.
+[[nodiscard]] constexpr std::size_t big_chunk_bytes(std::size_t remaining, std::size_t slot_bytes) noexcept {
+    return (slot_bytes == 0 || remaining <= slot_bytes) ? remaining : slot_bytes;
+}
+[[nodiscard]] constexpr std::size_t big_chunk_count(std::size_t bytes, std::size_t slot_bytes) noexcept {
+    return (bytes == 0 || slot_bytes == 0) ? 1U : 1U + (bytes - 1U) / slot_bytes;
+}
+[[nodiscard]] constexpr bool is_valid_big_chunk(bool big_path, std::size_t received_bytes, std::size_t remaining,
+                                                std::size_t slot_bytes, bool continuation = false) noexcept {
+    if (continuation && !big_path) return false;
+    if (received_bytes == remaining) return true;
+    return big_path && slot_bytes > 0 && received_bytes == slot_bytes && received_bytes < remaining;
+}
+
 // What the handshake compares; the environment can differ per rank, so a mismatch must fail at open, by name.
 struct HostConfig {
     std::uint32_t version = 0;

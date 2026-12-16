@@ -549,8 +549,52 @@ void test_port_link_gbps() {
     expect(rp::rdma_port_link_gbps(1U, 0U) == 0U, "unknown speed -> 0");
 }
 
+void test_spin_direct_and_chunking() {
+    // Size-aware wait spin: spins at or below 1 MiB, blocks immediately above 1 MiB.
+    expect(rp::effective_spin_us(300, 0) == 300, "0-byte message spins");
+    expect(rp::effective_spin_us(300, 64) == 300, "small decode message spins");
+    expect(rp::effective_spin_us(300, rp::kSpinMaxBytes) == 300, "exact 1 MiB threshold spins");
+    expect(rp::effective_spin_us(300, rp::kSpinMaxBytes + 1) == 0, "above 1 MiB blocks immediately");
+    expect(rp::effective_spin_us(300, std::size_t{332} << 20U) == 0, "332 MiB prefill transfer blocks");
+    expect(rp::effective_spin_us(0, 64) == 0, "spin_us=0 disables spinning for all sizes");
+    expect(rp::effective_spin_us(300, std::size_t{332} << 20U, 0) == 300, "max_bytes=0 disables size cap");
+
+    // Large direct grant wait predicate.
+    constexpr std::size_t kWin = std::size_t{4} << 20U;
+    expect(rp::should_wait_large_direct_grant(kWin + 1, kWin + 1, kWin, 10, 10), "large symmetric self-granted waits");
+    expect(rp::should_wait_large_direct_grant(std::size_t{332} << 20U, std::size_t{332} << 20U, kWin, 12, 10),
+           "332 MiB with grant > seq waits");
+    expect(!rp::should_wait_large_direct_grant(kWin, kWin, kWin, 10, 10), "window-sized transfer uses short spin");
+    expect(!rp::should_wait_large_direct_grant(kWin + 1, kWin + 2, kWin, 10, 10), "asymmetric sizes do not wait");
+    expect(!rp::should_wait_large_direct_grant(kWin + 1, kWin + 1, kWin, 9, 10), "ungranted local seq does not wait");
+    expect(!rp::should_wait_large_direct_grant(0, 0, 0, 1, 1), "empty transfer does not wait");
+    expect(rp::should_wait_large_direct_grant(65536, 65536, 0, 5, 5), "window disabled treats any nonzero as big");
+
+    // Big-path chunking arithmetic & validation.
+    constexpr std::size_t kSlot = std::size_t{256} << 20U;
+    constexpr std::size_t k332 = 332595328U;
+    expect(rp::big_chunk_count(0, kSlot) == 1U, "0 bytes is 1 chunk");
+    expect(rp::big_chunk_count(kSlot, kSlot) == 1U, "exact slot size is 1 chunk");
+    expect(rp::big_chunk_count(k332, kSlot) == 2U, "332.6 MB over 256 MiB is 2 chunks");
+    expect(rp::big_chunk_bytes(k332, kSlot) == kSlot, "first chunk is full slot");
+    expect(rp::big_chunk_bytes(k332 - kSlot, kSlot) == k332 - kSlot, "second chunk is remainder");
+    expect(rp::big_chunk_count(kSlot * 2 + 1, kSlot) == 3U, "512 MiB + 1 is 3 chunks");
+    expect(rp::big_chunk_count(~std::size_t{0}, kSlot) == 1U + ((~std::size_t{0} - 1U) / kSlot),
+           "big_chunk_count does not overflow near SIZE_MAX");
+
+    expect(rp::is_valid_big_chunk(true, kSlot, k332, kSlot), "full slot big-path chunk accepted");
+    expect(rp::is_valid_big_chunk(true, k332 - kSlot, k332 - kSlot, kSlot, true), "final big-path continuation accepted");
+    expect(rp::is_valid_big_chunk(false, k332, k332, kSlot, false), "single full-size direct write accepted");
+    expect(!rp::is_valid_big_chunk(false, k332 - kSlot, k332 - kSlot, kSlot, true),
+           "non-big-path continuation (window or direct) rejected mid-chunk");
+    expect(!rp::is_valid_big_chunk(false, kSlot, k332, kSlot), "non-big-path short chunk rejected");
+    expect(!rp::is_valid_big_chunk(true, kSlot - 1, k332, kSlot), "short non-final big chunk rejected");
+    expect(!rp::is_valid_big_chunk(true, kSlot + 1, k332, kSlot), "oversized chunk rejected");
+}
+
 int main() try {
     test_port_link_gbps();
+    test_spin_direct_and_chunking();
     test_gid();
     test_host_immediate();
     test_host_handshake();

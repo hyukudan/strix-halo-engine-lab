@@ -393,18 +393,24 @@ public:
     }
 
     void send(std::span<const std::byte> message) override {
-        const std::uint64_t sequence = ++sent_;
-        // STRIX_RDMA_INJECT=skip-sequence=<n> (test fault): never post; the peer's receive of this message
-        // then times out by name (bounded, no hang).
-        if (injected_skip_ != 0 && sequence == injected_skip_) return;
-        post_write(sequence, message);
-        wait_send_completion(sequence);
-        wait_acknowledgement(sequence);
+        std::size_t offset = 0;
+        do {
+            const std::size_t chunk_len = rp::big_chunk_bytes(message.size() - offset, slot_bytes_);
+            const auto chunk = message.subspan(offset, chunk_len);
+            const std::uint64_t sequence = ++sent_;
+            // STRIX_RDMA_INJECT=skip-sequence=<n> (test fault): never post; the peer's receive of this message
+            // then times out by name (bounded, no hang).
+            if (injected_skip_ != 0 && sequence == injected_skip_) return;
+            post_write(sequence, chunk);
+            wait_send_completion(sequence, chunk_len);
+            wait_acknowledgement(sequence, chunk_len);
+            offset += chunk_len;
+        } while (offset < message.size());
     }
 
-    // The single receive dispatcher: every completion drained from recv_cq_, whichever wait drained it
-    // (receive(), receive_window_message(), wait_acknowledgement() — there is no recv_cq_ wait outside these
-    // three). It classifies by opcode (the queue is a FIFO: the consumed token's id says nothing about which
+    // The single receive dispatcher: every completion drained from recv_cq_, whichever caller drained it
+    // (receive(), receive_window_message(), wait_acknowledgement(), do_exchange_chunked(), or the non-blocking
+    // check in exchange_direct() — there is no recv_cq_ poll outside these paths). It classifies by opcode (the queue is a FIFO: the consumed token's id says nothing about which
     // arrival it was), checks the status, re-posts one token, checks the always-on sequence against this rank's
     // own 64-bit count of peer messages, and queues the arrival. Nothing is dropped: a second message in the same
     // CQ batch is queued like the first. The path comes from the immediate's path bits, never from the size — a
@@ -466,8 +472,9 @@ public:
     }
 
     // Pop the queue head for `sequence`, checking the path (when the window is required) and the size, and copy
-    // the message into the caller's span: from the stashed copy on the big path, from its window slot otherwise.
-    void take_pending(std::span<std::byte> message, std::uint64_t sequence, bool require_window) {
+    // the message (or big-path chunk) into the caller's span. Returns bytes placed into `message`.
+    std::size_t take_pending(std::span<std::byte> message, std::uint64_t sequence, bool require_window,
+                             bool allow_chunk = false, bool continuation = false) {
         if (pending_queue_.empty() || pending_queue_.front().sequence != sequence)
             connection_failed("the receive queue does not hold message " + std::to_string(sequence));
         if (require_window && pending_queue_.front().big_path)
@@ -476,7 +483,13 @@ public:
         const PendingMessage m = std::move(pending_queue_.front());
         pending_queue_.pop_front();
         --queued_;
-        if (m.bytes != message.size())
+        if (continuation && !m.big_path)
+            connection_failed("message " + std::to_string(sequence) +
+                              " arrived on a non-big path in the middle of a chunked receive");
+        const bool size_ok = allow_chunk
+                                 ? rp::is_valid_big_chunk(m.big_path, m.bytes, message.size(), slot_bytes_, continuation)
+                                 : (m.bytes == message.size());
+        if (!size_ok)
             connection_failed("the peer sent " + std::to_string(m.bytes) + " bytes, this rank expected " +
                               std::to_string(message.size()));
         if (m.direct) {
@@ -486,26 +499,32 @@ public:
                 connection_failed("message " + std::to_string(sequence) + " arrived zero-copy, but this rank's "
                                   "receive buffer is outside its registered region");
         } else if (m.big_path) {
-            std::memcpy(message.data(), m.stash.data(), message.size());
+            std::memcpy(message.data(), m.stash.data(), m.bytes);
         } else {
             const std::uint64_t slot = sequence % window_slots_;
             std::memcpy(message.data(),
-                        static_cast<std::byte*>(window_rx_) + slot * window_slot_bytes_, message.size());
+                        static_cast<std::byte*>(window_rx_) + slot * window_slot_bytes_, m.bytes);
         }
         ++consumed_;
         note_peer_response();
+        return m.bytes;
     }
 
     // The next peer message, on either path: it may already be queued (it arrived while this rank waited for
-    // something else), so check the head before waiting.
+    // something else), so check the head before waiting. Oversized big-path messages (> slot_bytes_) arrive as
+    // consecutive slot_bytes_-sized chunks and are reassembled into `message`.
     void receive(std::span<std::byte> message) override {
-        const std::uint64_t expected = consumed_.load(std::memory_order_relaxed) + 1;
-        if (pending_queue_.empty() || pending_queue_.front().sequence != expected)
-            wait_for(recv_cq_, recv_channel_, [this, expected](const ibv_wc& wc) {
-                on_recv_wc(wc);
-                return !pending_queue_.empty() && pending_queue_.front().sequence == expected;
-            }, "receive");
-        take_pending(message, expected, false);
+        std::size_t offset = 0;
+        do {
+            const auto remaining = message.subspan(offset);
+            const std::uint64_t expected = consumed_.load(std::memory_order_relaxed) + 1;
+            if (pending_queue_.empty() || pending_queue_.front().sequence != expected)
+                wait_for(recv_cq_, recv_channel_, [this, expected](const ibv_wc& wc) {
+                    on_recv_wc(wc);
+                    return !pending_queue_.empty() && pending_queue_.front().sequence == expected;
+                }, "receive", spin_for(remaining.size()));
+            offset += take_pending(remaining, expected, false, message.size() > slot_bytes_, offset != 0);
+        } while (offset < message.size());
     }
 
     // The window path's receive half: wait for the peer's next message (numbered by this rank's count of the peer's
@@ -519,8 +538,8 @@ public:
             wait_for(recv_cq_, recv_channel_, [this, expected](const ibv_wc& wc) {
                 on_recv_wc(wc);
                 return !pending_queue_.empty() && pending_queue_.front().sequence == expected;
-            }, "receive");
-        take_pending(message, expected, true);
+            }, "receive", spin_for(message.size()));
+        (void)take_pending(message, expected, true, false);
     }
 
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override { do_exchange(out, in, nullptr, nullptr); }
@@ -560,6 +579,10 @@ public:
         // from shared data and the handshake checks the window configuration, so the choice is symmetric. send()
         // never takes the window: its contract is full synchronous completion, and the receiver does not infer
         // the path from the size (the immediate carries it).
+        if (out.size() > slot_bytes_ || in.size() > slot_bytes_) {
+            do_exchange_chunked(sequence, out, in, on_wire, context);
+            return;
+        }
         if (window_slots_ != 0 && out.size() <= window_slot_bytes_) {
             do_exchange_window(sequence, out, in, on_wire, context);
             return;
@@ -567,13 +590,13 @@ public:
         worker_owns_send_cq_ = true;  // until the worker is joined below: only it reaps the send queue
         sender_->post([this, out, sequence] {
             post_write(sequence, out);
-            wait_send_completion(sequence);
+            wait_send_completion(sequence, out.size());
         });
         if (on_wire != nullptr) on_wire(context);  // overlaps the write in flight; see exchange_overlapped
         std::exception_ptr error;
         try {
             receive(in);
-            wait_acknowledgement(sequence);
+            wait_acknowledgement(sequence, out.size());
         } catch (...) {
             error = std::current_exception();
             abort("RDMA exchange failed");
@@ -585,6 +608,94 @@ public:
         worker_owns_send_cq_ = false;
         // The worker's own failure (a slot overrun, a post error) is the root cause: with the write never posted
         // the peer receives nothing, and a bare receive timeout would hide it.
+        if (std::exception_ptr worker_error = sender_->take_error()) std::rethrow_exception(worker_error);
+        if (error) std::rethrow_exception(error);
+    }
+
+    // Oversized big-path exchange (out.size() > slot_bytes_ or in.size() > slot_bytes_): sends `out` in consecutive
+    // slot_bytes_-sized chunks (one outstanding at a time, advancing on each peer ack) while receiving `in`
+    // concurrently (either as big-path chunks or as a single zero-copy direct write from the peer).
+    void do_exchange_chunked(std::uint64_t first_sequence, std::span<const std::byte> out, std::span<std::byte> in,
+                             void (*on_wire)(void*), void* context) {
+        std::size_t tx_offset = 0;
+        std::size_t rx_offset = 0;
+        bool tx_in_flight = false;
+        std::uint64_t tx_seq = first_sequence;
+        bool first_tx = true;
+        bool rx_done = false;
+        bool worker_timed_out = false;
+
+        auto post_next_tx = [&] {
+            const std::size_t chunk_len = rp::big_chunk_bytes(out.size() - tx_offset, slot_bytes_);
+            const auto chunk = out.subspan(tx_offset, chunk_len);
+            tx_seq = first_tx ? first_sequence : ++sent_;
+            first_tx = false;
+            tx_offset += chunk_len;
+            worker_owns_send_cq_ = true;
+            tx_in_flight = true;
+            sender_->post([this, chunk, tx_seq] {
+                try {
+                    post_write(tx_seq, chunk);
+                    wait_send_completion(tx_seq, chunk.size());
+                } catch (...) {
+                    abort("RDMA chunked send failed");
+                    throw;
+                }
+            });
+        };
+
+        std::exception_ptr error;
+        try {
+            post_next_tx();
+            if (on_wire != nullptr) on_wire(context);
+            while (tx_in_flight || tx_offset < out.size() || !rx_done) {
+                while (!rx_done) {
+                    const std::uint64_t expected = consumed_.load(std::memory_order_relaxed) + 1;
+                    if (pending_queue_.empty() || pending_queue_.front().sequence != expected) break;
+                    const auto remaining = in.subspan(rx_offset);
+                    rx_offset += take_pending(remaining, expected, false, in.size() > slot_bytes_, rx_offset != 0);
+                    if (rx_offset >= in.size()) rx_done = true;
+                }
+                if (tx_in_flight && acked_.load() >= tx_seq) {
+                    if (!sender_->wait_until(std::chrono::steady_clock::now() + timeout_)) {
+                        worker_timed_out = true;
+                        tx_in_flight = false;
+                        abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline},
+                                   "RDMA send worker timed out");
+                        throw std::runtime_error("dist transport: RDMA send worker timed out");
+                    }
+                    worker_owns_send_cq_ = false;
+                    tx_in_flight = false;
+                    if (std::exception_ptr worker_error = sender_->take_error()) std::rethrow_exception(worker_error);
+                    outstanding_large_.store(0, std::memory_order_seq_cst);
+                    if (tx_offset < out.size()) post_next_tx();
+                    continue;
+                }
+                if (!tx_in_flight && rx_done) break;
+                const std::uint64_t expected_rx = consumed_.load(std::memory_order_relaxed) + 1;
+                (void)wait_for(
+                    recv_cq_, recv_channel_,
+                    [this, tx_in_flight, tx_seq, rx_done, expected_rx](const ibv_wc& wc) {
+                        on_recv_wc(wc);
+                        const bool ack_ready = tx_in_flight && acked_.load() >= tx_seq;
+                        const bool rx_ready =
+                            !rx_done && !pending_queue_.empty() && pending_queue_.front().sequence == expected_rx;
+                        return ack_ready || rx_ready;
+                    },
+                    "exchange_chunked", std::chrono::microseconds(0));
+            }
+        } catch (...) {
+            error = std::current_exception();
+            abort("RDMA chunked exchange failed");
+        }
+        if (tx_in_flight && !worker_timed_out) {
+            if (!sender_->wait_until(std::chrono::steady_clock::now() + timeout_)) {
+                abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "RDMA send worker timed out");
+                throw std::runtime_error("dist transport: RDMA send worker timed out");
+            }
+            worker_owns_send_cq_ = false;
+            outstanding_large_.store(0, std::memory_order_seq_cst);
+        }
         if (std::exception_ptr worker_error = sender_->take_error()) std::rethrow_exception(worker_error);
         if (error) std::rethrow_exception(error);
     }
@@ -611,7 +722,7 @@ public:
                                  reap_wc(wc);                      // deadline: the guard's wait ends on any error
                                  return reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_;
                              },
-                             "window send-slot reuse");
+                             "window send-slot reuse", spin_for(out.size()));
             }
             assert(sequence <= window_slots_ ||
                    reaped_through_.load(std::memory_order_relaxed) >= sequence - window_slots_);
@@ -775,13 +886,43 @@ public:
         // of the peer's earlier data this rank has already received). Without it: the ordinary path, never an error.
         std::uint64_t peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
         if (peer_grant < sequence && direct_wait_.count() > 0) {
-            // A peer entering this exchange a few microseconds later grants it then: wait that long, no longer (a
-            // later peer costs at most the bound, and the ordinary path follows).
+            // A peer entering this exchange a few microseconds later grants it then: spin up to direct_wait_.
             const auto until = std::chrono::steady_clock::now() + direct_wait_;
             do {
                 cpu_relax();
                 peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
             } while (peer_grant < sequence && std::chrono::steady_clock::now() < until);
+            // For large transfers (> window_slot_bytes) where this rank already granted the peer, falling back to
+            // the synchronous big path costs multiple large host memcpys plus an ack round trip while we would wait
+            // for the peer anyway. Park in short low-CPU sleeps until the peer's grant lands.
+            if (peer_grant < sequence &&
+                rp::should_wait_large_direct_grant(out.size(), in.size(), window_slot_bytes_, r.grant_sent, sequence)) {
+                const auto cap = std::min(timeout_, std::chrono::milliseconds(rp::kLargeDirectGrantWaitMs));
+                const auto big_until = std::chrono::steady_clock::now() + cap;
+                const std::uint64_t expected_rx = consumed_.load(std::memory_order_relaxed) + 1;
+                try {
+                    ibv_wc wcs[8] = {};
+                    while (peer_grant < sequence && std::chrono::steady_clock::now() < big_until) {
+                        if (aborted_.load()) connection_failed("the transport was aborted");
+                        check_control(0);
+                        // RC orders the peer's grant RDMA_WRITE ahead of its data RDMA_WRITE_WITH_IMM.
+                        // Draining recv_cq_ non-blockingly both ACKs any peer big-path chunk promptly and
+                        // proves the peer did not grant this exchange if expected_rx has already landed.
+                        const int n = ibv_poll_cq(recv_cq_, 8, wcs);
+                        if (n < 0) connection_failed("ibv_poll_cq failed");
+                        for (int i = 0; i < n; ++i) on_recv_wc(wcs[i]);
+                        peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
+                        if (peer_grant >= sequence) break;
+                        if (!pending_queue_.empty() && pending_queue_.front().sequence == expected_rx) break;
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        peer_grant = __atomic_load_n(&grant_page_[id], __ATOMIC_ACQUIRE);
+                    }
+                } catch (...) {
+                    error = std::current_exception();
+                    abort("RDMA direct grant wait failed");
+                }
+                if (error) std::rethrow_exception(error);
+            }
         }
         if (peer_grant < sequence || out.size() != in.size()) {
             ++direct_fallback_;
@@ -807,7 +948,7 @@ public:
                 (void)wait_for(send_cq_, send_channel_, [this, seq](const ibv_wc& wc) {
                     reap_wc(wc);
                     return reaped_through_.load(std::memory_order_relaxed) >= seq;
-                }, "direct send completion");
+                }, "direct send completion", spin_for(out.size()));
                 direct_send_wait_ns_ += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count());
                 ++direct_send_waits_;
@@ -1221,13 +1362,23 @@ private:
     // descriptor down and flushes the queue pair, which wakes the wait at once); it is never used to pace the wait,
     // because on this platform a poll() timeout can overshoot by milliseconds (observed: 64 us returning after 16 ms).
     // Each queue has one waiter at a time, so one event channel per queue suffices. STRIX_RDMA_SPIN_US=0 blocks at once.
+    [[nodiscard]] std::chrono::microseconds spin_for(std::size_t bytes) const noexcept {
+        return std::chrono::microseconds(rp::effective_spin_us(spin_window_.count(), bytes));
+    }
+
     template <typename Done>
     ibv_wc wait_for(ibv_cq* cq, ibv_comp_channel* channel, Done done, const char* what = "wait") {
+        return wait_for(cq, channel, std::move(done), what, spin_window_);
+    }
+
+    template <typename Done>
+    ibv_wc wait_for(ibv_cq* cq, ibv_comp_channel* channel, Done done, const char* what,
+                    std::chrono::microseconds spin) {
         ibv_wc wcs[8] = {};
         ibv_wc accepted{};
         const auto begin = std::chrono::steady_clock::now();
         const auto deadline = begin + timeout_;
-        const auto spin_end = begin + spin_window_;
+        const auto spin_end = begin + spin;
         unsigned passes = 0;
         for (;;) {
             if (aborted_.load()) connection_failed("the transport was aborted");
@@ -1321,22 +1472,22 @@ private:
         for (int i = 0; i < n; ++i) reap_wc(wcs[i]);
     }
 
-    void wait_send_completion(std::uint64_t sequence) {
+    void wait_send_completion(std::uint64_t sequence, std::size_t bytes = 0) {
         // reap_wc checks every completion's status and folds each write's sequence into reaped_through_ (writes
         // complete in post order); the wait ends once this write's completion is in, whoever reaped it.
         if (reaped_through_.load(std::memory_order_relaxed) >= sequence) return;
         (void)wait_for(send_cq_, send_channel_, [this, sequence](const ibv_wc& candidate) {
             reap_wc(candidate);
             return reaped_through_.load(std::memory_order_relaxed) >= sequence;
-        }, "wait_send_completion");
+        }, "wait_send_completion", spin_for(bytes));
     }
 
-    void wait_acknowledgement(std::uint64_t sequence) {
+    void wait_acknowledgement(std::uint64_t sequence, std::size_t bytes = 0) {
         if (acked_.load() < sequence)  // the ack may have landed while a receive drained it
             wait_for(recv_cq_, recv_channel_, [this, sequence](const ibv_wc& wc) {
                 on_recv_wc(wc);  // the peer's next message may arrive in the same batch: queue it, never drop it
                 return acked_.load() >= sequence;
-            }, "wait_acknowledgement");
+            }, "wait_acknowledgement", spin_for(bytes));
         outstanding_large_.store(0, std::memory_order_seq_cst);  // acknowledged; none outstanding now
     }
 
@@ -2158,8 +2309,8 @@ private:
 
 } // namespace
 
-// STRIX_RDMA_SLOT_MIB: the registered message window, which must hold the largest single message (default 256 MiB).
-// A larger message fails at send with an error naming this setting.
+// STRIX_RDMA_SLOT_MIB: the registered big-path slot size (default 256 MiB). Messages larger than the slot are
+// split across consecutive slot-sized big-path chunks automatically.
 std::size_t slot_bytes_from_env() {
     // At most 2 GiB: one message is one work request, whose length is 32-bit and capped at 2 GiB by the NICs.
     const auto mib = envcfg::number<std::size_t>("STRIX_RDMA_SLOT_MIB", default_slot_bytes >> 20U, 1, 2048);
