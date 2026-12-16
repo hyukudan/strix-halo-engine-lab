@@ -1451,10 +1451,9 @@ __device__ __forceinline__ uint3 segment_block(const SegmentLaunch<View>& s, uns
 }
 __device__ __forceinline__ uint3 own_block() { return make_uint3(blockIdx.x, blockIdx.y, blockIdx.z); }
 
-__global__ __launch_bounds__(32) void window_slab_kernel(WindowView v, std::uint16_t* mirror) {
+__global__ __launch_bounds__(32) void window_write_kernel(WindowView v, std::uint16_t* mirror) {
     window_write_body(v, own_block(), mirror);
 }
-__global__ __launch_bounds__(32) void window_write_kernel(WindowView v) { window_write_body(v, own_block()); }
 __global__ __launch_bounds__(32) void window_write_seg_kernel(SegmentLaunch<WindowView> s) {
     unsigned k;
     const uint3 b = segment_block(s, k);
@@ -1569,13 +1568,12 @@ static void check_window(const WindowView& v) {
 void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream) {
     if (!v.rows || v.capacity < kWindow || v.rows > v.capacity - kWindow)
         throw std::invalid_argument("ds41 window slab capacity");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_slab_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
     hip_check(hipGetLastError(), "ds41 window slab");
 }
 void enqueue_window_write(const WindowView& v, hipStream_t stream) {
     check_window(v);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v);
-    hip_check(hipGetLastError(), "ds41 window write");
+    enqueue_window_slab(v, nullptr, stream);
 }
 int compress_ahead_mode = -1;  // set_compress_ahead: 0 / 1; -1 = STRIX_DS41_COMPRESS_AHEAD
 void set_compress_ahead(int mode) { compress_ahead_mode = mode; }
@@ -1614,8 +1612,7 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     if (v.tensor_scores) {
         const auto split = idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys);
         const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
-        if (v.rows >= 64U || v.candidates) idx::launch<Bf16Index, true>(v, split, groups, stream);
-        else idx::launch<Bf16Index>(v, split, groups, stream);
+        idx::launch<Bf16Index, true>(v, split, groups, stream);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
     }
