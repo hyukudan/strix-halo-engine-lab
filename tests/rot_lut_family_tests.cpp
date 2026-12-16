@@ -680,6 +680,19 @@ void test_discovery(const std::filesystem::path& root) {
     check(static_cast<bool>(opened.digest(checkpoint.digest)), "hash the safetensors fixture");
 
     // The one-command plan of the fixture (generic naming map), 4+6 and 6.
+    check(ap::parse_mix("s2") == ap::Mix::s2 && ap::parse_mix("s2+6") == ap::Mix::s2 &&
+              ap::mix_name(ap::Mix::s2) == "s2", "S2 aliases");
+    for (unsigned layers : {4U, 8U, 9U, 40U}) {
+        for (unsigned i = 0; i < layers; ++i) {
+            const auto prefix = "layers." + std::to_string(i) + ".ffn.experts.0.";
+            const unsigned gate = i < 2U || i + 6U >= layers ? 325U : 275U;
+            check(ap::bits_of(ap::Mix::s2, fam::Stage::moe, prefix + "w1.weight", layers) == gate &&
+                      ap::bits_of(ap::Mix::s2, fam::Stage::moe, prefix + "w3.weight", layers) == gate &&
+                      ap::bits_of(ap::Mix::s2, fam::Stage::moe, prefix + "w2.weight", layers) == 325U &&
+                      ap::bits_of(ap::Mix::s2, fam::Stage::dense) == 6U &&
+                      ap::bits_of(ap::Mix::s2, fam::Stage::head) == 6U, "S2 boundary and projection widths");
+        }
+    }
     const auto plan46 = ap::make(opened, [](std::string_view t) { return ap::generic_stage(t); });
     check(plan46.lines.size() == 3U && plan46.lines[0].tensor == "lm_head.weight" && plan46.lines[0].bits == 6U &&
               plan46.lines[1].tensor == "model.layers.0.self_attn.q_proj.weight" && plan46.lines[1].bits == 6U &&

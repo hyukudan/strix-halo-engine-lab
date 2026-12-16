@@ -276,8 +276,25 @@ the block drafter's checkpoint (`fc.weight` and every layer whose seven linears 
 
 Progress goes to stderr (plan summary, checkpoint SHA-256, one line per coded matrix, then the
 verification of the published file: whole-file and payload SHA-256 digests and the checkpoint binding);
-stdout carries the JSON lines only. An auto plan is plain coding (no `--moments`): it is a starting
-point for the gate, not a qualified placement.
+stdout carries the JSON lines only. Auto plans still require qualification.
+
+`--auto s2` (alias `s2+6`) selects 6 bits for dense, shared and head matrices. Routed down
+uses 325 throughout. Routed gate/up uses 325 in the first two and last six layers and 275
+in between. Layer count is the largest indexed checkpoint layer plus one. Overlapping
+boundary ranges leave no middle layers.
+
+```sh
+strix-rot-lut-pack-build --weights MODEL.gguf --family deepseek41 --auto s2 --moments FIT.bin --heldout GATE.manifest --print-plan PLAN.txt
+```
+
+Without `--moments`, coding is plain. With one or more files, the first matching file supplies
+each matrix's input by consumer name (including `BANK#EXPERT`). A same-file bank pool or
+`L<N>.ffn_pool` / `L<N>.act_pool` enables cone shrinkage. Down uses its own diagonal.
+Unmatched matrices remain plain and the tool reports their count. A completely unmatched
+build fails. Replay the printed plan with the same moments files and held-out manifest.
+Calibrated pair coding defaults to relative damping 0.005, activation ordering, block feedback,
+scale refit and three descent sweeps. `--cuda` dispatches calibrated pairs to the device
+and keeps 6-bit coding on the host.
 
 ### 1. Write the plan
 

@@ -274,8 +274,17 @@ densas y la cabeza de vocabulario a 6 bits (`rot-lut4+6-g32-v1`); `6` o `4` codi
 GGUF y safetensors. Una matriz que el codificador no admite se lista como omitida con su motivo. Sin `--out` el
 pack se escribe como `<raíz del checkpoint>.rotlut-pack` junto al checkpoint, el primer nombre que busca el
 descubrimiento de packs hermanos (`STRIX_ROT_LUT_PACK=auto`). `--dflash` codifica también el checkpoint del
-borrador por bloques en su propio pack, para `--dflash-rot-lut`. Un plan automático es codificación simple
-(sin `--moments`): un punto de partida para la puerta de calidad, no una colocación cualificada. `325+6` y `275+6` codifican los bancos de
+borrador por bloques en su propio pack, para `--dflash-rot-lut`. Sin `--moments` la codificación es simple.
+Con `--moments FIT.bin --heldout GATE.manifest` se usa la primera entrada cuyo consumidor coincide
+con la matriz, incluidos los expertos `BANK#EXPERT`. Si el archivo contiene las estadísticas
+agrupadas del banco, se activa `cone=`. La proyección de bajada usa su propia diagonal.
+Las matrices sin coincidencia conservan la codificación simple y se informa de su número.
+Si ninguna coincide, la construcción falla. El plan aún requiere validación.
+
+`--auto s2` (alias `s2+6`) usa 6 bits para las matrices densas, los expertos compartidos y la
+cabeza. Para los expertos enrutados usa 325 en w2 y en las dos primeras y seis últimas capas
+de w1/w3, y 275 en las capas intermedias de w1/w3.
+`325+6` y `275+6` codifican los bancos de
 expertos enrutados como [entradas de pares H64](../engine/rot-lut325.md#pack-entries) a 3,25 o 2,75 bits por peso y
 mantienen las proyecciones densas y la cabeza a 6 bits; un plan puede mezclar ambas anchuras de pares línea a línea.
 
