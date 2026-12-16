@@ -94,6 +94,8 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 
 
 struct BatchForwardOptions {
+    bool allow_graphs = true;
+    bool cohort_graphs = false;  // receipt owner for the shared decoder
     // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
     // head, and allocates only the live-in attention state of the cut before first_layer (strix/ds41_stage_state.hpp).
     std::uint32_t first_layer = 0;
@@ -162,8 +164,8 @@ public:
     // agree (the serve hello checks it). A limit above qualified_max_rows is opt-in and admitted by the constructor,
     // which refuses it when: the rank's residency (the forward's bytes, the device bytes held at load, the caller's
     // resident_pending) exceeds the budget (the device's total bytes as reported at load, or
-    // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set (a wide step
-    // carries greedy rows only, batch_rows::sampling_admitted); or the route builder that takes more than
+    // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set above the
+    // 32-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
     // qualified_max_rows rows is switched off. Such a step is one pass over the weights and one exchange per join.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);

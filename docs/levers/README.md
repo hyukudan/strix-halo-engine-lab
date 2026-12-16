@@ -463,7 +463,8 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ATTN_WINDOW_FOLD` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_BASELINE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_BATCH_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_BATCH_GRAPHS` | flag | off | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_BATCH_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
@@ -473,6 +474,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_BF16_ATTN_VARIANT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_CB4` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_CE_PACING` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE` | flag | off | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_COHORT_SAMPLE_BATCH` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_COMPRESS_AHEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_COMPRESS_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
@@ -508,6 +510,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DSPARK_COOP` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_DSPARK_FORCE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_DSPARK_GRAPHS` | flag | off | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_GROUP_PREP` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_DSPARK_MARKOV` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` | text | site | exact | `docs/engine/optimization-table.md` |
@@ -648,6 +651,9 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_RESIDENCY` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_RN_SHAPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_RN_WIDE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_ROT_LUT_DENSE6` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_ROT_LUT_REUSE_ROUTES` | flag | off | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_ROUTER_BF16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROUTER_FAST` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROUTER_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -2166,11 +2172,14 @@ Removal candidates, not proven dead.
 | `STRIX_RESIDUAL_CONTROLLER_FUSED` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_ROT_LUT_PACK` | text | site | fast | `docs/engine/family-multipliers.md` |
 | `STRIX_ROT_LUT_PREFILL` | flag | off | unclassified | `docs/engine/rot-lut-pack-binding.md` |
+| `STRIX_ROT_LUT_PREFILL_ROWS` | choice | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_ROT_LUT_RELEASE_PAGE_CACHE` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_ROWS_FUSED` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_SOURCE` | text | site | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_UPLOAD_EARLY` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_VALU_AHEAD` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_ROT_LUT_WMMA_M16` | choice | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_ROT_LUT_WMMA_PIPELINE` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_ROUTER_CHUNK256` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_LOADERS16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_ONE_ROW_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |

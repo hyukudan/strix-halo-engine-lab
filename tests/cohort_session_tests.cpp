@@ -1084,6 +1084,31 @@ void exercise_graph_route_accounting() {
     check(window.captures == 1U && window.launches == 2U && window.replays == 1U &&
           counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 7U && counts.windows_admitted == 1U,
           "graph fusion counted recording work or lost a replay");
+    {
+        const ex::GraphRouteScope route(ex::GraphRoute::cohort);
+        graph.launched();
+        check(window.launches == 2U, "shared replay charged to the recording route");
+        const ex::GraphCaptureWatch watch;
+        const ex::BorrowedRouteCounters borrowed;
+        bool restored = false;
+        std::thread worker([&] {
+            borrowed.run([] {
+                ex::GraphRouteCounter segment;
+                {
+                    const ex::GraphRecording recording;
+                    segment.installed(recording);
+                }
+                segment.launched();
+                segment.launched();
+            });
+            restored = ex::current_graph_route() == ex::GraphRoute::untracked;
+        });
+        worker.join();
+        const auto receipt = sv::route_counters_json(counts, 1U);
+        const auto* cohort = receipt.find("graphs")->find("cohort");
+        check(restored && watch.captured() && cohort->find("captures")->as_double() == 1.0 &&
+              cohort->find("replays")->as_double() == 2.0, "worker graph attribution and scope restoration");
+    }
     ex::GraphRouteCounter joined;
     {
         const ex::GraphRouteScope route(ex::GraphRoute::speculative_full_step);
@@ -1092,7 +1117,7 @@ void exercise_graph_route_accounting() {
         joined.installed(recording);
     }
     joined.launched();
-    check(window.launches == 2U && counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 9U,
+    check(window.launches == 2U && counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 11U,
           "a graph included in a capture must count its fused work through the containing graph");
 }
 

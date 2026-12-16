@@ -356,7 +356,25 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
-    auto out = p::resolve(profile_engine(), inputs);
+    // Only the routed overlay benchmark may run these FAST cells outside
+    // their receipts. Keep entries alive for the lifetime of the resolution.
+    static constexpr auto routed_trial = [] {
+        auto table = profile_table;
+        for (auto& row : table)
+            if (row.name == std::string_view("d1_prefill") || row.name == std::string_view("decoder_replay"))
+                row.runnable[static_cast<unsigned>(p::Name::fast)] = true;
+        return table;
+    }();
+    // Resolution::json retains a pointer to the engine as well as its rows.
+    static const auto trial_engine = [] {
+        auto engine = profile_engine();
+        engine.table = routed_trial;
+        return engine;
+    }();
+    const bool trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) && prompt_tokens >= 2048U &&
+        prompt_tokens <= 12288U && lanes == 1U &&
+        std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
+    auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
@@ -544,7 +562,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         namespace hy = strix::weight::hybrid_rot_lut;
         const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kRoutedFamily, env, r.profile->profile, baseline);
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
-        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kRoutedFamily, hybrid));
+        if (hybrid.request.on() || hybrid.decline) {
+            const char* dense6 = env("STRIX_DS41_ROT_LUT_DENSE6");
+            const auto family = strix::ds41::hybrid_rot_lut::batch_family(
+                app == App::serve && dense6 && std::string_view(dense6) == "1" &&
+                !set(env("STRIX_DS41_TRELLIS")) && !set(env("STRIX_DS41_TRELLIS_MIX")), hybrid.request.tier);
+            notice(hy::describe(family, hybrid));
+        }
     }
     {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
         // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set
@@ -623,21 +647,44 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     if (zero(env("STRIX_DS41_TRELLIS_MIX"))) r.unset_env.emplace_back("STRIX_DS41_TRELLIS_MIX");
     const bool want_trellis = app != App::prefill;
     const std::string model_rev = (!model.empty() && probe.gguf_source_revision) ? probe.gguf_source_revision(model) : std::string();
+    const std::string eff_model_rev = !model_rev.empty() ? model_rev : infer_source_revision_from_filename(model);
+    const bool model_is_1214 = eff_model_rev == strix::deepseek41::pinned_source_revision_1214;
+    if (set(overlay_env) && !zero(overlay_env)) {
+        const auto file = std::filesystem::path(overlay_env).filename().string();
+        if (file == "c-lm4-1214.gguf" || file == "c-nl4-1214.gguf" || file == "c-cb4-1214.gguf")
+            notice("explicit 4.5 bpw overlay " + file + " tier=" + std::string(strix::profile::name(r.profile->profile)) +
+                   " unqualified (gate_v2 pending)");
+    }
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
-        auto overlay = overlay_auto ? find("c-u6.gguf", false) : std::string();
+        std::string overlay, overlay_name, overlay_declined, trellis_declined;
+        if (overlay_auto) {
+            std::vector<const char*> overlay_candidates;
+            if (model_is_1214) {
+                overlay_candidates.push_back("c-u6-1214.gguf");
+            }
+            overlay_candidates.push_back("c-u6.gguf");
+            for (const char* cand : overlay_candidates) {
+                const auto path = find(cand, false);
+                if (path.empty()) continue;
+                if (!model.empty()) {
+                    const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(path) : std::string();
+                    if (!pack_matches_base_revision(model_rev, model, ov_rev, path)) {
+                        if (overlay_declined.empty()) overlay_declined = path;
+                        continue;
+                    }
+                }
+                overlay = path;
+                overlay_name = cand;
+                overlay_declined.clear();
+                break;
+            }
+            if (overlay.empty() && !overlay_declined.empty())
+                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
+        }
         auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
         auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
-        std::string overlay_declined, trellis_declined;
-        if (!overlay.empty() && !model.empty()) {
-            const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(overlay) : std::string();
-            if (!pack_matches_base_revision(model_rev, model, ov_rev, overlay)) {
-                overlay_declined = overlay;
-                overlay.clear();
-                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
-            }
-        }
         if (!k4.empty() && !k5.empty() && !model.empty()) {
             const std::string k4_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k4) : std::string();
             const std::string k5_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k5) : std::string();
@@ -677,7 +724,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         else if (!overlay_auto) r.packs.emplace_back(std::string("overlay source=explicit path=") + overlay_env);
         else if (!overlay_declined.empty())
             r.packs.emplace_back("overlay source=declined path=" + overlay_declined + " reason=checkpoint revision mismatch");
-        else if (!overlay.empty()) r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=c-u6.gguf found");
+        else if (!overlay.empty())
+            r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=" +
+                                 (overlay_name.empty() ? std::string("c-u6.gguf") : overlay_name) + " found");
         else r.packs.emplace_back("overlay source=missing reason=c-u6.gguf " + where);
         const char* mix_env = env("STRIX_DS41_TRELLIS_MIX");
         if (!want_trellis) r.packs.emplace_back("trellis source=off reason=prefill app (EP prefill keeps the dense path)");

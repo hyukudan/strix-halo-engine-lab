@@ -9,7 +9,7 @@
 //                   and rollback are laid out for it. Never changes with the step width.
 //   qualified_rows  the widest step with a device qualification (STRIX_DS41_BATCH_ROWS16=1).
 //   physical_rows   the widest step the forward, the rank packets and the control frame carry. A step above
-//                   qualified_rows is explicit (STRIX_DS41_BATCH_ROWS), greedy only, and admitted against the
+//                   qualified_rows is explicit (STRIX_DS41_BATCH_ROWS) and admitted against the
 //                   rank's residency budget.
 //
 // A step of R rows is one pass over the weights and one exchange per join for every row. Inside it, the kernel sites
@@ -52,9 +52,9 @@ inline constexpr std::uint32_t physical_rows = 64;
 inline constexpr std::uint32_t site_part_rows = 16;
 inline constexpr std::uint32_t router_part_rows = 8;
 // Sampled rows of one step: their indices travel in a 32-bit mask of the control frame and their logits in one
-// exchange sized for qualified_rows rows.
+// exchange sized for the configured row capacity.
 inline constexpr std::uint32_t sampled_mask_rows = 32;
-inline constexpr std::uint32_t sampled_rows_per_step = qualified_rows;
+inline constexpr std::uint32_t sampled_rows_per_step = sampled_mask_rows;
 static_assert(segment_rows <= qualified_rows && qualified_rows <= physical_rows && physical_rows % segment_rows == 0U);
 
 // ---- the step's row limit ----
@@ -151,12 +151,9 @@ struct RowParts {
     return out;
 }
 
-// A forward that reserves the sampled head (BatchForwardOptions::sampling) keeps its step limit at qualified_rows: a
-// wider step has no mask bit for its rows past sampled_mask_rows and one exchange of sampled_rows_per_step rows of
-// logits, and the step planners do not place sampled rows. The forward refuses the combination at load, so a wide step
-// carries greedy rows only and no cohort fails inside a step.
+// Every physical row must be addressable by the control frame when sampling is enabled.
 [[nodiscard]] constexpr bool sampling_admitted(std::uint32_t row_limit, bool sampling) noexcept {
-    return !sampling || row_limit <= qualified_rows;
+    return !sampling || row_limit <= sampled_rows_per_step;
 }
 // The sampled rows of a step the forward takes: every index below the wire mask, at most sampled_rows_per_step of them.
 [[nodiscard]] constexpr bool sampled_rows_admitted(std::uint64_t sampled_mask, std::uint32_t rows) noexcept {

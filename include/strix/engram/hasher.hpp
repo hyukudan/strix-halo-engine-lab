@@ -33,6 +33,8 @@ public:
     [[nodiscard]] std::uint32_t columns() const noexcept { return spec_.columns(); }
     // Appends `token` to the sequence and writes its rows, [layer][column] (layers() * columns()).
     void push(std::uint32_t token, std::span<std::uint64_t> rows);
+    // Replay or a peer-owned position needs the same validated history but consumes no table rows.
+    void advance(std::uint32_t token) { history_.push_back(compressed(token)); }
     // Rows of every token of a sequence starting at position 0 (prompt): [token][layer][column].
     [[nodiscard]] std::vector<std::uint64_t> hash_sequence(std::span<const std::uint32_t> tokens);
     [[nodiscard]] std::uint64_t positions() const noexcept { return history_.size(); }

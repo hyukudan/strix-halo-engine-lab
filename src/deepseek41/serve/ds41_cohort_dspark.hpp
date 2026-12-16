@@ -137,8 +137,15 @@ public:
         }
         device_.settle_group();
     }
-    auto draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor, std::uint32_t depth) {
-        (void)prepare_draft(slot, history, anchor);
+    auto draft(std::uint32_t slot, std::span<const std::uint32_t> history, std::uint32_t anchor, std::uint32_t depth,
+               bool grouped = false) {
+        if (grouped) {
+            const DraftLaneView lane{slot, history, anchor};
+            std::uint32_t at = 0;
+            prepare_drafts(std::span(&lane, 1U), std::span(&at, 1U));
+        } else {
+            (void)prepare_draft(slot, history, anchor);
+        }
         return device_.draft(anchor, false, nullptr, depth);
     }
 

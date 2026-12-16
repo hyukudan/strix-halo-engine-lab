@@ -96,6 +96,36 @@ shared planner's window at R rows. The target decides every committed token.
   width 8,192 with five rows), `q8_rows_kernel` reads the weight once for up to 8 rows and the activations
   from memory; per (row, output) it is the declared Q8_0 product, so the bits do not change
   (`STRIX_DS41_DSPARK_WIDE_ROWS=0|1|2`: off, when needed (default), every multi-row linear).
+- **Cohort with one live request.** Two drafting ranks divide slots. Only the owner
+  holds the surviving slot’s committed taps, draft rings and vocabulary edits. A local
+  lead proposal can also skip the follower call. Splitting the head here would require
+  mirrored contexts and a collective proposal decision. Keep the owner protocol.
+  With `--dspark-vocab full`, the owner remains eligible for its per-context shortlist
+  (`STRIX_DS41_DSPARK_SHORTLIST=0` disables it). `STRIX_DS41_DSPARK_GROUP_PREP=1`
+  also groups a lone slot’s tap flush and vocabulary updates before its ordinary draft.
+  The default is off. At shutdown each rank reports grouped C1 calls and aggregate
+  shortlist and full-head counts. Check these on a C1-only run to isolate the domain.
+- **HIP batch target graphs (experimental, off by default).** Set `STRIX_DS41_BATCH_GRAPHS=1`
+  on both ranks to cache fixed Q8 query and KV projections, router and expert segments
+  per layer, and the integer hybrid head. The split shared-expert path captures only the
+  routed expert segment of the FFN. Position-dependent attention, Engram reads, host
+  copies and transport remain eager. Layer timing and tracing disable capture.
+  `--no-graphs` vetoes both batch and draft capture, including the existing non-hybrid
+  head. Shapes are shared across routes. Each cache falls back to eager after
+  64 recaptures of evicted keys. Receipts count submissions and recaptures by route. Cohort steps wider than a single
+  verify window use `cohort_wide`. Native shutdown reports target counts separately
+  from drafts. Verify complete IDs, logits and state against eager on both ranks before
+  using timing results. Device identity and performance qualification remain open.
+- **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
+  drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
+  Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,
+  single-head domains and device-gated candidate chains. With an active shortlist, head and
+  chain submissions stay eager to preserve capacity for stable stages. Ring attention, variable extra rows,
+  transfers and rank exchanges stay outside capture. A failed capture runs eagerly. Launch errors
+  propagate. Cohort receipts count graph segments under `draft` (single) and `draft_lanes`
+  (packed passes). Native batch reports draft totals at shutdown. The device test
+  `strix-hip-ds41-dspark-tests` needs both model files for the eager/replay comparison.
+  Pair identity and complete-workload timing remain open.
 - **Batched draft (opt-in, `STRIX_DS41_DSPARK_BATCH_1PASS=1`):** `DeviceDrafter::draft_batch` with two or more
   contexts runs one forward per pass of up to `STRIX_DS41_DSPARK_BATCH_LANES` contexts (default 16, at most 48)
   instead of one draft per context. The stateless operations (hyper-connection sites, norms, A8 quantization, the
@@ -148,16 +178,22 @@ shared planner's window at R rows. The target decides every committed token.
   (`Drafter::add_context`, `DeviceDrafter::add_vocabulary`). `STRIX_DS41_DSPARK_VOCAB=full|<N>|auto:<dir>|files:...`.
   A restricted vocabulary is a draft-only identity; the target's output is unchanged.
 - **Shortlist head (default on, `STRIX_DS41_DSPARK_SHORTLIST=0` restores the full head; read at construction).** A full-vocabulary
-  `set_vocabulary` of a drafter with one context on one rank takes the shared shortlist domain
+  `set_vocabulary` of a drafter with one or more contexts on a single rank takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
-  `include/strix/spec/dflash/shortlist_head.hpp`). The head reads ids `[0, static_rows)` in place from the resident
+  `include/strix/spec/dflash/shortlist_head.hpp`). Each context owns its own shortlist domain and packed extra-row
+  buffer. Two-rank split heads use the full vocabulary for dynamic domains because
+  prompt history can differ between owners. Explicit restricted vocabularies remain unchanged.
+  Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
+  per-context extra rows) coalesce into one shared core head pass while each lane scores its own extra rows into its
+  own context buffer. The head reads ids `[0, static_rows)` in place from the resident
   Q8_0 head, the control range (the tokenizer's added-token block) and up to `dynamic_rows` gathered rows of the
   prompt's and the committed stream's other ids. `add_vocabulary` feeds the domain: ids reported before the first
   draft are prompt context, later ids are committed ids, scored against the head as it stood. A full table rewrites
-  one slot in place (second chance), so the gathered rows stay bounded. The draft after a miss, or after
+  one slot in place (second chance), so the gathered rows stay bounded (honoring open `GROUP_PREP` leases without
+  mid-group stream syncs). The draft after a miss, or after
   `miss_trigger` misses in the last `miss_window` committed ids, runs the full head. The policy values are model data
   (`[drafter.policy.block_shortlist]`; `STRIX_DS41_DSPARK_SHORTLIST_ROWS` / `STRIX_DS41_DSPARK_SHORTLIST_SLOTS` override the static rows and
-  slots). An explicit restricted vocabulary, several contexts (`set_sequences`) or a split head keep the incumbent
+  slots). An explicit restricted vocabulary or invalid world count keeps the incumbent
   domain (`shortlist_stats().reason`). With the defaults (32,768 static + 1,280 control + 8,192 slots), a shortlist
   draft reads 42,240 of 129,280 head rows. Prediction from bytes alone: about 452 MiB less head traffic per draft,
   about 2.2 ms at 215 GB/s, before the cost of the full-head drafts that follow misses. It is a draft identity

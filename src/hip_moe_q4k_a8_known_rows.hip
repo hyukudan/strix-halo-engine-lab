@@ -35,7 +35,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/prefill_moe_policy.hpp"
 #include "strix/cohort_step_plan.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/hip_arch_caps.hpp"
 #include "moe_core/grouped_policy.hpp"
 #include "moe_core/decode_schedule.hpp"
@@ -245,7 +245,7 @@ __device__ Coefficient coefficient(const unsigned char* packed,unsigned c,unsign
 __device__ __forceinline__ float paired(Coefficient q,int4 a0,int4 a1,int s0,int s1,float e0,float e1) {
     int r0=dot(a0.x,q.low.x,0);r0=dot(a0.y,q.low.y,r0);r0=dot(a0.z,q.low.z,r0);r0=dot(a0.w,q.low.w,r0);
     int r1=dot(a1.x,q.high.x,0);r1=dot(a1.y,q.high.y,r1);r1=dot(a1.z,q.high.z,r1);r1=dot(a1.w,q.high.w,r1);
-    r0+=strix::qwen_dpp::xor32(r0, 1);r1+=strix::qwen_dpp::xor32(r1, 1);
+    r0+=strix::hip_wave32_dpp::xor32(r0, 1);r1+=strix::hip_wave32_dpp::xor32(r1, 1);
     const int i0=static_cast<int>(q.scale0)*r0,i1=static_cast<int>(q.scale1)*r1;
     const int j0=static_cast<int>(q.minimum0)*s0,j1=static_cast<int>(q.minimum1)*s1;
     const float u0=q.d*static_cast<float>(i0),v0=q.dm*static_cast<float>(j0),t0=u0-v0;
@@ -343,8 +343,8 @@ __global__ void project_csr(const unsigned char* gate,const unsigned char* up,De
     }
 #pragma unroll
     for(unsigned a=0;a<Rows;++a)if(begin+a<end) {
-        acc_gate[a]=acc_gate[a]+strix::qwen_dpp::xor32(acc_gate[a], 2);acc_gate[a]=acc_gate[a]+strix::qwen_dpp::xor32(acc_gate[a], 4);
-        acc_up[a]=acc_up[a]+strix::qwen_dpp::xor32(acc_up[a], 2);acc_up[a]=acc_up[a]+strix::qwen_dpp::xor32(acc_up[a], 4);
+        acc_gate[a]=acc_gate[a]+strix::hip_wave32_dpp::xor32(acc_gate[a], 2);acc_gate[a]=acc_gate[a]+strix::hip_wave32_dpp::xor32(acc_gate[a], 4);
+        acc_up[a]=acc_up[a]+strix::hip_wave32_dpp::xor32(acc_up[a], 2);acc_up[a]=acc_up[a]+strix::hip_wave32_dpp::xor32(acc_up[a], 4);
         if(c==0U) {
             const auto r=csr.rows[begin+a],slot=csr.slots[begin+a];
             view.output[r][(slot*2U)*outputs+out]=acc_gate[a];view.output[r][(slot*2U+1U)*outputs+out]=acc_up[a];
@@ -367,7 +367,7 @@ __device__ __forceinline__ float paired_q5k(uint4 hd,uint4 q,uint4 qh,unsigned p
         ((q.w>>4U)&mask)|(((qh.w>>g1)&0x01010101U)<<4U)};
     int r0=dot(a0.x,q0.x,0);r0=dot(a0.y,q0.y,r0);r0=dot(a0.z,q0.z,r0);r0=dot(a0.w,q0.w,r0);
     int r1=dot(a1.x,q1.x,0);r1=dot(a1.y,q1.y,r1);r1=dot(a1.z,q1.z,r1);r1=dot(a1.w,q1.w,r1);
-    r0+=strix::qwen_dpp::xor32(r0, 1);r1+=strix::qwen_dpp::xor32(r1, 1);
+    r0+=strix::hip_wave32_dpp::xor32(r0, 1);r1+=strix::hip_wave32_dpp::xor32(r1, 1);
     const int i0=static_cast<int>(factor(hd,g0,false))*r0,i1=static_cast<int>(factor(hd,g1,false))*r1;
     const int j0=static_cast<int>(factor(hd,g0,true))*s0;
     const int j1=static_cast<int>(factor(hd,g1,true))*s1;
@@ -467,7 +467,7 @@ __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,
 #pragma unroll
         for(unsigned a=0;a<G;++a)if(group+a<count) {
 #pragma unroll
-            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 2);acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 4);}
+            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 2);acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);}
             if constexpr(A8Down) {
                 if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
             } else if(c==0U) {
@@ -492,13 +492,13 @@ __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,
                     const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
                     if(bad!=0){if constexpr(a8_float_witness)view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
                     float x=fabsf(hv);
-                    for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+                    for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
                     const bool tiny=x>0.0F && x<0x1p-119F;
                     const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
                     const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
                     const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
                     int sum=code;
-                    for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+                    for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
                     if constexpr(a8_float_witness)view.output[r][at]=hv;
                     view.down_codes[r][slot*outputs+feature]=static_cast<signed char>(code);
                     if(lane==0){view.down_deltas[r][slot*(outputs/32U)+blockIdx.x]=delta;view.down_sums[r][slot*(outputs/32U)+blockIdx.x]=sum;}
@@ -774,8 +774,8 @@ __global__ __launch_bounds__(256) void down_window(const unsigned char* weights,
     }
 #pragma unroll
     for(unsigned a=0;a<Rows;++a)if(a<count) {
-        acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 1);
-        acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 2);
+        acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 1);
+        acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 2);
         if(owner==0U)view.rawdots[csr.rows[begin+a]][csr.slots[begin+a]*hidden+row]=acc[a];
     }
 }
@@ -844,8 +844,8 @@ __global__ __launch_bounds__(256) void project_window_q20(const unsigned char* g
 #pragma unroll
         for(unsigned a=0;a<G;++a)if(group+a<count) {
 #pragma unroll
-            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 2);
-                acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 4);}
+            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 2);
+                acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);}
             if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
         }
         __syncthreads();
@@ -858,13 +858,13 @@ __global__ __launch_bounds__(256) void project_window_q20(const unsigned char* g
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
             if(bad!=0){if constexpr(a8_float_witness)view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
             float x=fabsf(hv);
-            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
             const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
             const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
-            for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
             if constexpr(a8_float_witness)view.output[r][at]=hv;
             view.down_codes[r][slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){view.down_deltas[r][slot*(outputs/32U)+blockIdx.x]=delta;view.down_sums[r][slot*(outputs/32U)+blockIdx.x]=sum;}
@@ -906,8 +906,8 @@ __global__ __launch_bounds__(256) void down_window_q20(const unsigned char* weig
     }
 #pragma unroll
     for(unsigned a=0;a<Rows;++a)if(a<count) {
-        acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 1);
-        acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 2);
+        acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 1);
+        acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 2);
         if(owner==0U)view.rawdots[csr.rows[begin+a]][csr.slots[begin+a]*hidden+row]=acc[a];
     }
 }
@@ -1034,7 +1034,7 @@ __global__ __launch_bounds__(256) void project_quantized_prefill(const unsigned 
 #pragma unroll
         for(unsigned a=0;a<G;++a)if(group+a<count) {
 #pragma unroll
-            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 2);acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 4);}
+            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 2);acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);}
             if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
         }
         // Serial down_activation_quantize for group tile_index of each staged (row, slot).
@@ -1049,13 +1049,13 @@ __global__ __launch_bounds__(256) void project_quantized_prefill(const unsigned 
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
             if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
             float x=fabsf(hv);
-            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
             const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
             const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
-            for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
             output[at_slot]=hv;
             at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
@@ -1106,8 +1106,8 @@ __global__ __launch_bounds__(256) void project_quantized_prefill_q20(const unsig
 #pragma unroll
         for(unsigned a=0;a<G;++a)if(group+a<count) {
 #pragma unroll
-            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 2);
-                acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 4);}
+            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 2);
+                acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);}
             if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
         }
         __syncthreads();
@@ -1121,13 +1121,13 @@ __global__ __launch_bounds__(256) void project_quantized_prefill_q20(const unsig
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
             if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
             float x=fabsf(hv);
-            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
             const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
             const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
-            for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
             output[at_slot]=hv;
             at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
@@ -1170,8 +1170,8 @@ __global__ __launch_bounds__(256) void down_prefill_q20(const unsigned char* wei
         }
 #pragma unroll
         for(unsigned a=0;a<Rows;++a)if(first+a<count) {
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 1);
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 2);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 1);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 2);
             if(owner==0U)at(view.rawdots,csr.rows[begin+first+a])[csr.slots[begin+first+a]*hidden+row]=acc[a];
         }
     }
@@ -1221,8 +1221,8 @@ __device__ __forceinline__ void project_iq_body(const unsigned char* gate,const 
 #pragma unroll
         for(unsigned a=0;a<G;++a)if(group+a<count) {
 #pragma unroll
-            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 2);
-                acc[m][a]=acc[m][a]+strix::qwen_dpp::xor32(acc[m][a], 4);}
+            for(unsigned m=0;m<2U;++m){acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 1);acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 2);
+                acc[m][a]=acc[m][a]+strix::hip_wave32_dpp::xor32(acc[m][a], 4);}
             if(c==0U){tile[0][a][out%32U]=acc[0][a];tile[1][a][out%32U]=acc[1][a];}
         }
         __syncthreads();
@@ -1240,13 +1240,13 @@ __device__ __forceinline__ void project_iq_body(const unsigned char* gate,const 
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
             if(bad!=0){if constexpr(a8_float_witness || Prefill)output[at_slot]=g;if(lane==0){atomicOr(status,projection_nonfinite);if constexpr(Prefill)atomicOr(csr.summary,projection_nonfinite);}continue;}
             float x=fabsf(hv);
-            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::hip_wave32_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
             const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
             const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
-            for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::hip_wave32_dpp::xor32(sum, stride);
             if constexpr(a8_float_witness || Prefill)output[at_slot]=hv;
             down_codes[slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){down_deltas[slot*(outputs/32U)+tile_index]=delta;down_sums[slot*(outputs/32U)+tile_index]=sum;}
@@ -1307,8 +1307,8 @@ __device__ __forceinline__ void down_iq_body(const unsigned char* weights,const 
         }
 #pragma unroll
         for(unsigned a=0;a<Rows;++a)if(first+a<count) {
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 1);
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 2);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 1);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 2);
             if(owner==0U) {
                 float* raw;
                 if constexpr(Prefill)raw=at(view.rawdots,csr.rows[begin+first+a]);else raw=view.rawdots[csr.rows[begin+first+a]];
@@ -1391,8 +1391,8 @@ __global__ __launch_bounds__(256) void down_prefill(const unsigned char* weights
         }
 #pragma unroll
         for(unsigned a=0;a<Rows;++a)if(first+a<count) {
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 1);
-            acc[a]=acc[a]+strix::qwen_dpp::xor32(acc[a], 2);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 1);
+            acc[a]=acc[a]+strix::hip_wave32_dpp::xor32(acc[a], 2);
             if(owner==0U)at(view.rawdots,csr.rows[begin+first+a])[csr.slots[begin+first+a]*hidden+row]=acc[a];
         }
     }
@@ -1474,7 +1474,7 @@ __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsign
     const auto* x=reinterpret_cast<const unsigned short*>(at(v.input,r));
     float m=0.0F;
     for(unsigned k=t;k<hidden;k+=256U)m=fmaxf(m,fabsf(__uint_as_float(static_cast<unsigned>(x[k])<<16U)));
-    for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+    for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
     if((t&31U)==0U)wave_max[t/32U]=m;
     __syncthreads();
     if(t==0U) {
@@ -2388,7 +2388,7 @@ struct W4a4View {
         float m=0.0F;
 #pragma unroll
         for(unsigned j=0;j<4U;++j){out[32U*j]=h[j];m=fmaxf(m,fabsf(h[j]));}
-        for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m,stride));
+        for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m,stride));
         if(lane==0U)atomicMax(reinterpret_cast<unsigned*>(at(rows.down_sums,r))+slot,__float_as_uint(m));
     }
 };

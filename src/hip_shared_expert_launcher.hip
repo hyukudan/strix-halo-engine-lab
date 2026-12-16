@@ -12,7 +12,7 @@
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
 #include "core/strided_ahead.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
@@ -643,7 +643,7 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 #pragma unroll
     for(unsigned distance=16;distance>0;distance/=2){
 #pragma unroll
-        for(unsigned local=0;local<8;++local){const float partner=strix::qwen_dpp::down_tree32(partial[local],distance);if(lane<distance)partial[local]=shared_q8_legacy_tree_add(partial[local],partner);}
+        for(unsigned local=0;local<8;++local){const float partner=strix::hip_wave32_dpp::down_tree32(partial[local],distance);if(lane<distance)partial[local]=shared_q8_legacy_tree_add(partial[local],partner);}
     }
     if(lane==0){partial[0]=shared_q8_legacy_tree_add(partial[0],partial[4]);partial[1]=shared_q8_legacy_tree_add(partial[1],partial[5]);partial[2]=shared_q8_legacy_tree_add(partial[2],partial[6]);partial[3]=shared_q8_legacy_tree_add(partial[3],partial[7]);partial[0]=shared_q8_legacy_tree_add(partial[0],partial[2]);partial[1]=shared_q8_legacy_tree_add(partial[1],partial[3]);partial[0]=shared_q8_legacy_tree_add(partial[0],partial[1]);}
     return partial[0];
@@ -1567,7 +1567,7 @@ __device__ __forceinline__ void shared_rows_q8_dot(
         for (unsigned row = 0; row < Rows; ++row) {
 #pragma unroll
             for (unsigned local = 0; local < 8U; ++local) {
-                const float partner = strix::qwen_dpp::down_tree32(partial[row][local], distance);
+                const float partner = strix::hip_wave32_dpp::down_tree32(partial[row][local], distance);
                 if (lane < distance)
                     partial[row][local] = shared_q8_legacy_tree_add(partial[row][local], partner);
             }

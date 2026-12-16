@@ -8,7 +8,7 @@
 #include "strix/levers.hpp"
 #include "moe_core/route.hpp"
 #include "moe_core/shared_router_gate.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "moe_core/route_validation.hpp"
 #include "moe_core/router_wmma_tiles.hpp"
@@ -307,7 +307,7 @@ struct InsertRoutePolicy {
 struct WaveRoutePolicy : InsertRoutePolicy {
     static constexpr std::uint32_t candidates = kWaveCandidates, wave = kRouterWave;
     template <class T>
-    __device__ static T xor32(T value, int mask) { return strix::qwen_dpp::xor32(value, mask); }
+    __device__ static T xor32(T value, int mask) { return strix::hip_wave32_dpp::xor32(value, mask); }
 };
 
 struct BlockWaveRoutePolicy : WaveRoutePolicy {
@@ -827,7 +827,7 @@ __device__ __forceinline__ void wave_route_select_row(const float* workspace, st
         if (lane + kRouterWave * i < expert_count) maximum = fmaxf(maximum, p[i]);
 #pragma unroll
     for (std::uint32_t mask = kRouterWave / 2U; mask > 0; mask >>= 1U)
-        maximum = fmaxf(maximum, strix::qwen_dpp::xor32(maximum, static_cast<int>(mask)));
+        maximum = fmaxf(maximum, strix::hip_wave32_dpp::xor32(maximum, static_cast<int>(mask)));
 #pragma unroll
     for (std::uint32_t i = 0; i < kWaveCandidates; ++i)
         if (lane + kRouterWave * i < expert_count) p[i] = expf(p[i] - maximum);

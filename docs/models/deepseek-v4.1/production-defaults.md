@@ -4,12 +4,116 @@ From the P17.1 timing campaign (3 interleaved rounds per arm, every arm's tokens
 reference). Code defaults change only what was measured as a gain and is exact; the production identity needs the
 deployment's environment (pack paths), listed below.
 
+## Experimental routed rot-lut prefill
+
+Set both ranks identically before startup. Changes to these controls
+require a restart. Native bitwise identity and timing are pending.
+
+- `STRIX_ROT_LUT_WMMA_PIPELINE=1` prefetches the next weight panel and
+  gives four-way walks wave-private activation planes. The four waves
+  read adjacent K groups and transpose them in alternating LDS buffers.
+  Default off. Check generated occupancy and spills before device timing.
+- `STRIX_ROT_LUT_WMMA_M16=1` selects 16-row HIP integer WMMA tiles for
+  grouped walks with at least two lane buckets, including verification.
+  Groups longer than 16 repeat weight decoding for the next tile.
+  Set to `0` (default) for the original 32-row tiles. With `auto`, each
+  launch uses M16 below 16 pair slots per bank expert and M32 otherwise.
+  Restart to change the policy. Device compaction can reduce actual occupancy.
+- `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
+  the two halves of a 32-row tile. Both consume a single decoded weight
+  panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline
+  off. Other shapes and pipeline mode use the original M32 path. Longer
+  groups still need another panel per 32 rows. Compare against `1` and
+  `0` with the same window and arithmetic.
+- `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
+  from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
+  The memory estimate uses the same limit. This can
+  increase peak memory or reduce the admitted prompt capacity. Set to `256`
+  to restore the original bound.
+
+Split prefill stages the signed rotated A8 input before the shared expert.
+The gather carries one FP32 step per 64 codes plus route IDs and weights.
+When all layers use external banks, a requested joint pass must fit the
+private window and the task chunk. Otherwise peer and own rows run separately.
+Both forms write down projections to the original route slots before reduction.
+Below 64 rows the untiled dot4 walk can borrow the batch CSR with
+`STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
+
+### Routed D1 and replay benchmark
+
+For a fresh, single-sequence prompt with routed rot-lut layers, start
+both ranks with `--profile fast --allow-pending` to test D1 and bounded
+decoder replay of 512 rows from 2,048 through 12,288 tokens. The ordinary
+FAST bands remain 4,096 through 32,768 for D1 and 8,128 through 8,192
+for replay. Outside those bands the trial cells are unqualified.
+Omit `--allow-pending` to restore the normal bands. EXACT is unchanged.
+
+Both ranks must admit the complete prompt and composition. Size the
+prefill piece for the full input, disable prefix reuse for timing and
+check the reported `d1+r512` route. Snapshots, resumed prompts and a
+drafter seed wider than the replay bound can prevent replay. Explicit
+arithmetic overrides can bypass profile admission.
+
+## Experimental batch decode projections
+
+`STRIX_DS41_ROT_LUT_DENSE6=1` lets the HIP batch server use the integer
+rot-lut6 overlay in FAST or TURBO. Restart both ranks. Default off.
+`STRIX_HYBRID_ROT_LUT_ROLES` selects `dense` and/or `shared-expert`.
+The loader checks the following groups independently per active GGUF layer.
+
+| Role | Required matrices | Input and output |
+| --- | --- | --- |
+| dense | `attn_q_a`, `attn_kv` | Full hidden input (one shared A8 pack) to query rank and one KV head |
+| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Shared A8 pack for gate and up, fused model-clamped FP32 SwiGLU into A8 for down (or row-split halves under `STRIX_DS41_BATCH_SHARED=split` with fused half-activation A8 pack) |
+
+Missing, non-six-bit or shape-incompatible members keep the whole group
+on its incumbent path. Under `STRIX_DS41_BATCH_SHARED=split`, each rank
+uploads only its row half of `ffn_gate_shexp`, `ffn_up_shexp` (`I/2` rows)
+and `ffn_down_shexp` (`H/2` rows). This halves the matrix rows resident per rank.
+Each rank sends `R * (I/2) * sizeof(float)` bytes of FP32 activations before
+local A8 packing. The net bandwidth effect requires a two-rank measurement. Integer launches use the wave-parallel lane schedule
+(`rows_valu`) up to 8 rows and `tile_iu8` above.
+`STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` (default `0`, unlimited) optionally
+caps the step row count `R` routed to rot-lut6 (e.g. `=4` uses rot-lut6
+for `R <= 4` and the resident incumbent weights for `R > 4`). A trellis
+configuration disables both groups. The grouped or partitioned projections
+`q_b`, `o_a` and `o_b`, compressor, indexer and drafter are unchanged.
+Device prefill keeps its own weights. The overlay increases residency by
+the selected matrices (half rows for split shared experts), input packs
+and two intermediate FP32 buffers (`2 * W * I` floats) for shared experts.
+The server records the effective sites, split mode, row cap and pack
+digest in rank agreement and cache identity. This changes logits and needs
+a quality gate and measured gain before promotion.
+
+### Dense 4.5 bpw overlay (CB4 / LM4) for revision-tagged checkpoints
+
+The dense trunk (`attn_q_a`, `attn_kv`, `attn_q_b`, `attn_output_a`,
+`attn_output_b`, `ffn_{gate,up,down}_shexp`, and `output.weight`) can be
+packed to 4.5 bpw CB4 (18 bytes per 32 weights, per-tensor 16-entry int8
+codebook) via `tools/ds41_requant/requant.py`:
+
+```bash
+python3 tools/ds41_requant/requant.py MODEL.gguf c-lm4-1214.gguf \
+  --identity ds41-1214-lm4-v1 \
+  --spec "attn=lm4,sh=lm4,head=u6" \
+  --jobs 16
+```
+
+`requant.py` automatically copies `general.source.revision` from `MODEL.gguf`
+(overridable via `--source-revision`) and writes both `general.source.revision`
+and `ds41.requant.source_revision` so checkpoint-revision checks admit the
+overlay only for its matching checkpoint. Automatic discovery checks `c-u6-1214.gguf` before
+`c-u6.gguf` for revision 1214. The 4.5 bpw LM4, NL4 and CB4 packs require
+an explicit `STRIX_DS41_OVERLAY` on every tier pending quality qualification.
+The separate BatchForward rot-lut dense binding requires six-bit sites.
+`STRIX_DS41_BATCH_PACKED=0` disables the default packed batch layout.
+
 ## Code defaults (unset = on)
 
 | setting | default | off | effect (P17.1 campaign) |
 |---|---|---|---|
 | `STRIX_DS41_PREPARED_LOAD` | discover exact matching per-node pack ([layout and preparation](prepared-load.md)) | `=0`; explicit directory overrides discovery | R1 tokens identical; default discovery vs `=0` whole-run wall -22.1 s mean (66.0 -> 43.8 s; explicit directory -20.6 s), fresh-process ABBA x2, two Strix Halo nodes, production identity, TP packed accepted on both ranks (72 GiB/node) |
-| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest step | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
+| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest qualified step ([explicit widths](batch-rows16.md)) | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
 | `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |

@@ -45,7 +45,7 @@
 #include "strix/levers.hpp"
 #include "strix/lever.hpp"
 #include "core/row_layout.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/prefill_moe_policy.hpp"
 #include "strix/profile/all_on_engaged.hpp"
@@ -831,7 +831,7 @@ __device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32
     for(unsigned distance=16;distance>0;distance>>=1U) {
 #pragma unroll
         for(unsigned j=0;j<8;++j) {
-            const auto neighbor=strix::qwen_dpp::down_tree32(partial[j], distance);
+            const auto neighbor=strix::hip_wave32_dpp::down_tree32(partial[j], distance);
             if(lane<distance) partial[j]+=neighbor;
         }
     }

@@ -12,6 +12,7 @@
 // that their launchers refuse with hipErrorNotSupported, prints a SKIP line, and compares the lane schedule and the
 // input packs with the host reference.
 #include "core/iu4r.hpp"
+#include "ops/glu/glu_device.hpp"
 #include "core/lowprec_hip/rot_lut4_g32_kernels.hpp"
 
 #include <cmath>
@@ -265,24 +266,82 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
         !out_tile.up() || !out_rows.up() || !out_f16.up() || !out_waves.up())
         return false;
 
-    // Input packs.
-    if (!ok(kr::launch_pack_a8({input.device, codes.device, scales.device, kInputs, width}, nullptr), "pack_a8") ||
-        !ok(kr::launch_pack_f16({input.device, input16.device, kInputs, width}, nullptr), "pack_f16") ||
-        !ok(hipDeviceSynchronize(), "sync") || !codes.down() || !scales.down() || !input16.down())
+    // Input packs (plain, fused clamped SwiGLU -> A8, and split-half -> A8 with half_width = width / 2).
+    const unsigned half_width = width / 2U;
+    Mirror<float> gate(std::size_t{kInputs} * width), up(std::size_t{kInputs} * width);
+    Mirror<float> first_half(std::size_t{kInputs} * half_width), second_half(std::size_t{kInputs} * half_width);
+    for (std::size_t i = 0; i < gate.host.size(); ++i) {
+        gate.host[i] = nd(rng);
+        up.host[i] = nd(rng);
+    }
+    for (std::size_t m = 0; m < kInputs; ++m) {
+        std::memcpy(first_half.host.data() + m * half_width, input.host.data() + m * width, half_width * sizeof(float));
+        std::memcpy(second_half.host.data() + m * half_width, input.host.data() + m * width + half_width,
+                    half_width * sizeof(float));
+    }
+    constexpr float kSwigluLimit = 7.0F;
+    std::vector<float> swiglu_rot(gate.host.size());
+    for (std::size_t i = 0; i < swiglu_rot.size(); ++i)
+        swiglu_rot[i] = strix::ops::glu::swiglu<strix::ops::glu::DeclaredExp, strix::ops::glu::Round::none>(
+            gate.host[i], up.host[i], kSwigluLimit);
+    strix::core::iu4r::rotate_rows(swiglu_rot.data(), kInputs, width);
+    const auto reference_swiglu = rl::pack_activations(swiglu_rot.data(), kInputs, width);
+    Mirror<a8::ActivationWords> swiglu_codes(std::size_t{kInputs} * (width / 8U));
+    Mirror<float> swiglu_scales(std::size_t{kInputs} * blocks);
+    Mirror<a8::ActivationWords> halves_codes(std::size_t{kInputs} * (width / 8U));
+    Mirror<float> halves_scales(std::size_t{kInputs} * blocks);
+    if (!gate.up() || !up.up() || !first_half.up() || !second_half.up() || !swiglu_codes.up() || !swiglu_scales.up() ||
+        !halves_codes.up() || !halves_scales.up())
         return false;
-    bool pack = true;
-    for (std::size_t m = 0; pack && m < kInputs; ++m) {
-        for (std::size_t b = 0; pack && b < blocks; ++b)
-            pack = same_bits(scales.host[m * blocks + b], reference_pack.scales[m * blocks + b]);
-        for (std::size_t j = 0; pack && j < width; ++j) {
+
+    if (!ok(kr::launch_pack_a8({input.device, codes.device, scales.device, kInputs, width}, nullptr), "pack_a8") ||
+        !ok(kr::launch_pack_swiglu_a8({gate.device, up.device, kSwigluLimit, swiglu_codes.device, swiglu_scales.device,
+                                       kInputs, width}, nullptr), "pack_swiglu_a8") ||
+        !ok(kr::launch_pack_a8_halves({first_half.device, second_half.device, halves_codes.device, halves_scales.device,
+                                       kInputs, half_width}, nullptr), "pack_a8_halves") ||
+        !ok(kr::launch_pack_f16({input.device, input16.device, kInputs, width}, nullptr), "pack_f16") ||
+        !ok(hipDeviceSynchronize(), "sync") || !codes.down() || !scales.down() || !swiglu_codes.down() ||
+        !swiglu_scales.down() || !halves_codes.down() || !halves_scales.down() || !input16.down())
+        return false;
+    // Same device operation and rounding as enqueue_swiglu_f32, with an explicit FP32 store.
+    Mirror<float> materialized(gate.host.size()), separate_scales(swiglu_scales.host.size());
+    Mirror<a8::ActivationWords> separate_codes(swiglu_codes.host.size());
+    if (!materialized.up() || !separate_codes.up() || !separate_scales.up()) return false;
+    strix::ops::glu::launch_swiglu<strix::ops::glu::DeclaredExp, strix::ops::glu::Round::none>(
+        gate.device, up.device, gate.host.size(), kSwigluLimit, materialized.device, nullptr);
+    if (!ok(hipGetLastError(), "swiglu_f32") ||
+        !ok(kr::launch_pack_a8({materialized.device, separate_codes.device, separate_scales.device, kInputs, width},
+                               nullptr), "separate pack_a8") ||
+        !separate_codes.down() || !separate_scales.down()) return false;
+    bool pack = true, pack_halves = true;
+    bool pack_swiglu = std::memcmp(separate_codes.host.data(), swiglu_codes.host.data(),
+                                   separate_codes.host.size() * sizeof(a8::ActivationWords)) == 0 &&
+                       std::memcmp(separate_scales.host.data(), swiglu_scales.host.data(),
+                                   separate_scales.host.size() * sizeof(float)) == 0;
+    for (std::size_t m = 0; m < kInputs; ++m) {
+        for (std::size_t b = 0; b < blocks; ++b) {
+            pack = pack && same_bits(scales.host[m * blocks + b], reference_pack.scales[m * blocks + b]);
+            pack_swiglu = pack_swiglu && same_bits(swiglu_scales.host[m * blocks + b], reference_swiglu.scales[m * blocks + b]);
+            pack_halves = pack_halves && same_bits(halves_scales.host[m * blocks + b], reference_pack.scales[m * blocks + b]);
+        }
+        for (std::size_t j = 0; j < width; ++j) {
             const auto words = codes.host[m * (width / 8U) + j / 8U];
             const auto byte = static_cast<std::int8_t>((j % 2U ? words.odd : words.even) >> (8U * ((j % 8U) / 2U)));
-            pack = byte == reference_pack.codes[m * width + j];
+            pack = pack && byte == reference_pack.codes[m * width + j];
+            const auto swords = swiglu_codes.host[m * (width / 8U) + j / 8U];
+            const auto sbyte = static_cast<std::int8_t>((j % 2U ? swords.odd : swords.even) >> (8U * ((j % 8U) / 2U)));
+            pack_swiglu = pack_swiglu && sbyte == reference_swiglu.codes[m * width + j];
+            const auto hwords = halves_codes.host[m * (width / 8U) + j / 8U];
+            const auto hbyte = static_cast<std::int8_t>((j % 2U ? hwords.odd : hwords.even) >> (8U * ((j % 8U) / 2U)));
+            pack_halves = pack_halves && hbyte == reference_pack.codes[m * width + j];
         }
     }
     const bool pack16 = input16.host == reference_f16;
     if (!pack) std::printf("FAIL A8 input pack differs from the host reference (K=%u)\n", width);
+    if (!pack_swiglu) std::printf("FAIL SwiGLU A8 input pack differs from the host reference (K=%u)\n", width);
+    if (!pack_halves) std::printf("FAIL halves A8 input pack differs from the host reference (K=%u)\n", width);
     if (!pack16) std::printf("FAIL FP16 input pack differs from the host reference (K=%u)\n", width);
+    pack = pack && pack_swiglu && pack_halves;
 
     // Tensor schedule at M = 64 against the level-table reference, and at ragged row counts.
     kr::IntegerArgs<Bits> integer{tiles.device, row_scale.device, rl::device_table(header), codes.device, scales.device,
@@ -369,9 +428,9 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
         }
     if (!tensor) {
         const bool all = pack && pack16 && host_equal && lanes;
-        std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise M1..4==host bitwise, tensor launchers "
+        std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise M1..%u==host bitwise, tensor launchers "
                     "refused; tile_iu8 and tile_f16 not run\n",
-                    all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs);
+                    all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs, kr::kMaxRowsValu);
         return all;
     }
 
@@ -418,9 +477,9 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
         if (!compare_waves(inputs, 0U)) return false;
 
     const bool all = pack && pack16 && aligned && host_equal && multi && ragged && lanes && f16 && waves_equal;
-    std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise rows_valu M1..4==tile_iu8_multi M1..96==host bitwise, "
+    std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise rows_valu M1..%u==tile_iu8_multi M1..96==host bitwise, "
                 "f16 waves 1/2/4/8==reference bitwise, f16 worst %.3g of |sum|\n",
-                all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs, worst);
+                all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs, kr::kMaxRowsValu, worst);
     return all;
 }
 

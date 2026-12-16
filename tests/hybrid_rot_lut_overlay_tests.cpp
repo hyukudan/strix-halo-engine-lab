@@ -1320,6 +1320,10 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
                   ds::routed_planned_device_bytes(mplan, 2U, kMixLayers, hidden, width, experts, 0U, experts, 1U, 0U, false, 16U, 6U) == 0U,
               "ds41 plan-time skip: routed_planned_device_bytes accounts exact mixed banks + workspace for active layer window");
         const std::uint64_t ws_tp = ds::routed_workspace_bytes(16U, 6U, 5120U, 1152U, 384U);
+        check(ds::routed_max_plan_groups(256U, 6U, 384U) == 433U &&
+              ds::routed_max_plan_groups(256U, 6U, 192U) == 241U &&
+              ds::routed_max_plan_groups(15U, 6U, 384U) == 91U,
+              "wide prefill CSR covers tiled TP, EP and untiled tails including sentinel");
         const std::uint64_t l0_tp = ds::routed_layer_bytes(mplan.layer_widths(0U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
         const std::uint64_t l1_tp = ds::routed_layer_bytes(mplan.layer_widths(1U), 5120U, 2304U, 384U, 0U, 384U, 2U, 0U, true).total();
         check(ws_tp > 0U &&
@@ -1692,6 +1696,12 @@ void test_planned_device_bytes(const std::string& dir, const wei::Digest256& che
               "planned device bytes: windowed head counts window rows only");
         check(hy::planned_device_bytes(ov, 64U, hy::RowWindow{head->rows, 1U}) == 0U,
               "planned device bytes: out-of-range head window returns 0");
+        const hy::RowWindowMap site_half{{head->tensor, hy::RowWindow{0U, head->rows / 2U}}};
+        check(hy::planned_device_bytes(ov, 64U, {}, &site_half) == mat_half + a8_64,
+              "planned device bytes: per-site window overrides matrix rows");
+        const hy::RowWindowMap site_bad{{head->tensor, hy::RowWindow{head->rows, 1U}}};
+        check(hy::planned_device_bytes(ov, 64U, {}, &site_bad) == 0U,
+              "planned device bytes: out-of-range per-site window returns 0");
         check(hy::planned_device_bytes(ov, 0U) == 0U, "planned device bytes: 0 max_rows returns 0");
 
         // Wide FP16 input pack included only for wide == f16 && max_rows >= kWideFromRows.
@@ -1709,7 +1719,56 @@ void test_planned_device_bytes(const std::string& dir, const wei::Digest256& che
           "planned device bytes: DS41 6-bit whole head resident_bytes == 507,296,768 B");
 }
 
+void test_batch_linear6() {
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    using enum hy::Role;
+    static_assert(!ds::batch_family(true, hy::Tier::exact).launches(dense, dense));
+    static_assert(!ds::batch_family(false, hy::Tier::fast).launches(shared_expert, shared_expert));
+    static_assert(ds::batch_family(true, hy::Tier::fast).launches(shared_expert, shared_expert));
+    std::vector<hy::AdmittedSite> sites{
+        {"blk.1.attn_q_a.weight", dense, dense, 6, 1280, 5120, true},
+        {"blk.1.attn_kv.weight", dense, dense, 6, 512, 5120, true},
+        {"blk.1.attn_output_b.weight", dense, dense, 6, 5120, 5120, true},
+        {"blk.1.ffn_gate_shexp.weight", shared_expert, shared_expert, 6, 2304, 5120, true},
+        {"blk.1.ffn_up_shexp.weight", shared_expert, shared_expert, 6, 2304, 5120, true},
+        {"blk.1.ffn_down_shexp.weight", shared_expert, shared_expert, 6, 5120, 2304, true}};
+    const auto select = [&](bool split) { return ds::batch_sites(sites, 1, 2, 5120, 2304, 1280, 512, split); };
+    check(select(false).size() == 5 && !select(false).contains(sites[2].tensor), "replicated sites only");
+    check(select(true).size() == 5 && !select(true).contains(sites[2].tensor), "split shared admitted on even 256-aligned inter");
+    check(ds::batch_sites(sites, 1, 2, 5120, 2305, 1280, 512, true).size() == 2, "odd split inter keeps shared incumbent");
+    const auto win0 = ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 0, true);
+    const auto win1 = ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 1, true);
+    check(win0.size() == 3 && win1.size() == 3, "split windows cover gate/up/down only");
+    check(win0.at("blk.1.ffn_gate_shexp.weight").first == 0U && win0.at("blk.1.ffn_gate_shexp.weight").count == 1152U &&
+              win1.at("blk.1.ffn_gate_shexp.weight").first == 1152U && win1.at("blk.1.ffn_gate_shexp.weight").count == 1152U &&
+              win0.at("blk.1.ffn_down_shexp.weight").first == 0U && win0.at("blk.1.ffn_down_shexp.weight").count == 2560U &&
+              win1.at("blk.1.ffn_down_shexp.weight").first == 2560U && win1.at("blk.1.ffn_down_shexp.weight").count == 2560U,
+          "split windows partition gate/up by I/2 and down by H/2");
+    check(ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 0, false).empty(), "replicated mode emits no site windows");
+    check(ds::batch_dense6_max_rows(nullptr) == 0U && ds::batch_dense6_max_rows("") == 0U &&
+              ds::batch_dense6_max_rows("0") == 0U && ds::batch_dense6_max_rows("4") == 4U,
+          "dense6 max_rows parser");
+    check(ds::batch_dense6_admits_rows(8U, 0U) && ds::batch_dense6_admits_rows(4U, 4U) &&
+              !ds::batch_dense6_admits_rows(8U, 4U) && !ds::batch_dense6_admits_rows(0U, 0U),
+          "dense6 row threshold policy");
+    bool bad_max_rows = false;
+    try {
+        (void)ds::batch_dense6_max_rows("abc");
+    } catch (const std::invalid_argument&) {
+        bad_max_rows = true;
+    }
+    check(bad_max_rows, "dense6 max_rows rejects non-integer");
+    sites[0].bits = 4;
+    sites.back().columns = 1152;
+    check(select(false).empty(), "wrong width and partial down decline whole groups");
+    sites[0].bits = 6;
+    sites[1].bound = false;
+    sites.pop_back();
+    check(select(false).empty(), "unselected kv and missing down");
+}
+
 int main() {
+    test_batch_linear6();
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);

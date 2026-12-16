@@ -6153,6 +6153,10 @@ endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
     enable_language(HIP)
+    # Standalone probes and fixtures also include the shared wave reductions.
+    add_library(strix_hip_policy INTERFACE)
+    target_compile_definitions(strix_hip_policy INTERFACE STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
+    link_libraries(strix_hip_policy)
     strix_guard_hip_ccache()
     include_directories("$<$<COMPILE_LANGUAGE:HIP>:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 
@@ -6214,7 +6218,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_sources(strix_rot_lut_pack_hip PRIVATE src/core/rot_lut_pair_coder.hip)
     target_compile_definitions(strix_rot_lut_pack_hip PRIVATE STRIX_ROT_LUT_PACK_HIP_ENABLED=1)
     target_include_directories(strix_rot_lut_pack_hip PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
-    target_link_libraries(strix_rot_lut_pack_hip PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+    target_link_libraries(strix_rot_lut_pack_hip PRIVATE strix_hip_policy "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_compile_options(strix_rot_lut_pack_hip PRIVATE
         "$<$<COMPILE_LANGUAGE:HIP>:-O3;${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee>")
     if(NOT MSVC)
@@ -6292,6 +6296,21 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-rot-lut275-moe-tests)
         add_test(NAME strix-hip-rot-lut275-moe-tests COMMAND strix-hip-rot-lut275-moe-tests)
         set_tests_properties(strix-hip-rot-lut275-moe-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+        # Schedule switches are cached on first use. Exercise each in a fresh process.
+        foreach(bits IN ITEMS 275 325)
+            set(moe_test strix-hip-rot-lut${bits}-moe-tests)
+            foreach(mode IN ITEMS 1 auto split pipeline)
+                set(tile "${mode}")
+                set(pipe 0)
+                if(mode STREQUAL "pipeline")
+                    set(tile 0)
+                    set(pipe 1)
+                endif()
+                add_test(NAME ${moe_test}-${mode} COMMAND ${moe_test})
+                set_tests_properties(${moe_test}-${mode} PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip"
+                    ENVIRONMENT "STRIX_ROT_LUT_WMMA_M16=${tile};STRIX_ROT_LUT_WMMA_PIPELINE=${pipe};STRIX_ROT_LUT_PREFILL_ROWS=1024")
+            endforeach()
+        endforeach()
         # The same device cases on rot-lut225 (the shared walks with single v_perm_b32 decode).
         add_executable(strix-hip-rot-lut225-tests tests/hip_rot_lut225_tests.hip)
         set_target_properties(strix-hip-rot-lut225-tests PROPERTIES
@@ -7049,7 +7068,6 @@ int main() { return 0; }"
             target_link_libraries(${target} PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
             set_target_properties(${target} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
                 HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_definitions(${target} PRIVATE STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
             target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
             if(wave EQUAL 32)
                 target_compile_options(${target} PRIVATE ${STRIX_HIP_WAVE32_FLAG})
@@ -7071,7 +7089,6 @@ int main() { return 0; }"
     # A TU without the macro (tests/wfmt/hip_gsq.hip) still gets the whole file.
     include(cmake/StrixTuParts.cmake)
     strix_tu_parts(strix_q4k_a8_hip_probe src/hip_moe_q4k_a8_known_rows.hip STRIX_Q4K_KNOWN_ROWS_PART 6)
-    target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
     foreach(target strix_q4k_a8_hip_probe)
         target_include_directories(${target} PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
@@ -7287,7 +7304,6 @@ int main() { return 0; }"
     # strix_spec_dflash: the block drafter checkpoint contract and its GGUF directory reader (the decode bridge checks
     # --block-drafter-file against the model's contract at startup).
     target_link_libraries(strix_hip_runtime PUBLIC strix-weight strix_exec_catalog strix_spec_dflash)
-    target_compile_definitions(strix_hip_runtime PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     # Host-side redirects only: SDK declarations are included before macros;
     # kernels are never counted as submits by this observer.
     target_compile_options(strix_hip_runtime PRIVATE

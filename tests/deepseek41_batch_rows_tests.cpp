@@ -193,23 +193,24 @@ void test_sampled_rows() {
         EXPECT(rows::sampled_rows_admitted(0U, r));
         EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << r, r));
     }
-    // A wide step: at most 16 sampled rows, all below row 32.
+    // A wide step: at most 32 sampled rows, all below row 32.
     EXPECT(rows::sampled_rows_admitted(0xffffU, 64U));
     EXPECT(rows::sampled_rows_admitted(0xffff0000U, 64U));
-    EXPECT(!rows::sampled_rows_admitted(0x1ffffU, 64U));
+    EXPECT(rows::sampled_rows_admitted(0xffffffffU, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 32U, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 63U, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 40U, 40U));
     EXPECT(!rows::sampled_rows_admitted(1U, 65U));
     EXPECT(rows::sampled_rows_admitted(0U, 64U));
-    // A forward with the sampled head keeps its limit at the qualified rows; a greedy one takes every limit.
+    // A forward with the sampled head keeps its limit within the mask; a greedy one takes every limit.
     for (std::uint32_t limit = rows::segment_rows; limit <= rows::physical_rows; limit += rows::segment_rows) {
         EXPECT(rows::sampling_admitted(limit, false));
-        EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::qualified_rows));
+        EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::sampled_mask_rows));
         // what that buys: every step such a forward plans has an admitted mask, whichever rows are sampled
         if (rows::sampling_admitted(limit, true)) EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(limit), limit));
     }
-    static_assert(rows::sampling_admitted(16U, true) && !rows::sampling_admitted(24U, true) && rows::sampling_admitted(64U, false));
+    static_assert(rows::sampling_admitted(16U, true) && rows::sampling_admitted(24U, true) &&
+                  rows::sampling_admitted(32U, true) && !rows::sampling_admitted(40U, true) && rows::sampling_admitted(64U, false));
 }
 
 constexpr std::uint64_t mib = std::uint64_t{1} << 20U;

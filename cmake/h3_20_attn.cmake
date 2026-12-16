@@ -23,7 +23,6 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
     endforeach()
     # GPU test in CTest only on request (needs a gfx1151 GPU): -DSTRIX_H3_GPU_CTEST=ON, label h3-gpu.
-    option(STRIX_H3_GPU_CTEST "Register the H3 GPU tests in CTest" OFF)
     if(BUILD_TESTING AND STRIX_H3_GPU_CTEST)
         add_test(NAME strix-h3-attn-gpu-tests COMMAND strix-h3-attn-gpu-tests)
         set_tests_properties(strix-h3-attn-gpu-tests PROPERTIES TIMEOUT 400 LABELS "gpu;h3;h3-gpu")

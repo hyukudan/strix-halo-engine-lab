@@ -73,9 +73,10 @@ void test_admission() {
     };
     const Case cases[] = {
         {false, true, 1U, 1U, false, "off"},       {true, false, 1U, 1U, false, "explicit-vocabulary"},
-        {true, true, 0U, 1U, false, "sequences"},  {true, true, 1U, 2U, false, "split-head"},
-        {true, true, 1U, 1U, true, "shortlist"},   {true, true, 4U, 1U, true, "shortlist"},
-        {true, true, 8U, 1U, true, "shortlist"},
+        {true, true, 0U, 1U, false, "sequences"},  {true, true, 1U, 0U, false, "world"},
+        {true, true, 1U, 3U, false, "world"},      {true, true, 1U, 1U, true, "shortlist"},
+        {true, true, 1U, 2U, false, "split-head"},   {true, true, 4U, 2U, false, "split-head"},
+        {true, true, 4U, 1U, true, "shortlist"},   {true, true, 8U, 1U, true, "shortlist"},
     };
     for (const auto& c : cases) {
         const auto a = ds::admit(c.requested, c.full, c.sequences, c.world);
@@ -296,6 +297,64 @@ void test_served_ids() {
                 static_cast<unsigned long long>(s[1]), static_cast<unsigned long long>(f[1]),
                 static_cast<unsigned long long>(a[2]));
 }
+void test_world2_replicated_shortlist() {
+    // Two ranks sharing replicated weights and lockstep token streams split the shortlist domain
+    // [0, half) on rank 0 and [half, size) on rank 1 (as DeviceDrafter::Impl::local_rows does).
+    // Verify identical domain state, fallback decisions, and top-1 argmax against world=1.
+    std::mt19937 rng(19U);
+    const auto cfg = small_config(3000U, 600U, 64U, 2900U, 2920U);
+    sd::Domain r0(cfg), r1(cfg);
+    Image img0{r0.core(), {r0.extras().begin(), r0.extras().end()}};
+    Image img1{r1.core(), {r1.extras().begin(), r1.extras().end()}};
+    std::vector<sd::Edit> e0, e1;
+    std::vector<std::uint32_t> prompt;
+    for (unsigned i = 0; i < 150U; ++i) prompt.push_back(static_cast<std::uint32_t>(rng() % 3000U));
+    (void)r0.feed(prompt, e0);
+    (void)r1.feed(prompt, e1);
+    img0.apply(e0);
+    img1.apply(e1);
+    EXPECT(img0.core == img1.core && img0.extras == img1.extras, "world=2 replicated shortlist images stay identical");
+
+    const auto split_argmax = [](const std::vector<float>& logits, const Image& img) {
+        const auto core = img.core;
+        const auto size = core + static_cast<std::uint32_t>(img.extras.size());
+        const auto half = (size + 1U) / 2U;
+        const auto scan = [&](std::uint32_t lo, std::uint32_t hi) {
+            float best = -std::numeric_limits<float>::infinity();
+            std::uint32_t best_id = 0xffffffffU;
+            for (std::uint32_t p = lo; p < hi; ++p) {
+                const std::uint32_t id = p < core ? p : img.extras[p - core];
+                const float v = logits[id];
+                if (v > best || (v == best && id < best_id)) best = v, best_id = id;
+            }
+            return std::pair{best, best_id};
+        };
+        const auto [v0, id0] = scan(0U, half);
+        const auto [v1, id1] = scan(half, size);
+        return (v0 > v1 || (v0 == v1 && id0 < id1)) ? id0 : id1;
+    };
+
+    std::normal_distribution<float> norm(0.0F, 1.0F);
+    for (unsigned step = 0; step < 200U; ++step) {
+        const auto anchor = static_cast<std::uint32_t>(rng() % 3000U);
+        const auto d0 = r0.decide(anchor), d1 = r1.decide(anchor);
+        EXPECT(d0.head == d1.head && d0.reason == d1.reason, "world=2 shortlist fallback decisions match");
+        std::vector<float> logits(3000U);
+        for (auto& x : logits) x = norm(rng);
+        if (d0.head == sl::HeadKind::shortlist) {
+            EXPECT(split_argmax(logits, img0) == argmax(logits, &img0),
+                   "world=2 split shortlist argmax == world=1 shortlist argmax");
+        }
+        e0.clear();
+        e1.clear();
+        const std::vector<std::uint32_t> committed{anchor, static_cast<std::uint32_t>(rng() % 3000U)};
+        (void)r0.feed(committed, e0);
+        (void)r1.feed(committed, e1);
+        img0.apply(e0);
+        img1.apply(e1);
+        EXPECT(img0.extras == img1.extras, "world=2 shortlist edits stay identical across commits");
+    }
+}
 }  // namespace
 
 int main() {
@@ -304,6 +363,7 @@ int main() {
     test_domain();
     test_head_top1();
     test_served_ids();
+    test_world2_replicated_shortlist();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

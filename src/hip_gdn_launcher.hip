@@ -13,7 +13,7 @@
 #include "core/short_convolution_ring.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/hip_gdn_decode_fuse.hpp"
@@ -576,7 +576,7 @@ void project_virtual_q8_bf16_to_fp32_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -626,7 +626,7 @@ void project_prefetch8_q8_bf16_to_fp32_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -674,7 +674,7 @@ void project_prefetch8_wave8_q8_bf16_to_fp32_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -723,7 +723,7 @@ void project_virtual_q8_fp32_to_bf16_kernel(
     for(unsigned distance=16;distance>0;distance/=2) {
 #pragma unroll
         for(unsigned local=0;local<8;++local) {
-            const auto partner=strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner=strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if(lane<distance) partial[local]+=partner;
         }
     }

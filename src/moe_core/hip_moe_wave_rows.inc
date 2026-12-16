@@ -394,7 +394,7 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
     }
 #pragma unroll
     for (unsigned distance = 16U; distance != 0U; distance >>= 1U) {
-        const float other = strix::qwen_dpp::down_tree32(partial, distance);
+        const float other = strix::hip_wave32_dpp::down_tree32(partial, distance);
         if (lane < distance) partial += other;
     }
     return partial;

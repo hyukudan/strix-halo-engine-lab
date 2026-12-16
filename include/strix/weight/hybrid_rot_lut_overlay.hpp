@@ -78,6 +78,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace strix::weight::hybrid_rot_lut {
@@ -282,6 +284,13 @@ public:
     // Full 64-hex SHA-256 content identity of the verified pack (empty when off).
     [[nodiscard]] std::string content_hex() const;
     [[nodiscard]] const std::vector<AdmittedSite>& sites() const noexcept { return sites_; }
+    // Narrow host admission before planning and upload. A family may need a
+    // complete group of compatible projections. Never widen pack admission.
+    template <class Predicate>
+    void retain_bound(Predicate keep) {
+        for (auto& site : sites_)
+            if (site.bound && !keep(std::as_const(site))) site.bound = false;
+    }
     [[nodiscard]] const AdmittedSite* find(std::string_view tensor) const noexcept;
     // The vocabulary head of the pack (at most one is admitted), or nullptr.
     [[nodiscard]] const AdmittedSite* head() const noexcept;
@@ -346,6 +355,16 @@ struct RowWindow {
     if (parts == 0U || rank >= parts || rows % parts != 0U || rows == 0U) return {};
     const std::uint32_t count = rows / parts;
     return {rank * count, count};
+}
+// Optional per-tensor row windows (e.g. rank slices of row-split shared experts alongside a head window).
+using RowWindowMap = std::unordered_map<std::string, RowWindow>;
+[[nodiscard]] inline RowWindow site_window(const AdmittedSite& site, RowWindow head_rows,
+                                           const RowWindowMap* site_rows) noexcept {
+    if (site_rows != nullptr) {
+        if (const auto it = site_rows->find(site.tensor); it != site_rows->end() && !it->second.whole()) return it->second;
+    }
+    if (site.family_role == Role::head && !head_rows.whole()) return head_rows;
+    return {};
 }
 
 // Device-memory receipt of an overlay load against the family's incumbent matrices. All byte counts are device
@@ -619,22 +638,23 @@ inline std::string describe(const Family& family, const Resolution& resolution, 
     return out;
 }
 
-// Exact device bytes HybridDevice::load(overlay, max_rows, ..., head_rows) allocates: every bound non-routed matrix
-// (using head_rows.count for a windowed head, else site.rows) plus the A8 input pack (codes + scales for
-// min(max_rows, kIntegerRows)) and, when wide == WideRoute::f16 && max_rows >= kWideFromRows, the FP16 input pack.
-// Returns 0 when the overlay is off, has no bound non-routed site, max_rows == 0, or head_rows lies outside the head.
+// Exact device bytes HybridDevice::load(overlay, max_rows, ..., head_rows, site_rows) allocates: every bound
+// non-routed matrix (using its site window or head_rows when non-empty, else site.rows) plus the A8 input pack
+// (codes + scales for min(max_rows, kIntegerRows)) and, when wide == WideRoute::f16 && max_rows >= kWideFromRows,
+// the FP16 input pack. Returns 0 when the overlay is off, has no bound non-routed site, max_rows == 0, or any
+// requested window lies outside its matrix.
 [[nodiscard]] inline std::uint64_t planned_device_bytes(const Overlay& overlay, unsigned max_rows,
-                                                        RowWindow head_rows = {}) noexcept {
+                                                        RowWindow head_rows = {},
+                                                        const RowWindowMap* site_rows = nullptr) noexcept {
     if (!overlay.on() || max_rows == 0U) return 0U;
     std::uint64_t bytes = 0U;
     std::uint32_t width = 0U;
     std::size_t bound_count = 0U;
     for (const auto& site : overlay.sites()) {
         if (!site.bound || site.role == Role::routed_expert) continue;
-        const bool head = site.family_role == Role::head;
-        if (head && !head_rows.whole() && !inside(head_rows, site.rows)) return 0U;
-        const bool window = head && !head_rows.whole();
-        const std::uint64_t rows = window ? head_rows.count : site.rows;
+        const RowWindow w = site_window(site, head_rows, site_rows);
+        if (!w.whole() && !inside(w, site.rows)) return 0U;
+        const std::uint64_t rows = !w.whole() ? w.count : site.rows;
         bytes += rot_lut::resident_bytes(site.bits, site.columns, rows);
         if (site.columns > width) width = site.columns;
         ++bound_count;

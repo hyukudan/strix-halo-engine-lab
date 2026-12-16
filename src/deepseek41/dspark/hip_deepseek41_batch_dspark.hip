@@ -138,7 +138,13 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     }
 }
 
-BatchSpeculator::~BatchSpeculator() = default;
+BatchSpeculator::~BatchSpeculator() {
+    const auto& g = draft_routes_.graphs[static_cast<std::size_t>(exec::GraphRoute::draft)];
+    if (g.launches)
+        std::fprintf(stderr, "ds41 native draft rank=%u captures=%llu launches=%llu replays=%llu\n", options_.rank,
+                     static_cast<unsigned long long>(g.captures), static_cast<unsigned long long>(g.launches),
+                     static_cast<unsigned long long>(g.replays));
+}
 
 std::uint64_t BatchSpeculator::staging_bytes(std::uint32_t slots) noexcept {
     return ds::DeviceTapStaging::bytes(slots);
@@ -339,6 +345,7 @@ void BatchSpeculator::follow_stage(std::span<const BatchRow> last_rows, std::spa
 
 bool BatchSpeculator::follow_packet(std::span<const std::byte> packet, std::span<const BatchRow> last_rows, std::span<const std::uint32_t> last_tokens,
                                     std::uint64_t step, std::vector<std::pair<std::uint32_t, std::uint32_t>>* applied) {
+    const exec::RouteCounterScope count_routes(exec::route_counters_enabled() ? &draft_routes_ : nullptr);
     if (options_.world != 2U || options_.rank != 1U) throw std::logic_error("deepseek41 batch dspark: follow_packet is rank 1's");
     DraftRound round;
     if (packet.size() < sizeof round) throw std::invalid_argument("deepseek41 batch dspark: short draft round");
@@ -473,6 +480,7 @@ void BatchSpeculator::resume(const std::shared_ptr<ParkedPlan>& p) {
 }
 
 const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, std::span<const std::uint32_t> remaining) {
+    const exec::RouteCounterScope count_routes(exec::route_counters_enabled() ? &draft_routes_ : nullptr);
     const auto t0 = clock_type::now();
     planned_gap_ = last_finish_ok_ ? std::chrono::duration<double>(t0 - last_finish_end_).count() : -1.0;  // calib: loop time since the last decode step
     last_finish_ok_ = false;

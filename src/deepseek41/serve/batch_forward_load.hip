@@ -275,6 +275,35 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
 // Device bytes of an admitted hybrid rot-lut overlay at the configured step limit: the resident HybridDevice
 // head + input packs (`planned_device_bytes`), any `head_rows` buffer not already owned by trellis HEADOUT,
 // and any replaced routed-expert pair banks + pair workspace (`routed`).
+bool batch_shared_split_enabled(const BatchForwardOptions& options) {
+    const char* mode = envcfg::lookup_unrecorded("STRIX_DS41_BATCH_SHARED");
+    return options.world == 2U && mode != nullptr && std::string_view(mode) == "split";
+}
+
+unsigned batch_dense6_max_rows_from_env() {
+    static const unsigned limit = ds41::hybrid_rot_lut::batch_dense6_max_rows(
+        envcfg::lookup_unrecorded("STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS"));
+    return limit;
+}
+
+auto batch_overlay(const TargetModel& model, const BatchForwardOptions& options, const std::string* regime = nullptr) {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const auto& request = hy::process_request();
+    if (!request.on()) return hy::Overlay{};
+    static const bool enabled = envcfg::flag("STRIX_DS41_ROT_LUT_DENSE6", false, EnvFlagMatch::exact);
+    const auto family = ds41::hybrid_rot_lut::batch_family(enabled && ds41::trellis_env_spec().empty(), request.tier);
+    auto overlay = regime ? hy::Overlay::open(family, request, *regime, std::cerr) : hy::Overlay::probe(family, request);
+    if (!family.bound || !overlay.on()) return overlay;
+    const auto& c = model.config;
+    const auto sites = ds41::hybrid_rot_lut::batch_sites(
+        overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
+        c.q_lora_rank, c.head_dim, batch_shared_split_enabled(options));
+    overlay.retain_bound([&](const auto& site) {
+        return (site.role != hy::Role::dense && site.role != hy::Role::shared_expert) || sites.contains(site.tensor);
+    });
+    return overlay;
+}
+
 struct HybridBytes {
     std::uint64_t device = 0, head_rows = 0, routed = 0;
     [[nodiscard]] std::uint64_t total() const noexcept { return device + head_rows + routed; }
@@ -294,10 +323,18 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
     const std::uint32_t W = BatchForward::configured_row_limit();
     const bool distributed = options.world == 2U;
     HybridBytes out;
+    const auto site_windows = ds41::hybrid_rot_lut::batch_site_windows(
+        overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
+        options.world, options.rank, batch_shared_split_enabled(options));
+    out.device = hy::planned_device_bytes(overlay, W, {}, site_windows.empty() ? nullptr : &site_windows);
+    for (const auto& site : overlay.sites())
+        if (site.bound && site.role == hy::Role::shared_expert) {
+            out.device += 2ULL * W * c.moe_intermediate_size * sizeof(float);
+            break;
+        }
     if (hy::head_shape_admitted(overlay, c.vocab_size, c.hidden_size)) {
         const std::uint32_t head_slices = distributed ? 1U : 2U;
         const auto first = ds41::vocab_slice(c.vocab_size, 2U, distributed ? options.rank : 0U);
-        out.device = hy::planned_device_bytes(overlay, W);
         out.head_rows = ds41::extra_hybrid_head_rows_bytes(true, trellis_headout, head_slices, W, first.count);
     }
     if (routed_plan != nullptr && routed_plan->replaced != 0U) {
@@ -337,12 +374,12 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay hybrid_ov = hy::process_request().on()
-                                      ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
-                                      : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), hybrid_ov);
+    const hy::Overlay slim_probe = hy::process_request().on()
+        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
+    const auto model = validate_batch_target(read_file(gguf), slim_probe);
     const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
     const auto tb = trellis_bytes_for(model, plan, options);
+    const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     const auto hb = hybrid_bytes_for(model, options, tb.head_rows != 0U, hybrid_ov, &routed_plan);
     return {resident_weight_bytes(model, plan, options, &routed_plan), slot_state_bytes(model, options),
@@ -353,6 +390,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
+    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact))
+        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(2U * options.layers);
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
@@ -368,20 +407,23 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
     strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
     const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+    {
         namespace hy = strix::weight::hybrid_rot_lut;
-        hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request(), hybrid_regime, std::cerr);
+        const hy::Overlay slim_probe = hy::process_request().on()
+            ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
+        m.model = validate_batch_target(read_file(gguf), slim_probe);
     }
-    m.model = validate_batch_target(read_file(gguf), hybrid_overlay);
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    if (strix::weight::hybrid_rot_lut::process_request().on())
+        hybrid_overlay = batch_overlay(m.model, options, &hybrid_regime);
     routed_plan = plan_routed_for(m.model, hybrid_overlay);
     // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
-    // greedy rows only, a route builder that takes the step's rows, and the rank's residency inside its budget.
+    // a representable sampling mask, a route builder that takes the step's rows, and the rank's residency inside its budget.
     if (m.row_capacity > qualified_max_rows) {
         const std::string wide = "deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) + " rows ";
         if (!batch_rows::sampling_admitted(m.row_capacity, options.sampling))
-            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one 16-row exchange); "
-                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 16 or below");
+            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one capacity-sized exchange); "
+                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 32 or below");
         {
             const auto& cfg = m.model.config;
             const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
@@ -869,6 +911,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                               options.world, options.rank, m.expert_tp, static_cast<unsigned>(W),
                               c.num_experts_per_tok, hybrid_regime, std::cerr);
         if (m.routed_rot_lut.active()) {
+            m.reuse_rot_lut_routes = strix::envcfg::flag("STRIX_DS41_ROT_LUT_REUSE_ROUTES", false);
+            if (m.reuse_rot_lut_routes)
+                std::fprintf(stderr, "deepseek41 batch rot-lut: untiled route reuse requested, expert base %u\n", m.expert_first);
             std::uint64_t replaced_expert_bytes = 0U;
             for (auto& s : m.plan.steps) {
                 if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {
@@ -889,10 +934,15 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                          static_cast<double>(m.routed_rot_lut.workspace_bytes()) / 1048576.0);
         }
         // The same binding as DeviceForward (the rank command line): the overlay's head as row windows of this
-        // process's vocabulary slices. Every refusal is a strix-decline/v1 record of the shared contract; the
-        // incumbent head then serves every lane.
-        m.hybrid = strix::hip_rot_lut::HybridDevice::load(hybrid_overlay, static_cast<unsigned>(W), std::cerr);
-        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+        // process's vocabulary slices. Split shared-expert sites upload only this rank's row halves (-50% bytes).
+        // Every refusal is a strix-decline/v1 record of the shared contract; the incumbent then serves every lane.
+        const bool shared_split = batch_shared_split_enabled(options);
+        const auto site_windows = ds41::hybrid_rot_lut::batch_site_windows(
+            hybrid_overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
+            options.world, options.rank, shared_split);
+        m.hybrid = strix::hip_rot_lut::HybridDevice::load(
+            hybrid_overlay, static_cast<unsigned>(W), std::cerr, {}, site_windows.empty() ? nullptr : &site_windows);
+        for (std::uint32_t r = 0; r < 2U && m.hybrid.head(); ++r) {
             if (m.distributed() && r != options.rank) continue;
             const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
             const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
@@ -902,6 +952,31 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 break;
             }
             m.hybrid_head.emplace_back(sl, window);
+        }
+        if (m.hybrid.on()) {
+            m.hybrid_dense6_max_rows = batch_dense6_max_rows_from_env();
+            std::string linear_names;
+            bool shared_bound = false;
+            for (auto& step : m.plan.steps) {
+                if (step.op != Op::q_a && step.op != Op::kv && step.op != Op::shared_expert) continue;
+                if (!m.hybrid.matrix(step.weights[0])) continue;
+                if (step.op == Op::shared_expert) {
+                    shared_bound = true;
+                    if (!m.hybrid_scratch.p) m.hybrid_scratch = Dev<float>(2U * W * I);
+                }
+                step.identity = "ds41-rot-lut6-integer-v1:" + m.hybrid.tag() +
+                                (step.op == Op::shared_expert && shared_split ? ":split" : "");
+                linear_names += ":" + step.weights[0];
+            }
+            if (!linear_names.empty()) {
+                m.hybrid_linear_identity = ";ds41-rot-lut6-integer-v1=" + m.hybrid.content_hex() +
+                                           (shared_bound && shared_split ? ":split" : "") +
+                                           (m.hybrid_dense6_max_rows != 0U
+                                                ? ":max_rows=" + std::to_string(m.hybrid_dense6_max_rows)
+                                                : std::string{}) +
+                                           linear_names;
+                std::cerr << "deepseek41 batch forward: " << m.hybrid_linear_identity << '\n';
+            }
         }
         if (!m.hybrid_head.empty()) {
             for (auto& s : m.plan.steps)
@@ -1047,7 +1122,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto expected_trellis = trellis_bytes_for(m.model, m.plan, options);
     const auto expected_hybrid = hybrid_bytes_for(m.model, options, expected_trellis.head_rows != 0U, hybrid_overlay, &routed_plan);
     const bool hybrid_head_ok = m.hybrid.on()
-                                    ? (m.hybrid.device_bytes() + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
+                                    ? (m.hybrid.device_bytes() + m.hybrid_scratch.n * sizeof(float) + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
                                     : (m.hybrid_head_rows_bytes == 0U);
     const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed;
     if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(m.model, options) ||
@@ -1142,10 +1217,10 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    auto hybrid_ov = hy::process_request().on()
-                         ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request())
-                         : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), hybrid_ov);
+    const hy::Overlay slim_probe = hy::process_request().on()
+        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
+    const auto model = validate_batch_target(read_file(gguf), slim_probe);
+    const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {
         hybrid_layers->assign(options.layers, false);

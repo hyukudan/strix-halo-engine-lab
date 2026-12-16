@@ -82,7 +82,9 @@ public:
                 statement->replaced = std::move(trellis_replaced);
                 po.trellis = std::move(statement);
             }
-            out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));
+            std::uint64_t hybrid_scratch = 0;
+            const auto weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po, &hybrid_scratch);
+            out.extra.emplace_back("prefill_own_weights", strix::deploy::checked_add(weights, hybrid_scratch));
         }
         return out;
     }

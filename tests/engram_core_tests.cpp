@@ -164,6 +164,7 @@ void test_ds41_rebind() {
     strix::ds41::EngramHasher h(c);
     std::vector<std::uint64_t> rows(16);
     expect(throws([&] { h.push(500, rows); }), "DS41 rejects an unmapped token");
+    expect(throws([&] { h.advance(500); }) && h.positions() == 0, "advance validates before extending history");
     expect(throws([&] { h.rows_at(std::vector<std::uint32_t>{500}, 0, 0, std::span<std::uint64_t>(rows.data(), h.columns())); }),
            "DS41 rows_at rejects an unmapped token");
     {
@@ -178,6 +179,25 @@ void test_ds41_rebind() {
         }
         const auto all = sh.hash_sequence(tokens);
         const std::size_t per = static_cast<std::size_t>(sh.layers()) * sh.columns();
+        for (const auto width : {1U, 4U, 8U, 16U, 128U}) {
+            for (unsigned rank = 0; rank < 2; ++rank) {
+                auto local = sh;
+                local.reset();
+                std::vector<std::uint64_t> actual(per);
+                for (std::size_t i = 0; i < tokens.size(); ++i) {
+                    if ((i / width) % 2 != rank) local.advance(tokens[i]);
+                    else {
+                        local.push(tokens[i], actual);
+                        expect(std::equal(actual.begin(), actual.end(), all.data() + i * per), "peer history preserves local rows");
+                    }
+                }
+                expect(local.positions() == tokens.size(), "peer positions count toward history");
+                local.truncate(0);
+                for (std::size_t i = 0; i + 1 < tokens.size(); ++i) local.advance(tokens[i]);
+                local.push(tokens.back(), actual);
+                expect(std::equal(actual.begin(), actual.end(), all.data() + all.size() - per), "replay preserves continuation");
+            }
+        }
         for (std::size_t width : {6U, 128U}) {
             strix::ds41::EngramHasher stepped(ds41_contract());
             std::vector<std::uint64_t> result(all.size());

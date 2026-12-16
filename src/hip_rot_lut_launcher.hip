@@ -154,6 +154,20 @@ hipError_t pack_a8(const float* input, unsigned rows, unsigned width, std::uint3
     return kr::launch_pack_a8({input, reinterpret_cast<core::iu4r_a8::ActivationWords*>(codes), scales, rows, width}, stream);
 }
 
+hipError_t pack_swiglu_a8(const float* gate, const float* up, unsigned rows, unsigned width, float limit,
+                          std::uint32_t* codes, float* scales, hipStream_t stream) {
+    if (!gate || !up || !codes || !scales) return hipErrorInvalidValue;
+    return kr::launch_pack_swiglu_a8(
+        {gate, up, limit, reinterpret_cast<core::iu4r_a8::ActivationWords*>(codes), scales, rows, width}, stream);
+}
+
+hipError_t pack_a8_halves(const float* first, const float* second, unsigned rows, unsigned half_width,
+                          std::uint32_t* codes, float* scales, hipStream_t stream) {
+    if (!first || !second || !codes || !scales) return hipErrorInvalidValue;
+    return kr::launch_pack_a8_halves(
+        {first, second, reinterpret_cast<core::iu4r_a8::ActivationWords*>(codes), scales, rows, half_width}, stream);
+}
+
 hipError_t pack_f16(const float* input, unsigned rows, unsigned width, std::uint16_t* output, hipStream_t stream) {
     if (!input || !output) return hipErrorInvalidValue;
     return kr::launch_pack_f16({input, output, rows, width}, stream);

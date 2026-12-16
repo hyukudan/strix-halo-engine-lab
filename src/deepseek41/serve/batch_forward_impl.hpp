@@ -185,6 +185,7 @@ using batch_forward_detail::seconds_since;
 struct BatchForward::Impl {
     BatchForwardOptions options;
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
+    bool reuse_rot_lut_routes = false;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -200,6 +201,9 @@ struct BatchForward::Impl {
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
     // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
+    Dev<float> hybrid_scratch;
+    std::string hybrid_linear_identity;
+    unsigned hybrid_dense6_max_rows = 0U;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): tensors with no Q8_0 copy on this rank
     // (every reader runs their trellis site), the bytes not loaded, and the sites the device prefill binds for them
@@ -238,6 +242,15 @@ struct BatchForward::Impl {
                                  shadow_state ? shadow_state->patch() : sampler.history->patch());
         }
     }
+    struct SegmentBinding {
+        unsigned rows;
+        bool input_ready;
+        bool operator==(const SegmentBinding&) const = default;
+    };
+    // Two input states per cohort width. After a cache worth of recaptures, stay eager.
+    static constexpr std::size_t graph_capacity = 64U;
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity>;
+    std::unique_ptr<SegmentGraphs> segment_graphs;
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;
@@ -249,7 +262,7 @@ struct BatchForward::Impl {
         bool fused;
         bool operator==(const HeadBinding&) const = default;
     };
-    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
     // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
     // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the
@@ -494,6 +507,7 @@ struct BatchForward::Impl {
         s.position = 0;
     }
     ~Impl() {
+        segment_graphs.reset();
         head_graphs.clear();
         trellis_oa.reset();
         trellis.reset();

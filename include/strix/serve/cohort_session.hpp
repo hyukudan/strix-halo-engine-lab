@@ -15,6 +15,9 @@
 
 namespace strix::serve {
 
+// Common receipt for serial serving owners, including non-cohort workers.
+Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finished_requests);
+
 // Map the generation fields of a fresh lane, without changing its ownership,
 // sampler acceptance policy, callbacks or cache settings.
 void bind_cohort_generation(const GenerationJob& job, CohortRequest& request);

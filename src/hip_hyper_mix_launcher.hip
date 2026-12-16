@@ -23,7 +23,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/prefill_identity.hpp"
@@ -1233,7 +1233,7 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
     for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
         for(unsigned offset=16U;offset!=0U;offset/=2U)
-            sums[r]=sums[r]+strix::qwen_dpp::xor32(sums[r], static_cast<int>(offset));
+            sums[r]=sums[r]+strix::hip_wave32_dpp::xor32(sums[r], static_cast<int>(offset));
     }
 }
 
@@ -1325,7 +1325,7 @@ __device__ __forceinline__ void deferred_hyper_lane_dots(
     for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
         for(unsigned offset=16U;offset!=0U;offset/=2U)
-            sums[r]=sums[r]+strix::qwen_dpp::xor32(sums[r], static_cast<int>(offset));
+            sums[r]=sums[r]+strix::hip_wave32_dpp::xor32(sums[r], static_cast<int>(offset));
     }
 }
 
@@ -1353,7 +1353,7 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
     }
 #pragma unroll
     for(unsigned offset=16U;offset!=0U;offset/=2U)
-        sum=sum+strix::qwen_dpp::xor32(sum, static_cast<int>(offset));
+        sum=sum+strix::hip_wave32_dpp::xor32(sum, static_cast<int>(offset));
     if(lane==0U)square[tile]=sum;
     __syncthreads();
     if(threadIdx.x<G::streams) {
@@ -2718,7 +2718,7 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
         for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
             for(unsigned offset=16U;offset!=0U;offset/=2U)
-                sums[r]=qpf2k_add(sums[r],strix::qwen_dpp::xor32(sums[r], static_cast<int>(offset)));
+                sums[r]=qpf2k_add(sums[r],strix::hip_wave32_dpp::xor32(sums[r], static_cast<int>(offset)));
         }
         if(lane==0U) {
 #pragma unroll
@@ -2798,7 +2798,7 @@ __global__ __launch_bounds__(512) void rows_splitk_norm_hyper_projection_kernel(
         float v=leaf[0];
 #pragma unroll
         for(unsigned d=16U;d!=0U;d/=2U) {
-            const float partner=strix::qwen_dpp::down_tree32(v, d);
+            const float partner=strix::hip_wave32_dpp::down_tree32(v, d);
             if(lane<d) v+=partner;
         }
         if(lane==0U) inverse[t][stream]=rsqrtf(v / static_cast<float>(hidden) + epsilon);
@@ -3208,7 +3208,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
         float v = l[0];
 #pragma unroll
         for (unsigned d = 16U; d != 0U; d /= 2U) {
-            const float partner = strix::qwen_dpp::down_tree32(v, d);
+            const float partner = strix::hip_wave32_dpp::down_tree32(v, d);
             if (lane < d) v = qpf2k_add(partner, v);
         }
         if (lane == 0U) inverse_lds[half] = rsqrtf(v / static_cast<float>(hidden_size) + epsilon);
@@ -3290,7 +3290,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
                     for (unsigned r = 0; r < kUnitOutputs; ++r) {
 #pragma unroll
                         for (unsigned offset = 16U; offset != 0U; offset /= 2U)
-                            sums[t][r] = qpf2k_add(sums[t][r], strix::qwen_dpp::xor32(sums[t][r], static_cast<int>(offset)));
+                            sums[t][r] = qpf2k_add(sums[t][r], strix::hip_wave32_dpp::xor32(sums[t][r], static_cast<int>(offset)));
                         if (lane == 0U) red[t0 + t][tile][r] = sums[t][r];
                     }
             }
@@ -3315,7 +3315,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
                     sum = fmaf(x[s].w, w[s].w, sum);
                 }
 #pragma unroll
-                for (unsigned offset = 16U; offset != 0U; offset /= 2U) sum = qpf2k_add(sum, strix::qwen_dpp::xor32(sum, static_cast<int>(offset)));
+                for (unsigned offset = 16U; offset != 0U; offset /= 2U) sum = qpf2k_add(sum, strix::hip_wave32_dpp::xor32(sum, static_cast<int>(offset)));
                 if (lane == 0U) red[t][tile][0] = sum;
             }
         }
@@ -3569,7 +3569,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
         float v = l[0];
 #pragma unroll
         for (unsigned d = 16U; d != 0U; d /= 2U) {
-            const float partner = strix::qwen_dpp::down_tree32(v, d);
+            const float partner = strix::hip_wave32_dpp::down_tree32(v, d);
             if (lane < d) v = qpf2k_add(partner, v);
         }
         if (lane == 0U) inverse_lds[half] = rsqrtf(v / static_cast<float>(hidden_size) + epsilon);

@@ -5,6 +5,7 @@
 // STRIX_DS41_DSPARK_DUMP=<dir> writes the inputs and outputs of the real draft steps as raw files.
 
 #include "strix/gguf_reader.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "ds41_dspark_model.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -411,10 +412,20 @@ void test_two_ranks(const Files& f) {
                 strix::dist::Communicator comm({r, 2U, 1U, 88U}, std::move(transports[r]), 64U);
                 std::uint64_t request = 0;
                 DeviceDrafter d(w);
+                d.set_sequences(2U);
+                d.select(1U);
+                d.set_vocabulary(Vocab{});
+                if (r == 1U) {
+                    const std::uint32_t rare[] = {90001U, 90003U};
+                    (void)d.add_vocabulary(rare);
+                }
+                d.select(0U);
                 d.set_rank(r, 2U, [&](void* stream, const void* local, void* remote, std::size_t bytes) {
                     comm.exchange(static_cast<hipStream_t>(stream), local, remote, bytes,
                                   strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::argmax), 0U, request++});
                 });
+                d.select(1U);
+                if (d.shortlist_stats().on) throw std::logic_error("split-head retained owner-local shortlist");
                 d.append_hidden(std::span<const float>(seed).first(static_cast<std::size_t>(128) * main_width), 128);
                 d.append_hidden(std::span<const float>(seed).subspan(static_cast<std::size_t>(128) * main_width), 2);
                 DraftTimes t;
@@ -685,6 +696,62 @@ void test_markov_gate(const Files& f) {
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
 }
 
+// Two serial allocations keep the peak at one drafter. Vary position, token,
+// lane order and domain under the same captured launch geometry.
+void test_draft_graphs(const Files& f) {
+    namespace ex = strix::exec;
+    const auto model = load_model(f);
+    const auto input = normal_values(136U * main_width, 1.0F, 91);
+    setenv("STRIX_DS41_DSPARK_GRAPHS", "1", 1);
+    setenv("STRIX_DS41_DSPARK_MARKOV", "cand", 1);
+    setenv("STRIX_DS41_DSPARK_BATCH_1PASS", "1", 1);
+    const auto run = [&](bool allow) {
+        ex::RouteCounters counts;
+        const ex::RouteCounterScope owner(&counts);
+        DeviceDrafter d(model->w, allow);
+        build_batch_contexts(d, 3U, input, true);
+        std::vector<Draft> out;
+        for (auto token : {1000U, 1001U}) {
+            out.push_back(d.draft(token, true));
+            d.append_hidden(std::span(input).first(main_width), 1U);
+        }
+        std::array<DeviceDrafter::DraftRequest, 3> requests{{{0U, 1000U, 5U}, {1U, 2000U, 3U}, {2U, 3000U, 4U}}};
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (auto& result : d.draft_batch(requests)) out.push_back(std::move(result));
+            // Exercise GROUP_PREP (begin_group + add_vocabulary + settle_group) alongside BATCH_1PASS + GRAPHS.
+            d.begin_group(nullptr);
+            for (const auto& req : requests) {
+                d.select(req.sequence);
+                const std::uint32_t rare = 50000U + pass * 17U + req.sequence;
+                (void)d.add_vocabulary(std::span<const std::uint32_t>(&rare, 1U));
+            }
+            d.settle_group();
+            std::swap(requests.front(), requests.back());
+            ++requests[1].token;
+        }
+        for (auto route : {ex::GraphRoute::draft, ex::GraphRoute::draft_lanes}) {
+            const auto& g = counts.graphs[static_cast<std::size_t>(route)];
+            expect(allow ? g.captures && g.replays && g.launches == g.captures + g.replays
+                         : !g.captures && !g.launches && !g.replays, "draft graph counters");
+        }
+        return out;
+    };
+    const auto eager = run(false), replay = run(true);
+    const auto equal = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(float)));
+    };
+    for (std::size_t i = 0; i < eager.size(); ++i) {
+        const auto& a = eager[i];
+        const auto& b = replay.at(i);
+        expect(a.tokens == b.tokens && a.candidates == b.candidates && equal(a.confidence, b.confidence), "draft graph reply");
+        expect(equal(a.logits, b.logits) && equal(a.markov, b.markov) && equal(a.head_in, b.head_in), "draft graph head");
+        for (unsigned j = 0; j < stages; ++j) expect(equal(a.stage_out[j], b.stage_out[j]), "draft graph stage");
+    }
+    unsetenv("STRIX_DS41_DSPARK_GRAPHS");
+    unsetenv("STRIX_DS41_DSPARK_BATCH_1PASS");
+    setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
+}
+
 // Bench mode STRIX_DS41_DSPARK_BENCH=batch: draft_batch over STRIX_DS41_DSPARK_BENCH_LANES contexts (default 8) at depth
 // STRIX_DS41_DSPARK_BENCH_DEPTH (default 1), with the process's STRIX_DS41_DSPARK_BATCH_* settings (one arm per run; an
 // A/B alternates runs). Prints the call's wall times and an FNV-1a of every lane's tokens and confidence bits, which
@@ -776,10 +843,13 @@ int main() try {
     test_synthetic();
     if (!f.q2.empty() && !f.dspark.empty()) {
         test_real(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "1", 1);
         test_two_ranks(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "0", 1);
         test_cand(f);
         test_batch_one_pass(f);
         test_markov_gate(f);
+        test_draft_graphs(f);
     }
     else std::cout << "real drafter checks skipped (set STRIX_DS41_Q2_GGUF and STRIX_DS41_DSPARK_GGUF)\n";
     if (failures) {

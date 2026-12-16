@@ -320,18 +320,22 @@ struct Workspace {
 void run_block(const DeviceBlock& d, const Workspace& w, std::span<const float> dx, const std::uint32_t* ids, const float* coefficients,
                const Buffer<std::uint32_t>* count, const Buffer<std::uint32_t>* experts, const Buffer<std::uint32_t>* begins,
                const Buffer<std::uint32_t>* rows, const Buffer<std::uint32_t>* inverse, unsigned groups, unsigned chunk,
-               hipStream_t stream) {
+               hipStream_t stream, hipEvent_t* marks = nullptr) {
     const unsigned pairs = w.rows * w.top;
     const bool grouped = count != nullptr;
     ok(gpu::stage_a8({w.rows, w.hidden, dx, w.x_codes.span(), w.x_steps.span()}, stream));
+    if (marks) ok(hipEventRecord(marks[0], stream));
     const rl::PairList wide_pairs = grouped ? rl::PairList{count->data(), experts->data(), begins->data(), rows->data(), groups, pairs, false}
                                             : rl::PairList{nullptr, ids, nullptr, nullptr, pairs, pairs, false};
     ok(gpu::swiglu_a8({d.wide, {d.gate.span(), d.up.span()}, w.rows, w.x_codes.span(), w.x_steps.span(), w.act.span(), wide_pairs, chunk}, stream));
+    if (marks) ok(hipEventRecord(marks[1], stream));
     ok(gpu::stage_a8({pairs, w.inter, w.act.span(), w.a_codes.span(), w.a_steps.span()}, stream));
+    if (marks) ok(hipEventRecord(marks[2], stream));
     rl::PairList down_pairs = wide_pairs;
     down_pairs.rows = nullptr;
     down_pairs.pair_inputs = true;
     ok(gpu::project_a8({d.down, {d.dn.span(), {}}, pairs, w.a_codes.span(), w.a_steps.span(), w.pair_out.span(), down_pairs, chunk}, stream));
+    if (marks) ok(hipEventRecord(marks[3], stream));
     ok(gpu::combine_pairs({w.rows, w.top, w.hidden, w.pair_out.span(), {coefficients, pairs}, grouped ? inverse->data() : nullptr, w.out.span()}, stream));
 }
 
@@ -342,7 +346,7 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     std::vector<float> coefficients(ids.size());
     for (unsigned r = 0; r < rows; ++r)
         for (unsigned k = 0; k < top; ++k) {
-            ids[r * top + k] = (r * 3U + k * 2U + (r & 1U)) % experts;  // ascending inside a row for 2 top <= experts, shared across rows
+            ids[r * top + k] = (r * 3U + k * 2U + (experts == 2U ? 0U : (r & 1U))) % experts;  // ascending inside a row for 2 top <= experts, shared across rows
             coefficients[r * top + k] = 0.031F * static_cast<float>(1U + (r + k) % 7U);
         }
     const auto expected = host_block(b, x, rows, ids, coefficients, top);
@@ -359,6 +363,32 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     const std::string what = "block inter=" + std::to_string(inter) + " hidden=" + std::to_string(hidden) + " R=" + std::to_string(rows) +
                              (grouped ? " grouped chunk=" : " direct chunk=") + std::to_string(chunk);
     same(actual, expected, what);
+    if (grouped && chunk == rl::kWmmaChunk && experts > 1U) {
+        const auto paired = w.pair_out.read();
+        ok(hipMemset(w.out.data(), 0xff, actual.size() * sizeof(float)));
+        ok(hipMemset(w.pair_out.data(), 0xff, paired.size() * sizeof(float)));
+        run_block(d, w, dx.span(), di.data(), dc.data(), &count, &le, &lb, &lr, &li,
+                  static_cast<unsigned>(l.experts.size()), 4U, nullptr);
+        ok(hipDeviceSynchronize());
+        same(w.pair_out.read(), paired, what + " dot4 vs WMMA pairs");
+        same(w.out.read(), actual, what + " dot4 vs WMMA combine");
+    }
+    if (grouped) {
+        const unsigned pairs = rows * top;
+        std::vector<std::uint32_t> slots(pairs);
+        for (unsigned i = 0; i < pairs; ++i) slots[l.inverse[i]] = i;
+        const Buffer<std::uint32_t> targets(slots);
+        const Buffer<float> direct(std::size_t{pairs} * hidden);
+        const rl::PairList mapped{count.data(), le.data(), lb.data(), nullptr,
+                                  static_cast<unsigned>(l.experts.size()), pairs, true, targets.data()};
+        ok(gpu::project_a8({d.down, {d.dn.span(), {}}, pairs, w.a_codes.span(), w.a_steps.span(), direct.span(), mapped, chunk}, nullptr));
+        ok(hipDeviceSynchronize());
+        const auto ordered = w.pair_out.read();
+        std::vector<float> reference(ordered.size());
+        for (unsigned i = 0; i < pairs; ++i)
+            std::copy_n(ordered.data() + std::size_t{l.inverse[i]} * hidden, hidden, reference.data() + std::size_t{i} * hidden);
+        same(direct.read(), reference, what + " mapped down");
+    }
     if (grouped && chunk == rl::kWmmaChunk) {
         // Also verify combine_pairs with optional shared addition matches FMA-fold + shared bit for bit.
         const auto shared_host = random_values(std::size_t{rows} * hidden, rows + 91U, 0.013F);
@@ -485,8 +515,10 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
     hipEvent_t t0{}, t1{};
     ok(hipEventCreate(&t0));
     ok(hipEventCreate(&t1));
+    hipEvent_t marks[5]{};
+    for (auto& mark : marks) ok(hipEventCreate(&mark));
     const std::size_t expert_bytes = (2 * wide.bytes() + down.bytes()) / experts;
-    for (const unsigned rows : {1U, 8U, 64U, 512U, 2048U}) {
+    for (const unsigned rows : {1U, 8U, 64U, 128U, 256U, 512U, 1024U, 2048U, 4096U}) {
         const unsigned pairs = rows * top;
         if (pairs > 65535U) continue;
         const Workspace w(rows, top, inter, hidden);
@@ -495,7 +527,10 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         // FP32 walk of the same image (the v1 identity): gate, up, the fold of down; no activation between them.
         const unsigned fp_rows = rows <= rl::kMaxInputs ? rows : 0U;
         const Buffer<float> fp_out(std::size_t{pairs} * inter), fp_scratch(std::size_t{pairs} * (inter + hidden) + 16), fp_y(std::size_t{rows} * hidden);
-        std::vector<double> a8, fp;
+        std::vector<double> a8, fp, stages[6];
+        const bool detail = rows >= 1024U && experts <= 512U;
+        const unsigned groups = detail ? std::min(pairs, experts + pairs / rl::kWmmaChunk) : 0U;
+        const Buffer<std::uint32_t> group_count(1), ge(groups), gb(groups + 1U), gr(pairs), gi(pairs), gs(pairs);
         std::size_t touched = 0;
         for (unsigned s = 0; s < samples + 1; ++s) {
             // Distinct experts every sample: a repeated small set would be served by the last-level cache.
@@ -514,11 +549,41 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             ok(hipDeviceSynchronize());
             ok(hipEventRecord(t0, nullptr));
             run_block(d, w, dx.span(), di.data(), dc.data(), rows == 1 ? nullptr : &count, &le, &lb, &lr, &li,
-                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : 4U, nullptr);
+                      static_cast<unsigned>(l.experts.size()), rows <= 8 ? 1U : rl::kWmmaChunk, nullptr);
             ok(hipEventRecord(t1, nullptr));
             ok(hipEventSynchronize(t1));
             float ms = 0;
             ok(hipEventElapsedTime(&ms, t0, t1));
+            if (!s && rows >= 64U) {
+                // Check the discarded sample before timing. A bad gate can be hidden by A8 rounding.
+                const auto act = w.act.read(), down_values = w.pair_out.read(), combined = w.out.read();
+                run_block(d, w, dx.span(), di.data(), dc.data(), &count, &le, &lb, &lr, &li,
+                          static_cast<unsigned>(l.experts.size()), 4U, nullptr);
+                same(act, w.act.read(), "WMMA gate/up vs dot4");
+                same(down_values, w.pair_out.read(), "WMMA down vs dot4");
+                same(combined, w.out.read(), "WMMA combine vs dot4");
+            }
+            // Separate replay with production-sized CSR tiles. Keep event
+            // overhead and device compaction out of the historical total.
+            if (detail) {
+                const auto reference = s ? std::vector<float>{} : w.out.read();
+                ok(hipEventRecord(t0, nullptr));
+                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, rl::kWmmaChunk,
+                    group_count.data(), ge.data(), gb.data(), gr.data(), gs.data(), gi.data()}, nullptr));
+                ok(hipEventRecord(t1, nullptr));
+                run_block(d, w, dx.span(), di.data(), dc.data(), &group_count, &ge, &gb, &gr, &gi,
+                          groups, rl::kWmmaChunk, nullptr, marks);
+                const auto end = marks[4];
+                ok(hipEventRecord(end, nullptr));
+                ok(hipEventSynchronize(end));
+                const hipEvent_t events[]{t0, t1, marks[0], marks[1], marks[2], marks[3], end};
+                if (!s) same(w.out.read(), reference, "device compact WMMA vs host lists dot4");
+                else for (unsigned i = 0; i < 6U; ++i) {
+                    float elapsed{};
+                    ok(hipEventElapsedTime(&elapsed, events[i], events[i + 1U]));
+                    stages[i].push_back(1000.0 * elapsed);
+                }
+            }
             if (s) a8.push_back(1000.0 * static_cast<double>(ms));
             if (fp_rows) {
                 ok(hipEventRecord(t0, nullptr));
@@ -538,9 +603,13 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         const double us = median_us(a8), bytes = static_cast<double>(touched) * static_cast<double>(expert_bytes);
         std::printf("rows %4u  touched experts %3zu  image bytes %8.2f MB  integer %9.1f us (%6.1f GB/s image, %8.1f rows/s)", rows, touched,
                     bytes / 1e6, us, bytes / us / 1e3, 1e6 * rows / us);
+        if (detail) std::printf("  tiled us compact %.1f stage_x %.1f gate_up %.1f stage_act %.1f down %.1f combine %.1f",
+            median_us(stages[0]), median_us(stages[1]), median_us(stages[2]), median_us(stages[3]),
+            median_us(stages[4]), median_us(stages[5]));
         if (!fp.empty()) std::printf("  fp32 walk %9.1f us (x%.2f)", median_us(fp), median_us(fp) / us);
         std::printf("\n");
     }
+    for (auto mark : marks) ok(hipEventDestroy(mark));
     (void)hipEventDestroy(t0);
     (void)hipEventDestroy(t1);
     std::puts(STRIX_PAIR_TEST_NAME " moe bench: synthetic codes, median of the samples after one discarded; state the power state and the "
@@ -583,14 +652,21 @@ int main(int argc, char** argv) try {
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true);    // a decode step with one expert outside the bank
         walks += 5;
     }
+    // Cross the dispatch threshold with multi-expert CSR and compare both device paths.
+    for (const unsigned rows : {17U, 33U, 48U})
+        block_case(128, 512, 2, rows, 1, true, rl::kWmmaChunk, false);
+    for (const unsigned rows : {16U, 17U, 33U, 48U, 63U, 64U, 65U, 1024U, 4096U})
+        block_case(64, 512, 5, rows, 2, true, rl::kWmmaChunk, false);
     // The routed block at the rank widths of a 4096-wide model with a 1024-wide expert slice.
     block_case(128, 4096, 9, 1, 4, false, 1, true);
     block_case(128, 4096, 9, 6, 4, true, 1, false);
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
+    for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U, 48U})
+        block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=5 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=24 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

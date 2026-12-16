@@ -3,19 +3,10 @@
 // and the roles this family's forwards (the rank command line's device forward and the server's batch forward) have a
 // launch site for.
 //
-// Launch site today: the vocabulary head (output.weight), each rank's vocabulary slice as a row window, placed by
-// strix/ds41_head_rows.hpp in both forwards. The dense and shared-expert roles are admitted by the contract and stay
-// on their incumbent storage until their sites bind the shared launch (the pair cuts o_b by input columns, which a
-// row window does not express). The DSpark drafter is a checkpoint of its own: a pack bound to the target's
-// checkpoint carries no matrix of it.
-//
-// Routed replacement (kRoutedFamily below): the family's statement of a routed expert window on pair banks
-// (rot-lut325 or rot-lut275, STRIX_HYBRID_ROT_LUT_ROUTED), with its names, rank geometry, layer plan, identities and
-// host reference. kFamily, the family both forwards open, declares no routed site: neither forward has bound the
-// routed launch (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp: stage_a8, swiglu_clamped_a8,
-// project_a8) in place of its routed step yet, so a pack that codes a routed bank is refused by the serving paths as
-// before and every default path keeps its bits. A forward that binds the launch opens kRoutedFamily instead and skips
-// the incumbent bank of a replaced layer at plan time.
+// The vocabulary head uses rank-local row windows. BatchForward can also
+// bind complete replicated projections through the shared integer launcher.
+// Column-split o_b and the separately checkpointed drafter stay incumbent.
+// Routed pair banks use the independent per-layer replacement plan below.
 #include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
@@ -27,6 +18,7 @@
 #include <charconv>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -149,6 +141,94 @@ namespace detail {
 // The family of a forward that has bound the routed launch on all three pair widths (325, 275, 225).
 inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
                                           hy::mask(hy::Role::head), 0, true, true, true};
+
+[[nodiscard]] constexpr hy::Family batch_family(bool enable, hy::Tier tier) {
+    auto family = kRoutedFamily;
+    if (enable && (tier == hy::Tier::fast || tier == hy::Tier::turbo))
+        family.bound = hy::mask(hy::Role::dense) | hy::mask(hy::Role::shared_expert);
+    return family;
+}
+
+// Admits complete q_a/kv groups and complete shared-expert groups per active GGUF layer.
+// In split shared mode (two-rank row split), gate/up are windowed by I/2 rows and down by H/2 rows;
+// down still consumes full inter columns (which must satisfy rot_lut::admits(inter)).
+[[nodiscard]] inline std::set<std::string, std::less<>> batch_sites(
+    std::span<const hy::AdmittedSite> sites, unsigned first, unsigned end, unsigned hidden,
+    unsigned inter, unsigned q_rank, unsigned head_dim, bool split) {
+    const bool split_shared_ok = !split || (hidden % 2U == 0U && inter % 2U == 0U && weight::rot_lut::admits(inter));
+    std::set<std::string, std::less<>> selected;
+    for (const auto& site : sites) {
+        const bool shared = site.role == hy::Role::shared_expert;
+        if (!site.bound || site.bits != 6U || (shared ? !split_shared_ok : site.role != hy::Role::dense)) continue;
+        for (unsigned l = first; l < end; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (!site.tensor.starts_with(prefix)) continue;
+            const auto name = std::string_view(site.tensor).substr(prefix.size());
+            const bool down = shared && name == "ffn_down_shexp.weight";
+            unsigned rows = 0U;
+            if (down) rows = hidden;
+            else if (shared && (name == "ffn_gate_shexp.weight" || name == "ffn_up_shexp.weight")) rows = inter;
+            else if (!shared && name == "attn_q_a.weight") rows = q_rank;
+            else if (!shared && name == "attn_kv.weight") rows = head_dim;
+            if (rows && site.rows == rows && site.columns == (down ? inter : hidden)) selected.insert(site.tensor);
+            break;
+        }
+    }
+    for (unsigned l = first; l < end; ++l) {
+        const auto prefix = "blk." + std::to_string(l) + ".";
+        const auto complete = [&](std::initializer_list<const char*> names) {
+            for (const auto* name : names)
+                if (!selected.contains(prefix + name)) {
+                    for (const auto* member : names) selected.erase(prefix + member);
+                    return;
+                }
+        };
+        complete({"attn_q_a.weight", "attn_kv.weight"});
+        complete({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
+    }
+    return selected;
+}
+
+// Per-tensor rank row windows for split shared-expert sites (-50% resident shared bytes and bandwidth per rank).
+// Empty when split is off or world != 2.
+[[nodiscard]] inline hy::RowWindowMap batch_site_windows(
+    std::span<const hy::AdmittedSite> sites, unsigned first, unsigned end, unsigned hidden, unsigned inter,
+    unsigned world, unsigned rank, bool split) {
+    hy::RowWindowMap windows;
+    if (!split || world != 2U || rank >= 2U || hidden % 2U != 0U || inter % 2U != 0U) return windows;
+    const hy::RowWindow gu_window = hy::even_rows(inter, rank, 2U);
+    const hy::RowWindow down_window = hy::even_rows(hidden, rank, 2U);
+    for (const auto& site : sites) {
+        if (!site.bound || site.role != hy::Role::shared_expert) continue;
+        for (unsigned l = first; l < end; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (!site.tensor.starts_with(prefix)) continue;
+            const auto name = std::string_view(site.tensor).substr(prefix.size());
+            if (name == "ffn_gate_shexp.weight" || name == "ffn_up_shexp.weight") windows.emplace(site.tensor, gu_window);
+            else if (name == "ffn_down_shexp.weight") windows.emplace(site.tensor, down_window);
+            break;
+        }
+    }
+    return windows;
+}
+
+// Optional row-count threshold for STRIX_DS41_ROT_LUT_DENSE6 (STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS):
+// 0 / unset = all decode step widths (rows_valu up to 8 rows, tile_iu8 above); N > 0 = rot-lut6 for R <= N and
+// resident incumbent weights for R > N.
+[[nodiscard]] inline unsigned batch_dense6_max_rows(const char* raw_env) {
+    if (raw_env == nullptr || *raw_env == '\0') return 0U;
+    const std::string_view text(raw_env);
+    unsigned value = 0U;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size())
+        throw std::invalid_argument("STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS: expected a non-negative integer");
+    return value;
+}
+
+[[nodiscard]] constexpr bool batch_dense6_admits_rows(unsigned rows, unsigned max_rows) noexcept {
+    return rows != 0U && (max_rows == 0U || rows <= max_rows);
+}
+
 
 // Partition of a replaced layer's routed banks across ranks:
 // - expert_parallel (EP): each rank owns whole experts [expert_first, expert_end) at full expert_width.
@@ -317,10 +397,9 @@ struct RoutedLayerBytes {
     std::uint64_t bytes = 0U;
     bytes += std::uint64_t{max_rows} * hidden * sizeof(std::int8_t);                               // x_codes
     bytes += std::uint64_t{max_rows} * (hidden / core::rot_lut_pair::kGroup) * sizeof(float);      // x_steps
-    bytes += pairs * inter * sizeof(float);                                                        // act
+    if (inter > hidden) bytes += pairs * inter * sizeof(float);  // otherwise gate/up borrows raw slots
     bytes += pairs * inter * sizeof(std::int8_t);                                                  // a_codes
     bytes += pairs * (inter / core::rot_lut_pair::kGroup) * sizeof(float);                         // a_steps
-    bytes += pairs * hidden * sizeof(float);                                                       // pair_out
     bytes += (1U + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
     return bytes;
 }

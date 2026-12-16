@@ -2,6 +2,7 @@
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_rot_lut_routes.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
 
 #include <algorithm>
@@ -713,6 +714,27 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
+            {
+                auto trial = args;
+                trial.push_back("--allow-pending");
+                const auto bench = w.run(app, trial);
+                auto overlay = measured;
+                overlay.max_positions = 16384U;
+                overlay.hybrid_layers.assign(40U, true);
+                for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
+                    const bool active = expect_d1 && n >= 2048U && n <= 12288U;
+                    const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);
+                    check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
+                              r->find("decoder_replay")->value == (active ? "512" : "0") &&
+                              (!active || r->find("decoder_replay")->status == pr::Status::unqualified),
+                          "pending routed FAST and TURBO can benchmark D1 + R512 outside the band");
+                    check(resolve(n, overlay).find("decoder_replay")->value == "0",
+                          "routed replay outside the band needs explicit opt-in");
+                }
+                const auto plain = pd::resolve_prefill_profile(*bench.profile, measured, 2900U, 1U, device, true);
+                check(plain && plain->find("d1_prefill")->value == "0" && plain->find("decoder_replay")->value == "0",
+                      "pending trial does not extend plain D1");
+            }
             // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
                 return expect_d1 && prompt >= 8128U && prompt <= 8192U ? "512" : "0";
@@ -1447,6 +1469,61 @@ void test_checkpoint_1214_guard() {
         check(flags(r.args).at("--dspark") == draft1214, "1214 selects 1214-DSpark-MXFP4.gguf over 1017-DSpark");
     }
     {
+        // B1 1214 dense 4.5 bpw overlay discovery: coexists with unversioned 1017 c-u6.gguf in packs/,
+        // explicit only on every tier.
+        const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
+        const std::string lm4 = PACKS + "/c-lm4-1214.gguf";
+        World w;
+        w.files.insert({model1214, lm4});
+        w.gguf_revisions[model1214] = rev1214;
+        w.gguf_revisions[lm4] = rev1214;
+        {
+            World bundled = w;
+            const auto u6 = PACKS + "/c-u6-1214.gguf";
+            for (const auto& pack : {u6, PACKS + "/c-nl4-1214.gguf", PACKS + "/c-cb4-1214.gguf"}) {
+                bundled.files.insert(pack);
+                bundled.gguf_revisions[pack] = rev1214;
+            }
+            const auto defaults = bundled.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+            check(value_of(env_of(defaults), "STRIX_DS41_OVERLAY") == u6,
+                  "default profile keeps U6 with all three unqualified packs present");
+        }
+        for (const char* prof : {"fast", "turbo"}) {
+            const auto r = w.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            const auto e = env_of(r);
+            check(!e.count("STRIX_DS41_OVERLAY"), "unqualified overlay requires explicit selection");
+            World explicit_pack = w;
+            explicit_pack.env["STRIX_DS41_OVERLAY"] = lm4;
+            const auto chosen = explicit_pack.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            check(contains(packs_line(chosen, "overlay"), "source=explicit path=" + lm4) &&
+                  contains(pd::describe(pd::App::serve, chosen), std::string("tier=") + prof + " unqualified"),
+                  "explicit overlay reports pending gate and tier");
+        }
+        {
+            const auto exact = w.run(pd::App::serve, {model1214, "--profile", "exact", "--rank", "0", "--transport", "usb4auto"});
+            const auto ee = env_of(exact);
+            check(!ee.count("STRIX_DS41_OVERLAY") && !ee.count("STRIX_DS41_CB4"),
+                  "1214 EXACT does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wb = w;
+            wb.env["STRIX_DS41_BASELINE"] = "1";
+            const auto base = wb.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto eb = env_of(base);
+            check(!eb.count("STRIX_DS41_OVERLAY") && !eb.count("STRIX_DS41_CB4"),
+                  "1214 baseline does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wbad = w;
+            wbad.gguf_revisions[lm4] = std::string(strix::deepseek41::pinned_source_revision);
+            const auto bad = wbad.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto ebad = env_of(bad);
+            check(!ebad.count("STRIX_DS41_OVERLAY") && !ebad.count("STRIX_DS41_CB4"),
+                  "1214 fast declines c-lm4-1214.gguf stamped with 1017 revision");
+            check(contains(packs_line(bad, "overlay"), "overlay source=declined"), "1214 bad-revision lm4 reports declined");
+        }
+    }
+    {
         // P0-4: --hetero-listen defaults --prefill-path rows so TAIL does not load FRONT layers,
         // and prefill_profile_decline rejects first_layer != 0.
         World w;
@@ -1475,11 +1552,52 @@ void test_use_profile() {
     check(std::getenv("STRIX_DS41_BASELINE") == before, "use_profile changes no environment");
 }
 
+static void test_rot_lut_routes() {
+    std::uint32_t ids[]{2, 1, 1, 0}, counts[]{3, 2}, experts[]{0, 1, 2}, begins[]{0, 1, 3, 4};
+    std::uint32_t rows[]{1, 0, 1, 0}, slots[]{3, 1, 2, 0}, scratch[5]{};
+    strix::ds41::BuildRoutesView built{};
+    built.ids = ids;
+    built.rows = 2;
+    built.top_k = 2;
+    built.end = 3;
+    built.counts = counts;
+    built.experts = experts;
+    built.begins = begins;
+    built.rows_out = rows;
+    built.slots = slots;
+    const strix::core::rot_lut325::CompactPairsLaunch original{
+        ids, 4, 2, 0, 3, 0, scratch, scratch, scratch, scratch, scratch, nullptr};
+    auto plan = original;
+    check(bind_rot_lut_routes(plan, built) && plan.count == counts && plan.experts == experts &&
+          plan.begins == begins && plan.rows == rows && plan.slots == slots, "borrow complete batch CSR");
+    for (unsigned group = 0; group < *plan.count; ++group)
+        for (auto i = plan.begins[group]; i < plan.begins[group + 1]; ++i)
+            check(ids[plan.slots[i]] == plan.experts[group] && plan.slots[i] / 2 == plan.rows[i], "scatter to original slot");
+    plan = original;
+    plan.tile_rows = 32;
+    check(!bind_rot_lut_routes(plan, built), "tiled walk keeps compact launch");
+    plan = original;
+    plan.first = built.first = 1;
+    check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");
+    built.base = built.first;
+    for (const unsigned n : {16U, 24U, 32U, 63U}) {
+        built.rows = n;
+        plan.assignments = n * built.top_k;
+        check(bind_rot_lut_routes(plan, built), "untiled verify can borrow rank-local expert IDs");
+    }
+    plan = original;
+    built.rows = 2;
+    built.base = built.first = 0;
+    built.slots = nullptr;
+    check(!bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.slots == scratch, "incomplete CSR leaves fallback intact");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
         return 1;  // Inspection must exit successfully before returning here.
     }
+    test_rot_lut_routes();
     test_pending_weights_inspection();
     test_unbound_levers();
     test_decode_xport();

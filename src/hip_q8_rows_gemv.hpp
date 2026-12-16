@@ -2,7 +2,7 @@
 
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/levers.hpp"
 #include "strix/hip_dense_trellis.hpp"
 #include "strix/compact_prefill_storage.hpp"
@@ -160,7 +160,7 @@ __device__ __forceinline__ void group_rows(const Segments& s, std::uint32_t g, s
 
 // Lane ^ D: shared exact exchange for distance 16; retain the existing row-local DPP.
 template <unsigned D> __device__ __forceinline__ float lane_xor(float v) {
-    if constexpr (D == 16U) return strix::qwen_dpp::xor32<16U>(v);
+    if constexpr (D == 16U) return strix::hip_wave32_dpp::xor32<16U>(v);
     else return __int_as_float(STRIX_HIP_MOV_DPP_ROW_SHARE_XMASK(__float_as_int(v), 0x160 | static_cast<int>(D), 0xf, 0xf, false));
 }
 
@@ -1446,7 +1446,7 @@ __device__ __forceinline__ void dense_a8_quantize_lane(float x, std::int8_t* cod
     const bool bad = __ballot(!isfinite(x)) != 0;
     float amax = fabsf(x);
 #pragma unroll
-    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, strix::qwen_dpp::xor32(amax, d));
+    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, strix::hip_wave32_dpp::xor32(amax, d));
     const bool tiny = amax > 0.0F && amax < 0x1p-119F;
     const float scale = bad ? __uint_as_float(kDenseA8CanonicalNan) : amax == 0.0F || tiny ? 1.0F : __fdiv_rn(amax, 127.0F);
     const float rounded = bad || tiny ? 0.0F : rintf(__fdiv_rn(x, scale));

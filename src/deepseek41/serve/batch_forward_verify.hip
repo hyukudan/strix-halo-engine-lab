@@ -180,7 +180,8 @@ std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::span
 void BatchForward::sample_decode_rows(std::span<const batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens, bool count) {
     auto& m = *impl_;
     const auto vocab = m.model.config.vocab_size;
-    if (!m.options.sampling || rows.empty() || rows.size() != tokens.size() || rows.size() > batch_rows::sampled_rows_per_step)
+    if (!m.options.sampling || rows.empty() || rows.size() != tokens.size() ||
+        rows.size() > m.row_capacity || rows.size() > batch_rows::sampled_rows_per_step)
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row batch");
     std::array<std::uint32_t, extended_max_rows> indices{};
     std::uint64_t seen = 0;
