@@ -155,6 +155,56 @@ def check_parallel(exe: Path, d: Path) -> None:
     assert result.returncode and "payload digest mismatch" in result.stderr, result.stderr
 
 
+def check_auto(exe: Path, d: Path, heldout: Path) -> None:
+    weights = d / "auto.safetensors"
+    dense = "blk.39.attn_q.weight"
+    gate = "blk.2.ffn_gate_exps.weight#0"
+    up = "blk.2.ffn_up_exps.weight#0"
+    down = "blk.2.ffn_down_exps.weight#0"
+    boundary = "layers.34.ffn.experts.0.w3.weight"
+    shared = "layers.2.ffn.shared_experts.w1.weight"
+    make_safetensors(weights, {
+        name: ([32, 256], bf16_matrix(32, 256, seed))
+        for seed, name in enumerate([dense, gate, up, down, boundary, shared])
+    })
+    h = make_spd_lower(256, 2.0, 0.2)
+    first, second = d / "dense.v4", d / "expert.v4"
+    write_moments_v4(first, 256, [("query", 40, h, [dense])])
+    write_moments_v4(second, 256, [
+        ("L2.ffn_pool", 40, h, ["blk.2.ffn_gate_shexp.weight"]),
+        ("L2.exp0.in", 10, h, [gate, up]),
+        ("L2.act_pool", 40, h, [down.split("#")[0]]),
+        ("L2.exp0.act", 10, h, [down]),
+        ("L34.exp0.in", 10, h, [boundary]),
+    ])
+    plan, pack = d / "auto.plan", d / "auto.pack"
+    base = [exe, "--weights", weights, "--threads", "2"]
+    auto = [*base, "--auto", "s2", "--out", pack, "--print-plan", plan]
+    stats = ["--moments", first, "--moments", second]
+    refused = subprocess.run(auto + stats, capture_output=True, text=True)
+    assert refused.returncode and "--heldout" in refused.stderr
+    stats += ["--heldout", heldout]
+    result = subprocess.run(auto + stats, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    lines = set(plan.read_text().splitlines())
+    assert {
+        f"{dense} 6 dense query",
+        f"{gate} 275 routed-expert L2.exp0.in cone=L2.ffn_pool",
+        f"{up} 275 routed-expert L2.exp0.in cone=L2.ffn_pool",
+        f"{down} 325 routed-expert L2.exp0.act cone=L2.act_pool",
+        f"{boundary} 325 routed-expert L34.exp0.in",
+        f"{shared} 6 shared-expert",
+    } <= lines, lines
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert sum(r.get("damp") == 0.005 for r in records) == 5
+    assert "1 unmatched (plain)" in result.stderr
+    replay = d / "replay.pack"
+    subprocess.run([*base, "--plan", plan, "--out", replay, *stats], check=True, capture_output=True)
+    assert replay.read_bytes() == pack.read_bytes()
+    plain = subprocess.run([*base, "--auto", "325+6", "--out", d / "plain.pack"], capture_output=True, text=True)
+    assert plain.returncode == 0 and "--moments" in plain.stderr, plain.stderr
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(f"usage: {sys.argv[0]} /path/to/strix-rot-lut-pack-build [--cuda]", file=sys.stderr)
@@ -193,6 +243,7 @@ def main() -> int:
         heldout_ids.write_text(" ".join(str(x) for x in range(1000, 1040)) + "\n", encoding="ascii")
         heldout = d / "heldout.manifest"
         heldout.write_text("gate0 40 heldout.ids\n", encoding="ascii")
+        check_auto(exe, d, heldout)
         plan = d / "plan.txt"
         # e0.w1 (325), e0.w3 (325), e0.w3_275 (275) share (pair, exp0, cone=pool, default tau=128).
         # e0.w1_tau has a distinct tau=64 -> must NOT reuse.

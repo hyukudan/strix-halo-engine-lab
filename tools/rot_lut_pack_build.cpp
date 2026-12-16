@@ -2,8 +2,8 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
-//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6          (one command, any family)
-//       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto s2|s2+6|4+6|325+6|275+6          (one command, any family)
+//       [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--moments FILE --heldout MANIFEST] [--print-plan FILE]
 //       [--cuda|--cuda-device N|--hip|--hip-device N]   (pair matrices on a device: the same bytes; CUDA also
 //                                                      codes calibrated pair matrices)
 //       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
@@ -22,7 +22,8 @@
 // as skipped with its reason. --dflash also codes the block drafter's checkpoint (fc.weight and every layer whose
 // seven linears can be coded, 4-bit unless --dflash-bits 6) into its own pack beside the drafter, for
 // --dflash-rot-lut. Progress goes to stderr; stdout carries the JSON lines only.
-// An auto plan is plain coding (no --moments): a starting point for the gate, not a qualified placement.
+// --auto s2 keeps routed down and boundary experts at 325, middle gate/up at 275 and other matrices at 6.
+// --moments binds matching consumers automatically. Unmatched matrices retain plain coding.
 //
 // CHECKPOINT: a safetensors or GGUF file, a checkpoint directory or its index (strix/weight/pack_source.hpp); a
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
@@ -146,7 +147,7 @@ struct Job {
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|325+6|275+6|225+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto s2|s2+6|4+6|325+6|275+6|225+6|6|4 [--family generic|glm|minimax|deepseek41|hy4|inkling2-mini|ernie|qwen] "    "[--out PACK] [--moments FILE --heldout MANIFEST] [--print-plan FILE] [--cuda|--cuda-device N|--hip|--hip-device N] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
     "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-act-order] [--no-factor-cache] [--threads N] [--no-verify] "
     "[--jobs N] [--cuda|--cuda-fast|--cuda-device N|--hip|--hip-device N] [--report TSV]\n"
@@ -205,7 +206,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--auto") {
             const auto text = value();
             a.mix = ap::parse_mix(text);
-            if (!a.mix) usage("--auto takes 4+6, 325+6, 275+6, 225+6, 6 or 4, not " + text);
+            if (!a.mix) usage("--auto takes s2, s2+6, 4+6, 325+6, 275+6, 225+6, 6 or 4, not " + text);
         } else if (key == "--family") a.family = value();
         else if (key == "--print-plan") a.print_plan = value();
         else if (key == "--dflash") a.dflash = value();
@@ -225,7 +226,8 @@ Args parse(int argc, char** argv) {
     if (a.mix) {
         if (a.weights.empty()) usage("--auto requires --weights");
         if (!a.plan.empty()) usage("--auto writes the plan: give --plan or --auto, not both");
-        if (!a.moments.empty()) usage("--auto is plain coding: calibration statistics need a --plan with INPUT names");
+        if (a.moments.empty())
+            std::fprintf(stderr, "--auto: plain coding. Add --moments FILE --heldout MANIFEST for calibrated LDLQ coding.\n");
         if (a.out.empty()) a.out = ap::default_output(a.weights);
         if (!a.dflash.empty() && a.dflash_out.empty()) a.dflash_out = ap::default_output(a.dflash);
     } else {
@@ -375,29 +377,44 @@ ap::RoleClassifier classifier_of(const std::string& family, const wei::PackCheck
     usage("unknown --family " + family + " (generic, glm, minimax, deepseek41, hy4, inkling2-mini, ernie, qwen)");
 }
 
-std::vector<PlanLine> generate_plan(const Job& job, const wei::PackCheckpoint& checkpoint) {
+ap::Plan generate_plan(const Job& job, const wei::PackCheckpoint& checkpoint) {
     ap::Options options;
     options.mix = *job.mix;
     options.whole_dflash_layers = job.drafter;
-    const auto plan = ap::make(checkpoint, classifier_of(job.family, checkpoint), options);
+    auto classify = classifier_of(job.family, checkpoint);
+    if (options.mix == ap::Mix::s2 && job.family == "generic") {
+        // Include the S2 family's shared and attention linears even without --family.
+        classify = [ds = classifier_of("deepseek41", checkpoint), generic = std::move(classify)](std::string_view name) {
+            if (const auto site = ds(name)) return site;
+            return generic(name);
+        };
+    }
+    const auto plan = ap::make(checkpoint, classify, options);
     std::fprintf(stderr, "plan: family %s, mix %s: %zu head, %zu dense, %zu routed-expert matrices, %llu weights, "
                  "%.1f MiB of pack payload; %zu skipped\n", job.family.c_str(), std::string(ap::mix_name(options.mix)).c_str(),
                  plan.by_stage[0], plan.by_stage[1], plan.by_stage[2], static_cast<unsigned long long>(plan.weights),
                  static_cast<double>(plan.payload_bytes) / (1024.0 * 1024.0), plan.skipped.size());
     for (const auto& skipped : plan.skipped)
         std::fprintf(stderr, "plan: skipped %s: %s\n", skipped.tensor.c_str(), skipped.reason.c_str());
+    if (plan.empty())
+        throw std::runtime_error("the " + job.family + " naming map finds no matrix to code in " + job.weights +
+                                 " (try another --family, or write a --plan)");
+    return plan;
+}
+
+void print_plan(const Job& job, const ap::Plan& plan) {
     if (!job.print_plan.empty()) {
         if (std::filesystem::exists(std::filesystem::symlink_status(job.print_plan)))
             throw std::invalid_argument("plan file already exists: " + job.print_plan);
         std::ofstream file(job.print_plan);
-        file << ap::text(plan, job.family + " " + std::string(ap::mix_name(options.mix)));
+        file << ap::text(plan, job.family + " " + std::string(ap::mix_name(*job.mix)));
         file.close();
         if (!file) throw std::runtime_error("cannot write plan " + job.print_plan);
         std::fprintf(stderr, "plan: written to %s\n", job.print_plan.c_str());
     }
-    if (plan.empty())
-        throw std::runtime_error("the " + job.family + " naming map finds no matrix to code in " + job.weights +
-                                 " (try another --family, or write a --plan)");
+}
+
+std::vector<PlanLine> coding_lines(const ap::Plan& plan) {
     std::vector<PlanLine> out;
     out.reserve(plan.lines.size());
     for (const auto& line : plan.lines) {
@@ -464,6 +481,46 @@ bool is_routed_down_proj(std::string_view tensor, std::string_view role) noexcep
            tensor.find(".w2.") != std::string_view::npos || tensor.ends_with(".w2");
 }
 
+// Bind before factor accounting, while this file's validated moments are resident.
+// A shared input can feed several consumers. A bank consumer supplies a pool,
+// while BANK#EXPERT identifies the expert's own observations.
+void bind_inputs(std::vector<PlanLine>& plan, const ap::Plan& generated, const wei::calib::MomentSet& set) {
+    std::map<std::string_view, std::string_view> inputs;
+    for (const auto& input : set.inputs())
+        for (const auto& consumer : input.consumers) {
+            const auto [it, inserted] = inputs.try_emplace(consumer, input.name);
+            if (!inserted && it->second != input.name) it->second = {};
+        }
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        auto& line = plan[i];
+        if (line.done) continue;
+        const auto own = inputs.find(line.tensor);
+        if (own != inputs.end() && own->second.empty())
+            throw std::runtime_error(line.tensor + ": ambiguous calibration inputs, select one with --plan");
+        if (own != inputs.end()) line.input = own->second;
+        else if (set.find(line.tensor)) line.input = line.tensor;
+        else continue;
+        if (generated.lines[i].stage != rl::family::Stage::moe) continue;
+
+        // Routed captures also use L<N>.ffn_pool (listed under shared
+        // gate/up consumers) and L<N>.act_pool (down).
+        if (const auto layer = ap::layer_of(line.tensor)) {
+            const auto pool = "L" + std::to_string(*layer) +
+                              (is_routed_down_proj(line.tensor, line.role) ? ".act_pool" : ".ffn_pool");
+            if (pool != line.input && set.find(pool)) line.cone = pool;
+        }
+        const auto hash = line.tensor.rfind('#');
+        if (line.cone.empty() && hash != std::string::npos) {
+            const auto bank = std::string_view(line.tensor).substr(0, hash);
+            const auto pool = inputs.find(bank);
+            if (pool != inputs.end() && pool->second.empty())
+                throw std::runtime_error(line.tensor + ": ambiguous calibration pools, select one with --plan");
+            if (pool != inputs.end() && pool->second != line.input) line.cone = pool->second;
+            else if (bank != line.input && set.find(bank)) line.cone = bank;
+        }
+    }
+}
+
 rl::calib::ConeTarget cone_target_of(const PlanLine& line) noexcept {
     if (line.cone == "self-diag" || line.cone == "diag" || is_routed_down_proj(line.tensor, line.role))
         return rl::calib::ConeTarget::own_diagonal;
@@ -527,7 +584,9 @@ int build(const Args& a, const Job& job) {
     wei::PackCheckpoint checkpoint;
     if (const auto status = wei::PackCheckpoint::open(job.weights, checkpoint); !status)
         throw std::runtime_error("index " + job.weights + ": " + status.detail);
-    auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
+    auto generated = job.mix ? generate_plan(job, checkpoint) : ap::Plan{};
+    auto plan = job.mix ? coding_lines(generated) : read_plan(job.plan);
+    if (job.mix && (!job.statistics || a.moments.empty())) print_plan(job, generated);
     if (a.cuda)
         std::fprintf(stderr, "cuda coder enabled (device %d%s): rot-lut325 / rot-lut275 matrices (plain and calibrated) use CUDA; "
                              "others stay on CPU\n",
@@ -821,6 +880,7 @@ int build(const Args& a, const Job& job) {
         for (const auto& manifest : a.heldout) heldout.add_manifest(manifest);
         for (const auto& path : moment_files) {
             const Statistics statistics = read_statistics(path, heldout);
+            if (job.mix) bind_inputs(plan, generated, statistics.set);
             // An input read by more than one matrix of this file keeps its factor until the last of them.
             FactorCache cache;
             if (a.factor_cache) {
@@ -832,6 +892,18 @@ int build(const Args& a, const Job& job) {
             }
             for (auto& line : plan)
                 if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
+        }
+        if (job.mix) {
+            std::size_t matched = 0;
+            for (std::size_t i = 0; i < plan.size(); ++i) {
+                if (plan[i].input.empty()) continue;
+                ++matched;
+                generated.lines[i].input = plan[i].input;
+                generated.lines[i].cone = plan[i].cone;
+            }
+            if (!matched) throw std::runtime_error("--auto: no matching consumers in --moments");
+            std::fprintf(stderr, "--auto: %zu calibrated matrices, %zu unmatched (plain)\n", matched, plan.size() - matched);
+            print_plan(job, generated);
         }
     }
     // The plain matrices: up to `jobs` small ones in flight on one thread each, committed in plan order.
