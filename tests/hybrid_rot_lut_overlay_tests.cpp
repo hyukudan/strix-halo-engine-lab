@@ -5,6 +5,7 @@
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/ds41_prefill.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_auto_plan.hpp"
@@ -1312,6 +1313,10 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               !ds::skip_prefill_weight(mask, false, "output.weight") &&
               ds::skip_prefill_weight(mask, true, "output.weight"), "prefill falls back only for unbound sites");
         const std::uint64_t ws_ep = ds::routed_workspace_bytes(16U, 6U, hidden, width, experts);
+        // Full external EP coverage, including the optional joint staging reservation.
+        static_assert(ds::routed_workspace_bytes(2048, 6, 5120, 2304, 192) +
+                      strix::ds41::prefill_external_layout(2048, 6, 5120).bytes +
+                      strix::ds41::prefill_joint_layout(2048, 6, 5120).bytes == 304935440U);
         const std::uint64_t l0_ep = ds::routed_layer_bytes(mplan.layer_widths(0U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
         const std::uint64_t l1_ep = ds::routed_layer_bytes(mplan.layer_widths(1U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
         check(ws_ep > 0U &&

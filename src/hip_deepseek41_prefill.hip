@@ -840,6 +840,7 @@ struct DevicePrefill::Impl : LayerTemps {
     ds41::VocabSlice head_slice{};
     std::array<ds41::attn::LayerAttention, 40> roles{};
     std::uint32_t rows_done = 0;  // rows of the sequence so far (every run)
+    std::uint32_t d1_piece_total = 0;  // nonzero only between consecutive voted pieces
     std::unique_ptr<ds41::EngramHasher> hasher;   // the sequence's Engram history (extend continues it)
     std::uint32_t pos_base = 0;                   // position of row 0 in pos64 / rope_window / rope_comp / rope_group
     // Per-run setup kept across runs (same bits; STRIX_DS41_PREFILL_OVERLAP=0: the previous per-run form): the dense-site
@@ -2401,13 +2402,27 @@ DevicePrefill::PrefixRoute DevicePrefill::prefix_route(std::uint32_t prompt_rows
     return PrefixRoute::d1;
 }
 
+namespace {
+struct D1OptionsScope {
+    PrefillOptions& active;
+    PrefillOptions previous;
+    explicit D1OptionsScope(PrefillOptions& options) : active(options), previous(options) { apply_d1_prefill(active); }
+    ~D1OptionsScope() { active = std::move(previous); }
+};
+}  // namespace
+
 PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots,
-                                              PrefillPrefix prefix) {
+                                              PrefillPrefix prefix, std::uint32_t first_rows) {
     auto& m = *impl_;
     const auto& startup = pair_defaults::profile_resolution();
+    const bool pieces = first_rows != 0U;
+    if (pieces && (!startup.is_turbo() || first_rows >= tokens.size() || prefix.resume || prefix.block ||
+                   first_rows % 8U != 0U || tokens.size() > m.options.max_positions))
+        throw std::invalid_argument("deepseek41 D1: invalid first piece");
+    const auto first = pieces ? tokens.first(first_rows) : tokens;
     if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
     if (!m.distributed()) {
-        auto single = run(tokens);
+        auto single = run(first);
         single.profile_route = "previous: one rank (the band rows bind the pair)";
         return single;
     }
@@ -2447,7 +2462,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (local) {
         try {
             m.prepare_flash_mirrors();
-            if (prefix.resume && !m.restore_pos.p) m.restore_pos = Dev<std::uint64_t>(ds41::attn::kWindow);
+            if ((pieces || prefix.resume) && !m.restore_pos.p) m.restore_pos = Dev<std::uint64_t>(ds41::attn::kWindow);
         } catch (const std::runtime_error&) {
             clear_allocation_error();
             local = false;
@@ -2456,7 +2471,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     // The D1 vote also agrees the opt-in W4A4 layer set, row threshold and physical limits
     // before allocating. A separate allocation vote releases both ranks on either failure.
-    const bool d1_w4a4 = prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
+    const bool d1_w4a4 = !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
     const std::uint32_t w4a4_min = w4a4_min_rows();
     std::vector<std::uint8_t> w4a4_mask;
     std::string w4a4_memory;
@@ -2477,7 +2492,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         w4a4_vote = {w4a4_min, w4a4_window.rows, m.w4a4_cache_fit(w4a4_mask, w4a4_window)};
     // A different checkpoint set would change the decoder cone and the subsequent exchanges.
     const std::array<std::uint32_t, 3> shape{prefix.resume, prefix.block, snapshots.defer_on_admission ? 1U : 0U};
-    const auto plan = fnv_bytes(m.snap_next.data(), m.snap_next.size() * sizeof(std::uint32_t), fnv_bytes(shape.data(), sizeof(shape)));
+    const auto seed = fnv_bytes(shape.data(), sizeof(shape));
+    const auto plan = fnv_bytes(m.snap_next.data(), m.snap_next.size() * sizeof(std::uint32_t),
+                                pieces ? fnv_bytes(&first_rows, sizeof(first_rows), seed) : seed);
     const std::array<std::uint64_t, 6> mine{tokens.size(), local ? resolution->fingerprint() ^ w4a4_vote_word : 0U,
                                             w4a4_vote.word(), ds41::w4a4_cache::layer_bits(w4a4_mask), plan,
                                             ds41::w4a4_cache::down_a8_bits(w4a4_mask)};
@@ -2495,7 +2512,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (!admitted) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
-        auto previous = run(tokens);
+        auto previous = run(first);
         previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
         return previous;
     }
@@ -2551,15 +2568,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     } forget_vote{m};
 
     // The change is sequence-local. Explicit arms, group passes, continuations and later requests keep their own options.
-    struct RestoreOptions {
-        PrefillOptions& active;
-        PrefillOptions previous;
-        ~RestoreOptions() { active = std::move(previous); }
-    } restore{m.options, m.options};
-    apply_d1_prefill(m.options);
+    D1OptionsScope restore(m.options);
     std::string route = w4a4_pair ? "d1+w4a4" : "d1";
     if (w4a4_pair) std::fprintf(stderr, "deepseek41 D1: STRIX_MOE_EXPERT_GEMM=w4a4 (explicit, ungated): D1 + W4A4 routed experts on the A4 layers\n");
-    if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); replay && bound != 0U && !prefix.resume && m.snap_next.empty()) {
+    if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); !pieces && replay && bound != 0U && !prefix.resume && m.snap_next.empty()) {
         std::fprintf(stderr, "%s\n", replay->ladder.c_str());
         m.options.decoder_replay_rows = bound;
         route += "+r" + std::to_string(bound);
@@ -2567,10 +2579,28 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         route += " (replay declined: " + replay->ladder + ")";
     }
     if (prefix.resume) route += " (prefix)";
-    auto result = prefix.resume ? run_from(tokens.subspan(prefix.resume), prefix.resume, true) : run(tokens);
+    auto result = prefix.resume ? run_from(tokens.subspan(prefix.resume), prefix.resume, true) : run(first);
+    if (pieces) {
+        m.d1_piece_total = static_cast<std::uint32_t>(tokens.size());
+        route = "d1 (pieces)";
+    }
     result.d1_admitted = true;
     result.profile_route = std::move(route);
     result.deferred_snapshots = deferred;
+    return result;
+}
+
+PrefillResult DevicePrefill::extend_d1_piece(std::span<const std::uint32_t> tokens, std::uint32_t start) {
+    auto& m = *impl_;
+    const auto total = m.d1_piece_total;
+    if (!start || start != m.rows_done || start >= total || tokens.empty() || tokens.size() > total - start ||
+        m.task || m.broken || m.cancel_broken || !m.snap_next.empty() || !m.embed_next.empty())
+        throw std::logic_error("deepseek41 D1: no matching piece vote");
+    D1OptionsScope restore(m.options);
+    auto result = run_from(tokens, start, true);
+    if (m.rows_done < total) m.d1_piece_total = total;
+    result.d1_admitted = true;
+    result.profile_route = "d1 (pieces)";
     return result;
 }
 
@@ -2585,6 +2615,7 @@ std::uint32_t DevicePrefill::positions() const noexcept { return impl_->rows_don
 
 PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std::uint32_t start, bool d1_resume) {
     auto& m = *impl_;
+    m.d1_piece_total = 0;
     // this object's FAST dense / MoE precision for every dispatch of the run (thread of the run: caller or task worker)
     const ds41::PrefillPrecisionScope precision_scope(ds41::PrefillPrecision{m.options.fast_dense, m.options.fast_moe, m.options.fast_moe_f16,
                                                                        m.options.fast_i4});
@@ -5417,6 +5448,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
     m.hasher->reset();
     for (const auto t : s.tokens) m.hasher->advance(t);
     m.rows_done = s.position;
+    m.d1_piece_total = 0;
     m.local_rows_done = 0;
     m.last_row_local = false;
     check(hipStreamSynchronize(st), "import state");

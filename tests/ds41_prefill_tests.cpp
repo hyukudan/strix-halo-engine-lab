@@ -1,4 +1,5 @@
 #include "strix/ds41_prefill.hpp"
+#include "strix/core/rot_lut325_launch.hpp"
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/ds41_memory_budget.hpp"
 #include "strix/ds41_state_transfer.hpp"
@@ -281,6 +282,9 @@ void test_moe_growth() {
 void test_moe_schedule() {
     using strix::ds41::moe_joint_layer;
     using strix::ds41::moe_window_rows;
+    constexpr auto window = strix::core::rot_lut325::prefill_window_rows(4096U, 2048U);
+    expect(!moe_joint_layer(2048, 2048, 1024) && 2048U <= window && 4096U > window,
+           "rot-lut: peer and own each fit one window, with a separate peer half-sum");
     // 11,594 rows split 5,795 / 5,800: one window of 6,144 rows instead of two of 4,096; never below the configured window
     expect(moe_window_rows(4096, 1024, 5800, 8192) == 6144U, "moe window: the pass rows in whole chunks");
     expect(moe_window_rows(4096, 1024, 1476, 8192) == 4096U, "moe window: at least the configured window");

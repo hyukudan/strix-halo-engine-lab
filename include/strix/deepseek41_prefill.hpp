@@ -418,7 +418,9 @@ public:
     // Both ranks resolve on the complete prompt. Only an admitted D1 prefix may skip cached rows.
     // A failed vote restarts from position zero on the previous route.
     PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, ::strix::serve::PrefillSnapshotPolicy snapshots = {},
-                                  PrefillPrefix prefix = {});
+                                  PrefillPrefix prefix = {}, std::uint32_t first_rows = 0);
+    // Continue a paired TURBO vote on the same cold text sequence, with no cache publication.
+    PrefillResult extend_d1_piece(std::span<const std::uint32_t> tokens, std::uint32_t start);
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.
