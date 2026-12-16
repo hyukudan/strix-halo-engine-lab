@@ -1,6 +1,7 @@
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_layer.hpp"
 #include "strix/ds41_packed.hpp"
+#include "../src/core/mxfp8_quant.hpp"
 
 #include <bit>
 #include <cmath>
@@ -140,6 +141,8 @@ int main() try {
                 for (std::size_t i = 0; i < width; ++i) {
                     const float a = unpack_f8(f8->data() + r * f8_row_bytes(width), width, i);
                     const float b = f16_to_float(f16[r * width + i]);
+                    const auto staged = strix::core::mxfp8_quant::decode(f8->data() + r * f8_row_bytes(width), width, i);
+                    bad += std::bit_cast<std::uint32_t>(staged) != std::bit_cast<std::uint32_t>(b);
                     bad += std::bit_cast<std::uint32_t>(a) != std::bit_cast<std::uint32_t>(b);
                 }
             expect(bad == 0U, "F8 rows decode to the F16 bits (" + std::to_string(bad) + " differ)");

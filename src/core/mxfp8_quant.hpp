@@ -2,7 +2,11 @@
 
 #include "strix/weight/formats/scalar_float.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRIX_MXFP8_HD __host__ __device__ inline
@@ -33,6 +37,21 @@ STRIX_MXFP8_HD float normalize(float value, std::uint8_t scale) {
 STRIX_MXFP8_HD std::uint8_t encode(float value, std::uint8_t scale) {
     return weight::scalar_float::e4m3_encode(normalize(value, scale));
 }
+
+// Row layout: width E4M3 codes followed by one E8M0 scale per complete block.
+STRIX_MXFP8_HD float decode(const std::uint8_t* row, std::size_t width, std::size_t col) {
+    return weight::scalar_float::e4m3(row[col]) * weight::scalar_float::e8m0(row[width + col / kBlock]);
+}
+
+#if defined(__HIPCC__)
+template <class Half>
+__global__ void unpack_rows_f16(const std::uint8_t* src, unsigned width, Half* dst) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const auto* row = src + std::size_t{blockIdx.y} * (width + width / kBlock);
+    dst[std::size_t{blockIdx.y} * width + col] = static_cast<Half>(decode(row, width, col));
+}
+#endif
 
 }  // namespace strix::core::mxfp8_quant
 
