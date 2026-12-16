@@ -5288,7 +5288,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
                     const std::size_t half_bytes = std::size_t{nmax} * H * 4U;
                     const dist::Tag half_tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U};
-                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no);
+                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no, half_bf16);
                     if (lead) {
                         // Each post precedes independent work on st. Finish before reusing the wire.
                         // Pack into the idle receive slice. Its FP32 source is then dead and

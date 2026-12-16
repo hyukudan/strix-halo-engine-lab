@@ -219,8 +219,10 @@ inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool re
 }
 // The peer prefix crosses while the remaining peer and all local rows share one pass.
 // Both ranks must have voted for the full bank and the same two-message protocol.
-inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own) {
-    return paired && peer == 2048U && own == 2048U ? 512U : 0U;
+inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own, bool bf16 = false) {
+    if (!paired || peer != 2048U || own != 2048U) return 0U;
+    // Keep the lead byte budget fixed. The remaining peer rows join all local rows.
+    return bf16 ? 1024U : 512U;
 }
 // The padded send starts immediately after the live peer rows. Only the live
 // peer rows are unpacked, even when the local rank sends more rows.

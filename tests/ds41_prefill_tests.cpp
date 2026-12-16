@@ -294,6 +294,12 @@ void test_moe_schedule() {
     static_assert((bf & joint_wire_offer(true, true, true, false)) == 1U);
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048) == 512);
+    constexpr auto lead = joint_lead_rows(true, 2048, 2048, true);
+    static_assert(lead == 1024U && 4096U - lead == 3072U && 2048U - lead == lead);
+    static_assert(lead * sizeof(std::uint16_t) == joint_lead_rows(true, 2048, 2048) * sizeof(float));
+    static_assert(!joint_lead_rows(false, 2048, 2048, true));
+    static_assert(!joint_lead_rows(true, 2040, 2056, true) && !joint_lead_rows(true, 2056, 2040, true));
+    static_assert(!joint_lead_rows(true, 1024, 1024, true));
     static_assert(!joint_lead_rows(false, 2048, 2048));
     static_assert(!joint_lead_rows(true, 2040, 2056) && !joint_lead_rows(true, 2056, 2040));
     static_assert(!joint_lead_rows(true, 1024, 1024));
