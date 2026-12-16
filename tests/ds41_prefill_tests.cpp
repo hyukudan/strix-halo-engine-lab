@@ -286,8 +286,20 @@ void test_moe_schedule() {
     expect(moe_joint_layer(2048, 2048, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2049, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
+    using strix::ds41::joint_wire_offer;
+    constexpr auto bf = joint_wire_offer(true, true, true, true);
+    static_assert(bf == 3U && (bf & joint_wire_offer(false, true, true, true)) == 0U);
+    static_assert((bf & joint_wire_offer(true, false, true, true)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, false, true)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, true, false)) == 1U);
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048) == 512);
+    constexpr auto lead = joint_lead_rows(true, 2048, 2048, true);
+    static_assert(lead == 1024U && 4096U - lead == 3072U && 2048U - lead == lead);
+    static_assert(lead * sizeof(std::uint16_t) == joint_lead_rows(true, 2048, 2048) * sizeof(float));
+    static_assert(!joint_lead_rows(false, 2048, 2048, true));
+    static_assert(!joint_lead_rows(true, 2040, 2056, true) && !joint_lead_rows(true, 2056, 2040, true));
+    static_assert(!joint_lead_rows(true, 1024, 1024, true));
     static_assert(!joint_lead_rows(false, 2048, 2048));
     static_assert(!joint_lead_rows(true, 2040, 2056) && !joint_lead_rows(true, 2056, 2040));
     static_assert(!joint_lead_rows(true, 1024, 1024));
