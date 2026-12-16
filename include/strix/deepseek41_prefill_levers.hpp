@@ -209,6 +209,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_MOE_V2_SIGNS", PrefillLeverClass::reload},
     {"STRIX_DS41_PREFILL_MOE_WINDOW_CAP", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_OVERLAP", PrefillLeverClass::construct},
+    {"STRIX_DS41_PREFILL_OVERLAP_INPUT", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_A8_FUSED", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_B_ONE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_LOW_A8_FUSED", PrefillLeverClass::runtime},
@@ -216,6 +217,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_ROUTER_V2", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_ROUTER_WIDE", PrefillLeverClass::cached},
     {"STRIX_DS41_PREFILL_SELECT", PrefillLeverClass::reload},
+    {"STRIX_DS41_PREFILL_SKIP_NORM_SUMS", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_SLABS", PrefillLeverClass::reload},  // picks the window at load
     {"STRIX_DS41_PREFILL_SPLIT_MIN_ROWS", PrefillLeverClass::reload},  // sizes residual streams and half sums
     {"STRIX_DS41_PREFILL_STAGE", PrefillLeverClass::cached},
