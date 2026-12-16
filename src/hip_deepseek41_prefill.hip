@@ -3877,6 +3877,48 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     attn::hip::enqueue_compress(v, st);
                     L.carry_cur = 1 - L.carry_cur;
                 };
+                const auto ring_write_bulk = [&](std::uint32_t sg, const float* kv, const std::uint64_t* pos, const attn::RopeRow* rope,
+                                                 std::uint32_t n) {
+                    const std::uint32_t cap = seq_capacity(sg);
+                    const std::uint32_t step = !split ? cap : (cap >= 2U * W ? (cap / (2U * W)) * W : (cap > W ? cap - W : 1U));  // window-aligned in split mode so global span < cap
+                    const float* norm = m.devf(p + "attn_kv_a_norm.weight");
+                    for (std::uint32_t off = 0; off < n; off += step) {
+                        const std::uint32_t take = std::min(step, n - off);
+                        attn::hip::WindowView v{};
+                        v.kv = kv + std::size_t{off} * D;
+                        v.norm = norm;
+                        v.rope = rope + off;
+                        v.pos = pos + off;
+                        v.rows = take;
+                        v.capacity = cap;
+                        v.ring = seq_ring(sg).p;
+                        attn::hip::enqueue_window_write_bulk(v, st);
+                        if (m.flash_attn_at(layer))
+                            attn::hip::enqueue_attention_flash_mirror({v.ring, seq_ring16(sg), v.pos, take, v.capacity, true}, st);
+                    }
+                };
+                const auto compress_bulk = [&](Impl::LayerState& L, const float* ckv, const float* cscore, const std::uint64_t* pos,
+                                               const attn::RopeRow* rope, std::uint32_t n) {
+                    if (n == 0U) return;
+                    attn::hip::CompressView v{};
+                    v.ratio = r.ratio;
+                    v.rows = n;
+                    v.kv = ckv;
+                    v.score = cscore;
+                    v.norm = m.devf(p + "attn_compressor_norm.weight");
+                    v.wk = m.devh(p + "indexer.attn_k.weight");
+                    v.knorm = m.devf(p + "indexer.k_norm.weight");
+                    v.rope = rope;
+                    v.pos = pos;
+                    v.state_in = L.carry[L.carry_cur].p;
+                    v.state_valid_in = L.carry_valid[L.carry_cur].p;
+                    v.state_out = L.carry[1 - L.carry_cur].p;
+                    v.state_valid_out = L.carry_valid[1 - L.carry_cur].p;
+                    v.kv_cache = L.kv_cache.p;
+                    v.idx_cache = L.idx_cache.p;
+                    attn::hip::enqueue_compress_bulk(v, st);
+                    L.carry_cur = 1 - L.carry_cur;
+                };
                 xport::AheadPlan q_plan{split ? m.q_banks : 1U, Tn > o0 ? (Tn - o0 + C - 1U) / C : 0U, 0U};
                 const auto q_bank = [&](std::uint32_t r0) {
                     if (q_plan.banks == 1U) return m.q.p;
@@ -3952,14 +3994,6 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // two owners; the pending row after the run is the carry, sent by the last window's owner.
                     // A group pass: the same per member, on the member's state; ONE message holds every member's section
                     // (ring entries, compressed entries, carry), in member order.
-                    const attn::RopeRow* own_rope = r.rope == attn::RopeKind::window ? m.rope_window.p : m.rope_comp.p;
-                    for (std::uint32_t k = R0.x0 / W; k < nw; ++k) {
-                        const auto& w = wins[k];
-                        if (w.owner != me) continue;
-                        const std::size_t at = std::size_t{w.lrow0} * D;
-                        if (w.row0 >= R0.k0) ring_write(w.seg, m.kv.p + at, w.row0, w.rows, own_rope + w.row0);
-                        if (r.owns_kv) compress(Lof(w.seg), m.ckv.p + at, m.cscore.p + at, w.row0, w.rows);
-                    }
                     const std::uint32_t lk0 = L0.k0, lx0 = L0.x0, pk0 = local_of(peer, R0.k0), px0 = local_of(peer, R0.x0);
                     const auto comp_of = [&](std::uint32_t n_rows) { return r.owns_kv ? n_rows / r.ratio : 0U; };
                     const std::uint32_t carry_words = r.owns_kv && r.ratio == 2U ? 2U * D + 1U : 0U;
@@ -3985,6 +4019,32 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         fill(sec_me[sg], seg_lbase[sg][me], grp != nullptr ? seg_lrows[sg][me] : Tn, lk0, lx0, own_words);
                         fill(sec_pe[sg], seg_lbase[sg][peer], grp != nullptr ? seg_lrows[sg][peer] : Tp, pk0, px0, peer_words);
+                    }
+                    // Bulk per-segment ring write, flash mirror, and compress over contiguous local rows (exact schedule:
+                    // same kernels and per-row math as the per-window loop, one launch per segment instead of per window).
+                    const bool bulk_comp_ok = !r.owns_kv || r.ratio == 1U || ((W % 2U) == 0U && (grp != nullptr || (P0 % 2U) == 0U));
+                    const attn::RopeRow* lown_rope = r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p;
+                    const attn::RopeRow* lcomp_rope = r.ratio == 2U ? m.lrope_group.p : m.lrope_comp.p;
+                    for (std::uint32_t sg = 0; sg < nseg; ++sg) {
+                        const auto& sc = sec_me[sg];
+                        if (sc.ring_n != 0U)
+                            ring_write_bulk(sg, m.kv.p + std::size_t{sc.ring_first} * D, m.lpos64.p + sc.ring_first,
+                                            lown_rope + sc.ring_first, sc.ring_n);
+                        if (r.owns_kv && bulk_comp_ok) {
+                            const std::uint32_t comp_rows = grp != nullptr ? seg_lrows[sg][me] : sub(Tn, lx0);
+                            if (comp_rows != 0U)
+                                compress_bulk(Lof(sg), m.ckv.p + std::size_t{sc.comp_first} * D,
+                                              m.cscore.p + std::size_t{sc.comp_first} * D, m.lpos64.p + sc.comp_first,
+                                              lcomp_rope + sc.comp_first, comp_rows);
+                        }
+                    }
+                    if (r.owns_kv && !bulk_comp_ok) {
+                        for (std::uint32_t k = R0.x0 / W; k < nw; ++k) {
+                            const auto& w = wins[k];
+                            if (w.owner != me) continue;
+                            const std::size_t at = std::size_t{w.lrow0} * D;
+                            compress(Lof(w.seg), m.ckv.p + at, m.cscore.p + at, w.row0, w.rows);
+                        }
                     }
                     const auto entries_of = [&](std::uint32_t sg, const Sec& sc, const std::uint64_t* pos_table, std::uint32_t* packed) {
                         FinalEntries fe;
@@ -4106,12 +4166,22 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 mark_part(0);
                 const attn::RopeRow* rope_rows = r.rope == attn::RopeKind::window ? m.rope_window.p : m.rope_comp.p;
                 const attn::RopeRow* lrope_rows = r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p;
-                for (std::uint32_t k = R0.x0 / W; !final_kv && k < nw; ++k) {
-                    const auto& w = wins[k];
-                    const bool mine = w.owner == me;
-                    const std::size_t at = std::size_t{w.lrow0} * D;  // the window's first row among its owner's local rows
-                    if (w.row0 >= R0.k0) ring_write(w.seg, (mine ? m.kv.p : m.peer_kv.p) + at, w.row0, w.rows, rope_rows + w.row0);
-                    if (r.owns_kv) compress(Lof(w.seg), (mine ? m.ckv.p : m.peer_ckv.p) + at, (mine ? m.cscore.p : m.peer_cscore.p) + at, w.row0, w.rows);
+                if (!final_kv && !split && grp == nullptr) {
+                    if (T > R0.k0)
+                        ring_write_bulk(0U, m.kv.p + std::size_t{R0.k0} * D, m.pos64.p + R0.k0, rope_rows + R0.k0, T - R0.k0);
+                    if (r.owns_kv && T > R0.x0) {
+                        const attn::RopeRow* crope = (r.ratio == 2U ? m.rope_group.p : m.rope_comp.p) + R0.x0;
+                        compress_bulk(Lof(0U), m.ckv.p + std::size_t{R0.x0} * D, m.cscore.p + std::size_t{R0.x0} * D,
+                                      m.pos64.p + R0.x0, crope, T - R0.x0);
+                    }
+                } else {
+                    for (std::uint32_t k = R0.x0 / W; !final_kv && k < nw; ++k) {
+                        const auto& w = wins[k];
+                        const bool mine = w.owner == me;
+                        const std::size_t at = std::size_t{w.lrow0} * D;  // the window's first row among its owner's local rows
+                        if (w.row0 >= R0.k0) ring_write(w.seg, (mine ? m.kv.p : m.peer_kv.p) + at, w.row0, w.rows, rope_rows + w.row0);
+                        if (r.owns_kv) compress(Lof(w.seg), (mine ? m.ckv.p : m.peer_ckv.p) + at, (mine ? m.cscore.p : m.peer_cscore.p) + at, w.row0, w.rows);
+                    }
                 }
                 if (m.flash_attn_at(layer) && r.ratio != 0U) {   // the layer's compressed entries so far, as BF16 (per member: its own cache)
                     // once per (KV source, entries): the layers that read one source share its mirror (the source's

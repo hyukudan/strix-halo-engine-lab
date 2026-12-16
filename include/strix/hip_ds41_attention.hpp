@@ -20,6 +20,8 @@ struct WindowView {
     std::uint8_t* ring;           // capacity x 528
 };
 void enqueue_window_write(const WindowView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count <= capacity (same window_write_kernel, one block per row).
+void enqueue_window_write_bulk(const WindowView& v, hipStream_t stream);
 
 struct CompressView {
     std::uint32_t ratio, rows;
@@ -38,6 +40,8 @@ struct CompressView {
     std::uint8_t* idx_cache;      // entries of 68 B
 };
 void enqueue_compress(const CompressView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count (same compress_kernel; caller guarantees ratio-2 pair contiguity).
+void enqueue_compress_bulk(const CompressView& v, hipStream_t stream);
 // STRIX_DS41_COMPRESS_AHEAD=1 (default off): the index key weights of each thread are read three 64-weight steps ahead,
 // the first ones before the latent barrier; the same chains, the same bytes. Tests: 0 off, 1 on, -1 the environment.
 void set_compress_ahead(int mode);

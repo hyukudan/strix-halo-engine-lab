@@ -1231,6 +1231,144 @@ void prefill_bench(unsigned rows, unsigned heads, unsigned nwin, std::uint64_t p
     check(hipEventDestroy(e0)); check(hipEventDestroy(e1));
 }
 
+
+// Bulk prefill entry points (enqueue_window_write_bulk, enqueue_compress_bulk) vs repeated 8-row per-window calls:
+// verifies > kMaxCallRows (300/301 rows), ring wrap-around, alternating 8-row split windows, ratio 1 & 2, even/odd
+// counts, carry state_in/state_out, and invalid-argument bounds checks.
+void bulk_window_and_compress() {
+    // 1. Bounds checks
+    {
+        g::WindowView wv{};
+        wv.capacity = 512U;
+        wv.rows = 0U;
+        bool threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects rows==0");
+        wv.rows = 513U;
+        threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects rows>capacity");
+        wv.capacity = a::kWindow - 1U;
+        wv.rows = 8U;
+        threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects capacity<kWindow");
+
+        g::CompressView cv{};
+        cv.ratio = 2U;
+        cv.rows = 0U;
+        threw = false;
+        try { g::enqueue_compress_bulk(cv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "compress_bulk rejects rows==0");
+        cv.rows = 8U;
+        cv.ratio = 3U;
+        threw = false;
+        try { g::enqueue_compress_bulk(cv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "compress_bulk rejects ratio==3");
+    }
+
+    const auto norm = random_f(512, 0.5F, 1.5F), cnorm = random_f(512, 0.5F, 1.5F), knorm = random_f(128, 0.5F, 1.5F);
+    const auto wk = random_f16(128 * 512);
+    Dev<float> dnorm(norm), dcnorm(cnorm), dknorm(knorm);
+    Dev<std::uint16_t> dwk(wk);
+
+    // 2. enqueue_window_write_bulk vs per-window enqueue_window_write (300 rows > kMaxCallRows, alternating 8-row
+    //    split windows starting at pos0 = 750 so ring slots wrap around capacity = 1024).
+    {
+        const unsigned rows = 300U, cap = 1024U;
+        std::vector<std::uint64_t> pos(rows);
+        for (unsigned i = 0; i < rows; ++i) pos[i] = 750ULL + std::uint64_t(i / 8U) * 16ULL + (i % 8U);
+        const auto kv = random_f(std::size_t{rows} * 512U, -3.0F, 3.0F);
+        const auto rp = ropes(a::RopeKind::window, pos);
+        Dev<float> dkv(kv);
+        Dev<std::uint64_t> dpos(pos);
+        Dev<a::RopeRow> drp(rp);
+        Dev<std::uint8_t> ring_ref(std::size_t{cap} * a::kWindowEntryBytes), ring_bulk(std::size_t{cap} * a::kWindowEntryBytes);
+        for (unsigned r0 = 0; r0 < rows; r0 += 8U) {
+            const unsigned n = std::min(8U, rows - r0);
+            g::WindowView v{dkv.p + std::size_t{r0} * 512U, dnorm.p, drp.p + r0, dpos.p + r0, n, cap, ring_ref.p};
+            g::enqueue_window_write(v, nullptr);
+        }
+        g::WindowView vb{dkv.p, dnorm.p, drp.p, dpos.p, rows, cap, ring_bulk.p};
+        g::enqueue_window_write_bulk(vb, nullptr);
+        check(hipDeviceSynchronize());
+        expect(same(ring_ref.get(), ring_bulk.get()), "window_write_bulk == per-window (300 rows, wrap, split)");
+    }
+
+    // 3. enqueue_compress_bulk vs per-window enqueue_compress across ratio 1, ratio 2 even/odd, and odd-pos0 carry.
+    struct CompCase { unsigned ratio, rows; std::uint64_t pos0; bool split_alt; unsigned expect_valid; const char* name; };
+    const CompCase cases[] = {
+        {1U, 300U, 0ULL,  true,  0U, "compress_bulk ratio=1 300 split rows"},
+        {2U, 300U, 0ULL,  true,  0U, "compress_bulk ratio=2 300 split rows (even, no carry)"},
+        {2U, 301U, 0ULL,  true,  1U, "compress_bulk ratio=2 301 split rows (odd, pending carry)"},
+        {2U, 300U, 17ULL, false, 1U, "compress_bulk ratio=2 300 consecutive rows odd pos0 (carry in + out)"},
+    };
+    for (const int fast : {1, 0}) {
+    g::set_compress_fast(fast);
+    for (const auto& tc : cases) {
+        std::vector<std::uint64_t> pos(tc.rows);
+        for (unsigned i = 0; i < tc.rows; ++i)
+            pos[i] = tc.split_alt ? tc.pos0 + std::uint64_t(i / 8U) * 16ULL + (i % 8U) : tc.pos0 + i;
+        const std::size_t max_slot = static_cast<std::size_t>(pos.back() / tc.ratio) + 2U;
+        const auto kv = random_f(std::size_t{tc.rows} * 512U, -3.0F, 3.0F);
+        const auto sc = random_f(std::size_t{tc.rows} * 512U, -4.0F, 4.0F);
+        const auto rp = ropes(a::RopeKind::compressed, pos, tc.ratio);
+        const auto init_state = random_f(1024U, -2.0F, 2.0F);
+        const std::vector<std::uint32_t> init_valid{(tc.pos0 & 1ULL) != 0ULL ? 1U : 0U};
+
+        Dev<float> dkv(kv), dsc(sc);
+        Dev<std::uint64_t> dpos(pos);
+        Dev<a::RopeRow> drp(rp);
+        Dev<std::uint8_t> kvc_ref(max_slot * a::kKvEntryBytes), kvc_bulk(max_slot * a::kKvEntryBytes);
+        Dev<std::uint8_t> ixc_ref(max_slot * a::kIdxEntryBytes), ixc_bulk(max_slot * a::kIdxEntryBytes);
+
+        // Reference: repeated 8-row calls with ping-pong carry buffers.
+        Dev<float> st_a(init_state), st_b(1024U);
+        Dev<std::uint32_t> sv_a(init_valid), sv_b(1U);
+        bool cur = false;
+        for (unsigned r0 = 0; r0 < tc.rows; r0 += 8U) {
+            const unsigned n = std::min(8U, tc.rows - r0);
+            g::CompressView v{};
+            v.ratio = tc.ratio; v.rows = n;
+            v.kv = dkv.p + std::size_t{r0} * 512U;
+            v.score = dsc.p + std::size_t{r0} * 512U;
+            v.norm = dcnorm.p; v.wk = dwk.p; v.knorm = dknorm.p;
+            v.rope = drp.p + r0; v.pos = dpos.p + r0;
+            v.state_in = cur ? st_b.p : st_a.p; v.state_valid_in = cur ? sv_b.p : sv_a.p;
+            v.state_out = cur ? st_a.p : st_b.p; v.state_valid_out = cur ? sv_a.p : sv_b.p;
+            v.kv_cache = kvc_ref.p; v.idx_cache = ixc_ref.p;
+            g::enqueue_compress(v, nullptr);
+            cur = !cur;
+        }
+        // Bulk: one call.
+        Dev<float> bst_in(init_state), bst_out(1024U);
+        Dev<std::uint32_t> bsv_in(init_valid), bsv_out(1U);
+        g::CompressView vb{};
+        vb.ratio = tc.ratio; vb.rows = tc.rows;
+        vb.kv = dkv.p; vb.score = dsc.p;
+        vb.norm = dcnorm.p; vb.wk = dwk.p; vb.knorm = dknorm.p;
+        vb.rope = drp.p; vb.pos = dpos.p;
+        vb.state_in = bst_in.p; vb.state_valid_in = bsv_in.p;
+        vb.state_out = bst_out.p; vb.state_valid_out = bsv_out.p;
+        vb.kv_cache = kvc_bulk.p; vb.idx_cache = ixc_bulk.p;
+        g::enqueue_compress_bulk(vb, nullptr);
+        check(hipDeviceSynchronize());
+
+        expect(same(kvc_ref.get(), kvc_bulk.get()), std::string(tc.name) + ": kv_cache");
+        expect(same(ixc_ref.get(), ixc_bulk.get()), std::string(tc.name) + ": idx_cache");
+        if (tc.ratio == 2U) {
+            const auto ref_st = cur ? st_b.get() : st_a.get();
+            const auto ref_sv = cur ? sv_b.get() : sv_a.get();
+            const auto got_sv = bsv_out.get();
+            expect(same(ref_st, bst_out.get()), std::string(tc.name) + ": state_out");
+            expect(ref_sv == got_sv && got_sv[0] == tc.expect_valid, std::string(tc.name) + ": state_valid_out");
+        }
+    }
+    }
+    g::set_compress_fast(-1);
+    std::printf("bulk window_write and compress == per-window calls (ratio 1 & 2, fast 0 & 1, even/odd, wrap, carry)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1328,6 +1466,7 @@ int main() {
         attention(20, 2, 37, false);     // partial window and compressed keys in one tile
         attention(5000, 8, a::kTopK, false);
         segments();
+        bulk_window_and_compress();
         g::set_attention_lds_swizzle(1);
         for (const int bf : {0, 1}) {   // the swizzle with either tile choice (it permutes the f32 tiles only)
             g::set_attention_tile_f16(bf);
