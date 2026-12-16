@@ -3783,6 +3783,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool hc_fuse = prefill_hc_fuse();
     bool hc_mixed = false;  // hc_fuse: the next site's mixes came with the expansion before it
     const bool hc_collapse = hc_fuse && prefill_hc_collapse();
+    bool packed_ffn = false;  // only between an attention collapse and its FFN expansion
     bool hc_collapsed = false;  // hc_collapse: the next site's collapsed rows are in x (written with the expansion)
     // hc_fuse, world 2: the MoE step's canonical rank sum y = (shared + low) + high is not stored; the ffn hc_post reads its
     // three terms where it read y (HcSiteView::sub_low / sub_high: the same expression and order, same bits). The terms, and
@@ -4848,8 +4849,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     hc_collapsed = true;
                 }
                 const bool bf16_site = v.sub && v.fn && v.form == 2 && v.launches == 1 && !v.norm_weight;
-                ds41::enqueue_hc_site(v, st, bf16_site && m.options.fast_dense && m.arms.want_hc_bf16 && !m.dense_exact);
+                const bool bf16 = bf16_site && m.options.fast_dense && m.arms.want_hc_bf16 && !m.dense_exact;
+                const bool pack = attn && bf16 && v.collapse_out;
+                ds41::enqueue_hc_site(v, st, bf16, pack ? ds41::HcPacked::output :
+                    packed_ffn ? ds41::HcPacked::input : ds41::HcPacked::none);
+                packed_ffn = pack;
                 hc_mixed = true;
+            } else if (packed_ffn) {
+                ds41::enqueue_hc_expand_packed_input(sub, stream_now() + std::size_t{o0} * stream_row, m.mix_ffn.p + o0,
+                    no, H, m.streams[next].p + std::size_t{o0} * stream_row, st, sub_low, sub_high);
+                packed_ffn = false;
             } else if (no > 0U)
                 ds41::enqueue_hc_expand(sub, stream_now() + std::size_t{o0} * stream_row,
                                         (s.site == "attn" ? m.mix_attn.p : m.mix_ffn.p) + o0, no, H, m.streams[next].p + std::size_t{o0} * stream_row,

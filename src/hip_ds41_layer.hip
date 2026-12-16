@@ -545,11 +545,11 @@ __device__ __forceinline__ void mix_final_fast_wave(const float* __restrict__ pa
 }
 
 // Value e (< chunk) of the stream chunk at c0 of row r: expanded (as copy_value) or read from the stored stream.
-template <bool Expand>
+template <bool Expand, bool Packed = false>
 __device__ __forceinline__ float site_stream_value(auto sub, const float* __restrict__ residual,
                                                    const HcMix* __restrict__ em, const float* __restrict__ srow, unsigned r,
                                                    unsigned kc, unsigned i, unsigned hidden, unsigned e) {
-    if constexpr (Expand) return hcc::copy_value<hc_spec>(sub, residual, em, r, kc, i, hidden);
+    if constexpr (Expand) return hcc::copy_value<hc_spec, Packed>(sub, residual, em, r, kc, i, hidden);
     else return srow[e];
 }
 
@@ -563,13 +563,15 @@ __device__ __forceinline__ float site_stream_value(auto sub, const float* __rest
 // Once (with Collapse): one read of the hc residual copies and sub at the block's hidden offset expands every copy
 // (copy_value's expressions, ascending j, so the same bits) into its own LDS slice before the copies' dots; without
 // it each copy's chunk re-reads all the residual copies and sub (4x the loads, the previous form).
-template <bool Expand, bool Mix, unsigned G, bool Collapse = false, bool Once = false, bool Bf16 = false>
+template <bool Expand, bool Mix, unsigned G, bool Collapse = false, bool Once = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub, const float* __restrict__ residual,
                                                   const HcMix* __restrict__ em, float* __restrict__ stream,
                                                   const std::uint16_t* __restrict__ fn, float* __restrict__ partial,
                                                   std::uint32_t* __restrict__ counters, unsigned mix_chunks, float* lds,
                                                   unsigned& last) {
     static_assert(G <= site_waves, "one wave per tile row");
+    static_assert(Packed == HcPacked::none || (Bf16 && Expand && (Collapse || Packed == HcPacked::input)));
+    constexpr auto storage = Packed == HcPacked::output ? hc_bf16_spec : hc_spec;
     static_assert(!Collapse || (Expand && Mix), "the collapse comes with the expansion and the mixes");
     constexpr unsigned pad = site_x_per_thread * site_threads, copies = Collapse ? hc_copies : 1U;
     float (*xs)[pad] = reinterpret_cast<float (*)[pad]>(lds);
@@ -593,7 +595,8 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
                 const unsigned e = threadIdx.x + u * site_threads, ec = e < chunk ? e : chunk - 1U;
                 float rv[hc_copies];
 #pragma unroll
-                for (unsigned j = 0; j < hc_copies; ++j) rv[j] = res[j * H + i0 + ec];
+                for (unsigned j = 0; j < hc_copies; ++j) rv[j] = Packed == HcPacked::input
+                    ? hcc::stream_load<true>(residual, static_cast<std::size_t>(r) * n + j * H + i0 + ec) : res[j * H + i0 + ec];
                 const float sv = sub[static_cast<std::size_t>(r) * H + i0 + ec];
 #pragma unroll
                 for (unsigned k = 0; k < hc_copies; ++k) {
@@ -606,7 +609,7 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
                     y[g][u] = y[g][u] + pre * x;
                     xs[k * G + g][e] = x;
                     if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk))
-                        stream[static_cast<std::size_t>(r0 + g) * n + k * H + i0 + e] = x;
+                        hcc::stream_store<storage>(stream, static_cast<std::size_t>(r0 + g) * n + k * H + i0 + e, x);
                 }
             }
         }
@@ -623,7 +626,7 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
 #pragma unroll
             for (unsigned u = 0; u < site_x_per_thread; ++u) {  // past the chunk: a repeat of its last value, not stored (no branch)
                 const unsigned e = threadIdx.x + u * site_threads < chunk ? threadIdx.x + u * site_threads : chunk - 1U;
-                x[g][u] = site_stream_value<Expand>(sub, residual, em, srow, r, kc, i0 + e, H, e);
+                x[g][u] = site_stream_value<Expand, Packed == HcPacked::input>(sub, residual, em, srow, r, kc, i0 + e, H, e);
                 if constexpr (Expand && Bf16) x[g][u] = hcc::store_value<hc_bf16_spec>(x[g][u]);
             }
             if constexpr (Collapse) {
@@ -648,7 +651,11 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
                 const unsigned e = threadIdx.x + u * site_threads;
                 xs[g][e] = x[g][u];
                 if constexpr (Expand)
-                    if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk)) srow[e] = x[g][u];
+                    if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk)) {
+                        if constexpr (Packed == HcPacked::output)
+                            hcc::stream_store<storage>(stream, static_cast<std::size_t>(r0 + g) * n + c0 + e, x[g][u]);
+                        else srow[e] = x[g][u];
+                    }
             }
         }
         if constexpr (Mix) {
@@ -774,7 +781,7 @@ __device__ __forceinline__ void site_fast_norm(const HcSiteView& v, auto sub, co
     }
 }
 
-template <bool Expand, bool Mix, unsigned G, bool Terms = false, bool Bf16 = false>
+template <bool Expand, bool Mix, unsigned G, bool Terms = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v, unsigned mix_chunks, unsigned partial_blocks,
                                                                     unsigned norm_chunks, unsigned norm_part) {
     // One LDS buffer for either kind of block: a partial block's tile values, a norm block's own chunks.
@@ -783,18 +790,18 @@ __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v
     __shared__ float sq[32];
     __shared__ unsigned last;
     if (blockIdx.x < partial_blocks)
-        site_fast_partial<Expand, Mix, G, false, false, Bf16>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
+        site_fast_partial<Expand, Mix, G, false, false, Bf16, Packed>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
                                           last);
     else
         site_fast_norm<Expand>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.collapse_mixes, v.out, v.codes, v.deltas, v.sums,
                                blockIdx.x - partial_blocks, norm_chunks, norm_part, lds, sq);
 }
 // Expansion + mixes + the collapse with the expansion's pre (HcSiteView::collapse_out): partial blocks only.
-template <unsigned G, bool Once = false, bool Bf16 = false>
+template <unsigned G, bool Once = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __global__ __launch_bounds__(site_threads) void hc_site_collapse_kernel(HcSiteView v, unsigned mix_chunks) {
     __shared__ float lds[(Once ? hc_copies : 1U) * G * site_x_per_thread * site_threads];
     __shared__ unsigned last;
-    site_fast_partial<true, true, G, true, Once, Bf16>(v, hc_sub(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks,
+    site_fast_partial<true, true, G, true, Once, Bf16, Packed>(v, hc_sub(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks,
                                                  lds, last);
 }
 using SiteFastKernel = void (*)(HcSiteView, unsigned, unsigned, unsigned, unsigned);
@@ -2109,6 +2116,16 @@ static bool sub_terms_clear(const float* sub, const float* low, const float* hig
            !overlap(out, out_bytes, low, sub_bytes) && !overlap(out, out_bytes, high, sub_bytes);
 }
 
+void enqueue_hc_expand_packed_input(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
+                       float* out, void* stream, const float* sub_low, const float* sub_high) {
+    const std::size_t n = std::size_t{rows} * hc_copies * hidden * 4;
+    require(!overlap(out, n, residual, n) && sub && sub_terms_clear(sub, sub_low, sub_high, n / hc_copies, out, n),
+            "hc expand output must not alias its inputs");
+    hip_check(hcc::enqueue_expand<hc_bf16_spec, HcMix, HcSub, true>(
+                  HcSub{sub, sub_low, sub_high}, residual, mixes, rows, hidden, out, as_stream(stream)),
+              "hc packed residual expand launch");
+}
+
 void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
                        float* out, void* stream, const float* sub_low, const float* sub_high, bool bf16_store) {
     const std::size_t n = std::size_t{rows} * hc_copies * hidden * 4;
@@ -2126,6 +2143,11 @@ void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mix
 std::size_t hc_site_counter_count(std::uint32_t rows) { return rows; }
 
 void enqueue_hc_site(const HcSiteView& v, void* stream, bool bf16_store) {
+    enqueue_hc_site(v, stream, bf16_store, HcPacked::none);
+}
+
+void enqueue_hc_site(const HcSiteView& v, void* stream, bool bf16_store, HcPacked packed) {
+    require(packed == HcPacked::none || (bf16_store && (packed == HcPacked::input || v.collapse_out)), "hc packed handoff");
     const unsigned H = v.hidden, n = H * hc_copies, mix_chunks = (n + chunk - 1U) / chunk, norm_chunks = (H + chunk - 1U) / chunk;
     const std::size_t stream_bytes = std::size_t{v.rows} * n * 4;
     require(!bf16_store || (v.sub && v.fn && v.form == 2 && v.launches == 1 && !v.norm_weight), "hc BF16 expansion site");
@@ -2163,10 +2185,18 @@ void enqueue_hc_site(const HcSiteView& v, void* stream, bool bf16_store) {
         constexpr unsigned tile = 2U;
         const unsigned tiles = (v.rows + tile - 1U) / tile;
         if (v.collapse_out) {
-            const auto kernel = once ? hc_site_collapse_kernel<tile, true, true> : hc_site_collapse_kernel<tile, false, true>;
+            const auto select = [once]<HcPacked Mode>() {
+                return once ? hc_site_collapse_kernel<tile, true, true, Mode> : hc_site_collapse_kernel<tile, false, true, Mode>;
+            };
+            const auto kernel = packed == HcPacked::output ? select.operator()<HcPacked::output>()
+                              : packed == HcPacked::input ? select.operator()<HcPacked::input>()
+                                                         : select.operator()<HcPacked::none>();
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(mix_chunks / hc_copies * tiles), dim3(site_threads), 0, as_stream(stream), v, mix_chunks);
         } else {
-            const auto kernel = v.sub_low ? hc_site_fast_kernel<true, true, tile, true, true> : hc_site_fast_kernel<true, true, tile, false, true>;
+            const auto kernel = packed == HcPacked::input
+                ? (v.sub_low ? hc_site_fast_kernel<true, true, tile, true, true, HcPacked::input>
+                             : hc_site_fast_kernel<true, true, tile, false, true, HcPacked::input>)
+                : (v.sub_low ? hc_site_fast_kernel<true, true, tile, true, true> : hc_site_fast_kernel<true, true, tile, false, true>);
             const unsigned blocks = mix_chunks * tiles;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(site_threads), 0, as_stream(stream), v, mix_chunks, blocks, 0U, 0U);
         }

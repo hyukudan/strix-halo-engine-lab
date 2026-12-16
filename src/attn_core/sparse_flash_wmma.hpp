@@ -122,9 +122,24 @@ template <class P> constexpr unsigned key_tail() {
     else return 0U;
 }
 
+// Two cooperating waves per head tile and dimension quarter for post-head.
+// They split the two QK key tiles, then split the output columns for PV.
+// The original eight waves still perform the 32-key softmax.
+template <class P, unsigned T> struct RowGeometry : Geometry<P::kHeads, P::kDim, T> {
+    using Base = Geometry<P::kHeads, P::kDim, T>;
+    static constexpr unsigned partners = PolicyPostHead<P> ? 2U : 1U;
+    static_assert(Base::kNt % partners == 0 && Base::kDt % partners == 0 && Base::kGPass % partners == 0);
+    static constexpr unsigned kWaves = Base::kWaves * partners, kThreads = kWaves * 32U;
+    static constexpr unsigned kDt = Base::kDt / partners, kGPass = Base::kGPass / partners;
+    static constexpr unsigned kDg = Base::kDg * partners;
+};
+
 template <class P, unsigned T, bool Pf = true>
-__global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void flash_rows_kernel(typename P::Args a) {
-    using G = Geometry<P::kHeads, P::kDim, T>;
+#if defined(__gfx1151__)
+__attribute__((amdgpu_waves_per_eu(PolicyPostHead<P> ? 8 : 0)))
+#endif
+__global__ __launch_bounds__((RowGeometry<P, T>::kThreads)) void flash_rows_kernel(typename P::Args a) {
+    using G = RowGeometry<P, T>;
     using tile::Acc;
     using tile::Frag;
     using tile::U2;
@@ -136,7 +151,9 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
     constexpr tile::Operand O = P::kOp;
     __shared__ __attribute__((aligned(16))) unsigned char lds[G::kBytes];
     const unsigned r = blockIdx.x, tid = threadIdx.x, w = tid >> 5U, lane = tid & 31U, ln = lane & 15U, hf = lane >> 4U;
-    const unsigned mt = w % G::kMt, qd = w / G::kMt;
+    const unsigned mt = w % G::kMt;
+    const unsigned partner = PolicyPostHead<P> ? w / G::Base::kWaves : 0U;
+    const unsigned qd = PolicyPostHead<P> ? (w / G::kMt) % G::kQuarters : w / G::kMt;
     const unsigned n = P::count(a, r);
     float* out = nullptr;
     std::uint16_t* out16 = nullptr;
@@ -238,7 +255,7 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
         }
         // 2. QK partials of this wave's quarter
 #pragma unroll
-        for (unsigned tt = 0; tt < G::kNt; ++tt) {
+        for (unsigned tt = partner; tt < partner + G::kNt / G::partners; ++tt) {
             const unsigned j = j0 + 16U * tt + ln;
             const unsigned pos = Pf ? kp[tt] : P::key(a, r, mask::list_clamp(j, n));
             const std::uint16_t* kr = (PolicySameKV<P> ? kv + (16U * tt + ln) * D : P::key_row(a, r, pos)) + qd * G::kQd;
@@ -273,7 +290,7 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
         }
         __syncthreads();
         // 3. softmax (thread = head sh, keys sg * K ..)
-        {
+        if (partner == 0U) {
             constexpr unsigned K = G::kSoftKeys;
             const float* s0 = sp + sh * T + sg * K;
             float sv[K];
@@ -303,7 +320,7 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
                 const Frag pf = tile::frag32(lds + G::kP + (mt * 16U + ln) * G::kPitch + 32U * tt);
 #pragma unroll
                 for (unsigned c = 0; c < G::kDt; ++c)
-                    o[c] = tile::mma<O>(pf, tile::frag32(lds + G::kVt + (qd * G::kQd + 16U * c + ln) * G::kPitch + 32U * tt), o[c]);
+                    o[c] = tile::mma<O>(pf, tile::frag32(lds + G::kVt + (qd * G::kQd + partner * G::kDt * 16U + 16U * c + ln) * G::kPitch + 32U * tt), o[c]);
             }
         }
         __syncthreads();
@@ -315,19 +332,19 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
         static_assert(G::kWaves * span * sizeof(float) <= G::kBytes);
         auto* slots = reinterpret_cast<float*>(lds);
 #pragma unroll
-        for (unsigned group = 0; group < 4U; ++group) {
-            if (sg == 0U && (sh % 16U) / 4U == group) {
-                float* dst = slots + (sh / 16U * 4U + sh % 4U) * span;
+        for (unsigned group = 0; group < 2U; ++group) {
+            if (partner == 0U && sg == 0U && (sh % 16U) / 8U == group) {
+                float* dst = slots + (sh / 16U * 8U + sh % 8U) * span;
                 dst[0] = st.m;
                 dst[1] = st.l;
             }
 #pragma unroll
             for (unsigned c = 0; c < G::kDt; ++c)
 #pragma unroll
-                for (unsigned e = 0; e < 2U; ++e)
-                    slots[(mt * 4U + 2U * e + hf) * span + 2U + qd * G::kQd + 16U * c + ln] = o[c][group * 2U + e];
+                for (unsigned e = 0; e < 4U; ++e)
+                    slots[(mt * 8U + 2U * e + hf) * span + 2U + qd * G::kQd + partner * G::kDt * 16U + 16U * c + ln] = o[c][group * 4U + e];
             __syncthreads();
-            P::post_head(a, r, w / 4U * 16U + group * 4U + w % 4U, lane, slots + w * span);
+            P::post_head(a, r, w / 8U * 16U + group * 8U + w % 8U, lane, slots + w * span);
             __syncthreads();
         }
         return;
@@ -378,7 +395,7 @@ template <class Base> struct SameKV : Base {
 };
 
 template <class P, unsigned T> inline void launch_flash_rows(const typename P::Args& a, unsigned grid, hipStream_t s, unsigned max_keys = ~0U) {
-    constexpr unsigned threads = Geometry<P::kHeads, P::kDim, T>::kThreads;
+    constexpr unsigned threads = RowGeometry<P, T>::kThreads;
     static std::atomic<int> shown{-1};  // print the decision (and its reason) whenever it changes
     const bool pf = flash_pf_enabled(max_keys, T);
     if (shown.exchange(pf ? 1 : 0, std::memory_order_relaxed) != (pf ? 1 : 0))
