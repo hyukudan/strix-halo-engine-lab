@@ -110,6 +110,9 @@
 #include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "cuda/core/token_sampling_patch.cuh"
+#include "serve/thinking_loop_guard.hpp"
+#include "strix/serve/thinking_budget.hpp"
 #include "cuda_ds41_replica_vision.hpp"
 #include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
@@ -1303,6 +1306,12 @@ int main(int argc, char** argv) {
         if (e > 0x7fffffffULL) usage("--steps / --chat-prompt / --chat-steps too large");
         return static_cast<std::uint32_t>(e);
     };
+    std::shared_ptr<const strix::serve::BpeTokenizer> guard_tokenizer;
+    bool guard_requested = false;
+    const auto starts_thinking = [&](const auto& ids) {
+        const auto n = std::min<std::size_t>(chat_prompt, ids.size());
+        return n && ids[n - 1] == guard_tokenizer->find("<think>");
+    };
     std::optional<strix::TokenSampler> request_sampler;
     const auto prepare_request = [&]() {
     phases = split(phase_list(), ',');
@@ -2187,7 +2196,7 @@ int main(int argc, char** argv) {
             const auto t2 = ordinary_rows.accept(transaction, fed, s, engram_gate);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
-                next_token = rs::sample_final_row(*sampler, s.logits, s.logits_rows, std::uint64_t{pos} + s.rows);
+                next_token = rs::sample_final_row(*sampler, s.logits, s.logits_rows, std::uint64_t{pos} + s.rows, static_cast<bool>(io.transform_last_row));
                 p.commit_window(s.rows, next_token);
             }
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
@@ -3455,6 +3464,13 @@ int main(int argc, char** argv) {
                     const std::string name = ph + "#" + std::to_string(occurrence) + "-" + c + "-" + (parts.size() > 1 ? parts[1] : std::string("x"));
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
+                    if (guard_requested) {
+                        sampler->history.reset();
+                        if (starts_thinking(sq.second))
+                            sampler->history = strix::serve::make_thinking_guard(guard_tokenizer,
+                                guard_tokenizer->find("</think>"), strix::serve::ThinkingLoopGuard::budget(chat_steps, 75),
+                                nullptr, {guard_tokenizer->eos_token()});
+                    }
                     std::uint32_t next = 0;
                     if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
                         next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
@@ -3472,6 +3488,10 @@ int main(int argc, char** argv) {
                     if (sampler) {
                         io.logits = chat_logits;
                         io.logits_last_row = !chat_logits;
+                        if (sampler->history)
+                            io.transform_last_row = [sampler](float* row, unsigned vocab, cudaStream_t stream) {
+                                strix::patch_cuda_logits_row(row, vocab, stream, sampler->history->patch());
+                            };
                     }
                     auto& outv = chat_plain[kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c];
                     outv.assign(1, next);  // the prompt's next token, then one output per step
@@ -3484,6 +3504,7 @@ int main(int argc, char** argv) {
                         if (sampler && i + 1U < chat_steps) prefetch_row0(next);
                         outv.push_back(next);
                     }
+                    io.transform_last_row = {};
                     if (wb_alt) {
                         spare_now = spares;
                         tier->set_budgets(spares, budget, pf_token);
@@ -3762,6 +3783,7 @@ int main(int argc, char** argv) {
                 const auto t_req = std::chrono::steady_clock::now();
                 int rc = 0;
                 request_sampler.reset();
+                guard_requested = false;
                 bool sampling_rejected = false;
                 bool fatal = false, quit = false, ping = false;
                 std::string error;
@@ -4168,6 +4190,21 @@ int main(int argc, char** argv) {
                         if (!TierSite::can_set_sched() && (wb_defer != launch_wb_defer || flush_ready != launch_flush_ready))
                             usage("--wb-defer / --flush-ready: this build's tierstream has no ts_dg_set_sched (a new worker is needed)");
                         prepare_request();
+                        // Spool chats carry token IDs. Only an actual open marker admits the guard.
+                        const auto* guard_baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+                        if (any_chats && !qual && qual_dump.empty() && !baseline_arena &&
+                            prof.name == rprof::Name::fast && (!guard_baseline || !*guard_baseline || *guard_baseline == '0')) {
+                            if (!guard_tokenizer) guard_tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
+                            if (strix::serve::thinking_closure_usable(*guard_tokenizer, {})) {
+                                for (const auto& c : split(chats_arg, ','))
+                                    guard_requested |= starts_thinking(seqs.at(std::stoul(c)).second);
+                            }
+                            if (guard_requested && !request_sampler) {
+                                request_sampler.emplace(strix::guarded_greedy_policy(), strix::TokenSamplerOptions{});
+                                // Only the plain phase exposes target logits for every decision.
+                                prepare_request();
+                            }
+                        }
                         note_plain(*name);
                         if (std::uint64_t{imported.position} + needed_extra64() > o.max_positions)
                             usage("the request needs more positions than the worker's --max-positions capacity");

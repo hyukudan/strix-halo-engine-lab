@@ -1467,7 +1467,7 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         check(std::count(prompt.begin(), prompt.end(), tokenizer->find("<think>")) == 1 &&
               std::count(prompt.begin(), prompt.end(), tokenizer->find("</think>")) == 0 &&
               tokenizer->decode(prompt).find("<think>DSML_TEST</think>") != std::string::npos, "literal control bytes survive BPE");
-        check(!engine.sampling().back().history, "greedy bypass");
+        check(engine.sampling().back().history != nullptr, "greedy guard admitted");
         request.set("temperature", Json(0.6));
         request.set("stream", Json(false));
         check(post("/v1/chat/completions", request, service).status == 200 && engine.sampling().back().history, "guard admitted");

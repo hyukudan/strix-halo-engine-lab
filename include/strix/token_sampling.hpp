@@ -8,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strix {
@@ -242,11 +243,36 @@ private:
 // Only committed target decisions mutate the request state. A speculative window
 // may project its draft prefix on an isolated copy before the coupled decision.
 struct SamplingHistory {
+    virtual std::shared_ptr<SamplingHistory> fresh(unsigned limit) const = 0;
     virtual ~SamplingHistory() = default;
     virtual void commit(std::uint32_t token) noexcept = 0;
     virtual LogitPatch patch() const noexcept = 0;
     virtual std::unique_ptr<SamplingHistory> preview() const = 0;
 };
+
+// Singleton support implements argmax while retaining target history on device.
+inline TokenSamplingPolicy guarded_greedy_policy() noexcept { return {1.F, 1U}; }
+
+// Apply after penalties and bias. Forced control rows bypass the draw.
+inline void apply_logit_patch(std::span<float> row, const LogitPatch& patch) {
+    for (unsigned i = 0; i < patch.size; ++i) {
+        const auto [id, delta] = patch.entries[i];
+        if (id >= row.size()) throw std::out_of_range("history token outside vocabulary");
+        row[id] += delta;
+    }
+}
+
+// Rows belong to one request. A later target survives only if its draft prefix did.
+template<class Input, class Apply>
+void patch_target_rows(const SamplingHistory* history, std::size_t rows, Input input, Apply apply) {
+    if (!history || !rows) return;
+    auto shadow = rows > 1 ? history->preview() : nullptr;
+    if (rows > 1 && !shadow) return;
+    for (std::size_t i = 0; i < rows; ++i) {
+        if (i) shadow->commit(input(i));
+        apply(i, (shadow ? shadow.get() : history)->patch());
+    }
+}
 
 class TokenSampler {
 public:
@@ -270,6 +296,10 @@ public:
     [[nodiscard]] TokenDecision decide_candidates(std::span<const float> logits,std::span<const std::uint32_t> ids,
         std::uint64_t position,const TokenDraft* draft);
     // Evaluate a row before the caller decides which part of the window it will commit.
+    [[nodiscard]] TokenDecision decide_patched(std::span<const float> logits, std::uint64_t position,
+                                               const TokenDraft* draft) const {
+        return decide_candidates_uncounted(logits, {}, position, draft);
+    }
     [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     // A certified subset of the full row, with its original token ids. The caller must retain the row maximum and
     // enough of the row to preserve the full keyed winner and the filter decisions that affect it.

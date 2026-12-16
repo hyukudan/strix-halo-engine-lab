@@ -231,17 +231,12 @@ struct BatchForward::Impl {
     void patch_sample_rows(TokenSampler& sampler, std::span<const DeviceSampleRow> rows) {
         if (!sampler.history) return;
         const auto vocab = model.config.vocab_size;
-        auto shadow_state = rows.size() > 1 ? sampler.history->preview() : nullptr;
-        if (rows.size() > 1 && !shadow_state) return;  // already in the answer
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            if (i) {
-                // A later row is kept only if the previous pick matched its draft input.
-                const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
-                shadow_state->commit(sampling_inputs.at(offset / (sizeof(float) * vocab)));
-            }
-            patch_hip_logits_row(rows[i].logits, vocab, stream,
-                                 shadow_state ? shadow_state->patch() : sampler.history->patch());
-        }
+        patch_target_rows(sampler.history.get(), rows.size(), [&](std::size_t i) {
+            const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
+            return sampling_inputs.at(offset / (sizeof(float) * vocab));
+        }, [&](std::size_t i, const LogitPatch& patch) {
+            patch_hip_logits_row(rows[i].logits, vocab, stream, patch);
+        });
     }
     struct SegmentBinding {
         unsigned rows;

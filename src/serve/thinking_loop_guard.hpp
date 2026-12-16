@@ -17,6 +17,10 @@ public:
                       std::vector<unsigned> stops = {})
         : close_(close), limit_(limit), metrics_(std::move(metrics)),
           boundaries_(std::move(boundaries)), breakers_(std::move(breakers)), stops_(std::move(stops)) {}
+    std::shared_ptr<SamplingHistory> fresh(unsigned limit) const override {
+        return std::make_shared<ThinkingLoopGuard>(close_, budget(limit, 75, limit_), metrics_,
+                                                   boundaries_, breakers_, stops_);
+    }
     void commit(std::uint32_t token) noexcept override;
     LogitPatch patch() const noexcept override;
     std::unique_ptr<SamplingHistory> preview() const override;
@@ -31,4 +35,18 @@ private:
     std::array<Gram, 125> grams_{};
     DryPenalty dry_;
 };
+
+template<class Tokenizer>
+std::shared_ptr<ThinkingLoopGuard> make_thinking_guard(const std::shared_ptr<const Tokenizer>& tokenizer,
+        unsigned close, unsigned budget, std::shared_ptr<LoopMetrics> metrics, std::vector<unsigned> stops) {
+    std::vector<unsigned> boundaries, breakers;
+    for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
+        const auto ids = tokenizer->encode(piece, false);
+        if (ids.size() != 1) continue;
+        breakers.push_back(ids.front());
+        if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
+    }
+    return std::make_shared<ThinkingLoopGuard>(close, budget, std::move(metrics),
+        std::move(boundaries), std::move(breakers), std::move(stops));
+}
 } // namespace strix::serve

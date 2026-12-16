@@ -1,4 +1,6 @@
 #include "thinking_loop_guard.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include <stdexcept>
 
 using strix::serve::ThinkingLoopGuard;
@@ -7,6 +9,27 @@ static void check(bool ok) {
 }
 
 int main() {
+    using namespace strix::serve;
+    for (double temperature : {0., 0.6}) {
+        SamplingParameters params;
+        params.temperature = temperature;
+        if (!temperature) check(!make_job_sampler(params, strix::TokenSamplerOptions{}));
+        params.history = std::make_shared<ThinkingLoopGuard>(2, 1, nullptr);
+        auto sampler = make_job_sampler(params, strix::TokenSamplerOptions{});
+        LogitTransformSelection select(LogitTransform{1., 0., 1., {{2, -100.}}}, {1}, sampler);
+        const float row[] = {100.F, 0.F, 1.F};
+        check(select.select(row) == 0 && select.select(row) == 2);
+        select.discard();
+        check(params.history->patch().force == UINT32_MAX);
+        check(select.select(row) == 0);
+        select.seal()->publish();
+        check(params.history->patch().force == 2);
+        auto fresh = params.history->fresh(10);
+        check(fresh->patch().force == UINT32_MAX);
+        check(select.select(row) == 2 && select.select(row) == 0);
+        select.seal()->publish();
+        check(!params.history->preview());
+    }
     constexpr unsigned close = 128822;
     for (unsigned p = 1; p <= 128; ++p) {
         ThinkingLoopGuard guard(close, 0, {});

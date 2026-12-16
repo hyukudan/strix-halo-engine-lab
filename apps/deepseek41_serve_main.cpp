@@ -4301,7 +4301,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                         it = deferred.erase(it);
                         continue;
                     }
-                    const bool imported = !job.embeds && !parked.empty() && match_parked(job.prompt, job.max_tokens, job.session_id, job.sampling.temperature > 0.0) >= 0;
+                    const bool imported = !job.embeds && !parked.empty() && match_parked(job.prompt, job.max_tokens, job.session_id, job.sampling.temperature > 0.0 || job.sampling.history) >= 0;
                     if (imported && sched.log) std::fprintf(stderr, "sched: deferred request of %zu tokens continues an imported state\n", job.prompt.size());
                     if (imported || decide(job.prompt, std::chrono::duration<double>(Clock::now() - it->taken).count()) !=
                                         strix::deepseek41::sched::Admit::defer) {
@@ -4341,7 +4341,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 r->start = taken;
                 const auto& pending_job = request(*r).job;
                 const auto& prompt = pending_job.prompt;
-                const bool sample = pending_job.sampling.temperature > 0.0;
+                const bool sample = pending_job.sampling.temperature > 0.0 || pending_job.sampling.history;
                 const auto promote = [&] {
                     r->sampler = serve::make_job_sampler(pending_job.sampling, a.sampler_options);
                     r->owner = runtime.promote(r->pending).state;

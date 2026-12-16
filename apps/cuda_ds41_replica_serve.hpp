@@ -109,10 +109,14 @@ inline std::string sampled_chat_phase(const std::string& phase) {
 }
 
 inline std::uint32_t sample_final_row(TokenSampler& sampler, std::span<const float> logits,
-                                      std::uint32_t rows, std::uint64_t absolute_position) {
+                                      std::uint32_t rows, std::uint64_t absolute_position, bool patched = false) {
     if (rows == 0 || logits.empty() || logits.size() % rows != 0)
         throw std::logic_error("sampling: missing final logits row");
-    return sampler.decide(logits.last(logits.size() / rows), absolute_position, nullptr).token;
+    const auto row = logits.last(logits.size() / rows);
+    if (!patched) return sampler.decide(row, absolute_position, nullptr).token;
+    const auto decision = sampler.decide_patched(row, absolute_position, nullptr);
+    sampler.count(decision);
+    return decision.token;
 }
 
 inline std::string sampling_receipt_fields(const TokenSamplingPolicy& policy) {

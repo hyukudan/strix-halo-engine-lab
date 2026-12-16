@@ -503,7 +503,19 @@ TokenDecision TokenSampler::decide_candidates_uncounted(std::span<const float> l
 }
 
 TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
-    return decide_candidates_uncounted(logits,{},position,draft);
+    if (history) {
+        const auto patch = history->patch();
+        if (patch.force != UINT32_MAX) {
+            require(patch.force < logits.size(), "history closure outside vocabulary");
+            return {patch.force, draft != nullptr, draft && draft->token == patch.force};
+        }
+        if (patch.size) {
+            std::vector<float> row(logits.begin(), logits.end());
+            apply_logit_patch(row, patch);
+            return decide_patched(row, position, draft);
+        }
+    }
+    return decide_patched(logits, position, draft);
 }
 
 TokenSampler::Uniforms TokenSampler::uniforms(std::uint64_t position,bool drafted) const {

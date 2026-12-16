@@ -420,6 +420,8 @@ struct CudaStepIo {
     // Once per execution (including graph replay), outside capture. Allows a
     // device-gated provider to fence even an incomplete sequence of segments.
     std::function<void(cudaStream_t)> before_segments, after_segments;
+    // Outside capture, immediately before the final target row is downloaded.
+    std::function<void(float*, unsigned, cudaStream_t)> transform_last_row;
     session::EmbedSplice embeds{};  // relative to this window
 };
 

@@ -1450,7 +1450,7 @@ struct ApiService::Impl {
         const auto* policy = options && options->is_object() ? options->find("thinking_policy") : nullptr;
         const bool fields = options && options->is_object() &&
             (options->find("max_thinking_tokens") || options->find("answer_room_tokens"));
-        if (config.thinking_loop_guard && params.temperature > 0 && prompt.thinking && !policy && fields &&
+        if (config.thinking_loop_guard && prompt.thinking && !policy && fields &&
             !options->find("answer_room_tokens")) return base;
         const auto* top_budget = body.find("thinking_budget");
         const auto* top_max_thinking = body.find("max_thinking_tokens");
@@ -1797,7 +1797,7 @@ struct ApiService::Impl {
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
-        if (config.thinking_loop_guard && thinking && sampling.temperature > 0) {
+        if (config.thinking_loop_guard && thinking) {
             const auto* options = body.find("strix");
             const auto* mode = options ? options->find("think_loop_guard") : nullptr;
             const auto* cap = options ? options->find("max_thinking_tokens") : nullptr;
@@ -1819,15 +1819,7 @@ struct ApiService::Impl {
                 const auto level = numeric ? static_cast<unsigned>(*numeric) :
                     word == "max" ? 100U : word == "low" ? 50U : word == "minimal" ? 25U : 75U;
                 const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit));
-                std::vector<unsigned> boundaries, breakers;
-                for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
-                    const auto ids = tokenizer->encode(piece, false);
-                    if (ids.size() != 1) continue;
-                    breakers.push_back(ids.front());
-                    if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
-                }
-                job.sampling.history = std::make_shared<ThinkingLoopGuard>(end, budget, loop_metrics,
-                    std::move(boundaries), std::move(breakers), job.stop_tokens);
+                job.sampling.history = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens);
             }
         }
         if (config.session_error_envelope && config.sessions_enabled) {

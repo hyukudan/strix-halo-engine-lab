@@ -1,5 +1,6 @@
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include "strix/session/parallel_job.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -116,6 +117,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         return true;
     };
     const auto single = [&](GenerationJob job, Ids* outline) {
+        if (job.sampling.history) job.sampling.history = job.sampling.history->fresh(job.max_tokens);
         children.submit(queue, std::move(job));
         auto& ticket = children.tickets.back();
         bool done = false;
@@ -186,6 +188,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             const auto suffix = point.suffix.tokens();
             child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());
             child.max_tokens = point.contract.max_tokens;
+            if (child.sampling.history) {
+                child.sampling.history = child.sampling.history->fresh(child.max_tokens);
+                // The shared prefix already ends reasoning. Sections generate answer text.
+                if (!thought.empty()) child.sampling.history->commit(thought.back());
+            }
             child.fork_frontier = frontier;
             branches.push_back(std::move(child));
         }
