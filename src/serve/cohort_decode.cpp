@@ -2034,6 +2034,9 @@ std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& 
 }
 
 void CohortDecoder::submit(CohortRequest request) {
+    // Direct cohort callers can supply history without going through job_sampling_policy.
+    if (request.sampling_history && !request.selection && request.sampling.temperature == 0.F)
+        request.sampling = guarded_greedy_policy();
     // Runtime prefix/snapshot stores do not own embedding leases. Supplied rows live with this request only;
     // reusing token-only checkpoint keys across an interner epoch would alias another image.
     if (request.embeds) request.reuse = request.retain = request.retain_resident_reply = false;

@@ -1120,6 +1120,37 @@ Every policy response includes `strix.thinking` with `policy`, requested `max_th
 `answer_room_tokens`, `closure` (`natural` or `forced`), committed `reasoning_tokens`, and `forced_ids`.
 `status` and an optional `reason` distinguish incomplete output. Stream terminal metadata includes these fields
 even with `--http-stream-receipts off`. Reasoning and answer split on the committed end-thinking token ID.
+The DeepSeek V4.1 cohort binds this policy for greedy and sampled requests.
+Its closure consists of the end-thinking control alone. Messages budgets are
+enforced on that route. With the named policy and no explicit cap, the effort
+budget reserves answer space. The template and both budget paths use
+`none` (thinking disabled), `minimal` (25), `low` (50), `medium` (62),
+`high` and `xhigh` (75), `max` (100), or integers 1 through 100.
+Nominal limits are 1536 through level 30, 3072 through 55, 8192 through 80
+and 24576 above 80, bounded by the request's remaining room.
+
+The separate `thinking_loop_guard` capability describes the token-changing
+`think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
+thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
+Explicit hard budgets remain independent. Penalties and bias precede the
+guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
+`exact_loop`, `ngram_loop`, `recheck_plateau`, or `off` when no closure was observed.
+
+During thinking, line-initial verification phrases start a re-check episode.
+A new number, variable or identifier resets the streak. At three consecutive
+low-novelty episodes the guard boosts only the end-thinking token at sentence
+breaks. The next episode doubles the boost and the fifth forces closure.
+Fenced code suspends this detector. Set `strix.recheck_threshold` to an integer
+from 2 through 100 to change the starting count, or 0 to disable the detector.
+The RTX replica admits FAST chats whose effective prompt ends with the
+opening control. Ordinary guarded chats use the plain target sampler.
+Guarded session turns use single target rows while thinking, maintain
+drafter state, then resume the session's configured window after closure.
+Qualification and raw dump requests keep their reference route.
+This lexical heuristic has host test coverage. Task accuracy and device
+performance remain unqualified.
+
 `GET /v1/capabilities` advertises `thinking_budget` and `thinking_budget_policy` only for an executing route.
 
 For `/v1/messages`, `thinking: {"type":"enabled","budget_tokens":2048}` selects the same policy and default

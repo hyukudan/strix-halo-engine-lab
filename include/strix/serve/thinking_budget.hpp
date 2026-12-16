@@ -2,6 +2,7 @@
 
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +23,17 @@ template <class Tokenizer>
     return id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == marker &&
         (tokenizer.type(id) == BpeTokenizer::TokenType::control || tokenizer.type(id) == BpeTokenizer::TokenType::user_defined) &&
         std::find(stops.begin(), stops.end(), id) == stops.end();
+}
+
+template<class Tokenizer>
+inline std::vector<std::uint32_t> thinking_closure(const Tokenizer& tokenizer, std::uint32_t end,
+                                                   std::string_view suffix) {
+    std::vector<std::uint32_t> ids{end};
+    if (!suffix.empty()) {
+        const auto tokens = tokenizer.encode(suffix, false);
+        ids.insert(ids.end(), tokens.begin(), tokens.end());
+    }
+    return ids;
 }
 
 // The same reasoning frontier for a constrained answer and an ordinary cohort answer. Each

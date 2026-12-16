@@ -22,8 +22,15 @@ inline bool valid_host_pin_policy(double floor, double wait) {
 inline std::chrono::steady_clock::time_point host_pin_deadline(double wait) {
     const auto now = std::chrono::steady_clock::now();
     const auto remaining = std::chrono::steady_clock::time_point::max() - now;
-    const long double millis = static_cast<long double>(wait) * 1000;
-    if (millis >= std::chrono::duration<long double, std::milli>(remaining).count())
+    // MSVC long double has double precision. Avoid instantiating an unsupported
+    // device chrono representation under CUDA relaxed constexpr.
+#ifdef _MSC_VER
+    using MillisRep = double;
+#else
+    using MillisRep = long double;
+#endif
+    const auto millis = static_cast<MillisRep>(wait) * 1000;
+    if (millis >= std::chrono::duration<MillisRep, std::milli>(remaining).count())
         return std::chrono::steady_clock::time_point::max();
     return now + std::chrono::milliseconds(static_cast<std::int64_t>(millis));
 }

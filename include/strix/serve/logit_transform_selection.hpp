@@ -93,6 +93,19 @@ public:
             if (trial_.terminal) throw MtpSelectionError("selection after constraint termination");
             forced = trial_.forced_token(*thinking_);
         }
+        const bool budget_forced = forced.has_value();
+        if (sampler_ && sampler_->history) {
+            if (staged_.empty()) preview_ = sampler_->history->preview();
+            if (preview_ && !forced) {
+                const auto patch = preview_->patch();
+                if (patch.force != UINT32_MAX) forced = patch.force;
+                else if (patch.size) {
+                    if (!transform_.active()) row_.assign(row.begin(), row.end());
+                    apply_logit_patch(row_, patch);
+                    row = row_;
+                }
+            }
+        }
         TokenDecision decision;
         if (forced) {
             if (*forced >= row.size()) throw MtpSelectionError("thinking closure token outside vocabulary");
@@ -101,11 +114,12 @@ public:
             decision.token = *forced;
         } else if (sampler_) {
             const auto position = prompt_size_ + state_->selected + staged_.size();
-            decision = sampler_->decide_uncounted(row, position, nullptr);
+            decision = sampler_->decide_patched(row, position, nullptr);
         } else {
             decision.token = select_greedy_row(static_cast<std::uint32_t>(row.size()), row);
         }
-        if (thinking_) trial_.advance(*thinking_, decision.token, forced.has_value());
+        if (thinking_) trial_.advance(*thinking_, decision.token, budget_forced);
+        if (preview_) preview_->commit(decision.token);
         staged_.push_back({decision, forced.has_value()});
         return decision.token;
     } catch (const MtpSelectionError&) {
@@ -193,7 +207,10 @@ private:
             state_->selected += rows_.size();
             if (has_thinking_) state_->thinking = std::move(thinking_);
             if (sampler_)
-                for (const auto& pick : rows_) if (!pick.forced_control) sampler_->count(pick.decision);
+                for (const auto& pick : rows_) {
+                    if (!pick.forced_control) sampler_->count(pick.decision);
+                    else if (sampler_->history) sampler_->history->commit(pick.decision.token);
+                }
         }
         [[nodiscard]] std::size_t size() const noexcept override { return rows_.size(); }
 
@@ -220,6 +237,7 @@ private:
     std::shared_ptr<const ConstraintSpec> thinking_;
     ThinkingState trial_;      // the window's reasoning frontier, live since the first select() after reset()
     bool trial_live_ = false;  // a flag, not std::optional: GCC 15 -O2 flags optional<ThinkingState> maybe-uninitialized
+    std::unique_ptr<SamplingHistory> preview_;
     std::vector<Pick> staged_;
     std::vector<float> row_;
 };

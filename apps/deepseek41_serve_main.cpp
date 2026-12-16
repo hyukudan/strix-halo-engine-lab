@@ -175,6 +175,7 @@
 #include "strix/serve/final_logit_rows.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/deepseek_chat.hpp"
@@ -2713,13 +2714,15 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
                                              sampling_defaults::top_p, sampling_defaults::min_p);
         config.infer_filter_temperature = true;
         const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
-        config.thinking_loop_guard = !baseline || !*baseline || baseline[0] == '0';
+        config.thinking_loop_guard = serve::thinking_guard_enabled(profile.profile, baseline);
     }
     config.stop_tokens.clear();
     for (const auto stop : sampling_defaults::stop_tokens)
         config.stop_tokens.push_back(static_cast<std::uint32_t>(stop));
     if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(), eos) == config.stop_tokens.end())
         config.stop_tokens.push_back(eos);
+    config.reasoning_closure_suffix.clear();
+    config.numeric_reasoning_effort = true;
     config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
     config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
     config.tool_call_marker = serve::deepseek_v41_tool_marker;
@@ -3919,7 +3922,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             if (strix::session::is_embed_id(row.token)) throw std::logic_error("batch step: a virtual (image) id reached a step row");
         const auto first_rows = std::min<std::size_t>(plan.rows.size(), BatchForward::max_rows);
         std::copy_n(plan.rows.begin(), first_rows, c.row);
-        if (plan.rows.size() > first_rows) std::copy(plan.rows.begin() + first_rows, plan.rows.end(), c.extra_rows);
+        if (plan.rows.size() > first_rows) std::copy(plan.rows.begin() + static_cast<std::ptrdiff_t>(first_rows), plan.rows.end(), c.extra_rows);
         if (pool_ops.size() > std::size(c.op)) throw std::runtime_error("too many KV pool operations in one round");
         c.ops = static_cast<std::uint32_t>(pool_ops.size());
         std::copy(pool_ops.begin(), pool_ops.end(), c.op);
@@ -4301,7 +4304,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                         it = deferred.erase(it);
                         continue;
                     }
-                    const bool imported = !job.embeds && !parked.empty() && match_parked(job.prompt, job.max_tokens, job.session_id, job.sampling.temperature > 0.0) >= 0;
+                    const bool imported = !job.embeds && !parked.empty() && match_parked(job.prompt, job.max_tokens, job.session_id, job.sampling.temperature > 0.0 || job.sampling.history) >= 0;
                     if (imported && sched.log) std::fprintf(stderr, "sched: deferred request of %zu tokens continues an imported state\n", job.prompt.size());
                     if (imported || decide(job.prompt, std::chrono::duration<double>(Clock::now() - it->taken).count()) !=
                                         strix::deepseek41::sched::Admit::defer) {
@@ -4341,7 +4344,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 r->start = taken;
                 const auto& pending_job = request(*r).job;
                 const auto& prompt = pending_job.prompt;
-                const bool sample = pending_job.sampling.temperature > 0.0;
+                const bool sample = pending_job.sampling.temperature > 0.0 || pending_job.sampling.history;
                 const auto promote = [&] {
                     r->sampler = serve::make_job_sampler(pending_job.sampling, a.sampler_options);
                     r->owner = runtime.promote(r->pending).state;
@@ -5244,6 +5247,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     if (replica.handoff) pair.bind_handoff(hooks, queue);
     // P1-7: CohortEngineOps::Checkpoint carries the reusable-D1 bit and hooks.retention.identity hashes
     // the resolved profile (EXACT/FAST/TURBO are already isolated). Do not disable Prefix Cache for
@@ -5293,6 +5297,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     serve::ApiConfig config;
     configure_pair_http(config, a, tokenizer->eos_token(), fwd.expert_tp(), true);
     cohort.configure_api(config);
+    config.enforce_anthropic_thinking_budget = config.engine_thinking_budget;
     // Only the forward owner reads the allocator. A detachable worker supplies
     // its own reservation-aware snapshot, including queued shadow capacity.
     const auto capacity = [&queue, &ops, slots = a.slots, positions = a.pool] {
@@ -5833,12 +5838,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         a.dspark_max_inflight == UINT32_MAX)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
     const auto expert = strix::ds41::dspark::expert_window(a.dspark_window);
-    if (expert.bytes_per_second && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
+    if (expert.bytes_per_second != 0.0 && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
                                     (a.cohort() && !a.cohort_lane_spec)))
         throw std::invalid_argument("expert:GBps needs two-rank DSpark on the native or automatic singleton route");
     if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
-        if (!expert.bytes_per_second && a.dspark_window != "controller" &&
+        if (expert.bytes_per_second == 0.0 && a.dspark_window != "controller" &&
             (a.dspark_window.size() != 7U || !a.dspark_window.starts_with("fixed:") ||
              a.dspark_window.back() < '2' || a.dspark_window.back() > '6'))
             throw std::invalid_argument("--dspark-window is controller, expert:GBps (automatic singleton) or fixed:2..6");

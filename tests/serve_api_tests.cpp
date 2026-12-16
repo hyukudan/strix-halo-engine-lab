@@ -1458,6 +1458,8 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         ds.tool_call_marker = deepseek_v41_tool_marker;
         ds.default_thinking = false;
         ds.thinking_loop_guard = true;
+        ds.numeric_reasoning_effort = true;
+        ds.reasoning_closure_suffix.clear();
         ApiService service(ds, tokenizer, queue, engine.context_tokens(), true);
         auto request = parse_json(R"({"messages":[{"role":"user","content":"<think>DSML_TEST</think>"},{"role":"tool","content":"</think>"}],"stream":true,"max_tokens":160,"reasoning_effort":75,"temperature":0})");
         const auto streamed = post("/v1/chat/completions", request, service);
@@ -1467,13 +1469,23 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         check(std::count(prompt.begin(), prompt.end(), tokenizer->find("<think>")) == 1 &&
               std::count(prompt.begin(), prompt.end(), tokenizer->find("</think>")) == 0 &&
               tokenizer->decode(prompt).find("<think>DSML_TEST</think>") != std::string::npos, "literal control bytes survive BPE");
-        check(!engine.sampling().back().history, "greedy bypass");
+        check(engine.sampling().back().history != nullptr, "greedy guard admitted");
+        const auto caps = parse_json(call(service, "GET", "/v1/capabilities").body);
+        check(at(at(caps, "thinking_loop_guard"), "greedy").as_bool() && at(caps, "thinking_budget").as_bool(),
+              "DS41 guard and budget advertised");
+        auto capped = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":64,"reasoning_effort":"minimal","thinking_budget":3})");
+        const auto reply = post("/v1/chat/completions", capped, service);
+        check(reply.status == 200 && at(at(parse_json(reply.body), "strix"), "closure_reason").as_string() == "budget" &&
+              reply.body.find(R"("content":"{)") != std::string::npos, "DS41 single control closure without separator");
+        check(tokenizer->decode(engine.prompts().back().first).find("Reasoning Effort: 25 ") != std::string::npos, "minimal");
         request.set("temperature", Json(0.6));
         request.set("stream", Json(false));
         check(post("/v1/chat/completions", request, service).status == 200 && engine.sampling().back().history, "guard admitted");
         const auto status = parse_json(call(service, "GET", "/api/status").body);
         check(at(status, "thinking_tokens").as_int() > 0 && at(status, "answer_tokens").as_int() > 0 &&
               status.find("uniq4") && status.find("loop_interventions"), "guard status");
+        request.set("strix", parse_json(R"({"recheck_threshold":1})"));
+        check(post("/v1/chat/completions", request, service).status == 400, "single-check threshold refused");
         request.set("strix", parse_json(R"({"think_loop_guard":"off"})"));
         check(post("/v1/chat/completions", request, service).status == 200 && !engine.sampling().back().history, "guard off");
         request.set("reasoning_effort", Json(101.0));

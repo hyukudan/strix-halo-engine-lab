@@ -411,6 +411,7 @@ struct ApiRequestScope {
     const HttpRequest& request;
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
+    std::shared_ptr<SamplingHistory> thinking_guard;
     std::jthread skeleton_worker;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
@@ -779,6 +780,20 @@ struct ApiService::Impl {
         out.set("prefill_progress", Json(config.engine_progress));
         out.set("loop_guard", Json::Object{{"policy", "repetition-guard-v1"}, {"default", "off"},
                                            {"modes", Json::Array{"off", "observe"}}, {"changes_tokens", false}});
+        const bool guard = config.thinking_loop_guard &&
+            thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
+            tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
+        Json guard_policy = Json::Object{{"policy", "think-loop-guard-v2"}, {"changes_tokens", true},
+                                   {"default", guard}, {"greedy", guard}, {"sampled", guard && engine_samples},
+                                   {"off", "strix.think_loop_guard"}};
+        if (config.numeric_reasoning_effort || guard) {
+            Json levels = Json::object();
+            for (const auto& item : reasoning_efforts)
+                levels.set(std::string(item.word), Json(static_cast<int>(item.level)));
+            out.set("reasoning_effort", std::move(levels));
+        }
+        if (guard) guard_policy.set("recheck_threshold", Json(3));
+        out.set("thinking_loop_guard", std::move(guard_policy));
         out.set("thinking_budget", Json(budgets));
         out.set("thinking_budget_policy", budgets ? Json("thinking-budget-v1") : Json());
         out.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
@@ -1209,7 +1224,7 @@ struct ApiService::Impl {
             if (!v->is_string() && (!number || *number < 1 || *number > 100))
                 throw ApiError(400, "invalid_request_error", "expected an effort name or integer 1..100", "reasoning_effort");
             auto effort = v->is_string() ? v->as_string() : std::to_string(*number);
-            if (effort == "minimal") effort = "low";
+            if (!config.numeric_reasoning_effort && !config.thinking_loop_guard && effort == "minimal") effort = "low";
             if (effort == "none") input.enable_thinking = false;
             else {
                 const auto& off = config.thinking_off_efforts;
@@ -1441,6 +1456,22 @@ struct ApiService::Impl {
         }
         out.set("tokens", std::move(tokens)); out.set("token_logprobs", std::move(values)); out.set("top_logprobs", std::move(tops)); out.set("text_offset", std::move(offsets)); return out;
     }
+    static unsigned request_effort(const Json& body) {
+        const auto* kwargs = body.find("chat_template_kwargs");
+        const auto* effort = kwargs ? kwargs->find("reasoning_effort") : nullptr;
+        if (!effort) effort = body.find("reasoning_effort");
+        if (const auto* output = body.find("output_config"); !effort && output) effort = output->find("effort");
+        if (!effort || effort->is_null()) return 75;
+        if (effort->is_number()) {
+            const auto number = exact_integer(effort->number_source());
+            if (number && *number >= 1 && *number <= 100) return static_cast<unsigned>(*number);
+        }
+        if (effort->is_string()) {
+            if (const auto level = effort_level(effort->as_string())) return *level;
+        }
+        throw ApiError(400, "invalid_request_error", "invalid reasoning effort", "reasoning_effort");
+    }
+
     std::shared_ptr<const ConstraintSpec> constraint(const Json& body, const ChatPrompt& prompt,
         const ResolvedSampling& params, const std::vector<std::string>& stops, std::uint32_t budget,
         bool responses = false) const {
@@ -1450,7 +1481,7 @@ struct ApiService::Impl {
         const auto* policy = options && options->is_object() ? options->find("thinking_policy") : nullptr;
         const bool fields = options && options->is_object() &&
             (options->find("max_thinking_tokens") || options->find("answer_room_tokens"));
-        if (config.thinking_loop_guard && params.temperature > 0 && prompt.thinking && !policy && fields &&
+        if (config.thinking_loop_guard && prompt.thinking && !policy && fields &&
             !options->find("answer_room_tokens")) return base;
         const auto* top_budget = body.find("thinking_budget");
         const auto* top_max_thinking = body.find("max_thinking_tokens");
@@ -1487,6 +1518,8 @@ struct ApiService::Impl {
         if (from_top) {
             const Json* budget_val = (top_budget && !top_budget->is_null()) ? top_budget : top_max_thinking;
             thinking.max_thinking_tokens = integer(budget_val, top_field, 0, true);
+        } else if (config.numeric_reasoning_effort && !options->find("max_thinking_tokens")) {
+            thinking.max_thinking_tokens = effort_budget(budget, request_effort(body));
         } else {
             thinking.max_thinking_tokens = integer(options->find("max_thinking_tokens"), "strix.max_thinking_tokens", 0, true);
         }
@@ -1504,9 +1537,7 @@ struct ApiService::Impl {
             bad(from_top ? top_field : "strix.thinking_policy", "missing usable end-thinking control token");
         const auto end = tokenizer->find(config.reasoning_end_marker);
         spec->end_thinking_id = end;
-        thinking.closure_ids.push_back(end);
-        const auto suffix = tokenizer->encode(thinking_answer_separator, false);
-        thinking.closure_ids.insert(thinking.closure_ids.end(), suffix.begin(), suffix.end());
+        thinking.closure_ids = thinking_closure(*tokenizer, end, config.reasoning_closure_suffix);
         if (!room_given) {
             const auto used = static_cast<std::uint64_t>(thinking.max_thinking_tokens) + thinking.closure_ids.size();
             if (used >= budget) bad(from_top ? top_field : "strix.max_thinking_tokens", "the thinking budget and its closure leave no answer room within max_tokens");
@@ -1581,6 +1612,7 @@ struct ApiService::Impl {
         std::vector<std::uint32_t> token_ids; bool observed = false;
         std::optional<double> measured_first_token_ms;
         std::optional<RepetitionReport> repetition;
+        const char* closure_reason = "off";
         Json scores = Json::array(), answer_scores = Json::array();
         std::shared_ptr<const ConstraintSpec> constraint; std::string reasoning; std::shared_ptr<GenerationOutput> family; bool streamed_tools = false;
         std::string power; };  // shared power receipt, built once in drive() from the execution span; empty: none
@@ -1718,6 +1750,13 @@ struct ApiService::Impl {
         }
         if (api_request_scope) api_request_scope->terminal();
         out.stats = ticket->stats();
+        if (api_request_scope && api_request_scope->thinking_guard)
+            out.closure_reason = static_cast<const ThinkingLoopGuard&>(*api_request_scope->thinking_guard).closure_reason();
+        if (spec && spec->thinking && out.stats.constraint) {
+            if (!out.stats.constraint->forced_ids.empty()) out.closure_reason = "budget";
+            else if (out.stats.constraint->phase == "answer" &&
+                     std::string_view(out.closure_reason) == "off") out.closure_reason = "natural";
+        }
         out.measured_first_token_ms = ticket->measured_first_token_ms();
         if (out.family || config.timed_completion_envelope) out.output_tokens = out.stats.generated_tokens;
         out.observed = ticket->observed();
@@ -1797,7 +1836,7 @@ struct ApiService::Impl {
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
-        if (config.thinking_loop_guard && thinking && sampling.temperature > 0) {
+        if (config.thinking_loop_guard && thinking) {
             const auto* options = body.find("strix");
             const auto* mode = options ? options->find("think_loop_guard") : nullptr;
             const auto* cap = options ? options->find("max_thinking_tokens") : nullptr;
@@ -1805,29 +1844,25 @@ struct ApiService::Impl {
             if (mode && (!mode->is_string() || (mode->as_string() != "off" && mode->as_string() != "on")))
                 throw ApiError(400, "invalid_request_error", "expected on or off", "strix.think_loop_guard");
             const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()).value_or(0) : 0;
+            if (job.constraint && job.constraint->thinking) cap = nullptr;  // hard policy owns its explicit cap
             if (cap && (!limit || limit > UINT32_MAX || (mode && mode->as_string() == "off")))
                 throw ApiError(400, "invalid_request_error", "expected a positive budget with guard enabled", "strix.max_thinking_tokens");
             const auto end = tokenizer->find(config.reasoning_end_marker);
-            if ((!mode || mode->as_string() != "off") &&
+            if ((!mode || mode->as_string() != "off") && end != tokenizer->eos_token() &&
                 thinking_closure_usable(*tokenizer, job.stop_tokens, config.reasoning_end_marker)) {
-                const auto* kwargs = body.find("chat_template_kwargs");
-                const auto* effort = kwargs ? kwargs->find("reasoning_effort") : nullptr;
-                if (!effort) effort = body.find("reasoning_effort");
-                if (const auto* output = body.find("output_config"); !effort && output) effort = output->find("effort");
-                const auto word = effort && effort->is_string() ? effort->as_string() : std::string{};
-                const auto numeric = exact_integer(effort && effort->is_number() ? effort->number_source() : word);
-                const auto level = numeric ? static_cast<unsigned>(*numeric) :
-                    word == "max" ? 100U : word == "low" ? 50U : word == "minimal" ? 25U : 75U;
-                const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit));
-                std::vector<unsigned> boundaries, breakers;
-                for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
-                    const auto ids = tokenizer->encode(piece, false);
-                    if (ids.size() != 1) continue;
-                    breakers.push_back(ids.front());
-                    if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
+                const auto budget = job.constraint && job.constraint->thinking ?
+                    job.constraint->thinking->reasoning_limit :
+                    effort_budget(max_tokens, request_effort(body), static_cast<unsigned>(limit));
+                unsigned threshold = 3;
+                if (const auto* field = options ? options->find("recheck_threshold") : nullptr) {
+                    const auto n = field->is_number() ? exact_integer(field->number_source()) : std::nullopt;
+                    if (!n || *n == 1 || *n > 100)
+                        throw ApiError(400, "invalid_request_error", "expected 0 (off) or 2..100", "strix.recheck_threshold");
+                    threshold = static_cast<unsigned>(*n);
                 }
-                job.sampling.history = std::make_shared<ThinkingLoopGuard>(end, budget, loop_metrics,
-                    std::move(boundaries), std::move(breakers), job.stop_tokens);
+                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold);
+                if (api_request_scope) api_request_scope->thinking_guard = guard;
+                job.sampling.history = std::move(guard);
             }
         }
         if (config.session_error_envelope && config.sessions_enabled) {
@@ -1922,7 +1957,7 @@ struct ApiService::Impl {
             ticket = std::make_shared<GenerationTicket>();
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
-                                        thinking ? config.reasoning_end_marker : std::string{}};
+                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard};
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
@@ -2066,6 +2101,8 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
+        if (config.thinking_loop_guard || config.numeric_reasoning_effort || (o.constraint && o.constraint->thinking))
+            e.set("closure_reason", Json(o.closure_reason));
         if (o.repetition) e.set("loop_guard", o.repetition->json());
         set_declined_levers(e, o.stats.declined);
         if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
@@ -2079,6 +2116,8 @@ struct ApiService::Impl {
         if (spec && !config.stream_receipts) {
             Json out = Json::object();
             selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
+            if (o && (config.thinking_loop_guard || spec->thinking))
+                out.set("closure_reason", Json(o->closure_reason));
             if (o) request_declines_json(out, o->stats);
             if (o && o->repetition) out.set("loop_guard", o->repetition->json());
             if (!note.empty()) out.set("note", Json(note));
@@ -2090,7 +2129,7 @@ struct ApiService::Impl {
             if (!o->family->receipt.is_object()) return o->family->receipt;
             Json out(o->family->receipt.as_object());  // a copy: Json containers share storage
             const auto shared = engine_json_text(*o, note, body);
-            for (const char* key : {"token_ids", "loop_guard", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
+            for (const char* key : {"token_ids", "loop_guard", "closure_reason", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
                 if (const auto* value = shared.find(key); value && !out.find(key)) out.set(key, *value);
             return out;
         }
@@ -2307,7 +2346,7 @@ struct ApiService::Impl {
             if ((config.stream_receipts || spec) && ((!config.compact_chat_envelope && first_chunk) || !finish.is_null()))
                 out.set("strix", first_chunk && !config.compact_chat_envelope ? initial_receipt : final_receipt);
             if (!finish.is_null() && !config.stream_receipts && !spec && !config.timed_completion_envelope &&
-                final_receipt.is_object() && final_receipt.find("loop_guard"))
+                final_receipt.is_object() && (final_receipt.find("loop_guard") || final_receipt.find("closure_reason")))
                 out.set("strix", final_receipt);
             first_chunk = false;
             return writer.write("data: " + out.dump() + "\n\n");
@@ -2406,6 +2445,10 @@ struct ApiService::Impl {
         }
         if (config.stream_receipts || spec) final_receipt = receipt(&outcome, note, body, limit, sampling_params, spec);
         else if (outcome.repetition) final_receipt = Json::Object{{"loop_guard", outcome.repetition->json()}};
+        if (config.thinking_loop_guard && !spec && !config.stream_receipts) {
+            if (!final_receipt.is_object()) final_receipt = Json::object();
+            final_receipt.set("closure_reason", Json(outcome.closure_reason));
+        }
         if (config.timed_completion_envelope) { final_receipt = Json::object(); completion_data(final_receipt, outcome, body, note); }
         if (config.stream_receipts && tool_stream) {
             Json events = Json::object();
@@ -2938,7 +2981,7 @@ struct ApiService::Impl {
             if (!v->is_object()) throw ApiError(400, "invalid_request_error", "output_config must be an object", "output_config");
             for (const auto& [key, value] : v->as_object()) {
                 if (value.is_null()) continue;
-                if (key == "effort" && config.thinking_loop_guard) chat.set("reasoning_effort", value);
+                if (key == "effort" && (config.numeric_reasoning_effort || config.thinking_loop_guard)) chat.set("reasoning_effort", value);
                 else throw ApiError(400, "invalid_request_error", "output_config." + key + " is not supported by this server yet", "output_config." + key);
             }
         }
@@ -2980,7 +3023,7 @@ struct ApiService::Impl {
         std::string note;
         const auto sampling_params = sampling(body, note);
         if (const auto* t = body.find("thinking"); thinking && t && t->is_object() && t->find("budget_tokens")) {
-            const bool guarded = config.thinking_loop_guard && sampling_params.requested_sample;
+            const bool guarded = config.thinking_loop_guard && prompt.thinking;
             if (!guarded && sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
                 throw ApiError(400, "invalid_request_error", "positive temperature with thinking.budget_tokens requires enforced sampled_thinking_budget (see /v1/capabilities)", "thinking.budget_tokens");
             if (config.engine_thinking_budget && config.enforce_anthropic_thinking_budget) {
