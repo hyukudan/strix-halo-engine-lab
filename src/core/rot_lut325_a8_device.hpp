@@ -7,6 +7,8 @@
 // statement is strix::core::rot_lut325::stage_a8 and gemv_a8.
 #include "core/rot_lut325_device.hpp"
 
+#include <type_traits>
+
 namespace strix::core::rot_lut325::device {
 
 using rot_lut325::kBurstTiles;
@@ -99,9 +101,22 @@ struct TileWords {
     uint2 b;
     unsigned f;
 };
+template <class T>
+__device__ __forceinline__ T load_ro(const T* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
 __device__ __forceinline__ TileWords load_words(const std::uint8_t* t, unsigned lane) {
     return {reinterpret_cast<const uint4*>(t)[lane], reinterpret_cast<const uint2*>(t + 16 * kLanes)[lane],
             reinterpret_cast<const std::uint16_t*>(t + kScaleOffset)[lane]};
+}
+__device__ __forceinline__ TileWords load_words_global(const std::uint8_t* t, unsigned lane) {
+    return {load_ro(reinterpret_cast<const uint4*>(t) + lane),
+            load_ro(reinterpret_cast<const uint2*>(t + 16 * kLanes) + lane),
+            load_ro(reinterpret_cast<const std::uint16_t*>(t + kScaleOffset) + lane)};
 }
 
 // w[2p] and w[2p+1] hold positions 8p .. 8p+3 and 8p+4 .. 8p+7 of a half.
@@ -125,6 +140,9 @@ struct Pair325 {
     using Words = TileWords;
     static constexpr unsigned kTileBytes = rot_lut325::kTileBytes;
     __device__ static __forceinline__ Words load(const std::uint8_t* t, unsigned lane) { return load_words(t, lane); }
+    __device__ static __forceinline__ Words load_global(const std::uint8_t* t, unsigned lane) {
+        return load_words_global(t, lane);
+    }
     // FP32 products of one group for the live rows.
     template <class Ops, unsigned Rows>
     __device__ static __forceinline__ void group(const Ops& ops, float (&sum)[Rows], const Words& w, float scale,
@@ -186,7 +204,7 @@ __device__ __forceinline__ int group_dot(const unsigned* w, const uint4* q) {
     int dot = 0;
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
-        const uint4 a = q[i];
+        const uint4 a = load_ro(q + i);
         dot = Ops::dot4(w[4 * i], a.x, dot);
         dot = Ops::dot4(w[4 * i + 1], a.y, dot);
         dot = Ops::dot4(w[4 * i + 2], a.z, dot);
@@ -214,11 +232,13 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
     constexpr unsigned M = Epilogue::kMatrices;
     constexpr bool shared_panel = Chunk > 4U;
     const unsigned panel0 = shared_panel ? blockIdx.x : Ops::uniform_panel((blockIdx.x * kWaves + threadIdx.x / kLanes) * w.burst);
-    if (panel0 >= w.panels) return;
-    const unsigned panel1 = panel0 + w.burst < w.panels ? panel0 + w.burst : w.panels;
     const unsigned lanes = 1U << w.lane_shift;
     const unsigned lane = threadIdx.x % kLanes, within = lane & (lanes - 1);
     const unsigned group = blockIdx.y;
+    // Uniform PDL barrier before any early exit or predecessor-written read (routes / staged A8 codes).
+    if constexpr (requires { Ops::pdl_wait(); }) Ops::pdl_wait();
+    if (panel0 >= w.panels) return;
+    const unsigned panel1 = panel0 + w.burst < w.panels ? panel0 + w.burst : w.panels;
     unsigned first = group, count = 1;
     if (w.pairs.count) {
         if (group >= *w.pairs.count) return;
@@ -264,11 +284,15 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
             input[c] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
         }
         std::size_t tile = tile0;
+        const auto load_tile = [](const std::uint8_t* ptr, unsigned ln) {
+            if constexpr (shared_panel) return Format::load(ptr, ln);
+            else return Format::load_global(ptr, ln);
+        };
         // Ahead=2 raw word prefetch: prime the first tile once per chunk and overlap each tile's decode + dot4
         // with the next tile's global loads across both ksteps and consecutive panels.
         typename Format::Words pref[M];
         #pragma unroll
-        for (unsigned m = 0; m < M; ++m) pref[m] = Format::load(w.tiles[m] + tile, lane);
+        for (unsigned m = 0; m < M; ++m) pref[m] = load_tile(w.tiles[m] + tile, lane);
         #pragma unroll 1
         for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows) {
             float sum[M][Chunk]{};
@@ -279,15 +303,15 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
                 for (unsigned m = 0; m < M; ++m) cur[m] = pref[m];
                 const std::size_t fetch_tile = tile + kTileBytes < tile_end ? tile + kTileBytes : tile;
                 #pragma unroll
-                for (unsigned m = 0; m < M; ++m) pref[m] = Format::load(w.tiles[m] + fetch_tile, lane);
+                for (unsigned m = 0; m < M; ++m) pref[m] = load_tile(w.tiles[m] + fetch_tile, lane);
                 const unsigned g = step * lanes + within;
                 if constexpr (Chunk == 1U) {
                     // Single pair (decode hot path): load the 64-byte activation group once and stream-decode
                     // each matrix into dot4 without materializing level[M][16] (saves up to 32 VGPRs).
                     const std::size_t at = std::size_t{input[0]} * w.groups + g;
                     const auto* qp = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
-                    const uint4 q[4]{qp[0], qp[1], qp[2], qp[3]};
-                    const float x = w.steps[at];
+                    const uint4 q[4]{load_ro(qp), load_ro(qp + 1), load_ro(qp + 2), load_ro(qp + 3)};
+                    const float x = load_ro(w.steps + at);
                     #pragma unroll
                     for (unsigned m = 0; m < M; ++m) {
                         const float sc = Ops::widen(half_bits(cur[m].f)) * kUnit;
@@ -308,7 +332,7 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
                         for (unsigned c = 0; c < Chunk; ++c) {
                             const std::size_t at = std::size_t{input[c]} * w.groups + g;
                             const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
-                            sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * w.steps[at], sum[m][c]);
+                            sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * load_ro(w.steps + at), sum[m][c]);
                         }
                         STRIX_RLUT_SCHED_BARRIER();
                     }
@@ -374,6 +398,15 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
                    s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                    panels, s.groups(), burst};
     const typename Runtime::Grid grid(1 + (panels - 1) / (kWaves * burst), a.pairs.groups);
+    const auto dispatch_walk = [&](auto chunk_tag, typename Runtime::Grid g, std::size_t smem, const WalkA8& args) {
+        constexpr unsigned C = decltype(chunk_tag)::value;
+        if constexpr (requires { Runtime::launch_pdl(walk_a8<Ops, Epilogue, C>, g, kThreads, smem, stream, args); }) {
+            return Runtime::launch_pdl(walk_a8<Ops, Epilogue, C>, g, kThreads, smem, stream, args);
+        } else {
+            walk_a8<Ops, Epilogue, C><<<g, kThreads, smem, stream>>>(args);
+            return Runtime::last_error();
+        }
+    };
     if constexpr (requires { Ops::kWidePairs; }) {
         if (a.chunk == kWmmaChunk && a.pairs.count) {
             if constexpr (requires { Ops::template launch_imma<Epilogue>(w, grid, stream); }) {
@@ -391,14 +424,12 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
                 wide.burst = 1;
                 const unsigned tiles = a.pairs.pairs / a.pairs.groups / Ops::kWidePairs;
                 wide_grid.z = tiles < 8U ? tiles : 8U;
-                walk_a8<Ops, Epilogue, Ops::kWidePairs><<<wide_grid, kThreads, bytes, stream>>>(wide);
-                return Runtime::last_error();
+                return dispatch_walk(std::integral_constant<unsigned, Ops::kWidePairs>{}, wide_grid, bytes, wide);
             }
         }
     }
-    if (a.chunk == 1) walk_a8<Ops, Epilogue, 1><<<grid, kThreads, 0, stream>>>(w);
-    else walk_a8<Ops, Epilogue, 4><<<grid, kThreads, 0, stream>>>(w);
-    return Runtime::last_error();
+    if (a.chunk == 1) return dispatch_walk(std::integral_constant<unsigned, 1U>{}, grid, 0U, w);
+    return dispatch_walk(std::integral_constant<unsigned, 4U>{}, grid, 0U, w);
 }
 
 template <class Ops, class Runtime>

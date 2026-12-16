@@ -5,6 +5,7 @@
 #include "strix/cuda/ds41_moe_v2.hpp"
 #include "strix/cuda/ds41_parts_host.hpp"
 #include "strix/ds41_rtx_schedule.hpp"
+#include "strix/cuda/core/l2_policy.hpp"
 #include "strix/cuda/core/rot_lut_routed.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include <iostream>
@@ -659,6 +660,8 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // the compact route arrays are reused after down has consumed them.
         const auto routed = [&](cudaStream_t stream) {
             if (s.is_rot_lut()) {
+                const auto l2_keep = ::strix::cuda::core::l2::ScopedWindow::persisting(
+                    stream, m.rot_lut_ws_buf.get(), m.rot_lut_ws_buf.size());
                 enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream, prompt && rows > 256U);
                 return;
             }

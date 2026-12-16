@@ -14,19 +14,24 @@ namespace {
 
 using detail::require;
 
-// Concatenated Q8_0 tensors (row-wise) repacked into the tiled form.
-void tile_tensors(TensorFile& f, const std::vector<std::string>& names, std::uint32_t width, Q8TiledBuffer& out, cudaStream_t s) {
+// Concatenated Q8_0 tensors (row-wise) streamed into a reused scratch buffer and repacked into the tiled form.
+void tile_tensors(TensorFile& f, const std::vector<std::string>& names, std::uint32_t width, Q8TiledBuffer& out,
+                  DeviceBuffer<std::uint8_t>& scratch, cudaEvent_t repack_done, bool& scratch_busy, cudaStream_t s) {
     std::size_t total = 0;
     for (const auto& n : names) total += f.tensor(n).byte_size;
-    DeviceBuffer<std::uint8_t> cat(total);
-    std::size_t at = 0;
-    for (const auto& n : names) {
-        STRIX_CUDA_CHECK(cudaMemcpy(cat.get() + at, f.device(n), f.tensor(n).byte_size, cudaMemcpyDeviceToDevice));
-        at += f.tensor(n).byte_size;
-        f.release(n);
+    if (total > scratch.size()) {
+        if (scratch_busy) {
+            STRIX_CUDA_CHECK(cudaStreamSynchronize(s));
+            scratch_busy = false;
+        }
+        scratch.resize(total);
+    } else if (scratch_busy) {
+        f.wait_for_consumer(repack_done);
     }
-    out.repack(cat.get(), static_cast<std::uint32_t>(total / q8_0_row_bytes(width)), width, s);
-    STRIX_CUDA_CHECK(cudaStreamSynchronize(s));
+    f.upload_concat(names, scratch.get(), s);
+    out.repack(scratch.get(), static_cast<std::uint32_t>(total / q8_0_row_bytes(width)), width, s);
+    STRIX_CUDA_CHECK(cudaEventRecord(repack_done, s));
+    scratch_busy = true;
 }
 
 }  // namespace
@@ -69,43 +74,65 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
     : g_(LayerCoreGeometry::from(f.config())), first_(first), end_(end), rows_(max_rows), max_rows_(max_rows) {
     require(first < end && max_rows > 0, "layer core range");
     const auto cfg = f.config();
+    DeviceBuffer<std::uint8_t> tile_scratch;
+    cudaEvent_t repack_done = nullptr;
+    STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&repack_done, cudaEventDisableTiming));
+    struct EventGuard {
+        cudaEvent_t ev;
+        ~EventGuard() {
+            if (ev != nullptr) (void)cudaEventDestroy(ev);
+        }
+    } repack_guard{repack_done};
+    struct StagingGuard {
+        TensorFile& file;
+        cudaStream_t stream;
+        ~StagingGuard() {
+            (void)cudaStreamSynchronize(stream);
+            file.release_staging();
+        }
+    } staging_guard{f, s};
+    bool scratch_busy = false;
     for (std::uint32_t l = first; l < end; ++l) {
         auto w = std::make_unique<LayerCoreWeights>();
         const std::string p = "blk." + std::to_string(l) + ".";
         w->layer = l;
-        w->attn_norm = f.device_f32(p + "attn_norm.weight");
-        w->q_a_norm = f.device_f32(p + "attn_q_a_norm.weight");
-        w->ffn_norm = f.device_f32(p + "ffn_norm.weight");
-        w->hc_attn_fn = f.device_f16(p + "hc_attn_fn.weight");
-        w->hc_attn_base = f.device_f32(p + "hc_attn_base.weight");
-        w->hc_attn_scale = f.device_f32(p + "hc_attn_scale.weight");
-        w->hc_ffn_fn = f.device_f16(p + "hc_ffn_fn.weight");
-        w->hc_ffn_base = f.device_f32(p + "hc_ffn_base.weight");
-        w->hc_ffn_scale = f.device_f32(p + "hc_ffn_scale.weight");
-        w->router = f.device_f32(p + "ffn_gate_inp.weight");
-        w->bias = f.device_f32(p + "exp_probs_b.bias");
-        w->bias_image = f.device_f32(p + "exp_probs_b_vl.bias");
+        w->attn_norm = f.device_f32_async(p + "attn_norm.weight");
+        w->q_a_norm = f.device_f32_async(p + "attn_q_a_norm.weight");
+        w->ffn_norm = f.device_f32_async(p + "ffn_norm.weight");
+        w->hc_attn_fn = f.device_f16_async(p + "hc_attn_fn.weight");
+        w->hc_attn_base = f.device_f32_async(p + "hc_attn_base.weight");
+        w->hc_attn_scale = f.device_f32_async(p + "hc_attn_scale.weight");
+        w->hc_ffn_fn = f.device_f16_async(p + "hc_ffn_fn.weight");
+        w->hc_ffn_base = f.device_f32_async(p + "hc_ffn_base.weight");
+        w->hc_ffn_scale = f.device_f32_async(p + "hc_ffn_scale.weight");
+        w->router = f.device_f32_async(p + "ffn_gate_inp.weight");
+        w->bias = f.device_f32_async(p + "exp_probs_b.bias");
+        w->bias_image = f.device_f32_async(p + "exp_probs_b_vl.bias");
         for (const auto e : cfg.engram_layer_ids)
             if (e == l) w->engram = true;
         if (w->engram) {
-            w->engram_kv = f.device_f16(p + "engram_kv.weight");
-            w->engram_q_norm = f.device_f32(p + "engram_q_norm.weight");
-            w->engram_k_norm = f.device_f32(p + "engram_k_norm.weight");
+            w->engram_kv = f.device_f16_async(p + "engram_kv.weight");
+            w->engram_q_norm = f.device_f32_async(p + "engram_q_norm.weight");
+            w->engram_k_norm = f.device_f32_async(p + "engram_k_norm.weight");
         }
-        tile_tensors(f, {p + "attn_q_a.weight", p + "attn_kv.weight"}, g_.hidden, w->qa_kv, s);
-        tile_tensors(f, {p + "attn_q_b.weight"}, g_.q_lora, w->q_b, s);
-        tile_tensors(f, {p + "attn_output_a.weight"}, g_.q_out / g_.o_groups, w->o_a, s);
-        tile_tensors(f, {p + "attn_output_b.weight"}, g_.o_groups * g_.o_lora, w->o_b, s);
-        tile_tensors(f, {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"}, g_.hidden, w->gate_up, s);
-        tile_tensors(f, {p + "ffn_down_shexp.weight"}, g_.inter, w->down, s);
+        tile_tensors(f, {p + "attn_q_a.weight", p + "attn_kv.weight"}, g_.hidden, w->qa_kv, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "attn_q_b.weight"}, g_.q_lora, w->q_b, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "attn_output_a.weight"}, g_.q_out / g_.o_groups, w->o_a, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "attn_output_b.weight"}, g_.o_groups * g_.o_lora, w->o_b, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"}, g_.hidden, w->gate_up, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "ffn_down_shexp.weight"}, g_.inter, w->down, tile_scratch, repack_done, scratch_busy, s);
         layers_.push_back(std::move(w));
     }
-    if (embed) embed_table_ = f.device_f16("token_embd.weight");
+    if (embed) embed_table_ = f.device_f16_async("token_embd.weight");
     if (head) {
-        output_norm_ = f.device_f32("output_norm.weight");
-        tile_tensors(f, {"output.weight"}, g_.hidden, output_, s);
+        output_norm_ = f.device_f32_async("output_norm.weight");
+        tile_tensors(f, {"output.weight"}, g_.hidden, output_, tile_scratch, repack_done, scratch_busy, s);
         has_head_ = true;
     }
+    f.order_uploads(s);
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(s));
+    tile_scratch = {};
+    f.release_staging();
     // buffers
     const auto before = device_buffer_bytes().load();
     const std::size_t R = max_rows, H = g_.hidden;
