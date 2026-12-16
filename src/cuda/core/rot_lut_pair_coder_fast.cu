@@ -1125,6 +1125,11 @@ int fast_calib_open(int device_index, FastCalibSession*& session, std::string& d
     session = nullptr;
     fast_device::DeviceScope scope;
     if (!scope.enter(device_index, detail)) return kDeviceError;
+    // A runtime context and vendor libraries can work even when our kernels have no image for this GPU.
+    cudaFuncAttributes attributes{};
+    if (!fast_device::ok(cudaFuncGetAttributes(&attributes, fast_device::symmetrize_f64),
+                         "CUDA fast factor kernel (check CUDA_VISIBLE_DEVICES and CMAKE_CUDA_ARCHITECTURES)", detail))
+        return kDeviceError;
     auto* s = new FastCalibSession;
     s->device = device_index;
     if (!fast_device::ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "cudaStreamCreate", detail) ||
@@ -1228,12 +1233,16 @@ int fast_calib_build_factor(FastCalibSession* s, std::size_t k, const double* ra
     const dim3 tile2d(16U, 16U);
     const dim3 grid2d(fast_device::blocks(k, 16U), fast_device::blocks(k, 16U));
     fast_device::symmetrize_f64<<<grid2d, tile2d, 0, s->stream>>>(s->h_f64.as<double>(), kk);
+    if (!fast_device::ok(cudaGetLastError(), "symmetrize_f64", detail)) return kDeviceError;
     fast_device::rotate_rows_f64<<<fast_device::blocks(k * gg, 128U), 128U, 0, s->stream>>>(s->h_f64.as<double>(), kk, gg);
+    if (!fast_device::ok(cudaGetLastError(), "rotate_rows_f64", detail)) return kDeviceError;
     fast_device::rotate_cols_f64<<<dim3(gg, gg), fast_device::kGroup, 0, s->stream>>>(s->h_f64.as<double>(), kk, gg);
+    if (!fast_device::ok(cudaGetLastError(), "rotate_cols_f64", detail)) return kDeviceError;
 
     // 2. Dead channels, damping, and optional block-64 act_order from rotated diagonal.
     fast_device::extract_diag_f64<<<fast_device::blocks(k, 256U), 256U, 0, s->stream>>>(s->h_f64.as<const double>(), kk,
                                                                                          s->diag_f64.as<double>());
+    if (!fast_device::ok(cudaGetLastError(), "extract_diag_f64", detail)) return kDeviceError;
     std::vector<double> diag(k);
     if (!fast_device::ok(cudaMemcpyAsync(diag.data(), s->diag_f64.p, k * sizeof(double), cudaMemcpyDeviceToHost, s->stream),
                          "cudaMemcpy(diag)", detail) ||
@@ -1248,6 +1257,7 @@ int fast_calib_build_factor(FastCalibSession* s, std::size_t k, const double* ra
         }
     const double mean = live != 0U ? live_sum / static_cast<double>(live) : 1.0;
     fast_device::apply_damp_f64<<<fast_device::blocks(k, 256U), 256U, 0, s->stream>>>(s->h_f64.as<double>(), kk, mean, damp);
+    if (!fast_device::ok(cudaGetLastError(), "apply_damp_f64", detail)) return kDeviceError;
 
     if (act_order) {
         std::vector<double> traces(gg, 0.0);
@@ -1273,6 +1283,7 @@ int fast_calib_build_factor(FastCalibSession* s, std::size_t k, const double* ra
                 return kDeviceError;
             fast_device::permute_blocks_f64<<<dim3(gg, gg), fast_device::kGroup, 0, s->stream>>>(
                 s->h_f64.as<const double>(), s->u_f64.as<double>(), s->group_order.as<const std::uint32_t>(), kk, gg);
+            if (!fast_device::ok(cudaGetLastError(), "permute_blocks_f64", detail)) return kDeviceError;
             std::swap(s->h_f64.p, s->u_f64.p);
             std::swap(s->h_f64.bytes, s->u_f64.bytes);
             s->has_group_order = true;
@@ -1281,6 +1292,7 @@ int fast_calib_build_factor(FastCalibSession* s, std::size_t k, const double* ra
 
     // 3. FP64 Reverse-Cholesky: P H' P = L~ L~^T, then L~^-1 via cublasDtrsm, then U = P L~^-1 P (upper).
     fast_device::reverse_sym_f64<<<grid2d, tile2d, 0, s->stream>>>(s->h_f64.as<const double>(), s->u_f64.as<double>(), kk);
+    if (!fast_device::ok(cudaGetLastError(), "reverse_sym_f64", detail)) return kDeviceError;
     if (!fast_device::ok_cusolver(cusolverDnDpotrf(s->cusolver, CUBLAS_FILL_MODE_UPPER, static_cast<int>(k), s->u_f64.as<double>(),
                                                    static_cast<int>(k), s->work_f64.as<double>(), lwork, s->dev_info.as<int>()),
                                   "cusolverDnDpotrf", detail))
