@@ -63,18 +63,51 @@ The loader checks the following groups independently per active GGUF layer.
 
 | Role | Required matrices | Input and output |
 | --- | --- | --- |
-| dense | `attn_q_a`, `attn_kv` | Full hidden input to query rank and one KV head |
-| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Full gate and up, model-clamped FP32 SwiGLU, full down |
+| dense | `attn_q_a`, `attn_kv` | Full hidden input (one shared A8 pack) to query rank and one KV head |
+| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Shared A8 pack for gate and up, fused model-clamped FP32 SwiGLU into A8 for down (or row-split halves under `STRIX_DS41_BATCH_SHARED=split` with fused half-activation A8 pack) |
 
 Missing, non-six-bit or shape-incompatible members keep the whole group
-on its incumbent path. Split shared experts stay incumbent. A trellis
+on its incumbent path. Under `STRIX_DS41_BATCH_SHARED=split`, each rank
+uploads only its row half of `ffn_gate_shexp`, `ffn_up_shexp` (`I/2` rows)
+and `ffn_down_shexp` (`H/2` rows), reducing resident shared-expert bytes
+and read bandwidth by half with the same arithmetic as the replicated
+shared expert. Integer launches use the wave-parallel lane schedule
+(`rows_valu`) up to 8 rows and `tile_iu8` above.
+`STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` (default `0`, unlimited) optionally
+caps the step row count `R` routed to rot-lut6 (e.g. `=4` uses rot-lut6
+for `R <= 4` and the resident incumbent weights for `R > 4`). A trellis
 configuration disables both groups. The grouped or partitioned projections
 `q_b`, `o_a` and `o_b`, compressor, indexer and drafter are unchanged.
 Device prefill keeps its own weights. The overlay increases residency by
-the selected matrices, input packs and three intermediate FP32 buffers
-for shared experts. The server records the effective sites and pack digest
-in rank agreement and cache identity. This changes logits and needs a
-quality gate and measured gain before promotion.
+the selected matrices (half rows for split shared experts), input packs
+and two intermediate FP32 buffers (`2 * W * I` floats) for shared experts.
+The server records the effective sites, split mode, row cap and pack
+digest in rank agreement and cache identity. This changes logits and needs
+a quality gate and measured gain before promotion.
+
+### Dense 4.5 bpw overlay (CB4 / LM4) for revision-tagged checkpoints
+
+The dense trunk (`attn_q_a`, `attn_kv`, `attn_q_b`, `attn_output_a`,
+`attn_output_b`, `ffn_{gate,up,down}_shexp`, and `output.weight`) can be
+packed to 4.5 bpw CB4 (18 bytes per 32 weights, per-tensor 16-entry int8
+codebook) via `tools/ds41_requant/requant.py`:
+
+```bash
+python3 tools/ds41_requant/requant.py MODEL.gguf c-lm4-1214.gguf \
+  --identity ds41-1214-lm4-v1 \
+  --spec "attn=lm4,sh=lm4,head=u6" \
+  --jobs 16
+```
+
+`requant.py` automatically copies `general.source.revision` from `MODEL.gguf`
+(overridable via `--source-revision`) and writes both `general.source.revision`
+and `ds41.requant.source_revision` so checkpoint-revision checks admit the
+overlay only for its matching checkpoint. Under `--profile fast` or `--profile turbo`
+(never under `--profile exact` or `--baseline`), the pair defaults resolver
+auto-discovers revision-tagged 1214 overlays (`c-lm4-1214.gguf`, `c-nl4-1214.gguf`,
+`c-cb4-1214.gguf`, `c-u6-1214.gguf`) ahead of `c-u6.gguf` and sets
+`STRIX_DS41_OVERLAY` + `STRIX_DS41_CB4=1`. `BatchForward` packs every
+`<= 16`-code tensor automatically into CB4 (`STRIX_DS41_BATCH_PACKED=1`).
 
 ## Code defaults (unset = on)
 

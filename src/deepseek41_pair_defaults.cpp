@@ -647,21 +647,46 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     if (zero(env("STRIX_DS41_TRELLIS_MIX"))) r.unset_env.emplace_back("STRIX_DS41_TRELLIS_MIX");
     const bool want_trellis = app != App::prefill;
     const std::string model_rev = (!model.empty() && probe.gguf_source_revision) ? probe.gguf_source_revision(model) : std::string();
+    const std::string eff_model_rev = !model_rev.empty() ? model_rev : infer_source_revision_from_filename(model);
+    const bool model_is_1214 = eff_model_rev == strix::deepseek41::pinned_source_revision_1214;
+    const bool allow_45bpw_overlay =
+        !baseline && (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo());
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
-        auto overlay = overlay_auto ? find("c-u6.gguf", false) : std::string();
+        std::string overlay, overlay_name, overlay_declined, trellis_declined;
+        if (overlay_auto) {
+            std::vector<const char*> overlay_candidates;
+            if (model_is_1214) {
+                // Keep EXACT 100% intact: 4.5 bpw (CB4/LM4/NL4) overlays are auto-discovered only under FAST/TURBO.
+                if (allow_45bpw_overlay) {
+                    overlay_candidates.push_back("c-lm4-1214.gguf");
+                    overlay_candidates.push_back("c-nl4-1214.gguf");
+                    overlay_candidates.push_back("c-cb4-1214.gguf");
+                }
+                overlay_candidates.push_back("c-u6-1214.gguf");
+            }
+            overlay_candidates.push_back("c-u6.gguf");
+            for (const char* cand : overlay_candidates) {
+                const auto path = find(cand, false);
+                if (path.empty()) continue;
+                if (!model.empty()) {
+                    const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(path) : std::string();
+                    if (!pack_matches_base_revision(model_rev, model, ov_rev, path)) {
+                        if (overlay_declined.empty()) overlay_declined = path;
+                        continue;
+                    }
+                }
+                overlay = path;
+                overlay_name = cand;
+                overlay_declined.clear();
+                break;
+            }
+            if (overlay.empty() && !overlay_declined.empty())
+                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
+        }
         auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
         auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
-        std::string overlay_declined, trellis_declined;
-        if (!overlay.empty() && !model.empty()) {
-            const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(overlay) : std::string();
-            if (!pack_matches_base_revision(model_rev, model, ov_rev, overlay)) {
-                overlay_declined = overlay;
-                overlay.clear();
-                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
-            }
-        }
         if (!k4.empty() && !k5.empty() && !model.empty()) {
             const std::string k4_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k4) : std::string();
             const std::string k5_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k5) : std::string();
@@ -701,7 +726,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         else if (!overlay_auto) r.packs.emplace_back(std::string("overlay source=explicit path=") + overlay_env);
         else if (!overlay_declined.empty())
             r.packs.emplace_back("overlay source=declined path=" + overlay_declined + " reason=checkpoint revision mismatch");
-        else if (!overlay.empty()) r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=c-u6.gguf found");
+        else if (!overlay.empty())
+            r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=" +
+                                 (overlay_name.empty() ? std::string("c-u6.gguf") : overlay_name) + " found");
         else r.packs.emplace_back("overlay source=missing reason=c-u6.gguf " + where);
         const char* mix_env = env("STRIX_DS41_TRELLIS_MIX");
         if (!want_trellis) r.packs.emplace_back("trellis source=off reason=prefill app (EP prefill keeps the dense path)");

@@ -203,6 +203,7 @@ struct BatchForward::Impl {
     std::uint64_t hybrid_head_rows_bytes = 0;
     Dev<float> hybrid_scratch;
     std::string hybrid_linear_identity;
+    unsigned hybrid_dense6_max_rows = 0U;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): tensors with no Q8_0 copy on this rank
     // (every reader runs their trellis site), the bytes not loaded, and the sites the device prefill binds for them

@@ -149,15 +149,17 @@ inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4
     return family;
 }
 
-// Only full-input, replicated GGUF projections. Match the fused q_a/kv
-// lifetime and require a complete shared expert before replacing any part.
+// Admits complete q_a/kv groups and complete shared-expert groups per active GGUF layer.
+// In split shared mode (two-rank row split), gate/up are windowed by I/2 rows and down by H/2 rows;
+// down still consumes full inter columns (which must satisfy rot_lut::admits(inter)).
 [[nodiscard]] inline std::set<std::string, std::less<>> batch_sites(
     std::span<const hy::AdmittedSite> sites, unsigned first, unsigned end, unsigned hidden,
     unsigned inter, unsigned q_rank, unsigned head_dim, bool split) {
+    const bool split_shared_ok = !split || (hidden % 2U == 0U && inter % 2U == 0U && weight::rot_lut::admits(inter));
     std::set<std::string, std::less<>> selected;
     for (const auto& site : sites) {
         const bool shared = site.role == hy::Role::shared_expert;
-        if (!site.bound || site.bits != 6U || (shared ? split : site.role != hy::Role::dense)) continue;
+        if (!site.bound || site.bits != 6U || (shared ? !split_shared_ok : site.role != hy::Role::dense)) continue;
         for (unsigned l = first; l < end; ++l) {
             const auto prefix = "blk." + std::to_string(l) + ".";
             if (!site.tensor.starts_with(prefix)) continue;
@@ -185,6 +187,46 @@ inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4
         complete({"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
     }
     return selected;
+}
+
+// Per-tensor rank row windows for split shared-expert sites (-50% resident shared bytes and bandwidth per rank).
+// Empty when split is off or world != 2.
+[[nodiscard]] inline hy::RowWindowMap batch_site_windows(
+    std::span<const hy::AdmittedSite> sites, unsigned first, unsigned end, unsigned hidden, unsigned inter,
+    unsigned world, unsigned rank, bool split) {
+    hy::RowWindowMap windows;
+    if (!split || world != 2U || rank >= 2U || hidden % 2U != 0U || inter % 2U != 0U) return windows;
+    const hy::RowWindow gu_window = hy::even_rows(inter, rank, 2U);
+    const hy::RowWindow down_window = hy::even_rows(hidden, rank, 2U);
+    for (const auto& site : sites) {
+        if (!site.bound || site.role != hy::Role::shared_expert) continue;
+        for (unsigned l = first; l < end; ++l) {
+            const auto prefix = "blk." + std::to_string(l) + ".";
+            if (!site.tensor.starts_with(prefix)) continue;
+            const auto name = std::string_view(site.tensor).substr(prefix.size());
+            if (name == "ffn_gate_shexp.weight" || name == "ffn_up_shexp.weight") windows.emplace(site.tensor, gu_window);
+            else if (name == "ffn_down_shexp.weight") windows.emplace(site.tensor, down_window);
+            break;
+        }
+    }
+    return windows;
+}
+
+// Optional row-count threshold for STRIX_DS41_ROT_LUT_DENSE6 (STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS):
+// 0 / unset = all decode step widths (rows_valu up to 8 rows, tile_iu8 above); N > 0 = rot-lut6 for R <= N and
+// resident incumbent weights for R > N.
+[[nodiscard]] inline unsigned batch_dense6_max_rows(const char* raw_env) {
+    if (raw_env == nullptr || *raw_env == '\0') return 0U;
+    const std::string_view text(raw_env);
+    unsigned value = 0U;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size())
+        throw std::invalid_argument("STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS: expected a non-negative integer");
+    return value;
+}
+
+[[nodiscard]] constexpr bool batch_dense6_admits_rows(unsigned rows, unsigned max_rows) noexcept {
+    return rows != 0U && (max_rows == 0U || rows <= max_rows);
 }
 
 

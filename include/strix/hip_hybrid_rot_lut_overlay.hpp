@@ -56,20 +56,24 @@ public:
     HybridDevice& operator=(const HybridDevice&) = delete;
     ~HybridDevice();
 
-    // `head_rows`: the rows of the head this rank keeps (whole when empty). A window outside the head is one decline.
+    // `head_rows`: the rows of the head this rank keeps (whole when empty). `site_rows`: optional per-tensor row
+    // windows (e.g. rank halves of split shared experts). Any window outside its matrix is one decline.
     [[nodiscard]] static HybridDevice load(const weight::hybrid_rot_lut::Overlay& overlay, unsigned max_rows, std::ostream& log,
-                                           weight::hybrid_rot_lut::RowWindow head_rows = {});
+                                           weight::hybrid_rot_lut::RowWindow head_rows = {},
+                                           const weight::hybrid_rot_lut::RowWindowMap* site_rows = nullptr);
     // Overlay::open and load in one call: what a family's engine runs at load when the request is on.
     [[nodiscard]] static HybridDevice open(const weight::hybrid_rot_lut::Family& family,
                                            const weight::hybrid_rot_lut::Request& request, std::string_view regime,
                                            unsigned max_rows, std::ostream& log,
-                                           weight::hybrid_rot_lut::RowWindow head_rows = {});
+                                           weight::hybrid_rot_lut::RowWindow head_rows = {},
+                                           const weight::hybrid_rot_lut::RowWindowMap* site_rows = nullptr);
 
-    // The device bytes load() holds for these arguments (matrices, as stored or as a head window, and the input packs),
+    // The device bytes load() holds for these arguments (matrices, as stored or as a row window, and the input packs),
     // from the admitted sites alone: no device, no payload read. A memory ledger counts this before the load runs; load()
     // never holds more (a decline holds nothing). Zero for an off overlay or an overlay with no bound matrix.
     [[nodiscard]] static std::uint64_t planned_bytes(const weight::hybrid_rot_lut::Overlay& overlay, unsigned max_rows,
-                                                     weight::hybrid_rot_lut::RowWindow head_rows = {});
+                                                     weight::hybrid_rot_lut::RowWindow head_rows = {},
+                                                     const weight::hybrid_rot_lut::RowWindowMap* site_rows = nullptr);
 
     // What a head site launches: rows [first, first + count) of the resident head (a rank's vocabulary slice) and the
     // role it serves. Empty (rows == 0) when there is no resident head; a head whose shape is not `vocab` x `hidden`,
@@ -100,7 +104,34 @@ public:
     }
 
     bool launch(const MatrixView& view, weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass, const float* input,
-                unsigned rows, float* out, hipStream_t stream) const;
+                unsigned rows, float* out, hipStream_t stream, unsigned lane_rows = kLaneScheduleRows) const;
+
+    // Shared A8 input pack for `count` integer projections reading the same normalized FP32 input (e.g. q_a + kv or
+    // shared gate + up). Packs once per chunk and launches every target with `lane_rows`.
+    template <class TargetAt>
+    bool launch_integer_group(weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass, const float* input,
+                              unsigned rows, unsigned columns, std::size_t count, const TargetAt& target_at,
+                              hipStream_t stream, unsigned lane_rows = kLaneScheduleRows) const {
+        namespace hy = weight::hybrid_rot_lut;
+        if (!on() || count == 0U || columns > width_ ||
+            hy::route(role, pass, rows, wide_) != hy::Evaluation::integer)
+            return false;
+        launch_status(project_integer_group(input, rows, columns, codes_, scales_,
+                                            std::min(max_rows_, hy::kIntegerRows), count, target_at, stream, lane_rows));
+        return true;
+    }
+
+    // Fused clamped FP32 SwiGLU -> rotated A8 pack -> integer projection (eliminates the separate SwiGLU kernel and
+    // FP32 intermediate buffer; bitwise identical to enqueue_swiglu_f32 + launch).
+    bool launch_swiglu_integer(const MatrixView& down, weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass,
+                               const float* gate, const float* up, unsigned rows, float limit, float* out,
+                               hipStream_t stream, unsigned lane_rows = kLaneScheduleRows) const;
+
+    // Fused split-half rotated A8 pack (first[row][0..half_columns) + second[row][0..half_columns)) -> integer
+    // projection (eliminates any assemble copy kernel when half_columns is not a multiple of 256).
+    bool launch_halves_integer(const MatrixView& down, weight::hybrid_rot_lut::Role role, weight::hybrid_rot_lut::Pass pass,
+                               const float* first, const float* second, unsigned rows, unsigned half_columns, float* out,
+                               hipStream_t stream, unsigned lane_rows = kLaneScheduleRows) const;
 
     // Decode is always integer for a bound head. Each output window must refer to the
     // resident head and the same normalized input. Preserve the overlay's row tiling.

@@ -67,7 +67,8 @@ void HybridDevice::release() noexcept {
     regime_.clear();
 }
 
-HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, std::ostream& log, hy::RowWindow head_rows) {
+HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, std::ostream& log, hy::RowWindow head_rows,
+                                const hy::RowWindowMap* site_rows) {
     HybridDevice out;
     if (!overlay.on() || max_rows == 0U) return out;
     const auto decline = [&](profile::DeclineOrigin origin, std::string reason) {
@@ -85,15 +86,16 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
             if (const auto status = overlay.bind(site, host); !status)
                 return decline(profile::DeclineOrigin::load, site.tensor + ": " + status.detail);
             const bool head = site.family_role == hy::Role::head;
-            if (head && !head_rows.whole() && !hy::inside(head_rows, host.rows))
+            const hy::RowWindow row_window = hy::site_window(site, head_rows, site_rows);
+            if (!row_window.whole() && !hy::inside(row_window, host.rows))
                 return decline(profile::DeclineOrigin::load,
-                               site.tensor + ": head window [" + std::to_string(head_rows.first) + ", +" +
-                                   std::to_string(head_rows.count) + ") is outside the pack's " + std::to_string(host.rows) + " rows");
-            // A head window uploads this rank's rows only; every other site (and a whole head) is uploaded as stored.
-            const bool window = head && !head_rows.whole();
+                               site.tensor + ": row window [" + std::to_string(row_window.first) + ", +" +
+                                   std::to_string(row_window.count) + ") is outside the pack's " + std::to_string(host.rows) + " rows");
+            // A row window uploads this rank's rows only; every unwindowed site is uploaded as stored.
+            const bool window = !row_window.whole();
             Matrix matrix{site.tensor, site.role, head,
-                          window ? DeviceMatrix::upload_rows(host, head_rows.first, head_rows.count) : DeviceMatrix::upload(host),
-                          window ? head_rows.first : 0U, host.rows};
+                          window ? DeviceMatrix::upload_rows(host, row_window.first, row_window.count) : DeviceMatrix::upload(host),
+                          window ? row_window.first : 0U, host.rows};
             if (window)
                 out.trimmed_ += weight::rot_lut::resident_bytes(host.bits, host.columns, host.rows) - matrix.device.device_bytes();
             out.bytes_ += matrix.device.device_bytes();
@@ -125,28 +127,16 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
     return out;
 }
 
-std::uint64_t HybridDevice::planned_bytes(const hy::Overlay& overlay, unsigned max_rows, hy::RowWindow head_rows) {
-    if (!overlay.on() || max_rows == 0U) return 0U;
-    std::uint64_t bytes = 0;
-    unsigned width = 0;
-    for (const auto& site : overlay.sites()) {
-        if (!site.bound || site.role == hy::Role::routed_expert) continue;
-        const bool window = site.family_role == hy::Role::head && !head_rows.whole();
-        bytes += weight::rot_lut::resident_bytes(site.bits, site.columns, window ? head_rows.count : site.rows);
-        width = std::max(width, site.columns);
-    }
-    if (width == 0U) return 0U;
-    const unsigned integer_rows = std::min(max_rows, hy::kIntegerRows);
-    bytes += a8_code_words(integer_rows, width) * sizeof(std::uint32_t) + a8_scales(integer_rows, width) * sizeof(float);
-    if (overlay.request().wide == hy::WideRoute::f16 && max_rows >= hy::kWideFromRows)
-        bytes += std::uint64_t{max_rows} * width * sizeof(std::uint16_t);
-    return bytes;
+std::uint64_t HybridDevice::planned_bytes(const hy::Overlay& overlay, unsigned max_rows, hy::RowWindow head_rows,
+                                          const hy::RowWindowMap* site_rows) {
+    return hy::planned_device_bytes(overlay, max_rows, head_rows, site_rows);
 }
 
 HybridDevice HybridDevice::open(const hy::Family& family, const hy::Request& request, std::string_view regime,
-                                unsigned max_rows, std::ostream& log, hy::RowWindow head_rows) {
+                                unsigned max_rows, std::ostream& log, hy::RowWindow head_rows,
+                                const hy::RowWindowMap* site_rows) {
     if (!request.on()) return {};
-    return load(hy::Overlay::open(family, request, regime, log), max_rows, log, head_rows);
+    return load(hy::Overlay::open(family, request, regime, log), max_rows, log, head_rows, site_rows);
 }
 
 HybridDevice::HeadWindow HybridDevice::head_window(std::uint64_t vocab, std::uint64_t hidden, std::uint64_t first,
@@ -184,7 +174,7 @@ const HybridDevice::Matrix* HybridDevice::head() const noexcept {
 }
 
 bool HybridDevice::launch(const MatrixView& view, hy::Role role, hy::Pass pass, const float* input, unsigned rows, float* out,
-                          hipStream_t stream) const {
+                          hipStream_t stream, unsigned lane_rows) const {
     if (matrices_.empty() || view.rows == 0U) return false;
     hy::Evaluation evaluation = hy::route(role, pass, rows, wide_);
     if (evaluation == hy::Evaluation::incumbent) return false;
@@ -198,7 +188,48 @@ bool HybridDevice::launch(const MatrixView& view, hy::Role role, hy::Pass pass, 
         return true;
     }
     launch_status(project_integer_group(input, rows, view.columns, codes_, scales_, std::min(max_rows_, hy::kIntegerRows),
-        1U, [&](std::size_t) { return IntegerTarget{&view, out}; }, stream));
+        1U, [&](std::size_t) { return IntegerTarget{&view, out}; }, stream, lane_rows));
+    return true;
+}
+
+bool HybridDevice::launch_swiglu_integer(const MatrixView& down, hy::Role role, hy::Pass pass, const float* gate,
+                                         const float* up, unsigned rows, float limit, float* out, hipStream_t stream,
+                                         unsigned lane_rows) const {
+    if (matrices_.empty() || down.rows == 0U || rows == 0U) return false;
+    if (hy::route(role, pass, rows, wide_) != hy::Evaluation::integer) return false;
+    if (!down.admitted() || down.columns > width_ || gate == nullptr || up == nullptr || out == nullptr)
+        throw std::invalid_argument("hybrid rot-lut: swiglu launch outside the loaded overlay");
+    const unsigned capacity = std::min(max_rows_, hy::kIntegerRows);
+    for (unsigned first = 0; first < rows;) {
+        const unsigned n = rows - first < capacity ? rows - first : capacity;
+        const std::size_t in_offset = std::size_t{first} * down.columns;
+        hip_check(pack_swiglu_a8(gate + in_offset, up + in_offset, n, down.columns, limit, codes_, scales_, stream),
+                  "SwiGLU A8 input pack");
+        hip_check(integer(down, codes_, scales_, n, out + std::size_t{first} * down.rows, stream, lane_rows),
+                  "integer projection");
+        first += n;
+    }
+    return true;
+}
+
+bool HybridDevice::launch_halves_integer(const MatrixView& down, hy::Role role, hy::Pass pass, const float* first_half,
+                                         const float* second_half, unsigned rows, unsigned half_columns, float* out,
+                                         hipStream_t stream, unsigned lane_rows) const {
+    if (matrices_.empty() || down.rows == 0U || rows == 0U) return false;
+    if (hy::route(role, pass, rows, wide_) != hy::Evaluation::integer) return false;
+    if (!down.admitted() || half_columns == 0U || half_columns > (~0U / 2U) || 2U * half_columns != down.columns ||
+        down.columns > width_ || first_half == nullptr || second_half == nullptr || out == nullptr)
+        throw std::invalid_argument("hybrid rot-lut: halves launch outside the loaded overlay");
+    const unsigned capacity = std::min(max_rows_, hy::kIntegerRows);
+    for (unsigned first = 0; first < rows;) {
+        const unsigned n = rows - first < capacity ? rows - first : capacity;
+        const std::size_t in_offset = std::size_t{first} * half_columns;
+        hip_check(pack_a8_halves(first_half + in_offset, second_half + in_offset, n, half_columns, codes_, scales_, stream),
+                  "halves A8 input pack");
+        hip_check(integer(down, codes_, scales_, n, out + std::size_t{first} * down.rows, stream, lane_rows),
+                  "integer projection");
+        first += n;
+    }
     return true;
 }
 

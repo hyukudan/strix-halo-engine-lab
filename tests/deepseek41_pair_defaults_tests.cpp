@@ -1469,6 +1469,47 @@ void test_checkpoint_1214_guard() {
         check(flags(r.args).at("--dspark") == draft1214, "1214 selects 1214-DSpark-MXFP4.gguf over 1017-DSpark");
     }
     {
+        // B1 1214 dense 4.5 bpw overlay discovery: coexists with unversioned 1017 c-u6.gguf in packs/,
+        // admitted under FAST/TURBO, never auto-admitted under EXACT or baseline.
+        const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
+        const std::string lm4 = PACKS + "/c-lm4-1214.gguf";
+        World w;
+        w.files.insert({model1214, lm4});
+        w.gguf_revisions[model1214] = rev1214;
+        w.gguf_revisions[lm4] = rev1214;
+        for (const char* prof : {"fast", "turbo"}) {
+            const auto r = w.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            const auto e = env_of(r);
+            check(value_of(e, "STRIX_DS41_OVERLAY") == lm4 && value_of(e, "STRIX_DS41_CB4") == "1",
+                  std::string("1214 ") + prof + " discovers c-lm4-1214.gguf alongside 1017 c-u6.gguf");
+            check(contains(packs_line(r, "overlay"), "overlay source=discovered path=" + lm4 + " reason=c-lm4-1214.gguf found"),
+                  std::string("1214 ") + prof + " reports discovered c-lm4-1214.gguf");
+        }
+        {
+            const auto exact = w.run(pd::App::serve, {model1214, "--profile", "exact", "--rank", "0", "--transport", "usb4auto"});
+            const auto ee = env_of(exact);
+            check(!ee.count("STRIX_DS41_OVERLAY") && !ee.count("STRIX_DS41_CB4"),
+                  "1214 EXACT does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wb = w;
+            wb.env["STRIX_DS41_BASELINE"] = "1";
+            const auto base = wb.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto eb = env_of(base);
+            check(!eb.count("STRIX_DS41_OVERLAY") && !eb.count("STRIX_DS41_CB4"),
+                  "1214 baseline does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wbad = w;
+            wbad.gguf_revisions[lm4] = std::string(strix::deepseek41::pinned_source_revision);
+            const auto bad = wbad.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto ebad = env_of(bad);
+            check(!ebad.count("STRIX_DS41_OVERLAY") && !ebad.count("STRIX_DS41_CB4"),
+                  "1214 fast declines c-lm4-1214.gguf stamped with 1017 revision");
+            check(contains(packs_line(bad, "overlay"), "overlay source=declined"), "1214 bad-revision lm4 reports declined");
+        }
+    }
+    {
         // P0-4: --hetero-listen defaults --prefill-path rows so TAIL does not load FRONT layers,
         // and prefill_profile_decline rejects first_layer != 0.
         World w;
