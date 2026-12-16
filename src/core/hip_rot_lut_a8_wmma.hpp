@@ -434,7 +434,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 // kept independent through the last step to preserve the integer walk's tree.
 template <class Ops, class Epilogue, unsigned Buckets>
 __global__ __launch_bounds__(256, Buckets == 16 ? 6 : (Buckets == 4 ? 8 : 10))
-__attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
+void wmma_walk_bm64(dev::WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices;
     // With 80 groups (K=5120), each panel packs two columns of 16
@@ -442,7 +442,8 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
     // keeping only the reduced left subtree across planes.
     constexpr unsigned planes = Buckets == 16 ? 2 : 1;
     constexpr unsigned L = Buckets / planes;
-    constexpr unsigned tiles_m = 4U / planes;
+    // Process a 64-row descriptor in two passes to bound live sums.
+    constexpr unsigned tiles_m = 2U;
     constexpr unsigned waves = 8U / M;
     constexpr unsigned N = waves * 32U / L;
     constexpr unsigned pairs_per_n = L / 2U;
@@ -479,8 +480,8 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
         float partial[4][4][8][32];
     } scratch;
     __shared__ float scales[256];
-    __shared__ iu8::Fragment a[2][L][4][16];
-    __shared__ float steps[2][L][16];
+    __shared__ iu8::Fragment a[tiles_m][L][4][16];
+    __shared__ float steps[tiles_m][L][16];
     __shared__ unsigned inputs[tiles_m * 16U];
 
     #pragma unroll 1
@@ -500,7 +501,9 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                                    id / (32U / planes)) * w.ksteps;
         const auto* tiles = w.tiles[matrix] + panel * Format::kTileBytes;
         const unsigned tile_lane = planes == 1 ? lane : (id / L % 2U) * Buckets + id % L;
-        float left[tiles_m][8]{};
+        // Only the two L16 leaders need the left subtree. Each lane
+        // reloads its own slot after the second plane's reduction.
+        __shared__ float left[M][tiles_m][8][32];
         #pragma unroll
         for (unsigned plane = 0; plane < planes; ++plane) {
             float sum[tiles_m][2][8]{};
@@ -542,8 +545,8 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                         const unsigned i = writer + c * 256U;
                         if (i >= 16U * L * 4U) continue;
                         const unsigned row = i / (4U * L), slot = i / 4U % L;
-                        a[t % 2U][slot][i % 4U][activation_row(row, slot, i % 4U)] = code[c];
-                        if (i % 4U == 0U) steps[t % 2U][slot][row] = scale[c];
+                        a[t][slot][i % 4U][activation_row(row, slot, i % 4U)] = code[c];
+                        if (i % 4U == 0U) steps[t][slot][row] = scale[c];
                     }
                     __syncthreads();
                     // Keep the panel load beyond A's VMEM drain so the
@@ -562,7 +565,7 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                         #pragma unroll
                         for (unsigned e = 0; e < 8; ++e) dot[e] = rl::kDotBias;
                         const auto read_a = [&](unsigned f) {
-                            return a[t % 2U][slot][f][activation_row(consumer % 16U, slot, f)];
+                            return a[t][slot][f][activation_row(consumer % 16U, slot, f)];
                         };
                         auto av = read_a(0), bv = scratch.b[0][b];
                         #pragma unroll
@@ -577,7 +580,7 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                         #pragma unroll
                         for (unsigned e = 0; e < 8; ++e) {
                             const float d = __int_as_float(dot[e]) - rl::kDotBiasFloat;
-                            const float s = scales[b] * steps[t % 2U][slot][2U * e + consumer / 16U % 2U];
+                            const float s = scales[b] * steps[t][slot][2U * e + consumer / 16U % 2U];
                             acc[e] = fmaf(d, s, acc[e]);
                         }
                         // Consume each completed group before reusing the activation plane.
@@ -586,7 +589,7 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                                      "v"(acc[6]), "v"(acc[7]));
                     }
                 }
-                // Publishing tile t also retires t-1. Drain the last tile
+                // The two activation tiles have disjoint storage. Drain both
                 // before replacing B or reusing its storage for reduction.
                 __syncthreads();
             }
@@ -624,8 +627,9 @@ __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
                 for (unsigned t = 0; t < tiles_m; ++t)
                     #pragma unroll
                     for (unsigned e = 0; e < 8; ++e) {
-                        if (plane == 0) left[t][e] = sum[t][0][e];
-                        else sum[t][0][e] = left[t][e] + sum[t][0][e];
+                        if (out_wave % waves != 0U) continue;
+                        if (plane == 0) left[matrix][t][e][out_lane] = sum[t][0][e];
+                        else sum[t][0][e] = left[matrix][t][e][out_lane] + sum[t][0][e];
                     }
                 if (plane == 0) continue;
             }
