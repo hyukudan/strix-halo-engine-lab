@@ -176,16 +176,22 @@ shared planner's window at R rows. The target decides every committed token.
   (`Drafter::add_context`, `DeviceDrafter::add_vocabulary`). `STRIX_DS41_DSPARK_VOCAB=full|<N>|auto:<dir>|files:...`.
   A restricted vocabulary is a draft-only identity; the target's output is unchanged.
 - **Shortlist head (default on, `STRIX_DS41_DSPARK_SHORTLIST=0` restores the full head; read at construction).** A full-vocabulary
-  `set_vocabulary` of a drafter with one context on one rank takes the shared shortlist domain
+  `set_vocabulary` of a drafter with one or more contexts on one or two ranks (`world == 1` or `2`) takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
-  `include/strix/spec/dflash/shortlist_head.hpp`). The head reads ids `[0, static_rows)` in place from the resident
+  `include/strix/spec/dflash/shortlist_head.hpp`). Each context owns its own shortlist domain and packed extra-row
+  buffer; on a two-rank split head (`set_rank(rank, 2, exchange)`), both ranks keep the replicated shortlist domain in
+  lockstep and split `[0, core + extras)` symmetrically across ranks instead of dropping back to the full vocabulary.
+  Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
+  per-context extra rows) coalesce into one shared core head pass while each lane scores its own extra rows into its
+  own context buffer. The head reads ids `[0, static_rows)` in place from the resident
   Q8_0 head, the control range (the tokenizer's added-token block) and up to `dynamic_rows` gathered rows of the
   prompt's and the committed stream's other ids. `add_vocabulary` feeds the domain: ids reported before the first
   draft are prompt context, later ids are committed ids, scored against the head as it stood. A full table rewrites
-  one slot in place (second chance), so the gathered rows stay bounded. The draft after a miss, or after
+  one slot in place (second chance), so the gathered rows stay bounded (honoring open `GROUP_PREP` leases without
+  mid-group stream syncs). The draft after a miss, or after
   `miss_trigger` misses in the last `miss_window` committed ids, runs the full head. The policy values are model data
   (`[drafter.policy.block_shortlist]`; `STRIX_DS41_DSPARK_SHORTLIST_ROWS` / `STRIX_DS41_DSPARK_SHORTLIST_SLOTS` override the static rows and
-  slots). An explicit restricted vocabulary, several contexts (`set_sequences`) or a split head keep the incumbent
+  slots). An explicit restricted vocabulary or invalid world count keeps the incumbent
   domain (`shortlist_stats().reason`). With the defaults (32,768 static + 1,280 control + 8,192 slots), a shortlist
   draft reads 42,240 of 129,280 head rows. Prediction from bytes alone: about 452 MiB less head traffic per draft,
   about 2.2 ms at 215 GB/s, before the cost of the full-head drafts that follow misses. It is a draft identity

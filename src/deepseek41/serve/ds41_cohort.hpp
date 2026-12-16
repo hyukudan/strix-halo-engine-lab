@@ -85,6 +85,7 @@ struct CohortDecoderConfig {
     std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
     bool context_draft = true;
     bool price_mixed_rows = false;
+    bool dynamic_draft_gate = false;
     bool local_slot_proposal_rounds = false;
     bool keep_draft_probes = false;
     ::strix::serve::DecodeRoute decode_route = ::strix::serve::DecodeRoute::cohort;
@@ -691,6 +692,23 @@ private:
             arms.reprobe_plain_every = dspark::BatchWindowController::explore_every;
             arms.retire_after = 0U;
             arms.probe_drafts = true;
+        }
+        if (c.dynamic_draft_gate) {
+            auto& gate = config.slot_draft_gate;
+            gate.enabled = true;
+            gate.min_lanes = 4U;
+            gate.warmup_samples = 3U;
+            gate.ewma_alpha = 0.20;
+            gate.reprobe_interval = 32U;
+            gate.reprobe_hit_interval = 4U;
+            gate.margin = 0.02;
+            gate.routed_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::n_routed_experts);
+            gate.active_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::num_experts_per_tok);
+            // Architectural weight-byte ratios in units of one TP2 routed expert across all layers
+            // (used only before live measured round costs converge or under exact_schedule; bandwidth cancels).
+            gate.dense_expert_ratio = 17.4;
+            gate.draft_fixed_expert_ratio = 1.5;
+            gate.draft_slot_expert_ratio = 0.5;
         }
     }
     config.prompt_slice = c.capacity;

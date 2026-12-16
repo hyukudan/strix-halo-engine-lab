@@ -630,6 +630,18 @@ next stage or the next draft settles it first. The Markov candidate count read
 stays per lane, because it selects that lane's next kernels. The default stays
 off until a same-build device check records identical drafts and the gain.
 
+At wide cohorts (4–8 concurrent lanes), each extra verify row activates
+additional MoE experts, so drafting only improves throughput on slots whose
+acceptance exceeds the marginal verify and draft row cost. Setting
+`STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE=1` (default off) enables the shared
+per-slot dynamic draft gate (`include/strix/serve/slot_draft_gate.hpp`): each
+lane tracks an EWMA of its first-draft acceptance and, before `propose_round`,
+only the profitable subset of slots is admitted to draft (using live measured
+round costs or, before convergence / under `exact_schedule`, the model's MoE
+geometry prior), with bounded single-lane periodic re-probes to detect
+prose-to-code transitions. Gated lanes decode their anchor row only, so emitted
+token IDs remain bit-identical to plain decode (EXACT).
+
 The same route decides a sampled row of a step with one logit gather, one
 stream wait, one sampler call and one token publish per row. With
 `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks it uses the forward's batched

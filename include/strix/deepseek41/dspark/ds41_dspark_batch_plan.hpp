@@ -92,8 +92,9 @@ struct Config {
     return c;
 }
 
-// What the schedule needs to know of one request: its context's vocabulary domain. Lanes share head launches only
-// when their domain is the same (non-empty) core prefix of the vocabulary with no extra ids.
+// What the schedule needs to know of one request: its context's vocabulary domain. Lanes with the same non-empty
+// core prefix share core head launches (including shortlist contexts with per-context extra rows, whose extra rows
+// are scored into each context's own buffer).
 struct LaneRequest {
     std::uint32_t sequence = 0;
     std::uint32_t depth = block_size;
@@ -112,16 +113,17 @@ struct Lane {
     std::uint32_t request = 0;   // index in the call's requests
     std::uint32_t sequence = 0;
     std::uint32_t depth = 0;
+    std::uint32_t extras = 0;    // this lane's per-context extra vocabulary rows
     std::uint32_t row0 = 0;       // first of its block_size rows in the pass
     std::uint32_t head_row0 = 0;  // first of its depth rows among the pass's head rows
     std::uint32_t group = 0;      // its head group
 };
 
-// Lanes whose head rows are scored by the same launches: rows [row0, row0 + rows) of the pass's head rows, logits at
-// float offset logit_offset as [rows][core].
+// Lanes whose core head rows are scored by the same launches: rows [row0, row0 + rows) of the pass's head rows,
+// logits at float offset logit_offset as [rows][core].
 struct HeadGroup {
     std::uint32_t core = 0;
-    bool own_extras = false;      // a single lane with extra ids: their rows are scored into its context's buffer
+    bool own_extras = false;      // at least one lane in this group has extra ids scored into its context's buffer
     std::uint32_t row0 = 0, rows = 0;
     std::uint64_t logit_offset = 0;
     std::vector<std::uint32_t> lanes;  // indices into Pass::lanes, ascending
@@ -173,17 +175,18 @@ struct Schedule {
             lane.request = static_cast<std::uint32_t>(first + i);
             lane.sequence = r.sequence;
             lane.depth = r.depth;
+            lane.extras = r.extras;
             lane.row0 = i * block_size;
             std::uint32_t g = 0;
-            if (r.extras == 0U)
-                while (g < p.groups.size() && (p.groups[g].own_extras || p.groups[g].core != r.core)) ++g;  // core != 0 here
+            if (r.core != 0U)
+                while (g < p.groups.size() && p.groups[g].core != r.core) ++g;
             else
                 g = static_cast<std::uint32_t>(p.groups.size());
             if (g == p.groups.size()) {
                 p.groups.emplace_back();
                 p.groups.back().core = r.core;
-                p.groups.back().own_extras = r.extras != 0U;
             }
+            p.groups[g].own_extras = p.groups[g].own_extras || (r.extras != 0U);
             p.groups[g].lanes.push_back(i);
             p.groups[g].rows += r.depth;
             lane.group = g;
