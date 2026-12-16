@@ -268,7 +268,7 @@ struct A8Output {
         if (!c) deltas[g] = scale.delta, sums[g] = sum;
     }
 };
-// Each form-285 wave owns four adjacent tiles. Dense writes two A8
+// Each 4x4 wave owns four adjacent column tiles. Dense writes two A8
 // groups, while gate/gate/up/up writes one. Only whole groups are admitted.
 template <bool Glu> struct StoreA8 {
     A8Output dst;
@@ -306,17 +306,16 @@ template <bool Glu> struct StoreA8 {
     template <class F> __device__ void run(F&& f) { f(*this); }
     __device__ void close() const {}
 };
-inline constexpr unsigned kA8Form = kWPacked | kStageA | kColFast | kRows4 | kHold;
+// Stage one Q8 block at a time and issue the next loads after the WMMAs.
+// This keeps the next raw operands out of the 4x4 wave's peak live set.
+inline constexpr unsigned kA8Form = kWPacked | kStageA | kColFast | kRows4 | kStage32 | kLate;
 using A8Cols = ColsOf<8, kA8Form>;
 struct GluCols : A8Cols {
     const std::uint8_t* up;
-    __device__ __forceinline__ WeightSource::StageRaw stage_load(unsigned t, unsigned c, unsigned unit) const {
+    __device__ __forceinline__ WeightSource::BlockRaw stage_half_load(unsigned t, unsigned c, unsigned unit) const {
         auto src = static_cast<const A8Cols&>(*this);
         if (t & 2U) src.v.weight = up;
-        return src.stage_load((t / 4U) * 2U + (t & 1U), c, unit);
-    }
-    __device__ __forceinline__ void stage(unsigned t, unsigned c, unsigned u, U4* nb) const {
-        stage_decode(stage_load(t, c, u), nb);
+        return src.stage_half_load((t / 4U) * 2U + (t & 1U), c, unit);
     }
 };
 template <bool Glu> __global__ __launch_bounds__(256) void kernel_a8(View v, A8Output dst, const std::uint8_t* up, float limit) {
