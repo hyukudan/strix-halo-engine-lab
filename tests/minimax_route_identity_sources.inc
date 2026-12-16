@@ -307,6 +307,7 @@
 {"src/moe_core/device_grouped_plan.hpp", 0x7b350b75a6be3b0eULL},
 {"src/moe_core/device_plan.hpp", 0xf662a04ea8c0aaa3ULL},
 {"src/moe_core/device_plan_index.hpp", 0xd7eeb9ff8344098cULL},
+{"src/moe_core/ep_routes_kernels.inc", 0x2241f557e5fadfb1ULL},
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
 {"src/moe_core/exl3_rot_residency.hpp", 0x8c8cd9e376645194ULL},
 {"src/moe_core/exl3_rot_source.hpp", 0xb101d7f32d8e01f0ULL},

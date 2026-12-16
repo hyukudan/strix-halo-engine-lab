@@ -508,8 +508,6 @@ void paired_admission() {
     expect(PrefillAdmission::paired(1U, {}, wide, 32768U, normal).admitted == 0U, "zero peer capacity cannot be raised");
 }
 
-// STRIX_DS41_DSPARK_COOP as a launch executes it (sched::resolve_dspark_coop): only the native route with a drafter on
-// each rank drafts cooperatively; the cohort route drafts on the slot's owner rank and never advertises it.
 void dspark_coop() {
     const auto native2 = sc::resolve_dspark_coop(nullptr, false, true, 2U);
     expect(native2.requested && native2.effective && !native2.explicit_request && !native2.declined() &&
@@ -522,11 +520,11 @@ void dspark_coop() {
     for (const std::uint32_t ranks : {1U, 2U}) {
         const auto cohort = sc::resolve_dspark_coop(nullptr, true, true, ranks);
         expect(cohort.requested && !cohort.effective && !cohort.declined() &&
-               std::string(cohort.reason).find("owner rank") != std::string::npos,
-               "cohort route: the default is reported as not effective, with the reason");
+               std::string(cohort.reason).find("lane speculation") != std::string::npos,
+               "cohort without lane speculation: the default is reported as not effective, with the reason");
         const auto asked = sc::resolve_dspark_coop("1", true, true, ranks);
-        expect(!asked.effective && asked.declined(), "cohort route: an explicit request is declined, never advertised");
-        expect(!sc::resolve_dspark_coop("0", true, true, ranks).declined(), "cohort route: off stays off without a decline");
+        expect(!asked.effective && asked.declined(), "cohort without lane speculation: an explicit request is declined, never advertised");
+        expect(!sc::resolve_dspark_coop("0", true, true, ranks).declined(), "cohort without lane speculation: off stays off without a decline");
     }
     const auto one = sc::resolve_dspark_coop("1", false, true, 1U);
     expect(!one.effective && one.declined() && std::string(one.reason).find("--dspark-ranks 2") != std::string::npos,
@@ -536,20 +534,26 @@ void dspark_coop() {
     expect(!sc::resolve_dspark_coop("", false, true, 2U).explicit_request && sc::resolve_dspark_coop("", false, true, 2U).effective,
            "an empty value is the default, as the switch always read it");
     expect(sc::resolve_dspark_coop("00", false, true, 2U).effective, "only the exact value 0 turns it off");
-    // the hello / worker-identity bit follows `effective`: a cohort pair and a native pair never compare equal on it
-    expect(sc::resolve_dspark_coop(nullptr, true, true, 2U).effective != sc::resolve_dspark_coop(nullptr, false, true, 2U).effective,
-           "the advertised bit separates the routes");
+    const auto pair = sc::resolve_dspark_coop(nullptr, true, true, 2U, true);
+    expect(pair.effective && !pair.declined() && std::string(pair.reason).empty(), "cohort lane pair cooperates by default");
+    expect(sc::resolve_dspark_coop("1", true, true, 1U, true).declined(), "one cohort drafter cannot cooperate");
+    const auto local = sc::resolve_dspark_coop("0", true, true, 2U, true);
+    expect(!local.effective && !local.declined(), "cohort opt-out");
+    for (const auto rank : {0U, 1U}) {
+        expect(sc::dspark_context_slots(true, true, true, 8U, 2U, rank, pair.effective) == 8U, "EP2 needs every slot");
+        expect(sc::dspark_context_slots(true, true, true, 8U, 2U, rank, local.effective) == 4U, "owner-local contexts");
+    }
 }
 
 // The drafter contexts a rank allocates (sched::dspark_context_slots): per slot on the native route (cooperative
-// drafts address any slot), per owned slot on the cohort route.
+// drafts address any slot), per owned slot on the non-cooperative cohort route.
 void dspark_contexts() {
     // native route: unchanged, one context per slot on every drafting rank
     expect(sc::dspark_context_slots(false, false, true, 16U, 2U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 2U, 1U) == 16U,
            "native route, two drafters: every slot on both ranks (cooperative drafts)");
     expect(sc::dspark_context_slots(false, false, true, 16U, 1U, 0U) == 16U && sc::dspark_context_slots(false, false, true, 16U, 1U, 1U) == 0U,
            "native route, one drafter: rank 0 only");
-    // cohort route: the slots the rank owns
+    // owner-local cohort route: the slots the rank owns
     expect(sc::dspark_context_slots(true, true, true, 16U, 2U, 0U) == 8U && sc::dspark_context_slots(true, true, true, 16U, 2U, 1U) == 8U,
            "cohort route, two drafters: half the slots on each rank");
     expect(sc::dspark_context_slots(true, true, true, 5U, 2U, 0U) == 3U && sc::dspark_context_slots(true, true, true, 5U, 2U, 1U) == 2U,
@@ -560,7 +564,7 @@ void dspark_contexts() {
            "cohort route, one slot: the second drafter owns nothing and loads nothing");
     for (std::uint32_t slots = 0; slots <= 40U; ++slots)
         expect(sc::dspark_context_slots(true, true, true, slots, 2U, 0U) + sc::dspark_context_slots(true, true, true, slots, 2U, 1U) == slots,
-               "cohort route: the pair holds one context per slot");
+               "owner-local cohort route: the pair holds one context per slot");
     expect(sc::dspark_context_slots(true, false, true, 16U, 2U, 0U) == 0U, "cohort route without lane speculation: no drafter is loaded");
     expect(sc::dspark_context_slots(false, false, false, 16U, 2U, 0U) == 0U && sc::dspark_context_slots(true, true, false, 16U, 2U, 0U) == 0U,
            "no drafter: no contexts");

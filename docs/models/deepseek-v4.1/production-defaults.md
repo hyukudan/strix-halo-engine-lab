@@ -360,22 +360,26 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
-The cooperative two-rank draft (`STRIX_DS41_DSPARK_COOP`) belongs to the native
-route (`--serve-route native`) with a drafter on each rank. The cohort route
-drafts every slot on its owner rank, so it reports the switch as not effective:
-the startup line `cohort DSpark coop requested R effective 0 reason=...`,
-`cohort_speculation.cooperative` in `/v1/capabilities` and `dspark_cooperative`
-in `--print-effective-config` carry requested, effective and the reason, an
-explicit `STRIX_DS41_DSPARK_COOP=1` is recorded as a declined setting, and the
-pair hello and worker identity carry the effective value.
-For the same reason a cohort rank allocates drafter contexts and kept-row
-staging only for the slots it owns: with a drafter on each rank that is half
-the slots per rank (rank 0 holds the extra one of an odd count), and a rank
-that owns no slot loads no drafter. The startup line
-`cohort DSpark contexts N of S slots`, the drafter residency used by step
-admission and `dspark_contexts` in the describe memory rows state the count.
-The native route keeps one context per slot on every drafting rank, because a
-cooperative draft and the peer's commits address any slot there.
+With a drafter on both ranks, native cooperative drafting splits the draft
+head. Cohort lane speculation also splits routed experts when cooperation is
+enabled (the default). With `--serve-route cohort --slots 8 --dspark-ranks 2`
+and a DSpark asset, each rank keeps eight contexts and their kept-row staging.
+Rank 0 loads routed experts 0–63 and rank 1 loads 64–127. Each evaluates half
+the draft head. The live drafting limit still applies to each round.
+
+Check for `cohort DSpark EP2` and `effective 1` on both ranks. The pair hello
+and worker identity include the effective setting. Inspect
+`cohort_speculation.cooperative` in `/v1/capabilities`, `dspark_cooperative`
+in `--print-effective-config` and `dspark_contexts` in each memory row.
+These fields describe admission. Two-rank device identity remains to be verified.
+
+Set `STRIX_DS41_DSPARK_COOP=0` on both ranks for owner-local cohort drafting.
+Each drafting rank then loads all routed experts and keeps contexts only for
+its slots (four each at eight slots with two drafters). With one drafter,
+rank 0 owns all slots. A rank with no owned slots loads no drafter.
+Both modes borrow the target embedding only when it provides the base tensor.
+A replacement embedding requires a separate base copy for DSpark.
+
 Sampled rows of the cohort route are decided one collective call per row by
 default. `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks batches a round's
 sampled rows and each sampled window into one gather, one sampler call and one

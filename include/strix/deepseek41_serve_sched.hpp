@@ -270,11 +270,8 @@ template <class Predict>
     return t + std::to_string(dspark_bytes) + ":ranks=" + std::to_string(dspark_ranks) + ":window=" + dspark_window + ":vocab=" + dspark_vocab + ";";
 }
 
-// The cooperative two-rank DSpark draft (STRIX_DS41_DSPARK_COOP, BatchSpecOptions::coop) as a launch executes it. Only
-// the native route's BatchSpeculator drafts cooperatively, and only with a drafter on each rank; the shared cohort
-// route drafts every slot on its owner rank alone (a one-rank drafter). The hello, the worker identity and the
-// capabilities state `effective`, never the bare switch: a route that cannot draft cooperatively does not advertise it
-// and says why an explicit request was declined.
+// Two drafting ranks split the head. Cohort pairs also split routed experts and need lane speculation.
+// The hello, worker identity and capabilities advertise the effective decision.
 struct DsparkCoop {
     bool requested = false;          // the switch: on unless STRIX_DS41_DSPARK_COOP=0
     bool explicit_request = false;   // the environment names a value other than 0
@@ -282,13 +279,14 @@ struct DsparkCoop {
     const char* reason = "";         // why it is not effective (empty when it is)
     [[nodiscard]] constexpr bool declined() const noexcept { return explicit_request && !effective; }
 };
-[[nodiscard]] constexpr DsparkCoop resolve_dspark_coop(const char* raw, bool cohort_route, bool drafter, std::uint32_t drafter_ranks) noexcept {
+[[nodiscard]] constexpr DsparkCoop resolve_dspark_coop(const char* raw, bool cohort_route, bool drafter, std::uint32_t drafter_ranks,
+                                                       bool cohort_lane_pair = false) noexcept {
     DsparkCoop out;
     out.requested = raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
     out.explicit_request = raw != nullptr && raw[0] != '\0' && out.requested;
     if (!out.requested) out.reason = "STRIX_DS41_DSPARK_COOP=0";
     else if (!drafter) out.reason = "no drafter is loaded";
-    else if (cohort_route) out.reason = "the cohort route drafts each slot on its owner rank alone; cooperative drafts run on the native route";
+    else if (cohort_route && !cohort_lane_pair) out.reason = "cooperative cohort drafts need pair lane speculation";
     else if (drafter_ranks != 2U) out.reason = "cooperative drafts need a drafter on both ranks (--dspark-ranks 2)";
     else out.effective = true;
     return out;
@@ -296,12 +294,13 @@ struct DsparkCoop {
 
 // The drafter contexts (DeviceDrafter sequences and their kept-row staging, about 50 MiB each) a rank allocates. The
 // native route keeps one per slot on every drafting rank: a cooperative draft and the commits of the peer's slots
-// address any slot there. The cohort route drafts a slot only on its owner rank (spec::pair_round::slot_drafter_rank),
+// address any slot there. Cooperative cohorts also keep every slot. Other cohorts draft a slot only on its owner rank (spec::pair_round::slot_drafter_rank),
 // so a rank holds the contexts of the slots it owns, addressed by spec::pair_round::owned_slot_index; without lane
 // speculation that route loads no drafter at all.
 [[nodiscard]] constexpr std::uint32_t dspark_context_slots(bool cohort_route, bool cohort_lane_spec, bool drafter, std::uint32_t slots,
-                                                         std::uint32_t drafter_ranks, std::uint32_t rank) noexcept {
+                                                         std::uint32_t drafter_ranks, std::uint32_t rank, bool cooperative = false) noexcept {
     if (!drafter) return 0U;
+    if (cohort_route && cohort_lane_spec && cooperative && drafter_ranks == 2U) return slots;
     if (!cohort_route) return rank == 0U || drafter_ranks == 2U ? slots : 0U;
     return cohort_lane_spec ? ::strix::spec::pair_round::owned_slot_count(slots, drafter_ranks, rank) : 0U;
 }
