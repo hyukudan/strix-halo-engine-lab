@@ -18,7 +18,7 @@ inline constexpr int kBm64GateUpMode = 6;
 }
 
 [[nodiscard]] inline int wmma_tile_mode() {
-    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto", "bm64", "bm64-gu"}, 0);
+    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto", "bm64", "bm64-gu"}, kBm64GateUpMode);
     return mode;
 }
 
