@@ -18,8 +18,10 @@ __device__ __forceinline__ void transpose_levels(unsigned (&v)[16], unsigned k) 
     }
 }
 
+// Leave the single-warp projection one block of register allocation
+// headroom. The tighter 16-block bound spills the 325 projection.
 template<class Ops, class Epilogue, unsigned L, bool Wide = false>
-__global__ void __launch_bounds__(L * 8, 64 / L) imma_walk(::strix::core::rot_lut325::device::WalkA8 w) {
+__global__ void __launch_bounds__(L * 8, L == 4 ? 15 : 64 / L) imma_walk(::strix::core::rot_lut325::device::WalkA8 w) {
 #if __CUDA_ARCH__ >= 800
     // Wait before any early return if this walk is dispatched with PDL.
     Ops::pdl_wait();
@@ -123,9 +125,17 @@ __global__ void __launch_bounds__(L * 8, 64 / L) imma_walk(::strix::core::rot_lu
                 if constexpr (Wide) __syncwarp();
             }
             #pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                partial[warp][m][i][lane] = (sum[0][i] + sum[1][i]) + (sum[2][i] + sum[3][i]);
+            for (unsigned i = 0; i < 8; ++i) {
+                const float value = (sum[0][i] + sum[1][i]) + (sum[2][i] + sum[3][i]);
+                if constexpr (W == 1) {
+                    static_assert(Wide && M == 1);
+                    const unsigned p = base + row + 8 * ((i / 2) % 2);
+                    if (p < count)
+                        w.out[std::size_t{first+p} * w.rows + col + 8 * (i / 4) + 2*k + i%2] = Epilogue::value(value, value);
+                } else partial[warp][m][i][lane] = value;
+            }
         }
+        if constexpr (W == 1) continue;
         __syncthreads();
         #pragma unroll
         for (unsigned j = 0; j < 8 / W; ++j) {
