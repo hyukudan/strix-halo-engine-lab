@@ -22,6 +22,10 @@ struct LoadedWeights {
     Weights weights;
 };
 // target: the deepseek41 model file (token_embd, output); draft: the deepseek41-dspark file.
-[[nodiscard]] std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft);
+struct LoadOptions {
+    bool skip_token_embd = false;
+};
+[[nodiscard]] std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft,
+                                                          LoadOptions options = {});
 
 } // namespace strix::ds41::dspark

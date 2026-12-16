@@ -81,6 +81,7 @@ struct CohortDecoderConfig {
     // for Ops that step (prefill_begin / prefill_advance / prefill_cancel).
     std::uint32_t prompt_piece_rows = 0;
     std::uint32_t draft_ranks = 0;  // 0 = lookup only, 1 = rank 0, 2 = each slot's owner
+    bool coop_draft = false;        // world=2 cooperative EP2 DSpark: both ranks draft all lanes in lockstep
     std::uint32_t rank = 0;
     std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
     bool context_draft = true;
@@ -106,8 +107,8 @@ struct CohortDecoderConfig {
     ::strix::serve::ReplicaOptions options;
     options.lane_state_budget_bytes = cache_bytes;
     options.collective_reads = true;  // split head and split-owner proposals
-    options.local_proposals = cfg.draft_ranks != 2U;
-    options.local_slot_proposal_rounds = cfg.local_slot_proposal_rounds;
+    options.local_proposals = cfg.draft_ranks != 2U && !cfg.coop_draft;
+    options.local_slot_proposal_rounds = cfg.coop_draft ? false : cfg.local_slot_proposal_rounds;
     options.collective_window_samples = cfg.sample_batch;  // a window's rows in one collective call
     if (owner) {
         const bool drafting = cfg.draft_ranks != 0U || (cfg.context_draft && cfg.max_draft != 0U);
@@ -426,7 +427,7 @@ public:
             }
             const bool lead_only = cfg_.rank == 0U && cfg_.local_slot_proposal_rounds &&
                                    ::strix::serve::lead_owns_proposal_round(lanes);
-            if (cfg_.draft_ranks == 2U && !lead_only) {
+            if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
                 spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
                     cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
                     [this](auto out, auto in) { ops_.exchange_drafts(out, in); });

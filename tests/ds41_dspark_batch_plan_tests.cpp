@@ -162,6 +162,10 @@ void test_plan() {
         EXPECT(!s.batched && std::string(s.reason) == "single-lane");
     }
     EXPECT(std::string(batch::plan(uniform(4U, 2U), on, batch::Eligibility{2U, true, 16U}).reason) == "split-head");
+    {
+        const auto coop_s = batch::plan(uniform(4U, 2U), on, batch::Eligibility{2U, true, 16U, true});
+        EXPECT(coop_s.batched && std::string(coop_s.reason) == "one-pass" && coop_s.passes.size() == 1U);
+    }
     EXPECT(std::string(batch::plan(uniform(4U, 2U), on, batch::Eligibility{1U, false, 16U}).reason) == "host-routes");
     EXPECT(std::string(batch::plan(uniform(4U, 2U), on, batch::Eligibility{1U, true, 0U}).reason) == "no-batch-scratch");
     EXPECT(std::string(batch::plan(uniform(4U, 2U), on, batch::Eligibility{1U, true, 1U}).reason) == "no-batch-scratch");
@@ -429,6 +433,76 @@ void test_dense_routes() {
     }
 }
 
+void test_ep_lane_routes() {
+    constexpr unsigned rows = block_size, k_top = top_k;
+    // Row 0: mixed low+high; Row 1: all low; Row 2: all high; Row 3-4: duplicates across rows.
+    std::uint32_t ids[rows * k_top] = {
+        90, 5, 64,
+        0, 10, 63,
+        64, 90, 127,
+        63, 5, 127,
+        12, 64, 5,
+    };
+    std::uint32_t full_ex[batch::lane_route_slots]{}, full_beg[batch::lane_route_slots + 1U]{};
+    std::uint32_t full_rows[rows * k_top]{}, full_slots[rows * k_top]{}, full_order[rows * k_top]{}, full_low[rows]{};
+    batch::build_lane_routes(ids, 0U, rows, k_top, max_experts / 2U, batch::route_slot_rows, 0U, batch::lane_route_slots,
+                             full_ex, full_beg, full_rows, full_slots, full_order, full_low);
+
+    std::uint32_t r0_ex[batch::lane_route_slots]{}, r0_beg[batch::lane_route_slots + 1U]{};
+    std::uint32_t r0_rows[rows * k_top]{}, r0_slots[rows * k_top]{}, r0_order[rows * k_top]{}, r0_cnt[rows]{};
+    batch::build_ep_lane_routes(ids, 0U, rows, k_top, 0U, max_experts / 2U, batch::route_slot_rows, 0U, batch::lane_route_slots,
+                                r0_ex, r0_beg, r0_rows, r0_slots, r0_order, r0_cnt);
+
+    std::uint32_t r1_ex[batch::lane_route_slots]{}, r1_beg[batch::lane_route_slots + 1U]{};
+    std::uint32_t r1_rows[rows * k_top]{}, r1_slots[rows * k_top]{}, r1_order[rows * k_top]{}, r1_cnt[rows]{};
+    batch::build_ep_lane_routes(ids, 0U, rows, k_top, max_experts / 2U, max_experts / 2U, batch::route_slot_rows, 0U, batch::lane_route_slots,
+                                r1_ex, r1_beg, r1_rows, r1_slots, r1_order, r1_cnt);
+
+    // Every row's low and high slot order matches build_lane_routes exactly.
+    for (unsigned r = 0; r < rows; ++r) {
+        EXPECT(r0_cnt[r] == full_low[r]);
+        EXPECT(r0_cnt[r] + r1_cnt[r] == k_top);
+        for (unsigned k = 0; k < r0_cnt[r]; ++k) EXPECT(r0_order[r * k_top + k] == full_order[r * k_top + k]);
+        for (unsigned k = 0; k < r1_cnt[r]; ++k) EXPECT(r1_order[r * k_top + k] == full_order[r * k_top + full_low[r] + k]);
+    }
+    EXPECT(r0_cnt[1] == k_top && r1_cnt[1] == 0U);
+    EXPECT(r0_cnt[2] == 0U && r1_cnt[2] == k_top);
+    const unsigned n0 = r0_beg[batch::lane_route_slots], n1 = r1_beg[batch::lane_route_slots];
+    EXPECT(n0 + n1 == rows * k_top);
+    for (unsigned s = 0; s < batch::lane_route_slots; ++s) {
+        EXPECT(r0_ex[s] < max_experts / 2U);
+        EXPECT(r1_ex[s] < max_experts / 2U);
+    }
+
+    // Batched multi-lane pass (4 lanes = 20 rows): contiguous CSR with zero gaps and exact per-row order.
+    constexpr unsigned lanes = 4U, brows = lanes * block_size, bslots = lanes * batch::lane_route_slots;
+    std::vector<std::uint32_t> bids(brows * k_top);
+    for (unsigned i = 0; i < brows * k_top; ++i) bids[i] = (i * 37U + 11U) % max_experts;
+    // Force > route_slot_rows (4) hits on a single expert across lanes to exercise slot splitting.
+    for (unsigned r = 0; r < 6U; ++r) bids[r * k_top] = 7U, bids[r * k_top + 1U] = 71U;
+    std::vector<std::uint32_t> b0_ex(bslots), b0_beg(bslots + 1U), b0_rows(brows * k_top), b0_slots(brows * k_top),
+        b0_ord(brows * k_top), b0_cnt(brows);
+    std::vector<std::uint32_t> b1_ex(bslots), b1_beg(bslots + 1U), b1_rows(brows * k_top), b1_slots(brows * k_top),
+        b1_ord(brows * k_top), b1_cnt(brows);
+    batch::build_ep_lane_routes(bids.data(), 0U, brows, k_top, 0U, max_experts / 2U, batch::route_slot_rows, 0U, bslots,
+                                b0_ex.data(), b0_beg.data(), b0_rows.data(), b0_slots.data(), b0_ord.data(), b0_cnt.data());
+    batch::build_ep_lane_routes(bids.data(), 0U, brows, k_top, max_experts / 2U, max_experts / 2U, batch::route_slot_rows, 0U, bslots,
+                                b1_ex.data(), b1_beg.data(), b1_rows.data(), b1_slots.data(), b1_ord.data(), b1_cnt.data());
+    EXPECT(b0_beg[0] == 0U && b1_beg[0] == 0U);
+    EXPECT(b0_beg[bslots] + b1_beg[bslots] == brows * k_top);
+    for (unsigned s = 0; s < bslots; ++s) {
+        EXPECT(b0_beg[s + 1U] >= b0_beg[s] && b0_beg[s + 1U] - b0_beg[s] <= batch::route_slot_rows);
+        EXPECT(b1_beg[s + 1U] >= b1_beg[s] && b1_beg[s + 1U] - b1_beg[s] <= batch::route_slot_rows);
+        for (unsigned p = b0_beg[s]; p < b0_beg[s + 1U]; ++p) EXPECT(bids[b0_slots[p]] == b0_ex[s]);
+        for (unsigned p = b1_beg[s]; p < b1_beg[s + 1U]; ++p) EXPECT(bids[b1_slots[p]] == max_experts / 2U + b1_ex[s]);
+    }
+    for (unsigned r = 0; r < brows; ++r) {
+        EXPECT(b0_cnt[r] + b1_cnt[r] == k_top);
+        for (unsigned k = 1; k < b0_cnt[r]; ++k) EXPECT(bids[b0_ord[r * k_top + k - 1U]] <= bids[b0_ord[r * k_top + k]]);
+        for (unsigned k = 1; k < b1_cnt[r]; ++k) EXPECT(bids[b1_ord[r * k_top + k - 1U]] <= bids[b1_ord[r * k_top + k]]);
+    }
+}
+
 void test_scratch() {
     EXPECT(batch::scratch_bytes(0U) == 0U);
     std::uint64_t previous = 0;
@@ -452,6 +526,7 @@ int main() {
     test_plan();
     test_weight_reads();
     test_lane_routes();
+    test_ep_lane_routes();
     test_dense_routes();
     test_scratch();
     if (failures != 0) {

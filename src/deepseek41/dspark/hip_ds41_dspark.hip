@@ -189,6 +189,7 @@ __global__ void build_routes_kernel(const std::uint32_t* ids, unsigned rows, uns
 // [l * block_size, (l + 1) * block_size) and slots [l * lane_route_slots, (l + 1) * lane_route_slots), every index in
 // the pass's rows and slots (ds41_dspark_batch_plan.hpp build_lane_routes).
 #include "moe_core/lane_routes_kernel.inc"
+#include "moe_core/ep_routes_kernels.inc"
 
 // ---- Q8_0 rows of a wide input: one wave per output, activations read from memory (no LDS
 // staging), the declared Q8_0 product per (row, output) ----
@@ -390,6 +391,23 @@ struct DeviceExperts {
     Buffer<std::uint8_t> gate, up, down;
     DeviceExperts() = default;
     explicit DeviceExperts(const ExpertTensors& t) : host(t), gate(upload_span(t.gate)), up(upload_span(t.up)), down(upload_span(t.down)) {}
+    DeviceExperts(const ExpertTensors& t, std::uint32_t first, std::uint32_t count) : host(t) {
+        if (first == 0U && count == max_experts) {
+            gate = upload_span(t.gate);
+            up = upload_span(t.up);
+            down = upload_span(t.down);
+            return;
+        }
+        const std::size_t g_stride = static_cast<std::size_t>(t.gate_row_bytes()) * t.inter;
+        const std::size_t d_stride = static_cast<std::size_t>(t.down_row_bytes()) * t.hidden;
+        if (first + count > max_experts || static_cast<std::size_t>(first + count) * g_stride > t.gate.size() ||
+            static_cast<std::size_t>(first + count) * g_stride > t.up.size() ||
+            static_cast<std::size_t>(first + count) * d_stride > t.down.size())
+            throw std::invalid_argument("ds41 dspark: routed expert slice out of bounds");
+        gate = upload_span(t.gate.subspan(static_cast<std::size_t>(first) * g_stride, static_cast<std::size_t>(count) * g_stride));
+        up = upload_span(t.up.subspan(static_cast<std::size_t>(first) * g_stride, static_cast<std::size_t>(count) * g_stride));
+        down = upload_span(t.down.subspan(static_cast<std::size_t>(first) * d_stride, static_cast<std::size_t>(count) * d_stride));
+    }
 };
 struct DeviceStage {
     Buffer<std::uint16_t> hc_attn_fn, hc_ffn_fn;
@@ -512,6 +530,12 @@ struct DeviceDrafter::Impl {
     DeviceQ8 main_proj, output;
     Buffer<float> main_norm, final_norm, confidence;
     Buffer<std::uint16_t> transition_token_embedding, markov_head, token_embd;
+    const std::uint16_t* borrowed_token_embd = nullptr;
+    std::uint32_t shard_first = 0U, shard_count = max_experts;
+    Buffer<float> ep_local, ep_remote;
+    [[nodiscard]] const std::uint16_t* token_embd_ptr() const noexcept {
+        return borrowed_token_embd != nullptr ? borrowed_token_embd : token_embd.data;
+    }
     DeviceStage stage[stages];
     std::uint64_t next = 0;
     std::uint64_t start = 0;  // the first position with an appended row (skip_to); attention never reads before it
@@ -785,16 +809,28 @@ struct DeviceDrafter::Impl {
         return ctx;
     }
 
-    explicit Impl(const Weights& w)
+    Impl(const Weights& w, DeviceDrafter::Options opts)
         : main_proj(w.main_proj), output(w.output), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
           confidence(upload_span(w.confidence)), transition_token_embedding(upload_span(w.transition_token_embedding.bits)), markov_head(upload_span(w.markov_head.bits)),
-          token_embd(upload_span(w.token_embd.bits)) {
+          token_embd(opts.shared_token_embd != nullptr ? Buffer<std::uint16_t>{} : upload_span(w.token_embd.bits)),
+          borrowed_token_embd(opts.shared_token_embd), shard_first(opts.expert_first), shard_count(opts.expert_count) {
+        if (opts.shared_token_embd == nullptr && w.token_embd.bits.empty())
+            throw std::invalid_argument("ds41 dspark: missing token_embd (neither loaded nor shared)");
+        if (shard_count == 0U || shard_first + shard_count > max_experts)
+            throw std::invalid_argument("ds41 dspark: invalid routed expert slice");
+        if (shard_count < max_experts) {
+            if (shard_count * 2U != max_experts || (shard_first != 0U && shard_first != max_experts / 2U))
+                throw std::invalid_argument("ds41 dspark: sharded routed experts must split 128 experts in half");
+            ep_local = Buffer<float>(static_cast<std::size_t>(block_size) * hidden);
+            ep_remote = Buffer<float>(static_cast<std::size_t>(block_size) * hidden);
+        }
         if (memlog_on()) {
-            const auto f = footprint(w, 1U);
+            const auto f = footprint(w, 1U, opts);
             std::uint64_t stage_bytes = 0;
             for (const auto& h : w.stage)
                 stage_bytes += (h.hc_attn_fn.bits.size() + h.hc_ffn_fn.bits.size()) * 2U + h.q_a.bytes.size() + h.q_b.bytes.size() + h.kv.bytes.size() +
-                               h.out_a.bytes.size() + h.out_b.bytes.size() + h.routed.gate.size() + h.routed.up.size() + h.routed.down.size() +
+                               h.out_a.bytes.size() + h.out_b.bytes.size() +
+                               (h.routed.gate.size() + h.routed.up.size() + h.routed.down.size()) * shard_count / max_experts +
                                h.shared.gate.size() + h.shared.up.size() + h.shared.down.size() +
                                (h.hc_attn_scale.size() + h.hc_attn_base.size() + h.hc_ffn_scale.size() + h.hc_ffn_base.size() + h.attn_norm.size() +
                                 h.ffn_norm.size() + h.sinks.size() + h.q_norm.size() + h.kv_norm.size() + h.router.size() + h.bias.size() + h.bias_image.size()) * 4U;
@@ -813,7 +849,7 @@ struct DeviceDrafter::Impl {
             d.q_a = DeviceQ8(h.q_a); d.q_b = DeviceQ8(h.q_b); d.kv = DeviceQ8(h.kv); d.out_a = DeviceQ8(h.out_a); d.out_b = DeviceQ8(h.out_b);
             d.router = upload_span(h.router); d.bias = upload_span(h.bias); d.bias_image = upload_span(h.bias_image);
             d.experts = stage_experts(h);
-            d.routed = DeviceExperts(h.routed); d.shared = DeviceExperts(h.shared);
+            d.routed = DeviceExperts(h.routed, shard_first, shard_count); d.shared = DeviceExperts(h.shared);
             d.ring = Buffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             check(hipMemsetAsync(d.ring.data, 0, d.ring.count, stream), "clear ring");
         }
@@ -866,7 +902,7 @@ struct DeviceDrafter::Impl {
 
     template <class Work>
     void submit(Part part, unsigned rows, unsigned lanes, unsigned slot, unsigned a, unsigned b, Work work) {
-        if (graph_enabled() && !(sl && (part == Part::chain || part == Part::head))) {
+        if (graph_enabled() && !(sl && (part == Part::chain || part == Part::head)) && !(shard_count < max_experts && part == Part::output)) {
             const Shape key{static_cast<unsigned>(part), rows, lanes, slot, a, b};
             // Bound retained executables even with changing shortlist domains.
             if (programs.size() < 128U || programs.contains(key)) {
@@ -1006,6 +1042,36 @@ struct DeviceDrafter::Impl {
         sdown.width = st.inter; sdown.outputs = hidden; sdown.routes = shared_routes; sdown.codes = shared_codes.data;
         sdown.deltas = shared_deltas.data; sdown.out = shared_out.data;
         enqueue_routes_product(st.down_format, sdown, stream);
+        if (shard_count < max_experts) {
+            if (world != 2U || !exchange)
+                throw std::logic_error("ds41 dspark: EP2 routed experts require world=2 rank exchange");
+            STRIX_HIP_LAUNCH_GGL(Wave32, build_ep_routes_kernel, dim3(1), dim3(32), 0, stream, ids.data, rows, top_k,
+                               shard_first, shard_count, route_slot_rows, route_slots, r_experts.data, r_begins.data,
+                               r_rows.data, r_slots.data, r_order.data, r_low.data);
+            check(hipGetLastError(), "ep routes launch");
+            const auto& t = s.routed.host;
+            GateUpView gu;
+            gu.gate = s.routed.gate.data; gu.up = s.routed.up.data; gu.expert_stride_bytes = t.gate_row_bytes() * t.inter;
+            gu.row_bytes = t.gate_row_bytes(); gu.hidden = hidden; gu.inter = t.inter;
+            gu.routes = RoutesView{r_experts.data, r_begins.data, r_rows.data, r_slots.data, route_slots, route_slot_rows};
+            gu.codes = codes.data; gu.deltas = deltas.data; gu.limit = t.limit;
+            gu.act_codes = act_codes.data; gu.act_deltas = act_deltas.data; gu.act_sums = act_sums.data;
+            enqueue_gate_up(t.gate_up_format, gu, stream);
+            RoutesProductView down;
+            down.weights = s.routed.down.data; down.expert_stride_bytes = t.down_row_bytes() * hidden; down.row_bytes = t.down_row_bytes();
+            down.width = t.inter; down.outputs = hidden;
+            down.routes = RoutesView{r_experts.data, r_begins.data, r_slots.data, r_slots.data, route_slots, route_slot_rows};
+            down.codes = act_codes.data; down.deltas = act_deltas.data; down.out = raw.data;
+            enqueue_routes_product(t.down_format, down, stream);
+            STRIX_HIP_LAUNCH_GGL(Wave32, ep_reduce_local_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
+                               raw.data, route_weights.data, r_order.data, r_low.data, top_k, hidden, ep_local.data);
+            check(hipGetLastError(), "ep reduce local launch");
+            exchange(stream, ep_local.data, ep_remote.data, static_cast<std::size_t>(rows) * hidden * sizeof(float));
+            STRIX_HIP_LAUNCH_GGL(Wave32, ep_combine_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
+                               shared_out.data, ep_local.data, ep_remote.data, shard_first == 0U, hidden, out);
+            check(hipGetLastError(), "ep combine launch");
+            return;
+        }
         if (gpu_routes) {
             STRIX_HIP_LAUNCH_GGL(Wave32, build_routes_kernel, dim3(1), dim3(32), 0, stream, ids.data, rows, top_k, s.experts / 2U, route_slot_rows,
                                route_slots, r_experts.data, r_begins.data, r_rows.data, r_slots.data, r_order.data, r_low.data);
@@ -1340,11 +1406,11 @@ struct DeviceDrafter::Impl {
         Buffer<std::int8_t> act_codes, shared_codes;
         Buffer<float> act_deltas, shared_deltas;
         Buffer<std::int32_t> act_sums, shared_sums;
-        Buffer<float> raw, shared_out;
+        Buffer<float> raw, shared_out, ep_local, ep_remote;
         Buffer<std::uint32_t> shared_experts, shared_begins, shared_rows, wo_experts, wo_begins, wo_entries;
         Buffer<std::uint32_t> r_experts, r_begins, r_rows, r_slots, r_order, r_low;
         Buffer<float> logits, markov, confidence;
-        explicit BatchScratch(std::uint32_t n)
+        explicit BatchScratch(std::uint32_t n, bool sharded)
             : lanes(n), M(std::size_t{n} * block_size), streams(M * stream_width), streams2(M * stream_width), attn_mix(M * mix_count),
               ffn_mix(M * mix_count), pre_mix(M * mix_count), identity(M * mix_count), mix_scratch(M * (mix_count + 1U)), x(M * hidden),
               xn(M * hidden), y(M * hidden), hx(M * hidden), hxn(M * hidden), qa(M * q_rank), qan(M * q_rank), q(M * q_width),
@@ -1352,7 +1418,8 @@ struct DeviceDrafter::Impl {
               codes(M * q_width), deltas(M * q_width / 32U), sums(M * q_width / 32U), scores(M * max_experts), route_weights(M * top_k),
               ids(M * top_k), act_codes(M * top_k * inter), shared_codes(M * inter), act_deltas(M * top_k * inter / 32U),
               shared_deltas(M * inter / 32U), act_sums(M * top_k * inter / 32U), shared_sums(M * inter / 32U), raw(M * top_k * hidden),
-              shared_out(M * hidden), r_experts(std::size_t{n} * batch::lane_route_slots),
+              shared_out(M * hidden), ep_local(sharded ? M * hidden : 0U), ep_remote(sharded ? M * hidden : 0U),
+              r_experts(std::size_t{n} * batch::lane_route_slots),
               r_begins(std::size_t{n} * batch::lane_route_slots + 1U), r_rows(M * top_k), r_slots(M * top_k), r_order(M * top_k), r_low(M),
               logits(M * vocab), markov(M * markov_rank), confidence(M) {}
     };
@@ -1364,7 +1431,7 @@ struct DeviceDrafter::Impl {
         check(hipStreamSynchronize(stream), "batch scratch");
         programs.clear();
         bs.reset();
-        bs = std::make_unique<BatchScratch>(lanes);
+        bs = std::make_unique<BatchScratch>(lanes, shard_count < max_experts);
         auto& b = *bs;
         std::vector<float> ident(b.M * mix_count, 0.0F);
         for (std::size_t r = 0; r < b.M; ++r) ident[r * mix_count] = 1.0F;
@@ -1447,12 +1514,41 @@ struct DeviceDrafter::Impl {
         sdown.width = st.inter; sdown.outputs = hidden; sdown.routes = shared_routes; sdown.codes = b.shared_codes.data;
         sdown.deltas = b.shared_deltas.data; sdown.out = b.shared_out.data;
         enqueue_routes_product(st.down_format, sdown, stream);
+        const std::uint32_t slots = lanes * batch::lane_route_slots;
+        const auto& t = s.routed.host;
+        if (shard_count < max_experts) {
+            if (!exchange || world != 2U)
+                throw std::logic_error("ds41 dspark: sharded routed experts require a world=2 rank exchange");
+            STRIX_HIP_LAUNCH_GGL(Wave32, build_ep_routes_kernel, dim3(1), dim3(32), 0, stream, b.ids.data, rows, top_k, shard_first,
+                               shard_count, batch::route_slot_rows, slots, b.r_experts.data, b.r_begins.data, b.r_rows.data,
+                               b.r_slots.data, b.r_order.data, b.r_low.data);
+            check(hipGetLastError(), "ep batch routes launch");
+            GateUpView gu;
+            gu.gate = s.routed.gate.data; gu.up = s.routed.up.data; gu.expert_stride_bytes = t.gate_row_bytes() * t.inter;
+            gu.row_bytes = t.gate_row_bytes(); gu.hidden = hidden; gu.inter = t.inter;
+            gu.routes = RoutesView{b.r_experts.data, b.r_begins.data, b.r_rows.data, b.r_slots.data, slots, batch::route_slot_rows};
+            gu.codes = b.codes.data; gu.deltas = b.deltas.data; gu.limit = t.limit;
+            gu.act_codes = b.act_codes.data; gu.act_deltas = b.act_deltas.data; gu.act_sums = b.act_sums.data;
+            enqueue_gate_up(t.gate_up_format, gu, stream);
+            RoutesProductView down;
+            down.weights = s.routed.down.data; down.expert_stride_bytes = t.down_row_bytes() * hidden; down.row_bytes = t.down_row_bytes();
+            down.width = t.inter; down.outputs = hidden;
+            down.routes = RoutesView{b.r_experts.data, b.r_begins.data, b.r_slots.data, b.r_slots.data, slots, batch::route_slot_rows};
+            down.codes = b.act_codes.data; down.deltas = b.act_deltas.data; down.out = b.raw.data;
+            enqueue_routes_product(t.down_format, down, stream);
+            STRIX_HIP_LAUNCH_GGL(Wave32, ep_reduce_local_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
+                               b.raw.data, b.route_weights.data, b.r_order.data, b.r_low.data, top_k, hidden, b.ep_local.data);
+            check(hipGetLastError(), "ep batch reduce local launch");
+            exchange(stream, b.ep_local.data, b.ep_remote.data, static_cast<std::size_t>(rows) * hidden * sizeof(float));
+            STRIX_HIP_LAUNCH_GGL(Wave32, ep_combine_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
+                               b.shared_out.data, b.ep_local.data, b.ep_remote.data, shard_first == 0U, hidden, out);
+            check(hipGetLastError(), "ep batch combine launch");
+            return;
+        }
         // Routed experts: every lane's own slots (its rows' selections), in one launch.
         STRIX_HIP_LAUNCH_GGL(Wave32, build_lane_routes_kernel, dim3(lanes), dim3(32), 0, stream, b.ids.data, s.experts / 2U, b.r_experts.data,
                            b.r_begins.data, b.r_rows.data, b.r_slots.data, b.r_order.data, b.r_low.data);
         check(hipGetLastError(), "lane routes launch");
-        const std::uint32_t slots = lanes * batch::lane_route_slots;
-        const auto& t = s.routed.host;
         GateUpView gu;
         gu.gate = s.routed.gate.data; gu.up = s.routed.up.data; gu.expert_stride_bytes = t.gate_row_bytes() * t.inter;
         gu.row_bytes = t.gate_row_bytes(); gu.hidden = hidden; gu.inter = t.inter;
@@ -1504,7 +1600,7 @@ struct DeviceDrafter::Impl {
             submit(Part::query, rows, lanes, si, first_request, 0U, [&] {
                 if (si == 0U)
                     for (std::uint32_t li = 0U; li < lanes; ++li)
-                        enqueue_embed_block(token_embd.data, lane_tokens + std::size_t{first_request + li} * token_words, block_size,
+                        enqueue_embed_block(token_embd_ptr(), lane_tokens + std::size_t{first_request + li} * token_words, block_size,
                                             b.streams.data + std::size_t{li} * block_size * stream_width, stream);
                 enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
                                  b.attn_mix.data, stream);
@@ -1554,18 +1650,32 @@ struct DeviceDrafter::Impl {
             const std::int8_t* in_codes = b.codes.data + std::size_t{g.row0} * hidden;
             const float* in_deltas = b.deltas.data + std::size_t{g.row0} * (hidden / 32U);
             float* out = b.logits.data + g.logit_offset;
-            // one rank: the domain's core rows are the first `core` rows of the resident head
-            if (g.core != 0U && bcfg.wide_rows == 32U) q8_rows<32>(output.bytes.data, output, g.core, in_codes, in_deltas, g.rows, out);
-            else if (g.core != 0U && bcfg.wide_rows == 16U) q8_rows<16>(output.bytes.data, output, g.core, in_codes, in_deltas, g.rows, out);
-            else if (g.core != 0U)
+            std::uint32_t cb = 0U, cc = g.core;
+            if (world == 2U) {
+                if (g.own_extras) {  // world == 2 keeps each extras lane in its own single-lane HeadGroup
+                    const auto& lane = pass.lanes[g.lanes.front()];
+                    select_context(lane.sequence);
+                    const auto local = local_rows();
+                    cb = local.core_base; cc = local.core_count;
+                } else {
+                    const std::uint32_t half = (g.core + 1U) / 2U;
+                    cb = rank == 0U ? 0U : half;
+                    cc = rank == 0U ? half : g.core - half;
+                }
+            }
+            const std::uint8_t* w_core = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes;
+            if (cc != 0U && bcfg.wide_rows == 32U) q8_rows<32>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
+            else if (cc != 0U && bcfg.wide_rows == 16U) q8_rows<16>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
+            else if (cc != 0U)
                 for (const auto& part : batch::packed_parts(g.rows, batch::product_rows))
-                    q8_product(output.bytes.data, output, g.core, in_codes, in_deltas, part.first, part.rows, out);
+                    q8_product(w_core, output, cc, in_codes, in_deltas, part.first, part.rows, out);
             if (g.own_extras) {  // each lane's extra ids: its context's packed rows into its context's logits
                 for (const auto lane_idx : g.lanes) {
                     const auto& lane = pass.lanes[lane_idx];
                     if (lane.extras == 0U) continue;
                     select_context(lane.sequence);
                     const auto local = local_rows();
+                    if (local.extra_count == 0U) continue;
                     const std::int8_t* lane_codes = b.codes.data + std::size_t{lane.head_row0} * hidden;
                     const float* lane_deltas = b.deltas.data + std::size_t{lane.head_row0} * (hidden / 32U);
                     q8_product(extra_rows.data + static_cast<std::size_t>(local.extra_base) * output.row_bytes, output, local.extra_count,
@@ -1579,11 +1689,12 @@ struct DeviceDrafter::Impl {
             select_context(lane.sequence);
             std::optional<FullHead> full_scope;
             if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
+            const auto local = local_rows();
             std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
             float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
             float* lane_confidence = b.confidence.data + lane.row0;
             const bool lane_gated =
-                head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * g.core, lane_token, lane_markov,
+                head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * local.core_count, lane_token, lane_markov,
                                               b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence},
                            counts_on ? gate_counts.slot(lane.request) : nullptr);
             gated[lane.request] = static_cast<std::uint8_t>(lane_gated);
@@ -1592,15 +1703,16 @@ struct DeviceDrafter::Impl {
                                  hipMemcpyDeviceToDevice, stream), "batch draft token reply");
             check(hipMemcpyAsync(storage + offsetof(DraftReply, confidence), lane_confidence, lane.depth * sizeof(float),
                                  hipMemcpyDeviceToDevice, stream), "batch draft confidence reply");
-            const auto local = local_rows();
             candidates[lane.request] = local.core_count + local.extra_count;
         }
     }
 };
 
-DeviceDrafter::DeviceDrafter(const Weights& weights) : DeviceDrafter(weights, true) {}
-DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs) : impl_(std::make_unique<Impl>(weights)) {
-    impl_->graphs &= allow_graphs;
+DeviceDrafter::DeviceDrafter(const Weights& weights) : DeviceDrafter(weights, Options{}) {}
+DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs)
+    : DeviceDrafter(weights, Options{.allow_graphs = allow_graphs}) {}
+DeviceDrafter::DeviceDrafter(const Weights& weights, Options options) : impl_(std::make_unique<Impl>(weights, options)) {
+    impl_->graphs &= options.allow_graphs;
 }
 DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
@@ -1777,22 +1889,24 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
         memlog("sequence contexts", m.gtt_mark, one * (count - 1U));
     }
 }
-DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_t sequences) {
+DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_t sequences, Options options) {
     // keep in step with Impl (its members and constructor) and Impl::fresh_context
     Footprint f;
     const auto q8 = [](const Q8WeightGrid& m) { return static_cast<std::uint64_t>(m.bytes.size()); };
     const auto f32 = [](std::span<const float> v) { return static_cast<std::uint64_t>(v.size()) * 4U; };
     const auto f16 = [](const F16Matrix& m) { return static_cast<std::uint64_t>(m.bits.size()) * 2U; };
     f.weights = q8(w.main_proj) + q8(w.output) + f32(w.main_norm) + f32(w.final_norm) + f32(w.confidence) + f16(w.transition_token_embedding) +
-                f16(w.markov_head) + f16(w.token_embd);
+                f16(w.markov_head) + (options.shared_token_embd != nullptr ? std::uint64_t{0} : f16(w.token_embd));
+    const std::uint64_t ec = std::min<std::uint64_t>(options.expert_count, max_experts);
     for (const auto& h : w.stage)
         f.weights += f16(h.hc_attn_fn) + f16(h.hc_ffn_fn) + f32(h.hc_attn_scale) + f32(h.hc_attn_base) + f32(h.hc_ffn_scale) + f32(h.hc_ffn_base) +
                      f32(h.attn_norm) + f32(h.ffn_norm) + f32(h.sinks) + f32(h.q_norm) + f32(h.kv_norm) + q8(h.q_a) + q8(h.q_b) + q8(h.kv) +
-                     q8(h.out_a) + q8(h.out_b) + f32(h.router) + f32(h.bias) + f32(h.bias_image) + h.routed.gate.size() + h.routed.up.size() +
-                     h.routed.down.size() + h.shared.gate.size() + h.shared.up.size() + h.shared.down.size();
+                     q8(h.out_a) + q8(h.out_b) + f32(h.router) + f32(h.bias) + f32(h.bias_image) +
+                     (h.routed.gate.size() + h.routed.up.size() + h.routed.down.size()) * ec / max_experts +
+                     h.shared.gate.size() + h.shared.up.size() + h.shared.down.size();
     using u64 = std::uint64_t;
     const u64 R = Impl::max_rows, B = block_size, K = top_k, slots = Impl::route_slots;
-    u64 e4 = 0, e1 = 0;  // 4-byte and 1-byte elements of the scratch buffers
+    u64 e4 = options.expert_count < max_experts ? 2U * B * hidden : u64{0}, e1 = 0;  // 4-byte and 1-byte elements of the scratch buffers
     e4 += R * main_width + 2U * R * hidden + 2U * (R * main_width / 32U) + 2U * R * head_dim + R * rope_dim + 1U;  // x_main .. zero
     e1 += R * main_width;                                                                                          // codes
     e4 += (B + 1U) + 2U * B * stream_width + 4U * B * mix_count + B * (mix_count + 1U) + 2U * B * hidden + 2U * B * q_rank + 2U * B * q_width +
@@ -1816,8 +1930,11 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
     if (const auto bc = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"));
-        bc.one_pass && std::min(sequences, bc.pass_lanes) >= 2U)
-        f.scratch += batch::scratch_bytes(std::min(sequences, bc.pass_lanes));
+        bc.one_pass && std::min(sequences, bc.pass_lanes) >= 2U) {
+        const auto lanes = std::min(sequences, bc.pass_lanes);
+        f.scratch += batch::scratch_bytes(lanes);
+        if (options.expert_count < max_experts) f.scratch += 2U * static_cast<u64>(lanes) * B * hidden * 4U;
+    }
     // a context: the stage rings, the extra vocabulary ids / head rows and their logits (the active one lives in Impl)
     const u64 context = u64{stages} * window * entry_bytes + 8192U * 4U + 8192U * w.output.row_bytes() + B * 8192U * 4U;
     f.contexts = context * std::max<std::uint32_t>(sequences, 1U);
@@ -1962,7 +2079,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     if (requests.empty()) return {};
     auto& m = *impl_;
     m.settle_group();
-    if (m.world != 1U || requests.size() > sequences())
+    if ((m.world != 1U && !(m.world == 2U && m.shard_count < max_experts)) || requests.size() > sequences())
         throw std::invalid_argument("ds41 dspark independent draft batch geometry");
     const auto selected_before = selected();
     const auto count = requests.size();
@@ -2003,7 +2120,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
         lane_requests[i] = {requests[i].sequence, requests[i].depth, eff_core, eff_extra};
         lane_states[i] = m.lane_state();
     }
-    const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U});
+    const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U, m.shard_count < max_experts});
     m.bstats.reason = schedule.reason;
     // Device-admitted candidate chains: lane i's counts in pinned slot i, tested once after the replies' wait.
     const bool counts_on = m.device_gate();
@@ -2113,7 +2230,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         auto& s = m.stage[si];
         std::uint8_t* const entries = capture ? m.chain_entries(si) : m.block_entries.data;  // capture: kept for block 2
         m.submit(Impl::Part::query, rows, 0U, si, capture, 0U, [&] {
-            if (si == 0U) enqueue_embed_block(m.token_embd.data, m.tokens.data, rows, m.streams.data, m.stream);
+            if (si == 0U) enqueue_embed_block(m.token_embd_ptr(), m.tokens.data, rows, m.streams.data, m.stream);
             enqueue_hc_mixes(m.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, m.mix_scratch.data, m.attn_mix.data,
                              m.stream);
             enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);

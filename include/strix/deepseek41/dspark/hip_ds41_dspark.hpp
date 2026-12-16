@@ -61,11 +61,20 @@ struct DraftTimes {
     double head_ms = 0.0;
 };
 
+struct DeviceDrafterOptions {
+    bool allow_graphs = true;                          // permits STRIX_DS41_DSPARK_GRAPHS when enabled
+    const std::uint16_t* shared_token_embd = nullptr;  // borrowed FP16 [vocab][hidden] on device (skips upload)
+    std::uint32_t expert_first = 0U;                   // first routed expert owned by this rank
+    std::uint32_t expert_count = max_experts;              // routed experts owned by this rank (max_experts or max_experts/2)
+};
+
 class DeviceDrafter {
 public:
-    // Uploads every tensor the drafter reads (draft stages, the target's token embedding and output head).
+    using Options = DeviceDrafterOptions;
+    // Uploads every tensor the drafter reads (or borrows shared_token_embd / shards routed experts per options).
     explicit DeviceDrafter(const Weights& weights);
     DeviceDrafter(const Weights& weights, bool allow_graphs);
+    DeviceDrafter(const Weights& weights, Options options);
     ~DeviceDrafter();
     DeviceDrafter(const DeviceDrafter&) = delete;
     DeviceDrafter& operator=(const DeviceDrafter&) = delete;
@@ -196,7 +205,7 @@ public:
         std::uint64_t weights = 0, scratch = 0, contexts = 0;
         [[nodiscard]] std::uint64_t total() const noexcept { return weights + scratch + contexts; }
     };
-    [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences);
+    [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences, Options options = {});
 
 private:
     // counts: pinned words of a device-admitted candidate chain (nullptr: host form); *gated_out: that form ran.
