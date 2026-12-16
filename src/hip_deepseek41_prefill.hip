@@ -311,14 +311,14 @@ struct LayerTemps {
         temp(olcodes, C * OL, attention, attention);
         temp(oldeltas, C * OL / 32U, attention, attention);
         temp(olsums, C * OL / 32U, attention, attention);
-        if (compact) {
-            const auto elements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * I;
-            temp(sh_gate, elements, ffn, ffn);
-            temp(sh_up, elements, ffn, ffn);
-        }
-        temp(scores, R * c.n_routed_experts, ffn, ffn);
         // Joint split passes may run the shared expert after writing half_own.
         const Phase shared_first = opts.world == 2U && opts.row_split && opts.hybrid_banks ? sum : ffn;
+        if (compact) {
+            const auto elements = std::size_t{ds41::dense_geometry::kPolicy.shared_fast_rows} * I;
+            temp(sh_gate, elements, shared_first, ffn);
+            temp(sh_up, elements, shared_first, ffn);
+        }
+        temp(scores, R * c.n_routed_experts, ffn, ffn);
         temp(sh_codes, R * I, shared_first, ffn);
         temp(sh_deltas, R * I / 32U, shared_first, ffn);
         temp(sh_sums, R * I / 32U, shared_first, ffn);
