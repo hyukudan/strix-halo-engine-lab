@@ -42,6 +42,7 @@
 namespace strix::deepseek41 {
 
 struct BatchSpecOptions {
+    strix::spec::ExpertWindow expert_window{};
     std::string vocabulary = "full";  // ds41::dspark::choose_vocabulary spec, chosen per request from its prompt
     std::uint32_t fixed_rows = 0;     // 0: BatchWindowController; 2..6: every decoding request with room verifies that many
     std::uint32_t prompt_rows = 8;    // prompt rows per request per step (plan_step)
