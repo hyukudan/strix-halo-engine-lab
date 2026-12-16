@@ -286,6 +286,11 @@ void test_moe_schedule() {
     expect(moe_joint_layer(2048, 2048, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2049, joint_bank_limit(4096)) &&
            !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
+    using strix::ds41::joint_lead_rows;
+    static_assert(joint_lead_rows(true, 2048, 2048) == 512);
+    static_assert(!joint_lead_rows(false, 2048, 2048));
+    static_assert(!joint_lead_rows(true, 2040, 2056) && !joint_lead_rows(true, 2056, 2040));
+    static_assert(!joint_lead_rows(true, 1024, 1024));
     using strix::ds41::joint_input_fits;
     expect(moe_joint_layer(511, 513, kAutoJointRows) && !moe_joint_layer(512, 513, kAutoJointRows) &&
            !moe_joint_layer(1024, 1024, kAutoJointRows), "automatic joint crossover");

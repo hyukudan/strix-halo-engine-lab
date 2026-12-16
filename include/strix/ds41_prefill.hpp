@@ -213,6 +213,11 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
+// The peer prefix crosses while the remaining peer and all local rows share one pass.
+// Both ranks must have voted for the full bank and the same two-message protocol.
+inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own) {
+    return paired && peer == 2048U && own == 2048U ? 512U : 0U;
+}
 // The padded send starts immediately after the live peer rows. Only the live
 // peer rows are unpacked, even when the local rank sends more rows.
 [[nodiscard]] constexpr bool joint_input_fits(std::uint32_t peer, std::uint32_t own, std::size_t capacity) {
