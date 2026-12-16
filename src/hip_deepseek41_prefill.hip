@@ -913,17 +913,18 @@ struct DevicePrefill::Impl : LayerTemps {
     // group_rows / ratio + 1 compressed entries; one pair per member, reused by every layer as the solo pair is)
     void prepare_flash_mirrors() {
         const std::uint32_t ratio = min_ratio();
-        const auto make = [&](std::uint32_t capacity, Dev<std::uint16_t>& ring16_out, Dev<std::uint16_t>& kv16_out) {
+        const auto make = [&](std::uint32_t capacity, std::size_t compressed_rows, Dev<std::uint16_t>& ring16_out,
+                              Dev<std::uint16_t>& kv16_out) {
             if (ring16_out.p != nullptr) return;
-            const std::size_t rows = std::size_t{capacity} - options.window_rows - ds41::attn::kWindow;
+            const std::size_t rows = std::max(compressed_rows, std::size_t{capacity} - options.window_rows - ds41::attn::kWindow);
             Dev<std::uint16_t> ring(std::size_t{capacity} * ds41::attn::kHeadDim);
             Dev<std::uint16_t> compressed_mirror(ratio != 0U ? (rows / ratio + 1U) * ds41::attn::kHeadDim : 0U);
             ring.zero(stream);
             ring16_out = std::move(ring);
             kv16_out = std::move(compressed_mirror);
         };
-        make(prefill_capacity, ring16, kv16);
-        for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
+        make(prefill_capacity, options.max_positions, ring16, kv16);
+        for (auto& sq : group) make(sq.prefill_capacity, 0U, sq.ring16, sq.kv16);
         // The flash runs join on the main stream before attention hc_post.
         // On the external route the inactive residual is free for this entire phase.
         const auto flash_partial_elems = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
