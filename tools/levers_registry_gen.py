@@ -81,7 +81,8 @@ SITE_TIERS = {
     "STRIX_F16_Q8A8_ROWS4": "exact",
     "STRIX_F16_Q8A8_COLFAST": "exact",
     # docs/engine/shared-cores.md: the 32-k weight and A stages of the staged forms (30,720 bytes of LDS; value 2 issues
-    # the next stage's loads after the WMMAs) and the per-launch grid rule; the same loads, decodes and chains. Default off.
+    # the next stage's loads after the WMMAs); default off. COLFAST_AUTO selects the grid per launch (default on unless
+    # COLFAST is set). Both keep the same loads, decodes and chains.
     "STRIX_F16_Q8A8_STAGE32": "exact",
     "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
     # docs/engine/shared-cores.md: the 64-k kRows4 form with the next stage's loads issued with no branch around them

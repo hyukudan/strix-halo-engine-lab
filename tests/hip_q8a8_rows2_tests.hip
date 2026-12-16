@@ -302,6 +302,55 @@ int main() {
         {2048U, 512U, 5120U, 1U, 8U, true}, {2048U, 512U, 16384U, 1U, 8U, true}, {2048U, 1024U, 4096U, 1U, 8U, true},
     };
     for (const auto& sh : probes) ok &= run(sh, true);
+    // Unit checks isolating every clause of col_fast_rule() (no GPU launch needed).
+    {
+        struct RuleCase {
+            unsigned outputs, rows, batch;
+            bool expect;
+            const char* why;
+        };
+        const RuleCase rule_cases[] = {
+            {5120U, 1024U, 0U, false, "default batch=0 small-row wide -> rows-fast"},
+            {5120U, 1024U, 1U, false, "batch=1 small-row wide -> rows-fast"},
+            {2048U, 1024U, 2U, true,  "batched wide (isolates batch > 1) -> col-fast"},
+            {5120U, 2048U, 1U, true,  "tall wide (isolates rows > 1024) -> col-fast"},
+            {1024U, 1024U, 1U, true,  "square boundary (isolates count > rows) -> col-fast"},
+            {256U,  1024U, 1U, false, "single column block (count <= 256) -> rows-fast"},
+            {5120U, 128U,  1U, false, "single row block (rows <= 128) -> rows-fast"},
+        };
+        for (const auto& rc : rule_cases) {
+            q8::View v{};
+            v.in = 4096U;
+            v.count = rc.outputs;
+            v.rows = rc.rows;
+            v.batch = rc.batch;
+            if (q8::col_fast_rule(v) != rc.expect) {
+                std::fprintf(stderr, "FAIL col_fast_rule (%s): outputs=%u rows=%u batch=%u\n",
+                             rc.why, rc.outputs, rc.rows, rc.batch);
+                ok = false;
+            }
+        }
+    }
+    // Small-row wide shapes (<= 1024 rows, outputs > rows, single product): col_fast_rule selects rows-fast,
+    // while batched or tall shapes keep column-fast.
+    const Shape small_wide[] = {
+        {1280U, 16384U, 1024U, 1U, 8U, true},
+        {4096U, 5120U, 1024U, 1U, 8U, true},
+        {4096U, 1024U, 1024U, 8U, 8U, true},
+    };
+    for (const auto& sh : small_wide) {
+        q8::View v{};
+        v.in = sh.in;
+        v.count = sh.outputs;
+        v.rows = sh.rows;
+        v.batch = sh.batch;
+        const bool expect_colfast = sh.batch > 1U || sh.rows > 1024U || sh.outputs <= sh.rows;
+        if (q8::col_fast_rule(v) != expect_colfast) {
+            std::fprintf(stderr, "FAIL col_fast_rule in=%u outputs=%u rows=%u batch=%u\n", sh.in, sh.outputs, sh.rows, sh.batch);
+            ok = false;
+        }
+        ok &= run(sh, true);
+    }
     std::printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

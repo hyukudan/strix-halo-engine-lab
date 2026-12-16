@@ -733,7 +733,7 @@ Removal candidates, not proven dead.
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST` | flag | on | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | site | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/shared-cores.md` |
