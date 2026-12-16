@@ -3091,11 +3091,23 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const std::int8_t* routed_codes = nullptr;
     const float* routed_steps = nullptr;
     std::optional<PrefillStagedRawExchange> moe_input_exchange;
+    const char* baseline_value = ::strix::levers::raw("STRIX_DS41_BASELINE");
+    const bool baseline_run = baseline_value && std::strcmp(baseline_value, "1") == 0;
+    const bool skip_norm_sums = !baseline_run &&
+        strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
+    const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
+                               strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", false, strix::EnvFlagMatch::exact);
+    bool staged_on_comm = false;
     std::uint32_t moe_input_rows = 0;  // > 0: a staged MoE input is on the wire (rows of the message)
     // both ranks take the same path (staged_gather and the buffer size are the same on both): the same messages
     const auto begin_moe_input = [&](const Rows& R, std::uint32_t own0, std::uint32_t own_rows, std::uint32_t layer) {
         const std::uint32_t n = std::max(own_rows, Tp - local_of(peer, R.o0));
         const bool rotated = m.routed_rot_lut.replaces(layer);
+        // Fork after routing. Only the rotated path has a separate input image
+        // in the inactive residual. The shared expert reads the original A8.
+        const bool fork_input = rotated && overlap_input;
+        if (fork_input) start_gather();
+        const hipStream_t producer = fork_input ? m.comm_stream : st;
         const auto group = rotated ? 64U : 32U;
         const std::size_t p0 = local_of(peer, R.o0);
         const std::size_t offset = std::size_t{own0} * H;
@@ -3108,7 +3120,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto size = std::size_t{own_rows} * H;
             if (own_rows)
                 check(hip_rot_lut325::stage_a8({own_rows, H, {m.x.p + offset, size}, {codes, size},
-                                                {steps, size / group}}, st), "stage routed input");
+                                                {steps, size / group}}, producer), "stage routed input");
             routed_codes = codes;
             routed_steps = steps;
         } else {
@@ -3124,14 +3136,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         const std::size_t bytes = std::size_t{n} * pf.stride * 4U;
         auto* send = m.staged_gather && m.pack && n > 0U ? static_cast<std::uint32_t*>(prefill_wire.send_staging(bytes)) : nullptr;
         if (send == nullptr) {
-            start_gather();
+            if (!fork_input) start_gather();
             if (rotated) exchange_fields(fields, own_rows, Tp - local_of(peer, R.o0), layer);
             return;
         }
-        hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, st, pf, send);
+        hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, producer, pf, send);
         check(hipGetLastError(), "pack rows");
-        moe_input_exchange.emplace(prefill_wire, st, send, bytes,
+        moe_input_exchange.emplace(prefill_wire, producer, send, bytes,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, ++exchange_seq});
+        staged_on_comm = fork_input;
         moe_input_rows = n;
     };
 
@@ -3676,7 +3689,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             }
             v.codes = (q ? m.qcodes.p : m.xcodes.p) + std::size_t{r0} * n;
             v.deltas = (q ? m.qdeltas.p : m.xdeltas.p) + std::size_t{r0} * n / 32U;
-            v.sums = (q ? m.qsums.p : m.xsums.p) + std::size_t{r0} * n / 32U;
+            // Neither Q8_0 dense nor expert inputs consume the signed group sums.
+            if (!skip_norm_sums) v.sums = (q ? m.qsums.p : m.xsums.p) + std::size_t{r0} * n / 32U;
             v.a8_stride = n;
             if (m.fast_at(q ? 4U : 3U, layer)) {
                 auto& b = q ? m.qr16 : m.x16;
@@ -4900,6 +4914,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         in.deltas = routed_steps;
                     }
                     if (moe_input_rows > 0U) {  // staged at the router: already on the wire
+                        // Local routed codes and scales must also be ready on st.
+                        if (staged_on_comm) join_gather();
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         hipLaunchKernelGGL(unpack_rows_kernel, dim3(moe_input_rows), dim3(256), 0, st, moe_input_pack, recv);
                         check(hipGetLastError(), "unpack rows");

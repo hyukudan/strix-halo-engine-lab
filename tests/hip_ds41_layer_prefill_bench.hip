@@ -242,7 +242,11 @@ void per_row(std::mt19937& rng, std::uint32_t T, int iterations) {
     NormView nv;
     nv.hc_stream = s; nv.mixes = mixes; nv.weight = w; nv.rows = T; nv.n = H; nv.eps = 1e-20F; nv.out = xn; nv.out_stride = H;
     nv.codes = codes; nv.deltas = deltas; nv.sums = sums; nv.a8_stride = H;
-    report("collapse-norm-a8", static_cast<double>(T) * (n * 4 + H * 4 + H + H / 8), time_ms(iterations, [&] { enqueue_norm(nv, nullptr); }));
+    report("collapse-norm-a8", static_cast<double>(T) * (n * 4 + H * 4 + H + H / 4), time_ms(iterations, [&] { enqueue_norm(nv, nullptr); }));
+    NormView no_sums = nv;
+    no_sums.sums = nullptr;
+    report("collapse-norm-a8-no-sums", static_cast<double>(T) * (n * 4 + H * 4 + H + H / 8),
+           time_ms(iterations, [&] { enqueue_norm(no_sums, nullptr); }));
     if (T <= 8) {
         NormView a = nv;
         a.codes = nullptr; a.deltas = nullptr; a.sums = nullptr;

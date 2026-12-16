@@ -115,6 +115,7 @@ __device__ __forceinline__ void site_copies(auto sub, const float* __restrict__ 
 // A8 of one 32-value group held one value per lane (quantize_a8 bitwise): the order-free maximum of
 // |y| (NaN ignored, from 0), delta = amax / 127 (1 for a zero or tiny group), code = rint(y / delta)
 // clamped to +-127 in quantize_a8's max/min form, and the exact integer sum.
+template<bool WriteSum = true>
 __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* delta, std::int32_t* sum) {
     float amax = fmaxf(0.0F, fabsf(y));
     for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, wave));
@@ -126,9 +127,13 @@ __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* d
     rounded = rounded < 127.0F ? rounded : 127.0F;    // std::min(127, .)
     const int c = static_cast<int>(rounded);
     int s = c;
-    for (int d = 16; d; d >>= 1) s = s + __shfl_xor(s, d, wave);
+    if constexpr (WriteSum)
+        for (int d = 16; d; d >>= 1) s = s + __shfl_xor(s, d, wave);
     *code = static_cast<std::int8_t>(c);
-    if (l == 0) { *delta = dl; *sum = s; }
+    if (l == 0) {
+        *delta = dl;
+        if constexpr (WriteSum) *sum = s;
+    }
 }
 
 // ---- RMSNorm ----------------------------------------------------------------------------------------
@@ -163,7 +168,9 @@ __device__ __forceinline__ void norm_emit_weight(const NormView& v, float* out, 
     if (v.f16) v.f16[static_cast<std::size_t>(r) * v.f16_stride + i] = __half_as_ushort(__float2half_rn(y));
     if (codes) {
         const std::size_t g = static_cast<std::size_t>(r) * (v.a8_stride / 32U) + group;
-        a8_group(y, l, codes + static_cast<std::size_t>(r) * v.a8_stride + i, deltas + g, sums + g);
+        auto* code = codes + static_cast<std::size_t>(r) * v.a8_stride + i;
+        if (sums) a8_group(y, l, code, deltas + g, sums + g);
+        else a8_group<false>(y, l, code, deltas + g, nullptr);
     }
 }
 __device__ __forceinline__ void norm_emit(const NormView& v, float* out, std::int8_t* __restrict__ codes, float* __restrict__ deltas,
@@ -2185,7 +2192,7 @@ void enqueue_norm(const NormView& v, void* stream) {
     require(v.weight && v.rows && v.n && v.n % 32U == 0 && chunks <= 32U && (v.x || v.hc_stream) && (v.out || v.codes) &&
                 (!v.f16 || v.f16_stride >= v.n) &&
                 (!v.out || v.out_stride >= v.n) && (!v.x || v.x_stride >= v.n) &&
-                (!v.codes || (v.deltas && v.sums && v.a8_stride >= v.n && v.a8_stride % 32U == 0)) &&
+                (!v.codes || (v.deltas && v.a8_stride >= v.n && v.a8_stride % 32U == 0)) &&
                 (!v.pairs || (v.rope_cos && v.rope_sin && v.positions && v.rope_offset % 2U == 0 && v.rope_offset + 2U * v.pairs <= v.n)),
             "norm view");
     // Up to 8 rows the split form spreads each row over `chunks` blocks; it needs the outputs apart from the

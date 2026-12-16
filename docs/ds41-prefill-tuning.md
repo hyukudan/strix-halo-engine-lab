@@ -1,6 +1,20 @@
 # Experimental exact prefill schedules
 
-Both experiments are off unless their environment switch is exactly `1`.
+The following experiments are off unless their environment switch is exactly `1`.
+
+`STRIX_DS41_PREFILL_OVERLAP_INPUT=1` schedules rotated expert input staging
+and packing on the asynchronous gather stream after routing. The shared
+expert can read its original input in parallel. The main stream waits for
+the gather before consuming the routed input. This requires row splitting
+and excludes grouped passes, tasks and diagnostic timing.
+
+`STRIX_DS41_PREFILL_SKIP_NORM_SUMS=1` omits the signed A8 group sums
+at prefill RMSNorm sites where consumers use only codes and scales.
+The output buffers remain allocated. The HIP layer fixture compares
+the retained values and the layer prefill bench times both forms.
+
+Set either switch to `0` to restore its original schedule. Both honor
+`STRIX_DS41_BASELINE=1`. Native identity and paired timing remain pending.
 
 `STRIX_DS41_PREFILL_SLABS=1` permits attention calls of up to 256 rows. The
 default call limit stays 64. A prefill without an explicit nondefault window
