@@ -529,7 +529,8 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         const Buffer<float> fp_out(std::size_t{pairs} * inter), fp_scratch(std::size_t{pairs} * (inter + hidden) + 16), fp_y(std::size_t{rows} * hidden);
         std::vector<double> a8, fp, stages[6];
         const bool detail = rows >= 1024U && experts <= 512U;
-        const unsigned groups = detail ? std::min(pairs, experts + pairs / strix::hip_rot_lut325::wmma_tile_rows()) : 0U;
+        const unsigned tile_rows = strix::hip_rot_lut325::wmma_tile_rows(pairs, experts);
+        const unsigned groups = detail ? std::min(pairs, experts + pairs / tile_rows) : 0U;
         const Buffer<std::uint32_t> group_count(1), ge(groups), gb(groups + 1U), gr(pairs), gi(pairs), gs(pairs);
         std::size_t touched = 0;
         for (unsigned s = 0; s < samples + 1; ++s) {
@@ -568,7 +569,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             if (detail) {
                 const auto reference = s ? std::vector<float>{} : w.out.read();
                 ok(hipEventRecord(t0, nullptr));
-                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, strix::hip_rot_lut325::wmma_tile_rows(),
+                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, tile_rows,
                     group_count.data(), ge.data(), gb.data(), gr.data(), gs.data(), gi.data()}, nullptr));
                 ok(hipEventRecord(t1, nullptr));
                 run_block(d, w, dx.span(), di.data(), dc.data(), &group_count, &ge, &gb, &gr, &gi,

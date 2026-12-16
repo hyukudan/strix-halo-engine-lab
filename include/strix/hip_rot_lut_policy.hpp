@@ -17,8 +17,11 @@ inline constexpr int kBm64Mode = 5;
     return mode;
 }
 
-[[nodiscard]] inline unsigned wmma_tile_rows() {
-    return wmma_tile_mode() == kBm64Mode ? 64U : core::rot_lut325::kWmmaChunk;
+[[nodiscard]] inline unsigned wmma_tile_rows(unsigned pairs, unsigned routing_experts) {
+    // Dividing the global capacity by the routing population gives the same
+    // mean as scaling both quantities to the local expert bank.
+    if (wmma_tile_mode() == kBm64Mode && !core::rot_lut325::prefer_m16(pairs, routing_experts)) return 64U;
+    return core::rot_lut325::kWmmaChunk;
 }
 
 }  // namespace strix::hip_rot_lut325

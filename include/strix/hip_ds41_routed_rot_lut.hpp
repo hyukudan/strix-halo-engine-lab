@@ -270,7 +270,7 @@ public:
         }
 
         const bool use_wmma = rows >= kWmmaRowThreshold;
-        const unsigned tile_rows = use_wmma ? hip_rot_lut325::wmma_tile_rows() : 0U;
+        const unsigned tile_rows = use_wmma ? hip_rot_lut325::wmma_tile_rows(P, total_experts_) : 0U;
         const unsigned chunk = use_wmma ? core::rot_lut325::kWmmaChunk : (rows == 1U ? 1U : 4U);
         const unsigned max_groups =
             use_wmma ? std::min(P, bank_experts_ + P / tile_rows) : std::min(P, bank_experts_);

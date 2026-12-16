@@ -26,10 +26,11 @@ require a restart. Native bitwise identity and timing are pending.
   Tensor-parallel banks retain the full pair count. This experimental threshold
   has no device qualification.
 - `STRIX_ROT_LUT_WMMA_M16=bm64` opts into 64-row compact descriptors
-  and cooperative HIP integer WMMA unpack. Gate/up requires 16 buckets
-  and a multiple of 16 outputs. Down requires four buckets and a multiple
-  of 64 outputs, or two buckets and a multiple of 128 outputs. Other
-  shapes retain the existing walk. The candidate prefetches independently
+  and cooperative HIP integer WMMA unpack for compacted Down at an
+  estimated 16 or more local pairs per expert. Below that threshold,
+  descriptors retain 32 rows. Down requires four buckets and a multiple
+  of 64 outputs, or two buckets and a multiple of 128 outputs. Gate/up
+  and ineligible WMMA walks use M16. The candidate prefetches independently
   of the pipeline switch. Restart to change modes. Device identity and
   performance qualification are pending.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
