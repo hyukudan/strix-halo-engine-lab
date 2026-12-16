@@ -16,6 +16,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefill_target.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/hip_ds41_k2_experts.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -598,6 +599,7 @@ struct PrefillGroupPlan {
 struct DevicePrefill::Impl : LayerTemps {
     PrefillOptions options;
     ds41::hip_routed_rot_lut::State routed_rot_lut;
+    ds41::k2::Experts k2;  // the batch forward's trellis routed bank (STRIX_DS41_K2_EXPERTS)
     bool external_moe_only = false;
     TargetModel model;
     Plan plan;
@@ -1178,7 +1180,7 @@ struct DevicePrefill::Impl : LayerTemps {
             return dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         };
         ds41::PrefillMoeWeights w;
-        w.external_slots = routed_rot_lut.replaces(layer);
+        w.external_slots = routed_rot_lut.replaces(layer) || k2.replaces(layer);
         if (!w.external_slots) {
             w.gate = weight("gate");
             w.up = weight("up");
@@ -1453,6 +1455,7 @@ namespace {
 // of the batch forward's expert slices. Standalone prefill owns its layout.
 bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
     if (o.trellis != nullptr && o.trellis->replaced.contains(std::string(name))) return true;  // bound trellis site, no Q8_0 copy
+    if (o.k2_experts != nullptr && name.ends_with("_exps.weight")) return true;  // trellis routed bank, no GGUF bank
     return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
 }
 
@@ -1511,6 +1514,19 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
+    if (options.k2_experts) {
+        if (options.world != 1U || options.stream_experts || options.hybrid_banks ||
+            ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
+            throw std::invalid_argument("ds41 prefill: the trellis routed bank (STRIX_DS41_K2_EXPERTS) is a one-node resident "
+                                        "partition without stream_experts, rot-lut banks or W4A4");
+        if (!options.k2_experts->covers_layers(options.first_layer, options.layers))
+            throw std::invalid_argument("ds41 prefill: the trellis routed bank does not cover the prefill's layers");
+        // Its own routed workspace: kRoutedPassRows rows per pass (a pass streams each routed expert once per
+        // kRowChunk of its rows; about 381 KB of split partials per (row, slot): 64 rows = 147 MiB at DS41); the MoE
+        // scratch keeps the configured window.
+        constexpr std::uint32_t kRoutedPassRows = 64U;
+        m.k2 = options.k2_experts->share(kRoutedPassRows);
+    }
     for (unsigned l = 0; l < options.layers; ++l)
         if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))
             throw std::invalid_argument("ds41 prefill: routed bank mask differs from the loaded partition");
@@ -1519,6 +1535,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             const auto l = static_cast<unsigned>(step.layer);
             if (m.routed_rot_lut.replaces(l))
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
+            else if (m.k2.replaces(l)) step.identity = m.k2.identity();
         }
     }
     m.file = std::make_unique<Mapped>(gguf);
@@ -1895,7 +1912,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
-    if (!m.routed_rot_lut.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
+    if (!m.routed_rot_lut.active() && !m.k2.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
         const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
             return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         });
@@ -4821,6 +4838,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const bool w4a4_full = use_w4a4 && w4a4_layer[layer] == ds41::w4a4_cache::kRouteFull;
                 const bool external = w.external_slots || use_w4a4;
                 const ds41::PrefillMoe::SlotPass slot_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                    if (w.external_slots && m.k2.replaces(layer)) {  // one node: the F32 rows, passes of the bank's rows
+                        m.k2.enqueue(layer, piece.source_rows, piece.ids, moe.raw_slots(), piece.rows, w.limit, st);
+                        return;
+                    }
                     if (w.external_slots) {
                         // Split rows already carry the same staged input as decode.
                         const auto capacity = m.routed_rot_lut.capacity();

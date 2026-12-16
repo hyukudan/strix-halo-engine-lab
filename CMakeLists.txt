@@ -9596,7 +9596,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         src/deepseek41/serve/batch_forward_load.hip
         src/deepseek41/serve/batch_forward_verify.hip)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_hip_logprob strix_hip_token_sampling PRIVATE strix_core)
-    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline strix_hip_rot_lut)
+    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline strix_hip_rot_lut strix_ds41_k2_hip)
     target_include_directories(strix_ds41_batch_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_batch_forward)
     add_executable(strix-deepseek41-batch apps/deepseek41_batch_main.cpp)
@@ -10053,7 +10053,7 @@ endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_device_prefill STATIC src/hip_deepseek41_prefill.hip)
     target_link_libraries(strix_ds41_device_prefill PUBLIC strix_ds41_xport strix_ds41_device_forward strix_ds41_prefill_hip strix_ds41_layer_hip
-        strix_ds41_attention_hip strix_dist PRIVATE strix_tiled_core strix_exec)
+        strix_ds41_attention_hip strix_dist strix_ds41_k2_hip PRIVATE strix_tiled_core strix_exec)
     target_include_directories(strix_ds41_device_prefill PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     set_target_properties(strix_ds41_device_prefill PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_ds41_device_prefill PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
