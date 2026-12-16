@@ -696,10 +696,11 @@ void check_lifetimes(const LayerTemps& t) {
 }
 
 // Exercise the actual startup switches in separate processes since the
-// GEMM choice is cached. Only the single-sequence split may take credit.
+// GEMM choice is cached. Grouped credit requires full external coverage.
 void policy(std::uint64_t expected) {
     using strix::deepseek41::DevicePrefill;
-    auto opts = Rank{}.options;
+    Rank rank;
+    auto& opts = rank.options;
     opts.max_rows = 32768U;
     require(DevicePrefill::whole_prompt_row_savings(opts) == expected, "wrong startup credit for GEMM override");
     opts.row_split = false;
@@ -713,8 +714,50 @@ void policy(std::uint64_t expected) {
     opts.first_layer = 0U;
     opts.layers = 40U;
     opts.hybrid_layers.assign(opts.layers, true);
-    require(DevicePrefill::whole_prompt_row_savings(opts) > 0U, "full external TP lost compact row storage");
+    const auto solo = DevicePrefill::whole_prompt_row_savings(opts);
+    require(solo > 0U, "full external TP lost compact row storage");
+    opts.group_members = 8U;
+    require(DevicePrefill::whole_prompt_row_savings(opts) == solo, "group states disabled whole-prompt credit");
+    namespace sc = strix::deepseek41::sched;
+    sc::AutoPrefillRoom room;
+    room.wide_pieces = true;
+    room.whole_row_savings = DevicePrefill::whole_prompt_row_savings(opts);
+    // Available after fixed reservations, including the member states.
+    room.device_free = room.margin + sc::prefill_piece_bytes(opts.max_rows, opts.max_positions) - solo;
+    require(sc::auto_prefill_rows(opts.max_positions, room, opts.max_rows) == opts.max_rows, "group lost split admission");
+    --room.device_free;
+    require(sc::auto_prefill_rows(opts.max_positions, room, opts.max_rows) < opts.max_rows, "group spent the margin");
+    opts.max_rows = 4096U;
+    const auto total = opts.max_rows + 4U * opts.window_rows;
+    const auto store = strix::deepseek41::prefill_row_storage(opts, total, opts.split_min_rows);
+    require(store.exchange == 2080U && DevicePrefill::whole_prompt_row_savings(opts) == store.saved_bytes(total),
+            "grouped 4096-row arena disagrees with startup credit");
+    pool.reset(12U * kGiB, 12U * kGiB);
+    LayerTemps temps;
+    temps.allocate_layer_temps(rank.model, opts, store, 1, true);
+    check_lifetimes(temps);
+    const auto heads = cache::model::dims::n_heads * cache::model::dims::head_dim;
+    require(temps.q.n == opts.chunk_rows * heads && temps.o.n == temps.q.n, "group attention lost chunk capacity");
+    namespace sv = strix::serve;
+    sv::PrefillGroupCapacity cap;
+    cap.members = opts.group_members;
+    cap.rows = opts.chunk_rows;
+    cap.member_rows = opts.group_rows;
+    cap.window_rows = opts.window_rows;
+    cap.local_rows = store.local;
+    cap.split_class_mask = 1U;
+    std::vector<sv::GroupCandidate> prompts;
+    for (unsigned i = 0; i < opts.group_members; ++i) prompts.push_back({i, 24U, i, 3U});
+    const auto planned = [&] { return sv::plan_prefill_group(prompts, {}, {}, 1e9, cap).size(); };
+    require(planned() == 8U, "compact arena declined a C8 burst");
+    cap.local_rows = 8U * 16U - 1U; // each 24-row member restarts with two local windows on rank zero
+    require(planned() == 7U, "group ignored the local row limit");
     opts.hybrid_layers.back() = false;
+    require(!DevicePrefill::whole_prompt_row_savings(opts), "partial grouped TP took credit");
+    opts.expert_tp = false;
+    require(!DevicePrefill::whole_prompt_row_savings(opts), "partial grouped coverage took native credit");
+    opts.group_members = 0U;
+    opts.expert_tp = true;
     require(!DevicePrefill::whole_prompt_row_savings(opts), "partial external TP took credit");
     opts.expert_tp = false;
     opts.world = 1U;

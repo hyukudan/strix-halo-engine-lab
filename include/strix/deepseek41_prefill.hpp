@@ -597,6 +597,7 @@ public:
     [[nodiscard]] static std::uint64_t owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& options,
                                                           std::uint64_t* hybrid_scratch = nullptr);
     // Conservative scratch reduction for the default-window whole-prompt serve candidate.
+    // Groups retain the split credit with full external MoE coverage. Charge group_state_bytes separately.
     [[nodiscard]] static std::uint64_t whole_prompt_row_savings(const PrefillOptions& options);
     [[nodiscard]] double load_seconds() const noexcept;
 
