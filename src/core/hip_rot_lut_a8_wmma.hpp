@@ -433,7 +433,8 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 // Each consumer owns two adjacent K buckets per plane,
 // kept independent through the last step to preserve the integer walk's tree.
 template <class Ops, class Epilogue, unsigned Buckets>
-__global__ __launch_bounds__(256, Buckets == 16 ? 8 : 10) void wmma_walk_bm64(dev::WalkA8 w) {
+__global__ __launch_bounds__(256, Buckets == 16 ? 6 : (Buckets == 4 ? 8 : 10))
+__attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices;
     // With 80 groups (K=5120), each panel packs two columns of 16
@@ -464,13 +465,22 @@ __global__ __launch_bounds__(256, Buckets == 16 ? 8 : 10) void wmma_walk_bm64(de
         asm volatile("" : "+v"(id));
         return id;
     };
+    const unsigned matrix = M == 2 ? tid / 128U : 0U;
+    // A fragment spans four banks. Spread each eight consecutive writers
+    // over eight fragment positions while keeping fixed-bucket reads permuted.
+    const auto weight_cell = [=](unsigned k, unsigned col) {
+        return matrix * L * N + k * N + (col ^ (k * (8U / L)));
+    };
+    const auto activation_row = [](unsigned row, unsigned slot, unsigned f) {
+        return row ^ ((slot & 1U) * 4U + f);
+    };
     __shared__ union Scratch {
         iu8::Fragment b[4][256];
         float partial[4][4][8][32];
     } scratch;
     __shared__ float scales[256];
-    __shared__ iu8::Fragment a[L][4][16];
-    __shared__ float steps[L][16];
+    __shared__ iu8::Fragment a[2][L][4][16];
+    __shared__ float steps[2][L][16];
     __shared__ unsigned inputs[tiles_m * 16U];
 
     #pragma unroll 1
@@ -484,7 +494,6 @@ __global__ __launch_bounds__(256, Buckets == 16 ? 8 : 10) void wmma_walk_bm64(de
 
         // Each matrix owns four waves for gate/up. L16 producers fetch
         // half of each of two panels per wave, otherwise one full panel.
-        const unsigned matrix = M == 2 ? tid / 128U : 0U;
         const auto matrix_tid = [](unsigned id) { return M == 2 ? id % 128U : id; };
         const unsigned id = matrix_tid(local_tid());
         const std::size_t panel = (std::size_t{expert} * w.panels + blockIdx.x * waves * planes +
@@ -500,48 +509,65 @@ __global__ __launch_bounds__(256, Buckets == 16 ? 8 : 10) void wmma_walk_bm64(de
             #pragma unroll 1
             for (unsigned step = 0; step < w.ksteps; ++step) {
                 const auto words = next;
-                const unsigned producer = local_tid();
-                const unsigned cell = (producer % L) * N + matrix_tid(producer) / L + matrix * L * N;
-                scales[cell] = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
-                scratch.b[0][cell] = decode_b_fragment<Format, Ops, 0>(words);
-                scratch.b[1][cell] = decode_b_fragment<Format, Ops, 1>(words);
-                scratch.b[2][cell] = decode_b_fragment<Format, Ops, 2>(words);
-                scratch.b[3][cell] = decode_b_fragment<Format, Ops, 3>(words);
-
                 #pragma unroll
                 for (unsigned t = 0; t < tiles_m; ++t) {
                     if (t && t >= live_m16) break;
+                    // Queue independent A loads before decoding B. L16
+                    // has two fragments per producer, L2 only half a block.
+                    constexpr unsigned chunks = L == 8 ? 2 : 1;
+                    const unsigned writer = local_tid();
+                    iu8::Fragment code[chunks];
+                    float scale[chunks];
+                    #pragma unroll
+                    for (unsigned c = 0; c < chunks; ++c) {
+                        const unsigned i = writer + c * 256U;
+                        if (i >= 16U * L * 4U) continue;
+                        const unsigned row = i / (4U * L), slot = i / 4U % L;
+                        const unsigned g = step * Buckets + plane * L + slot;
+                        const auto at = std::size_t{inputs[t * 16U + row]} * w.groups + g;
+                        code[c] = reinterpret_cast<const iu8::Fragment*>(w.codes + at * rl::kGroup)[i % 4U];
+                        if (i % 4U == 0U) scale[c] = w.steps[at];
+                    }
+                    if (t == 0U) {
+                        const unsigned producer = local_tid();
+                        const unsigned cell = weight_cell(producer % L, matrix_tid(producer) / L);
+                        scales[cell] = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
+                        scratch.b[0][cell] = decode_b_fragment<Format, Ops, 0>(words);
+                        scratch.b[1][cell] = decode_b_fragment<Format, Ops, 1>(words);
+                        scratch.b[2][cell] = decode_b_fragment<Format, Ops, 2>(words);
+                        scratch.b[3][cell] = decode_b_fragment<Format, Ops, 3>(words);
+                    }
+                    #pragma unroll
+                    for (unsigned c = 0; c < chunks; ++c) {
+                        const unsigned i = writer + c * 256U;
+                        if (i >= 16U * L * 4U) continue;
+                        const unsigned row = i / (4U * L), slot = i / 4U % L;
+                        a[t % 2U][slot][i % 4U][activation_row(row, slot, i % 4U)] = code[c];
+                        if (i % 4U == 0U) steps[t % 2U][slot][row] = scale[c];
+                    }
+                    __syncthreads();
+                    // Keep the panel load beyond A's VMEM drain so the
+                    // current WMMA chain can overlap the next fetch.
+                    if (t == 0U && step + 1U < w.ksteps)
+                        next = Format::load(tiles + std::size_t{step + 1U} * Format::kTileBytes, weight_lane);
+
                     #pragma unroll
                     for (unsigned j = 0; j < 2; ++j) {
-                        // Both wave halves consume the same A plane before reuse.
-                        if (j == 0U) {
-                            // Four neighboring threads fetch one A group.
-                            #pragma unroll 1
-                            for (unsigned i = local_tid(); i < 16U * L * 4U; i += 256U) {
-                                const unsigned row = i / (4U * L), slot = i / 4U % L;
-                                const unsigned g = step * Buckets + plane * L + slot;
-                                const auto at = std::size_t{inputs[t * 16U + row]} * w.groups + g;
-                                a[slot][i % 4U][row] =
-                                    reinterpret_cast<const iu8::Fragment*>(w.codes + at * rl::kGroup)[i % 4U];
-                                if (i % 4U == 0U) steps[slot][row] = w.steps[at];
-                            }
-                            __syncthreads();
-                        }
-                        // Start the next panel after the first activation fence.
-                        if (t == 0U && j == 0U && step + 1U < w.ksteps)
-                            next = Format::load(tiles + std::size_t{step + 1U} * Format::kTileBytes, weight_lane);
                         const unsigned consumer = local_tid();
                         const unsigned col = matrix_tid(consumer) / (32U * pairs_per_n) * 16U + consumer % 16U;
                         const unsigned k = consumer / 32U % pairs_per_n * 2U + j;
-                        const unsigned slot = k, b = matrix * L * N + k * N + col;
+                        const unsigned slot = k, b = weight_cell(k, col);
                         // Unit float spacing throughout bias +/- 64*127*127.
                         iu8::Accumulator dot;
                         #pragma unroll
                         for (unsigned e = 0; e < 8; ++e) dot[e] = rl::kDotBias;
-                        auto av = a[slot][0][consumer % 16U], bv = scratch.b[0][b];
+                        const auto read_a = [&](unsigned f) {
+                            return a[t % 2U][slot][f][activation_row(consumer % 16U, slot, f)];
+                        };
+                        auto av = read_a(0), bv = scratch.b[0][b];
                         #pragma unroll
                         for (unsigned f = 1; f < 4; ++f) {
-                            const auto an = a[slot][f][consumer % 16U], bn = scratch.b[f][b];
+                            const auto an = read_a(f), bn = scratch.b[f][b];
                             dot = iu8::signed_k16(av, bv, dot);
                             av = an;
                             bv = bn;
@@ -551,16 +577,18 @@ __global__ __launch_bounds__(256, Buckets == 16 ? 8 : 10) void wmma_walk_bm64(de
                         #pragma unroll
                         for (unsigned e = 0; e < 8; ++e) {
                             const float d = __int_as_float(dot[e]) - rl::kDotBiasFloat;
-                            const float s = scales[b] * steps[slot][2U * e + consumer / 16U % 2U];
+                            const float s = scales[b] * steps[t % 2U][slot][2U * e + consumer / 16U % 2U];
                             acc[e] = fmaf(d, s, acc[e]);
                         }
                         // Consume each completed group before reusing the activation plane.
                         asm volatile("" : : "v"(acc[0]), "v"(acc[1]), "v"(acc[2]),
                                      "v"(acc[3]), "v"(acc[4]), "v"(acc[5]),
                                      "v"(acc[6]), "v"(acc[7]));
-                        if (j == 1U) __syncthreads();
                     }
                 }
+                // Publishing tile t also retires t-1. Drain the last tile
+                // before replacing B or reusing its storage for reduction.
+                __syncthreads();
             }
             const unsigned out_tid = local_tid();
             const unsigned out_wave = out_tid / 32U, out_lane = out_tid % 32U;
