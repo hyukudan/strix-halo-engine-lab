@@ -1484,6 +1484,8 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         const auto status = parse_json(call(service, "GET", "/api/status").body);
         check(at(status, "thinking_tokens").as_int() > 0 && at(status, "answer_tokens").as_int() > 0 &&
               status.find("uniq4") && status.find("loop_interventions"), "guard status");
+        request.set("strix", parse_json(R"({"recheck_threshold":1})"));
+        check(post("/v1/chat/completions", request, service).status == 400, "single-check threshold refused");
         request.set("strix", parse_json(R"({"think_loop_guard":"off"})"));
         check(post("/v1/chat/completions", request, service).status == 200 && !engine.sampling().back().history, "guard off");
         request.set("reasoning_effort", Json(101.0));

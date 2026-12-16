@@ -8,7 +8,68 @@ static void check(bool ok) {
     if (!ok) throw std::runtime_error("thinking loop guard invariant");
 }
 
+static void rechecks() {
+    constexpr unsigned close = 256;
+    const auto bytes = [](unsigned id) { return std::string(1, static_cast<char>(id)); };
+    auto make = [&](unsigned threshold = 3) {
+        return ThinkingLoopGuard(close, 0, {}, {}, {'\n', '.'}, {}, bytes, threshold);
+    };
+    const auto feed = [](strix::SamplingHistory& guard, std::string_view text) {
+        for (char c : text) guard.commit(static_cast<unsigned char>(c));
+    };
+    const auto boost = [](const auto& guard) {
+        const auto patch = guard.patch();
+        check(patch.size <= 17);
+        float value = 0;
+        for (unsigned i = 0; i < patch.size; ++i)
+            if (patch.entries[i].token == close) {
+                check(!value);
+                value = patch.entries[i].delta;
+            }
+        return value;
+    };
+
+    auto genuine = make();
+    feed(genuine, "Solve x = 2.\nWait, x + 3 = 5.\nActually, return new_value + 7.\n");
+    check(!boost(genuine) && genuine.patch().force == UINT32_MAX);
+    feed(genuine, "Wait...\nActually...\nLet me verify 8.\nHold on.\nRe-check.\n");
+    check(!boost(genuine) && genuine.patch().force == UINT32_MAX);
+    feed(genuine, "Let me check nextValue.\nDouble-check.\nLet's verify.\n");
+    check(!boost(genuine) && genuine.patch().force == UINT32_MAX);
+
+    auto loop = make();
+    feed(loop, "Wait... Really? Yes!\n\n");
+    check(!boost(loop));
+    feed(loop, "  ACTUALLY, still true.\n");
+    check(!boost(loop));
+    feed(loop, "Let me double-check the result.");
+    check(boost(loop) == 4.F);
+    feed(loop, "\nHold on, same conclusion!");
+    check(boost(loop) == 8.F);
+    feed(loop, "\nLet's verify again");
+    check(!boost(loop) && loop.patch().force == UINT32_MAX);
+    auto preview = loop.preview();
+    preview->commit('?');
+    check(preview->patch().force == close && loop.patch().force == UINT32_MAX);
+    loop.commit('.');
+    check(loop.patch().force == close);
+    loop.commit(close);
+    check(std::string_view(loop.closure_reason()) == "recheck_plateau");
+    feed(loop, "Wait.\nActually.\nRe-check.\nHold on.\nLet me check.");
+    check(!loop.patch().size && loop.patch().force == UINT32_MAX);
+
+    auto code = make(2);
+    feed(code, "We wait.\nWaiting.\nActuallyUseful.\n```cpp\nWait.\nActually.\nLet me check.\nHold on.\n");
+    check(!code.patch().size && code.patch().force == UINT32_MAX);
+    feed(code, "```\nRe-check.\nDouble-check.");
+    check(boost(code) == 4.F);
+    auto off = make(0);
+    feed(off, "Wait.\nActually.\nHold on.\nRe-check.\nLet me verify.");
+    check(!boost(off) && off.patch().force == UINT32_MAX);
+}
+
 int main() {
+    rechecks();
     using namespace strix::serve;
     using strix::profile::Name;
     check(!thinking_guard_enabled(Name::standard, nullptr));

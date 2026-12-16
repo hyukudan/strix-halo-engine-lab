@@ -1135,7 +1135,16 @@ thinking, including at temperature zero. EXACT and baseline leave it off.
 Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
 Explicit hard budgets remain independent. Penalties and bias precede the
 guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
-`exact_loop`, `ngram_loop`, or `off` when no closure was observed.
+`exact_loop`, `ngram_loop`, `recheck_plateau`, or `off` when no closure was observed.
+
+During thinking, line-initial verification phrases start a re-check episode.
+A new number, variable or identifier resets the streak. At three consecutive
+low-novelty episodes the guard boosts only the end-thinking token at sentence
+breaks. The next episode doubles the boost and the fifth forces closure.
+Fenced code suspends this detector. Set `strix.recheck_threshold` to an integer
+from 2 through 100 to change the starting count, or 0 to disable the detector.
+This lexical heuristic has host test coverage. Task accuracy and device
+performance remain unqualified.
 
 `GET /v1/capabilities` advertises `thinking_budget` and `thinking_budget_policy` only for an executing route.
 

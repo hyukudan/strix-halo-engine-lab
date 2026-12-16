@@ -411,12 +411,12 @@ struct ApiRequestScope {
     const HttpRequest& request;
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
+    std::shared_ptr<SamplingHistory> thinking_guard;
     std::jthread skeleton_worker;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
     bool attempted = false, terminal_taken = false;
-    std::shared_ptr<ThinkingLoopGuard> thinking_guard;
     RepetitionMode loop_guard = RepetitionMode::off;
     bool structured_output = false;
     const ApiConfig& config;
@@ -792,6 +792,7 @@ struct ApiService::Impl {
                 levels.set(std::string(item.word), Json(static_cast<int>(item.level)));
             out.set("reasoning_effort", std::move(levels));
         }
+        if (guard) guard_policy.set("recheck_threshold", Json(3));
         out.set("thinking_loop_guard", std::move(guard_policy));
         out.set("thinking_budget", Json(budgets));
         out.set("thinking_budget_policy", budgets ? Json("thinking-budget-v1") : Json());
@@ -1749,15 +1750,8 @@ struct ApiService::Impl {
         }
         if (api_request_scope) api_request_scope->terminal();
         out.stats = ticket->stats();
-        if (api_request_scope && api_request_scope->thinking_guard) {
-            auto& guard = *api_request_scope->thinking_guard;
-            // Skeleton children have independent histories. Replay only the published parent prefix.
-            if (api_request_scope->skeleton_worker.joinable()) {
-                auto projected = guard.preview();
-                for (auto id : out.token_ids) projected->commit(id);
-                out.closure_reason = static_cast<ThinkingLoopGuard&>(*projected).closure_reason();
-            } else out.closure_reason = guard.closure_reason();
-        }
+        if (api_request_scope && api_request_scope->thinking_guard)
+            out.closure_reason = static_cast<const ThinkingLoopGuard&>(*api_request_scope->thinking_guard).closure_reason();
         if (spec && spec->thinking && out.stats.constraint) {
             if (!out.stats.constraint->forced_ids.empty()) out.closure_reason = "budget";
             else if (out.stats.constraint->phase == "answer" &&
@@ -1859,7 +1853,14 @@ struct ApiService::Impl {
                 const auto budget = job.constraint && job.constraint->thinking ?
                     job.constraint->thinking->reasoning_limit :
                     effort_budget(max_tokens, request_effort(body), static_cast<unsigned>(limit));
-                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens);
+                unsigned threshold = 3;
+                if (const auto* field = options ? options->find("recheck_threshold") : nullptr) {
+                    const auto n = field->is_number() ? exact_integer(field->number_source()) : std::nullopt;
+                    if (!n || *n == 1 || *n > 100)
+                        throw ApiError(400, "invalid_request_error", "expected 0 (off) or 2..100", "strix.recheck_threshold");
+                    threshold = static_cast<unsigned>(*n);
+                }
+                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold);
                 if (api_request_scope) api_request_scope->thinking_guard = guard;
                 job.sampling.history = std::move(guard);
             }
@@ -1956,7 +1957,7 @@ struct ApiService::Impl {
             ticket = std::make_shared<GenerationTicket>();
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
-                                        thinking ? config.reasoning_end_marker : std::string{}};
+                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard};
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
@@ -2100,7 +2101,8 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
-        e.set("closure_reason", Json(o.closure_reason));
+        if (config.thinking_loop_guard || config.numeric_reasoning_effort || (o.constraint && o.constraint->thinking))
+            e.set("closure_reason", Json(o.closure_reason));
         if (o.repetition) e.set("loop_guard", o.repetition->json());
         set_declined_levers(e, o.stats.declined);
         if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
@@ -2114,7 +2116,8 @@ struct ApiService::Impl {
         if (spec && !config.stream_receipts) {
             Json out = Json::object();
             selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
-            if (o) out.set("closure_reason", Json(o->closure_reason));
+            if (o && (config.thinking_loop_guard || spec->thinking))
+                out.set("closure_reason", Json(o->closure_reason));
             if (o) request_declines_json(out, o->stats);
             if (o && o->repetition) out.set("loop_guard", o->repetition->json());
             if (!note.empty()) out.set("note", Json(note));

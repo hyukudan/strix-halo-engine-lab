@@ -118,6 +118,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     };
     const auto single = [&](GenerationJob job, Ids* outline) {
         if (job.sampling.history) job.sampling.history = job.sampling.history->fresh(job.max_tokens);
+        // The planner owns the published thought unless a single-job fallback replaces it.
+        if (published_history) *published_history = job.sampling.history;
         children.submit(queue, std::move(job));
         auto& ticket = children.tickets.back();
         bool done = false;
