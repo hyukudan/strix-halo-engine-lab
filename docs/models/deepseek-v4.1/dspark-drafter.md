@@ -111,14 +111,16 @@ shared planner's window at R rows. The target decides every committed token.
   routed expert segment of the FFN. Position-dependent attention, Engram reads, host
   copies and transport remain eager. Layer timing and tracing disable capture.
   `--no-graphs` vetoes both batch and draft capture, including the existing non-hybrid
-  head. Receipts count submitted segments by route. Cohort steps wider than a single
+  head. Shapes are shared across routes. Each cache falls back to eager after
+  64 recaptures of evicted keys. Receipts count submissions and recaptures by route. Cohort steps wider than a single
   verify window use `cohort_wide`. Native shutdown reports target counts separately
   from drafts. Verify complete IDs, logits and state against eager on both ranks before
   using timing results. Device identity and performance qualification remain open.
 - **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
   drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
   Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,
-  single-head domains and device-gated candidate chains. Ring attention, variable extra rows,
+  single-head domains and device-gated candidate chains. With an active shortlist, head and
+  chain submissions stay eager to preserve capacity for stable stages. Ring attention, variable extra rows,
   transfers and rank exchanges stay outside capture. A failed capture runs eagerly. Launch errors
   propagate. Cohort receipts count graph segments under `draft` (single) and `draft_lanes`
   (packed passes). Native batch reports draft totals at shutdown. The device test
@@ -176,11 +178,11 @@ shared planner's window at R rows. The target decides every committed token.
   (`Drafter::add_context`, `DeviceDrafter::add_vocabulary`). `STRIX_DS41_DSPARK_VOCAB=full|<N>|auto:<dir>|files:...`.
   A restricted vocabulary is a draft-only identity; the target's output is unchanged.
 - **Shortlist head (default on, `STRIX_DS41_DSPARK_SHORTLIST=0` restores the full head; read at construction).** A full-vocabulary
-  `set_vocabulary` of a drafter with one or more contexts on one or two ranks (`world == 1` or `2`) takes the shared shortlist domain
+  `set_vocabulary` of a drafter with one or more contexts on a single rank takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
   `include/strix/spec/dflash/shortlist_head.hpp`). Each context owns its own shortlist domain and packed extra-row
-  buffer; on a two-rank split head (`set_rank(rank, 2, exchange)`), both ranks keep the replicated shortlist domain in
-  lockstep and split `[0, core + extras)` symmetrically across ranks instead of dropping back to the full vocabulary.
+  buffer. Two-rank split heads use the full vocabulary for dynamic domains because
+  prompt history can differ between owners. Explicit restricted vocabularies remain unchanged.
   Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
   per-context extra rows) coalesce into one shared core head pass while each lane scores its own extra rows into its
   own context buffer. The head reads ids `[0, static_rows)` in place from the resident

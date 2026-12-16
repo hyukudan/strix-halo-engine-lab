@@ -730,7 +730,7 @@ void policy(std::uint64_t expected) {
     opts.max_rows = 4096U;
     const auto total = opts.max_rows + 4U * opts.window_rows;
     const auto store = strix::deepseek41::prefill_row_storage(opts, total, opts.split_min_rows);
-    require(store.exchange == 2080U && DevicePrefill::whole_prompt_row_savings(opts) == store.saved_bytes(total),
+    require(store.exchange == total / 2U + 2U * opts.window_rows && DevicePrefill::whole_prompt_row_savings(opts) == store.saved_bytes(total),
             "grouped 4096-row arena disagrees with startup credit");
     pool.reset(12U * kGiB, 12U * kGiB);
     LayerTemps temps;

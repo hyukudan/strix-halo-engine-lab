@@ -12,6 +12,7 @@
 // that their launchers refuse with hipErrorNotSupported, prints a SKIP line, and compares the lane schedule and the
 // input packs with the host reference.
 #include "core/iu4r.hpp"
+#include "ops/glu/glu_device.hpp"
 #include "core/lowprec_hip/rot_lut4_g32_kernels.hpp"
 
 #include <cmath>
@@ -302,7 +303,21 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
         !ok(hipDeviceSynchronize(), "sync") || !codes.down() || !scales.down() || !swiglu_codes.down() ||
         !swiglu_scales.down() || !halves_codes.down() || !halves_scales.down() || !input16.down())
         return false;
-    bool pack = true, pack_swiglu = true, pack_halves = true;
+    // Same device operation and rounding as enqueue_swiglu_f32, with an explicit FP32 store.
+    Mirror<float> materialized(gate.host.size()), separate_scales(swiglu_scales.host.size());
+    Mirror<a8::ActivationWords> separate_codes(swiglu_codes.host.size());
+    if (!materialized.up() || !separate_codes.up() || !separate_scales.up()) return false;
+    strix::ops::glu::launch_swiglu<strix::ops::glu::DeclaredExp, strix::ops::glu::Round::none>(
+        gate.device, up.device, gate.host.size(), kSwigluLimit, materialized.device, nullptr);
+    if (!ok(hipGetLastError(), "swiglu_f32") ||
+        !ok(kr::launch_pack_a8({materialized.device, separate_codes.device, separate_scales.device, kInputs, width},
+                               nullptr), "separate pack_a8") ||
+        !separate_codes.down() || !separate_scales.down()) return false;
+    bool pack = true, pack_halves = true;
+    bool pack_swiglu = std::memcmp(separate_codes.host.data(), swiglu_codes.host.data(),
+                                   separate_codes.host.size() * sizeof(a8::ActivationWords)) == 0 &&
+                       std::memcmp(separate_scales.host.data(), swiglu_scales.host.data(),
+                                   separate_scales.host.size() * sizeof(float)) == 0;
     for (std::size_t m = 0; m < kInputs; ++m) {
         for (std::size_t b = 0; b < blocks; ++b) {
             pack = pack && same_bits(scales.host[m * blocks + b], reference_pack.scales[m * blocks + b]);

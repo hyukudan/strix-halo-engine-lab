@@ -696,19 +696,19 @@ private:
         if (c.dynamic_draft_gate) {
             auto& gate = config.slot_draft_gate;
             gate.enabled = true;
-            gate.min_lanes = 4U;
-            gate.warmup_samples = 3U;
-            gate.ewma_alpha = 0.20;
-            gate.reprobe_interval = 32U;
-            gate.reprobe_hit_interval = 4U;
-            gate.margin = 0.02;
+            gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
+            gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
+            gate.ewma_alpha = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::ewma_alpha;
+            gate.reprobe_interval = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::reprobe_interval;
+            gate.reprobe_hit_interval = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::reprobe_hit_interval;
+            gate.margin = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::margin;
             gate.routed_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::n_routed_experts);
             gate.active_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::num_experts_per_tok);
             // Architectural weight-byte ratios in units of one TP2 routed expert across all layers
             // (used only before live measured round costs converge or under exact_schedule; bandwidth cancels).
-            gate.dense_expert_ratio = 17.4;
-            gate.draft_fixed_expert_ratio = 1.5;
-            gate.draft_slot_expert_ratio = 0.5;
+            gate.dense_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::dense_expert_ratio;
+            gate.draft_fixed_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_fixed_expert_ratio;
+            gate.draft_slot_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_slot_expert_ratio;
         }
     }
     config.prompt_slice = c.capacity;

@@ -371,7 +371,7 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
         engine.table = routed_trial;
         return engine;
     }();
-    const bool trial = startup.allow_pending && startup.profile == p::Name::fast && prompt_tokens >= 2048U &&
+    const bool trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) && prompt_tokens >= 2048U &&
         prompt_tokens <= 12288U && lanes == 1U &&
         std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
     auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
@@ -649,8 +649,12 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     const std::string model_rev = (!model.empty() && probe.gguf_source_revision) ? probe.gguf_source_revision(model) : std::string();
     const std::string eff_model_rev = !model_rev.empty() ? model_rev : infer_source_revision_from_filename(model);
     const bool model_is_1214 = eff_model_rev == strix::deepseek41::pinned_source_revision_1214;
-    const bool allow_45bpw_overlay =
-        !baseline && (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo());
+    if (set(overlay_env) && !zero(overlay_env)) {
+        const auto file = std::filesystem::path(overlay_env).filename().string();
+        if (file == "c-lm4-1214.gguf" || file == "c-nl4-1214.gguf" || file == "c-cb4-1214.gguf")
+            notice("explicit 4.5 bpw overlay " + file + " tier=" + std::string(strix::profile::name(r.profile->profile)) +
+                   " unqualified (gate_v2 pending)");
+    }
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
@@ -658,12 +662,6 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         if (overlay_auto) {
             std::vector<const char*> overlay_candidates;
             if (model_is_1214) {
-                // Keep EXACT 100% intact: 4.5 bpw (CB4/LM4/NL4) overlays are auto-discovered only under FAST/TURBO.
-                if (allow_45bpw_overlay) {
-                    overlay_candidates.push_back("c-lm4-1214.gguf");
-                    overlay_candidates.push_back("c-nl4-1214.gguf");
-                    overlay_candidates.push_back("c-cb4-1214.gguf");
-                }
                 overlay_candidates.push_back("c-u6-1214.gguf");
             }
             overlay_candidates.push_back("c-u6.gguf");

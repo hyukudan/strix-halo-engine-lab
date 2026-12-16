@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x421cc1157ab26aa9ULL},
+{"CMakeLists.txt", 0xba884e750f788588ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -71,7 +71,7 @@
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0x1003c2fb4816b44dULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0x00a07e42735fe2d7ULL},
-{"include/strix/serve/forward_graphs.hpp", 0x12304266c36a93a4ULL},
+{"include/strix/serve/forward_graphs.hpp", 0x49e2f408976662b7ULL},
 {"include/strix/serve/logit_transform_selection.hpp", 0x78892f357e4bf98bULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},
@@ -434,7 +434,7 @@
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
-{"src/serve/cohort_decode.cpp", 0x3bae3205ec05a70eULL},
+{"src/serve/cohort_decode.cpp", 0x1413856297c2d341ULL},
 {"src/serve/cohort_lane_store.cpp", 0xef66451b3848acd0ULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0xf409cba7366f7a4cULL},

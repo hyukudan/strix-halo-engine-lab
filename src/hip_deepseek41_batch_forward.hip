@@ -1871,9 +1871,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // routed experts run, the down rows [H/2 r, H/2 r + H/2) follow in the combine
                 const std::uint32_t hI = I / 2U;
                 if (dense6_active && m.hybrid_scratch.p) {
-                    if (const auto* gate_site = m.hybrid.matrix(s.weights[0])) {
-                        const auto* up_site = m.hybrid.matrix(s.weights[1]);
-                        if (!up_site)
+                    const auto* gate_site = m.hybrid.matrix(s.weights[0]);
+                    const auto* up_site = m.hybrid.matrix(s.weights[1]);
+                    const auto* down_site = m.hybrid.matrix(s.weights[2]);
+                    if (gate_site || up_site || down_site) {
+                        if (!gate_site || !up_site || !down_site)
                             throw std::logic_error("deepseek41: incomplete admitted rot-lut6 split shared expert " + s.weights[0]);
                         float* gate_half = m.hybrid_scratch.p;
                         float* up_half = gate_half + std::size_t{R} * hI;
@@ -2162,7 +2164,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                           "head rows");
                 }
             };
-            const Impl::HeadBinding key{route, stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
+            const Impl::HeadBinding key{stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
                 post.on ? post.sub_low : nullptr, post.on ? post.sub_high : nullptr, post.on ? post.mixes : nullptr,
                 R, fuse_hc};
             const auto enqueue_head = [&] {
@@ -2213,7 +2215,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             };
             // Integer head windows reuse resident scratch in stream order. The copies
             // to full logits, when needed, use the same fixed slices and pitches.
-            auto* programs = m.options.allow_graphs && (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
+            auto* programs = m.options.allow_graphs && m.head_graphs.cache_stats().recaptures < Impl::graph_capacity &&
+                (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
             m.head_graphs.run(programs, 0U, st, enqueue_head);
@@ -2323,7 +2326,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     };
     auto enqueue_plan = [&] {
         const auto& steps = m.plan.steps;
-        const bool capture = m.segment_graphs && !front_cut && !tail && ::strix::serve::capture_eligible({
+        const bool capture = m.segment_graphs && m.segment_graphs->cache_stats().recaptures < Impl::graph_capacity &&
+            !front_cut && !tail && ::strix::serve::capture_eligible({
             .profiling = m.options.layer_timing, .tracing = tr != nullptr});
         for (std::size_t i = first_step; i < steps.size(); ++i) {
             // Q8 projections consume fixed workspace rows. Position-dependent
@@ -2334,7 +2338,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 steps[i + 2].op == Op::q_b && steps[i + 3].op == Op::kv &&
                 !m.trellis_site(steps[i].weights[0]) && !m.trellis_site(steps[i + 3].weights[0]) &&
                 m.trellis_attn.empty()) {
-                auto* programs = m.segment_graphs->programs({R, x_a8, route});
+                auto* programs = m.segment_graphs->programs({R, x_a8});
                 const auto stage = m.options.layers + static_cast<unsigned>(steps[i].layer);
                 m.segment_graphs->run(programs, stage, st, [&] {
                     q_a8 = false;  // reset also on retry after an interrupted recording
@@ -2353,7 +2357,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (layer >= 0 && last < steps.size() && steps[last].op == Op::routed_experts &&
                     steps[last].layer == layer && (split || (steps[i + 1].op == Op::shared_expert &&
                                                             steps[i + 1].layer == layer))) {
-                    auto* programs = m.segment_graphs->programs({R, split ? routes_ready : x_a8, route});
+                    auto* programs = m.segment_graphs->programs({R, split ? routes_ready : x_a8});
                     m.segment_graphs->run(programs, static_cast<std::size_t>(layer), st, [&] {
                         for (auto j = i; j <= last; ++j) (void)enqueue_op(j);
                     });

@@ -75,7 +75,7 @@ void test_admission() {
         {false, true, 1U, 1U, false, "off"},       {true, false, 1U, 1U, false, "explicit-vocabulary"},
         {true, true, 0U, 1U, false, "sequences"},  {true, true, 1U, 0U, false, "world"},
         {true, true, 1U, 3U, false, "world"},      {true, true, 1U, 1U, true, "shortlist"},
-        {true, true, 1U, 2U, true, "shortlist"},   {true, true, 4U, 2U, true, "shortlist"},
+        {true, true, 1U, 2U, false, "split-head"},   {true, true, 4U, 2U, false, "split-head"},
         {true, true, 4U, 1U, true, "shortlist"},   {true, true, 8U, 1U, true, "shortlist"},
     };
     for (const auto& c : cases) {

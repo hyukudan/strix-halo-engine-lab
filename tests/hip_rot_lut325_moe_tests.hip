@@ -346,7 +346,7 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     std::vector<float> coefficients(ids.size());
     for (unsigned r = 0; r < rows; ++r)
         for (unsigned k = 0; k < top; ++k) {
-            ids[r * top + k] = (r * 3U + k * 2U + (r & 1U)) % experts;  // ascending inside a row for 2 top <= experts, shared across rows
+            ids[r * top + k] = (r * 3U + k * 2U + (experts == 2U ? 0U : (r & 1U))) % experts;  // ascending inside a row for 2 top <= experts, shared across rows
             coefficients[r * top + k] = 0.031F * static_cast<float>(1U + (r + k) % 7U);
         }
     const auto expected = host_block(b, x, rows, ids, coefficients, top);
@@ -363,6 +363,16 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     const std::string what = "block inter=" + std::to_string(inter) + " hidden=" + std::to_string(hidden) + " R=" + std::to_string(rows) +
                              (grouped ? " grouped chunk=" : " direct chunk=") + std::to_string(chunk);
     same(actual, expected, what);
+    if (grouped && chunk == rl::kWmmaChunk && experts > 1U) {
+        const auto paired = w.pair_out.read();
+        ok(hipMemset(w.out.data(), 0xff, actual.size() * sizeof(float)));
+        ok(hipMemset(w.pair_out.data(), 0xff, paired.size() * sizeof(float)));
+        run_block(d, w, dx.span(), di.data(), dc.data(), &count, &le, &lb, &lr, &li,
+                  static_cast<unsigned>(l.experts.size()), 4U, nullptr);
+        ok(hipDeviceSynchronize());
+        same(w.pair_out.read(), paired, what + " dot4 vs WMMA pairs");
+        same(w.out.read(), actual, what + " dot4 vs WMMA combine");
+    }
     if (grouped) {
         const unsigned pairs = rows * top;
         std::vector<std::uint32_t> slots(pairs);
@@ -642,16 +652,21 @@ int main(int argc, char** argv) try {
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true);    // a decode step with one expert outside the bank
         walks += 5;
     }
+    // Cross the dispatch threshold with multi-expert CSR and compare both device paths.
+    for (const unsigned rows : {17U, 33U, 48U})
+        block_case(128, 512, 2, rows, 1, true, rl::kWmmaChunk, false);
+    for (const unsigned rows : {16U, 17U, 33U, 48U, 63U, 64U, 65U, 1024U, 4096U})
+        block_case(64, 512, 5, rows, 2, true, rl::kWmmaChunk, false);
     // The routed block at the rank widths of a 4096-wide model with a 1024-wide expert slice.
     block_case(128, 4096, 9, 1, 4, false, 1, true);
     block_case(128, 4096, 9, 6, 4, true, 1, false);
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
-    for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U})
+    for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U, 48U})
         block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=11 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=24 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

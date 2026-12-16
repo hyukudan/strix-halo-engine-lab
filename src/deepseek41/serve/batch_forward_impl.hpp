@@ -245,13 +245,13 @@ struct BatchForward::Impl {
     struct SegmentBinding {
         unsigned rows;
         bool input_ready;
-        exec::GraphRoute route;
         bool operator==(const SegmentBinding&) const = default;
     };
-    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, 16>;
+    // Two input states per cohort width. After a cache worth of recaptures, stay eager.
+    static constexpr std::size_t graph_capacity = 64U;
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity>;
     std::unique_ptr<SegmentGraphs> segment_graphs;
     struct HeadBinding {
-        exec::GraphRoute route;
         const float* stream_rows;
         const float* residual;
         const float* sub;
@@ -262,7 +262,7 @@ struct BatchForward::Impl {
         bool fused;
         bool operator==(const HeadBinding&) const = default;
     };
-    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
     // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
     // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the

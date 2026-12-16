@@ -860,7 +860,7 @@ struct DeviceDrafter::Impl {
 
     template <class Work>
     void submit(Part part, unsigned rows, unsigned lanes, unsigned slot, unsigned a, unsigned b, Work work) {
-        if (graph_enabled()) {
+        if (graph_enabled() && !(sl && (part == Part::chain || part == Part::head))) {
             const Shape key{static_cast<unsigned>(part), rows, lanes, slot, a, b};
             // Bound retained executables even with changing shortlist domains.
             if (programs.size() < 128U || programs.contains(key)) {
@@ -1646,8 +1646,19 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
-    // Both ranks of a 2-rank pair hold replicated head weights and feed identical streams in lockstep:
-    // keep any active shortlist domain intact across world=1 <-> world=2 transitions.
+    // Prompt history can be owner-local. Retire every dynamic domain before a cooperative head.
+    if (world == 2U) {
+        const auto retire = [](auto& ctx) {
+            if (!ctx.sl) return;
+            ctx.sl.reset();
+            ctx.sl_reason = "split-head";
+            ctx.core = vocab;
+            ctx.extra_host.clear();
+            std::fill(ctx.member.begin(), ctx.member.end(), 0U);
+        };
+        retire(*impl_);
+        for (auto& ctx : impl_->parked) retire(ctx);
+    }
 }
 DeviceDrafter::ShortlistStats DeviceDrafter::shortlist_stats() const noexcept {
     const auto& m = *impl_;
@@ -1960,6 +1971,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             throw std::invalid_argument("ds41 dspark independent draft batch member");
     }
     if (m.batch_reply.count < count) {
+        check(hipStreamSynchronize(m.stream), "draft batch growth");
         m.programs.clear();
         m.batch_tokens = Buffer<std::uint32_t>(count * token_words);
         m.batch_rope = Buffer<float>(count * rope_words);

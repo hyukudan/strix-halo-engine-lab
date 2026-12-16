@@ -412,10 +412,20 @@ void test_two_ranks(const Files& f) {
                 strix::dist::Communicator comm({r, 2U, 1U, 88U}, std::move(transports[r]), 64U);
                 std::uint64_t request = 0;
                 DeviceDrafter d(w);
+                d.set_sequences(2U);
+                d.select(1U);
+                d.set_vocabulary(Vocab{});
+                if (r == 1U) {
+                    const std::uint32_t rare[] = {90001U, 90003U};
+                    (void)d.add_vocabulary(rare);
+                }
+                d.select(0U);
                 d.set_rank(r, 2U, [&](void* stream, const void* local, void* remote, std::size_t bytes) {
                     comm.exchange(static_cast<hipStream_t>(stream), local, remote, bytes,
                                   strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::argmax), 0U, request++});
                 });
+                d.select(1U);
+                if (d.shortlist_stats().on) throw std::logic_error("split-head retained owner-local shortlist");
                 d.append_hidden(std::span<const float>(seed).first(static_cast<std::size_t>(128) * main_width), 128);
                 d.append_hidden(std::span<const float>(seed).subspan(static_cast<std::size_t>(128) * main_width), 2);
                 DraftTimes t;
@@ -833,7 +843,9 @@ int main() try {
     test_synthetic();
     if (!f.q2.empty() && !f.dspark.empty()) {
         test_real(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "1", 1);
         test_two_ranks(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "0", 1);
         test_cand(f);
         test_batch_one_pass(f);
         test_markov_gate(f);

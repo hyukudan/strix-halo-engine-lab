@@ -5594,7 +5594,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
         SlotDraftGateLiveCost live_cost;
         if (mixed_costs != nullptr) {
-            if (n <= mixed_costs->verify_ms.size() && mixed_costs->verify_ms[n - 1U] > 0.0)
+            if (n != 0U && n <= mixed_costs->verify_ms.size() && mixed_costs->verify_ms[n - 1U] > 0.0)
                 live_cost.plain_ms = mixed_costs->verify_ms[n - 1U];
             live_cost.extra_row_ms = mixed_costs->row_ms;
             live_cost.proposal_ms = mixed_costs->proposal_ms;

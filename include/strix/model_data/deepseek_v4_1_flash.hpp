@@ -69,6 +69,17 @@ inline constexpr std::int64_t static_rows = 32768;
 inline constexpr std::int64_t default_rows = 8;
 inline constexpr std::int64_t forward_rows = 16;
 inline constexpr std::int64_t physical_rows = 64;
+namespace slot_draft_gate {
+inline constexpr double dense_expert_ratio = 0x1.1666666666666p+4 /* 17.4 */;
+inline constexpr double draft_fixed_expert_ratio = 0x1.8p+0 /* 1.5 */;
+inline constexpr double draft_slot_expert_ratio = 0x1p-1 /* 0.5 */;
+inline constexpr double ewma_alpha = 0x1.999999999999ap-3 /* 0.2 */;
+inline constexpr double margin = 0x1.47ae147ae147bp-6 /* 0.02 */;
+inline constexpr std::int64_t min_lanes = 4;
+inline constexpr std::int64_t reprobe_hit_interval = 4;
+inline constexpr std::int64_t reprobe_interval = 32;
+inline constexpr std::int64_t warmup_samples = 3;
+} // namespace slot_draft_gate
 inline constexpr std::int64_t window_rows = 8;
 } // namespace policy
 } // namespace drafter

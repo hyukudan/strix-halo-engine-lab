@@ -91,8 +91,7 @@ private:
     RouteCounters* previous_;
 };
 
-// Include the caller's route in a reusable graph binding. Launch counters
-// belong to the route under which the executable was installed.
+// Attribute shared executable launches to the caller in scope.
 [[nodiscard]] inline GraphRoute current_graph_route() noexcept {
     return route_counter_detail::route;
 }
@@ -209,7 +208,11 @@ public:
 private:
     [[nodiscard]] GraphRouteCounts* current_counts() const noexcept {
         auto* owner = route_counter_detail::owner;
-        return owner && route_ != GraphRoute::untracked ? &owner->graphs[static_cast<std::size_t>(route_)] : nullptr;
+        // Shared bindings can replay under another caller. Preserve the recording
+        // route for asynchronous launches outside a caller scope.
+        const auto active = current_graph_route();
+        const auto route = active == GraphRoute::untracked ? route_ : active;
+        return owner && route != GraphRoute::untracked ? &owner->graphs[static_cast<std::size_t>(route)] : nullptr;
     }
 
     FusionSiteCounts sites_{};

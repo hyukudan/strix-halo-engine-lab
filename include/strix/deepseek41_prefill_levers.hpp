@@ -268,6 +268,9 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_W4A4_STEPS_AT_LOAD", PrefillLeverClass::reload},  // read once, at load (Impl::prebuild_w4a4_steps)
     {"STRIX_DS41_W4A4_WEIGHT", PrefillLeverClass::reload},  // read once per process (the step tables are searched once)
     {"STRIX_LOAD_HASH_OUT", PrefillLeverClass::reload},
+    {"STRIX_ROT_LUT_PREFILL_ROWS", PrefillLeverClass::reload},
+    {"STRIX_ROT_LUT_WMMA_M16", PrefillLeverClass::cached},
+    {"STRIX_ROT_LUT_WMMA_PIPELINE", PrefillLeverClass::cached},
     {"STRIX_SESSION_CACHE", PrefillLeverClass::reload},
     {"STRIX_SESSION_DIR", PrefillLeverClass::reload},
     {"STRIX_SESSION_DISK", PrefillLeverClass::reload},

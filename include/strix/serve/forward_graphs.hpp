@@ -371,6 +371,8 @@ public:
     ForwardGraphs(ForwardGraphs&&) noexcept = default;
     ForwardGraphs& operator=(ForwardGraphs&&) noexcept = default;
 
+    [[nodiscard]] const exec::WidthGraphLruStats& cache_stats() const noexcept { return cache_.stats(); }
+
     [[nodiscard]] Programs* programs(const Key& key) {
         auto& result = cache_.touch(key);
         if (!result.stages) result.stages.reset(new (std::nothrow) Stage[stages_]);

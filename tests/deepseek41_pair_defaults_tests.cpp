@@ -714,7 +714,7 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
-            if (std::string_view(tier) != "turbo") {
+            {
                 auto trial = args;
                 trial.push_back("--allow-pending");
                 const auto bench = w.run(app, trial);
@@ -727,7 +727,7 @@ void test_d1_request_profile() {
                     check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
                               r->find("decoder_replay")->value == (active ? "512" : "0") &&
                               (!active || r->find("decoder_replay")->status == pr::Status::unqualified),
-                          "only pending routed FAST can benchmark D1 + R512 outside the band");
+                          "pending routed FAST and TURBO can benchmark D1 + R512 outside the band");
                     check(resolve(n, overlay).find("decoder_replay")->value == "0",
                           "routed replay outside the band needs explicit opt-in");
                 }
@@ -1470,20 +1470,34 @@ void test_checkpoint_1214_guard() {
     }
     {
         // B1 1214 dense 4.5 bpw overlay discovery: coexists with unversioned 1017 c-u6.gguf in packs/,
-        // admitted under FAST/TURBO, never auto-admitted under EXACT or baseline.
+        // explicit only on every tier.
         const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
         const std::string lm4 = PACKS + "/c-lm4-1214.gguf";
         World w;
         w.files.insert({model1214, lm4});
         w.gguf_revisions[model1214] = rev1214;
         w.gguf_revisions[lm4] = rev1214;
+        {
+            World bundled = w;
+            const auto u6 = PACKS + "/c-u6-1214.gguf";
+            for (const auto& pack : {u6, PACKS + "/c-nl4-1214.gguf", PACKS + "/c-cb4-1214.gguf"}) {
+                bundled.files.insert(pack);
+                bundled.gguf_revisions[pack] = rev1214;
+            }
+            const auto defaults = bundled.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+            check(value_of(env_of(defaults), "STRIX_DS41_OVERLAY") == u6,
+                  "default profile keeps U6 with all three unqualified packs present");
+        }
         for (const char* prof : {"fast", "turbo"}) {
             const auto r = w.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
             const auto e = env_of(r);
-            check(value_of(e, "STRIX_DS41_OVERLAY") == lm4 && value_of(e, "STRIX_DS41_CB4") == "1",
-                  std::string("1214 ") + prof + " discovers c-lm4-1214.gguf alongside 1017 c-u6.gguf");
-            check(contains(packs_line(r, "overlay"), "overlay source=discovered path=" + lm4 + " reason=c-lm4-1214.gguf found"),
-                  std::string("1214 ") + prof + " reports discovered c-lm4-1214.gguf");
+            check(!e.count("STRIX_DS41_OVERLAY"), "unqualified overlay requires explicit selection");
+            World explicit_pack = w;
+            explicit_pack.env["STRIX_DS41_OVERLAY"] = lm4;
+            const auto chosen = explicit_pack.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            check(contains(packs_line(chosen, "overlay"), "source=explicit path=" + lm4) &&
+                  contains(pd::describe(pd::App::serve, chosen), std::string("tier=") + prof + " unqualified"),
+                  "explicit overlay reports pending gate and tier");
         }
         {
             const auto exact = w.run(pd::App::serve, {model1214, "--profile", "exact", "--rank", "0", "--transport", "usb4auto"});

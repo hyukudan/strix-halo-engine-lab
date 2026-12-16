@@ -69,9 +69,9 @@ The loader checks the following groups independently per active GGUF layer.
 Missing, non-six-bit or shape-incompatible members keep the whole group
 on its incumbent path. Under `STRIX_DS41_BATCH_SHARED=split`, each rank
 uploads only its row half of `ffn_gate_shexp`, `ffn_up_shexp` (`I/2` rows)
-and `ffn_down_shexp` (`H/2` rows), reducing resident shared-expert bytes
-and read bandwidth by half with the same arithmetic as the replicated
-shared expert. Integer launches use the wave-parallel lane schedule
+and `ffn_down_shexp` (`H/2` rows). This halves the matrix rows resident per rank.
+Each rank sends `R * (I/2) * sizeof(float)` bytes of FP32 activations before
+local A8 packing. The net bandwidth effect requires a two-rank measurement. Integer launches use the wave-parallel lane schedule
 (`rows_valu`) up to 8 rows and `tile_iu8` above.
 `STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` (default `0`, unlimited) optionally
 caps the step row count `R` routed to rot-lut6 (e.g. `=4` uses rot-lut6
@@ -102,12 +102,11 @@ python3 tools/ds41_requant/requant.py MODEL.gguf c-lm4-1214.gguf \
 `requant.py` automatically copies `general.source.revision` from `MODEL.gguf`
 (overridable via `--source-revision`) and writes both `general.source.revision`
 and `ds41.requant.source_revision` so checkpoint-revision checks admit the
-overlay only for its matching checkpoint. Under `--profile fast` or `--profile turbo`
-(never under `--profile exact` or `--baseline`), the pair defaults resolver
-auto-discovers revision-tagged 1214 overlays (`c-lm4-1214.gguf`, `c-nl4-1214.gguf`,
-`c-cb4-1214.gguf`, `c-u6-1214.gguf`) ahead of `c-u6.gguf` and sets
-`STRIX_DS41_OVERLAY` + `STRIX_DS41_CB4=1`. `BatchForward` packs every
-`<= 16`-code tensor automatically into CB4 (`STRIX_DS41_BATCH_PACKED=1`).
+overlay only for its matching checkpoint. Automatic discovery checks `c-u6-1214.gguf` before
+`c-u6.gguf` for revision 1214. The 4.5 bpw LM4, NL4 and CB4 packs require
+an explicit `STRIX_DS41_OVERLAY` on every tier pending quality qualification.
+The separate BatchForward rot-lut dense binding requires six-bit sites.
+`STRIX_DS41_BATCH_PACKED=0` disables the default packed batch layout.
 
 ## Code defaults (unset = on)
 

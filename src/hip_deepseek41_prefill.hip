@@ -1510,8 +1510,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const unsigned capacity = options.max_rows ? options.max_rows : options.max_positions;
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
-        std::fprintf(stderr, "ds41 prefill rot-lut: rows=%u workspace_bytes=%llu\n",
-                     m.routed_rot_lut.capacity(), static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()));
     }
     for (unsigned l = 0; l < options.layers; ++l)
         if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))
