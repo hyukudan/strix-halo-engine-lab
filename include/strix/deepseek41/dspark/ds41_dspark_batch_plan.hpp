@@ -278,7 +278,7 @@ struct WeightReads {
     e1 += M * entry_bytes;                                // block_entries
     e1 += M * q_width;                                    // codes (the widest quantized operand: o in o_groups rows)
     e4 += 2U * (M * q_width / 32U);                       // deltas, sums
-    e4 += M * experts + 2U * M * K;                       // scores, route_weights, ids
+    e4 += M * max_experts + 2U * M * K;                       // scores, route_weights, ids
     e1 += M * K * inter + M * inter;                      // act_codes, shared_codes
     e4 += 2U * (M * K * inter / 32U) + 2U * (M * inter / 32U);
     e4 += M * K * hidden + M * hidden;                    // raw, shared_out

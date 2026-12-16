@@ -143,10 +143,10 @@ void test_real(const Files& f) {
     compare_graph(device, 1000U, host1, "draft at position 130, route stats on, graph reused");
     {
         const auto rs = device.route_stats();
-        std::size_t bad = rs.size() != std::size_t{stages} * experts ? 1U : 0U;
+        std::size_t bad = rs.size() != std::size_t{stages} * max_experts ? 1U : 0U;
         for (std::uint32_t s = 0; s < stages && bad == 0U; ++s) {
             std::uint64_t sum = 0;
-            for (std::uint32_t e = 0; e < experts; ++e) sum += rs[std::size_t{s} * experts + e];
+            for (std::uint32_t e = 0; e < max_experts; ++e) sum += rs[std::size_t{s} * max_experts + e];
             bad += sum == 2ULL * block_size * top_k ? 0U : 1U;  // two drafts
         }
         report("route stats: each stage counts 2 drafts x block rows x top_k", bad);

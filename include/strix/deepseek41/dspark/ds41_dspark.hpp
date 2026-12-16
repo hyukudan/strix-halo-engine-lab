@@ -60,7 +60,9 @@ inline constexpr std::uint32_t main_width = target_layers * hidden; // 15360
 inline constexpr auto vocab = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::dims::vocab);  // 129280
 inline constexpr auto markov_rank = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::extras::dspark_markov_rank);  // 256
 inline constexpr std::uint32_t confidence_width = hidden + markov_rank; // 5376
-inline constexpr std::uint32_t experts = 128;
+// The full drafter routes 128 experts per stage; a pruned sidecar stage holds fewer (top_k .. 128 router rows, its
+// routed tensors compacted to the same count). A stage's own count is stage_experts(); buffers size for the maximum.
+inline constexpr std::uint32_t max_experts = 128;
 inline constexpr std::uint32_t top_k = 3;
 inline constexpr std::uint32_t inter = 2304;
 inline constexpr std::uint32_t sinkhorn_iterations = 20;
@@ -191,9 +193,11 @@ struct StageWeights {
     std::span<const float> q_norm;                         // [1280]
     std::span<const float> kv_norm;                        // [512]
     Q8WeightGrid q_a, q_b, kv, out_a, out_b;
-    std::span<const float> router, bias, bias_image;       // [128][5120], [128], [128]
-    ExpertTensors routed, shared;                          // MXFP4 [128] / Q8_0 [1]
+    std::span<const float> router, bias, bias_image;       // [E][5120], [E], [E] (E = 128, or top_k .. 128 pruned)
+    ExpertTensors routed, shared;                          // MXFP4 [E] / Q8_0 [1]
 };
+// Routed experts of one stage: its router rows. The combine split (low ids before high) is half of that count.
+inline std::uint32_t stage_experts(const StageWeights& w) { return static_cast<std::uint32_t>(w.router.size() / hidden); }
 struct Weights {
     Q8WeightGrid main_proj;                                    // [5120][15360]
     std::span<const float> main_norm;                      // [5120]

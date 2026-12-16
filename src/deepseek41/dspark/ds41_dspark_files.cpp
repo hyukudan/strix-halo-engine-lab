@@ -102,8 +102,14 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
         st.shared.gate = L.bytes.at(p + "ffn_gate_shexp.weight"); st.shared.up = L.bytes.at(p + "ffn_up_shexp.weight");
         st.shared.down = L.bytes.at(p + "ffn_down_shexp.weight"); st.shared.hidden = hidden; st.shared.inter = inter;
         if (st.q_a.outputs != q_rank || st.q_b.outputs != q_width || st.kv.outputs != head_dim || st.out_a.outputs != o_width ||
-            st.out_b.outputs != hidden || st.router.size() != static_cast<std::size_t>(experts) * hidden)
+            st.out_b.outputs != hidden || st.router.size() % hidden != 0U)
             throw std::runtime_error("unexpected draft stage geometry");
+        // 128 experts, or a pruned sidecar stage: top_k .. 128 router rows with bias and routed tensors of that count
+        const std::size_t e = stage_experts(st);
+        const std::size_t gate_bytes = st.routed.gate_row_bytes() * inter, down_bytes = st.routed.down_row_bytes() * hidden;
+        if (e < top_k || e > max_experts || st.bias.size() != e || st.bias_image.size() != e || st.routed.gate.size() != e * gate_bytes ||
+            st.routed.up.size() != e * gate_bytes || st.routed.down.size() != e * down_bytes)
+            throw std::runtime_error("unexpected draft stage expert count");
     }
     if (w.main_proj.outputs != hidden || w.output.outputs != vocab || w.token_embd.outputs != vocab || w.markov_head.outputs != vocab ||
         w.confidence.size() != confidence_width)

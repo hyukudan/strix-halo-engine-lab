@@ -15,7 +15,7 @@ namespace {
 
 namespace batch = strix::ds41::dspark::batch;
 using strix::ds41::dspark::block_size;
-using strix::ds41::dspark::experts;
+using strix::ds41::dspark::max_experts;
 using strix::ds41::dspark::o_groups;
 using strix::ds41::dspark::top_k;
 using strix::ds41::dspark::vocab;
@@ -340,10 +340,10 @@ Routes single_draft_routes(const std::uint32_t* ids, unsigned rows, unsigned k_t
 
 void test_lane_routes() {
     std::mt19937 rng(7U);
-    const unsigned S = batch::lane_route_slots, n = batch::lane_entries, split = experts / 2U;
+    const unsigned S = batch::lane_route_slots, n = batch::lane_entries, split = max_experts / 2U;
     for (int trial = 0; trial < 300; ++trial) {
         const unsigned lanes = 1U + draw(rng, batch::max_pass_lanes);
-        const unsigned pool = trial % 3 == 0 ? 4U : trial % 3 == 1 ? 24U : experts;  // few experts: slots of several entries
+        const unsigned pool = trial % 3 == 0 ? 4U : trial % 3 == 1 ? 24U : max_experts;  // few experts: slots of several entries
         std::vector<std::uint32_t> ids(std::size_t{lanes} * n);
         for (unsigned r = 0; r < lanes * block_size; ++r)
             for (unsigned k = 0; k < top_k; ++k) {
