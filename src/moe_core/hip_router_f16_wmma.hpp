@@ -20,28 +20,34 @@
 namespace strix::moe_core::router_f16_wmma::hip {
 inline constexpr unsigned kThreads = kFallbackLanes;
 
+__device__ inline float widen(float value) { return value; }
+__device__ inline float widen(std::uint16_t value) {
+    return __uint_as_float(static_cast<unsigned>(value) << 16U);
+}
+
 // w16[i] = fp16_rne(w[i]) (the _Float16 cast: RNE, overflow to inf); *overflow |= 1 for a finite w whose image is not.
-template <int = 0>  // a template: the header may be included by several translation units
-__global__ __launch_bounds__(kThreads) void convert_kernel(const float* __restrict__ w, _Float16* __restrict__ w16, std::size_t n,
+template <class Weight>
+__global__ __launch_bounds__(kThreads) void convert_kernel(const Weight* __restrict__ w, _Float16* __restrict__ w16, std::size_t n,
                                                            unsigned* overflow) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= n) return;
-    const float v = w[i];
+    const float v = widen(w[i]);
     const _Float16 h = static_cast<_Float16>(v);
     w16[i] = h;
     if (__builtin_isfinite(v) && !__builtin_isfinite(static_cast<float>(h))) atomicOr(overflow, 1U);
 }
 // overflow: one zeroed device word; nonzero after the stream reaches this point = decline the matrix (load guard).
-inline void convert_weights(const float* w, std::uint16_t* w16, std::size_t n, unsigned* overflow, hipStream_t s) {
+template <class Weight>
+inline void convert_weights(const Weight* w, std::uint16_t* w16, std::size_t n, unsigned* overflow, hipStream_t s) {
     if (n == 0U) return;
-    STRIX_HIP_LAUNCH(Rdna3Layout, convert_kernel<0><<<static_cast<unsigned>((n + kThreads - 1U) / kThreads), kThreads, 0, s>>>(
+    STRIX_HIP_LAUNCH(Rdna3Layout, convert_kernel<Weight><<<static_cast<unsigned>((n + kThreads - 1U) / kThreads), kThreads, 0, s>>>(
                                       w, reinterpret_cast<_Float16*>(w16), n, overflow));
 }
 
 // Flagged rows only: y[r][e] in the exact dense rows chain form with the FP32 weights (contract header). Every thread of
 // the block runs the walk (core::f16_dense_tall::exact_rows); flags are cleared for the next call.
-template <int = 0>
-__global__ __launch_bounds__(kThreads) void exact_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+template <class Weight>
+__global__ __launch_bounds__(kThreads) void exact_rows_kernel(const float* __restrict__ x, const Weight* __restrict__ w, float* __restrict__ y,
                                                               unsigned rows, unsigned in, unsigned experts, unsigned* flags) {
     __shared__ unsigned list[kThreads];
     __shared__ unsigned count;
@@ -49,12 +55,12 @@ __global__ __launch_bounds__(kThreads) void exact_rows_kernel(const float* __res
     core::f16_dense_tall::exact_rows(flags, rows, kFallbackSpan, list, &count, [&](unsigned r) __attribute__((always_inline)) {
         const float* xr = x + static_cast<std::size_t>(r) * in;
         for (unsigned e = 0; e < experts; ++e) {
-            const float* we = w + static_cast<std::size_t>(e) * in;
+            const Weight* we = w + static_cast<std::size_t>(e) * in;
 #define GEMV_TREE_THREADS kThreads
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH in
 #define GEMV_TREE_ACTIVATION(feature) xr[feature]
-#define GEMV_TREE_WEIGHT(feature) we[feature]
+#define GEMV_TREE_WEIGHT(feature) widen(we[feature])
 #include "core/gemv_tree.inc"
             if (threadIdx.x == 0U) y[static_cast<std::size_t>(r) * experts + e] = scratch[0];
         }
@@ -72,7 +78,8 @@ inline core::f16_dense_tall::MatrixForm form() { return core::f16_dense_tall::Ma
 
 // y[r][e] (stride experts) of x[r][in] (stride in). w16: convert_weights(w) without overflow; flags: rows uint32 of
 // zeroed device memory (left zero). A shape outside supported() or a launch error throws.
-inline void logits(const float* x, const std::uint16_t* w16, const float* w, float* y, std::uint32_t rows, std::uint32_t in,
+template <class Weight>
+inline void logits(const float* x, const std::uint16_t* w16, const Weight* w, float* y, std::uint32_t rows, std::uint32_t in,
                    std::uint32_t experts, unsigned* flags, hipStream_t s, const unsigned* overflow = nullptr) {
     namespace tall = core::f16_dense_tall;
     if (!supported(rows, in, experts) || w16 == nullptr || w == nullptr || flags == nullptr)
@@ -82,7 +89,7 @@ inline void logits(const float* x, const std::uint16_t* w16, const float* w, flo
     if (overflow) {
         STRIX_HIP_LAUNCH(Rdna3Layout, mark_overflow_rows<0><<<(rows + kThreads - 1U) / kThreads, kThreads, 0, s>>>(flags, rows, overflow));
     }
-    STRIX_HIP_LAUNCH(Rdna3Layout, exact_rows_kernel<0><<<(rows + kFallbackSpan - 1U) / kFallbackSpan, kThreads, 0, s>>>(
+    STRIX_HIP_LAUNCH(Rdna3Layout, exact_rows_kernel<Weight><<<(rows + kFallbackSpan - 1U) / kFallbackSpan, kThreads, 0, s>>>(
                                       x, w, y, rows, in, experts, flags));
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) throw std::runtime_error(std::string("router f16 wmma: ") + hipGetErrorString(e));

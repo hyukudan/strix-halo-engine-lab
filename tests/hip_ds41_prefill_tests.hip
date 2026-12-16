@@ -11,6 +11,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/hip_ds41_prefill.hpp"
+#include "strix/ds41_fast_profile.hpp"
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
@@ -750,7 +751,8 @@ void check_router(const RouterWeights& rw, std::uint32_t rows, unsigned seed, co
     dx.upload(x); dw.upload(rw.weight); db.upload(rw.bias); dbi.upload(rw.bias_image);
     Device<std::uint8_t> dimg(rows);
     dimg.upload(image);
-    const auto run = [&](bool prefill, const std::uint16_t* packed = nullptr, bool wide = true) {
+    const auto run = [&](bool prefill, const std::uint16_t* packed = nullptr, bool wide = true,
+                         RouterImage* cache = nullptr, unsigned* flags = nullptr) {
         Device<float> scores(static_cast<std::size_t>(rows) * rw.experts), weights(static_cast<std::size_t>(rows) * rw.top_k);
         Device<std::uint32_t> ids(static_cast<std::size_t>(rows) * rw.top_k);
         for (std::uint32_t r0 = 0; r0 < rows; r0 += prefill ? rows : 8U) {
@@ -765,14 +767,15 @@ void check_router(const RouterWeights& rw, std::uint32_t rows, unsigned seed, co
                 v.weight_bf16 = packed;
                 v.wide_stage = wide;
             }
-            if (prefill) enqueue_prefill_router(v, nullptr);
+            if (prefill) enqueue_prefill_router(v, nullptr, cache, flags);
             else enqueue_router(v, nullptr);
         }
         check(hipDeviceSynchronize(), "router");
         return std::make_tuple(scores.download(), ids.download(), weights.download());
     };
     // Include a tail shape with losslessly packable weights. Compare all three staging paths.
-    if (rw.hidden == 1056U) {
+    const bool test_wmma = rw.hidden == 1024U && rw.experts == 64U && rows >= fast_profile::dense_min_rows();
+    if (rw.hidden == 1056U || test_wmma) {
         std::vector<float> exact(rw.weight);
         std::vector<std::uint16_t> high(exact.size());
         for (std::size_t i = 0; i < exact.size(); ++i) {
@@ -789,6 +792,27 @@ void check_router(const RouterWeights& rw, std::uint32_t rows, unsigned seed, co
             setenv("STRIX_DS41_PREFILL_ROUTER_V2", mode == 2U ? "1" : "0", 1);
             const auto [s, i, w] = run(true, packed.data, mode != 0U);
             expect(!bit_mismatches(s, ref) && !bit_mismatches(i, ids) && !bit_mismatches(w, weights), "BF16 router parity");
+        }
+        if (test_wmma) {
+            Device<std::uint16_t> half(high.size());
+            Device<unsigned> overflow(1), flags(rows);
+            for (const bool repair : {false, true}) {
+                if (repair) {
+                    exact[0] = 65536.0F;
+                    high[0] = 0x4780U;
+                    dw.upload(exact);
+                    packed.upload(high);
+                }
+                RouterImage cache{half.data, overflow.data};
+                const auto f32 = run(true, nullptr, true, &cache, flags.data);
+                expect(cache.source == dw.data, "F32 router image not built");
+                const auto converted = half.download();
+                const auto bf16 = run(true, packed.data, true, &cache, flags.data);
+                expect(cache.source == packed.data && cache.source_bf16 && converted == half.download() &&
+                       overflow.download()[0] == static_cast<unsigned>(repair), "BF16 router image or overflow mismatch");
+                expect(!bit_mismatches(std::get<0>(f32), std::get<0>(bf16)) && !bit_mismatches(std::get<1>(f32), std::get<1>(bf16)) &&
+                       !bit_mismatches(std::get<2>(f32), std::get<2>(bf16)), "BF16 WMMA router and repair parity");
+            }
         }
         dw.upload(rw.weight);
     }
@@ -1141,7 +1165,7 @@ int main() {
         probe_permlane();
         if (!bench_only) {
             test_synthetic();
-            check_router(synthetic_router(64, 1024, 6, 5), 77, 6, "synthetic");
+            check_router(synthetic_router(64, 1024, 6, 5), 129, 6, "synthetic");
             // experts not a multiple of the 32-expert tile, a 32-element last chunk, one row
             check_router(synthetic_router(40, 1056, 6, 8), 33, 9, "synthetic tails");
             check_router(synthetic_router(40, 1056, 6, 8), 1, 10, "synthetic tails");

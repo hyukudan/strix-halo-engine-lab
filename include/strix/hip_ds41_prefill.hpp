@@ -73,7 +73,8 @@ void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uin
 struct RouterImage {
     std::uint16_t* data;
     unsigned* overflow;
-    const float* source = nullptr;
+    const void* source = nullptr;
+    bool source_bf16 = false;
 };
 // Router of T rows (any count): the decode router's declared arithmetic per row (RouterView of
 // hip_ds41_formats.hpp: scores, ids and weights of every row equal enqueue_router's bitwise).

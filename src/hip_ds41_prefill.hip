@@ -654,21 +654,28 @@ void enqueue_prefill_router(const RouterView& view, void* stream, RouterImage* i
     const bool wide = wide_cache.get();
     RouterView v = view;
     v.wide_stage = wide && view.wide_stage && view.hidden % 4U == 0U && reinterpret_cast<std::uintptr_t>(view.x) % 16U == 0U &&
-                   reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U;
+                   (view.weight_bf16 ? reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U == 0U
+                                     : reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U);
     // STRIX_DS41_PREFILL_ROUTER_V2 (read per call; default on, =0 off): the v2 scores kernel, the same bits
     const char* v2_env = ::strix::levers::raw("STRIX_DS41_PREFILL_ROUTER_V2");
     const bool v2 = !(v2_env && v2_env[0] == '0') && v.wide_stage; // 16-byte staging admitted (alignment, hidden % 4)
     namespace router = strix::moe_core::router_f16_wmma;
-    if (image && flags && v.weight && !v.weight_bf16 && v.wide_stage && v.rows >= fast_profile::dense_min_rows() &&
+    if (image && flags && (v.weight || v.weight_bf16) && v.wide_stage && v.rows >= fast_profile::dense_min_rows() &&
         router::supported(v.rows, v.hidden, v.experts)) {
         check(hipMemsetAsync(flags, 0, v.rows * sizeof(unsigned), queue), "router flags");
-        if (image->source != v.weight) {
-            check(hipMemsetAsync(image->overflow, 0, sizeof(unsigned), queue), "router overflow");
-            router::hip::convert_weights(v.weight, image->data, std::size_t{v.hidden} * v.experts, image->overflow, queue);
-            check(hipGetLastError(), "router image conversion");
-            image->source = v.weight;
-        }
-        router::hip::logits(v.x, image->data, v.weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, image->overflow);
+        const auto launch = [&](const auto* weight) {
+            const bool bf16 = v.weight_bf16 != nullptr;
+            if (image->source != weight || image->source_bf16 != bf16) {
+                check(hipMemsetAsync(image->overflow, 0, sizeof(unsigned), queue), "router overflow");
+                router::hip::convert_weights(weight, image->data, std::size_t{v.hidden} * v.experts, image->overflow, queue);
+                check(hipGetLastError(), "router image conversion");
+                image->source = weight;
+                image->source_bf16 = bf16;
+            }
+            router::hip::logits(v.x, image->data, weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, image->overflow);
+        };
+        if (v.weight_bf16) launch(v.weight_bf16);
+        else launch(v.weight);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (moe_core::route_block_scores_kernel<RouterView, PrefillRouterScore>),
                              dim3(v.rows), dim3(256), 0, queue, v);
         check(hipGetLastError(), "prefill WMMA router launch");
