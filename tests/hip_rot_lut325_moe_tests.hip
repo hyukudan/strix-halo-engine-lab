@@ -256,6 +256,30 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
                                               static_cast<unsigned>(l.experts.size()) + 3U, pairs, false}
                                : rl::PairList{nullptr, dexperts.data(), nullptr, inputs == 1 ? nullptr : drows.data(), pairs, pairs, false},
                        chunk};
+    // Exercise the production device cuts, then compare both walks to the
+    // original expert-major host statement independent of descriptor boundaries.
+    const bool tiled = grouped && !poison && chunk == rl::kWmmaChunk &&
+                       strix::hip_rot_lut325::wmma_tile_rows() == 48U;
+    const unsigned cap = tiled ? std::min(pairs, s.experts + pairs / 48U) : 0U;
+    const Buffer<unsigned> ge(cap), gb(cap + 1U), routes(ids);
+    if (tiled) {
+        ok(strix::hip_rot_lut325::compact_pairs({routes.data(), pairs, top, 0U, s.experts, 48U,
+                                                 dcount.data(), ge.data(), gb.data(), drows.data()}, nullptr));
+        const auto begins = gb.read();
+        const auto experts = ge.read();
+        unsigned group = 0;
+        for (unsigned e = 0; e < s.experts; ++e) {
+            const unsigned n = static_cast<unsigned>(std::count(ids.begin(), ids.end(), e));
+            const unsigned tiles = (n + 47U) / 48U;
+            for (unsigned t = 0; t < tiles; ++t, ++group) {
+                check(group < cap && experts[group] == e, "wrong tiled expert");
+                const unsigned size = begins[group + 1U] - begins[group];
+                check(size == n / tiles + (t < n % tiles) && (size <= 16U) == (n <= 16U), "unbalanced pass");
+            }
+        }
+        check(dcount.read()[0] == group && begins[group] == pairs, "wrong tiled coverage");
+        a.pairs = {dcount.data(), ge.data(), gb.data(), drows.data(), cap, pairs, false};
+    }
     {
         auto bad = a;  // refusals: a short output, a misaligned image, a chunk the kernels do not have
         bad.out = a.out.first(a.out.size() - 1);
@@ -683,13 +707,13 @@ int main(int argc, char** argv) try {
     const bool bm64 = strix::hip_rot_lut325::bm64_mode(strix::hip_rot_lut325::wmma_tile_mode());
     if (strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64GateUpMode) {
         // One expert fixes the descriptor count for both pair formats.
-        for (unsigned count : {16U, 17U, 32U, 33U, 48U, 49U, 64U}) {
+        for (unsigned count : {16U, 17U, 32U, 33U, 48U, 49U, 64U, 65U, 96U, 97U}) {
             walk_case({64, 5120, 1}, count, 1, true, rl::kWmmaChunk, true, false);
             walk_case({64, 2304, 1}, count, 1, true, rl::kWmmaChunk, false, false);
             walks += 2;
         }
         // Compare raw gate/up outputs before requantization can hide a changed bit.
-        // One expert receives 65 rows, exercising the tail and descriptor reuse.
+        // One expert receives 65 rows, exercising two balanced passes.
         for (unsigned columns : {384U, 768U, 5120U}) {
             for (bool clamped : {false, true}) {
                 walk_case({128, columns, 1}, 65, 1, true, rl::kWmmaChunk, true, false, clamped);
@@ -702,7 +726,7 @@ int main(int argc, char** argv) try {
             walk_case({128, 768, 3}, 34, 1, true, rl::kWmmaChunk, gated, false, false, true);
             ++walks;
         }
-        // Both down layouts, with a full BM64 and a partial second tile.
+        // Both down layouts, with multiple cooperative passes.
         for (unsigned inter : {384U, 768U})
             block_case(inter, 3072, 2, 129, 1, true, rl::kWmmaChunk, false);
     }

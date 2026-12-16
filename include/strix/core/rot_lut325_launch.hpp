@@ -256,7 +256,7 @@ struct CompactPairsLaunch {
     const std::uint32_t* ids{};
     unsigned assignments{}, top_k{};
     unsigned first{}, end{};
-    unsigned tile_rows{};  // 0 for one group per active expert, 32 or 64 for WMMA tiles
+    unsigned tile_rows{};  // 0 for one group per active expert, 32 or balanced 48 for WMMA tiles
     std::uint32_t* count{};
     std::uint32_t* experts{};
     std::uint32_t* begins{};

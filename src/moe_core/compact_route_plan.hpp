@@ -86,9 +86,14 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
         starts[tid] = first;
         if (out.expert_offsets) out.expert_offsets[tid] = first;
         const unsigned e = r.first + tid - out.expert_base;
+        // The three-fragment walk streams the panel once per 48 rows. Distribute
+        // the remainder across passes so a hot expert never has an M16 tail.
+        const bool balance = out.tile_rows == 48U && tiles > 1U;
+        const unsigned width = balance ? count / tiles : out.tile_rows;
+        const unsigned extra = balance ? count - width * tiles : 0U;
         for (unsigned tile = 0; tile < tiles; ++tile) {
             out.experts[groups - tiles + tile] = e;
-            out.begins[groups - tiles + tile] = first + tile * out.tile_rows;
+            out.begins[groups - tiles + tile] = first + tile * width + (tile < extra ? tile : extra);
         }
     }
     if (tid == Threads - 1U) {

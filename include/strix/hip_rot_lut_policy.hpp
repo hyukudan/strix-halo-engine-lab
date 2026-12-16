@@ -23,9 +23,8 @@ inline constexpr int kBm64GateUpMode = 6;
 }
 
 [[nodiscard]] inline unsigned wmma_tile_rows() {
-    // Preserve hot groups even in narrow passes. The device picks the
-    // consumer from each descriptor's actual length, including the tail.
-    return bm64_mode(wmma_tile_mode()) ? 64U : core::rot_lut325::kWmmaChunk;
+    // Three 16-row fragments share each cooperative weight load.
+    return bm64_mode(wmma_tile_mode()) ? 48U : core::rot_lut325::kWmmaChunk;
 }
 
 }  // namespace strix::hip_rot_lut325
