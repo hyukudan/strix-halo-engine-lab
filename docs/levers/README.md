@@ -24,7 +24,6 @@ never admit a lever or change its default.
 Name occurs in the tracked tree only at its read site(s): nothing sets, documents, tests or scripts it.
 Removal candidates, not proven dead.
 
-- `STRIX_ATTN_FLASH_SAME_KV`
 - `STRIX_CUDA_COHORT_HEAD_ROWS`
 - `STRIX_CUDA_DECODE_KEY_BLOCK`
 - `STRIX_CUDA_DECODE_PLAN_RECEIPT`
@@ -224,7 +223,7 @@ Removal candidates, not proven dead.
 |---|---|---|---|---|
 | `STRIX_ANYORDER` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_ATTN_FLASH_PF` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_ATTN_FLASH_SAME_KV` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_ATTN_FLASH_SAME_KV` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_ATTN_ROPE_TABLE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ATTN_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_AUX_UNIT` | text | site | unclassified | `docs/engine/serving/aux-lane.md` |
@@ -557,16 +556,20 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_F16_TILED` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_F16_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_FAST_ATTN_Q16` | flag | on | unclassified | `docs/optimizations.json` |
+| `STRIX_DS41_FAST_DENSE_A8` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FAST_DENSE_BATCH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_FAST_DENSE_MIN_ROWS` | text | site | unclassified | `docs/optimizations.json` |
+| `STRIX_DS41_FAST_HC_BF16` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FAST_I4` | flag | off | unclassified | `docs/toggles.es.md` |
 | `STRIX_DS41_FAST_I4_SCOPE` | text | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_DS41_FAST_MOE_DOWN_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/README.es.md` |
 | `STRIX_DS41_FAST_MOE_ORDER` | flag | on | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_DS41_FAST_PROJECTION_WMMA` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_FAST_ROUTER_WMMA` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_FAST_PROJECTION_WMMA` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_ROUTER_WMMA` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_SHARED_A8` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_SINGLE_OB` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FILE_TIER` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
-| `STRIX_DS41_FLASH_POST_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_FLASH_POST_HEAD` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FP16_CACHE` | text | site | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP16_CACHE_READONLY` | flag | off | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP16_TUNE` | text | site | unclassified | `docs/amd-approximate-prefill.md` |
@@ -740,10 +743,10 @@ Removal candidates, not proven dead.
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_F16_Q8A8_STAGE_HOLD` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |

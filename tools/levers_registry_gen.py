@@ -138,6 +138,15 @@ SITE_TIERS = {
     "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # Draft HIP prefill arms. Tier eligibility only, all default off.
+    "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
+    "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",
+    "STRIX_DS41_FAST_SINGLE_OB": "fast",
+    "STRIX_DS41_FAST_HC_BF16": "fast",
+    "STRIX_DS41_FAST_DENSE_A8": "fast",
+    "STRIX_DS41_FAST_SHARED_A8": "fast",
+    "STRIX_DS41_FLASH_POST_HEAD": "fast",
+    "STRIX_ATTN_FLASH_SAME_KV": "exact",
     # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
     # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
     "STRIX_QPF2K_MOE_H_FP16": "fast",
