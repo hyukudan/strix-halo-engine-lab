@@ -8,6 +8,8 @@ namespace strix::cuda::core::rot_lut325 {
 template<class Ops, class Epilogue, unsigned L>
 __global__ void imma_walk(::strix::core::rot_lut325::device::WalkA8 w) {
 #if __CUDA_ARCH__ >= 800
+    // Wait before any early return if this walk is dispatched with PDL.
+    Ops::pdl_wait();
     namespace pair = ::strix::core::rot_lut325;
     using F = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices, W = L / 4;

@@ -652,8 +652,12 @@ static void positioned_resident_reads() {
                 alignas(4096) std::array<std::uint8_t, 4096U * 32U> buf{};
                 pfile.read_exact(off, len, buf.data());
                 if (std::memcmp(buf.data(), expected.bytes() + off, len) != 0) ok.store(false);
+                pfile.read_exact(off + 17U, 4097U, buf.data(), buf.size());
+                if (std::memcmp(buf.data(), expected.bytes() + off + 17U, 4097U) != 0) ok.store(false);
                 std::array<std::uint8_t, 513U> tail{};
                 const std::uint64_t tail_off = expected.size() - tail.size();
+                pfile.read_exact(tail_off, tail.size(), buf.data(), buf.size());
+                if (std::memcmp(buf.data(), expected.bytes() + tail_off, tail.size()) != 0) ok.store(false);
                 pfile.read_exact(tail_off, tail.size(), tail.data());
                 if (std::memcmp(tail.data(), expected.bytes() + tail_off, tail.size()) != 0) ok.store(false);
             });

@@ -142,6 +142,7 @@ struct TierSite::Impl {
         }
     };
     std::vector<PromptLayer> prompt_layers;
+    std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
     DeviceBuffer<unsigned> physical, exported;
     DeviceBuffer<int> logical_slots;
     TierSiteOptions o;
@@ -446,6 +447,7 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
     auto& m = *impl_;
     if (!opt.routed_overlay || !opt.routed_overlay->on() || plan.groups.empty() || opt.slots <= opt.spare_slots)
         throw std::invalid_argument("invalid tiered pack or slot budget");
+    ::strix::cuda::core::l2::reserve_persisting_l2();
     const auto& overlay = *opt.routed_overlay;
     const auto& pack = overlay.admitted_pack();
     const unsigned E = shape.experts;
@@ -694,8 +696,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             enqueue_resident_routes(rv, st);
         }
         auto* next = history ? history->next : nullptr;
-        const auto* prediction = next ? &next->prompt_layers[history->index].window(prompt_position, rows) : nullptr;
-        if (!prediction || prediction->position != prompt_position || prediction->rows != rows) next = nullptr;
+        // L+1 has not seen this window yet. Predict from its preceding full window.
+        const auto* prediction = next && prompt_position >= rows
+            ? &next->prompt_layers[history->index].window(prompt_position - rows, rows) : nullptr;
+        if (!prediction || prediction->position != prompt_position - rows || prediction->rows != rows) next = nullptr;
         // Freeze the logical slot map before TierStream may republish any
         // non-held entries in this arena. The walks only use the snapshot.
         if (next == &m) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
@@ -708,11 +712,16 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             const int layer = static_cast<int>(history->index);
             const auto& ids_next = prediction->demand;
             const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
-            if (status == TS_OK) ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
-            else if (status != TS_E_CAPACITY) ts_check(status, "prefetch routed prompt");
+            if (status == TS_OK) {
+                ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
+                ++m.prompt_prefetches;
+            } else if (status == TS_E_CAPACITY) {
+                ++m.prompt_prefetch_declines;
+            } else ts_check(status, "prefetch routed prompt");
         }
         if (prompt) {
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+            if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
             ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release routed prompt");
             hold.layer = -1;
         }
@@ -1047,6 +1056,9 @@ std::string TierSite::tier3_json() const {
       << ",\"disk_drops\":" << s.disk_drops << ",\"disk_discards\":" << s.disk_discards << ",\"inclusive_kept\":" << s.inclusive_kept
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
       << ",\"lookups\":" << s.lookups << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
+    if (!m.prompt_layers.empty())
+        j << ",\"prompt_prefetches\":" << m.prompt_prefetches
+          << ",\"prompt_prefetch_declines\":" << m.prompt_prefetch_declines;
     j << ",\"bank_keep\":" << (m.three_tier ? m.o.bank_keep : 0U);
 #ifdef SS_DG_MKRES_STATS
     // Held prompt copies are excluded from the token's disk and miss counters.

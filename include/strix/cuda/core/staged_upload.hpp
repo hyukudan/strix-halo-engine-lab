@@ -1,8 +1,9 @@
 #pragma once
+#include "strix/weight/direct_alignment.hpp"
 
 // Shared portable positioned file reader and bounded pinned H2D staging ring for CUDA weight loading.
 // Overlaps multi-threaded positioned/direct NVMe reads (or host unpack) with asynchronous H2D DMA on a
-// dedicated non-blocking copy stream while strictly capping peak pinned staging RAM (default 32 MiB).
+// dedicated non-blocking copy stream with staging sized to the largest indivisible task.
 
 #include <algorithm>
 #include <atomic>
@@ -93,6 +94,7 @@ public:
         }
 #if defined(__linux__)
         direct_fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        direct_align_ = direct_fd_ >= 0 ? ::strix::weight::direct_alignment(direct_fd_) : kAlign;
 #endif
 #endif
     }
@@ -136,26 +138,35 @@ public:
 #endif
     }
 
+    [[nodiscard]] std::uint64_t alignment() const noexcept { return direct_align_; }
+
     // Lock-free positioned read of exactly `bytes` at `offset` into `dst`.
-    void read_exact(std::uint64_t offset, std::uint64_t bytes, void* dst) const {
+    void read_exact(std::uint64_t offset, std::uint64_t bytes, void* dst, std::size_t capacity = 0) const {
         if (bytes == 0U) return;
         if (!is_open()) throw std::runtime_error("staged upload: file is not open");
         const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(dst);
+        // A short head/tail can borrow unused staging space. On EOF or direct
+        // read failure retry only the requested range through the buffered fd.
+        const auto mask = direct_align_ - 1U;
+        const auto head = offset & mask;
+        const auto padded = (head + bytes + mask) & ~mask;
+        if (has_direct() && !(addr & mask) && padded >= bytes &&
+            (padded == bytes || padded <= capacity)) {
 #ifdef _WIN32
-        const bool aligned = direct_ != INVALID_HANDLE_VALUE &&
-                             (offset & (direct_align_ - 1U)) == 0U &&
-                             (bytes & (direct_align_ - 1U)) == 0U &&
-                             (addr & (direct_align_ - 1U)) == 0U;
-        if (aligned && read_overlapped(direct_, offset, bytes, dst)) return;
+            const bool ok = read_overlapped(direct_, offset - head, padded, dst);
+#else
+            const bool ok = read_pread(direct_fd_, offset - head, padded, dst);
+#endif
+            if (ok) {
+                if (head) std::memmove(dst, static_cast<std::uint8_t*>(dst) + head, bytes);
+                return;
+            }
+        }
+#ifdef _WIN32
         if (!read_overlapped(overlapped_, offset, bytes, dst)) {
             throw std::runtime_error("staged upload: positioned ReadFile failed");
         }
 #else
-        const bool aligned = direct_fd_ >= 0 &&
-                             (offset & (kAlign - 1U)) == 0U &&
-                             (bytes & (kAlign - 1U)) == 0U &&
-                             (addr & (kAlign - 1U)) == 0U;
-        if (aligned && read_pread(direct_fd_, offset, bytes, dst)) return;
         if (!read_pread(fd_, offset, bytes, dst)) {
             throw std::runtime_error("staged upload: positioned pread failed");
         }
@@ -171,6 +182,7 @@ private:
 #else
         fd_ = std::exchange(other.fd_, -1);
         direct_fd_ = std::exchange(other.direct_fd_, -1);
+        direct_align_ = std::exchange(other.direct_align_, kAlign);
 #endif
     }
 
@@ -231,6 +243,7 @@ private:
 
     int fd_ = -1;
     int direct_fd_ = -1;
+    std::uint64_t direct_align_ = kAlign;
 #endif
 };
 
@@ -279,7 +292,7 @@ struct UploadChunk {
 #ifdef STRIX_CUDA_STAGED_UPLOAD_HAS_RUNTIME
 
 // Bounded pinned-host staging ring + dedicated non-blocking H2D copy stream.
-// Peak pinned host RAM is strictly `slots * slot_bytes` (default 4 x 8 MiB = 32 MiB), released on `release()` or destruction.
+// Pinned payload is `slots * slot_bytes` (4 x 8 MiB by default, larger for oversized parts), released on `release()` or destruction.
 class PinnedUploadRing {
 public:
     static constexpr std::size_t kDefaultSlots = 4U;
@@ -329,8 +342,12 @@ public:
         if (ranges.empty()) return;
         std::vector<std::pair<std::uint64_t, std::size_t>> layout;
         layout.reserve(ranges.size());
-        for (const auto& r : ranges) layout.emplace_back(r.file_offset, r.bytes);
-        const auto chunks = plan_aligned_chunks(layout, slot_bytes_, PositionedFile::kAlign);
+        std::uint64_t alignment = 1U;
+        for (const auto& r : ranges) {
+            layout.emplace_back(r.file_offset, r.bytes);
+            alignment = std::max(alignment, r.file->alignment());
+        }
+        const auto chunks = plan_aligned_chunks(layout, slot_bytes_, alignment);
         if (chunks.empty()) return;
         ensure_initialized();
 
@@ -338,7 +355,7 @@ public:
             const auto& c = chunks.front();
             const auto& r = ranges[c.range_index];
             Slot& slot = acquire_serial_slot();
-            r.file->read_exact(r.file_offset + c.range_offset, c.bytes, slot.host);
+            r.file->read_exact(r.file_offset + c.range_offset, c.bytes, slot.host, slot_bytes_);
             submit_slot_unlocked(slot, static_cast<std::uint8_t*>(r.device_dst) + c.range_offset, c.bytes);
             return;
         }
@@ -349,7 +366,7 @@ public:
             [&](std::size_t idx, std::uint8_t* staging, void*& device_dst, std::size_t& bytes) {
                 const auto& c = chunks[idx];
                 const auto& r = ranges[c.range_index];
-                r.file->read_exact(r.file_offset + c.range_offset, c.bytes, staging);
+                r.file->read_exact(r.file_offset + c.range_offset, c.bytes, staging, slot_bytes_);
                 device_dst = static_cast<std::uint8_t*>(r.device_dst) + c.range_offset;
                 bytes = c.bytes;
             });

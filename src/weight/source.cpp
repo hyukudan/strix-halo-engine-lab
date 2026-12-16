@@ -30,6 +30,7 @@
 #endif
 #if defined(__linux__)
 #include "posix_read.hpp"
+#include "strix/weight/direct_alignment.hpp"
 #endif
 namespace strix::weight {
 namespace {
@@ -134,6 +135,7 @@ class FileSource final : public Source {
 #elif defined(__linux__)
     mutable std::once_flag direct_once_;
     mutable int direct_fd_ = -1;
+    mutable std::uint64_t direct_align_ = 4096U;
 
     void init_direct_fd() const noexcept {
         std::call_once(direct_once_, [&] {
@@ -148,6 +150,7 @@ class FileSource final : public Source {
                 ::close(fd);
                 return;
             }
+            direct_align_ = direct_alignment(fd);
             direct_fd_ = fd;
         });
     }
@@ -274,7 +277,7 @@ public:
         return direct_handle_ != INVALID_HANDLE_VALUE ? direct_align_ : 1U;
 #else
         init_direct_fd();
-        return direct_fd_ >= 0 ? posix_read::kAlign : 1U;
+        return direct_fd_ >= 0 ? direct_align_ : 1U;
 #endif
     }
 
@@ -304,9 +307,9 @@ public:
             init_direct_fd();
             const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(out.data());
             const bool aligned = direct_fd_ >= 0 &&
-                                 (range.offset & (posix_read::kAlign - 1U)) == 0U &&
-                                 (range.bytes & (posix_read::kAlign - 1U)) == 0U &&
-                                 (addr & (posix_read::kAlign - 1U)) == 0U;
+                                 (range.offset & (direct_align_ - 1U)) == 0U &&
+                                 (range.bytes & (direct_align_ - 1U)) == 0U &&
+                                 (addr & (direct_align_ - 1U)) == 0U;
             bool direct_done = false;
             if (aligned) {
                 auto* dst = reinterpret_cast<std::uint8_t*>(out.data());

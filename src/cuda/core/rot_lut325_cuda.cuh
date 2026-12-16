@@ -108,19 +108,27 @@ struct Warp32Of {
     template<class E>
     static bool supports_imma(const rl::device::WalkA8& w) {
         if (w.rows % 8 || w.lane_shift < 4) return false;
-        cudaFuncAttributes attr{};
-        return cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>) == cudaSuccess && attr.binaryVersion >= 80;
+        static std::atomic<int> supported[64][2]{};
+        int device = -1;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+        auto& entry = supported[device][w.lane_shift == 5];
+        int value = entry.load(std::memory_order_relaxed);
+        if (!value) {
+            cudaFuncAttributes attr{};
+            const auto status = w.lane_shift == 4
+                ? cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>)
+                : cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 32>);
+            if (status != cudaSuccess) return false;
+            value = attr.binaryVersion >= 80 ? 1 : -1;
+            entry.store(value, std::memory_order_relaxed);
+        }
+        return value > 0;
     }
     template<class E>
     static cudaError_t launch_imma(rl::device::WalkA8 w, dim3 grid, cudaStream_t stream)
         requires (!std::is_same_v<std::remove_cv_t<decltype(Tables::x)>, Words8>) {
         // The small-list pass also owns invalid experts and their poison stores.
-        int device = 0, sms = 0;
-        if (const auto err = cudaGetDevice(&device); err != cudaSuccess) return err;
-        if (const auto err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device); err != cudaSuccess)
-            return err;
-        w.burst = rl::select_walk_burst(w.panels, w.ksteps, grid.y, static_cast<unsigned>(sms));
-        grid.x = 1 + (w.panels - 1) / (4 * w.burst);
+        // Reuse the grid and burst planned with the cached SM count in launch_walk_a8.
         rl::device::walk_a8<SparseWalk<Warp32Of>, E, 4><<<grid, 128, 0, stream>>>(w);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
         grid.x = w.rows / 8;

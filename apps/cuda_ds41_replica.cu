@@ -90,6 +90,7 @@
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/cuda/core/l2_policy.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
@@ -1159,6 +1160,7 @@ int main(int argc, char** argv) {
         str("vram_total_gib", caps.device_capped() ? gib_str(caps.vram_total_gib) : std::string("none"));
         str("ram_total_gib", caps.host_capped() ? gib_str(caps.ram_total_gib) : std::string("none"));
         field("vram_margin_gib", caps.vram_margin_gib); field("ram_margin_gib", caps.ram_margin_gib);
+        field("trusted", trusted_slim);
         field("budget_receipt", caps.measuring()); field("budget_sample_ms", budget_sample_ms);
         // the plan itself needs the measured fixed parts (load time: the 'budget' event, stage "plan"); here its rule
         str("budget_plan", !caps.capped() ? std::string("none: today's arena (--vram-expert-gib) and pinned tier (--ram-expert-gib)") :
@@ -1467,7 +1469,7 @@ int main(int argc, char** argv) {
         if (js) js << line << "\n";
     };
     int failures = 0;
-    emit("{\"event\":\"profile\"," + profile_json().substr(1));
+    emit("{\"event\":\"profile\",\"trusted\":" + std::string(trusted_slim ? "true" : "false") + "," + profile_json().substr(1));
     emit("{\"event\":\"drafter_select\"," + drafter_sel.json() + "}");
     // once per request whose speculative phases run plain (the drafter is not loaded)
     const auto note_plain = [&](const std::string& request) {
@@ -1682,7 +1684,7 @@ int main(int argc, char** argv) {
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         // Fixed expert budgets also need the per-arena wide pair scratch.
-        const auto fixed_site_reserve = o.prompt_rows > 256U ? site_reserve : 0ULL;
+        const auto fixed_site_reserve = o.prompt_rows > max_rows ? site_reserve : 0ULL;
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto && !direct_pairs) {
             std::size_t free_b = 0, total_b = 0;
@@ -1877,7 +1879,7 @@ int main(int argc, char** argv) {
                 to.routed_overlay = o.routed_overlay;
                 tier = std::make_unique<TierSite>(shape, to, *pack_plan);
             } else tier = direct_pairs ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
-            if (pairs) emit("{\"event\":\"routed_pack\",\"qualified\":false,\"identity\":" +
+            if (pairs) emit("{\"event\":\"routed_pack\",\"trusted\":" + std::string(trusted_slim ? "true" : "false") + ",\"qualified\":false,\"identity\":" +
                             rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
         DecodeGraphReset graph_destinations{p};
@@ -1991,7 +1993,8 @@ int main(int argc, char** argv) {
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         {
             std::ostringstream os;
-            os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
+            os << "{\"event\":\"loaded\",\"trusted\":" << (trusted_slim ? "true" : "false") << ",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
+               << ",\"l2_persist_bytes\":" << strix::cuda::core::l2::reservation()
                << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
                << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (stream_pairs ? 0U : pairs ? slots : tier->device_bytes() / shape.expert_bytes())
@@ -2950,7 +2953,7 @@ int main(int argc, char** argv) {
             std::ostringstream meta;
             meta << "{\"event\":\"census_request\",\"request_id\":" << census_request
                  << ",\"effective_config\":" << effective_config()
-                 << ",\"binary_sha256\":\"" << census_binary_hash << "\",\"tierstream_archive_sha256\":\"" << STRIX_TIERSTREAM_SHA256
+                 << ",\"trusted\":" << (trusted_slim ? "true" : "false") << ",\"binary_sha256\":\"" << census_binary_hash << "\",\"tierstream_archive_sha256\":\"" << STRIX_TIERSTREAM_SHA256
                  << "\",\"target_admitted_sha256\":\"" << target_sha256
                  << "\",\"draft_identity\":\"" << (census_draft_pinned ? "pinned-name-bytes" : "content") << "\",\"draft_sha256\":\"" << census_draft_hash
                  << "\",\"prompt_fnv1a64\":\"" << hex(prompt_hash)

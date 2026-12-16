@@ -310,6 +310,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | turbo | `docs/optimizations.md` |
 | `STRIX_CUDA_GROUPED_TALL_PLAN_CACHE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_HEAD_PITCHED_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_L2_PERSIST` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_EVICT_FIRST` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_BLOCK_SCALED_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
@@ -327,6 +328,8 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_Q8_TMA` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_QK_ROPE_STORE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_READAHEAD_LANE` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_CUDA_ROTLUT_IMMA` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
+| `STRIX_CUDA_ROTLUT_PREFETCH` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
 | `STRIX_CUDA_ROUTE_TOPK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROWGROUP_PAIRED` | flag | off | exact | `docs/engine/kernels/qsa-rowgroup.md` |
 | `STRIX_CUDA_ROW_SPLIT_COMPACT` | integer | site | unclassified | `docs/optimizations.json` |

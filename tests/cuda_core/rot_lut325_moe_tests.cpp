@@ -617,6 +617,8 @@ int main(int argc, char** argv) try {
     }
     stage_cases();
     // More than one register tile per expert, including a partial final tile.
+    // 4096 input rows, uneven expert lists with partial tiles, 32 lanes per row.
+    walk_case({8, 2048, 11}, 4096, 1, true, rl::kWmmaChunk, false, false);
     walk_case({16, 2048, 7}, 151, 4, true, rl::kWmmaChunk, false, false);
     walk_case({16, 5120, 7}, 151, 4, true, rl::kWmmaChunk, true, false, true);
     walk_case({37, 2048, 7}, 83, 4, true, rl::kWmmaChunk, true, false, true);

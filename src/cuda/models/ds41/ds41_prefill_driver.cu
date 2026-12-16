@@ -762,6 +762,8 @@ struct CudaPrefill::Impl {
     deepseek41::Config cfg;
     LayerCoreGeometry g;
     std::unique_ptr<TensorFile> file;
+    // Bound at load. Graph capture must never drain the upload stream.
+    const std::uint16_t* token_embedding = nullptr;
     std::filesystem::path gguf_path;
     // STRIX_DS41_CUDA_ENGRAM_CHECK=1 at construction, set_engram_check() later: re-read every Engram job (diagnostics)
     bool engram_check = strix::envcfg::flag("STRIX_DS41_CUDA_ENGRAM_CHECK", false);
@@ -1529,21 +1531,22 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
         const std::string p = "blk." + std::to_string(l) + ".";
         const auto& r = m.plan[l];
         auto& w = m.attn_w[l];
-        w.kv_norm = m.file->device_f32(p + "attn_kv_a_norm.weight");
-        w.sinks = m.file->device_f32(p + "attn_sinks.weight");
+        w.kv_norm = m.file->device_f32_async(p + "attn_kv_a_norm.weight");
+        w.sinks = m.file->device_f32_async(p + "attn_sinks.weight");
         if (r.owns_kv) {
-            w.compressor_kv = m.file->device_f16(p + "attn_compressor_kv.weight");
-            if (r.ratio == 2U) w.compressor_gate = m.file->device_f16(p + "attn_compressor_gate.weight");
-            w.compressor_norm = m.file->device_f32(p + "attn_compressor_norm.weight");
-            w.index_k = m.file->device_f16(p + "indexer.attn_k.weight");
-            w.index_k_norm = m.file->device_f32(p + "indexer.k_norm.weight");
+            w.compressor_kv = m.file->device_f16_async(p + "attn_compressor_kv.weight");
+            if (r.ratio == 2U) w.compressor_gate = m.file->device_f16_async(p + "attn_compressor_gate.weight");
+            w.compressor_norm = m.file->device_f32_async(p + "attn_compressor_norm.weight");
+            w.index_k = m.file->device_f16_async(p + "indexer.attn_k.weight");
+            w.index_k_norm = m.file->device_f32_async(p + "indexer.k_norm.weight");
         }
         if (r.owns_index) {
-            w.index_q_b = m.file->device_f16(p + "indexer.attn_q_b.weight");
-            w.index_proj = m.file->device_f16(p + "indexer.proj.weight");
+            w.index_q_b = m.file->device_f16_async(p + "indexer.attn_q_b.weight");
+            w.index_proj = m.file->device_f16_async(p + "indexer.proj.weight");
         }
     }
-    if (m.has_embed()) (void)m.file->device_f16("token_embd.weight");  // the embedding run() reads (LayerCore holds it)
+    if (m.has_embed()) m.token_embedding = m.file->device_f16_async("token_embd.weight");  // the embedding run() reads (LayerCore holds it)
+    m.file->order_uploads(m.st);
     m.dense_bytes = device_buffer_bytes() - dense0;
     m.dense_gib = double(m.dense_bytes) / double(1ULL << 30);
     // Prefill retains its row capacity; decode-only bounds query rows independently of context history.
@@ -2795,7 +2798,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             bind(i);
             DeviceBuffer<std::uint32_t> dtok(T);
             STRIX_CUDA_CHECK(cudaMemcpyAsync(dtok.get(), runs[i].tokens.data(), std::size_t{T} * 4U, cudaMemcpyHostToDevice, st));
-            F16Weights table{m.file->device_f16("token_embd.weight"), c.vocab_size, H};
+            F16Weights table{m.token_embedding, c.vocab_size, H};
             enqueue_embed({table, dtok.get(), T, stream, nullptr}, st);
             Q->image.splice(items[i].embeds, runs[i].extras, stream, st);
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
@@ -4647,7 +4650,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             STRIX_CUDA_CHECK(cudaMemcpyAsync(D.pos.get(), hpos, std::size_t{R} * 8U, cudaMemcpyHostToDevice, st));
             if (embed) {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.tokens.get(), htok, std::size_t{R} * 4U, cudaMemcpyHostToDevice, st));
-                enqueue_embed({{m.file->device_f16("token_embd.weight"), V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
+                enqueue_embed({{m.token_embedding, V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
                 m.seq0().image.splice(io.embeds, extras, b.stream.get(), st);
             } else {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.stream.get(), D.io_in.get(), std::size_t{R} * SR * 4U, cudaMemcpyHostToDevice, st));

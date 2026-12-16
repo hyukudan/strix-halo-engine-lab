@@ -11,6 +11,7 @@
 
 #if __has_include(<cuda_runtime_api.h>)
 #include <cuda_runtime_api.h>
+#include "strix/env_flags.hpp"
 #define STRIX_CUDA_L2_POLICY_HAS_RUNTIME 1
 #endif
 
@@ -51,6 +52,12 @@ struct WindowPlan {
 
 #ifdef STRIX_CUDA_L2_POLICY_HAS_RUNTIME
 
+inline bool hint_ok(cudaError_t status) noexcept {
+    if (status == cudaSuccess) return true;
+    if (cudaPeekAtLastError() == status) (void)cudaGetLastError();
+    return false;
+}
+
 struct DeviceLimits {
     std::size_t max_window = 0;
     std::size_t max_persisting = 0;
@@ -64,38 +71,47 @@ struct DeviceLimits {
     int win = max_window_cache[dev].load(std::memory_order_relaxed);
     if (win == 0) {
         int attr = 0;
-        win = cudaDeviceGetAttribute(&attr, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess && attr > 0 ? attr : -1;
+        win = hint_ok(cudaDeviceGetAttribute(&attr, cudaDevAttrMaxAccessPolicyWindowSize, dev)) && attr > 0 ? attr : -1;
         max_window_cache[dev].store(win, std::memory_order_relaxed);
     }
     int persist = max_persist_cache[dev].load(std::memory_order_relaxed);
     if (persist == 0) {
         int attr = 0;
-        persist = cudaDeviceGetAttribute(&attr, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess && attr > 0 ? attr : -1;
+        persist = hint_ok(cudaDeviceGetAttribute(&attr, cudaDevAttrMaxPersistingL2CacheSize, dev)) && attr > 0 ? attr : -1;
         max_persist_cache[dev].store(persist, std::memory_order_relaxed);
     }
     return {win > 0 ? static_cast<std::size_t>(win) : 0U, persist > 0 ? static_cast<std::size_t>(persist) : 0U};
 }
 
-// Monotonically grows the current device's persisting L2 set-aside up to `bytes` (clamped to hardware max).
-// Safe no-op when `stream` is currently under graph capture or on unsupported devices.
-inline void reserve_persisting_l2(std::size_t bytes, cudaStream_t stream = nullptr) noexcept {
-    if (bytes == 0U) return;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (stream != nullptr && (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone))
-        return;
+inline bool requested() noexcept {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_L2_PERSIST", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline std::atomic<std::size_t> reserved[64]{};
+
+inline std::size_t reservation() noexcept {
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (!requested() || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    return reserved[dev].load(std::memory_order_relaxed);
+}
+
+// Startup only, on the owning device before any graph capture.
+inline void reserve_persisting_l2() noexcept {
+    if (!requested() || cudaPeekAtLastError() != cudaSuccess) return;
+    int dev = -1;
+    if (!hint_ok(cudaGetDevice(&dev)) || dev < 0 || dev >= 64) return;
     const auto limits = current_device_limits();
-    if (limits.max_persisting == 0U) return;
-    const std::size_t want = std::min(bytes, limits.max_persisting);
-    static std::atomic<std::size_t> reserved[64]{};
-    std::size_t cur = reserved[dev].load(std::memory_order_relaxed);
-    if (cur >= want) return;
-    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) == cudaSuccess) {
-        while (cur < want && !reserved[dev].compare_exchange_weak(cur, want, std::memory_order_relaxed)) {}
-    } else {
-        (void)cudaGetLastError();  // fail closed: keep stream healthy
-    }
+    const auto bytes = std::min(limits.max_window, limits.max_persisting);
+    std::size_t actual = 0;
+    if (bytes && hint_ok(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes)) &&
+        hint_ok(cudaDeviceGetLimit(&actual, cudaLimitPersistingL2CacheSize)))
+        reserved[dev].store(actual, std::memory_order_relaxed);
+}
+
+// Call only after the last consumer has completed, outside capture.
+inline void finish_phase() noexcept {
+    if (reservation() && cudaPeekAtLastError() == cudaSuccess) hint_ok(cudaCtxResetPersistingL2Cache());
 }
 
 inline void reset_window(cudaStream_t stream) noexcept {
@@ -105,9 +121,8 @@ inline void reset_window(cudaStream_t stream) noexcept {
     attr.accessPolicyWindow.hitRatio = 0.0F;
     attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
     attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
-    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
-        (void)cudaGetLastError();
-    }
+    if (cudaPeekAtLastError() == cudaSuccess)
+        hint_ok(cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr));
 }
 
 // RAII stream L2 access-policy window. Restores normal L2 policy on destruction.
@@ -132,10 +147,10 @@ public:
 
     [[nodiscard]] static ScopedWindow persisting(cudaStream_t stream, const void* base, std::size_t bytes,
                                                  float hit_ratio = 1.0F) noexcept {
-        const auto limits = current_device_limits();
-        const auto plan = plan_persisting_window(base, bytes, limits.max_window, limits.max_persisting, hit_ratio);
+        const auto bytes_reserved = reservation();
+        if (!bytes_reserved) return {};
+        const auto plan = plan_persisting_window(base, bytes, current_device_limits().max_window, bytes_reserved, hit_ratio);
         if (!plan.active) return {};
-        reserve_persisting_l2(plan.bytes, stream);
         return apply(stream, plan, cudaAccessPropertyPersisting, cudaAccessPropertyNormal);
     }
 
@@ -166,10 +181,10 @@ private:
         attr.accessPolicyWindow.hitRatio = plan.hit_ratio;
         attr.accessPolicyWindow.hitProp = hit_prop;
         attr.accessPolicyWindow.missProp = miss_prop;
-        if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return {};
-        }
+        cudaStreamCaptureStatus capture{};
+        if (cudaPeekAtLastError() != cudaSuccess || !hint_ok(cudaStreamIsCapturing(stream, &capture)) ||
+            capture != cudaStreamCaptureStatusNone ||
+            !hint_ok(cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr))) return {};
         return {stream, true};
     }
 
