@@ -287,7 +287,7 @@ public:
         const std::vector<unsigned>& cache_prompt()const{return prompt;}  // text prompts: the vocabulary ids
         bool skip_history()const noexcept{return false;}
         bool image()const noexcept{return false;}
-        bool mid_piece()const{return false;} unsigned piece_end()const{return 0;}
+        bool mid_piece()const{return false;} bool d1_chain()const noexcept{return false;} unsigned piece_end()const{return 0;}
         unsigned rows()const{return at;}const std::vector<unsigned>& default_ends()const{return ends;}
         unsigned units_within(double)const{return 1;}unsigned unit_position()const{return units;}
         double unit_max_ms()const{return 0;}double step_max_ms()const{return 0;}
