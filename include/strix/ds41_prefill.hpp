@@ -213,18 +213,22 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
-// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits.
+// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full BF16 lead.
 // Intersect the offers before choosing message lengths, including with older peers.
-inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4) {
-    return eligible ? (fast_moe ? (requested && usb4 ? 7U : 5U) : 1U) : 0U;
+inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4,
+                                           bool full_peer_lead = false) {
+    if (!eligible || !fast_moe) return eligible ? 1U : 0U;
+    if (!requested || !usb4) return 5U;
+    return full_peer_lead ? 15U : 7U;
 }
-// Both ranks use the smaller live count. Move five eighths of BF16 rows
-// onto the joint pass, leaving three eighths for the shorter shared pass.
+// Both ranks use the smaller live count. Each 5120-element row already
+// satisfies BF16 wire alignment, even for an odd number of rows.
 inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own, bool bf16 = false,
-                                          bool flexible = true) {
+                                          bool flexible = true, bool full_peer_lead = false) {
     const unsigned rows = peer < own ? peer : own;
     if (!paired || rows < 512U) return 0U;
     if (!flexible) return peer == 2048U && own == 2048U ? (bf16 ? 1024U : 512U) : 0U;
+    if (bf16 && full_peer_lead) return rows;
     const unsigned capped = rows < 2048U ? rows : 2048U;
     return (bf16 ? capped * 5U / 8U : capped / 4U) & ~63U;
 }

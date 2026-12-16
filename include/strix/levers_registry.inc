@@ -338,6 +338,7 @@
 {"STRIX_DS41_FAST_DENSE_A8", "flag", "off", "fast", "docs/engine/prefill/shared-hip-prefill-candidates.md"},
 {"STRIX_DS41_FAST_DENSE_BATCH", "flag", "on", "unclassified", ""},
 {"STRIX_DS41_FAST_DENSE_MIN_ROWS", "text", "site", "unclassified", "docs/optimizations.json"},
+{"STRIX_DS41_FAST_FULL_PEER_LEAD", "flag", "off", "fast", "docs/engine/prefill/shared-hip-prefill-candidates.md"},
 {"STRIX_DS41_FAST_HALF_BF16", "flag", "off", "fast", "docs/engine/prefill/shared-hip-prefill-candidates.md"},
 {"STRIX_DS41_FAST_HC_BF16", "flag", "off", "fast", "docs/engine/prefill/shared-hip-prefill-candidates.md"},
 {"STRIX_DS41_FAST_I4", "flag", "off", "unclassified", "docs/toggles.es.md"},

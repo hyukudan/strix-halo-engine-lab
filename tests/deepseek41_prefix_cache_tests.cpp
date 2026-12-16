@@ -876,6 +876,9 @@ void test_namespace() {
     arms.want_half_bf16 = !arms.want_half_bf16;
     expect(arms.identity() != draft && (arms.identity().find("+half_bf16") != std::string::npos) == arms.want_half_bf16,
            "BF16 peer half has a distinct D1 identity");
+    const auto previous = arms.identity();
+    arms.want_full_peer_lead = !arms.want_full_peer_lead;
+    expect(arms.identity() != previous, "full peer lead has a distinct D1 identity");
     expect(base.text.find("arms=") == std::string::npos &&
            (draft.empty() ? d1.text.find("arms=") == std::string::npos : d1.text.find("arms=" + draft + ";") != std::string::npos),
            "draft arms belong only to their D1 namespace");

@@ -19,6 +19,7 @@ struct DraftArms {
     bool want_dense_a8 = strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
     bool want_shared_a8 = strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
     bool want_hc_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
+    bool want_full_peer_lead = strix::envcfg::flag("STRIX_DS41_FAST_FULL_PEER_LEAD", false);
     bool want_half_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HALF_BF16", false);
     bool want_proj_wmma = strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
     bool want_router_wmma = strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false);
@@ -32,6 +33,7 @@ struct DraftArms {
         if (want_proj_wmma) id += "+proj_wmma";
         if (want_router_wmma) id += "+router_wmma";
         if (want_half_bf16) id += "+half_bf16";
+        if (want_full_peer_lead) id += "+full_peer_lead";
         return id.empty() ? id : "d1-draft-v1" + id;
     }
 };

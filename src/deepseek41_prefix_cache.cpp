@@ -543,8 +543,10 @@ PrefixNamespace prefix_namespace_for_layout(bool expert_tp_decode, bool expert_t
     t += "ep_map=" + (ep_map.empty() ? std::string("-") : cache_asset_digest(ep_map)) + ";";
     t += std::string("prefill=") + (expert_tp_prefill ? ds41::expert_tp::identity : "ep") + ";";
     // Approximate prefill states must never alias the incumbent namespace.
-    if (!d1_prefix && strix::ds41::fast_profile::moe_on() && strix::ds41::fast_profile::draft_arms().want_half_bf16)
+    if (!d1_prefix && strix::ds41::fast_profile::moe_on() && strix::ds41::fast_profile::draft_arms().want_half_bf16) {
         t += "half_wire=ds41-half-bf16-v1;";
+        if (strix::ds41::fast_profile::draft_arms().want_full_peer_lead) t += "lead=ds41-full-peer-lead-v1;";
+    }
     if (d1_prefix) {
         t += "prefill_d1=ds41-d1-prefix-v1;dense_min_rows=" + std::to_string(strix::ds41::fast_profile::dense_min_rows()) + ";";
         if (const auto id = strix::ds41::fast_profile::draft_arms().identity(); !id.empty()) t += "arms=" + id + ";";

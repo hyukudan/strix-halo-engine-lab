@@ -325,7 +325,7 @@ struct LayerTemps {
         temp(sh_sums, R * I / 32U, shared_first, ffn);
         temp(shared, R * H, sum, ffn);
         if (opts.world == 2U) {
-            // Staged input can overlap the shared expert or a local half pass.
+            // Staged input can overlap the shared expert on the compute stream.
             // Unpack precedes every peer read. The sum (including fused
             // hc_post) reads all terms before the next layer starts.
             temp(half_own, storage.local * H, sum, sum);
@@ -2903,7 +2903,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool bounded_oracle = bounded != 0U && prefill_decoder_replay_oracle();
     result.decoder_replay_rows = bounded;
     result.decoder_replay_oracle = bounded_oracle;
-    bool defer = false, paired_lead = false, half_bf16 = false, flexible_lead = false;
+    bool defer = false, paired_lead = false, half_bf16 = false, flexible_lead = false, full_peer_lead = false;
     {
         static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
@@ -2924,7 +2924,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                T >= m.split_min_rows && m.routed_rot_lut.capacity() >= T &&
                                m.options.communicator->max_bytes() >= wire_rows * H * sizeof(float);
             const auto wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
-                offer && m.arms.want_half_bf16 && m.options.communicator->transport_name().starts_with("usb4"));
+                offer && m.arms.want_half_bf16 && m.options.communicator->transport_name().starts_with("usb4"),
+                m.arms.want_full_peer_lead);
             const std::array<std::uint32_t, 4> mine{defer ? 1U : 0U, defer ? deferral_rows : 0U,
                                                     bounded | (bounded_oracle ? 0x80000000U : 0U), wire};
             std::array<std::uint32_t, 4> other{};
@@ -2933,6 +2934,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             flexible_lead = (wire & other[3] & 4U) != 0U;
             paired_lead = (wire & other[3] & 1U) != 0U && (flexible_lead || T == 4096U);
             half_bf16 = (wire & other[3] & 2U) != 0U;
+            full_peer_lead = flexible_lead && half_bf16 && (wire & other[3] & 8U) != 0U;
             if (!std::equal(mine.begin(), mine.begin() + 3, other.begin()))
                 throw std::runtime_error("deepseek41 prefill: the ranks disagree on the decoder deferral or the bounded decoder replay of the run at " + std::to_string(P0));
         }
@@ -5080,7 +5082,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 ds41::enqueue_prefill_down(ds41::WeightFormat::q8_0, dv, st);
             };
             // The plan step is stable. Capture its row bounds by value across dispatch iterations.
-            if (want_joint && overlap_input && staged_on_comm && moe_input_rows && m.staged_half &&
+            if (!full_peer_lead && want_joint && overlap_input && staged_on_comm && moe_input_rows && m.staged_half &&
                 m.external_moe_only && no + (Tp - local_of(peer, R0.o0)) <= m.routed_rot_lut.capacity())
                 deferred_shared = run_shared;
             else
@@ -5266,23 +5268,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const bool joint = want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
                     const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no,
-                                                            half_bf16, flexible_lead);
+                                                            half_bf16, flexible_lead, full_peer_lead);
                     if (w.external_slots) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
                     }
-                    auto joint_own = in;
                     if (moe_input_rows > 0U) {  // staged at the router: already on the wire
                         // Local routed codes and scales must also be ready on st.
                         if (staged_on_comm) join_gather();
-                        // The producer event covers staging and pack, not the host transfer.
-                        // With shared work reserved for the tail, run a local suffix now.
-                        // [peer tail; own prefix] stays contiguous for the joint pass.
-                        if (flexible_lead && lead && staged_on_comm && deferred_shared) {
-                            joint_own.rows -= std::min(512U, lead);
-                            half_piece(view(in, joint_own.rows), 0U,
-                                       m.half_own.p + std::size_t{joint_own.rows} * H);
-                        }
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         if (np) {
                             hipLaunchKernelGGL(unpack_rows_kernel, dim3(np), dim3(256), 0, st, moe_input_pack, recv);
@@ -5333,7 +5326,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         const std::size_t at = std::size_t{lead} * H;
                         half_piece(view(pin, 0U, lead), 0U, m.half_other.p);
                         exchange_slice(0U, at, half_tag, [&] {
-                            moe.enqueue_half_joint(view(pin, lead), joint_own, moe_half, m.half_other.p + at,
+                            if (lead == np) {
+                                half_piece(in, 0U, m.half_own.p);
+                                return;
+                            }
+                            moe.enqueue_half_joint(view(pin, lead), in, moe_half, m.half_other.p + at,
                                                    m.half_own.p, st, nullptr, &slot_pass, nullptr);
                         });
                         // Window ownership can differ by a partial window. Send equal lengths
@@ -5342,7 +5339,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             check(hipMemsetAsync(m.half_other.p + std::size_t{np} * H, 0,
                                                  std::size_t{nmax - np} * H * sizeof(float), st), "pad half sum");
                         const auto tail = std::size_t{nmax} * H - at;
-                        exchange_slice(at, tail,
+                        if (!tail) widen_slice(0U, at);
+                        else exchange_slice(at, tail,
                             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 1U}, [&] {
                                 // The lead has finished. Widen it while the tail is in flight.
                                 widen_slice(0U, at);
@@ -5351,7 +5349,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                     deferred_shared = {};
                                 }
                             });
-                        widen_slice(at, std::size_t{no} * H - at);
+                        if (no > lead) widen_slice(at, std::size_t{no} * H - at);
                         sum_rows(me == 0U ? m.half_own.p : m.half_recv.p, me == 0U ? m.half_recv.p : m.half_own.p);
                         if (!m.moe_persist) check(hipStreamSynchronize(st), "moe");
                         return;
