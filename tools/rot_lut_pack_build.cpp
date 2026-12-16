@@ -892,8 +892,25 @@ int build(const Args& a, const Job& job) {
                             ++cache.inputs[factor_key(line, input->width, a.recipe.damp, a.recipe.act_order)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
-            for (auto& line : plan)
-                if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
+            // Keep every routed expert of a layer touched by this moments file contiguous in plan order so
+            // uncalibrated tail experts do not break affine per-layer expert layouts (ds41_tier_site.cu).
+            std::set<std::string> touched_expert_banks;
+            for (const auto& line : plan) {
+                if (line.done || line.input.empty() || line.role != "routed-expert") continue;
+                if (!statistics.set.find(line.input)) continue;
+                const auto pos = line.tensor.find(".experts.");
+                if (pos != std::string::npos) touched_expert_banks.insert(line.tensor.substr(0U, pos + 9U));
+            }
+            for (auto& line : plan) {
+                if (line.done) continue;
+                if (!line.input.empty() && statistics.set.find(line.input)) {
+                    code(line, &statistics, &cache);
+                } else if (line.input.empty() && line.role == "routed-expert" && !touched_expert_banks.empty()) {
+                    const auto pos = line.tensor.find(".experts.");
+                    if (pos != std::string::npos && touched_expert_banks.contains(line.tensor.substr(0U, pos + 9U)))
+                        code(line, nullptr, nullptr);
+                }
+            }
         }
         if (job.mix) {
             std::size_t matched = 0;
