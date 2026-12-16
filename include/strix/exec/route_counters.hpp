@@ -91,6 +91,12 @@ private:
     RouteCounters* previous_;
 };
 
+// Include the caller's route in a reusable graph binding. Launch counters
+// belong to the route under which the executable was installed.
+[[nodiscard]] inline GraphRoute current_graph_route() noexcept {
+    return route_counter_detail::route;
+}
+
 class GraphRouteScope {
 public:
     explicit GraphRouteScope(GraphRoute route) noexcept : previous_(std::exchange(route_counter_detail::route, route)) {}
@@ -100,6 +106,27 @@ public:
 
 private:
     GraphRoute previous_;
+};
+
+// A serial owner may lend attribution to a worker while blocked in
+// submit_and_retire. The worker must finish before the owner resumes.
+class BorrowedRouteCounters {
+public:
+    template<class Work>
+    void run(Work&& work) const {
+        const RouteCounterScope counts(owner_);
+        const GraphRouteScope route(route_);
+        struct RestoreWatch {
+            bool* previous;
+            ~RestoreWatch() { route_counter_detail::capture_watch = previous; }
+        } restore{std::exchange(route_counter_detail::capture_watch, watch_)};
+        std::forward<Work>(work)();
+    }
+
+private:
+    RouteCounters* owner_ = route_counter_detail::owner;
+    GraphRoute route_ = current_graph_route();
+    bool* watch_ = route_counter_detail::capture_watch;
 };
 
 inline void record_window_admission() noexcept {

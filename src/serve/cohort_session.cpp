@@ -75,6 +75,8 @@ Json named_counts(const auto& names, const auto& values) {
     return Json(std::move(counts));
 }
 
+} // namespace
+
 Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finished_requests) {
     Json::Object graphs;
     graphs.reserve(graph_names.size());
@@ -93,8 +95,6 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
         {"advance_used", named_counts(advance_names, counts.advance_used)},
     });
 }
-
-} // namespace
 
 struct CohortSession::HostTiming {
     std::array<CohortHostStep, 512> rows{};

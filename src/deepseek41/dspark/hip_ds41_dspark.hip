@@ -9,6 +9,8 @@
 #include "strix/deepseek41/dspark/ds41_dspark_shortlist.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
+#include <map>
+#include "strix/device/runtime.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -838,8 +840,30 @@ struct DeviceDrafter::Impl {
         memlog("route tables + extra rows", gtt_mark, std::uint64_t{extra_capacity} * output.row_bytes);
     }
     std::uint64_t memlog_stages_expected = 0;
+    // Geometry belongs to this binding. StepGraph owns capture, eager fallback and
+    // route accounting. Keep context rings and variable shortlist buffers outside.
+    bool graphs = ::strix::envcfg::flag("STRIX_DS41_DSPARK_GRAPHS", false, EnvFlagMatch::exact);
+    [[nodiscard]] bool graph_enabled() const noexcept { return graphs && gpu_routes; }
+    enum class Part : unsigned { query, output, head, chain };
+    using Shape = std::array<unsigned, 6>;
+    std::map<Shape, device::native::StepGraph> programs;
+
+    template <class Work>
+    void submit(Part part, unsigned rows, unsigned lanes, unsigned slot, unsigned a, unsigned b, Work work) {
+        if (graph_enabled()) {
+            const Shape key{static_cast<unsigned>(part), rows, lanes, slot, a, b};
+            // Bound retained executables even with changing shortlist domains.
+            if (programs.size() < 128U || programs.contains(key)) {
+                const exec::GraphRouteScope route(lanes ? exec::GraphRoute::draft_lanes : exec::GraphRoute::draft);
+                if (programs[key].try_launch_resident(stream, rows, work, rows)) return;
+            }
+        }
+        work();
+    }
+
     ~Impl() {
-        if (group_open) (void)hipStreamSynchronize(stream);
+        if (group_open || !programs.empty()) (void)hipStreamSynchronize(stream);
+        programs.clear();
         if (group_event) (void)hipEventDestroy(group_event);
         (void)hipStreamDestroy(stream);
     }
@@ -1059,16 +1083,20 @@ struct DeviceDrafter::Impl {
     };
     [[nodiscard]] HeadIo own_io() const { return {logits.data, tokens.data, markov.data, x.data, confidence_out.data}; }
     // Head logits of this rank's vocabulary rows, then the Markov chain and the confidence. counts: see head_chain.
-    bool head(std::uint32_t rows, std::uint32_t* counts = nullptr) {
-        ProductView v;
-        enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
-        v.weights = output.bytes.data; v.expert_stride_bytes = 0; v.row_bytes = output.row_bytes; v.width = hidden; v.outputs = core;
-        v.experts = zero.data; v.expert_count = 1; v.codes = codes.data; v.deltas = deltas.data; v.rows = rows; v.out = logits.data;
+    bool head(std::uint32_t rows, const float* pre, std::uint32_t* counts) {
         const auto [cb, cc, eb, ec] = local_rows();
-        if (cc != 0U) {
-            v.weights = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc;
-            enqueue_product(WeightFormat::q8_0, v, stream);
-        }
+        ProductView v;
+        v.row_bytes = output.row_bytes; v.width = hidden; v.expert_stride_bytes = 0;
+        v.experts = zero.data; v.expert_count = 1; v.codes = codes.data; v.deltas = deltas.data; v.rows = rows;
+        submit(Part::head, rows, 0U, cb, cc, 0U, [&] {
+            enqueue_hc_pre(streams.data, rows, pre, mix_count, x.data, stream);
+            enqueue_rms_norm(x.data, rows, hidden, final_norm.data, xn.data, stream);
+            enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
+            if (cc != 0U) {
+                v.weights = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc; v.out = logits.data;
+                enqueue_product(WeightFormat::q8_0, v, stream);
+            }
+        });
         if (ec != 0U) {
             v.weights = extra_rows.data + static_cast<std::size_t>(eb) * output.row_bytes; v.outputs = ec; v.out = logits_extra.data;
             enqueue_product(WeightFormat::q8_0, v, stream);
@@ -1233,15 +1261,22 @@ struct DeviceDrafter::Impl {
         check(hipMemcpyAsync(counts + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov gate counts");
         const auto nh_own = static_cast<std::uint32_t>(cs.hid[0].size()), nh_peer = static_cast<std::uint32_t>(cs.hid[1].size());
         const std::uint32_t nb = (2U * mcfg.C + nh_own + nh_peer + 7U) / 8U;
-        for (std::uint32_t k = 0; k < rows; ++k) {
-            STRIX_HIP_LAUNCH_GGL(Wave32, (mc::gated_cand_kernel<mc::F16>), dim3(nb), dim3(256), 0, stream, transition_token_embedding.data,
-                                 markov_head.data, io.tokens + k, k, block_size, rows, own, peer, mcfg.C, cs.d_hid[0].data, nh_own,
-                                 cs.d_hid[1].data, nh_peer, cs.hmax, cs.cand.data);
-            STRIX_HIP_LAUNCH_GGL(Wave32, mc::gated_pick_kernel, dim3(1), dim3(256), 0, stream, own, peer, mcfg.C, block_size, rows,
-                                 cs.cand.data, nb, io.tokens + k + 1U);
-        }
-        STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
-        check(hipGetLastError(), "markov gated chain");
+        // The single path always binds own_io. A packed pass addresses tokens
+        // by request and Markov scratch by pass row, independently.
+        const bool packed = io.tokens != tokens.data;
+        const auto lane = packed ? 1U + static_cast<unsigned>(io.markov - bs->markov.data) : 0U;
+        const auto token_offset = packed ? static_cast<unsigned>(io.tokens - batch_tokens.data) : 0U;
+        submit(Part::chain, rows, lane, token_offset, nh_own, nh_peer, [&] {
+            for (std::uint32_t k = 0; k < rows; ++k) {
+                STRIX_HIP_LAUNCH_GGL(Wave32, (mc::gated_cand_kernel<mc::F16>), dim3(nb), dim3(256), 0, stream, transition_token_embedding.data,
+                                     markov_head.data, io.tokens + k, k, block_size, rows, own, peer, mcfg.C, cs.d_hid[0].data, nh_own,
+                                     cs.d_hid[1].data, nh_peer, cs.hmax, cs.cand.data);
+                STRIX_HIP_LAUNCH_GGL(Wave32, mc::gated_pick_kernel, dim3(1), dim3(256), 0, stream, own, peer, mcfg.C, block_size, rows,
+                                     cs.cand.data, nb, io.tokens + k + 1U);
+            }
+            STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
+            check(hipGetLastError(), "markov gated chain");
+        });
         ++gstats.device_chains;
         return true;
     }
@@ -1299,6 +1334,7 @@ struct DeviceDrafter::Impl {
         lanes = std::min(lanes, bcfg.pass_lanes);
         if (!bcfg.one_pass || lanes < 2U || (bs && bs->lanes >= lanes)) return;
         check(hipStreamSynchronize(stream), "batch scratch");
+        programs.clear();
         bs.reset();
         bs = std::make_unique<BatchScratch>(lanes);
         auto& b = *bs;
@@ -1435,36 +1471,42 @@ struct DeviceDrafter::Impl {
         const float* pre = b.identity.data;
         for (std::uint32_t si = 0; si < stages; ++si) {
             auto& s = stage[si];
-            enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
-                             b.attn_mix.data, stream);
-            enqueue_hc_pre(b.streams.data, rows, pre, mix_count, b.x.data, stream);
-            enqueue_rms_norm(b.x.data, rows, hidden, s.attn_norm.data, b.xn.data, stream);
-            batch_q8_linear(s.q_a, b.xn.data, rows, b.qa.data);
-            enqueue_rms_norm(b.qa.data, rows, q_rank, s.q_norm.data, b.qan.data, stream);
-            batch_q8_linear(s.q_b, b.qan.data, rows, b.q.data);
-            enqueue_rope(b.q.data, rows, q_width, head_dim, rope, false, stream);
-            batch_q8_linear(s.kv, b.xn.data, rows, b.kv.data);
-            enqueue_rms_norm(b.kv.data, rows, head_dim, s.kv_norm.data, b.kv_normed.data, stream);
-            enqueue_rope(b.kv_normed.data, rows, head_dim, head_dim, rope, false, stream);
-            enqueue_fp8_entries(b.kv_normed.data, rows, b.block_entries.data, 0U, 0U, stream);
+            submit(Part::query, rows, lanes, si, first_request, 0U, [&] {
+                enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
+                                 b.attn_mix.data, stream);
+                enqueue_hc_pre(b.streams.data, rows, pre, mix_count, b.x.data, stream);
+                enqueue_rms_norm(b.x.data, rows, hidden, s.attn_norm.data, b.xn.data, stream);
+                batch_q8_linear(s.q_a, b.xn.data, rows, b.qa.data);
+                enqueue_rms_norm(b.qa.data, rows, q_rank, s.q_norm.data, b.qan.data, stream);
+                batch_q8_linear(s.q_b, b.qan.data, rows, b.q.data);
+                enqueue_rope(b.q.data, rows, q_width, head_dim, rope, false, stream);
+                batch_q8_linear(s.kv, b.xn.data, rows, b.kv.data);
+                enqueue_rms_norm(b.kv.data, rows, head_dim, s.kv_norm.data, b.kv_normed.data, stream);
+                enqueue_rope(b.kv_normed.data, rows, head_dim, head_dim, rope, false, stream);
+                enqueue_fp8_entries(b.kv_normed.data, rows, b.block_entries.data, 0U, 0U, stream);
+            });
             for (const auto& lane : pass.lanes) {  // each lane's block over its own ring
                 const auto& ls = lane_states[lane.request];
                 enqueue_block_attention(b.q.data + std::size_t{lane.row0} * q_width, block_size, ls.ring[si], ls.ring_keys, ls.oldest,
                                         b.block_entries.data + std::size_t{lane.row0} * entry_bytes, s.sinks.data, key_scratch.data,
                                         b.o.data + std::size_t{lane.row0} * q_width, stream);
             }
-            enqueue_rope(b.o.data, rows, q_width, head_dim, rope, true, stream);
-            batch_output_projection(s, lanes, b.y.data);
-            enqueue_hc_post(b.y.data, b.streams.data, rows, b.attn_mix.data, b.streams2.data, stream);
-            enqueue_hc_mixes(b.streams2.data, rows, s.hc_ffn_fn.data, s.hc_ffn_scale.data, s.hc_ffn_base.data, b.mix_scratch.data,
-                             b.ffn_mix.data, stream);
-            enqueue_hc_pre(b.streams2.data, rows, b.attn_mix.data, mix_count, b.x.data, stream);
-            enqueue_rms_norm(b.x.data, rows, hidden, s.ffn_norm.data, b.xn.data, stream);
-            batch_moe(s, lanes, b.xn.data, b.y.data);
-            enqueue_hc_post(b.y.data, b.streams2.data, rows, b.ffn_mix.data, b.streams.data, stream);
-            check(hipMemcpyAsync(b.pre_mix.data, b.ffn_mix.data, std::size_t{rows} * mix_count * sizeof(float), hipMemcpyDeviceToDevice, stream),
-                  "pre mix");
-            pre = b.pre_mix.data;
+            submit(Part::output, rows, lanes, si, first_request, 0U, [&] {
+                enqueue_rope(b.o.data, rows, q_width, head_dim, rope, true, stream);
+                batch_output_projection(s, lanes, b.y.data);
+                enqueue_hc_post(b.y.data, b.streams.data, rows, b.attn_mix.data, b.streams2.data, stream);
+                enqueue_hc_mixes(b.streams2.data, rows, s.hc_ffn_fn.data, s.hc_ffn_scale.data, s.hc_ffn_base.data, b.mix_scratch.data,
+                                 b.ffn_mix.data, stream);
+                enqueue_hc_pre(b.streams2.data, rows, b.attn_mix.data, mix_count, b.x.data, stream);
+                enqueue_rms_norm(b.x.data, rows, hidden, s.ffn_norm.data, b.xn.data, stream);
+                batch_moe(s, lanes, b.xn.data, b.y.data);
+                enqueue_hc_post(b.y.data, b.streams2.data, rows, b.ffn_mix.data, b.streams.data, stream);
+                // hc_pre consumes the coefficients before the next FFN writes them.
+                if (!graph_enabled())
+                    check(hipMemcpyAsync(b.pre_mix.data, b.ffn_mix.data, std::size_t{rows} * mix_count * sizeof(float),
+                                         hipMemcpyDeviceToDevice, stream), "pre mix");
+            });
+            pre = graph_enabled() ? b.ffn_mix.data : b.pre_mix.data;
         }
         // Head: every lane's leading `depth` rows, packed in head-group order.
         for (const auto& lane : pass.lanes)
@@ -1515,7 +1557,10 @@ struct DeviceDrafter::Impl {
     }
 };
 
-DeviceDrafter::DeviceDrafter(const Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
+DeviceDrafter::DeviceDrafter(const Weights& weights) : DeviceDrafter(weights, true) {}
+DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs) : impl_(std::make_unique<Impl>(weights)) {
+    impl_->graphs &= allow_graphs;
+}
 DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
 void DeviceDrafter::set_vocabulary(const Vocab& requested) {
@@ -1879,6 +1924,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             throw std::invalid_argument("ds41 dspark independent draft batch member");
     }
     if (m.batch_reply.count < count) {
+        m.programs.clear();
         m.batch_tokens = Buffer<std::uint32_t>(count * token_words);
         m.batch_rope = Buffer<float>(count * rope_words);
         m.batch_reply = Buffer<Impl::DraftReply>(count);
@@ -1993,6 +2039,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         m.chain_built = false;
     }
     std::uint32_t block_tokens[block_size + 1U] = {token, noise_token, noise_token, noise_token, noise_token, 0U};
+    std::array<float, block_size * rope_dim> draft_rope;
     if (batch_reply) {
         check(hipMemcpyAsync(m.tokens.data, batch_tokens, sizeof(block_tokens), hipMemcpyDeviceToDevice, m.stream),
               "batch draft token staging");
@@ -2000,38 +2047,47 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
                              hipMemcpyDeviceToDevice, m.stream), "batch draft rope staging");
     } else {
         m.tokens.upload(block_tokens, block_size + 1U, m.stream);
-        m.upload_rope(first, rows);
+        // Like block_tokens, private until the reply wait. No shared upload
+        // buffer to fence before queuing the next rotary table.
+        Impl::fill_rope(first, rows, draft_rope);
+        m.rope_table.upload(draft_rope.data(), draft_rope.size(), m.stream);
     }
-    enqueue_embed_block(m.token_embd.data, m.tokens.data, rows, m.streams.data, m.stream);
     const float* pre = m.identity.data;
     Draft out;
     auto stage_start = clock::now();
     for (std::uint32_t si = 0; si < stages; ++si) {
         auto& s = m.stage[si];
-        enqueue_hc_mixes(m.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, m.mix_scratch.data, m.attn_mix.data,
-                         m.stream);
-        enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);
-        enqueue_rms_norm(m.x.data, rows, hidden, s.attn_norm.data, m.xn.data, m.stream);
-        m.q8_linear(s.q_a, m.xn.data, rows, m.qa.data);
-        enqueue_rms_norm(m.qa.data, rows, q_rank, s.q_norm.data, m.qan.data, m.stream);
-        m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
-        enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
         std::uint8_t* const entries = capture ? m.chain_entries(si) : m.block_entries.data;  // capture: kept for block 2
-        m.kv_entries(s, m.xn.data, rows, first, entries);
+        m.submit(Impl::Part::query, rows, 0U, si, capture, 0U, [&] {
+            if (si == 0U) enqueue_embed_block(m.token_embd.data, m.tokens.data, rows, m.streams.data, m.stream);
+            enqueue_hc_mixes(m.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, m.mix_scratch.data, m.attn_mix.data,
+                             m.stream);
+            enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);
+            enqueue_rms_norm(m.x.data, rows, hidden, s.attn_norm.data, m.xn.data, m.stream);
+            m.q8_linear(s.q_a, m.xn.data, rows, m.qa.data);
+            enqueue_rms_norm(m.qa.data, rows, q_rank, s.q_norm.data, m.qan.data, m.stream);
+            m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
+            enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
+            m.kv_entries(s, m.xn.data, rows, first, entries);
+        });
         enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, entries, s.sinks.data,
                                 m.key_scratch.data, m.o.data, m.stream);
-        enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
-        m.output_projection(s, m.y.data);
-        enqueue_hc_post(m.y.data, m.streams.data, rows, m.attn_mix.data, m.streams2.data, m.stream);
-        enqueue_hc_mixes(m.streams2.data, rows, s.hc_ffn_fn.data, s.hc_ffn_scale.data, s.hc_ffn_base.data, m.mix_scratch.data, m.ffn_mix.data,
-                         m.stream);
-        enqueue_hc_pre(m.streams2.data, rows, m.attn_mix.data, mix_count, m.x.data, m.stream);
-        enqueue_rms_norm(m.x.data, rows, hidden, s.ffn_norm.data, m.xn.data, m.stream);
-        m.moe(s, m.xn.data, m.y.data);
-        enqueue_hc_post(m.y.data, m.streams2.data, rows, m.ffn_mix.data, m.streams.data, m.stream);
-        // The next stage's attention collapses with this FFN's pre coefficients.
-        check(hipMemcpyAsync(m.pre_mix.data, m.ffn_mix.data, m.ffn_mix.count * sizeof(float), hipMemcpyDeviceToDevice, m.stream), "pre mix");
-        pre = m.pre_mix.data;
+        m.submit(Impl::Part::output, rows, 0U, si, 0U, 0U, [&] {
+            enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
+            m.output_projection(s, m.y.data);
+            enqueue_hc_post(m.y.data, m.streams.data, rows, m.attn_mix.data, m.streams2.data, m.stream);
+            enqueue_hc_mixes(m.streams2.data, rows, s.hc_ffn_fn.data, s.hc_ffn_scale.data, s.hc_ffn_base.data, m.mix_scratch.data, m.ffn_mix.data,
+                             m.stream);
+            enqueue_hc_pre(m.streams2.data, rows, m.attn_mix.data, mix_count, m.x.data, m.stream);
+            enqueue_rms_norm(m.x.data, rows, hidden, s.ffn_norm.data, m.xn.data, m.stream);
+            m.moe(s, m.xn.data, m.y.data);
+            enqueue_hc_post(m.y.data, m.streams2.data, rows, m.ffn_mix.data, m.streams.data, m.stream);
+            // The next stage's attention collapses with this FFN's pre coefficients.
+            if (!m.graph_enabled())
+                check(hipMemcpyAsync(m.pre_mix.data, m.ffn_mix.data, m.ffn_mix.count * sizeof(float),
+                                     hipMemcpyDeviceToDevice, m.stream), "pre mix");
+        });
+        pre = m.graph_enabled() ? m.ffn_mix.data : m.pre_mix.data;
         if (keep_logits) out.stage_out[si] = m.streams.download(m.stream);
         if (times) {
             check(hipStreamSynchronize(m.stream), "stage");
@@ -2042,9 +2098,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
     }
     const auto head_start = clock::now();
     // Head: hc_pre with the last stage's FFN pre coefficients, final norm, target output head, Markov chain.
-    enqueue_hc_pre(m.streams.data, depth, pre, mix_count, m.x.data, m.stream);
-    enqueue_rms_norm(m.x.data, depth, hidden, m.final_norm.data, m.xn.data, m.stream);
-    const bool gated = m.head(depth, counts);
+    const bool gated = m.head(depth, pre, counts);
     if (gated_out) *gated_out = gated;
     if (auto* reply = static_cast<Impl::DraftReply*>(batch_reply)) {
         auto* storage = reinterpret_cast<std::byte*>(reply);

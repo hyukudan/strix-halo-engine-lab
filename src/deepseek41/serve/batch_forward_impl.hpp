@@ -241,7 +241,16 @@ struct BatchForward::Impl {
                                  shadow_state ? shadow_state->patch() : sampler.history->patch());
         }
     }
+    struct SegmentBinding {
+        unsigned rows;
+        bool input_ready;
+        exec::GraphRoute route;
+        bool operator==(const SegmentBinding&) const = default;
+    };
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, 16>;
+    std::unique_ptr<SegmentGraphs> segment_graphs;
     struct HeadBinding {
+        exec::GraphRoute route;
         const float* stream_rows;
         const float* residual;
         const float* sub;
@@ -497,6 +506,7 @@ struct BatchForward::Impl {
         s.position = 0;
     }
     ~Impl() {
+        segment_graphs.reset();
         head_graphs.clear();
         trellis_oa.reset();
         trellis.reset();

@@ -33,7 +33,7 @@
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
 //       [--dspark DSPARK.gguf [--dspark-window controller|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
-//        [--dspark-max-inflight 4]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
+//        [--dspark-max-inflight 4] [--no-graphs]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
 //       [--hetero-listen HOST:PORT --hetero-token-file FILE [--hetero-cut 22] [--hetero-groups 2|1]]   (split decode, see below)
 //   strix-deepseek41-serve MODEL.gguf --describe-json: tensormeld/engine-describe-v1 (roles, capabilities, group mode and the
 //       model's parts descriptor, from the file header only)
@@ -287,6 +287,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // shared selector (strix/spec/selector/cohort_arms.hpp) without a drafter
     bool copy_windows = false;
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
+    bool allow_graphs = true;  // --no-graphs vetoes target and draft graphs on this rank
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
     std::uint32_t dspark_max_inflight = UINT32_MAX;
@@ -410,6 +411,8 @@ std::uint32_t max_serve_slots(const Args& a) {
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
     strix::deepseek41::BatchForwardOptions o;
+    o.allow_graphs = a.allow_graphs;
+    o.cohort_graphs = a.cohort();
     o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.context;
@@ -2016,7 +2019,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
     if (!a.dspark.empty() && a.dspark_ranks == 2U) {  // this rank drafts its half of the device-prefilled requests
         const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
         const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs);
         strix::deepseek41::BatchSpecOptions so;
         so.vocabulary = a.dspark_vocab;
         so.rank = 1U;
@@ -2318,6 +2321,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         for (const auto& row : rows)
             if (strix::session::is_embed_id(row.token)) poisoned(1U, "a virtual (image) id in a step row");
         if (spec) spec->follow_lookup_windows(c.pend);  // for follow_stage of these rows (after this step)
+        const strix::exec::GraphRouteScope target_route(c.plen ? strix::exec::GraphRoute::speculative_target
+                                                              : strix::exec::GraphRoute::plain);
         const auto& tokens = stage ? stage->step(rows) : fwd.step(rows, c.pflags);
         step_tokens.add(tokens);
         step_profile.add(fwd.last_stats());
@@ -2700,7 +2705,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (!a.dspark.empty()) {
             w = strix::ds41::dspark::load_weights(a.model, a.dspark);
             dspark_free_before = fwd.device_memory().first;
-            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs);
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
@@ -3843,6 +3848,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         c.rows = static_cast<std::uint32_t>(plan.rows.size());
         c.pend = spec ? spec->lookup_window_slots() : 0U;  // step: the slots whose window came from prompt lookup
         c.pflags = serve::sampling_row_wire_mask(sampled_rows);
+        // On a step, plen tags a verified continuation. Prompt rows do not emit in pairs.
+        for (std::size_t i = 1; i < plan.rows.size(); ++i)
+            if (plan.owner[i] == plan.owner[i - 1] && plan.emits[i] && plan.emits[i - 1]) c.plen = 1U;
         c.resets = pending_resets;
         c.snaps = pending_snaps;
         pending_snaps = 0;
@@ -3867,6 +3875,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         const auto t0 = Clock::now();
         prof.control += std::chrono::duration<double>(t0 - t_planned).count();
         if (stage && !pre) stage->submit(plan.rows);
+        const strix::exec::GraphRouteScope target_route(c.plen ? strix::exec::GraphRoute::speculative_target
+                                                              : strix::exec::GraphRoute::plain);
         const auto& tokens = stage ? stage->step(plan.rows) : fwd.step(plan.rows, c.pflags, samplers);
         step_tokens.add(tokens);
         step_profile.add(fwd.last_stats());
@@ -4697,8 +4707,8 @@ namespace cohort_dspark = strix::ds41::dspark;
 // of a two-drafter pair allocates half of them, addressed by the slot's rank-local index.
 struct CohortDspark {
     using Owned = strix::deepseek41::serve::OwnedDraftSlots;
-    CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary)
-        : device(weights), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
+    CohortDspark(BatchForward& fwd, const cohort_dspark::Weights& weights, const Owned& owned, const std::string& vocabulary, bool allow_graphs)
+        : device(weights, allow_graphs), taps(device, owned.count(), tap_width(fwd), fwd.stream()), contexts(device, taps, owned, vocabulary) {
         device.set_sequences(owned.count());
     }
 
@@ -4765,12 +4775,21 @@ struct CohortEngineOps {
     void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t) {
         if (owns_draft(slot)) drafter->contexts.keep(slot, fwd.captured_streams(), first, count, fwd.stream());
     }
+    static bool grouped_preparation() {
+        static const bool group_prep = strix::envcfg::flag("STRIX_DS41_DSPARK_GROUP_PREP", false, strix::EnvFlagMatch::exact);
+        return group_prep;
+    }
+    std::uint64_t single_grouped = 0;
     cohort_dspark::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position,
                                std::uint32_t depth) {
         if (!owns_draft(slot) || hist.at(slot).size() != position)
             throw std::logic_error("cohort DSpark: draft without local committed target rows");
         const auto start = Clock::now();
-        auto out = drafter->contexts.draft(slot, hist[slot], anchor, depth);
+        // A lone live slot still has only one copy of its draft rings. Keep
+        // the owner protocol and settle tap and vocabulary uploads together.
+        const bool grouped = active_n == 1U && grouped_preparation();
+        auto out = drafter->contexts.draft(slot, hist[slot], anchor, depth, grouped);
+        if (grouped) ++single_grouped;
         const auto end = Clock::now();
         gaps.add(strix::serve::StepGapLedger::Work::draft, start, end);
         draft_seconds.fetch_add(std::chrono::duration<double>(end - start).count(), std::memory_order_relaxed);
@@ -4795,7 +4814,7 @@ struct CohortEngineOps {
         requests.reserve(lanes.size());
         // STRIX_DS41_DSPARK_GROUP_PREP=1: the lanes' kept rows and new ids reach their contexts as one device group
         // (one dependency on the target stream, one host wait) instead of the waits of prepare_draft per lane.
-        static const bool group_prep = strix::envcfg::flag("STRIX_DS41_DSPARK_GROUP_PREP", false, strix::EnvFlagMatch::exact);
+        const bool group_prep = grouped_preparation();
         if (group_prep) {
             std::vector<strix::deepseek41::serve::DraftLaneView> views;
             views.reserve(lanes.size());
@@ -5026,7 +5045,8 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     if (const auto contexts = dspark_context_slots(a, rank); contexts != 0U) {  // a rank that owns no slot loads none
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark);
         const auto free_before = fwd.device_memory().first;
-        drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank), a.dspark_vocab);
+        drafter = std::make_unique<CohortDspark>(fwd, weights->weights, CohortDspark::Owned(a.slots, draft_ranks, rank),
+                                                 a.dspark_vocab, a.allow_graphs);
         log_dspark_memory(rank, weights->weights, a, free_before, fwd.device_memory().first);
         std::fprintf(stderr, "rank %u: cohort DSpark contexts %u of %u slots (owner-local, drafter ranks %u)\n", rank, contexts, a.slots,
                      draft_ranks);
@@ -5043,6 +5063,12 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     CohortEngineOps ops(fwd, *prefill, dog, a, drafter.get(), rank, draft_ranks);
     const auto print_profile = [&ops, rank] {
         ops.profile.print(rank);
+        if (ops.drafter) {
+            const auto stats = ops.drafter->device.shortlist_stats();
+            std::fprintf(stderr, "rank %u: cohort DSpark C1 grouped %llu, shortlist %s domain %u drafts %llu full %llu\n",
+                         rank, static_cast<unsigned long long>(ops.single_grouped), stats.reason, stats.domain,
+                         static_cast<unsigned long long>(stats.shortlist_drafts), static_cast<unsigned long long>(stats.full_drafts));
+        }
         const auto& g = ops.gaps.totals();
         using Gap = strix::serve::StepGapLedger::Totals;
         std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps (draft %.2f, prefill %.2f, host %.2f ms per gap);"
@@ -5443,8 +5469,12 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         event(stopped);
         return;
     }
+    strix::exec::RouteCounters target_counts;
+    const strix::exec::RouteCounterScope count_target(strix::exec::route_counters_enabled() ? &target_counts : nullptr);
     if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile, scoped);
     else follow(a, fwd, *comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
+    if (strix::exec::route_counters_enabled())
+        std::fprintf(stderr, "strix-route-counters/v1 %s\n", serve::route_counters_json(target_counts, 0U).dump().c_str());
     if (stage) stage->close();
     std::fprintf(stderr, "rank %u: %s\n", rank, plans_since_ready().c_str());
     std::fprintf(stderr, "rank %u: step tokens %llu digest %016llx\n", rank, static_cast<unsigned long long>(step_tokens.tokens),
@@ -5611,6 +5641,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--dspark-window") a.dspark_window = next();
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();
+        else if (s == "--no-graphs") a.allow_graphs = false;
         else if (s == "--dspark-max-inflight") a.dspark_max_inflight = u32();
         else if (s == "--dspark-seed-rows") a.dspark_seed_rows = u32();
         else if (s == "--hetero-listen") a.hetero_listen = next();

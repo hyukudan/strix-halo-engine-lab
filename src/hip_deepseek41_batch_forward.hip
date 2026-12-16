@@ -553,6 +553,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         for (auto& event : m.trace_events.events) check(hipEventCreate(&event), "batch trace event");
     }
     auto* tr = m.trace.get();
+    using exec::GraphRoute;
+    const auto caller = exec::current_graph_route();
+    const auto route = m.options.cohort_graphs ? (R > max_rows ? GraphRoute::cohort_wide : GraphRoute::cohort)
+                     : caller == GraphRoute::untracked ? GraphRoute::plain : caller;
+    const exec::GraphRouteScope target_route(route);
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
@@ -2082,7 +2087,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                           "head rows");
                 }
             };
-            const Impl::HeadBinding key{stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
+            const Impl::HeadBinding key{route, stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
                 post.on ? post.sub_low : nullptr, post.on ? post.sub_high : nullptr, post.on ? post.mixes : nullptr,
                 R, fuse_hc};
             const auto enqueue_head = [&] {
@@ -2131,8 +2136,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     ds41::enqueue_q8_0_a8(v, st);
                 }
             };
-            // The overlay's launch schedules its own pieces on one scratch (HybridDevice): eager, as in DeviceForward.
-            auto* programs = !hybrid_head && ::strix::serve::capture_eligible({
+            // Integer head windows reuse resident scratch in stream order. The copies
+            // to full logits, when needed, use the same fixed slices and pitches.
+            auto* programs = m.options.allow_graphs && (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
             m.head_graphs.run(programs, 0U, st, enqueue_head);
@@ -2241,8 +2247,49 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         return true;
     };
     auto enqueue_plan = [&] {
-        for (std::size_t step_index = first_step; step_index < m.plan.steps.size(); ++step_index)
-            if (!enqueue_op(step_index)) break;
+        const auto& steps = m.plan.steps;
+        const bool capture = m.segment_graphs && !front_cut && !tail && ::strix::serve::capture_eligible({
+            .profiling = m.options.layer_timing, .tracing = tr != nullptr});
+        for (std::size_t i = first_step; i < steps.size(); ++i) {
+            // Q8 projections consume fixed workspace rows. Position-dependent
+            // state starts at window_write. Keep the optional paired path eager.
+            if (capture && steps[i].op == Op::q_a && !fuse_qa_kv && !kv_done && !q_a8 &&
+                pending_sum.layer < 0 && capture_at < 0 && i + 3U < steps.size() &&
+                steps[i + 1].op == Op::rms_norm && steps[i + 1].site == "q" &&
+                steps[i + 2].op == Op::q_b && steps[i + 3].op == Op::kv &&
+                !m.trellis_site(steps[i].weights[0]) && !m.trellis_site(steps[i + 3].weights[0]) &&
+                m.trellis_attn.empty()) {
+                auto* programs = m.segment_graphs->programs({R, x_a8, route});
+                const auto stage = m.options.layers + static_cast<unsigned>(steps[i].layer);
+                m.segment_graphs->run(programs, stage, st, [&] {
+                    q_a8 = false;  // reset also on retry after an interrupted recording
+                    for (auto j = i; j <= i + 3U; ++j) (void)enqueue_op(j);
+                });
+                i += 3U;
+                continue;
+            }
+            // The split shared expert starts a transport here. Capture only
+            // its routed part. Other modes have a contiguous device-only FFN.
+            const bool split = m.shared_mode == 2;
+            if (capture && pending_sum.layer < 0 && capture_at < 0 &&
+                steps[i].op == (split ? Op::routed_experts : Op::router)) {
+                const auto layer = steps[i].layer;
+                const auto last = i + (split ? 0U : 2U);
+                if (layer >= 0 && last < steps.size() && steps[last].op == Op::routed_experts &&
+                    steps[last].layer == layer && (split || (steps[i + 1].op == Op::shared_expert &&
+                                                            steps[i + 1].layer == layer))) {
+                    auto* programs = m.segment_graphs->programs({R, split ? routes_ready : x_a8, route});
+                    m.segment_graphs->run(programs, static_cast<std::size_t>(layer), st, [&] {
+                        for (auto j = i; j <= last; ++j) (void)enqueue_op(j);
+                    });
+                    // Replay skips the host assignment in Op::shared_expert.
+                    if (m.shared_mode == 1 && !m.shexp_tp) deferred_shared = &steps[i + 1];
+                    i = last;
+                    continue;
+                }
+            }
+            if (!enqueue_op(i)) break;
+        }
         settle_sum();  // a plan that ends at a combine: y stored, as before
     };
     // The union counts of every layer retire with the other pinned step replies.
@@ -2250,8 +2297,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         check(hipMemcpyAsync(m.counts_pinned.p, m.built.counts.p, std::size_t{8U} * m.options.layers,
                              hipMemcpyDeviceToHost, st), "union counts");
     };
-    if (run_ahead_step) m.run_ahead->submit_and_retire(enqueue_plan, enqueue_counts);
-    else enqueue_plan();
+    if (run_ahead_step) {
+        const exec::BorrowedRouteCounters attribution;
+        auto submit_plan = [&] { attribution.run(enqueue_plan); };
+        m.run_ahead->submit_and_retire(submit_plan, enqueue_counts);
+    } else enqueue_plan();
     if (tr) tr->last_event(st);
     if (front_cut != 0U) {  // a FRONT step: the cut after layer front_cut - 1 of every segment, as a TAIL step_boundary reads it
         namespace pipe = ds41::pipe;
