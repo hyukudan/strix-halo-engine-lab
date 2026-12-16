@@ -12,6 +12,7 @@
 // filling View; nothing here names a model.
 // Limits (callers check with supported()): in % 128 == 0, x_stride % 32 == 0, in <= x_stride.
 #include "f16_dense_tall.hpp"
+#include "../ops/a8/a8_group_device.hpp"
 #include "register_schedule.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "wmma_tiled_panel_hip.hpp"
@@ -244,6 +245,79 @@ template <unsigned TC, unsigned Waves, unsigned Form> __global__ __launch_bounds
     __shared__ LdsOf<TC, Waves, Form> lds;
     select_product(v);
     core<TC>(nullptr, v.in, v.rows, cols_of<Waves, Form>(v), lds, Store{v.count, v.tile0, v.accumulate});
+}
+// A half-wave owns a row of two adjacent output tiles. For SwiGLU, the
+// second pair of tiles stages the matching columns of the up projection.
+struct A8Output {
+    std::int8_t* codes;
+    float* deltas;
+    std::int32_t* sums;
+    unsigned stride;
+    __device__ __forceinline__ void write(unsigned group, unsigned r, unsigned c, float lo, float hi) const {
+        float m = fmaxf(fabsf(lo), fabsf(hi));
+#pragma unroll
+        for (int d = 8; d; d >>= 1) m = fmaxf(m, __shfl_xor(m, d, 16));
+        const auto scale = ops::a8::group_scale(m);
+        const int a = ops::a8::code_of(lo, scale), b = ops::a8::code_of(hi, scale);
+        int sum = a + b;
+#pragma unroll
+        for (int d = 8; d; d >>= 1) sum += __shfl_xor(sum, d, 16);
+        const auto g = static_cast<std::size_t>(r) * (stride / 32U) + group;
+        codes[g * 32U + c] = static_cast<std::int8_t>(a);
+        codes[g * 32U + c + 16U] = static_cast<std::int8_t>(b);
+        if (!c) deltas[g] = scale.delta, sums[g] = sum;
+    }
+};
+struct PairA8 {
+    A8Output dst;
+    struct Tile { float* out; unsigned stride, group, c; };
+    __device__ Tile open(unsigned i, const ColumnTile& t, unsigned c) const { return {t.y, t.stride, i / 2U, c}; }
+    __device__ void put_pair(const Tile& t, unsigned r, float lo, float hi) const {
+        float* y = t.out + static_cast<std::size_t>(r) * t.stride + t.c;
+        y[0] = lo;
+        y[16] = hi;
+        dst.write(t.group, r, t.c, lo, hi);
+    }
+    template <class F> __device__ void run(F&& f) { f(*this); }
+    __device__ void close() const {}
+};
+struct GluA8 {
+    A8Output dst;
+    float limit;
+    __device__ void put_group(unsigned group, unsigned r, unsigned c, float gl, float gh, float ul, float uh) const {
+        using namespace ::strix::ops::glu;
+        dst.write(group, r, c, swiglu<DeclaredExp, Round::none>(gl, ul, limit), swiglu<DeclaredExp, Round::none>(gh, uh, limit));
+    }
+    template <class F> __device__ void run(F&& f) { f(*this); }
+    __device__ void close() const {}
+};
+struct GluCols : Cols<8, kWPacked> {
+    const std::uint8_t* up;
+    __device__ __forceinline__ WeightSource::StageRaw stage_load(unsigned t, unsigned c, unsigned unit) const {
+        auto src = static_cast<const Cols<8, kWPacked>&>(*this);
+        if (t & 2U) src.v.weight = up;
+        return src.stage_load((t / 4U) * 2U + (t & 1U), c, unit);
+    }
+    __device__ __forceinline__ void stage(unsigned t, unsigned c, unsigned u, U4* nb) const {
+        stage_decode(stage_load(t, c, u), nb);
+    }
+};
+template <bool Glu> __global__ __launch_bounds__(256) void kernel_a8(View v, A8Output dst, const std::uint8_t* up, float limit) {
+    constexpr unsigned tiles = Glu ? 4U : 2U;
+    __shared__ Storage<tiles> lds;
+    select_product(v);
+    const unsigned offset = blockIdx.z * v.count;
+    dst.codes += offset;
+    dst.deltas += offset / 32U;
+    dst.sums += offset / 32U;
+    const auto cols = cols_of<8, kWPacked>(v);
+    if constexpr (Glu) core<4>(nullptr, v.in, v.rows, GluCols{cols, up}, lds, GluA8{dst, limit});
+    else core<2>(nullptr, v.in, v.rows, cols, lds, PairA8{dst});
+}
+// Admitted whole groups only, one K part without accumulation.
+template <bool Glu> inline void enqueue_a8(View v, A8Output dst, const std::uint8_t* up, float limit, hipStream_t stream) {
+    const dim3 grid((v.rows + kRows - 1U) / kRows, v.count / 32U, v.batch ? v.batch : 1U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel_a8<Glu>, grid, dim3(256), 0, stream, v, dst, up, limit);
 }
 // The same chains with the View's Linear epilogue in the store (round_bf16 != 0; batched form without a bias).
 template <unsigned TC, unsigned Waves, unsigned Form> __global__ __launch_bounds__(32 * Waves) void kernel_linear(View v) {
