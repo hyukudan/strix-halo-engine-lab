@@ -1640,8 +1640,10 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     da.inter = c.moe_intermediate_size;
     da.cand_stride = m.seq0().attn->cand_stride();
     da.expert_tp = o.expert_tp;
-    da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
-                               o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
+    // Bounded runs cannot step or substitute a different site. Keep raw for the external combine.
+    if (!(o.pass_rows && o.routed_site && o.routed_site_owns_workspace))
+        da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
+                                    o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
     const auto decode_alloc = at::decode_allocations(da);
     if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));

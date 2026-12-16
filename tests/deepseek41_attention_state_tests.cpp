@@ -1,3 +1,4 @@
+#include "strix/deepseek41_handoff.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/ds41_attention.hpp"
@@ -180,6 +181,27 @@ int main() {
         std::mt19937 rng(41);
         const fs::path dir = fs::temp_directory_path() / ("ds41-state-test-" + std::to_string(rng()));
         fs::create_directories(dir);
+        namespace ho = strix::deepseek41::handoff;
+        const std::string asset(64, 'a');
+        const auto path = (dir / "handoff.state").string();
+        for (const auto replay : {0U, 256U, 512U}) {
+            const auto prefix = random_state(768U - replay, rng);
+            auto ids = prefix.tokens;
+            ids.resize(768, 42U);
+            ho::save(path, prefix, ids, replay, asset);
+            const auto back = ho::load(path, ids, replay, asset);
+            expect(back.digest() == prefix.digest() && back.position == ho::cut(ids, replay) &&
+                   ids.size() - back.position == replay, "real prefix handoff");
+            const auto refuses = [&](unsigned rows, const std::string& id) {
+                try { (void)ho::load(path, ids, rows, id); }
+                catch (const std::invalid_argument&) { return true; }
+                return false;
+            };
+            expect(refuses(replay, std::string(64, 'b')), "wrong assets");
+            expect(refuses(replay + 1U, asset), "wrong cut");
+            ids.back() ^= 1U;
+            expect(refuses(replay, asset), "wrong prompt");
+        }
         for (const std::uint32_t position : {1U, 127U, 1001U, 70000U}) {
             const auto s = random_state(position, rng);
             const auto file = dir / ("s" + std::to_string(position) + ".state");

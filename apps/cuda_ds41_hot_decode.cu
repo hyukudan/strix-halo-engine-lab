@@ -3,6 +3,8 @@
 // slots + optional dynamic LRU slots refilled from pinned host memory after misses), the others computed by expert
 // servers (strix/ds41-expert-rpc-v1) through PartsHost::run_layer at each MoE site (CudaStepIo::moe_site).
 //
+//   strix-cuda-ds41-hot-decode MODEL.gguf --export-state FILE --prompt-ids CSV --asset-id SHA256
+//       [--suffix-replay R] [--prefill-chunk N] [--k2-experts PACK --k2-mma]
 //   strix-cuda-ds41-hot-decode MODEL.gguf PLACEMENT.json --import-state STATE [--ref PAIR_LOG] [--steps N]
 //       --connect HOST:PORT[,HOST:PORT] --token-file F [--busy-poll] [--dyn-gib G --source-gib S --budget N
 //       --routes ROUTES [--seqmod M:K]] [--chats I,J,.. --chat-prompt P --chat-steps N --seqs-file SEQS]
@@ -14,6 +16,8 @@
 // steps (timing; no reference). One JSON line per step: tokens, FNV, match, wall / device ms, remote layers, slots,
 // answer items, RTT (sum, max), server time, dynamic hits / copies; --timeline: one line per (step, layer).
 #include "strix/device/cuda_enumerator.hpp"
+#include "strix/cuda/ds41_k2_experts.hpp"
+#include "strix/deepseek41_handoff.hpp"
 #include "strix/cuda/ds41_hot_residency.hpp"
 #include "strix/cuda/ds41_hot_site.hpp"
 #include "strix/cuda/ds41_parts_host_driver.hpp"
@@ -90,6 +94,76 @@ double pct(std::vector<double> v, double q) {
 }
 double mean(const std::vector<double>& v) { return v.empty() ? 0.0 : std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()); }
 
+// Offline producer. No placement, remote expert servers or decode slots.
+int export_prompt(int argc, char** argv) {
+    namespace ho = strix::deepseek41::handoff;
+    std::string file, ids, asset, pack;
+    CudaPrefillOptions o;
+    o.pass_rows = 1024;
+    o.chunk_rows = 256;
+    o.moe_chunk_rows = 512;
+    o.window_rows = 8;
+    o.cone = false;  // all layers on every pass, including the final partial pass
+    K2Experts::Options ko;
+    std::uint32_t replay = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto next = [&]() -> std::string {
+            if (++i == argc) usage("missing export option value");
+            return argv[i];
+        };
+        if (arg == "--export-state") file = next();
+        else if (arg == "--prompt-ids") ids = next();
+        else if (arg == "--asset-id") asset = next();
+        else if (arg == "--suffix-replay") replay = ho::number(next());
+        else if (arg == "--prefill-chunk") o.pass_rows = ho::number(next());
+        else if (arg == "--k2-experts") pack = next();
+        else if (arg == "--k2-mma") ko.mma = true;
+        else if (arg == "--engram") o.engram = next();
+        else usage(("unknown export option " + arg).c_str());
+    }
+    if (file.empty() || ids.empty() || asset.empty() || !o.pass_rows || o.pass_rows % o.chunk_rows || o.pass_rows > 131072U)
+        usage("MODEL --export-state FILE --prompt-ids CSV --asset-id SHA256 [--prefill-chunk multiple-of-256] [--suffix-replay R]");
+    std::ifstream in(ids);
+    std::vector<std::uint32_t> prompt;
+    std::string token;
+    while (std::getline(in, token, ',')) {
+        const auto start = token.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) usage("empty token");
+        prompt.push_back(ho::number(token.substr(start, token.find_last_not_of(" \t\r\n") - start + 1U)));
+    }
+    if (!in.eof()) usage("cannot read prompt");
+    o.max_positions = static_cast<std::uint32_t>(ho::cut(prompt, replay));
+    o.moe_chunk_rows = std::min(o.moe_chunk_rows, o.pass_rows);
+    ko.pack = k2_pack_from(pack);
+    K2Experts bank;
+    if (!ko.pack.empty()) {
+        ko.capacity_rows = ko.pass_rows = o.moe_chunk_rows;
+        bank.load(ko);
+        bank.bind(o);
+        std::printf("%s\n", bank.describe().c_str());
+    } else if (ko.mma) usage("--k2-mma needs --k2-experts");
+    CudaPrefill pre(argv[1], o);
+    std::printf("%s\n", pre.describe().c_str());
+    if (bank.active()) {
+        const auto inv = pre.step_inventory();
+        const auto upload = sizeof(std::uint32_t) * std::min(o.pass_rows, o.max_positions);
+        const auto buffers = inv.total() - inv.weights + bank.workspace_bytes() + upload;
+        std::size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess) throw std::runtime_error("cannot query device memory");
+        std::printf("handoff bytes: routed %zu dense %zu buffers_with_kv %zu free_after_load %zu total %zu\n",
+                    bank.device_bytes(), inv.weights, buffers, free, total);
+        if (buffers > (7ULL << 30U)) throw std::runtime_error("handoff buffers exceed 7 GiB, reduce --prefill-chunk");
+    }
+    const auto result = pre.run(std::span<const std::uint32_t>(prompt).first(o.max_positions));
+    const auto state = pre.export_state();
+    if (state.next_token != result.next_token) throw std::runtime_error("export prediction mismatch");
+    ho::save(file, state, prompt, replay, asset);
+    std::printf("export position %u last %u next %u replay %u digest %016llx\n", state.position,
+                state.tokens.back(), state.next_token, replay, static_cast<unsigned long long>(state.digest()));
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -104,6 +178,10 @@ int main(int argc, char** argv) {
     // excluded or undeclared card, restricts the process to the chosen one and prints the "device:" receipt line.
     strix::device::bind_cuda_main(argc, argv);
     if (argc < 3) usage("MODEL.gguf PLACEMENT.json [options]");
+    if (std::find(argv + 2, argv + argc, std::string("--export-state")) != argv + argc) {
+        try { return export_prompt(argc, argv); }
+        catch (const std::exception& e) { usage(e.what()); }
+    }
     const std::string model = argv[1], placement_path = argv[2];
     std::string budgets_arg, state_file, ref_file, connect, token_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out;
     std::uint32_t steps = 64, budget = 16, chat_prompt = 96, chat_steps = 128;

@@ -210,6 +210,7 @@ void K2Experts::bind(CudaPrefillOptions& o) const {
     if (std::max(o.moe_chunk_rows, o.step_capacity()) > k.capacity_rows)
         throw std::invalid_argument("ds41 k2 experts: capacity below the object's MoE chunk / step rows");
     o.routed_site = [this](const CudaMoeSite& s) { enqueue(s); };
+    o.routed_site_owns_workspace = true;
     o.routed_site_graphs = true;  // fixed buffers per layer: every launch stays valid across replays
     o.routed_site_epoch = 0x4b32U;
     o.tiers.assign(o.end_layer, ExpertTier::file);
