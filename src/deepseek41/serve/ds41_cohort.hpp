@@ -696,6 +696,8 @@ private:
         if (c.dynamic_draft_gate) {
             auto& gate = config.slot_draft_gate;
             gate.enabled = true;
+            gate.busy_lanes = 5U;
+            gate.busy_rows = 12U;
             gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
             gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
             gate.ewma_alpha = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::ewma_alpha;

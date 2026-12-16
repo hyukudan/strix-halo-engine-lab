@@ -2418,6 +2418,9 @@ void test_dynamic_slot_draft_gate() {
         check(g.enabled && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
               "DS41 dynamic draft gate binds model MoE geometry");
 
+        check(g.limit_rows(4U, 4U, 16U) == 16U && g.limit_rows(5U, 5U, 16U) == 12U &&
+              g.limit_rows(8U, 8U, 8U) == 8U && g.limit_rows(14U, 14U, 16U) == 14U,
+              "busy gate preserves anchors and tighter backend limits");
         const sv::CycleCost prior{};
         const sv::SlotDraftGateLiveCost no_live{};
         const auto price4 = sv::resolve_slot_draft_gate_price(g, 4U, prior, no_live, false);
@@ -2546,6 +2549,7 @@ void test_dynamic_slot_draft_gate() {
 
     const auto run_c8 = [&](std::uint32_t high_mask, bool gate_on, bool exact_sched) {
         ControlledDraftOps ops(8U, high_mask);
+        if (gate_on) ops.row_limit = 12U;
         auto cfg = draft_config(1U);
         cfg.context_draft = false;
         cfg.dynamic_draft_gate = gate_on;
