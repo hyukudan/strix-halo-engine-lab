@@ -184,6 +184,19 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
                 tiny_groups += amax > 0.0F && amax < 0x1p-119F ? 1U : 0U;
             }
             const bool same = fc == qcodes.get() && fs == qsums.get() && deltas_same;
+            auto fused = vf;
+            fused.partial = nullptr;
+            fused.o = nullptr;
+            fused.codes = qcodes.p;
+            fused.deltas = qdeltas.p;
+            fused.sums = qsums.p;
+            check(hipMemset(qcodes.p, 0x55, qcodes.n));
+            check(hipMemset(qdeltas.p, 0x55, qdeltas.n * sizeof(float)));
+            check(hipMemset(qsums.p, 0x55, qsums.n * sizeof(std::int32_t)));
+            g::enqueue_attention_flash_prefill(fused, nullptr);
+            const auto post = qdeltas.get();
+            expect(fc == qcodes.get() && fs == qsums.get() && !std::memcmp(fd.data(), post.data(), fd.size() * sizeof(float)),
+                   std::string(name) + " single-fetch flash A8 without FP32 output");
             std::printf("%-22s flash combine A8 vs quantize_a8 of o bitwise %s (groups %zu: NaN %zu, zero %zu, tiny %zu)\n", name,
                         same ? "equal" : "DIFFER", fd.size(), nan_groups, zero_groups, tiny_groups);
             expect(same, std::string(name) + " flash combine A8 == quantize_a8 of the stored o");
@@ -203,6 +216,12 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
                 g::enqueue_attention_flash_prefill(vf, nullptr);
                 check(hipDeviceSynchronize());
                 arm[on] = dout.get();
+                auto fused = vf;
+                fused.partial = nullptr;
+                check(hipMemset(dout.p, 0x55, dout.n * sizeof(float)));
+                g::enqueue_attention_flash_prefill(fused, nullptr);
+                expect(!std::memcmp(arm[on].data(), dout.get().data(), dout.n * sizeof(float)),
+                       std::string(name) + " single-fetch flash FP32 output");
             }
             strix::env_arms::set_env("STRIX_ATTN_FLASH_PF", keep);
             strix::env_arms::generation_ref().fetch_add(1, std::memory_order_acq_rel);

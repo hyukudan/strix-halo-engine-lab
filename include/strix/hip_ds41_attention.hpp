@@ -166,6 +166,8 @@ struct KeyMirrorView {
     bool window;                  // false: entries [0, count)
 };
 void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream);
+// Null partial selects the fused single-fetch epilogue. With a complete A8 destination,
+// o may be null when the consumer reads only codes, deltas and sums.
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream);
 // Benchmarks only: chunks per block (1, 2 = default, 5, 10), an ablation mask (0 = none; see the kernel; non-zero = wrong
 // results) and heads per block (16 = default, 32 where the call's heads allow it: measured slower, kept for benchmarks).
