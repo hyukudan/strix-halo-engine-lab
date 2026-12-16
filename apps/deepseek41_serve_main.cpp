@@ -5491,7 +5491,8 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
             std::string why = strix::deepseek41::pair_defaults::prefill_profile_decline(
                 strix::deepseek41::pair_defaults::profile_resolution(), o, top, strix::device::hip_cost_device_identity(), true);
             const bool piece_vote = strix::deepseek41::pair_defaults::profile_resolution().is_turbo() &&
-                admitted.prefill_rows >= 4096U && admitted.prefix_dir.empty() && admitted.session_dir.empty();
+                admitted.prefill_rows >= strix::deepseek41::pair_defaults::kD1PieceMinRows &&
+                admitted.prefix_dir.empty() && admitted.session_dir.empty();
             if (why.empty() && admitted.prefill_rows < top && !piece_vote)
                 why = "capacity " + std::to_string(admitted.prefill_rows) + " rows below the band's " + std::to_string(top) + ": longer prompts are cut";
             if (why.empty() && !admitted.session_dir.empty()) why = "session directory: band prompts keep the previous route";

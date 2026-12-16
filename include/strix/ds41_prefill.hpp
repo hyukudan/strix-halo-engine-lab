@@ -111,6 +111,17 @@ struct PrefillMoeLayout {
     return layout;
 }
 
+// The inactive HC residual holds the staged A8 input at the front. Reserve
+// codes and one FP32 step per 64 values even for a padded peer exchange.
+// Return the raw slot offset in floats, or zero for a separate allocation.
+[[nodiscard]] constexpr std::size_t prefill_slot_offset(std::size_t residual_floats, std::size_t exchange_rows,
+                                                        unsigned rows, unsigned top_k, unsigned hidden) noexcept {
+    const auto staged = exchange_rows * hidden;
+    const auto first = ((staged / 4U + staged / 64U + 63U) / 64U) * 64U;
+    const auto raw = std::size_t{rows} * top_k * hidden;
+    return first <= residual_floats && raw <= residual_floats - first ? first : 0U;
+}
+
 inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32_t top_k,
     std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width,
     std::uint64_t slot_workspace = 0U) {

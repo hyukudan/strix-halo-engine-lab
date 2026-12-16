@@ -812,6 +812,12 @@ void test_d1_request_profile() {
                 bounded.max_rows = 4096;
                 const bool turbo = startup.profile->is_turbo();
                 const bool voted = resolve(11935, bounded).find("d1_prefill")->value == "1";
+                bounded.max_rows = 2048;
+                check((resolve(11935, bounded).find("d1_prefill")->value == "1") == voted &&
+                      pd::served_d1_piece(band, turbo, 0, 2048, 11935, 2048, false, false, false, 0) == turbo &&
+                      pd::served_d1_piece(band, turbo, 10240, 11935, 11935, 2048, true, false, false, 0) == turbo &&
+                      !pd::served_d1_piece(band, turbo, 0, 1024, 11935, 1024, false, false, false, 0),
+                      "TURBO pieces admit 2048 rows and inherit the full prompt vote through the tail");
                 bool admitted = false;
                 unsigned at = 0;
                 for (const auto end : {4096U, 8192U, 11935U}) {

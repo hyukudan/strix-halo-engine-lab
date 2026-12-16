@@ -916,12 +916,12 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
             throw std::invalid_argument("ds41 prefill: external-only scratch requires external slots");
         external_only_ = true;
         const auto layout = prefill_external_layout(chunk_rows, top_k, w_.hidden);
-        scratch_bytes_ = layout.bytes;
-        check(hipMalloc(&memory_, layout.bytes), "prefill external MoE slots");
+        scratch_bytes_ = w_.borrowed_raw ? layout.o_raw : layout.bytes;
+        check(hipMalloc(&memory_, scratch_bytes_), "prefill external MoE slots");
         auto* base = static_cast<unsigned char*>(memory_);
         routes_.order = reinterpret_cast<std::uint32_t*>(base + layout.o_order);
         routes_.low_counts = reinterpret_cast<std::uint32_t*>(base + layout.o_low);
-        raw_ = reinterpret_cast<float*>(base + layout.o_raw);
+        raw_ = w_.borrowed_raw ? w_.borrowed_raw : reinterpret_cast<float*>(base + layout.o_raw);
         return;
     }
     const std::uint64_t owned = end_ - first_;
@@ -954,12 +954,13 @@ PrefillMoe::~PrefillMoe() {
     if (joint_) (void)hipFree(joint_);
 }
 void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
-    if ((external_only_ && !weights.external_slots) || !weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
+    if ((external_only_ && (!weights.external_slots || bool(w_.borrowed_raw) != bool(weights.borrowed_raw))) || !weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
         (weights.down_width != 0U ? weights.down_width : weights.inter) != w_.down_width ||
         weights.gate_up_format != w_.gate_up_format || weights.down_format != w_.down_format)
         throw std::invalid_argument("ds41 prefill MoE: set_weights needs the same geometry and formats");
     const std::uint32_t down_width = w_.down_width;
     w_ = weights;
+    if (external_only_ && w_.borrowed_raw) raw_ = w_.borrowed_raw;
     w_.down_width = down_width;
 }
 

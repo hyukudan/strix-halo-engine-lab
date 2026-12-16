@@ -601,6 +601,7 @@ struct DevicePrefill::Impl : LayerTemps {
     ds41::hip_routed_rot_lut::State routed_rot_lut;
     ds41::k2::Experts k2;  // the batch forward's trellis routed bank (STRIX_DS41_K2_EXPERTS)
     bool external_moe_only = false;
+    std::size_t slot_offset = 0U;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -923,8 +924,11 @@ struct DevicePrefill::Impl : LayerTemps {
         };
         make(prefill_capacity, ring16, kv16);
         for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
-        if (flash_partial.p == nullptr)
-            flash_partial = Dev<float>(std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim));
+        // The flash runs join on the main stream before attention hc_post.
+        // On the external route the inactive residual is free for this entire phase.
+        const auto partial = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
+        if (!flash_partial.p && (!external_moe_only || partial > std::min(streams[0].n, streams[1].n)))
+            flash_partial = Dev<float>(partial);
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
     // above (attn / prefill_ring / rows_done / local_rows_done / last_row_local are the solo sequence's), sized for
@@ -1513,8 +1517,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             throw std::invalid_argument("ds41 prefill: routed rot-lut requires the resident batch partition without W4A4");
         const unsigned capacity = options.max_rows ? options.max_rows : options.max_positions;
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
-        std::fprintf(stderr, "ds41 rot-lut prefill: workspace rows=%u moe chunk=%u auto=%u\n",
-                     m.routed_rot_lut.capacity(), options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U);
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
     if (options.k2_experts) {
@@ -1780,6 +1782,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto split_stream_rows = storage.split, stream_rows = storage.local;
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
+    if (m.routed_rot_lut.active()) {
+        const auto rows = m.routed_rot_lut.capacity();
+        if (m.external_moe_only)
+            m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, rows, c.num_experts_per_tok, c.hidden_size);
+        std::fprintf(stderr, "ds41 rot-lut prefill: workspace rows=%u bytes=%llu moe chunk=%u auto=%u raw=%s\n",
+                     rows, static_cast<unsigned long long>(m.routed_rot_lut.workspace_bytes()),
+                     m.external_moe_only ? rows : options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U,
+                     m.slot_offset ? "residual" : "allocated");
+    }
     if (options.draft_rows != 0U) {
         if (options.layers < 4U) throw std::invalid_argument("deepseek41 prefill: draft_rows needs at least 4 layers");
         for (int j = 0; j < 3; ++j) {
@@ -1998,8 +2009,13 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
                 : ds41::prefill_moe_layout(base, c.num_experts_per_tok, experts, c.hidden_size,
                     tp ? ds41::expert_tp::half : c.moe_intermediate_size,
                     tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U);
-            *hybrid_scratch = banks->prompt_workspace_bytes(rows) + slots.bytes;
-            if (o.world == 2U && o.row_split && banks->covers_layers(o.first_layer, o.layers))
+            const auto total = std::size_t{o.max_rows ? o.max_rows : o.max_positions} + 4U * o.window_rows;
+            const auto storage = prefill_row_storage(o, total, split_threshold(o));
+            const bool external = banks->covers_layers(o.first_layer, o.layers);
+            const bool borrowed = external && ds41::prefill_slot_offset(storage.local * c.hc_mult * c.hidden_size,
+                storage.exchange, rows, c.num_experts_per_tok, c.hidden_size);
+            *hybrid_scratch = banks->prompt_workspace_bytes(rows) + (borrowed ? slots.o_raw : slots.bytes);
+            if (o.world == 2U && o.row_split && external)
                 *hybrid_scratch += ds41::prefill_joint_layout(rows, c.num_experts_per_tok, c.hidden_size).bytes;
         }
     }
@@ -4384,7 +4400,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (std::size_t k = 0; k < flash_runs.size(); ++k) {
                         attn::hip::AttentionView fv = flash_views[k];
                         fv.rows = flash_runs[k].rows;
-                        fv.partial = m.flash_partial.p;
+                        fv.partial = m.flash_partial.p ? m.flash_partial.p : m.streams[1 - m.cur].p;
                         fv.tickets = nullptr;
                         if (fv.rows > m.options.chunk_rows) throw std::logic_error("ds41-attn-bf16flash-v1: a flash run exceeds the chunk partial");
                         attn::hip::enqueue_attention_flash_prefill(fv, st);
@@ -4805,7 +4821,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer))
                         throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
-                const auto w = m.moe_weights(layer);
+                auto w = m.moe_weights(layer);
+                // After attention expansion, only the staged input prefix is live.
+                // All combines consume the slots on st before FFN hc_post writes this residual.
+                if (m.slot_offset) w.borrowed_raw = m.streams[1 - m.cur].p + m.slot_offset;
                 // Window size is arithmetic-independent (S4 on/off hashes equal). A rank-local
                 // allocation fallback changes timing only; no cross-rank exchange is needed.
                 const std::uint32_t pass_rows = std::max(no, split ? Tp - local_of(peer, R0.o0) : 0U);

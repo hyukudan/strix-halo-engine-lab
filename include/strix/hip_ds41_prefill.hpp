@@ -168,6 +168,7 @@ struct PrefillMoeWeights {
     // down product is the declared 36-group product bit for bit.
     std::uint32_t down_width = 0;
     float limit = 10.0F;
+    float* borrowed_raw = nullptr;  // external-only, rebound to the inactive residual at each layer
     bool external_slots = false;  // external slot producer owns all three projections
     [[nodiscard]] bool valid_source() const noexcept {
         return external_slots ? !gate && !up && !down : gate && up && down;

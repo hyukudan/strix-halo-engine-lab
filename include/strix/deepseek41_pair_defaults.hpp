@@ -196,10 +196,11 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
 }
 // Only capacity cuts of cold text can start a piece chain. Later pieces inherit the
 // first paired vote, including a short tail outside the standalone D1 band.
+inline constexpr std::uint32_t kD1PieceMinRows = 2048U;
 [[nodiscard]] constexpr bool served_d1_piece(PromptBand band, bool turbo, std::uint32_t at, std::uint32_t end,
     std::uint32_t total, std::uint32_t capacity, bool previous_d1, bool image_rows, bool disk_state,
     std::uint32_t budget) noexcept {
-    return turbo && band.covers(total) && total > capacity && capacity >= 4096U &&
+    return turbo && band.covers(total) && total > capacity && capacity >= kD1PieceMinRows &&
            !image_rows && !disk_state && budget == 0U && (at == 0U || previous_d1) &&
            at < end && end <= total && end - at <= capacity && (end == total || end % 8U == 0U);
 }
