@@ -899,7 +899,7 @@ struct DeviceDrafter::Impl {
 
     template <class Work>
     void submit(Part part, unsigned rows, unsigned lanes, unsigned slot, unsigned a, unsigned b, Work work) {
-        if (graph_enabled() && !(sl && (part == Part::chain || part == Part::head)) && !(shard_count < max_experts && part == Part::output)) {
+        if (graph_enabled() && !(sl && (part == Part::chain || part == Part::head))) {
             const Shape key{static_cast<unsigned>(part), rows, lanes, slot, a, b};
             // Bound retained executables even with changing shortlist domains.
             if (programs.size() < 128U || programs.contains(key)) {
@@ -908,6 +908,31 @@ struct DeviceDrafter::Impl {
             }
         }
         work();
+    }
+
+    // Both MoE paths stop at the local reduction for EP2. Replay must still
+    // exchange fresh partials once per stage, including on eager fallback.
+    template <class Scratch, class Work>
+    void submit_output(Scratch& buf, unsigned rows, unsigned lanes, unsigned stage_index, unsigned request, Work local) {
+        const bool ep = shard_count < max_experts;
+        if (ep && (world != 2U || !exchange))
+            throw std::logic_error("ds41 dspark: EP2 routed experts require world=2 rank exchange");
+        const auto finish = [&] {
+            enqueue_hc_post(buf.y.data, buf.streams2.data, rows, buf.ffn_mix.data, buf.streams.data, stream);
+            if (!graph_enabled())
+                check(hipMemcpyAsync(buf.pre_mix.data, buf.ffn_mix.data, std::size_t{rows} * mix_count * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream), "pre mix");
+        };
+        submit(Part::output, rows, lanes, stage_index, request, 0U, [&] {
+            local();
+            if (!ep) finish();
+        });
+        if (!ep) return;
+        exchange(stream, buf.ep_local.data, buf.ep_remote.data, std::size_t{rows} * hidden * sizeof(float));
+        STRIX_HIP_LAUNCH_GGL(Wave32, ep_combine_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
+                           buf.shared_out.data, buf.ep_local.data, buf.ep_remote.data, shard_first == 0U, hidden, buf.y.data);
+        check(hipGetLastError(), "ep combine launch");
+        finish();
     }
 
     ~Impl() {
@@ -1040,8 +1065,6 @@ struct DeviceDrafter::Impl {
         sdown.deltas = shared_deltas.data; sdown.out = shared_out.data;
         enqueue_routes_product(st.down_format, sdown, stream);
         if (shard_count < max_experts) {
-            if (world != 2U || !exchange)
-                throw std::logic_error("ds41 dspark: EP2 routed experts require world=2 rank exchange");
             STRIX_HIP_LAUNCH_GGL(Wave32, build_ep_routes_kernel, dim3(1), dim3(32), 0, stream, ids.data, rows, top_k,
                                shard_first, shard_count, route_slot_rows, route_slots, r_experts.data, r_begins.data,
                                r_rows.data, r_slots.data, r_order.data, r_low.data);
@@ -1063,10 +1086,6 @@ struct DeviceDrafter::Impl {
             STRIX_HIP_LAUNCH_GGL(Wave32, ep_reduce_local_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
                                raw.data, route_weights.data, r_order.data, r_low.data, top_k, hidden, ep_local.data);
             check(hipGetLastError(), "ep reduce local launch");
-            exchange(stream, ep_local.data, ep_remote.data, static_cast<std::size_t>(rows) * hidden * sizeof(float));
-            STRIX_HIP_LAUNCH_GGL(Wave32, ep_combine_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
-                               shared_out.data, ep_local.data, ep_remote.data, shard_first == 0U, hidden, out);
-            check(hipGetLastError(), "ep combine launch");
             return;
         }
         if (gpu_routes) {
@@ -1514,8 +1533,6 @@ struct DeviceDrafter::Impl {
         const std::uint32_t slots = lanes * batch::lane_route_slots;
         const auto& t = s.routed.host;
         if (shard_count < max_experts) {
-            if (!exchange || world != 2U)
-                throw std::logic_error("ds41 dspark: sharded routed experts require a world=2 rank exchange");
             STRIX_HIP_LAUNCH_GGL(Wave32, build_ep_routes_kernel, dim3(1), dim3(32), 0, stream, b.ids.data, rows, top_k, shard_first,
                                shard_count, batch::route_slot_rows, slots, b.r_experts.data, b.r_begins.data, b.r_rows.data,
                                b.r_slots.data, b.r_order.data, b.r_low.data);
@@ -1536,10 +1553,6 @@ struct DeviceDrafter::Impl {
             STRIX_HIP_LAUNCH_GGL(Wave32, ep_reduce_local_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
                                b.raw.data, b.route_weights.data, b.r_order.data, b.r_low.data, top_k, hidden, b.ep_local.data);
             check(hipGetLastError(), "ep batch reduce local launch");
-            exchange(stream, b.ep_local.data, b.ep_remote.data, static_cast<std::size_t>(rows) * hidden * sizeof(float));
-            STRIX_HIP_LAUNCH_GGL(Wave32, ep_combine_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, stream,
-                               b.shared_out.data, b.ep_local.data, b.ep_remote.data, shard_first == 0U, hidden, out);
-            check(hipGetLastError(), "ep batch combine launch");
             return;
         }
         // Routed experts: every lane's own slots (its rows' selections), in one launch.
@@ -1620,7 +1633,7 @@ struct DeviceDrafter::Impl {
                                         b.block_entries.data + std::size_t{lane.row0} * entry_bytes, s.sinks.data, key_scratch.data,
                                         b.o.data + std::size_t{lane.row0} * q_width, stream);
             }
-            submit(Part::output, rows, lanes, si, first_request, 0U, [&] {
+            submit_output(b, rows, lanes, si, first_request, [&] {
                 enqueue_rope(b.o.data, rows, q_width, head_dim, rope, true, stream);
                 batch_output_projection(s, lanes, b.y.data);
                 enqueue_hc_post(b.y.data, b.streams.data, rows, b.attn_mix.data, b.streams2.data, stream);
@@ -1629,11 +1642,6 @@ struct DeviceDrafter::Impl {
                 enqueue_hc_pre(b.streams2.data, rows, b.attn_mix.data, mix_count, b.x.data, stream);
                 enqueue_rms_norm(b.x.data, rows, hidden, s.ffn_norm.data, b.xn.data, stream);
                 batch_moe(s, lanes, b.xn.data, b.y.data);
-                enqueue_hc_post(b.y.data, b.streams2.data, rows, b.ffn_mix.data, b.streams.data, stream);
-                // hc_pre consumes the coefficients before the next FFN writes them.
-                if (!graph_enabled())
-                    check(hipMemcpyAsync(b.pre_mix.data, b.ffn_mix.data, std::size_t{rows} * mix_count * sizeof(float),
-                                         hipMemcpyDeviceToDevice, stream), "pre mix");
             });
             pre = graph_enabled() ? b.ffn_mix.data : b.pre_mix.data;
         }
@@ -1715,7 +1723,10 @@ DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
 void DeviceDrafter::set_vocabulary(const Vocab& requested) {
     auto& m = *impl_;
-    // STRIX_DS41_DSPARK_SHORTLIST: a full-vocabulary install of a one-context, one-rank drafter takes the shortlist domain.
+    // TP2 splits packed positions, not global token IDs. Owner-local histories can
+    // disagree on slot contents, split point and full-head fallback. The candidate
+    // exchange cannot reconcile those differences, so keep the common full domain
+    // until the ranks synchronize edits and fallback before scoring (see set_rank).
     m.sl.reset();
     const auto admission = shortlist::admit(m.sl_settings.requested, requested.core == vocab && requested.extra.empty(),
                                             sequences(), m.world);
@@ -2243,7 +2254,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         });
         enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, entries, s.sinks.data,
                                 m.key_scratch.data, m.o.data, m.stream);
-        m.submit(Impl::Part::output, rows, 0U, si, 0U, 0U, [&] {
+        m.submit_output(m, rows, 0U, si, 0U, [&] {
             enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
             m.output_projection(s, m.y.data);
             enqueue_hc_post(m.y.data, m.streams.data, rows, m.attn_mix.data, m.streams2.data, m.stream);
@@ -2252,11 +2263,6 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
             enqueue_hc_pre(m.streams2.data, rows, m.attn_mix.data, mix_count, m.x.data, m.stream);
             enqueue_rms_norm(m.x.data, rows, hidden, s.ffn_norm.data, m.xn.data, m.stream);
             m.moe(s, m.xn.data, m.y.data);
-            enqueue_hc_post(m.y.data, m.streams2.data, rows, m.ffn_mix.data, m.streams.data, m.stream);
-            // The next stage's attention collapses with this FFN's pre coefficients.
-            if (!m.graph_enabled())
-                check(hipMemcpyAsync(m.pre_mix.data, m.ffn_mix.data, m.ffn_mix.count * sizeof(float),
-                                     hipMemcpyDeviceToDevice, m.stream), "pre mix");
         });
         pre = m.graph_enabled() ? m.ffn_mix.data : m.pre_mix.data;
         if (keep_logits) out.stage_out[si] = m.streams.download(m.stream);
