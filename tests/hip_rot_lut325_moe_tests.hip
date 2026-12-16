@@ -182,6 +182,16 @@ void stage_cases() {
         const DeviceStage stage(rows, k);
         stage.run(dx.span());
         stage.expect(host_stage(x, k), "K=" + std::to_string(k));
+        for (unsigned live : {0U, 3U}) {
+            const DeviceStage compact(rows, k);
+            const Buffer<std::uint32_t> begins(std::vector<std::uint32_t>{0U, live});
+            const Buffer<std::uint32_t> count(std::vector<std::uint32_t>{live ? 1U : 0U});
+            ok(gpu::stage_a8({rows, k, dx.span(), compact.code_span(), compact.step_span(), begins.data(), count.data()}, nullptr));
+            auto expected = host_stage(x, k);
+            std::fill(expected.codes.begin() + live * k, expected.codes.end(), std::int8_t{-77});
+            std::fill(expected.steps.begin() + live * k / rl::kGroup, expected.steps.end(), kGuard);
+            compact.expect(expected, "compact stage");
+        }
     }
 }
 
@@ -672,6 +682,12 @@ int main(int argc, char** argv) try {
         block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
     const bool bm64 = strix::hip_rot_lut325::bm64_mode(strix::hip_rot_lut325::wmma_tile_mode());
     if (strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64GateUpMode) {
+        // One expert fixes the descriptor count for both pair formats.
+        for (unsigned count : {16U, 17U, 32U, 33U, 48U, 49U, 64U}) {
+            walk_case({64, 5120, 1}, count, 1, true, rl::kWmmaChunk, true, false);
+            walk_case({64, 2304, 1}, count, 1, true, rl::kWmmaChunk, false, false);
+            walks += 2;
+        }
         // Compare raw gate/up outputs before requantization can hide a changed bit.
         // One expert receives 65 rows, exercising the tail and descriptor reuse.
         for (unsigned columns : {384U, 768U, 5120U}) {

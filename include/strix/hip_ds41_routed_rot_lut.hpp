@@ -285,7 +285,8 @@ public:
         launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
         hip_check_prefixed(
             "ds41 routed rot-lut: ",
-            hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
+            hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup},
+                                      compact.begins, compact.count},
                                      stream),
             "activation stage_a8");
         const core::rot_lut325::PairList down_pairs{

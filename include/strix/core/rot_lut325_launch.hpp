@@ -114,7 +114,12 @@ struct StageA8Launch {
     std::span<std::int8_t> codes;
     std::span<float> steps;
 
+    // Optional device CSR sentinel. Rows beyond begins[*count] are scratch.
+    const std::uint32_t* begins{};
+    const std::uint32_t* count{};
+
     [[nodiscard]] bool valid() const noexcept {
+        if ((begins == nullptr) != (count == nullptr)) return false;
         if (!rows || rows > 65535U || !columns || columns % kGroup) return false;
         const auto n = std::uint64_t{rows} * columns;
         return n <= SIZE_MAX && x.size() == n && codes.size() == n && steps.size() == n / kGroup &&

@@ -19,6 +19,8 @@ struct StageA8 {
     std::int8_t* codes;  // [rows, 64 * groups]
     float* steps;        // [rows, groups]
     unsigned groups;
+    const std::uint32_t* begins{};
+    const std::uint32_t* count{};
 };
 
 __device__ __forceinline__ float finite_magnitude(float x) {
@@ -63,6 +65,7 @@ __device__ __forceinline__ void stage_a8_row(StageA8 s, unsigned row) {
 
 template <class Ops>
 __global__ void stage_a8(StageA8 s) {
+    if (s.count && blockIdx.y >= s.begins[*s.count]) return;
     stage_a8_row<Ops>(s, blockIdx.y);
 }
 
@@ -372,7 +375,7 @@ typename Runtime::Error launch_stage_a8(const StageA8Launch& a, typename Runtime
     if (!a.valid()) return Runtime::invalid;
     const unsigned groups = a.columns / kGroup;
     stage_a8<Ops><<<typename Runtime::Grid((groups + kWaves - 1) / kWaves, a.rows), kThreads, 0, stream>>>(
-        StageA8{a.x.data(), a.codes.data(), a.steps.data(), groups});
+        StageA8{a.x.data(), a.codes.data(), a.steps.data(), groups, a.begins, a.count});
     return Runtime::last_error();
 }
 
