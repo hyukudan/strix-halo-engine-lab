@@ -433,6 +433,21 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
                    "direct selection (segments) == select, pool " + std::to_string(static_cast<int>(pool)));
         }
     }
+    if (!bench) {
+        auto dense = iv, masked = fv;
+        dense.tensor_scores = masked.tensor_scores = true;
+        g::enqueue_index_scores(dense, nullptr);
+        check(hipMemset(dscores2.p, 0xA5, dscores2.n * sizeof(float)));
+        g::enqueue_index_scores(masked, nullptr);
+        const auto all = dscores.get(), filtered = dscores2.get();
+        bool equal = true;
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned t = 0; t < (pos[r] + 1U) / ratio; ++t) {
+                const auto at = std::size_t{r} * max_count + t;
+                if (in_pool(r, t)) equal &= std::memcmp(&all[at], &filtered[at], sizeof(float)) == 0;
+            }
+        expect(equal, "masked BF16 scores match dense BF16 scores");
+    }
     std::printf("index filter / direct: rows %u, count up to %u, topk %u, candidates %u x %u: %zu of %zu row positions scored, == today\n",
                 rows, max_count, topk, cand, bs, scored, std::size_t{rows} * max_count);
     if (!bench) return;

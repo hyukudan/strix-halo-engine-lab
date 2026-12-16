@@ -438,15 +438,42 @@ struct Bf16Index {
     }
     __device__ static void init(const Args&, const Ctx&, State&) {}
     __device__ static unsigned tiles(const Args&, const Ctx& c) { return 1U + (c.keys - 1U) / idx::kKeys; }
-    __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
-    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+    __device__ static bool wanted(const Args& v, unsigned row, unsigned key) {
+        if (!v.candidates) return true;
+        namespace bits = ::strix::attn::candidate_bits;
+        const auto stride = bits::row_words(v.max_count, v.block_size);
+        return bits::test(v.candidates + row * stride, key / v.block_size);
+    }
+    __device__ static bool live(const Args& v, const Ctx& c, unsigned kt) {
+        if (!v.candidates) return true;
+        const unsigned first = kt * idx::kKeys;
+        for (unsigned r = c.row; r < c.row + c.rows; ++r) {
+            const unsigned end = min(first + idx::kKeys, keys(v, r));
+            for (unsigned k = first; k < end; k += v.block_size - k % v.block_size)
+                if (wanted(v, r, k)) return true;
+        }
+        return false;
+    }
+    // Eight FP4 codes share one scale. Keep them packed across the WMMA fragment.
+    struct RawKeyPiece { std::uint8_t bytes[5]; };
+    __device__ static RawKeyPiece fetch_key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
         const unsigned key = kt * idx::kKeys + k;
-        if (key >= c.keys) return make_uint4(0, 0, 0, 0);
-        const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+        RawKeyPiece raw{};
+        if (key < c.keys) {
+            const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+            __builtin_memcpy(raw.bytes, src + piece * 4U, 4U);
+            raw.bytes[4] = src[kIdxDim / 2U + piece / 4U];
+        }
+        return raw;
+    }
+    __device__ static uint4 pack_key_piece(const Args&, const RawKeyPiece& raw) {
         std::uint16_t b[8];
 #pragma unroll
-        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(src, piece * 8U + i);
+        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(raw.bytes, i, 8U);
         return __builtin_bit_cast(uint4, b);
+    }
+    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        return pack_key_piece(v, fetch_key_piece(v, c, kt, k, piece));
     }
     __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
     __device__ static void fragment(const Args& v, const Ctx& c, State&, unsigned kt, unsigned kf, const idx::Acc (&dots)[2]) {
@@ -461,7 +488,7 @@ struct Bf16Index {
             for (unsigned h = 0; h < 8U; ++h)
                 score = fmaf(fmaxf(dots[f][h], 0.0F), q.w[f * 16U + 2U * h + lane / 16U], score);
         score += __shfl_xor(score, 16, 32);
-        if (lane < 16U && t < keys(v, r)) v.scores[std::size_t{r} * v.max_count + t] = score;
+        if (lane < 16U && t < keys(v, r) && wanted(v, r, t)) v.scores[std::size_t{r} * v.max_count + t] = score;
     }
     __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
 };
@@ -1576,6 +1603,7 @@ void enqueue_compress(const CompressView& v, hipStream_t stream) {
 }
 static void check_index(const IndexView& v) {
     check_rows(v.rows);
+    if (v.candidates && !v.block_size) throw std::invalid_argument("ds41 index candidate block size");
     if (v.qprep == nullptr) throw std::invalid_argument("ds41 index scores: IndexView::qprep scratch (rows x kIdxPrepBytes) is required");
 }
 void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
@@ -1583,9 +1611,11 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     if (v.max_count == 0U) return;
     check_index(v);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
-    if (v.tensor_scores && v.candidates == nullptr) {
-        idx::launch<Bf16Index>(v, idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys),
-                               (v.rows + idx::kWaves - 1U) / idx::kWaves, stream);
+    if (v.tensor_scores) {
+        const auto split = idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys);
+        const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
+        if (v.rows >= 64U || v.candidates) idx::launch<Bf16Index, true>(v, split, groups, stream);
+        else idx::launch<Bf16Index>(v, split, groups, stream);
     } else {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
     }

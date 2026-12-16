@@ -68,7 +68,7 @@ struct IndexView {
     // Callers set it only when the pool is a strict subset (count > cand_blocks x block_size): otherwise every block is one.
     const std::uint32_t* candidates = nullptr;
     std::uint32_t block_size = 0;
-    bool tensor_scores = false;  // FAST BF16 score path, only without a candidate mask
+    bool tensor_scores = false;  // FAST BF16 score path, optionally filtered by candidate blocks
 };
 inline constexpr unsigned kIdxPrepBytes = (kIdxHeads * 32 + kIdxHeads * 4 + kIdxHeads) * 4;
 void enqueue_index_scores(const IndexView& v, hipStream_t stream);

@@ -574,7 +574,7 @@ std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uin
 // The bounded run therefore keeps every decoder row from the cut.
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
-unsigned prefill_window_drain() { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", 1U, 0U, 3U); }
+unsigned prefill_window_drain(bool slab) { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", slab ? 0U : 1U, 0U, 3U); }
 // STRIX_DS41_PREFILL_KV16_REUSE (read per call; default on, =0 off): a sequence's BF16 mirror of the compressed KV
 // entries is converted once per (KV source layer, entries) and reused by the layers that read that source, instead of
 // once per reading layer (strix/ds41_kv16_mirror.hpp; launches only, the same mirror bytes)
@@ -4002,7 +4002,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     t_part = std::chrono::steady_clock::now();
                 };
                 // window drain (bitwise, schedule only): the --timing synchronisation at the window loop's edges
-                const unsigned window_drain = m.options.timing ? 0U : prefill_window_drain();
+                const bool slab_stream = W >= 64U;
+                const unsigned window_drain = m.options.timing ? 0U : prefill_window_drain(slab_stream);
                 const auto drain_windows = [&](unsigned bit) {
                     if ((window_drain & bit) == 0U) return;
                     check(hipStreamSynchronize(st), "window drain");
@@ -4369,8 +4370,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const bool q16_chunk = q_unit < q_plan.ahead() ? q16_ahead[q_unit] : q_b_chunk(r0, n);
                     mark_part(2);
                     drain_windows(1U);
-                    check(hipEventRecord(m.chunk_ready, st), "chunk ready");
-                    for (auto& ln : m.lanes) check(hipStreamWaitEvent(ln.stream, m.chunk_ready, 0), "lane wait");
+                    if (!slab_stream) {
+                        check(hipEventRecord(m.chunk_ready, st), "chunk ready");
+                        for (auto& ln : m.lanes) check(hipStreamWaitEvent(ln.stream, m.chunk_ready, 0), "lane wait");
+                    }
                     // STRIX_DS41_PREFILL_O_A8_FUSED (default on, =0 off): the attention combine writes o's A8 codes, deltas
                     // and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass.
                     // The exact attention and the flash attention (ds41-attn-bf16flash-v1: the same combine code over its
@@ -4388,7 +4391,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const auto in_chunk = [&](std::size_t jw) { return jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; };
                     // The indexer views of chunk window jw (scratch: lane jw % lanes) and what its step launches.
                     static const bool tensor_index = strix::env_flag_default_off("STRIX_DS41_HIP_INDEX_BF16");
-                    const bool tensor_scores = tensor_index && m.fast_attn_at(layer) && !r.candidate_user;
+                    const bool tensor_scores = tensor_index && m.fast_attn_at(layer) && (!r.candidate_user || W >= 64U);
                     const auto index_views = [&](std::size_t jw, attn::hip::IndexView& iv, attn::hip::SelectView& sv) {
                         const auto& win = wins[mine_wins[jw]];
                         const std::uint32_t w0 = win.lrow0, Rw = win.rows;
@@ -4448,7 +4451,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (seg_index) {
                         using ds41::index_segments::Kind;
                         const auto lane_count = static_cast<std::uint32_t>(m.lanes.size());
-                        hipStream_t is = m.lanes[0].stream;
+                        hipStream_t is = slab_stream ? st : m.lanes[0].stream;
                         std::array<attn::hip::IndexView, ds41::index_segments::kMaxGroupWindows> ivs;
                         std::array<attn::hip::SelectView, ds41::index_segments::kMaxGroupWindows> svs, dvs;
                         std::size_t nv = 0, nd = 0, jend = jw0;
@@ -4476,9 +4479,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             }
                             nv = nd = 0;
                         }
-                        check(hipEventRecord(m.index_ready, is), "index ready");
-                        for (std::size_t k = 1; k < m.lanes.size(); ++k)
-                            check(hipStreamWaitEvent(m.lanes[k].stream, m.index_ready, 0), "lane index wait");
+                        if (!slab_stream) {
+                            check(hipEventRecord(m.index_ready, is), "index ready");
+                            for (std::size_t k = 1; k < m.lanes.size(); ++k)
+                                check(hipStreamWaitEvent(m.lanes[k].stream, m.index_ready, 0), "lane index wait");
+                        }
                     }
                     for (std::size_t jw = jw0; in_chunk(jw); ++jw) {
                         const auto& win = wins[mine_wins[jw]];
@@ -4486,7 +4491,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         // the member's idx / idx_count rows are numbered from its first local row (solo: the run's)
                         const std::uint32_t ibase = grp != nullptr ? seg_lbase[win.seg][me] : 0U;
                         auto& ln = m.lanes[jw % m.lanes.size()];
-                        hipStream_t ls = ln.stream;
+                        hipStream_t ls = slab_stream ? st : ln.stream;
                         const std::uint64_t* pos = m.lpos64.p + w0;
                         const attn::RopeRow* rope = lrope_rows + w0;
                         if (r.owns_index && !seg_index) {  // the window's indexer on its lane
@@ -4548,7 +4553,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         else attn::hip::enqueue_attention(v, ls);
                     }
                     close_halves();  // the previous chunk's wo_b halves crossed meanwhile; y_own is free again
-                    for (auto& ln : m.lanes) {
+                    if (!slab_stream) for (auto& ln : m.lanes) {
                         check(hipEventRecord(ln.done, ln.stream), "lane done");
                         check(hipStreamWaitEvent(st, ln.done, 0), "chunk join");
                     }
