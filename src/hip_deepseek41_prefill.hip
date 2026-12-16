@@ -4013,8 +4013,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.x_stride = width;
                     v.out_stride = count;
                     v.out = out + std::size_t{r0} * count;
-                    v.prefill_wmma = m.projection_wmma && !m.dense_exact;
-                    ds41::enqueue_f16_rows(v, st);
+                    ds41::enqueue_f16_rows(v, st, m.projection_wmma && !m.dense_exact);
                 };
                 if (r.owns_kv) {
                     // this step writes the layer's compressed entries (its compressor, the peer's final entries): a mirror

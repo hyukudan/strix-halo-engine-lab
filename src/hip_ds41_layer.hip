@@ -2496,7 +2496,7 @@ void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
     hip_check(hipGetLastError(), "Q8_0 x A8 pair launch");
 }
 
-void enqueue_f16_rows(const F16RowsView& v, void* stream) {
+void enqueue_f16_rows(const F16RowsView& v, void* stream, bool prefill_wmma) {
     require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width && v.rows >= 1, "F16 rows view");
     if (v.rows > max_rows && v.rows <= 16U && f16_rows_lanes_supported(v)) {
         enqueue_f16_rows_lanes(v, stream);
@@ -2532,7 +2532,7 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
         hip_check(hipGetLastError(), "F16 rows launch");
         return;
     }
-    if (v.prefill_wmma && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
+    if (prefill_wmma && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
         v.width % 128U == 0U && v.count % 16U == 0U && v.x_stride == v.width && v.out_stride == v.count &&
         std::uint64_t{v.rows} * v.width < (1ULL << 30U) &&
         ((reinterpret_cast<std::uintptr_t>(v.x) | reinterpret_cast<std::uintptr_t>(v.weight)) & 15U) == 0U) {
