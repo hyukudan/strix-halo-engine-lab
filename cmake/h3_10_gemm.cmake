@@ -13,6 +13,7 @@ if(MSVC)
     target_compile_options(strix_h3_gemm_ref INTERFACE /fp:strict)
 endif()
 
+option(STRIX_H3_GPU_CTEST "Enable the H3 GPU tests in CTest (requires a GPU)" OFF)
 option(STRIX_H3_QUALIFY "Register the H3 gemm qualification runs (--qualify) in ctest" OFF)
 set(STRIX_H3_GEMM_DUMPS_DIR "" CACHE PATH "H3 gemm python cross-check dumps (qualification)")
 set(STRIX_H3_QUANT_SET_DIR "" CACHE PATH "H3 quantiser fixture set (qualification)")
@@ -57,7 +58,6 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         set_tests_properties(strix-h3-gemm-link-check PROPERTIES LABELS "h3" TIMEOUT 60)
         # GPU tests: labelled `gpu` (skip with `ctest -LE gpu`); disabled unless STRIX_H3_GPU_CTEST=ON, so a plain ctest
         # never touches the GPU. Fixtures through STRIX_H3_GEMM_DUMPS / STRIX_H3_QUANT_SET / H3_CKPT (plain run).
-        option(STRIX_H3_GPU_CTEST "Enable the H3 GPU tests in ctest (needs the GPU)" OFF)
         add_test(NAME strix-h3-gemm-gpu-tests COMMAND strix-h3-gemm-gpu-tests)
         set_tests_properties(strix-h3-gemm-gpu-tests PROPERTIES LABELS "gpu;h3" TIMEOUT 300)
         if(STRIX_H3_QUALIFY AND STRIX_H3_GPU_CTEST)

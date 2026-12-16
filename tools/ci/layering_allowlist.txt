@@ -1,7 +1,6 @@
 # Ratchet of tools/ci/check_layering.py: `rule path count`. Counts may only go down; this list is the
 # to-do list of private families, cross-model includes, raw getenv and unbounded spin waits.
 # Regenerate with tools/ci/check_layering.py --write and check that the diff only shrinks.
-cross-model src/glm/kernels/glm_tier_a.hip 1
 cross-model src/hy4/hip/hy4_hip_forward.hip 2
 cross-model src/hy4/ref/hy4_dfly_ref.cpp 1
 cross-model src/hy4/ref/hy4_host_ref.cpp 2
@@ -22,14 +21,10 @@ model-include src/exec/hip_binders_hy4.hip 4
 model-include src/exec/hip_binders_hy4.hpp 1
 model-include src/hip_known_prefix_window.hip 6
 model-include src/hip_known_prompt_backend.cpp 1
-model-include src/hip_lm_head_launcher.hip 1
-model-include src/hip_moe_q4k_a8_known_rows.hip 3
-model-include src/hip_moe_q4k_a8_probe.hip 1
-model-include src/hip_moe_route_launcher.hip 2
+model-include src/hip_moe_q4k_a8_known_rows.hip 2
+model-include src/hip_moe_route_launcher.hip 1
 model-include src/hip_q6p_pack.cpp 1
-model-include src/hip_q8_rows_gemv.hpp 1
 model-include src/hip_serial_graph.hip 1
-model-include src/hip_shared_expert_launcher.hip 1
 model-include src/known_prefix_prefill_runtime.cpp 2
 model-include src/session/backend_hip.cpp 1
 model-include src/spec/dflash/f32_host.cpp 2

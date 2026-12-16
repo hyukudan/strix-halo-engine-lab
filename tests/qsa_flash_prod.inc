@@ -13,7 +13,7 @@
 #include "strix/attn/norm_rope_append.hpp"
 #include "strix/qsa_shape.hpp"  // qsa_shape:: used by hip_qsa_prefill_index.inc and hip_qsa_fast_prefill.inc
 #include "strix/env_flags.hpp"  // envcfg::flag used by hip_qsa_prefill_flash.inc
-#include "strix/hip_qwen_dpp_reduce.hpp"  // qwen_dpp::xor32 used by hip_qsa_prefill_flash.inc
+#include "strix/hip_wave32_dpp.hpp"  // hip_wave32_dpp::xor32 used by hip_qsa_prefill_flash.inc
 #include <hip/hip_runtime.h>
 #include "../src/attn_core/index_score_wmma.hpp"
 #include "../src/attn_core/qsa_rows_input_hip.hpp"

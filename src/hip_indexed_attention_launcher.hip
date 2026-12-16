@@ -27,7 +27,7 @@
 #include "attn_core/qsa_rows_input_hip.hpp"
 #include "attn_core/cohort_form_kernel_hip.hpp"
 #include "attn_core/eager_softmax.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/qsa_prefill_stage_plan.hpp"
 #include "strix/prefill_identity.hpp"
@@ -767,7 +767,7 @@ void linear_virtual256_q8_qsa_input_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] = qsa_input_legacy_tree_add(partial[local], partner);
         }
     }
@@ -813,7 +813,7 @@ __device__ __forceinline__ void qsa_prefetch8_q8_row(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] = qsa_input_legacy_tree_add(partial[local], partner);
         }
     }
@@ -878,7 +878,7 @@ __device__ __forceinline__ void qsa_index_bf16_row(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] = qsa_input_legacy_tree_add(partial[local], partner);
         }
     }

@@ -5,7 +5,8 @@
 #include <type_traits>
 
 #ifndef STRIX_DPP_REDUCE
-#define STRIX_DPP_REDUCE 1
+// Match the CMake option for consumers without an explicit definition.
+#define STRIX_DPP_REDUCE 0
 #endif
 #if STRIX_DPP_REDUCE != 0 && STRIX_DPP_REDUCE != 1
 #error "STRIX_DPP_REDUCE must be 0 or 1"

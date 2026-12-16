@@ -1,4 +1,4 @@
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 
 #include <array>
 #include <cstdint>
@@ -31,7 +31,7 @@ __device__ __forceinline__ unsigned different(float a, float b) {
 }
 template <unsigned D>
 __device__ unsigned exchanges(unsigned bits, unsigned lane) {
-    namespace dpp = strix::qwen_dpp;
+    namespace dpp = strix::hip_wave32_dpp;
     const float value = __uint_as_float(bits);
     unsigned bad = different(dpp::xor32<D>(value), __shfl_xor(value, D, 32));
     bad |= static_cast<unsigned>(dpp::xor32<D>(bits) != __shfl_xor(bits, D, 32)) << 1U;
@@ -69,13 +69,13 @@ __global__ void compare(const unsigned* input, const std::uint64_t* masks, unsig
     float plain = value, ref_plain = value;
     int total = static_cast<int>(bits & 255U) - 128, ref_total = total;
     for (unsigned d = 16; d; d /= 2) {
-        sum = add(sum, strix::qwen_dpp::xor32(sum, d));
+        sum = add(sum, strix::hip_wave32_dpp::xor32(sum, d));
         ref_sum = add(ref_sum, __shfl_xor(ref_sum, static_cast<int>(d), 32));
-        plain += strix::qwen_dpp::xor32(plain, d);
+        plain += strix::hip_wave32_dpp::xor32(plain, d);
         ref_plain += __shfl_xor(ref_plain, static_cast<int>(d), 32);
-        maximum = fmaxf(maximum, strix::qwen_dpp::xor32(maximum, d));
+        maximum = fmaxf(maximum, strix::hip_wave32_dpp::xor32(maximum, d));
         ref_maximum = fmaxf(ref_maximum, __shfl_xor(ref_maximum, static_cast<int>(d), 32));
-        total += strix::qwen_dpp::xor32(total, d);
+        total += strix::hip_wave32_dpp::xor32(total, d);
         ref_total += __shfl_xor(ref_total, static_cast<int>(d), 32);
         bad |= (different(sum, ref_sum) | different(plain, ref_plain) | different(maximum, ref_maximum) |
             static_cast<unsigned>(total != ref_total)) << 5U;
@@ -85,12 +85,12 @@ __global__ void compare(const unsigned* input, const std::uint64_t* masks, unsig
     plain = value; ref_plain = value;
     float pair = value, ref_pair = value;
     for (unsigned d = 1; d <= 4; d *= 2) {
-        sum = add(sum, strix::qwen_dpp::xor32(sum, d));
+        sum = add(sum, strix::hip_wave32_dpp::xor32(sum, d));
         ref_sum = add(ref_sum, __shfl_xor(ref_sum, static_cast<int>(d), 32));
-        plain += strix::qwen_dpp::xor32(plain, d);
+        plain += strix::hip_wave32_dpp::xor32(plain, d);
         ref_plain += __shfl_xor(ref_plain, static_cast<int>(d), 32);
         if (d != 1) {
-            pair = add(pair, strix::qwen_dpp::xor32(pair, d));
+            pair = add(pair, strix::hip_wave32_dpp::xor32(pair, d));
             ref_pair = add(ref_pair, __shfl_xor(ref_pair, static_cast<int>(d), 32));
         }
         bad |= (different(sum, ref_sum) | different(plain, ref_plain) | different(pair, ref_pair)) << 6U;
@@ -100,20 +100,20 @@ __global__ void compare(const unsigned* input, const std::uint64_t* masks, unsig
     maximum = value; ref_maximum = value;
     unsigned minimum_u = bits, ref_minimum_u = bits, maximum_u = bits, ref_maximum_u = bits;
     for (unsigned d = 8; d; d /= 2) {
-        maximum = fmaxf(maximum, strix::qwen_dpp::xor32(maximum, d));
+        maximum = fmaxf(maximum, strix::hip_wave32_dpp::xor32(maximum, d));
         ref_maximum = fmaxf(ref_maximum, __shfl_xor(ref_maximum, static_cast<int>(d), 32));
         bad |= different(maximum, ref_maximum) << 9U;
     }
     for (unsigned d = 16; d; d /= 2) {
-        minimum_u = min(minimum_u, strix::qwen_dpp::xor32(minimum_u, d));
+        minimum_u = min(minimum_u, strix::hip_wave32_dpp::xor32(minimum_u, d));
         ref_minimum_u = min(ref_minimum_u, __shfl_xor(ref_minimum_u, static_cast<int>(d), 32));
-        maximum_u = max(maximum_u, strix::qwen_dpp::xor32(maximum_u, d));
+        maximum_u = max(maximum_u, strix::hip_wave32_dpp::xor32(maximum_u, d));
         ref_maximum_u = max(ref_maximum_u, __shfl_xor(ref_maximum_u, static_cast<int>(d), 32));
         bad |= static_cast<unsigned>(minimum_u != ref_minimum_u || maximum_u != ref_maximum_u) << 10U;
     }
     total = static_cast<int>(bits & 255U) - 128; ref_total = total;
     for (unsigned d = 1; d <= 4; d *= 2) {
-        total += strix::qwen_dpp::xor32(total, d);
+        total += strix::hip_wave32_dpp::xor32(total, d);
         ref_total += __shfl_xor(ref_total, static_cast<int>(d), 32);
         bad |= static_cast<unsigned>(total != ref_total) << 11U;
     }
@@ -123,11 +123,11 @@ __global__ void compare(const unsigned* input, const std::uint64_t* masks, unsig
     plain = value; ref_plain = value;
     float reverse = value, ref_reverse = value;
     for (unsigned d = 16; d; d /= 2) {
-        const float peer = strix::qwen_dpp::down_tree32(sum, d);
+        const float peer = strix::hip_wave32_dpp::down_tree32(sum, d);
         const float old_peer = __shfl_down(ref_sum, d, 32);
-        const float peer_reverse = strix::qwen_dpp::down_tree32(reverse, d);
+        const float peer_reverse = strix::hip_wave32_dpp::down_tree32(reverse, d);
         const float old_peer_reverse = __shfl_down(ref_reverse, d, 32);
-        const float plain_peer = strix::qwen_dpp::down_tree32(plain, d);
+        const float plain_peer = strix::hip_wave32_dpp::down_tree32(plain, d);
         const float old_plain_peer = __shfl_down(ref_plain, d, 32);
         if (lane < d) {
             sum = add(sum, peer); ref_sum = add(ref_sum, old_peer);

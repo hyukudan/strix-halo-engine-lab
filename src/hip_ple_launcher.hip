@@ -8,7 +8,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/ordered_reduce.hpp"
 #include "core/ple_value_norm.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -592,7 +592,7 @@ __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -690,7 +690,7 @@ __global__ __launch_bounds__(256) void project_wave8_bf16_to_fp32_rows_kernel(
             for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
                 for (unsigned local = 0; local < 8; ++local) {
-                    const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
+                    const auto partner = strix::hip_wave32_dpp::down_tree32(partial[r][local], distance);
                     if (lane < distance) partial[r][local] += partner;
                 }
             }

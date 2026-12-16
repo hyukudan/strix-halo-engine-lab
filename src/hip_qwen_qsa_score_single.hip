@@ -1,6 +1,6 @@
 #include "hip_qsa_score_launch.hpp"
 
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/qsa_shape.hpp"
 
 #include <cmath>
