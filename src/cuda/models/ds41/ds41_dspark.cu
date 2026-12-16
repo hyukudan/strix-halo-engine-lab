@@ -4,6 +4,7 @@
 #include "strix/cuda/ds41_dspark.hpp"
 #include "strix/levers.hpp"
 
+#include "strix/cuda/core/staged_upload.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
 #include "strix/ds41_scalar_codecs.hpp"
@@ -148,26 +149,46 @@ __device__ __forceinline__ int e2m1x4_lo(std::uint32_t w) {
     const std::uint32_t mask = ((w >> 3U) & 0x01010101U) * 0xFFU;
     return static_cast<int>((mag & ~mask) | (__vneg4(mag) & mask));
 }
-// The integer dot of one MXFP4 block (17 bytes: E8M0 then 16 bytes of two nibbles, element j in the low nibble of
-// byte j, element j + 16 in the high nibble) with 32 A8 codes (16-byte aligned); the block's scale through `scale`.
-// Integer products are exact, so any order gives the declared int32 dot.
-__device__ __forceinline__ int mxfp4_dot(const std::uint8_t* block, const std::int8_t* x, float& scale) {
-    scale = codec::e8m0_half(block[0]);
+// Decoded MXFP4 block (32 doubled E2M1 codes as 8 packed int8x4 words + E8M0 half-scale).
+// Decoded once per group and reused across all n routed entries sharing the expert row (100% bit-exact).
+struct Mxfp4Block {
+    int w[8];
+    float scale;
+};
+__device__ __forceinline__ Mxfp4Block decode_mxfp4_block(const std::uint8_t* block) {
+    Mxfp4Block b;
+    b.scale = codec::e8m0_half(__ldg(block));
     std::uint32_t q[4];
 #pragma unroll
     for (unsigned k = 0; k < 4U; ++k)
-        q[k] = static_cast<std::uint32_t>(block[1U + 4U * k]) | (static_cast<std::uint32_t>(block[2U + 4U * k]) << 8U) |
-               (static_cast<std::uint32_t>(block[3U + 4U * k]) << 16U) | (static_cast<std::uint32_t>(block[4U + 4U * k]) << 24U);
-    const int4 x0 = reinterpret_cast<const int4*>(x)[0], x1 = reinterpret_cast<const int4*>(x)[1];
+        q[k] = static_cast<std::uint32_t>(__ldg(block + 1U + 4U * k)) |
+               (static_cast<std::uint32_t>(__ldg(block + 2U + 4U * k)) << 8U) |
+               (static_cast<std::uint32_t>(__ldg(block + 3U + 4U * k)) << 16U) |
+               (static_cast<std::uint32_t>(__ldg(block + 4U + 4U * k)) << 24U);
+    b.w[0] = e2m1x4_lo(q[0]);
+    b.w[1] = e2m1x4_lo(q[1]);
+    b.w[2] = e2m1x4_lo(q[2]);
+    b.w[3] = e2m1x4_lo(q[3]);
+    b.w[4] = e2m1x4_lo(q[0] >> 4U);
+    b.w[5] = e2m1x4_lo(q[1] >> 4U);
+    b.w[6] = e2m1x4_lo(q[2] >> 4U);
+    b.w[7] = e2m1x4_lo(q[3] >> 4U);
+    return b;
+}
+// The integer dot of a decoded MXFP4 block with 32 A8 codes (16-byte aligned).
+// Integer products are exact, so any order gives the declared int32 dot.
+__device__ __forceinline__ int mxfp4_block_dot(const Mxfp4Block& b, const std::int8_t* x) {
+    const int4 x0 = __ldg(reinterpret_cast<const int4*>(x));
+    const int4 x1 = __ldg(reinterpret_cast<const int4*>(x) + 1);
     int dot = 0;
-    dot = __dp4a(e2m1x4_lo(q[0]), x0.x, dot);
-    dot = __dp4a(e2m1x4_lo(q[1]), x0.y, dot);
-    dot = __dp4a(e2m1x4_lo(q[2]), x0.z, dot);
-    dot = __dp4a(e2m1x4_lo(q[3]), x0.w, dot);
-    dot = __dp4a(e2m1x4_lo(q[0] >> 4U), x1.x, dot);
-    dot = __dp4a(e2m1x4_lo(q[1] >> 4U), x1.y, dot);
-    dot = __dp4a(e2m1x4_lo(q[2] >> 4U), x1.z, dot);
-    dot = __dp4a(e2m1x4_lo(q[3] >> 4U), x1.w, dot);
+    dot = __dp4a(b.w[0], x0.x, dot);
+    dot = __dp4a(b.w[1], x0.y, dot);
+    dot = __dp4a(b.w[2], x0.z, dot);
+    dot = __dp4a(b.w[3], x0.w, dot);
+    dot = __dp4a(b.w[4], x1.x, dot);
+    dot = __dp4a(b.w[5], x1.y, dot);
+    dot = __dp4a(b.w[6], x1.z, dot);
+    dot = __dp4a(b.w[7], x1.w, dot);
     return dot;
 }
 
@@ -197,17 +218,25 @@ __global__ __launch_bounds__(256) void mxfp4_gate_up_kernel(const std::uint8_t* 
 #pragma unroll
         for (unsigned k = 0; k < max_entries; ++k) { ga[k] = 0.0F; ua[k] = 0.0F; }
         for (unsigned g = lane; g < groups; g += 32U) {
+            const Mxfp4Block gb = decode_mxfp4_block(grow + mx_block * g);
 #pragma unroll
             for (unsigned k = 0; k < max_entries; ++k) {
                 if (k >= n) break;
                 const unsigned row = routes.rows[i0 + k];
                 const std::int8_t* x = codes + static_cast<std::size_t>(row) * x_stride + 32U * g;
-                const float delta = deltas[static_cast<std::size_t>(row) * (x_stride / 32U) + g];
-                float sg, su;
-                const int dg = mxfp4_dot(grow + mx_block * g, x, sg);
-                const int du = mxfp4_dot(urow + mx_block * g, x, su);
-                ga[k] = ga[k] + static_cast<float>(dg) * (sg * delta);
-                ua[k] = ua[k] + static_cast<float>(du) * (su * delta);
+                const float delta = __ldg(deltas + static_cast<std::size_t>(row) * (x_stride / 32U) + g);
+                const int dg = mxfp4_block_dot(gb, x);
+                ga[k] = ga[k] + static_cast<float>(dg) * (gb.scale * delta);
+            }
+            const Mxfp4Block ub = decode_mxfp4_block(urow + mx_block * g);
+#pragma unroll
+            for (unsigned k = 0; k < max_entries; ++k) {
+                if (k >= n) break;
+                const unsigned row = routes.rows[i0 + k];
+                const std::int8_t* x = codes + static_cast<std::size_t>(row) * x_stride + 32U * g;
+                const float delta = __ldg(deltas + static_cast<std::size_t>(row) * (x_stride / 32U) + g);
+                const int du = mxfp4_block_dot(ub, x);
+                ua[k] = ua[k] + static_cast<float>(du) * (ub.scale * delta);
             }
         }
 #pragma unroll
@@ -239,14 +268,14 @@ __global__ __launch_bounds__(256) void mxfp4_down_kernel(const std::uint8_t* dow
 #pragma unroll
         for (unsigned k = 0; k < max_entries; ++k) acc[k] = 0.0F;
         for (unsigned g = lane; g < groups; g += 32U) {
+            const Mxfp4Block db = decode_mxfp4_block(drow + mx_block * g);
 #pragma unroll
             for (unsigned k = 0; k < max_entries; ++k) {
                 if (k >= n) break;
                 const unsigned slot = routes.slots[i0 + k];
                 const std::int8_t* x = codes + static_cast<std::size_t>(slot) * width + 32U * g;
-                float s;
-                const int d = mxfp4_dot(drow + mx_block * g, x, s);
-                acc[k] = acc[k] + static_cast<float>(d) * (s * deltas[static_cast<std::size_t>(slot) * groups + g]);
+                const int d = mxfp4_block_dot(db, x);
+                acc[k] = acc[k] + static_cast<float>(d) * (db.scale * __ldg(deltas + static_cast<std::size_t>(slot) * groups + g));
             }
         }
 #pragma unroll
@@ -364,9 +393,9 @@ __global__ __launch_bounds__(32) void gather_tiled_rows_kernel(Q8Tiled tiled, co
 void launch_check(const char* what) { check(cudaGetLastError(), what, __FILE__, __LINE__); }
 
 template <class T>
-DeviceBuffer<T> upload_span(std::span<const T> s) {
+DeviceBuffer<T> upload_span(std::span<const T> s, ::strix::cuda::core::PinnedUploadRing& ring) {
     DeviceBuffer<T> b(s.size());
-    if (!s.empty()) b.upload(s.data(), s.size());
+    if (!s.empty()) ring.upload_from_host(b.get(), s.data(), s.size() * sizeof(T));
     return b;
 }
 
@@ -379,7 +408,8 @@ struct DeviceQ8 {
     DeviceBuffer<std::uint8_t> bytes;
     std::uint32_t width = 0, outputs = 0;
     DeviceQ8() = default;
-    explicit DeviceQ8(const Q8WeightGrid& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs) {}
+    DeviceQ8(const Q8WeightGrid& m, ::strix::cuda::core::PinnedUploadRing& ring)
+        : bytes(upload_span(m.bytes, ring)), width(m.width), outputs(m.outputs) {}
     [[nodiscard]] Q8Weights view() const noexcept { return {bytes.get(), outputs, width}; }
 };
 struct DeviceStage {
@@ -496,16 +526,18 @@ struct CudaDrafter::Impl {
     }
 
     Impl(const Weights& w, const CudaDrafterOptions& opt) : max_rows(opt.max_append_rows), st(stream.get()) {
-        main_proj = DeviceQ8(w.main_proj);
+        ::strix::cuda::core::PinnedUploadRing ring(2U, ::strix::cuda::core::PinnedUploadRing::kDefaultSlotBytes);
+        main_proj = DeviceQ8(w.main_proj, ring);
         if (opt.output_tiled.codes) {
             if (opt.output_tiled.rows != vocab || opt.output_tiled.width != hidden) throw std::invalid_argument("ds41 cuda dspark: tiled head geometry");
             output_tiled = opt.output_tiled;
         } else if (opt.output) {
             output = opt.output;
         } else {
-            output_own = DeviceQ8(w.output);
+            output_own = DeviceQ8(w.output, ring);
             output = output_own.bytes.get();
             if (opt.tile_head) {
+                ring.order_after(st);
                 output_tiled_own.repack(output, vocab, hidden, st);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
                 output_own = {};  // only the tiled copy stays
@@ -514,15 +546,15 @@ struct CudaDrafter::Impl {
             }
         }
         output_row_bytes = w.output.row_bytes();
-        main_norm = upload_span(w.main_norm);
-        final_norm = upload_span(w.final_norm);
-        confidence = upload_span(w.confidence);
-        transition_token_embedding = upload_span(w.transition_token_embedding.bits);
-        markov_head = upload_span(w.markov_head.bits);
+        main_norm = upload_span(w.main_norm, ring);
+        final_norm = upload_span(w.final_norm, ring);
+        confidence = upload_span(w.confidence, ring);
+        transition_token_embedding = upload_span(w.transition_token_embedding.bits, ring);
+        markov_head = upload_span(w.markov_head.bits, ring);
         if (opt.token_embd) {
             token_embd = opt.token_embd;
         } else {
-            token_embd_own = upload_span(w.token_embd.bits);
+            token_embd_own = upload_span(w.token_embd.bits, ring);
             token_embd = token_embd_own.get();
         }
         for (std::uint32_t s = 0; s < stages; ++s) {
@@ -532,18 +564,18 @@ struct CudaDrafter::Impl {
                 h.shared.gate_up_format != WeightFormat::q8_0 || h.shared.down_format != WeightFormat::q8_0 || h.routed.hidden != hidden ||
                 h.routed.inter != inter)
                 throw std::invalid_argument("ds41 cuda dspark: expected MXFP4 routed and Q8_0 shared experts");
-            d.hc_attn_fn = upload_span(h.hc_attn_fn.bits); d.hc_ffn_fn = upload_span(h.hc_ffn_fn.bits);
-            d.hc_attn_scale = upload_span(h.hc_attn_scale); d.hc_attn_base = upload_span(h.hc_attn_base);
-            d.hc_ffn_scale = upload_span(h.hc_ffn_scale); d.hc_ffn_base = upload_span(h.hc_ffn_base);
-            d.attn_norm = upload_span(h.attn_norm); d.ffn_norm = upload_span(h.ffn_norm); d.sinks = upload_span(h.sinks);
-            d.q_norm = upload_span(h.q_norm); d.kv_norm = upload_span(h.kv_norm);
-            d.q_a = DeviceQ8(h.q_a); d.q_b = DeviceQ8(h.q_b); d.kv = DeviceQ8(h.kv); d.out_a = DeviceQ8(h.out_a); d.out_b = DeviceQ8(h.out_b);
-            d.router = upload_span(h.router);
+            d.hc_attn_fn = upload_span(h.hc_attn_fn.bits, ring); d.hc_ffn_fn = upload_span(h.hc_ffn_fn.bits, ring);
+            d.hc_attn_scale = upload_span(h.hc_attn_scale, ring); d.hc_attn_base = upload_span(h.hc_attn_base, ring);
+            d.hc_ffn_scale = upload_span(h.hc_ffn_scale, ring); d.hc_ffn_base = upload_span(h.hc_ffn_base, ring);
+            d.attn_norm = upload_span(h.attn_norm, ring); d.ffn_norm = upload_span(h.ffn_norm, ring); d.sinks = upload_span(h.sinks, ring);
+            d.q_norm = upload_span(h.q_norm, ring); d.kv_norm = upload_span(h.kv_norm, ring);
+            d.q_a = DeviceQ8(h.q_a, ring); d.q_b = DeviceQ8(h.q_b, ring); d.kv = DeviceQ8(h.kv, ring); d.out_a = DeviceQ8(h.out_a, ring); d.out_b = DeviceQ8(h.out_b, ring);
+            d.router = upload_span(h.router, ring);
             d.routed_gate_row = h.routed.gate_row_bytes(); d.routed_down_row = h.routed.down_row_bytes();
             d.routed_gate_expert = d.routed_gate_row * inter; d.routed_down_expert = d.routed_down_row * hidden;
             if (s >= opt.keep.size() || opt.keep[s].empty()) {
-                d.bias = upload_span(h.bias); d.bias_image = upload_span(h.bias_image);
-                d.routed_gate = upload_span(h.routed.gate); d.routed_up = upload_span(h.routed.up); d.routed_down = upload_span(h.routed.down);
+                d.bias = upload_span(h.bias, ring); d.bias_image = upload_span(h.bias_image, ring);
+                d.routed_gate = upload_span(h.routed.gate, ring); d.routed_up = upload_span(h.routed.up, ring); d.routed_down = upload_span(h.routed.down, ring);
             } else {  // pruned: compact the kept experts, a -1e30 selection bias for the others
                 const auto& keep = opt.keep[s];
                 std::vector<std::uint32_t> remap(experts, 0U);
@@ -558,7 +590,7 @@ struct CudaDrafter::Impl {
                     if (all.size() != per * experts) throw std::invalid_argument("ds41 cuda dspark: routed tensor size");
                     std::vector<std::uint8_t> v(per * keep.size());
                     for (std::uint32_t i = 0; i < keep.size(); ++i) std::memcpy(v.data() + i * per, all.data() + keep[i] * per, per);
-                    return upload_span(std::span<const std::uint8_t>(v));
+                    return upload_span(std::span<const std::uint8_t>(v), ring);
                 };
                 d.routed_gate = compact(h.routed.gate, d.routed_gate_expert);
                 d.routed_up = compact(h.routed.up, d.routed_gate_expert);
@@ -567,12 +599,12 @@ struct CudaDrafter::Impl {
                     std::vector<float> v(b.begin(), b.end());
                     for (std::size_t e = 0; e < v.size() && e < experts; ++e)
                         if (!kept[e]) v[e] = -1.0e30F;  // never in the top_k (finite: no inf arithmetic in the router)
-                    return upload_span(std::span<const float>(v));
+                    return upload_span(std::span<const float>(v), ring);
                 };
                 d.bias = masked(h.bias); d.bias_image = masked(h.bias_image);
-                d.remap = upload_span(std::span<const std::uint32_t>(remap));
+                d.remap = upload_span(std::span<const std::uint32_t>(remap), ring);
             }
-            d.shared_gate = upload_span(h.shared.gate); d.shared_up = upload_span(h.shared.up); d.shared_down = upload_span(h.shared.down);
+            d.shared_gate = upload_span(h.shared.gate, ring); d.shared_up = upload_span(h.shared.up, ring); d.shared_down = upload_span(h.shared.down, ring);
             d.limit = h.routed.limit;
             d.ring = DeviceBuffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             STRIX_CUDA_CHECK(cudaMemsetAsync(d.ring.get(), 0, d.ring.size(), st));
@@ -589,7 +621,8 @@ struct CudaDrafter::Impl {
         extra_rows.resize(static_cast<std::size_t>(extra_capacity) * output_row_bytes);
         std::vector<float> ident(block_size * mix_count, 0.0F);
         for (std::uint32_t r = 0; r < block_size; ++r) ident[r * mix_count] = 1.0F;
-        identity.upload(ident.data(), ident.size());
+        ring.upload_from_host(identity.get(), ident.data(), ident.size() * sizeof(float));
+        ring.order_after(st);
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&rope_host), static_cast<std::size_t>(max_rows) * rope_dim * sizeof(float)));
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&tokens_host), (block_size + 1U) * sizeof(std::uint32_t)));
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&conf_host), block_size * sizeof(float)));

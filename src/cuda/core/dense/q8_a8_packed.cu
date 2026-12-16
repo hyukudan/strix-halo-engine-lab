@@ -1,5 +1,7 @@
 #include "q8_a8_packed.cuh"
 #include "a8_helpers.cuh"
+#include "../common.cuh"
+#include "../../arch/capability.hpp"
 
 #include "strix/numeric/declared.hpp"
 
@@ -40,9 +42,23 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
     __shared__ __align__(16) std::uint8_t stage[kQ8Warps][kChunkBytes + kChunkPad];
     const std::uint32_t wib = threadIdx.x / 32U, lane = threadIdx.x & 31U;
     const std::uint32_t o = blockIdx.x * kQ8Warps + wib;
+    const std::uint32_t groups = width / 32U;
+    const std::uint8_t* wrow = o < count ? weight + std::size_t{first + o} * row_bytes + std::size_t{k_offset / 32U} * 34U
+                                         : nullptr;
+    // Chunk c + 1 is loaded into registers (at most 3 x 16 bytes per lane) while chunk c is computed from shared memory.
+    // Issue chunk 0's immutable weight prefetch before pdl_wait so HBM latency overlaps the preceding A8 quantize/norm.
+    uint4 pf[3];
+    auto prefetch = [&](std::uint32_t c0) {
+        const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, v16 = n * 34U / 16U;
+        const uint4* src = reinterpret_cast<const uint4*>(wrow + std::size_t{c0} * 34U);
+#pragma unroll
+        for (int k = 0; k < 3; ++k)
+            if (lane + 32U * k < v16) pf[k] = __ldg(src + lane + 32U * k);
+    };
+    if (o < count) prefetch(0);
+    (void)::strix::cuda_core::pdl_wait();
     if (o >= count) return;
-    const std::uint32_t groups = width / 32U, xg = o / per_group;
-    const std::uint8_t* wrow = weight + std::size_t{first + o} * row_bytes + std::size_t{k_offset / 32U} * 34U;
+    const std::uint32_t xg = o / per_group;
     const std::int8_t* xc[R];
     const float* xd[R];
 #pragma unroll
@@ -54,16 +70,6 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0F;
     std::uint8_t* s = stage[wib];
-    // Chunk c + 1 is loaded into registers (at most 3 x 16 bytes per lane) while chunk c is computed from shared memory.
-    uint4 pf[3];
-    auto prefetch = [&](std::uint32_t c0) {
-        const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, v16 = n * 34U / 16U;
-        const uint4* src = reinterpret_cast<const uint4*>(wrow + std::size_t{c0} * 34U);
-#pragma unroll
-        for (int k = 0; k < 3; ++k)
-            if (lane + 32U * k < v16) pf[k] = __ldg(src + lane + 32U * k);
-    };
-    prefetch(0);
     for (std::uint32_t c0 = 0; c0 < groups; c0 += 32U) {
         const std::uint32_t n = groups - c0 < 32U ? groups - c0 : 32U, bytes = n * 34U, v16 = bytes / 16U;
         __syncwarp();
@@ -90,14 +96,14 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
             const std::uint32_t g = c0 + lane;
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-                const int4 a0 = *reinterpret_cast<const int4*>(xc[r] + 32U * g);
-                const int4 a1 = *reinterpret_cast<const int4*>(xc[r] + 32U * g + 16U);
+                const int4 a0 = __ldg(reinterpret_cast<const int4*>(xc[r] + 32U * g));
+                const int4 a1 = __ldg(reinterpret_cast<const int4*>(xc[r] + 32U * g + 16U));
                 int dot = 0;
                 dot = __dp4a(wc[0], a0.x, dot); dot = __dp4a(wc[1], a0.y, dot);
                 dot = __dp4a(wc[2], a0.z, dot); dot = __dp4a(wc[3], a0.w, dot);
                 dot = __dp4a(wc[4], a1.x, dot); dot = __dp4a(wc[5], a1.y, dot);
                 dot = __dp4a(wc[6], a1.z, dot); dot = __dp4a(wc[7], a1.w, dot);
-                const float term = static_cast<float>(dot) * (scale * xd[r][g]);
+                const float term = static_cast<float>(dot) * (scale * __ldg(xd[r] + g));
                 acc[r] = acc[r] + term;
             }
         }
@@ -114,13 +120,14 @@ q8_0_a8_kernel(const std::uint8_t* __restrict__ weight, std::size_t row_bytes, s
 }
 
 template <int R>
-void launch_q8(const PackedQ8A8Rows& v, std::uint32_t row0,
-               cudaStream_t stream) {
+cudaError_t launch_q8(const PackedQ8A8Rows& v, std::uint32_t row0,
+                      cudaStream_t stream) {
     const dim3 grid((v.count + kQ8Warps - 1U) / kQ8Warps), block(kQ8Warps * 32U);
-    q8_0_a8_kernel<R><<<grid, block, 0, stream>>>(v.weight, v.weight_row_bytes, v.first, v.count, v.per_group, v.k_offset, v.width,
-                                                  v.codes + std::size_t{row0} * v.x_stride,
-                                                  v.deltas + std::size_t{row0} * v.x_stride / 32U, v.x_stride,
-                                                  v.out + std::size_t{row0} * v.out_stride, v.out_stride, v.accumulate);
+    return ::strix::cuda_core::launch_pdl_smem_if(
+        ::strix::cuda::arch::has_pdl(), q8_0_a8_kernel<R>, grid, block, 0U, stream,
+        v.weight, v.weight_row_bytes, v.first, v.count, v.per_group, v.k_offset, v.width,
+        v.codes + std::size_t{row0} * v.x_stride, v.deltas + std::size_t{row0} * v.x_stride / 32U, v.x_stride,
+        v.out + std::size_t{row0} * v.out_stride, v.out_stride, v.accumulate);
 }
 
 }  // namespace
@@ -136,17 +143,18 @@ cudaError_t launch_quantize_a8(const float* x, std::uint32_t rows, std::uint32_t
 cudaError_t launch_packed_q8_a8(const PackedQ8A8Rows& v, cudaStream_t stream) {
     for (std::uint32_t r0 = 0; r0 < v.rows; r0 += 8U) {
         const std::uint32_t n = v.rows - r0 < 8U ? v.rows - r0 : 8U;
+        cudaError_t status = cudaSuccess;
         switch (n) {
-        case 1: launch_q8<1>(v, r0, stream); break;
-        case 2: launch_q8<2>(v, r0, stream); break;
-        case 3: launch_q8<3>(v, r0, stream); break;
-        case 4: launch_q8<4>(v, r0, stream); break;
-        case 5: launch_q8<5>(v, r0, stream); break;
-        case 6: launch_q8<6>(v, r0, stream); break;
-        case 7: launch_q8<7>(v, r0, stream); break;
-        default: launch_q8<8>(v, r0, stream); break;
+        case 1: status = launch_q8<1>(v, r0, stream); break;
+        case 2: status = launch_q8<2>(v, r0, stream); break;
+        case 3: status = launch_q8<3>(v, r0, stream); break;
+        case 4: status = launch_q8<4>(v, r0, stream); break;
+        case 5: status = launch_q8<5>(v, r0, stream); break;
+        case 6: status = launch_q8<6>(v, r0, stream); break;
+        case 7: status = launch_q8<7>(v, r0, stream); break;
+        default: status = launch_q8<8>(v, r0, stream); break;
         }
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        if (status != cudaSuccess) return status;
     }
     return cudaSuccess;
 }

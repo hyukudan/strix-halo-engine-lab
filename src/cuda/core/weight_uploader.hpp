@@ -4,8 +4,8 @@
 #include "core/weight_load_queue.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
-#include <vector>
 
 namespace strix::cuda::core {
 
@@ -14,6 +14,7 @@ namespace strix::cuda::core {
 class WeightUploader final : public strix::core::WeightUploader {
     struct ReadyEvent {
         Token token = 0;
+        unsigned waiters = 0;
         cudaEvent_t event = nullptr;
     };
 
@@ -33,7 +34,8 @@ public:
         void* result = nullptr;
         namespace api = strix::device::native;
         api::select(device_);
-        api::check(cudaMallocHost(&result, static_cast<std::size_t>(bytes)), "allocate weight upload staging");
+        api::check(cudaHostAlloc(&result, static_cast<std::size_t>(bytes), cudaHostAllocPortable),
+                   "allocate weight upload staging");
         return static_cast<std::uint8_t*>(result);
     }
     void release(std::uint8_t* staging, std::uint64_t) noexcept override { (void)cudaFreeHost(staging); }
@@ -73,12 +75,25 @@ public:
 
     void wait(Token token) override {
         if (!pipelined_) return;
-        // Keep the event from being retired and re-recorded while waiting.
-        std::lock_guard lock(mutex_);
-        if (const auto* ready = find_event(token)) {
-            strix::device::native::select(device_);
-            strix::device::native::check(cudaEventSynchronize(ready->event), "wait for weight upload event");
+        ReadyEvent* entry = nullptr;
+        cudaEvent_t event = nullptr;
+        {
+            std::lock_guard lock(mutex_);
+            entry = find_event(token);
+            if (!entry) return;
+            ++entry->waiters;
+            event = entry->event;
         }
+        struct WaiterRelease {
+            std::mutex& mutex;
+            ReadyEvent* entry;
+            ~WaiterRelease() {
+                std::lock_guard lock(mutex);
+                --entry->waiters;
+            }
+        } release{mutex_, entry};
+        strix::device::native::select(device_);
+        strix::device::native::check(cudaEventSynchronize(event), "wait for weight upload event");
     }
 
     void retire(Token token) noexcept override {
@@ -101,7 +116,9 @@ private:
     }
 
     ReadyEvent& unused_event() {
-        if (auto* spare = find_event(0)) return *spare;
+        for (auto& entry : events_) {
+            if (entry.token == 0 && entry.waiters == 0) return entry;
+        }
         events_.emplace_back();
         const auto status = cudaEventCreateWithFlags(&events_.back().event, cudaEventDisableTiming);
         if (status != cudaSuccess) {
@@ -115,7 +132,7 @@ private:
     int device_{strix::device::native::current_device()};
     strix::device::native::StreamOwner stream_;
     std::mutex mutex_;
-    std::vector<ReadyEvent> events_;
+    std::deque<ReadyEvent> events_;
     Token latest_{};
 };
 

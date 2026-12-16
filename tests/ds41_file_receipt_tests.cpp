@@ -62,6 +62,16 @@ int main() {
     if (out_sha != hash || source_file_key(*held2) != source_file_key(*file2))
         throw std::runtime_error("admit_file_from_receipt failed on valid file");
     verify_admitted_file(held2);
+    out_sha.clear();
+    const auto trusted = admit_file_from_receipt(model, receipt, &out_sha, true);
+    if (out_sha != hash || source_file_key(*trusted) != source_file_key(*file2))
+        throw std::runtime_error("trusted metadata mismatch");
+    std::ofstream(receipt) << prefix2 << "\"match\":false}";
+    try {
+        (void)admit_file_from_receipt(model, receipt, nullptr, true);
+        return 1;
+    } catch (const std::runtime_error&) {}
+    std::ofstream(receipt) << prefix2 << good;
     std::ofstream(model) << "abd";
     bool rejected = false;
     try { (void)admit_file_from_receipt(model, receipt); }

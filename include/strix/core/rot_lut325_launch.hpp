@@ -172,6 +172,7 @@ struct BasicWalkA8Launch {
     std::span<float> out;
     PairList pairs;
     unsigned chunk = 1;
+    bool allow_imma = true;  // CUDA wide walk can retain its register panel for controlled comparisons.
 
     [[nodiscard]] bool valid(unsigned matrices) const noexcept {
         if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4 && chunk != kWmmaChunk) || !matrices || matrices > 2)

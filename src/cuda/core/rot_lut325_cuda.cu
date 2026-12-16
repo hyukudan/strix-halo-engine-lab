@@ -24,6 +24,22 @@ struct SwigluClamped {
 cudaError_t stage_a8(const strix::core::rot_lut325::StageA8Launch& args, cudaStream_t stream) {
     return device::launch_stage_a8<Warp32, Runtime>(args, stream);
 }
+namespace {
+__global__ void stage_compact(device::StageA8 s, const unsigned* count, const unsigned* begins, unsigned rows) {
+    const unsigned live = min(rows, begins[*count]);
+    for (unsigned row = blockIdx.y; row < live; row += gridDim.y)
+        device::stage_a8_row<Warp32>(s, row);
+}
+}  // namespace
+
+cudaError_t stage_compact_a8(const rl::StageA8Launch& a, const unsigned* count, const unsigned* begins,
+                             cudaStream_t stream) {
+    if (!a.valid() || !count || !begins) return cudaErrorInvalidValue;
+    const unsigned groups = a.columns / rl::kGroup;
+    const dim3 grid((groups + 3) / 4, a.rows < 256 ? a.rows : 256);
+    stage_compact<<<grid, 128, 0, stream>>>({a.x.data(), a.codes.data(), a.steps.data(), groups}, count, begins, a.rows);
+    return cudaGetLastError();
+}
 cudaError_t project_a8(const strix::core::rot_lut325::WalkA8Launch& args, cudaStream_t stream) {
     return device::launch_walk_a8<Warp32, Runtime, device::Plain>(args, stream);
 }

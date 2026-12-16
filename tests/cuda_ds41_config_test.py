@@ -92,6 +92,21 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert wide["profile"]["levers"]["prompt_layer_major"]["effective"] == "on"
     assert wide["profile"]["unqualified"] == ["prompt_layer_major"]
     assert call(["--baseline"], extra={wide_key: "1"})["wide_prefill_rows"] == 0
+    pack = ["MODEL", "--rot-lut-pack", "PACK", "--phases", "chats0"]
+    for rows in ("1", "6"):
+        cfg = call(["--max-rows", rows], base=pack, extra={wide_key: "1"}, profile=True)
+        assert cfg["wide_prefill_rows"] == 128 and cfg["max_rows"] == int(rows)
+        assert cfg["profile"]["levers"]["prompt_layer_major"]["effective"] == "on"
+    assert call(["--prompt-rows", "0"], base=pack, extra={wide_key: "1"})["wide_prefill_rows"] == 0
+    assert call(["--prompt-rows", "32"], base=pack)["wide_prefill_rows"] == 32
+    assert call(["--prompt-rows", "256"], base=pack)["wide_prefill_rows"] == 256
+    for rows in (257, 1024, 2048, 4096):
+        assert call(["--prompt-rows", str(rows)], base=pack)["wide_prefill_rows"] == rows
+    call(["--prompt-rows", "4097"], base=pack, ok=False)
+    call(["--prompt-rows", "129"], ok=False)
+    assert default["trusted"] is False
+    call(["--trust-local-slim"], base=pack, ok=False)
+    call(["--trust-local-slim", "--receipt", "R", "--weight-verify", "always"], base=pack, ok=False)
     # Make portable equivalent inputs. Private receipt inputs can replace them at test time.
     stats = root / 'keep.jsonl'
     counts = []

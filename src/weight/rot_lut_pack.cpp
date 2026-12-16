@@ -175,7 +175,7 @@ Status summarise(const LowbitPack& pack, PackSummary& out) {
 }
 
 Status open_pack(const std::string& path, const Digest256& checkpoint, std::shared_ptr<const LowbitPack>& pack,
-                 PackSummary& summary, const Digest256* expected) {
+                 PackSummary& summary, const Digest256* expected, bool trust_pinned_trailer) {
     pack.reset();
     summary = {};
     auto opened = std::make_shared<LowbitPack>();
@@ -183,8 +183,9 @@ Status open_pack(const std::string& path, const Digest256& checkpoint, std::shar
     if (expected && opened->identity().bytes != expected->bytes)
         return fail(Error::stale_source, "rot-lut pack content does not match the pinned identity");
     if (const auto status = summarise(*opened, summary); !status) return status;
-    // The declared whole-file digest is the identity quoted above: it must be the digest of the file read here.
-    if (const auto status = opened->verify_identity(); !status) return status;
+    if (trust_pinned_trailer) {
+        if (!expected) return fail(Error::stale_source, "trusted pack requires a pinned identity");
+    } else if (const auto status = opened->verify_identity(); !status) return status;
     pack = std::move(opened);
     return kOk;
 }

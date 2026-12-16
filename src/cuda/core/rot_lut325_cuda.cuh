@@ -5,8 +5,11 @@
 
 #include "core/rot_lut325_a8_device.hpp"
 #include "core/rot_lut325_device.hpp"
+#include "cuda/arch/capability.hpp"
+#include "cuda/core/common.cuh"
 
 #include <type_traits>
+#include "cuda/core/rot_lut_imma.cuh"
 
 namespace strix::cuda::core::rot_lut325 {
 namespace rl = strix::core::rot_lut325;
@@ -62,12 +65,78 @@ struct Tables325 {
     static constexpr auto x_levels = kXLevels, y_levels = kYLevels;
 };
 
+template<class Base>
+struct SparseWalk : Base {
+    static constexpr bool kSparseOnly = true;
+};
+
 // Each half-warp owns one copy of both codebooks in registers. A lane
 // holds one level per coordinate. Shuffles address the two 16-lane
 // subgroups independently, including repeated or divergent selectors.
 template <class Tables>
 struct Warp32Of {
+    // CUDA integer dot products reuse the decoded levels across a register tile.
+    static constexpr unsigned kWidePairs = 16U;
+    static constexpr unsigned kPanelBytes = 16U * 1024U;
+    static_assert(Tables::Format::kTileBytes % sizeof(uint4) == 0U);
+
+    // Four warps share the packed K panel. Copy each aligned vector once
+    // before assigning the warps independent groups of routed pairs.
+    template <unsigned M>
+    __device__ static __forceinline__ void stage_panel(const std::uint8_t** tiles, std::size_t offset, std::size_t bytes) {
+        extern __shared__ uint4 panel_words[];
+        const auto words = bytes / sizeof(uint4);
+        #pragma unroll
+        for (unsigned m = 0; m < M; ++m) {
+            const auto* src = reinterpret_cast<const uint4*>(tiles[m] + offset);
+            auto* dst = panel_words + m * words;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            for (unsigned i = threadIdx.x; i < words; i += blockDim.x)
+                ::strix::cuda_core::cp_async_16(dst + i, src + i, true);
+#else
+            for (unsigned i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+#endif
+            tiles[m] = reinterpret_cast<const std::uint8_t*>(dst);
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        ::strix::cuda_core::cp_async_wait_all();
+#endif
+        __syncthreads();
+    }
+    __device__ static __forceinline__ void pdl_wait() { (void)::strix::cuda_core::pdl_wait(); }
     using Format = typename Tables::Format;
+    template<class E>
+    static bool supports_imma(const rl::device::WalkA8& w) {
+        if (w.rows % 8 || w.lane_shift < 4) return false;
+        static std::atomic<int> supported[64][2]{};
+        int device = -1;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
+        auto& entry = supported[device][w.lane_shift == 5];
+        int value = entry.load(std::memory_order_relaxed);
+        if (!value) {
+            cudaFuncAttributes attr{};
+            const auto status = w.lane_shift == 4
+                ? cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>)
+                : cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 32>);
+            if (status != cudaSuccess) return false;
+            value = attr.binaryVersion >= 80 ? 1 : -1;
+            entry.store(value, std::memory_order_relaxed);
+        }
+        return value > 0;
+    }
+    template<class E>
+    static cudaError_t launch_imma(rl::device::WalkA8 w, dim3 grid, cudaStream_t stream)
+        requires (!std::is_same_v<std::remove_cv_t<decltype(Tables::x)>, Words8>) {
+        // The small-list pass also owns invalid experts and their poison stores.
+        // Reuse the grid and burst planned with the cached SM count in launch_walk_a8.
+        rl::device::walk_a8<SparseWalk<Warp32Of>, E, 4><<<grid, 128, 0, stream>>>(w);
+        if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        grid.x = w.rows / 8;
+        grid.z = 2;
+        if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16><<<grid, 128, 0, stream>>>(w);
+        else imma_walk<Warp32Of, E, 32><<<grid, 256, 0, stream>>>(w);
+        return cudaGetLastError();
+    }
     float x, y;
     template <class T>
     __device__ static __forceinline__ float entry(T t, unsigned lane) {
@@ -136,6 +205,13 @@ struct Runtime {
     using Stream = cudaStream_t;
     static constexpr Error invalid = cudaErrorInvalidValue, success = cudaSuccess;
     static Error last_error() { return cudaGetLastError(); }
+    static unsigned multiprocessor_count() { return ::strix::cuda::arch::multiprocessor_count(); }
+    template <class... KArgs, class... Args>
+    static Error launch_pdl(void (*kernel)(KArgs...), Grid grid, unsigned block, std::size_t smem, Stream stream,
+                            Args... args) {
+        return ::strix::cuda_core::launch_pdl_smem_if(::strix::cuda::arch::has_pdl(), kernel, grid, dim3(block), smem,
+                                                      stream, args...);
+    }
 };
 
 }  // namespace strix::cuda::core::rot_lut325

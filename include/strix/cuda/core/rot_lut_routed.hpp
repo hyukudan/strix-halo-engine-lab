@@ -1,10 +1,13 @@
 #pragma once
 
+#include "strix/cuda/core/l2_policy.hpp"
 #include "strix/cuda/core/rot_lut225.hpp"
 #include "strix/cuda/core/rot_lut275.hpp"
 #include "strix/cuda/core/rot_lut325.hpp"
+#include "strix/cuda/core/staged_upload.hpp"
 #include "strix/weight/hybrid_rot_lut_routed.hpp"
 
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -12,6 +15,12 @@
 #include <vector>
 
 namespace strix::cuda::core {
+
+// Only explicit tiled prefill can select the experimental integer tensor schedule.
+inline bool routed_prefill_imma() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_ROTLUT_IMMA", false, EnvFlagMatch::exact);
+    return enabled;
+}
 
 // Resident banks or explicit eager staging of the selected slots. The caller supplies its accounted buffer type and
 // owns the ordered combine, including any shared experts and residuals.
@@ -67,6 +76,36 @@ class RoutedPairs {
             case Width::w325: break;
         }
         return ::strix::core::rot_lut325::Shape{rows, columns, experts}.bytes();
+    }
+
+    template<Width W>
+    static std::size_t unpack_into(const weight::hybrid_rot_lut::Overlay& overlay, const weight::hybrid_rot_lut::AdmittedSite& site,
+                                   const ByteBuffer& bank, unsigned experts, std::span<std::uint8_t> staging) {
+        Tiles<W> matrix;
+        if (const auto status = overlay.bind_tiles(site, matrix); !status) throw std::runtime_error(status.detail);
+        const auto size = matrix.tiles.size();
+        if (!size || size * experts != bank.size() || size > staging.size())
+            throw std::runtime_error("routed matrix shape mismatch");
+        // The metadata nibble encodes the bank geometry, including its expert count.
+        auto shape = matrix.shape;
+        shape.experts = experts;
+        const auto dst = staging.subspan(0U, size);
+        if constexpr (W == Width::w275)
+            ::strix::core::rot_lut275::window(matrix.view(), 0, 0, shape.rows, 0, shape.groups(), shape, dst);
+        else if constexpr (W == Width::w225)
+            ::strix::core::rot_lut225::window(matrix.view(), 0, 0, shape.rows, 0, shape.groups(), shape, dst);
+        else ::strix::core::rot_lut325::window(matrix.view(), 0, 0, shape.rows, 0, shape.groups(), shape, dst);
+        return size;
+    }
+    static std::size_t unpack_into(Width w, const weight::hybrid_rot_lut::Overlay& overlay,
+                                   const weight::hybrid_rot_lut::AdmittedSite& site, const ByteBuffer& bank,
+                                   unsigned experts, std::span<std::uint8_t> staging) {
+        switch (w) {
+            case Width::w275: return unpack_into<Width::w275>(overlay, site, bank, experts, staging);
+            case Width::w225: return unpack_into<Width::w225>(overlay, site, bank, experts, staging);
+            case Width::w325: break;
+        }
+        return unpack_into<Width::w325>(overlay, site, bank, experts, staging);
     }
 
     template<Width W>
@@ -130,6 +169,7 @@ class RoutedPairs {
         gu.pairs.rows = row_index_.get();
         gu.out = {activated_.get(), std::size_t{pairs} * inter_};
         stage(gu, input, rows, ids, pairs, stream);
+        const auto l2_keep = l2::ScopedWindow::persisting(stream, codes_.get(), std::size_t{rows} * hidden_);
         if constexpr (W == Width::w275) check(rot_lut275::swiglu_clamped_a8(gu, limit, stream));
         else if constexpr (W == Width::w225) check(rot_lut225::swiglu_clamped_a8(gu, limit, stream));
         else check(rot_lut325::swiglu_clamped_a8(gu, limit, stream));
@@ -144,6 +184,7 @@ class RoutedPairs {
         op.pairs.pair_inputs = true;
         op.out = {raw, std::size_t{pairs} * hidden_};
         stage(op, activated_.get(), pairs, ids, pairs, stream);
+        const auto l2_keep = l2::ScopedWindow::persisting(stream, codes_.get(), std::size_t{pairs} * inter_);
         if constexpr (W == Width::w275) check(rot_lut275::project_a8(op, stream));
         else if constexpr (W == Width::w225) check(rot_lut225::project_a8(op, stream));
         else check(rot_lut325::project_a8(op, stream));
@@ -191,14 +232,43 @@ public:
             bank.gate_up = gu_width;
             bank.down_width = dn_width;
         }
+        struct UploadTask {
+            Bank* bank = nullptr;
+            unsigned layer = 0;
+            unsigned expert = 0;
+            unsigned part = 0;
+        };
+        std::vector<UploadTask> tasks;
+        std::size_t max_part_bytes = 0U;
         for (unsigned l = 0; l < layers; ++l) {
             auto& bank = banks_[layer_bank_[l]];
             if (bank.gate.size()) continue;
             bank.gate.resize(bank_bytes(bank.gate_up, inter, hidden, experts_));
             bank.up.resize(bank.gate.size());
             bank.down.resize(bank_bytes(bank.down_width, hidden, inter, experts_));
-            if (!stream_selected)
-                for (unsigned e = 0; e < experts; ++e) load_slot(overlay, plan, bank, l, e, e);
+            if (!stream_selected) {
+                max_part_bytes = std::max({max_part_bytes, bank.gate.size() / experts_, bank.down.size() / experts_});
+                for (unsigned e = 0; e < experts; ++e) {
+                    for (unsigned m = 0; m < 3U; ++m) tasks.push_back({&bank, l, e, m});
+                }
+            }
+        }
+        if (!tasks.empty()) {
+            const std::size_t slot_bytes = std::max<std::size_t>(max_part_bytes, PinnedUploadRing::kDefaultSlotBytes);
+            PinnedUploadRing ring(PinnedUploadRing::kDefaultSlots, slot_bytes);
+            ring.upload_tasks_parallel(
+                tasks.size(),
+                [&](std::size_t idx, std::uint8_t* staging, void*& device_dst, std::size_t& bytes) {
+                    const auto& task = tasks[idx];
+                    ByteBuffer* parts[]{&task.bank->gate, &task.bank->up, &task.bank->down};
+                    auto& dst_bank = *parts[task.part];
+                    const Width width = task.part == 2U ? task.bank->down_width : task.bank->gate_up;
+                    const auto& site = *plan.layers.at(task.layer).at(std::size_t{task.expert} * 3U + task.part);
+                    bytes = unpack_into(width, overlay, site, dst_bank, experts_, {staging, slot_bytes});
+                    device_dst = dst_bank.get() + std::size_t{task.expert} * bytes;
+                });
+            ring.drain();
+            ring.release();
         }
         if (stream_selected) {
             std::vector<std::uint32_t> slots(pairs);

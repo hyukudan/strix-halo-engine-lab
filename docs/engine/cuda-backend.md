@@ -176,3 +176,14 @@ specialization, and the FAST8 admission of the device. Both live in the shared t
 host thread and a context recreated by a reset each resolve their own; a failed resolution is not recorded. No bits
 change. `STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE=0` (read at first use), or a runtime without context ids, resolves on every
 launch as before. Host fixture: `tests/qwen35_host_guards` (`qwen35-audit-*`). No device timing is recorded for it.
+
+## Routed CUDA prefill controls
+
+These process settings default to off. Restart the replica after changing them.
+
+- `STRIX_CUDA_ROTLUT_IMMA=1` admits the integer tensor-core walk for eligible wide routed lists.
+- `STRIX_CUDA_ROTLUT_PREFETCH=1` lets the next layer reuse its preceding prompt window as a residency prediction.
+  The first window has no prediction. The router still determines the required experts.
+- `STRIX_CUDA_L2_PERSIST=1` requests a device-limited L2 reservation at tiered pack startup.
+  The loaded event reports `l2_persist_bytes`. Zero means no reservation. The workspace window applies
+  outside capture and the prompt layer releases persistence after its stream completes.

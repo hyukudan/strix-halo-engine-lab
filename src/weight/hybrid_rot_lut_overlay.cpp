@@ -43,7 +43,7 @@ Overlay Overlay::open_impl(const Family& family, const Request& request, std::st
                                                          "): the pack cannot be bound to the loaded checkpoint");
     Overlay out;
     if (const auto status = rot_lut::open_pack(request.pack, *request.checkpoint, out.pack_, out.summary_,
-                                               request.pin ? &*request.pin : nullptr);
+                                               request.pin ? &*request.pin : nullptr, request.trust_pinned_trailer);
         !status) {
         const char* what = status.code == Error::stale_source ? "the pack is not bound to this checkpoint or pinned identity: "
                                                               : "the pack is not an admissible rot-lut pack: ";

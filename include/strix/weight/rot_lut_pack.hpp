@@ -205,6 +205,6 @@ struct PackSummary {
 // `expected` (optional): the pinned content identity of a receipt; a different pack is Error::stale_source.
 [[nodiscard]] Status open_pack(const std::string& path, const Digest256& checkpoint,
                                std::shared_ptr<const LowbitPack>& pack, PackSummary& summary,
-                               const Digest256* expected = nullptr);
+                               const Digest256* expected = nullptr, bool trust_pinned_trailer = false);
 
 }  // namespace strix::weight::rot_lut

@@ -2,9 +2,7 @@
 
 #include "../../core/launch_smem.hpp"
 #include "ds41_moe_device.cuh"
-#include "strix/cuda/core/rot_lut225.hpp"
-#include "strix/cuda/core/rot_lut275.hpp"
-#include "strix/cuda/core/rot_lut325.hpp"
+#include "strix/cuda/core/rot_lut_routed.hpp"
 
 #include "strix/ds41_formats.hpp"
 
@@ -722,7 +720,8 @@ void enqueue_rot_lut_stage_input(const MoeShape& s, const float* x_f32, std::uin
 
 void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std::uint32_t bank_experts,
                            const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
-                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream) {
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt,
+                           bool compact) {
     if (!rows || !max_union || !bank_experts) return;
     if (!s.is_rot_lut() || !weights.gate || !weights.up || !weights.down || !ws.x_codes || !ws.pair_out || !raw)
         throw std::invalid_argument("ds41 cuda rot-lut range: invalid format, weights or workspace");
@@ -731,7 +730,9 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
     const std::size_t x_n = std::size_t{rows} * s.hidden;
     const std::size_t a_n = std::size_t{pairs} * s.inter;
     const std::size_t y_n = std::size_t{pairs} * s.hidden;
-    const unsigned chunk = rows == 1U ? 1U : 4U;
+    // The shared walk checks actual list density and K-panel storage.
+    const bool imma = tiled_prompt && ::strix::cuda::core::routed_prefill_imma();
+    const unsigned chunk = rows == 1U ? 1U : tiled_prompt ? ::strix::core::rot_lut325::kWmmaChunk : 4U;
 
     const ::strix::core::rot_lut325::PairList wide_pairs{
         routes.counts, routes.experts, routes.begins, routes.rows, max_union, pairs, false};
@@ -740,26 +741,34 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     } else if (s.gate_up_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ws_shape{s.inter, s.hidden, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     } else {
         const ::strix::core::rot_lut225::Shape ws_shape{s.inter, s.hidden, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ws_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::swiglu_clamped_a8(
             {ws_shape, {{weights.gate, b}, {weights.up, b}}, rows,
-             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk},
+             {ws.x_codes, x_n}, {ws.x_steps, x_n / kGroup}, {ws.act, a_n}, wide_pairs, chunk, imma},
             s.limit, stream));
     }
 
-    STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(
-        {pairs, s.inter, {ws.act, a_n}, {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}}, stream));
+    // A streamed range owns only its compact gate/up output. Across disjoint
+    // ranges each routed pair is rotated and quantized exactly once.
+    const ::strix::core::rot_lut325::StageA8Launch activation{
+        pairs, s.inter, {ws.act, a_n}, {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}};
+    if (compact) {
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_compact_a8(
+            activation, routes.counts, routes.begins, stream));
+    } else {
+        STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::stage_a8(activation, stream));
+    }
 
     const ::strix::core::rot_lut325::PairList down_pairs{
         routes.counts, routes.experts, routes.begins, nullptr, max_union, pairs, true};
@@ -768,21 +777,21 @@ void enqueue_rot_lut_range(const MoeShape& s, const ExpertWeights& weights, std:
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut325::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     } else if (s.down_bits() == 275U) {
         const ::strix::core::rot_lut275::Shape ds_shape{s.hidden, s.inter, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut275::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     } else {
         const ::strix::core::rot_lut225::Shape ds_shape{s.hidden, s.inter, bank_experts};
         const std::size_t b = static_cast<std::size_t>(ds_shape.bytes());
         STRIX_CUDA_CHECK(::strix::cuda::core::rot_lut225::project_a8(
             {ds_shape, {{weights.down, b}, {}}, pairs,
-             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk},
+             {ws.a_codes, a_n}, {ws.a_steps, a_n / kGroup}, {ws.pair_out, y_n}, down_pairs, chunk, imma},
             stream));
     }
 
@@ -906,7 +915,8 @@ void enqueue_moe_layer_ranges(const MoeRangesView& r, cudaStream_t stream) {
         order_built = !r.perm;  // the order / low counts of mapped ids are not the combine's
         const std::uint32_t max_union = std::min(n, g.end - g.first);
         if (s.is_rot_lut()) {
-            enqueue_rot_lut_range(s, g.weights, g.end - g.base, w.routes, max_union, l.rows, w.rot_lut, l.raw, stream);
+            enqueue_rot_lut_range(s, g.weights, g.end - g.base, w.routes, max_union, l.rows, w.rot_lut, l.raw,
+                                  stream, false, r.range_count > 1 && l.rows > 1);
         } else {
             RoutedGateUpView gu;
             gu.shape = s;

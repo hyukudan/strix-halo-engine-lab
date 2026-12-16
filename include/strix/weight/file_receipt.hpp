@@ -76,9 +76,9 @@ inline std::shared_ptr<const Source> admit_file(const std::string& path, const s
 
 // Admits a file against its own receipt (bytes, mtime_ns, match=true, matching sha256/admitted_sha256) and verifies
 // the open file's full SHA-256 against that receipt. Used for checkpoints without a single compiled-in release pin
-// (e.g. DeepSeek-V4.1-Flash-1214).
+// (e.g. DeepSeek-V4.1-Flash-1214). Explicit trust_metadata skips only the content read for trusted local files.
 inline std::shared_ptr<const Source> admit_file_from_receipt(const std::string& path, const std::string& receipt,
-                                                             std::string* sha256_out = nullptr) {
+                                                             std::string* sha256_out = nullptr, bool trust_metadata = false) {
     const auto json = detail::parse_receipt_file(receipt);
     const std::string sha = detail::receipt_field(json, "sha256").as_string();
     std::shared_ptr<const Source> file;
@@ -89,7 +89,7 @@ inline std::shared_ptr<const Source> admit_file_from_receipt(const std::string& 
         detail::receipt_field(json, "bytes").number_source() != std::to_string(bytes) ||
         detail::receipt_field(json, "mtime_ns").number_source() != std::to_string(source_mtime_ns(*file)))
         throw std::runtime_error("model receipt does not match the admitted file");
-    const std::string actual = detail::digest_hex(file->identity());
+    const std::string actual = trust_metadata ? sha : detail::digest_hex(file->identity());
     if (actual != sha) throw std::runtime_error("model content SHA-256 mismatch");
     if (sha256_out != nullptr) *sha256_out = actual;
     return file;

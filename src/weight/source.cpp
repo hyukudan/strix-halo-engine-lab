@@ -6,6 +6,7 @@
 #include "strix/file_map.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <streambuf>
+#include <string>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -28,6 +30,7 @@
 #endif
 #if defined(__linux__)
 #include "posix_read.hpp"
+#include "strix/weight/direct_alignment.hpp"
 #endif
 namespace strix::weight {
 namespace {
@@ -64,6 +67,94 @@ class FileSource final : public Source {
     }
     mutable std::shared_ptr<const FileMap> mapping_;
     mutable std::mutex mutex_; mutable std::optional<Digest256> digest_; mutable std::once_flag digest_once_;
+#ifdef _WIN32
+    mutable std::once_flag positioned_once_;
+    mutable HANDLE overlapped_handle_ = INVALID_HANDLE_VALUE;
+    mutable HANDLE direct_handle_ = INVALID_HANDLE_VALUE;
+    mutable std::uint64_t direct_align_ = 4096U;
+
+    static HANDLE thread_event() {
+        struct EventOwner {
+            HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~EventOwner() {
+                if (handle != nullptr) CloseHandle(handle);
+            }
+        };
+        thread_local EventOwner owner;
+        if (owner.handle == nullptr) throw std::runtime_error("cannot create overlapped read event");
+        return owner.handle;
+    }
+
+    void init_positioned_handles() const noexcept {
+        std::call_once(positioned_once_, [&] {
+            const auto primary = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file_)));
+            if (primary == INVALID_HANDLE_VALUE) return;
+            overlapped_handle_ = ReOpenFile(primary, GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            FILE_FLAG_OVERLAPPED);
+            std::uint64_t align = 4096U;
+            FILE_STORAGE_INFO storage{};
+            if (GetFileInformationByHandleEx(primary, FileStorageInfo, &storage, sizeof storage)) {
+                const std::uint64_t sector = std::max<std::uint64_t>(
+                    storage.LogicalBytesPerSector, storage.PhysicalBytesPerSectorForAtomicity);
+                if (sector > align) align = sector;
+            }
+            if (align <= 4096U && (align & (align - 1U)) == 0U) {
+                direct_handle_ = ReOpenFile(primary, GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING);
+                if (direct_handle_ != INVALID_HANDLE_VALUE) direct_align_ = align;
+            }
+        });
+    }
+
+    static bool read_overlapped_all(HANDLE handle, void* dst, std::uint64_t bytes, std::uint64_t offset) {
+        auto* out = static_cast<std::uint8_t*>(dst);
+        const HANDLE ev = thread_event();
+        constexpr std::uint64_t kMaxChunk = std::uint64_t{1} << 30U;  // 1 GiB (< DWORD max, page-aligned)
+        while (bytes > 0U) {
+            const DWORD want = static_cast<DWORD>(std::min<std::uint64_t>(bytes, kMaxChunk));
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(offset & 0xffffffffULL);
+            ov.OffsetHigh = static_cast<DWORD>(offset >> 32U);
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            DWORD got = 0;
+            if (!ReadFile(handle, out, want, &got, &ov)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) return false;
+                if (!GetOverlappedResult(handle, &ov, &got, TRUE)) return false;
+            }
+            if (got == 0) return false;
+            out += got;
+            offset += got;
+            bytes -= got;
+        }
+        return true;
+    }
+#elif defined(__linux__)
+    mutable std::once_flag direct_once_;
+    mutable int direct_fd_ = -1;
+    mutable std::uint64_t direct_align_ = 4096U;
+
+    void init_direct_fd() const noexcept {
+        std::call_once(direct_once_, [&] {
+            struct stat primary_st{};
+            if (::fstat(fileno(file_), &primary_st) != 0) return;
+            const std::string fd_path = "/proc/self/fd/" + std::to_string(fileno(file_));
+            const int fd = ::open(fd_path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (fd < 0) return;
+            struct stat direct_st{};
+            if (::fstat(fd, &direct_st) != 0 || direct_st.st_dev != primary_st.st_dev ||
+                direct_st.st_ino != primary_st.st_ino) {
+                ::close(fd);
+                return;
+            }
+            direct_align_ = direct_alignment(fd);
+            direct_fd_ = fd;
+        });
+    }
+#endif
 public:
     explicit FileSource(FileHandle file, std::string shard)
         : file_(file.get()), size_(0), shard_(std::move(shard)) {
@@ -86,7 +177,15 @@ public:
         if (!file) throw std::runtime_error("cannot open source");
         return file;
     }
-    ~FileSource() override { std::fclose(file_); }
+    ~FileSource() override {
+#ifdef _WIN32
+        if (direct_handle_ != INVALID_HANDLE_VALUE) CloseHandle(direct_handle_);
+        if (overlapped_handle_ != INVALID_HANDLE_VALUE) CloseHandle(overlapped_handle_);
+#elif defined(__linux__)
+        if (direct_fd_ >= 0) ::close(direct_fd_);
+#endif
+        std::fclose(file_);
+    }
     std::uint64_t mtime_ns() const {
         if (snapshot() != snapshot_) throw std::runtime_error("source changed after indexing");
 #ifdef _WIN32
@@ -171,14 +270,65 @@ public:
         catch(const std::exception& e){return {Error::stale_source,e.what()};}
         return {Error::ok,{}};
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
+    std::uint64_t resident_alignment() const noexcept {
+#ifdef _WIN32
+        init_positioned_handles();
+        return direct_handle_ != INVALID_HANDLE_VALUE ? direct_align_ : 1U;
+#else
+        init_direct_fd();
+        return direct_fd_ >= 0 ? direct_align_ : 1U;
+#endif
+    }
+
     Status read_positioned(ByteRange range, std::span<Byte> out) const {
         if (range.offset > size_ || range.bytes > size_ - range.offset || range.bytes != out.size())
             return {Error::malformed, "source read outside bounds"};
         if (out.empty()) return {Error::ok, {}};
         try {
             if (snapshot() != snapshot_) return {Error::stale_source, "source changed after indexing"};
-            posix_read::pread_all(fileno(file_), out.data(), range.bytes, range.offset, shard_);
+#ifdef _WIN32
+            init_positioned_handles();
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(out.data());
+            const bool aligned = direct_handle_ != INVALID_HANDLE_VALUE &&
+                                 (range.offset & (direct_align_ - 1U)) == 0U &&
+                                 (range.bytes & (direct_align_ - 1U)) == 0U &&
+                                 (addr & (direct_align_ - 1U)) == 0U;
+            bool ok = false;
+            if (aligned) ok = read_overlapped_all(direct_handle_, out.data(), range.bytes, range.offset);
+            if (!ok) {
+                if (overlapped_handle_ != INVALID_HANDLE_VALUE)
+                    ok = read_overlapped_all(overlapped_handle_, out.data(), range.bytes, range.offset);
+                else
+                    return read(range, out);
+            }
+            if (!ok) return {Error::stale_source, "source short read"};
+#else
+            init_direct_fd();
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(out.data());
+            const bool aligned = direct_fd_ >= 0 &&
+                                 (range.offset & (direct_align_ - 1U)) == 0U &&
+                                 (range.bytes & (direct_align_ - 1U)) == 0U &&
+                                 (addr & (direct_align_ - 1U)) == 0U;
+            bool direct_done = false;
+            if (aligned) {
+                auto* dst = reinterpret_cast<std::uint8_t*>(out.data());
+                std::uint64_t left = range.bytes, pos = range.offset;
+                direct_done = true;
+                while (left > 0U) {
+                    const ssize_t got = ::pread(direct_fd_, dst, static_cast<std::size_t>(left), static_cast<off_t>(pos));
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) {
+                        direct_done = false;
+                        break;
+                    }
+                    dst += got;
+                    pos += static_cast<std::uint64_t>(got);
+                    left -= static_cast<std::uint64_t>(got);
+                }
+            }
+            if (!direct_done) posix_read::pread_all(fileno(file_), out.data(), range.bytes, range.offset, shard_);
+#endif
             if (snapshot() != snapshot_) return {Error::stale_source, "source changed during read"};
         } catch (const std::runtime_error& error) {
             return {Error::stale_source, error.what()};
@@ -294,12 +444,23 @@ public: explicit SourceStream(std::shared_ptr<const Source> source):std::istream
 }
 
 Status read_for_resident_load(const Source& source, ByteRange range, std::span<Byte> out) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const Source* inner = &source;
     while (const auto* named = dynamic_cast<const NamespaceSource*>(inner)) inner = &named->inner();
     if (const auto* file = dynamic_cast<const FileSource*>(inner)) return file->read_positioned(range, out);
 #endif
     return source.read(range, out);
+}
+
+std::uint64_t resident_source_alignment(const Source& source) noexcept {
+#if defined(__linux__) || defined(_WIN32)
+    const Source* inner = &source;
+    while (const auto* named = dynamic_cast<const NamespaceSource*>(inner)) inner = &named->inner();
+    if (const auto* file = dynamic_cast<const FileSource*>(inner)) return file->resident_alignment();
+#else
+    (void)source;
+#endif
+    return 1U;
 }
 
 struct ConfinedDirectory::Impl {
