@@ -119,6 +119,12 @@ inline constexpr std::uint32_t hc_site_one_launch_rows = 4;  // previous kernel,
 inline constexpr std::uint32_t hc_site_fast_one_launch_rows = 8;  // fast kernel
 [[nodiscard]] std::size_t hc_site_counter_count(std::uint32_t rows);
 void enqueue_hc_site(const HcSiteView& view, void* stream, bool bf16_store = false);
+// Internal BF16 handoff only. The producer must supply collapse_out. The matching
+// consumer uses the same base and row range, and returns to a widened FP32 stream.
+enum class HcPacked { none, input, output };
+void enqueue_hc_site(const HcSiteView& view, void* stream, bool bf16_store, HcPacked packed);
+void enqueue_hc_expand_packed_input(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows,
+                                    std::uint32_t hidden, float* out, void* stream, const float* sub_low, const float* sub_high);
 // Fused RMSNorm (one wave per dot_chunk of the row, n a multiple of 32, n <= 32 * dot_chunk):
 //  input  x[r * x_stride + i], or the collapse of hc_stream (rows x (hc * n)) with mixes[r].pre
 //         (identity pre when mixes is null);

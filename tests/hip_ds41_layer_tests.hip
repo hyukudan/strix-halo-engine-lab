@@ -483,6 +483,37 @@ void synthetic(std::mt19937& rng) {
                            (route.once ? "one-read" : "per-copy") + " requested tile " + std::to_string(v.tile) +
                            " effective tile " + std::to_string(route.tile) + " pass " +
                            std::to_string(pass));
+            if (pass == 0 || pass == 8) {
+                // Both collapse schedules, including a partial final tile. Only the
+                // first half of st may be written by the packed producer.
+                auto wide = v;
+                wide.stream = sref.p;
+                wide.collapse_out = xref.p;
+                enqueue_hc_site(wide, nullptr, true);
+                const auto expected = sref.down();
+                const auto expected_mix = mixes.down();
+                st.up(std::vector<float>(st.n, -1.0F));
+                enqueue_hc_site(v, nullptr, true, HcPacked::output);
+                const auto image = st.down();
+                bool packed_ok = same_bits(x.down(), xref.down()) && same_mix(mixes.down(), expected_mix);
+                for (std::size_t i = 0; i < image.size(); ++i) {
+                    std::uint16_t bits;
+                    std::memcpy(&bits, reinterpret_cast<const unsigned char*>(image.data()) + 2 * i, sizeof(bits));
+                    std::uint32_t raw;
+                    std::memcpy(&raw, &expected[i], sizeof(raw));
+                    packed_ok = packed_ok && bits == (raw >> 16U) && image[image.size() / 2 + i / 2] == -1.0F;
+                }
+                expect(packed_ok, "BF16 scratch bytes, guard, collapse and mixes");
+                auto consumer = v;
+                consumer.residual = st.p;
+                consumer.stream = sterm.p;
+                enqueue_hc_expand(dsb.p, sref.p, dem.p, sr, hidden, dres.p, nullptr, nullptr, nullptr, true);
+                enqueue_hc_site(consumer, nullptr, true, HcPacked::input);
+                expect(same_bits(sterm.down(), dres.down()), "packed BF16 residual fused expansion");
+                enqueue_hc_expand_packed_input(dsb.p, st.p, dem.p, sr, hidden, sterm.p, nullptr, nullptr, nullptr);
+                expect(same_bits(sterm.down(), dres.down()), "packed BF16 residual terminal expansion");
+                dres.up(res);
+            }
             // the same site reading the canonical sum's terms in place: the stored-sum results bit for bit
             sterm.up(std::vector<float>(std::size_t{sr} * n, -1.0F));
             xterm.up(std::vector<float>(std::size_t{sr} * hidden, -1.0F));

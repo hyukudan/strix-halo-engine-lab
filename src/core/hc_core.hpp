@@ -360,6 +360,22 @@ template <Spec S> __device__ __forceinline__ float store_value(float v) {
     if constexpr (S.store == Store::bf16) return ::strix::numeric::round_to_bf16(v);
     else return v;
 }
+// A packed scratch image occupies the first half of a disjoint FP32 reservation.
+// Byte copies avoid accessing a float allocation through a uint16_t lvalue.
+template <bool Packed> __device__ __forceinline__ float stream_load(const float* base, std::size_t i) {
+    if constexpr (!Packed) return base[i];
+    std::uint16_t bits;
+    __builtin_memcpy(&bits, reinterpret_cast<const unsigned char*>(base) + i * sizeof(bits), sizeof(bits));
+    return __builtin_bit_cast(float, static_cast<std::uint32_t>(bits) << 16U);
+}
+template <Spec S> __device__ __forceinline__ void stream_store(float* base, std::size_t i, float rounded) {
+    if constexpr (S.store == Store::bf16) {
+        const auto raw = __builtin_bit_cast(std::uint32_t, rounded);
+        // Keep a NaN with a payload only in the discarded bits from becoming infinity.
+        const auto bits = static_cast<std::uint16_t>((raw >> 16U) | ((raw & 0x7fffffffU) > 0x7f800000U ? 0x40U : 0U));
+        __builtin_memcpy(reinterpret_cast<unsigned char*>(base) + i * sizeof(bits), &bits, sizeof(bits));
+    } else base[i] = rounded;
+}
 template <Spec S> __device__ __forceinline__ float post_value(float sigmoid) {
     const float v = S.post_magnitude * sigmoid;
     if constexpr (S.post_eps != 0.0F) return v + S.post_eps;
@@ -368,19 +384,21 @@ template <Spec S> __device__ __forceinline__ float post_value(float sigmoid) {
 
 // Copy k of element i of row r after the expansion: store(post[k] * sub[i] + s), s = residual[k][i] (identity) or
 // 0 + sum_j comb[j][k] * residual[j][i] in ascending j (sinkhorn).
-template <Spec S, class M, class Sub>
+template <Spec S, bool Packed = false, class M, class Sub>
 __device__ __forceinline__ float copy_value(Sub sub, const float* __restrict__ residual, const M* __restrict__ em, unsigned r,
                                             unsigned k, unsigned i, unsigned hidden) {
     static_assert(S.post_rows() != 0U, "expansion needs a sublayer site");
     const float* res = residual + static_cast<std::size_t>(r) * S.streams * hidden;
+    const auto offset = static_cast<std::size_t>(r) * S.streams * hidden;
     const M& m = em[r];
     if constexpr (S.comb == Comb::sinkhorn) {
         float s = 0.0F;
 #pragma unroll
-        for (unsigned j = 0; j < S.streams; ++j) s = s + m.comb[j * S.streams + k] * res[j * hidden + i];
+        for (unsigned j = 0; j < S.streams; ++j) s = s + m.comb[j * S.streams + k] *
+            (Packed ? stream_load<true>(residual, offset + j * hidden + i) : res[j * hidden + i]);
         return store_value<S>(m.post[k] * sub[static_cast<std::size_t>(r) * hidden + i] + s);
     } else {
-        const float s = res[k * hidden + i];
+        const float s = Packed ? stream_load<true>(residual, offset + k * hidden + i) : res[k * hidden + i];
         return store_value<S>(m.post[k] * sub[static_cast<std::size_t>(r) * hidden + i] + s);
     }
 }
@@ -490,14 +508,14 @@ __global__ __launch_bounds__(256) void collapse_kernel(const float* __restrict__
     }
     out[index] = store_value<S>(y);
 }
-template <Spec S, class M, class Sub>
+template <Spec S, class M, class Sub, bool Packed = false>
 __global__ __launch_bounds__(256) void expand_kernel(Sub sub, const float* __restrict__ residual, const M* __restrict__ mixes,
                                                      unsigned hidden, unsigned long long total, float* __restrict__ out) {
     const auto index = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= total) return;  // total = rows * streams * hidden
     const auto per_row = static_cast<unsigned long long>(S.streams) * hidden;
     const auto r = static_cast<unsigned>(index / per_row), rest = static_cast<unsigned>(index % per_row);
-    out[index] = copy_value<S>(sub, residual, mixes, r, rest / hidden, rest % hidden, hidden);
+    out[index] = copy_value<S, Packed>(sub, residual, mixes, r, rest / hidden, rest % hidden, hidden);
 }
 
 template <class Form>
@@ -636,11 +654,11 @@ hipError_t enqueue_collapse(const float* stream, const M* mixes, unsigned rows, 
     hipLaunchKernelGGL((collapse_kernel<S, M>), dim3(blocks_for(total, 256)), dim3(256), 0, s, stream, mixes, hidden, total, out);
     return hipGetLastError();
 }
-template <Spec S, class M, class Sub = SubSum>
+template <Spec S, class M, class Sub = SubSum, bool Packed = false>
 hipError_t enqueue_expand(Sub sub, const float* residual, const M* mixes, unsigned rows, unsigned hidden, float* out,
                           hipStream_t s) {
     const auto total = static_cast<unsigned long long>(rows) * S.streams * hidden;
-    hipLaunchKernelGGL((expand_kernel<S, M, Sub>), dim3(blocks_for(total, 256)), dim3(256), 0, s, sub, residual, mixes, hidden,
+    hipLaunchKernelGGL((expand_kernel<S, M, Sub, Packed>), dim3(blocks_for(total, 256)), dim3(256), 0, s, sub, residual, mixes, hidden,
                        total, out);
     return hipGetLastError();
 }
