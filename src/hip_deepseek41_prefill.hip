@@ -3290,7 +3290,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
     const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
                                strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", m.external_moe_only, strix::EnvFlagMatch::exact);
-    const std::uint32_t auto_joint_cap = m.wide_joint && m.external_moe_only ? ds41::kAutoJointRows : 0U;
+    const std::uint32_t auto_joint_cap = m.wide_joint && m.external_moe_only ?
+        ds41::joint_bank_limit(m.routed_rot_lut.capacity()) : 0U;
     bool want_joint = false, compact_input = false;
     std::uint32_t* route_ids = nullptr;
     float* route_weights = nullptr;

@@ -208,6 +208,11 @@ inline std::uint32_t bounded_moe_window_rows(std::uint32_t base, std::uint32_t c
     return task_cap != 0U && task_cap < rows ? task_cap : rows;
 }
 inline constexpr std::uint32_t kAutoJointRows = 1024U;
+// A complete wide bank is explicitly requested at load. Keep the measured
+// narrow crossover for the ordinary 2048-row allocation.
+inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
+    return capacity >= 4096U ? 4096U : kAutoJointRows;
+}
 // The padded send starts immediately after the live peer rows. Only the live
 // peer rows are unpacked, even when the local rank sends more rows.
 [[nodiscard]] constexpr bool joint_input_fits(std::uint32_t peer, std::uint32_t own, std::size_t capacity) {

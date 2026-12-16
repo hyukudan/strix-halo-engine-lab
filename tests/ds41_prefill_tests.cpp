@@ -282,6 +282,10 @@ void test_moe_growth() {
 void test_moe_schedule() {
     using strix::ds41::moe_joint_layer;
     using strix::ds41::kAutoJointRows;
+    using strix::ds41::joint_bank_limit;
+    expect(moe_joint_layer(2048, 2048, joint_bank_limit(4096)) &&
+           !moe_joint_layer(2048, 2049, joint_bank_limit(4096)) &&
+           !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
     using strix::ds41::joint_input_fits;
     expect(moe_joint_layer(511, 513, kAutoJointRows) && !moe_joint_layer(512, 513, kAutoJointRows) &&
            !moe_joint_layer(1024, 1024, kAutoJointRows), "automatic joint crossover");
