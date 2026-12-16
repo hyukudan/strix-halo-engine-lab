@@ -121,7 +121,7 @@ __device__ __forceinline__ void store_half(const dev::Pairs& pairs, float* out, 
 // over a second tile only for hot experts. Two waves suffice for L=2 at M=16.
 template <class Ops, class Epilogue, bool Pipeline, unsigned LaneMode, unsigned TileM = kTileM,
           unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads), bool split = false,
-          bool local_reduce = false>
+          bool local_reduce = false, bool sparse_only = false>
 __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     static_assert(LaneMode == 1U || LaneMode == 2U || LaneMode == 4U);
     static_assert(TileM == 32U || (TileM == 16U && LaneMode != 1U));
@@ -139,6 +139,10 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
         if (group >= *w.pairs.count) return;
         first = w.pairs.begins[group];
         count = w.pairs.begins[group + 1U] - first;
+    }
+    if constexpr (sparse_only) {
+        static_assert(TileM == 16U);
+        if (count > TileM) return;
     }
     const unsigned n0 = blockIdx.x * kTileN;
     if (n0 >= w.rows) return;
@@ -434,6 +438,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 // kept independent through the last step to preserve the integer walk's tree.
 template <class Ops, class Epilogue, unsigned Buckets>
 __global__ __launch_bounds__(256, Buckets == 16 ? 6 : (Buckets == 4 ? 8 : 10))
+__attribute__((amdgpu_num_vgpr(128)))
 void wmma_walk_bm64(dev::WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices;
@@ -451,6 +456,7 @@ void wmma_walk_bm64(dev::WalkA8 w) {
     const unsigned group = blockIdx.y;
     if (group >= *w.pairs.count) return;
     const unsigned first = w.pairs.begins[group], count = w.pairs.begins[group + 1U] - first;
+    if (count <= 16U) return;  // the companion M16 grid owns these groups
     const unsigned expert = w.pairs.experts[group];
     const unsigned tid = threadIdx.x, lane = tid % 32U;
     const unsigned n0 = blockIdx.x * N;
@@ -501,9 +507,6 @@ void wmma_walk_bm64(dev::WalkA8 w) {
                                    id / (32U / planes)) * w.ksteps;
         const auto* tiles = w.tiles[matrix] + panel * Format::kTileBytes;
         const unsigned tile_lane = planes == 1 ? lane : (id / L % 2U) * Buckets + id % L;
-        // Only the two L16 leaders need the left subtree. Each lane
-        // reloads its own slot after the second plane's reduction.
-        __shared__ float left[M][tiles_m][8][32];
         #pragma unroll
         for (unsigned plane = 0; plane < planes; ++plane) {
             float sum[tiles_m][2][8]{};
@@ -621,6 +624,8 @@ void wmma_walk_bm64(dev::WalkA8 w) {
                 __syncthreads();
             }
             if constexpr (planes == 2) {
+                // Each L16 leader reloads its own slot across the two planes.
+                __shared__ float left[M][tiles_m][8][32];
                 // Both matrices traverse disjoint K ranges together. Finish
                 // the 8+8 tree before either leader publishes its output.
                 #pragma unroll
@@ -683,11 +688,22 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
     if constexpr (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape>) {
         constexpr unsigned span = 256U / Epilogue::kMatrices;
         const bool cooperative = Epilogue::kMatrices == 1 ? bm64_mode(mode) : mode == kBm64GateUpMode;
-        if (cooperative && a.pairs.count && !rl::prefer_m16(expected, s.experts)) {
+        if (cooperative && a.pairs.count) {
             const auto launch = [&]<unsigned L>() {
                 const typename Runtime::Grid bm_grid(s.rows / (span / (L == 16U ? 8U : L)), a.pairs.groups);
                 wmma_walk_bm64<Ops, Epilogue, L><<<bm_grid, 256U, 0, stream>>>(w);
-                return Runtime::last_error();
+                const auto status = Runtime::last_error();
+                if (status != Runtime::success) return status;
+                // Both grids read the same compact histogram. Reject whole
+                // blocks before staging, with no CPU readback or CSR rewrite.
+                constexpr unsigned lanes = L == 2U ? 2U : 4U;
+                constexpr unsigned threads = lanes * 32U;
+                const auto sparse = [&]<bool Pipeline>() {
+                    wmma_walk_a8<Ops, Epilogue, Pipeline, lanes, 16U, threads, false,
+                                 Epilogue::kMatrices == 2, true><<<grid, threads, 0, stream>>>(w);
+                    return Runtime::last_error();
+                };
+                return pipeline ? sparse.template operator()<true>() : sparse.template operator()<false>();
             };
             if constexpr (Epilogue::kMatrices == 2) {
                 if (s.lanes() == 16U && s.rows % 16U == 0U) return launch.template operator()<16U>();

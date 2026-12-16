@@ -188,7 +188,7 @@ void stage_cases() {
 // One walk against the host statement: every pair p of `ids` (row-major [inputs, top]) on expert ids[p].
 // direct: pair p is group p. Otherwise the expert-major lists. chunk: 1 or 4.
 // clamped: the gated walk with the clamped activation, on inputs large enough that both clamps act.
-void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false) {
+void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false, bool mixed = false) {
     const std::string what = "N=" + std::to_string(s.rows) + " K=" + std::to_string(s.columns) + " E=" + std::to_string(s.experts) +
                              " R=" + std::to_string(inputs) + " top=" + std::to_string(top) + (grouped ? " grouped" : " direct") +
                              " chunk=" + std::to_string(chunk) + (gated ? " gated" : "");
@@ -204,6 +204,10 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     std::vector<std::uint32_t> ids(pairs);
     for (unsigned i = 0; i < pairs; ++i) ids[i] = (5U * i + i / top) % s.experts;
     if (grouped && pairs > 4) ids[3] = ids[1], ids[pairs - 1] = ids[1];  // an expert with several pairs
+    if (mixed) {
+        // Mean below 16, with adjacent groups on opposite sides of the cutoff.
+        for (unsigned i = 0; i < pairs; ++i) ids[i] = i < 16U ? 0U : (i < 33U ? 1U : 2U);
+    }
     if (poison) ids[pairs / 2] = s.experts;
     const Lists l = lists(ids, top, s.experts);
     std::vector<std::uint32_t> direct_rows(pairs);
@@ -529,7 +533,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         const Buffer<float> fp_out(std::size_t{pairs} * inter), fp_scratch(std::size_t{pairs} * (inter + hidden) + 16), fp_y(std::size_t{rows} * hidden);
         std::vector<double> a8, fp, stages[6];
         const bool detail = rows >= 1024U && experts <= 512U;
-        const unsigned tile_rows = strix::hip_rot_lut325::wmma_tile_rows(pairs, experts);
+        const unsigned tile_rows = strix::hip_rot_lut325::wmma_tile_rows();
         const unsigned groups = detail ? std::min(pairs, experts + pairs / tile_rows) : 0U;
         const Buffer<std::uint32_t> group_count(1), ge(groups), gb(groups + 1U), gr(pairs), gi(pairs), gs(pairs);
         std::size_t touched = 0;
@@ -678,6 +682,10 @@ int main(int argc, char** argv) try {
         }
     }
     if (bm64) {
+        for (bool gated : {false, true}) {
+            walk_case({128, 768, 3}, 34, 1, true, rl::kWmmaChunk, gated, false, false, true);
+            ++walks;
+        }
         // Both down layouts, with a full BM64 and a partial second tile.
         for (unsigned inter : {384U, 768U})
             block_case(inter, 3072, 2, 129, 1, true, rl::kWmmaChunk, false);

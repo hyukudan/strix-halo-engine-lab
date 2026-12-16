@@ -26,19 +26,20 @@ require a restart. Native bitwise identity and timing are pending.
   Tensor-parallel banks retain the full pair count. This experimental threshold
   has no device qualification.
 - `STRIX_ROT_LUT_WMMA_M16=bm64` opts into 64-row compact descriptors
-  and cooperative HIP integer WMMA unpack for compacted Down at an
-  estimated 16 or more local pairs per expert. Below that threshold,
-  descriptors retain 32 rows. Down requires four buckets and a multiple
+  at every pass size. Each expert descriptor with 1–16 pairs uses M16.
+  Descriptors with 17–64 pairs use cooperative HIP integer WMMA unpack
+  for eligible Down shapes. A final short descriptor of a larger expert
+  follows the same rule. Down requires four buckets and a multiple
   of 64 outputs, or two buckets and a multiple of 128 outputs. Gate/up
   and ineligible WMMA walks use M16. The candidate prefetches independently
   of the pipeline switch. Restart to change modes. Device identity and
   performance qualification are pending.
 - `STRIX_ROT_LUT_WMMA_M16=bm64-gu` retains the `bm64` descriptor and Down
   policy and adds cooperative gate/up for the same compacted regime.
-  Four waves per matrix share the activation tile. With 16 buckets
-  (including 5120 input columns), the block processes 32 rows and
-  requires a multiple of 16 outputs. With four or two buckets it processes
-  64 rows and requires a multiple of 32 or 64 outputs respectively.
+  Four waves per matrix share the activation tile in passes of up to
+  32 rows. With 16 buckets (including 5120 input columns), the block
+  requires a multiple of 16 outputs. With four or two buckets it
+  requires a multiple of 32 or 64 outputs respectively.
   Other gate/up shapes retain the `bm64` fallback. Restart to switch.
   Native bitwise identity and performance qualification remain pending.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
