@@ -268,33 +268,50 @@ struct A8Output {
         if (!c) deltas[g] = scale.delta, sums[g] = sum;
     }
 };
-struct PairA8 {
+// Each form-285 wave owns four adjacent tiles. Dense writes two A8
+// groups, while gate/gate/up/up writes one. Only whole groups are admitted.
+template <bool Glu> struct StoreA8 {
     A8Output dst;
-    struct Tile { float* out; unsigned stride, group, c; };
-    __device__ Tile open(unsigned i, const ColumnTile& t, unsigned c) const { return {t.y, t.stride, i / 2U, c}; }
-    __device__ void put_pair(const Tile& t, unsigned r, float lo, float hi) const {
-        float* y = t.out + static_cast<std::size_t>(r) * t.stride + t.c;
-        y[0] = lo;
-        y[16] = hi;
-        dst.write(t.group, r, t.c, lo, hi);
-    }
-    template <class F> __device__ void run(F&& f) { f(*this); }
-    __device__ void close() const {}
-};
-struct GluA8 {
-    A8Output dst;
+    float* out;
+    unsigned count, stride;
     float limit;
-    __device__ void put_group(unsigned group, unsigned r, unsigned c, float gl, float gh, float ul, float uh) const {
-        using namespace ::strix::ops::glu;
-        dst.write(group, r, c, swiglu<DeclaredExp, Round::none>(gl, ul, limit), swiglu<DeclaredExp, Round::none>(gh, uh, limit));
+    __device__ __forceinline__ void put_wave(const Float8* acc, unsigned tile, unsigned row0, unsigned nr, unsigned lane) const {
+        const unsigned c = lane & 15U;
+#pragma unroll
+        for (unsigned t = 0; t < (Glu ? 1U : 2U); ++t) {
+            const unsigned group = tile / (Glu ? 4U : 2U) + t;
+            if (group >= count / 32U) continue;
+#pragma unroll
+            for (unsigned rt = 0; rt < 4U; ++rt) {
+                const unsigned a = rt * 4U + t * 2U;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const unsigned r = row0 + 16U * rt + 2U * j + (lane >> 4U);
+                    if (r >= nr) continue;
+                    float lo = acc[a][j], hi = acc[a + 1U][j];
+                    if constexpr (Glu) {
+                        using namespace ::strix::ops::glu;
+                        lo = swiglu<DeclaredExp, Round::none>(lo, acc[a + 2U][j], limit);
+                        hi = swiglu<DeclaredExp, Round::none>(hi, acc[a + 3U][j], limit);
+                    } else {
+                        float* y = out + static_cast<std::size_t>(r) * stride + group * 32U + c;
+                        y[0] = lo;
+                        y[16] = hi;
+                    }
+                    dst.write(group, r, c, lo, hi);
+                }
+            }
+        }
     }
     template <class F> __device__ void run(F&& f) { f(*this); }
     __device__ void close() const {}
 };
-struct GluCols : Cols<8, kWPacked> {
+inline constexpr unsigned kA8Form = kWPacked | kStageA | kColFast | kRows4 | kHold;
+using A8Cols = ColsOf<8, kA8Form>;
+struct GluCols : A8Cols {
     const std::uint8_t* up;
     __device__ __forceinline__ WeightSource::StageRaw stage_load(unsigned t, unsigned c, unsigned unit) const {
-        auto src = static_cast<const Cols<8, kWPacked>&>(*this);
+        auto src = static_cast<const A8Cols&>(*this);
         if (t & 2U) src.v.weight = up;
         return src.stage_load((t / 4U) * 2U + (t & 1U), c, unit);
     }
@@ -303,20 +320,21 @@ struct GluCols : Cols<8, kWPacked> {
     }
 };
 template <bool Glu> __global__ __launch_bounds__(256) void kernel_a8(View v, A8Output dst, const std::uint8_t* up, float limit) {
-    constexpr unsigned tiles = Glu ? 4U : 2U;
-    __shared__ Storage<tiles> lds;
+    __shared__ LdsOf<16, 8, kA8Form> lds;
     select_product(v);
     const unsigned offset = blockIdx.z * v.count;
     dst.codes += offset;
     dst.deltas += offset / 32U;
     dst.sums += offset / 32U;
-    const auto cols = cols_of<8, kWPacked>(v);
-    if constexpr (Glu) core<4>(nullptr, v.in, v.rows, GluCols{cols, up}, lds, GluA8{dst, limit});
-    else core<2>(nullptr, v.in, v.rows, cols, lds, PairA8{dst});
+    const auto cols = cols_of<8, kA8Form>(v);
+    const StoreA8<Glu> store{dst, v.out, v.count, v.out_stride, limit};
+    if constexpr (Glu) core<16>(nullptr, v.in, v.rows, GluCols{cols, up}, lds, store);
+    else core<16>(nullptr, v.in, v.rows, cols, lds, store);
 }
 // Admitted whole groups only, one K part without accumulation.
 template <bool Glu> inline void enqueue_a8(View v, A8Output dst, const std::uint8_t* up, float limit, hipStream_t stream) {
-    const dim3 grid((v.rows + kRows - 1U) / kRows, v.count / 32U, v.batch ? v.batch : 1U);
+    constexpr unsigned width = Glu ? 128U : 256U;
+    const dim3 grid((v.count + width - 1U) / width, (v.rows + kRows - 1U) / kRows, v.batch ? v.batch : 1U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel_a8<Glu>, grid, dim3(256), 0, stream, v, dst, up, limit);
 }
 // The same chains with the View's Linear epilogue in the store (round_bf16 != 0; batched form without a bias).

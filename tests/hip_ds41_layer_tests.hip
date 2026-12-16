@@ -813,13 +813,13 @@ void synthetic(std::mt19937& rng) {
     }
 
     // A row tail crossing the 128-row CTA, multiple output groups, distinct gate/up weights.
-    {
-        constexpr unsigned rows = 131U, width = 256U, count = 96U;
+    for (unsigned count : {32U, 96U, 256U, 288U}) {
+        constexpr unsigned a8_rows = 131U, width = 256U;
         Device<std::uint8_t> gate(random_q8(rng, count, width)), up(random_q8(rng, count, width));
-        DevA8 x(host_a8(random_vector(rng, rows * width, 1.0F), rows, width)), ref(rows, count), got(rows, count);
-        Device<float> g(rows * count), u(rows * count), out(rows * count);
+        DevA8 x(host_a8(random_vector(rng, a8_rows * width, 1.0F), a8_rows, width)), ref(a8_rows, count), got(a8_rows, count);
+        Device<float> g(a8_rows * count), u(a8_rows * count), out(a8_rows * count);
         Q8A8DensePrefillView v;
-        v.weight = gate.p; v.width = v.x_stride = width; v.count = v.out_stride = count; v.rows = rows;
+        v.weight = gate.p; v.width = v.x_stride = width; v.count = v.out_stride = count; v.rows = a8_rows;
         v.codes = x.codes.p; v.deltas = x.deltas.p; v.out = g.p;
         expect(enqueue_q8_0_a8_fast_core(v, nullptr), "fast gate");
         v.weight = up.p; v.out = u.p;
@@ -830,9 +830,9 @@ void synthetic(std::mt19937& rng) {
             return same_bits(ref.codes.down(), got.codes.down()) && same_bits(ref.deltas.down(), got.deltas.down()) &&
                    same_bits(ref.sums.down(), got.sums.down());
         };
-        enqueue_quantize_a8(g.p, count, rows, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        enqueue_quantize_a8(g.p, count, a8_rows, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
         expect(enqueue_fast_a8(v, 1U, nullptr, 0.0F, nullptr) && equal() && same_bits(g.down(), out.down()), "dense pair A8");
-        enqueue_swiglu_a8(g.p, u.p, rows, count, 3.0F, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        enqueue_swiglu_a8(g.p, u.p, a8_rows, count, 3.0F, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
         expect(enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr) && equal(), "paired clamped SwiGLU A8");
         v.exact = true;
         expect(!enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr), "exact pin declines fused FAST");
