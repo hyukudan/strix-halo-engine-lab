@@ -91,8 +91,9 @@ inline cudaError_t cudaFreeHost(void* pointer) {
     std::free(pointer);
     return cudaSuccess;
 }
+// Pinned host allocation flags (runtime values). Portable is accepted and ignored by the stub.
 // Mapped pinned host memory: the host stub's device alias is the host pointer itself.
-enum : unsigned { cudaHostAllocMapped = 2U };
+enum : unsigned { cudaHostAllocPortable = 1U, cudaHostAllocMapped = 2U };
 template <class T>
 inline cudaError_t cudaHostAlloc(T** pointer, std::size_t bytes, unsigned) {
     void* host = nullptr;
