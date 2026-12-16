@@ -87,10 +87,11 @@ as `kStageA` (`STRIX_F16_Q8A8_STAGE_A`), `kStageA | kRows2` and `kRows4` (`STRIX
 stage) on 128-row CTAs (55,296 bytes of LDS, 208-228 VGPRs, no scratch), and `kColFast`
 (`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches
 (`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times the Hy4 shapes). The
-default rule is `kRows4` with `kHold` on the column-fast grid (`STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and
-`STRIX_F16_Q8A8_COLFAST` default on; each at `0` drops its bit and all three at `0` restore the one-row-tile form);
-`STRIX_F16_Q8A8_ROWS2`, `STRIX_F16_Q8A8_STAGE_A` alone, `STRIX_F16_Q8A8_STAGE32` and `STRIX_F16_Q8A8_COLFAST_AUTO` stay
-opt-in. The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
+default rule is `kRows4` with `kHold` on the auto grid (column-fast by default, rows-fast on small-row wide
+single-product launches; `STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and `STRIX_F16_Q8A8_COLFAST` default on,
+each at `0` drops its bit and all three at `0` restore the one-row-tile form);
+`STRIX_F16_Q8A8_COLFAST_AUTO` defaults on unless `STRIX_F16_Q8A8_COLFAST` is explicitly set;
+`STRIX_F16_Q8A8_ROWS2`, `STRIX_F16_Q8A8_STAGE_A` alone and `STRIX_F16_Q8A8_STAGE32` stay opt-in. The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
 (`StorageA<TC, rows, 32>`, a `ColsStageHalf` policy) holds two k units per stage instead of four, so each thread stages
 one weight block and one A fragment and the CTA takes 30,720 bytes. The policy binds it as `kStage32`
 (`STRIX_F16_Q8A8_STAGE32=1`, with `kRows4`: 215 VGPRs, three CTAs per work group) and with the core's `kStageLate`
@@ -102,10 +103,11 @@ every stager waits for its weight load ahead of the stage's WMMAs (gfx1151 ISA: 
 load clause, 0 WMMAs between issue and wait). The 32-k stages without `kLate` always run it; the 64-k `kRows4` form
 binds it as `kHold` (`STRIX_F16_Q8A8_STAGE_HOLD`, default on, 223 VGPRs, a kernel of its own so the `kRows4` kernel is
 unchanged). A full two-buffer 32-k stage (one barrier per stage) takes 61,440 bytes and does not fit three CTAs per
-work group; the 64-k stage is that layout at 55,296. `STRIX_F16_Q8A8_COLFAST_AUTO` chooses the grid per launch:
-column-fast whenever the launch has more than one column block and more than one row block, the measured rule (the
-gfx1151 run of `strix-hip-q8a8-rows2-tests` had column-fast ahead on all 13 timed shapes, which refuted the first
-rule's byte comparison). All are EXACT schedule switches, default off. On that run the 32-k forms passed bitwise and
+work group; the 64-k stage is that layout at 55,296. `STRIX_F16_Q8A8_COLFAST_AUTO` (default on unless `STRIX_F16_Q8A8_COLFAST` is explicitly set) chooses the grid per
+launch: column-fast when `count > 256` and `rows > 128`, except single-product small-row wide launches (`batch <= 1`,
+`rows <= 1024`, `count > rows`) where activations fit in L2/MALL and rows-fast reuses each weight column tile across all
+row blocks (gfx1151 DS41 32.5K W4A4 ABBA: -588 ms / +4.06%, bitwise identical). `STRIX_F16_Q8A8_STAGE32` stays default
+off. On that run the 32-k forms passed bitwise and
 did not beat `kRows4 | kColFast` consistently (the late form on no shape), so no default changes. The split stage of
 the one-row-tile forms, the BF16 rows policy and the low-bit tile staging keep the next stage's loaded words across the
 stage's WMMAs only when built with clang 23 or later

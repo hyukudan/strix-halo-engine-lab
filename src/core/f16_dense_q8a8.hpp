@@ -425,15 +425,20 @@ inline unsigned waves_for(unsigned rows, unsigned in, unsigned waves = 0U) {
 //             late form at either value.
 //   kHold   : STRIX_F16_Q8A8_STAGE_HOLD (default on, 0 = the kRows4 kernel; an EXACT schedule switch). With kRows4 and the 64-k stages only
 //             (dropped otherwise; the 32-k stages without kLate hold their loads already).
-//   kColAuto: STRIX_F16_Q8A8_COLFAST_AUTO (default off; an EXACT schedule switch). With kStageA only; it then decides
+//   kColAuto: STRIX_F16_Q8A8_COLFAST_AUTO (default on unless STRIX_F16_Q8A8_COLFAST is set; an EXACT schedule switch). With kStageA only; it then decides
 //             kColFast per launch (col_fast_rule) whatever STRIX_F16_Q8A8_COLFAST says.
-// The default rule is therefore kWPacked | kRows4 (with its A stage) | kHold | kColFast: the device-verified form (no
+// The default rule is therefore kWPacked | kRows4 (with its A stage) | kHold | kColFast | kColAuto: the device-verified form (no
 // scratch, bitwise against the one-row-tile form). Each switch at 0 drops its bit; all three at 0 restore the previous
 // default (kWPacked alone).
 // An explicit form (a test, a bench) names its bits itself (the same admission applies).
 inline constexpr unsigned kFormRule = ~0U;
 inline unsigned form_for(unsigned form = kFormRule) {
     static const int stage32 = envcfg::integer("STRIX_F16_Q8A8_STAGE32", 0);
+    static const bool colfast_explicit = [] {
+        const char* raw = envcfg::lookup_unrecorded("STRIX_F16_Q8A8_COLFAST");
+        return raw != nullptr && raw[0] != '\0';
+    }();
+    static const bool colfast_auto = envcfg::flag("STRIX_F16_Q8A8_COLFAST_AUTO", !colfast_explicit);
     static const unsigned rule = (envcfg::flag("STRIX_F16_Q8A8_WPACK", true) ? kWPacked : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_ROWS2", false) ? kRows2 : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_STAGE_A", false) ? kStageA : 0U) |
@@ -441,7 +446,7 @@ inline unsigned form_for(unsigned form = kFormRule) {
                                  (envcfg::flag("STRIX_F16_Q8A8_ROWS4", true) ? kRows4 : 0U) |
                                  (stage32 >= 1 ? kStage32 : 0U) | (stage32 >= 2 ? kLate : 0U) |
                                  (envcfg::flag("STRIX_F16_Q8A8_STAGE_HOLD", true) ? kHold : 0U) |
-                                 (envcfg::flag("STRIX_F16_Q8A8_COLFAST_AUTO", false) ? kColAuto : 0U);
+                                 (colfast_auto ? kColAuto : 0U);
     unsigned f = (form == kFormRule ? rule : form) & (kWPacked | kSchedule | kColAuto);
     if ((f & kRows4) != 0U) f = (f & ~kRows2) | kStageA;
     if ((f & kWPacked) == 0U) f &= ~(kStageA | kColFast | kRows4);  // kStageA binds the packed stagers only
@@ -460,9 +465,13 @@ inline unsigned form_for(unsigned form = kFormRule) {
 // its own weights). The first rule here re-read the smaller operand in total bytes (column-fast when count * 34 <
 // rows * 32). The gfx1151 receipt of strix-hip-q8a8-rows2-tests refuted it: column-fast was the faster grid of every
 // staged form on all 13 timed shapes (2 to 32 column blocks, 16 and 64 row blocks), the four the byte rule sent rows-fast
-// included. The rule is now the measured one: column-fast whenever the two orders differ (more than one column block and
-// more than one row block). The test prints both grids per shape; a shape that contradicts this belongs here.
-inline bool col_fast_rule(const View& v) { return v.count > 256U && v.rows > 128U; }
+// included. Subsequent gfx1151 cold-MALL measurements on 1,024-row wide single-product shapes (batch <= 1,
+// rows <= 1024, count > rows) showed rows-fast ahead, so col_fast_rule keeps those rows-fast and column-fast elsewhere.
+inline bool col_fast_rule(const View& v) {
+    // At <= 1024 rows with wide weights (outputs > rows, single product), activations fit in L2/MALL while column-fast
+    // streams the weights out of cache; rows-fast reuses each column tile across all row blocks (gfx1151 DS41 q_b / wo_b).
+    return v.count > 256U && v.rows > 128U && !(v.batch <= 1U && v.rows <= 1024U && v.count > v.rows);
+}
 inline unsigned resolve_grid(const View& v, unsigned sched) {
     if ((sched & kColAuto) == 0U) return sched;
     return col_fast_rule(v) ? sched | kColFast : sched & ~kColFast;
