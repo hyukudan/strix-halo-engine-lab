@@ -693,6 +693,7 @@ void check_lifetimes(const LayerTemps& t) {
                  t.pack_send, t.pack_recv, t.y_own, t.y_other);
     simultaneous(t.scores, t.sh_codes, t.sh_deltas, t.sh_sums, t.shared, t.pack_send, t.pack_recv);
     simultaneous(t.shared, t.half_own, t.half_other, t.half_recv);
+    if (t.external_raw.n) simultaneous(t.external_raw, t.shared, t.half_own, t.half_other, t.half_recv);
 }
 
 // Exercise the actual startup switches in separate processes since the
@@ -733,6 +734,17 @@ void policy(std::uint64_t expected) {
     require(store.exchange == total / 2U + 2U * opts.window_rows && DevicePrefill::whole_prompt_row_savings(opts) == store.saved_bytes(total),
             "grouped 4096-row arena disagrees with startup credit");
     pool.reset(12U * kGiB, 12U * kGiB);
+    for (const auto rows : {2048U, 4096U}) {
+        const auto split = strix::deepseek41::prefill_row_storage(opts, rows + 4U * opts.window_rows, opts.split_min_rows);
+        LayerTemps dry, wide;
+        const auto elements = std::size_t{rows} * 6U * rank.model.config.hidden_size;
+        dry.allocate_layer_temps(rank.model, opts, split, 1, true, elements, true);
+        wide.allocate_layer_temps(rank.model, opts, split, 1, true, elements);
+        check_lifetimes(wide);
+        require(!dry.arena.p && dry.raw_growth == wide.raw_growth && wide.external_raw.n == elements,
+                "external arena admission disagrees with allocation");
+        if (rows == 2048U) require(!wide.raw_growth, "2048 raw slots grew the attention arena");
+    }
     LayerTemps temps;
     temps.allocate_layer_temps(rank.model, opts, store, 1, true);
     check_lifetimes(temps);

@@ -575,6 +575,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_HOST_PROMOTE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_DS41_IDX_CAND_FILTER` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_IDX_DIRECT` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_K2_PREFILL_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_LOOKUP` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_LOOKUP_LOG` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DS41_LOOKUP_MARGIN` | text | site | unclassified | **UNDOCUMENTED** |
@@ -605,7 +606,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_HC_COLLAPSE` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_HC_FUSE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_INDEX_SEGMENTS` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
-| `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_JOINT_MAX_ROWS` | text | site | unclassified | **UNDOCUMENTED** |

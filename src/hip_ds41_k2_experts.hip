@@ -314,6 +314,24 @@ Experts Experts::share(std::uint32_t max_rows) const {
     return out;
 }
 
+Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row) const {
+    if (!active() || !rows || rows > 1024U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
+    for (; rows > 64U; rows = smaller_pass(rows)) {
+        const auto bytes = routed_workspace_bytes(banks_->layers.front(), rows * top_k_);
+        if (bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) continue;
+        Experts out;
+        out.banks_ = banks_;
+        out.top_k_ = top_k_;
+        out.max_rows_ = rows;
+        out.workspace_bytes_ = bytes;
+        const auto status = hipMalloc(&out.workspace_, bytes);
+        if (status == hipSuccess) return out;
+        if (status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
+        if (const auto last = hipGetLastError(); last != status) check(last, "prefill routed workspace retry");
+    }
+    return share(rows);
+}
+
 bool Experts::replaces(std::uint32_t layer) const noexcept {
     return banks_ != nullptr && layer >= banks_->first_layer && layer - banks_->first_layer < banks_->layers.size() &&
            banks_->layers[layer - banks_->first_layer].memory != nullptr;
