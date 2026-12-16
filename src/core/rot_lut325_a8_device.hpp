@@ -330,11 +330,20 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
                         Format::template levels<Ops>(cur[m], level);
                         const float sc = Ops::widen(half_bits(cur[m].f)) * kUnit;
                         // Keep wide CUDA accumulators statically indexed in registers.
-                        #pragma unroll (Chunk > 4 ? Chunk : 1)
-                        for (unsigned c = 0; c < Chunk; ++c) {
-                            const std::size_t at = std::size_t{input[c]} * w.groups + g;
-                            const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
-                            sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * load_ro(w.steps + at), sum[m][c]);
+                        if constexpr (Chunk > 4) {
+                            #pragma unroll
+                            for (unsigned c = 0; c < Chunk; ++c) {
+                                const std::size_t at = std::size_t{input[c]} * w.groups + g;
+                                const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                                sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * load_ro(w.steps + at), sum[m][c]);
+                            }
+                        } else {
+                            #pragma unroll 1
+                            for (unsigned c = 0; c < Chunk; ++c) {
+                                const std::size_t at = std::size_t{input[c]} * w.groups + g;
+                                const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
+                                sum[m][c] = fmaf(static_cast<float>(group_dot<Ops>(level, q)), sc * load_ro(w.steps + at), sum[m][c]);
+                            }
                         }
                         STRIX_RLUT_SCHED_BARRIER();
                     }
