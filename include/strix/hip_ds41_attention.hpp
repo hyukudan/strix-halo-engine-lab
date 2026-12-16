@@ -19,6 +19,8 @@ struct WindowView {
     std::uint32_t rows, capacity;
     std::uint8_t* ring;           // capacity x 528
 };
+// Local prefill rows may be discontiguous. Positions must be unique modulo capacity.
+void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream);
 void enqueue_window_write(const WindowView& v, hipStream_t stream);
 
 struct CompressView {

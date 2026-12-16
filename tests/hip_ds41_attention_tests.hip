@@ -87,6 +87,13 @@ void caches(unsigned ratio, unsigned npos, int compress_fast = 0, unsigned call_
         Dev<std::uint64_t> dpos(pos);
         Dev<a::RopeRow> drope(ropes(a::RopeKind::compressed, pos)), dcrope(ropes(a::RopeKind::compressed, pos, ratio));
         g::enqueue_window_write({dkvp.p, dnorm.p, drope.p, dpos.p, rows, cap, dring.p}, nullptr);
+        if (step == 0U) {
+            Dev<std::uint8_t> slab(std::vector<std::uint8_t>(ring.size(), 0));
+            Dev<std::uint16_t> ref(rows * 512U), fused(rows * 512U);
+            g::enqueue_attention_flash_mirror({dring.p, ref.p, dpos.p, rows, cap, true}, nullptr);
+            g::enqueue_window_slab({dkvp.p, dnorm.p, drope.p, dpos.p, rows, cap, slab.p}, fused.p, nullptr);
+            expect(same(ring, slab.get()) && same(ref.get(), fused.get()), "slab ring and BF16 mirror");
+        }
         auto& sin = flip ? dstate_b : dstate_a; auto& sout = flip ? dstate_a : dstate_b;
         auto& vin = flip ? dvalid_b : dvalid_a; auto& vout = flip ? dvalid_a : dvalid_b;
         g::enqueue_compress({ratio, rows, dkvp.p, dsc.p, dcnorm.p, dwk.p, dknorm.p, dcrope.p, dpos.p, sin.p, vin.p, sout.p, vout.p, dkv.p, dix.p}, nullptr);

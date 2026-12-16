@@ -104,7 +104,8 @@ __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, uns
 }
 
 // One wave: the ring entry of one kv row (lane: dims 16 lane .. +15, its 16 code bytes and, even lanes, the scale byte).
-__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry) {
+__device__ unsigned short bf_rn(float f);
+__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
     float x[16];
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) x[i] = kv[16 * lane + i];
@@ -121,12 +122,25 @@ __device__ __forceinline__ void window_entry(const float* kv, const float* norm,
     for (unsigned i = 0; i < 16; ++i)
         w[i / 4] |= static_cast<std::uint32_t>(e4m3_encode(clampf(x[i] / s, -448.0F, 448.0F))) << (8U * (i % 4));
     *reinterpret_cast<uint4*>(entry + 16 * lane) = make_uint4(w[0], w[1], w[2], w[3]);
-    if ((lane & 1U) == 0U) entry[512 + lane / 2] = static_cast<std::uint8_t>(e + 127);
+    const auto scale = static_cast<std::uint8_t>(e + 127);
+    if ((lane & 1U) == 0U) entry[512 + lane / 2] = scale;
+    if (mirror) {
+        // Decode the stored representation, including its rounded scale.
+        std::uint16_t out[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto code = static_cast<std::uint8_t>(w[i / 4] >> (8U * (i % 4)));
+            out[i] = bf_rn(e4m3_value(code) * e8m0_value(scale));
+        }
+        __builtin_memcpy(mirror + 16U * lane, out, sizeof(out));
+    }
 }
-__device__ __forceinline__ void window_write_body(const WindowView& v, const uint3 bid) {
+__device__ __forceinline__ void window_write_body(const WindowView& v, const uint3 bid, std::uint16_t* mirror = nullptr) {
     DS41_TIMED(0U);
     const unsigned r = bid.x;
-    window_entry(v.kv + r * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + (v.pos[r] % v.capacity) * kWindowEntryBytes);
+    const auto slot = v.pos[r] % v.capacity;
+    window_entry(v.kv + r * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + slot * kWindowEntryBytes,
+                 mirror ? mirror + slot * kHeadDim : nullptr);
 }
 
 // Ahead (STRIX_DS41_COMPRESS_AHEAD=1, default off): thread tid's index key row of wk is read kAheadSteps steps of 64
@@ -1410,6 +1424,9 @@ __device__ __forceinline__ uint3 segment_block(const SegmentLaunch<View>& s, uns
 }
 __device__ __forceinline__ uint3 own_block() { return make_uint3(blockIdx.x, blockIdx.y, blockIdx.z); }
 
+__global__ __launch_bounds__(32) void window_slab_kernel(WindowView v, std::uint16_t* mirror) {
+    window_write_body(v, own_block(), mirror);
+}
 __global__ __launch_bounds__(32) void window_write_kernel(WindowView v) { window_write_body(v, own_block()); }
 __global__ __launch_bounds__(32) void window_write_seg_kernel(SegmentLaunch<WindowView> s) {
     unsigned k;
@@ -1521,6 +1538,12 @@ void check_rows(std::uint32_t rows) {
 static void check_window(const WindowView& v) {
     check_rows(v.rows);
     if (v.capacity < kWindow + v.rows) throw std::invalid_argument("ds41 window ring capacity");
+}
+void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream) {
+    if (!v.rows || v.capacity < kWindow || v.rows > v.capacity - kWindow)
+        throw std::invalid_argument("ds41 window slab capacity");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_slab_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
+    hip_check(hipGetLastError(), "ds41 window slab");
 }
 void enqueue_window_write(const WindowView& v, hipStream_t stream) {
     check_window(v);

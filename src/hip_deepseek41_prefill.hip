@@ -4148,13 +4148,21 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // two owners; the pending row after the run is the carry, sent by the last window's owner.
                     // A group pass: the same per member, on the member's state; ONE message holds every member's section
                     // (ring entries, compressed entries, carry), in member order.
-                    const attn::RopeRow* own_rope = r.rope == attn::RopeKind::window ? m.rope_window.p : m.rope_comp.p;
-                    for (std::uint32_t k = R0.x0 / W; k < nw; ++k) {
+                    // Local positions and RoPE rows already follow the compact projection order.
+                    const auto* local_rope = r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p;
+                    for (std::uint32_t sg = 0; sg < nseg; ++sg) {
+                        const auto first = grp ? seg_lbase[sg][me] : L0.k0;
+                        const auto count = grp ? seg_lrows[sg][me] : Tn - first;
+                        if (!count) continue;
+                        const attn::hip::WindowView view{m.kv.p + std::size_t{first} * D, m.devf(p + "attn_kv_a_norm.weight"),
+                            local_rope + first, m.lpos64.p + first, count, seq_capacity(sg), seq_ring(sg).p};
+                        attn::hip::enqueue_window_slab(view, m.flash_attn_at(layer) ? seq_ring16(sg) : nullptr, st);
+                    }
+                    for (std::uint32_t k = R0.x0 / W; r.owns_kv && k < nw; ++k) {
                         const auto& w = wins[k];
                         if (w.owner != me) continue;
                         const std::size_t at = std::size_t{w.lrow0} * D;
-                        if (w.row0 >= R0.k0) ring_write(w.seg, m.kv.p + at, w.row0, w.rows, own_rope + w.row0);
-                        if (r.owns_kv) compress(Lof(w.seg), m.ckv.p + at, m.cscore.p + at, w.row0, w.rows);
+                        compress(Lof(w.seg), m.ckv.p + at, m.cscore.p + at, w.row0, w.rows);
                     }
                     const std::uint32_t lk0 = L0.k0, lx0 = L0.x0, pk0 = local_of(peer, R0.k0), px0 = local_of(peer, R0.x0);
                     const auto comp_of = [&](std::uint32_t n_rows) { return r.owns_kv ? n_rows / r.ratio : 0U; };
