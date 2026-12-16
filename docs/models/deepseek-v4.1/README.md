@@ -22,7 +22,9 @@ and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flas
 
 ## Run: the pair
 
-**Weights:** [hyukudan/deepseek-v4.1-flash-gguf-mirror](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror) (the GGUF),
+**Weights:**
+- **1214 checkpoint (`rot-lut` S2, `3.0242 bpw` + native Engram + `DSpark-MXFP4`, recommended):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2)
+- **1017 checkpoint (legacy EXL3/GGUF):** [hyukudan/deepseek-v4.1-flash-gguf-mirror](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror) (the GGUF),
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6) (dense overlay) and
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3)
 (trellis packs; production is `ours-K4` plus the `ours-K5` head, as listed in `mixB.txt`). Directory layout:

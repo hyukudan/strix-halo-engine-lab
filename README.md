@@ -31,7 +31,7 @@ It supports CLI generation, OpenAI-compatible HTTP serving and CUDA for selected
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | Strix node or pair | CLI, MTP HTTP, HTTP replicas and paired prefill |
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8/README.md) | Strix node or pair, RTX | CLI and HTTP with route-specific assets |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b/README.md) | Strix node or pair, RTX | CLI and dense cohort HTTP |
-| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.md) | Strix pair, RTX standalone | Pair CLI and HTTP, RTX CLI and persistent worker |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.md) ([1214 `rot-lut` S2 weights](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2)) | Strix pair, RTX standalone | Pair CLI and HTTP, RTX CLI and persistent worker |
 | [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.md) | Strix pair | CLI and cohort HTTP |
 | [GLM-5.3 Flash](docs/models/glm-5.3/README.md) | Strix pair | CLI and cohort HTTP |
 | [ERNIE 5.5 Flash Preview](docs/models/ernie-5.5-flash-preview/device-pair.md) | Strix pair | CLI and HTTP |
