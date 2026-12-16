@@ -88,21 +88,23 @@ inline std::vector<float> finish(std::vector<float> acc, const std::uint16_t* sv
 }
 
 // The raw (unweighted) down outputs of one expert (gate, up, down) for every row x[r] (hidden values each).
+template<class Projection = decltype(&split_sums)>
 inline std::vector<std::vector<float>> expert_rows(const Matrix& gate, const Matrix& up, const Matrix& down, const std::vector<const float*>& x,
-                                                   float limit, unsigned gate_splits, unsigned down_splits) {
+                                                   float limit, unsigned gate_splits, unsigned down_splits,
+                                                   Projection project = split_sums) {
     std::vector<std::vector<std::uint16_t>> tg, tu, td;
     for (const float* xr : x) {
         tg.push_back(input(xr, gate.suh, gate.in));
         tu.push_back(input(xr, up.suh, up.in));
     }
-    const auto gs = split_sums(gate, tg, gate_splits), us = split_sums(up, tu, gate_splits);
+    const auto gs = project(gate, tg, gate_splits), us = project(up, tu, gate_splits);
     for (std::size_t r = 0; r < x.size(); ++r) {
         const auto g = finish(gs[r], gate.svh), u = finish(us[r], up.svh);
         std::vector<float> act(gate.out);
         for (unsigned n = 0; n < gate.out; ++n) act[n] = ::strix::moe::declared_math::swiglu_clamped(g[n], u[n], limit);
         td.push_back(input(act.data(), down.suh, down.in));
     }
-    const auto ds = split_sums(down, td, down_splits);
+    const auto ds = project(down, td, down_splits);
     std::vector<std::vector<float>> out;
     for (const auto& d : ds) out.push_back(finish(d, down.svh));
     return out;

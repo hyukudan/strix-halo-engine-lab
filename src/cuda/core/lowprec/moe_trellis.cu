@@ -257,7 +257,7 @@ cudaError_t enqueue_dense(unsigned r,unsigned h,unsigned i,const float* x,const 
     return launch({r,1,h,i,1,x,nullptr,nullptr,m,y},p,n,s,prof);
 }
 cudaError_t decode(Matrix w,U16* q,cudaStream_t s) {
-    if(!w.packed || !q || !w.input || !w.output || w.input>16384 || w.output>16384 || w.input%16 || w.output%16 || w.bits<3 || w.bits>6) return cudaErrorInvalidValue;
+    if(!w.packed || !q || !w.input || !w.output || w.input>16384 || w.output>16384 || w.input%16 || w.output%16 || w.bits<1 || w.bits>6) return cudaErrorInvalidValue;
     decode_kernel<<<w.input/16*(w.output/16),256,0,s>>>(w,q); return cudaGetLastError();
 }
 }

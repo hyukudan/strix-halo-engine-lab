@@ -25,6 +25,9 @@
 namespace strix::cuda::core::trellis_experts {
 
 inline constexpr const char* kIdentity = "cuda-trellis-experts-k21-v1";
+// Draft arithmetic identity. One ascending-K m16n8k16 FP32 accumulator
+// chain replaces the split core above. Transform and finish order stay fixed.
+inline constexpr const char* kMmaIdentity = "cuda-trellis-experts-k21-mma-v1";
 inline constexpr unsigned kRowChunk = 8;        // entries of one expert sharing every decoded tile
 inline constexpr unsigned kDescBitsShift = 56;  // descriptor word: byte offset | K << 56
 inline constexpr std::uint64_t kDescOffsetMask = (std::uint64_t{1} << kDescBitsShift) - 1U;
@@ -39,6 +42,7 @@ struct Table {
     const std::uint16_t* svh[3] = {nullptr, nullptr, nullptr};
     std::uint32_t hidden = 0, inter = 0;          // multiples of 128; H / 16 and I / 16 divisible by the splits
     std::uint32_t gate_splits = 0, down_splits = 0;
+    bool mma = false;  // requires both split counts to be one
 };
 
 // Routed entries grouped by expert (the MoeRoutes form of the engine's routes): union slot j < counts[0] holds the

@@ -26,7 +26,7 @@ __host__ __device__ inline unsigned c1_position(unsigned k,unsigned n) {
 }
 template<unsigned Bits>
 __host__ __device__ inline U32 c1_state(const U32* words,unsigned pos) {
-    static_assert(Bits>=3 && Bits<=6);
+    static_assert(Bits>=1 && Bits<=6);
     unsigned start=(pos+1)*Bits+256*Bits-16;
     if(start>=256*Bits)start-=256*Bits;
     unsigned i=start/32,s=start%32,j=i+1==8*Bits?0:i+1;

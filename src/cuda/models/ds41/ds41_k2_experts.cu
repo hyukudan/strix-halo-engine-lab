@@ -115,8 +115,9 @@ void K2Experts::load(const Options& o) {
         }
         t.hidden = o.geometry.hidden;
         t.inter = o.geometry.inter;
-        t.gate_splits = plan.gate_splits;
-        t.down_splits = plan.down_splits;
+        t.mma = o.mma;
+        t.gate_splits = o.mma ? 1U : plan.gate_splits;
+        t.down_splits = o.mma ? 1U : plan.down_splits;
         tx::validate(t);
         L->uniform_bits = layout.uniform_bits;
         L->by_bits = layout.matrices_by_bits();
@@ -228,7 +229,7 @@ std::size_t K2Experts::device_bytes() const noexcept { return m_->image_bytes; }
 std::size_t K2Experts::workspace_bytes() const noexcept { return m_->work_bytes; }
 
 std::string K2Experts::identity() const {
-    return k2::step_identity(1, m_->uniform_bits) + ";" + tx::kIdentity;
+    return k2::step_identity(1, m_->uniform_bits) + ";" + (m_->o.mma ? tx::kMmaIdentity : tx::kIdentity);
 }
 
 std::string K2Experts::describe() const {

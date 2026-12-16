@@ -62,6 +62,8 @@ __global__ __launch_bounds__(256) void decode_window(const Expert* ex,const U32*
     __shared__ __align__(16) U32 packed[8][48];
     U32* words=packed[threadIdx.x/32];
     switch(w.bits) {
+        case 1:decode_tiles<1>(w,q,words);break;
+        case 2:decode_tiles<2>(w,q,words);break;
         case 3:decode_tiles<3>(w,q,words);break;
         case 4:decode_tiles<4>(w,q,words);break;
         case 5:decode_tiles<5>(w,q,words);break;
@@ -165,7 +167,7 @@ __global__ __launch_bounds__(128) void row_gemv(const Expert* ex,const U32* offs
     if(!m) return;
     const Expert e=ex[x]; const Matrix w=gu?(which?e.up:e.gate):e.down;
     const U16* a=(which?a1:a0)+std::size_t(begin)*k; float* d=(which?d1:d0)+std::size_t(begin)*n;
-    strip_rows_any<1,Pre>(w,a,d,m,k,n,strip,staging[threadIdx.x/32]); // m <= rows <= 16: one 16-row tile
+    grouped_strip<Pre,false>(w,a,d,m,strip,staging[threadIdx.x/32]);
 }
 
 __global__ void compact_serial(const U32* counts,U32* act,unsigned e){if(threadIdx.x==0&&blockIdx.x==0)c1_compact(counts,act,e);}
