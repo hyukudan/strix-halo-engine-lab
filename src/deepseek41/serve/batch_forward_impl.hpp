@@ -401,11 +401,8 @@ struct BatchForward::Impl {
     // rank 1 no longer waits for its own storage). The other direction of the exchange carries nothing that is used.
     // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
     bool engram_from_lead = false;
-    Dev<float> half_own, half_other;  // [R x H half sum][R x H/2 split shared down rows]
-    Dev<std::uint8_t> shx_own, shx_other;  // split shared expert: A8 activation halves [codes R x I/2][deltas]
-    // world 2, the shared expert (same kernels and bits in every form): 0 before the routed experts (default), 1 between
-    // the start and the finish of the half-sum exchange, 2 split by intermediate rows over the ranks (DeviceForward's
-    // split_shared). STRIX_DS41_BATCH_SHARED=overlap|split.
+    Dev<float> half_own, half_other;  // R x H, including the local shared partial in split mode
+    // 0 replicated, 1 replicated with overlap (default), 2 intermediate-axis TP (different reduction order).
     int shared_mode = 0;
     // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they
     // come from the MALL afterwards. STRIX_DS41_BATCH_PREFETCH=MB (0 off, default).

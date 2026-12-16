@@ -2,6 +2,7 @@
 // segments in steps (1..64 rows), a step's rows in the launches of the capped sites, the sampled-row mask of a wide step
 // and the residency ledger a wide step is admitted against. No device, no model file.
 #include "strix/deepseek41_batch_rows.hpp"
+#include "strix/ds41_shexp_tp.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -331,6 +332,19 @@ void test_rank_residency() {
 
 int main() {
     test_row_limit();
+    // Q8_0 blocks have 32 values and 34 bytes. Both local K windows must
+    // cover exactly one physical down row, with no gaps or duplicate blocks.
+    for (const auto inter : {2304U, 4096U}) {
+        const auto pitch = inter / 32U * 34U;
+        const auto gate = 5120U / 32U * 34U;
+        const auto full = strix::ds41::shared_weight_window(inter, gate, pitch, false, 1U);
+        const auto lo = strix::ds41::shared_weight_window(inter, gate, pitch, true, 0U);
+        const auto hi = strix::ds41::shared_weight_window(inter, gate, pitch, true, 1U);
+        EXPECT(full.inter == inter && full.gate_up_offset == 0U && full.down_offset == 0U);
+        EXPECT(lo.gate_up_offset == 0U && lo.down_offset == 0U && lo.inter + hi.inter == inter);
+        EXPECT(hi.gate_up_offset == gate * lo.inter && hi.gate_up_offset + gate * hi.inter == gate * inter);
+        EXPECT(hi.down_offset == lo.inter / 32U * 34U && hi.down_offset + hi.inter / 32U * 34U == pitch);
+    }
     test_tiling();
     test_site_parts();
     test_sampled_rows();

@@ -1734,21 +1734,14 @@ void test_batch_linear6() {
         {"blk.1.ffn_down_shexp.weight", shared_expert, shared_expert, 6, 5120, 2304, true}};
     const auto select = [&](bool split) { return ds::batch_sites(sites, 1, 2, 5120, 2304, 1280, 512, split); };
     check(select(false).size() == 5 && !select(false).contains(sites[2].tensor), "replicated sites only");
-    check(select(true).size() == 5 && !select(true).contains(sites[2].tensor), "split shared admitted on even 256-aligned inter");
+    check(select(true).size() == 2 && !select(true).contains(sites[2].tensor), "split keeps native shared K slices");
     check(ds::batch_sites(sites, 1, 2, 5120, 2305, 1280, 512, true).size() == 2, "odd split inter keeps shared incumbent");
-    const auto win0 = ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 0, true);
-    const auto win1 = ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 1, true);
-    check(win0.size() == 3 && win1.size() == 3, "split windows cover gate/up/down only");
-    check(win0.at("blk.1.ffn_gate_shexp.weight").first == 0U && win0.at("blk.1.ffn_gate_shexp.weight").count == 1152U &&
-              win1.at("blk.1.ffn_gate_shexp.weight").first == 1152U && win1.at("blk.1.ffn_gate_shexp.weight").count == 1152U &&
-              win0.at("blk.1.ffn_down_shexp.weight").first == 0U && win0.at("blk.1.ffn_down_shexp.weight").count == 2560U &&
-              win1.at("blk.1.ffn_down_shexp.weight").first == 2560U && win1.at("blk.1.ffn_down_shexp.weight").count == 2560U,
-          "split windows partition gate/up by I/2 and down by H/2");
-    check(ds::batch_site_windows(sites, 1, 2, 5120, 2304, 2, 0, false).empty(), "replicated mode emits no site windows");
-    check(ds::batch_dense6_max_rows(nullptr) == 0U && ds::batch_dense6_max_rows("") == 0U &&
-              ds::batch_dense6_max_rows("0") == 0U && ds::batch_dense6_max_rows("4") == 4U,
+    check(ds::batch_dense6_max_rows(nullptr) == 8U && ds::batch_dense6_max_rows("") == 8U &&
+              ds::batch_dense6_max_rows("0") == 8U && ds::batch_dense6_max_rows("16") == 8U && ds::batch_dense6_max_rows("4") == 4U,
           "dense6 max_rows parser");
     check(ds::batch_dense6_admits_rows(8U, 0U) && ds::batch_dense6_admits_rows(4U, 4U) &&
+              !ds::batch_dense6_admits_rows(9U, 0U) && !ds::batch_dense6_admits_rows(16U, 32U) &&
+              !ds::batch_dense6_admits_rows(48U, 0U) && !ds::batch_dense6_admits_rows(2977U, 0U) &&
               !ds::batch_dense6_admits_rows(8U, 4U) && !ds::batch_dense6_admits_rows(0U, 0U),
           "dense6 row threshold policy");
     bool bad_max_rows = false;

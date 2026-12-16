@@ -19,6 +19,11 @@ require a restart. Native bitwise identity and timing are pending.
   Set to `0` (default) for the original 32-row tiles. With `auto`, each
   launch uses M16 below 16 pair slots per bank expert and M32 otherwise.
   Restart to change the policy. Device compaction can reduce actual occupancy.
+- `STRIX_ROT_LUT_WMMA_M16=split-auto` tries split only for compacted walks
+  with more than 32 pair slots per bank expert, 2 to 16 lanes and pipeline
+  off. Otherwise it selects the same path as `1`. Capacity estimates
+  multiplicity without a device readback. This experimental threshold
+  has no device qualification.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
   the two halves of a 32-row tile. Both consume a single decoded weight
   panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline
@@ -64,22 +69,26 @@ The loader checks the following groups independently per active GGUF layer.
 | Role | Required matrices | Input and output |
 | --- | --- | --- |
 | dense | `attn_q_a`, `attn_kv` | Full hidden input (one shared A8 pack) to query rank and one KV head |
-| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Shared A8 pack for gate and up, fused model-clamped FP32 SwiGLU into A8 for down (or row-split halves under `STRIX_DS41_BATCH_SHARED=split` with fused half-activation A8 pack) |
+| shared-expert | `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | Shared A8 pack for gate and up, fused model-clamped FP32 SwiGLU into A8 for down |
 
 Missing, non-six-bit or shape-incompatible members keep the whole group
-on its incumbent path. Under `STRIX_DS41_BATCH_SHARED=split`, each rank
-uploads only its row half of `ffn_gate_shexp`, `ffn_up_shexp` (`I/2` rows)
-and `ffn_down_shexp` (`H/2` rows). This halves the matrix rows resident per rank.
-Each rank sends `R * (I/2) * sizeof(float)` bytes of FP32 activations before
-local A8 packing. The net bandwidth effect requires a two-rank measurement. Integer launches use the wave-parallel lane schedule
-(`rows_valu`) up to 8 rows and `tile_iu8` above.
-`STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` (default `0`, unlimited) optionally
-caps the step row count `R` routed to rot-lut6 (e.g. `=4` uses rot-lut6
-for `R <= 4` and the resident incumbent weights for `R > 4`). A trellis
+on its incumbent path. With `STRIX_DS41_BATCH_SHARED=split`, both ranks
+use native shared weights. Each reads half the gate/up rows and the matching
+half of every down row. Rotated shared weights require the full input.
+Each rank adds its local shared result to its routed partial before the
+existing half-sum exchange. Only `R * H` floats travel per rank per layer.
+The opt-in identity `ds41-shared-k2-v1` changes the down reduction and sums
+`(routed0 + shared0) + (routed1 + shared1)`. The replicated modes retain
+their arithmetic. Device fidelity and throughput remain unqualified.
+
+Batch DENSE6 uses one `rows_valu` group for up to eight rows.
+`STRIX_DS41_ROT_LUT_DENSE6_MAX_ROWS` can lower that limit. Unset, zero
+and values above eight resolve to eight. Wider steps use the resident
+incumbent projections for the entire step. A trellis
 configuration disables both groups. The grouped or partitioned projections
 `q_b`, `o_a` and `o_b`, compressor, indexer and drafter are unchanged.
 Device prefill keeps its own weights. The overlay increases residency by
-the selected matrices (half rows for split shared experts), input packs
+the selected matrices, input packs
 and two intermediate FP32 buffers (`2 * W * I` floats) for shared experts.
 The server records the effective sites, split mode, row cap and pack
 digest in rank agreement and cache identity. This changes logits and needs

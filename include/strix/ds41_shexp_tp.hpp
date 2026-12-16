@@ -19,6 +19,21 @@ namespace strix::ds41 {
 
 inline constexpr std::uint32_t shexp_tp_ranks = 2;
 
+// Native block weights remain resident for prefill. Slice gate/up on rows and
+// down on K, keeping the full physical down pitch between output rows.
+struct SharedWeightWindow {
+    std::uint32_t inter;
+    std::uint64_t gate_up_offset;
+    std::uint64_t down_offset;
+};
+
+[[nodiscard]] constexpr SharedWeightWindow shared_weight_window(
+    std::uint32_t inter, std::uint64_t gate_row, std::uint64_t down_row, bool split, std::uint32_t rank) noexcept {
+    if (!split) return {inter, 0U, 0U};
+    const auto local = inter / shexp_tp_ranks;
+    return {local, gate_row * local * rank, down_row / shexp_tp_ranks * rank};
+}
+
 // One rank's prepared slices of a layer's shared expert.
 struct ShexpTpSlices {
     const TrellisSite* gate = nullptr;  // w1 rows [hI r, + hI)

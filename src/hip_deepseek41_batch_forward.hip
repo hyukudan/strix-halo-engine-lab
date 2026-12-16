@@ -83,7 +83,8 @@ std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
-           impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity;
+           impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity +
+           (impl_->shared_mode == 2 ? ";ds41-shared-k2-v1" : "");
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
     return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->hybrid_scratch.n * sizeof(float) +
@@ -758,6 +759,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const std::uint32_t heads_local = tp ? c.num_attention_heads / 2U : c.num_attention_heads;
     const std::size_t D = attn::kHeadDim;
     constexpr unsigned kDense6LaneRows = strix::hip_rot_lut::kMaxRowsValu;
+    static_assert(kDense6LaneRows == ds41::hybrid_rot_lut::batch_dense6_lane_rows);
     const bool dense6_active =
         !m.hybrid_linear_identity.empty() && ds41::hybrid_rot_lut::batch_dense6_admits_rows(R, m.hybrid_dense6_max_rows);
     const auto linear6 = [&](const std::string& name, const float* input, float* output) {
@@ -813,12 +815,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         const auto gate_row = row_bytes(gu_fmt, H), down_row = row_bytes(down_fmt, I);
         ds41::GateUpView gu;
         m.set_table(gu, s.weights[0]);
-        gu.gate = m.dev(s.weights[0]);
-        gu.up = m.dev(s.weights[1]);
+        const auto window = ds41::shared_weight_window(I, gate_row, down_row, m.shared_mode == 2, m.options.rank);
+        gu.gate = m.dev(s.weights[0]) + window.gate_up_offset;
+        gu.up = m.dev(s.weights[1]) + window.gate_up_offset;
         gu.expert_stride_bytes = gate_row * I;
         gu.row_bytes = gate_row;
         gu.hidden = H;
-        gu.inter = I;
+        gu.inter = window.inter;
         gu.routes = {sr.experts.p, sr.begins.p, sr.rows.p, sr.slots.p, sr.count, sr.max_rows};
         gu.codes = m.codes.p;
         gu.deltas = m.deltas.p;
@@ -829,10 +832,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         ds41::enqueue_gate_up(gu_fmt, gu, st);
         ds41::RoutesProductView dv;
         m.set_table(dv, s.weights[2]);
-        dv.weights = m.dev(s.weights[2]);
+        dv.weights = m.dev(s.weights[2]) + window.down_offset;
         dv.expert_stride_bytes = down_row * H;
         dv.row_bytes = down_row;
-        dv.width = I;
+        dv.width = window.inter;
         dv.outputs = H;
         dv.routes = {sr.experts.p, sr.begins.p, sr.slots.p, sr.slots.p, sr.count, sr.max_rows};
         dv.codes = m.sh_act_codes.p;
@@ -840,9 +843,6 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         dv.out = m.shared.p;
         ds41::enqueue_routes_product(down_fmt, dv, st);
     };
-    using BatchRawCommunicator = std::remove_reference_t<decltype(wire)>;
-    using BatchRawExchange = xport::Ds41RawSlotsExchange<BatchRawCommunicator, hipStream_t, dist::Tag>;
-    std::optional<BatchRawExchange> batch_shared_raw_exchange;
     const Step* deferred_shared = nullptr;
     // STRIX_DS41_HC_SITE=1 / STRIX_DS41_QA_KV=1: as DeviceForward (one enqueue_hc_site per hyper-connection boundary,
     // q_a and kv in one launch over one A8 of the attention input), same bits. HC_SITE is off with layer timing.
@@ -956,6 +956,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         r.o_a_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_a.empty();
         r.o_b_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_b.empty();
         return r;
+    };
+    const auto ffn_needs_a8 = [&](std::uint32_t layer_id, const std::string& prefix) {
+        return !dense6_active || !m.routed_rot_lut.replaces(layer_id) ||
+               !m.hybrid.matrix(prefix + "ffn_gate_shexp.weight");
     };
     bool kv_done = false;
     const auto flush_post = [&] {
@@ -1075,7 +1079,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (tp && w.ends_with("attn_output_b.weight")) continue;
                 if (m.prefetch_stream != nullptr && !m.weights.contains(w)) continue;
                 const auto& d = m.weights.at(w);
-                const bool half = tp && (w.ends_with("attn_q_b.weight") || w.ends_with("attn_output_a.weight"));
+                // A contiguous prefetch of down would also fetch the peer's K blocks.
+                if (m.shared_mode == 2 && w.ends_with("ffn_down_shexp.weight")) continue;
+                const bool half = (tp && (w.ends_with("attn_q_b.weight") || w.ends_with("attn_output_a.weight"))) ||
+                                  (m.shared_mode == 2 && w.ends_with("_shexp.weight"));
                 const std::uint8_t* base = d.p + (half ? d.n / 2U * m.options.rank : 0U);
                 const std::uint64_t size = std::min<std::uint64_t>(half ? d.n / 2U : d.n, left);
                 if (size / 16U) touch(reinterpret_cast<const uint4*>(base), size / 16U);
@@ -1240,8 +1247,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 const ds41::HcMix* collapse = at ? (m.identity_pre ? nullptr : m.mix_ffn.p) : m.mix_attn.p;
                 // not with STRIX_DS41_BATCH_PREFETCH: its touch kernel already fills the o_b exchange window (P17.5 G6: +0.6..1.2 ms)
                 const bool late = at && site_mix && m.distributed() && m.options.tp_attention && (m.prefetch_bytes == 0U || m.prefetch_stream != nullptr) && late_hc_layer(layer);
-                // the ffn input's A8 always has a reader (the routed experts); the attention input's only a Q8 q_a / kv
-                const bool site_a8 = !at || ds41::a8_edges(a8_routes(layer, p)).attn_input;
+                const bool site_a8 = at ? ds41::a8_edges(a8_routes(layer, p)).attn_input : ffn_needs_a8(layer, p);
                 enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p,
                              site_a8 ? m.codes.p : nullptr, site_a8 ? m.deltas.p : nullptr, site_a8 ? m.sums.p : nullptr);
                 if (late) late_mix = site_mix;
@@ -1858,66 +1864,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             break;
         }
         case Op::shared_expert: {
-            if (!x_a8) ds41::enqueue_quantize_a8(m.x.p, H, R, m.codes.p, m.deltas.p, m.sums.p, st);  // else from the hc site
+            if (!x_a8 && ffn_needs_a8(layer, p))
+                ds41::enqueue_quantize_a8(m.x.p, H, R, m.codes.p, m.deltas.p, m.sums.p, st);
             if (m.shexp_tp) {  // ds41-trellis-k5-v1:shexp-tp (as DeviceForward): partials now, added in the combine
                 const auto& slices = m.trellis_shexp_tp.at(layer);
                 for (std::size_t k = 0; k < slices.size(); ++k)
                     ds41::enqueue_shexp_tp_partial(slices[k], m.x.p, R, static_cast<float>(c.swiglu_limit), m.tr_gate.p, m.tr_up.p,
                                                    m.tr_act.p, k == 0U ? m.shared.p : m.tr_p1.p, st);
-                break;
-            }
-            if (m.shared_mode == 2) {
-                // rank r: gate/up of intermediate rows [I/2 r, I/2 r + I/2); the activation halves travel while the
-                // routed experts run, the down rows [H/2 r, H/2 r + H/2) follow in the combine
-                const std::uint32_t hI = I / 2U;
-                if (dense6_active && m.hybrid_scratch.p) {
-                    const auto* gate_site = m.hybrid.matrix(s.weights[0]);
-                    const auto* up_site = m.hybrid.matrix(s.weights[1]);
-                    const auto* down_site = m.hybrid.matrix(s.weights[2]);
-                    if (gate_site || up_site || down_site) {
-                        if (!gate_site || !up_site || !down_site)
-                            throw std::logic_error("deepseek41: incomplete admitted rot-lut6 split shared expert " + s.weights[0]);
-                        float* gate_half = m.hybrid_scratch.p;
-                        float* up_half = gate_half + std::size_t{R} * hI;
-                        float* act_own = up_half + std::size_t{R} * hI;
-                        float* act_other = act_own + std::size_t{R} * hI;
-                        const strix::hip_rot_lut::IntegerTarget targets[2] = {
-                            {&gate_site->device.view(), gate_half},
-                            {&up_site->device.view(), up_half},
-                        };
-                        if (!m.hybrid.launch_integer_group(gate_site->role, weight::hybrid_rot_lut::Pass::decode, m.x.p, R, H,
-                                                           2U, [&](std::size_t i) { return targets[i]; }, st, kDense6LaneRows))
-                            throw std::logic_error("deepseek41: failed admitted rot-lut6 split gate/up " + s.weights[0]);
-                        ds41::enqueue_swiglu_f32(gate_half, up_half, R, hI, static_cast<float>(c.swiglu_limit), act_own, st);
-                        batch_shared_raw_exchange.emplace(wire, st, reinterpret_cast<std::uint8_t*>(act_own),
-                                                          reinterpret_cast<std::uint8_t*>(act_other),
-                                                          std::size_t{R} * hI * sizeof(float),
-                                                          dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, 1U});
-                        break;
-                    }
-                }
-                const auto& sr = m.shared_routes.at(R);
-                const auto gu_fmt = m.fmt_of(s.weights[0]);
-                const auto gate_row = row_bytes(gu_fmt, H);
-                ds41::GateUpView gu;
-                m.set_table(gu, s.weights[0]);
-                gu.gate = m.dev(s.weights[0]) + gate_row * hI * m.options.rank;
-                gu.up = m.dev(s.weights[1]) + gate_row * hI * m.options.rank;
-                gu.expert_stride_bytes = gate_row * I;
-                gu.row_bytes = gate_row;
-                gu.hidden = H;
-                gu.inter = hI;
-                gu.routes = {sr.experts.p, sr.begins.p, sr.rows.p, sr.slots.p, sr.count, sr.max_rows};
-                gu.codes = m.codes.p;
-                gu.deltas = m.deltas.p;
-                gu.limit = static_cast<float>(c.swiglu_limit);
-                gu.act_codes = reinterpret_cast<std::int8_t*>(m.shx_own.p);
-                gu.act_deltas = reinterpret_cast<float*>(m.shx_own.p + std::size_t{R} * hI);
-                gu.act_sums = m.sh_act_sums.p;
-                ds41::enqueue_gate_up(gu_fmt, gu, st);
-                batch_shared_raw_exchange.emplace(wire, st, m.shx_own.p, m.shx_other.p,
-                                                  std::size_t{R} * hI + std::size_t{R} * hI / 32U * 4U,
-                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, 1U});
                 break;
             }
             if (m.shared_mode == 1) {  // enqueued between the start and the finish of the half-sum exchange
@@ -1975,68 +1928,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             break;
         }
         case Op::combine: {
-            if (m.shared_mode == 2) {
-                // the peer's activation half, the full activation, this rank's down rows [H/2 r, H/2 r + H/2) after its
-                // half sum in the same exchange, then (shared + low) + high on both ranks
-                const std::uint32_t hI = I / 2U, hH = H / 2U;
-                batch_shared_raw_exchange->finish(st);
-                batch_shared_raw_exchange.reset();
-                const std::string down_name = p + "ffn_down_shexp.weight";
-                if (dense6_active && m.hybrid_scratch.p && m.hybrid.matrix(down_name)) {
-                    const auto* down_site = m.hybrid.matrix(down_name);
-                    const float* act_own = m.hybrid_scratch.p + std::size_t{2U} * R * hI;
-                    const float* act_other = act_own + std::size_t{R} * hI;
-                    const float* first = m.options.rank == 0U ? act_own : act_other;
-                    const float* second = m.options.rank == 0U ? act_other : act_own;
-                    if (!m.hybrid.launch_halves_integer(down_site->device.view(), down_site->role,
-                                                        weight::hybrid_rot_lut::Pass::decode, first, second, R, hI,
-                                                        m.half_own.p + std::size_t{R} * H, st, kDense6LaneRows))
-                        throw std::logic_error("deepseek41: failed admitted rot-lut6 split down " + down_name);
-                } else {
-                    const auto* first = m.options.rank == 0U ? m.shx_own.p : m.shx_other.p;
-                    const auto* second = m.options.rank == 0U ? m.shx_other.p : m.shx_own.p;
-                    const auto codes = [&](const std::uint8_t* b) { return reinterpret_cast<const std::int8_t*>(b); };
-                    const auto deltas = [&](const std::uint8_t* b) { return reinterpret_cast<const float*>(b + std::size_t{R} * hI); };
-                    ds41::enqueue_assemble_a8_halves(codes(first), deltas(first), codes(second), deltas(second), R, hI, m.sh_act_codes.p,
-                                                     m.sh_act_deltas.p, st);
-                    const auto& sr = m.shared_routes.at(R);
-                    const auto down_fmt = m.fmt_of(down_name);
-                    const auto down_row = row_bytes(down_fmt, I);
-                    ds41::RoutesProductView dv;
-                    m.set_table(dv, down_name);
-                    dv.weights = m.dev(down_name) + down_row * hH * m.options.rank;
-                    dv.expert_stride_bytes = down_row * H;
-                    dv.row_bytes = down_row;
-                    dv.width = I;
-                    dv.outputs = hH;
-                    dv.routes = {sr.experts.p, sr.begins.p, sr.slots.p, sr.slots.p, sr.count, sr.max_rows};
-                    dv.codes = m.sh_act_codes.p;
-                    dv.deltas = m.sh_act_deltas.p;
-                    dv.out = m.half_own.p + std::size_t{R} * H;
-                    ds41::enqueue_routes_product(down_fmt, dv, st);
-                }
-                ds41::HalfSumView v;
-                v.raw = m.raw.p;
-                v.weights = m.route_w.p;
-                v.order = m.built.order.p;
-                v.low_counts = m.built.low_counts.p;
-                v.rows = R;
-                v.top_k = K;
-                v.hidden = H;
-                v.half = m.expert_tp ? 0U : m.options.rank;  // expert TP: the fold of all the row's slots (low_counts = top_k)
-                v.out = m.half_own.p;
-                ds41::enqueue_half_sum(v, st);
-                xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
-                                              (std::size_t{R} * H + std::size_t{R} * hH) * 4U,
-                                              dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                                                  if (m.prefetch_bytes) prefetch_after(s);
-                                              });
-                const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
-                const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
-                ds41::enqueue_canonical_sum_split(low + std::size_t{R} * H, high + std::size_t{R} * H, low, high, R, H, m.y.p,
-                                                  m.shared.p, st);
-                break;
-            }
+            const bool partial_shared = m.shexp_tp || m.shared_mode == 2;
             if (m.distributed()) {
                 ds41::HalfSumView v;
                 v.raw = m.raw.p;
@@ -2052,15 +1944,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
                     // STRIX_DS41_DECODE_XPORT=channel: the half sum straight into the Channel TX slot (published after it),
                     // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order:
-                    //   !shexp_tp: (s + low) + high; shexp_tp: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
+                    //   replicated: (s + low) + high; partial: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
                     const std::size_t bytes = std::size_t{R} * H * 4U;
                     auto* own = static_cast<float*>(wire.send_staging(bytes));
                     v.out = own;
                     ds41::enqueue_half_sum(v, st);
-                    if (m.shexp_tp) ds41::enqueue_add_inplace_f32(own, m.shared.p, std::size_t{R} * H, st);
+                    if (partial_shared) ds41::enqueue_add_inplace_f32(own, m.shared.p, std::size_t{R} * H, st);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
                         dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
-                            if (m.shexp_tp) return;
+                            if (partial_shared) return;
                             if (deferred_shared) {
                                 enqueue_shared(*deferred_shared);
                                 deferred_shared = nullptr;
@@ -2071,14 +1963,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             const auto* peer = static_cast<const float*>(peer_view);
                             const float* low = m.options.rank == 0U ? own : peer;
                             const float* high = m.options.rank == 0U ? peer : own;
-                            if (m.shexp_tp)
+                            if (partial_shared)
                                 ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                             else
                                 ds41::enqueue_canonical_sum(m.shared.p, low, high, std::size_t{R} * H, m.y.p, st);
                         });
                     break;
                 }
-                if (!m.shexp_tp && ready_detail::moe())
+                if (!partial_shared && ready_detail::moe())
                     if (const auto stage = wire.prepare_staged_ready(st, std::size_t{R} * H * 4U); stage.data) {
                         auto* own = static_cast<float*>(stage.data);
                         v.out = own;
@@ -2100,7 +1992,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                 v.out = m.half_own.p;
                 ds41::enqueue_half_sum(v, st);
-                if (m.shexp_tp) {  // shexp-tp: S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
+                if (partial_shared) {  // S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
                     ds41::enqueue_add_inplace_f32(m.half_own.p, m.shared.p, std::size_t{R} * H, st);
                     xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
                         std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [] {});
@@ -2329,6 +2221,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         const bool capture = m.segment_graphs && m.segment_graphs->cache_stats().recaptures < Impl::graph_capacity &&
             !front_cut && !tail && ::strix::serve::capture_eligible({
             .profiling = m.options.layer_timing, .tracing = tr != nullptr});
+        // Consecutive stages often share the binding. Keep only the most
+        // recent lookup for this step, never across another LRU touch.
+        Impl::SegmentGraphs::Programs* recent = nullptr;
+        bool recent_ready = false;
+        const auto segment_programs = [&](bool ready) {
+            if (!recent || ready != recent_ready) {
+                recent = m.segment_graphs->programs({R, ready});
+                recent_ready = ready;
+            }
+            return recent;
+        };
         for (std::size_t i = first_step; i < steps.size(); ++i) {
             // Q8 projections consume fixed workspace rows. Position-dependent
             // state starts at window_write. Keep the optional paired path eager.
@@ -2338,26 +2241,25 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 steps[i + 2].op == Op::q_b && steps[i + 3].op == Op::kv &&
                 !m.trellis_site(steps[i].weights[0]) && !m.trellis_site(steps[i + 3].weights[0]) &&
                 m.trellis_attn.empty()) {
-                auto* programs = m.segment_graphs->programs({R, x_a8});
+                auto* programs = segment_programs(x_a8);
                 const auto stage = m.options.layers + static_cast<unsigned>(steps[i].layer);
                 m.segment_graphs->run(programs, stage, st, [&] {
-                    q_a8 = false;  // reset also on retry after an interrupted recording
+                    // A failed paired recording may have set kv_done before reaching Op::kv.
+                    kv_done = false;
+                    q_a8 = false;
                     for (auto j = i; j <= i + 3U; ++j) (void)enqueue_op(j);
                 });
                 i += 3U;
                 continue;
             }
-            // The split shared expert starts a transport here. Capture only
-            // its routed part. Other modes have a contiguous device-only FFN.
-            const bool split = m.shared_mode == 2;
-            if (capture && pending_sum.layer < 0 && capture_at < 0 &&
-                steps[i].op == (split ? Op::routed_experts : Op::router)) {
+            // All shared modes now have a contiguous device-only FFN segment.
+            if (capture && pending_sum.layer < 0 && capture_at < 0 && steps[i].op == Op::router) {
                 const auto layer = steps[i].layer;
-                const auto last = i + (split ? 0U : 2U);
+                const auto last = i + 2U;
                 if (layer >= 0 && last < steps.size() && steps[last].op == Op::routed_experts &&
-                    steps[last].layer == layer && (split || (steps[i + 1].op == Op::shared_expert &&
-                                                            steps[i + 1].layer == layer))) {
-                    auto* programs = m.segment_graphs->programs({R, split ? routes_ready : x_a8});
+                    steps[last].layer == layer && steps[i + 1].op == Op::shared_expert &&
+                    steps[i + 1].layer == layer) {
+                    auto* programs = segment_programs(x_a8);
                     m.segment_graphs->run(programs, static_cast<std::size_t>(layer), st, [&] {
                         for (auto j = i; j <= last; ++j) (void)enqueue_op(j);
                     });

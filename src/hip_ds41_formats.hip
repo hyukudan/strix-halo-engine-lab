@@ -2100,7 +2100,10 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
         view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
-        view.row_bytes != view.width / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
+        // A shared TP down view can point at either block-aligned half of each physical row.
+        (view.row_bytes != view.width / elements * block_bytes(format) &&
+         (elements != 32U || view.row_bytes != 2ULL * (view.width / elements) * block_bytes(format))) ||
+        reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product view is inconsistent");
     if (down_rows(format, view, static_cast<hipStream_t>(stream))) {
         check(hipGetLastError(), "routes product launch");
