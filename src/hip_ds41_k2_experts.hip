@@ -1,4 +1,4 @@
-// deepseek41 K2 routed experts on the shared trellis MoE family (see hip_ds41_k2_experts.hpp). Compile with
+// deepseek41 trellis routed experts on the shared trellis MoE family (see hip_ds41_k2_experts.hpp). Compile with
 // -ffp-contract=off (engine flags): the finishes keep the library's operation order.
 #include "strix/hip_ds41_k2_experts.hpp"
 
@@ -6,72 +6,189 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strix::ds41::k2 {
 namespace {
 
 namespace kernels = strix::moe_core::split_trellis;
 
-constexpr int kBits = 2;
 constexpr int kWaves = 4;   // waves per gate/up and down CTA (one 16-column tile column each)
 constexpr int kDepth = 8;   // k tiles in flight per wave (R1 single depth of the strix-trellis S4 configuration)
 constexpr unsigned kStageHalves = 1024;  // LDS halves per CTA: >= the 128-blocks covering a gate split, >= a down split
+constexpr unsigned kRowHalves = 576;     // LDS halves per row of the routed form: >= a gate split and a down split
+constexpr int kChunk = static_cast<int>(kRowChunk);
 
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("ds41 k2 experts: ") + what + ": " + hipGetErrorString(e));
 }
 
-}  // namespace
-
-DeviceLayer upload_layer(const LayerImage& image) {
+// Geometry checks and the pointers of a layer whose device image starts at `memory` (LayerLayout part order + desc).
+DeviceLayer place(const LayerLayout& layout, void* memory) {
     DeviceLayer L;
-    L.layer = image.layer;
-    L.expert_first = image.expert_first;
-    L.expert_count = image.expert_count;
-    L.hidden = image.geometry.hidden;
-    L.inter = image.geometry.inter;
-    L.local = image.slice.count;
-    L.plan = split_plan(image.geometry, image.slice);
-    L.tile_bytes = image.gate_tile_bytes;
-    if (image.geometry.bits != static_cast<std::uint32_t>(kBits)) throw std::runtime_error("ds41 k2 experts: the device form is K2 only");
+    L.layer = layout.layer;
+    L.expert_first = layout.expert_first;
+    L.expert_count = layout.expert_count;
+    L.hidden = layout.geometry.hidden;
+    L.inter = layout.geometry.inter;
+    L.local = layout.slice.count;
+    L.bits = layout.uniform_bits;
+    L.plan = split_plan(layout.geometry, layout.slice);
+    L.tile_bytes = L.bits != 0U ? std::uint64_t{L.hidden} * L.local * L.bits / 8U : 0U;
+    if (L.bits != 0U && !admitted_bits(L.bits)) throw std::runtime_error("ds41 k2 experts: the device form is K1 / K2 only");
+    for (const auto b : layout.bits)
+        if (!admitted_bits(b)) throw std::runtime_error("ds41 k2 experts: a matrix of K" + std::to_string(b) + " (K1 / K2 only)");
     if (L.hidden % (16U * kWaves) != 0U || L.local % (16U * kWaves) != 0U || L.local % 128U != 0U)
         throw std::runtime_error("ds41 k2 experts: H / I range not a multiple of the CTA tile columns");
     const unsigned gate_ch = L.hidden / L.plan.gate_splits;
     const unsigned down_ch = L.inter / L.plan.down_splits;
-    if ((gate_ch + 254U) / 128U * 128U > kStageHalves || down_ch > kStageHalves || gate_ch % 16U != 0U || down_ch % 16U != 0U)
+    if ((gate_ch + 254U) / 128U * 128U > kStageHalves || down_ch > kStageHalves || gate_ch > kRowHalves || down_ch > kRowHalves ||
+        gate_ch % 16U != 0U || down_ch % 16U != 0U)
         throw std::runtime_error("ds41 k2 experts: split widths do not fit the LDS stage");
-    const std::size_t tiles = image.gate.size() + image.up.size() + image.down.size();
-    const std::size_t halves = image.gate_suh.size() + image.up_suh.size() + image.down_suh.size() + image.gate_svh.size() +
-                               image.up_svh.size() + image.down_svh.size();
-    std::vector<std::uint8_t> host(tiles + 2U * halves);
+    L.memory = memory;
+    L.bytes = layout.bytes() + 8U * layout.bits.size();
+    auto* base = static_cast<std::uint8_t*>(memory);
+    auto at = [&](Part p) { return base + layout.part_offset(p); };
+    L.gate = reinterpret_cast<const std::uint32_t*>(at(Part::gate));
+    L.up = reinterpret_cast<const std::uint32_t*>(at(Part::up));
+    L.down = reinterpret_cast<const std::uint32_t*>(at(Part::down));
+    L.gate_suh = reinterpret_cast<const std::uint16_t*>(at(Part::gate_suh));
+    L.up_suh = reinterpret_cast<const std::uint16_t*>(at(Part::up_suh));
+    L.down_suh = reinterpret_cast<const std::uint16_t*>(at(Part::down_suh));
+    L.gate_svh = reinterpret_cast<const std::uint16_t*>(at(Part::gate_svh));
+    L.up_svh = reinterpret_cast<const std::uint16_t*>(at(Part::up_svh));
+    L.down_svh = reinterpret_cast<const std::uint16_t*>(at(Part::down_svh));
+    L.desc = reinterpret_cast<const std::uint64_t*>(base + layout.bytes());
+    return L;
+}
+
+// Every part size is a multiple of 8 bytes for the DS41 geometry (tiles: 32 K bytes per tile, vectors: 2 x 128-aligned
+// lengths), so the descriptor table after the parts is 8-byte aligned; checked.
+void* allocate(const LayerLayout& layout) {
+    if (layout.bytes() % 8U != 0U) throw std::runtime_error("ds41 k2 experts: layer image not 8-byte aligned");
+    void* memory = nullptr;
+    check(hipMalloc(&memory, layout.bytes() + 8U * layout.bits.size()), "hipMalloc");
+    const auto desc = layout.descriptors();
+    check(hipMemcpy(static_cast<std::uint8_t*>(memory) + layout.bytes(), desc.data(), 8U * desc.size(), hipMemcpyHostToDevice),
+          "descriptor upload");
+    return memory;
+}
+
+template <int Bits> void launch_entries(const DecodeView& v, hipStream_t s) {
+    const DeviceLayer& L = *v.layer;
+    const unsigned entries = v.rows * v.top_k;
+    const dim3 gate_grid(L.local / 16U / kWaves, L.plan.gate_splits, entries * 2U);
+    kernels::gate_up_kernel<DeviceLayer, Bits, kWaves, kDepth, kStageHalves>
+        <<<gate_grid, 32 * kWaves, 0, s>>>(L, v.x, v.ids, v.top_k, v.gu_part);
+    check(hipGetLastError(), "gate/up launch");
+    kernels::finish_gate_up_kernel<DeviceLayer><<<dim3(L.local / 128U, entries), 32, 0, s>>>(
+        L, v.ids, v.swiglu_limit, v.gu_part, v.h);
+    check(hipGetLastError(), "finish launch");
+    const dim3 down_grid(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, entries);
+    kernels::down_kernel<DeviceLayer, Bits, kWaves, kDepth, kStageHalves>
+        <<<down_grid, 32 * kWaves, 0, s>>>(L, v.ids, v.h, v.down_part,
+            moe_core::decode_wide_down_stage(v.rows));
+    check(hipGetLastError(), "down launch");
+}
+
+// Routed workspace parts (256-byte aligned): route chunks, gu_part, h, down_part.
+struct RoutedParts {
+    kernels::RouteChunks rc;
+    float* gu_part = nullptr;
+    _Float16* h = nullptr;
+    float* down_part = nullptr;
+    std::size_t bytes = 0;
+};
+RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
+    RoutedParts p;
     std::size_t at = 0;
-    auto put = [&](const void* src, std::size_t bytes) {
-        std::memcpy(host.data() + at, src, bytes);
+    auto take = [&](std::size_t n) {
         const std::size_t off = at;
-        at += bytes;
-        return off;
+        at += (n + 255U) / 256U * 256U;
+        return base != nullptr ? static_cast<std::uint8_t*>(base) + off : nullptr;
     };
-    const std::size_t o_gate = put(image.gate.data(), image.gate.size()), o_up = put(image.up.data(), image.up.size()),
-                      o_down = put(image.down.data(), image.down.size());
-    const std::size_t o_gsuh = put(image.gate_suh.data(), 2U * image.gate_suh.size()), o_usuh = put(image.up_suh.data(), 2U * image.up_suh.size()),
-                      o_dsuh = put(image.down_suh.data(), 2U * image.down_suh.size());
-    const std::size_t o_gsvh = put(image.gate_svh.data(), 2U * image.gate_svh.size()), o_usvh = put(image.up_svh.data(), 2U * image.up_svh.size()),
-                      o_dsvh = put(image.down_svh.data(), 2U * image.down_svh.size());
-    check(hipMalloc(&L.memory, host.size()), "hipMalloc");
-    check(hipMemcpy(L.memory, host.data(), host.size(), hipMemcpyHostToDevice), "upload");
-    auto* base = static_cast<std::uint8_t*>(L.memory);
-    L.gate = reinterpret_cast<const std::uint32_t*>(base + o_gate);
-    L.up = reinterpret_cast<const std::uint32_t*>(base + o_up);
-    L.down = reinterpret_cast<const std::uint32_t*>(base + o_down);
-    L.gate_suh = reinterpret_cast<const std::uint16_t*>(base + o_gsuh);
-    L.up_suh = reinterpret_cast<const std::uint16_t*>(base + o_usuh);
-    L.down_suh = reinterpret_cast<const std::uint16_t*>(base + o_dsuh);
-    L.gate_svh = reinterpret_cast<const std::uint16_t*>(base + o_gsvh);
-    L.up_svh = reinterpret_cast<const std::uint16_t*>(base + o_usvh);
-    L.down_svh = reinterpret_cast<const std::uint16_t*>(base + o_dsvh);
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
+    p.rc.counts = reinterpret_cast<std::uint32_t*>(take(4U * (std::size_t{L.expert_count} + 1U)));
+    p.rc.offsets = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{L.expert_count}));
+    p.rc.cursor = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{L.expert_count}));
+    p.rc.order = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{entries}));
+    p.rc.chunk_expert = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
+    p.rc.chunk_first = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
+    p.rc.chunk_n = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
+    p.gu_part = reinterpret_cast<float*>(take(4U * gu_part_floats(L, entries)));
+    p.h = reinterpret_cast<_Float16*>(take(2U * std::size_t{entries} * L.local));
+    p.down_part = reinterpret_cast<float*>(take(4U * down_part_floats(L, entries)));
+    p.bytes = at;
+    return p;
+}
+
+template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p, hipStream_t s) {
+    const DeviceLayer& L = *v.layer;
+    const unsigned entries = v.rows * v.top_k;
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
+    check(hipMemsetAsync(p.rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
+    kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+    kernels::plan_chunks_kernel<DeviceLayer, kChunk><<<1, 32, 0, s>>>(L, p.rc);
+    kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+    check(hipGetLastError(), "route launches");
+    kernels::gate_up_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
+        <<<dim3(L.local / 16U / kWaves, L.plan.gate_splits, chunks * 2U), 32 * kWaves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
+    check(hipGetLastError(), "routed gate/up launch");
+    kernels::finish_gate_up_rows_kernel<DeviceLayer, kChunk><<<dim3(L.local / 128U, chunks * kRowChunk), 32, 0, s>>>(
+        L, p.rc, v.swiglu_limit, p.gu_part, p.h);
+    check(hipGetLastError(), "routed finish launch");
+    kernels::down_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
+        <<<dim3(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, chunks), 32 * kWaves, 0, s>>>(L, p.rc, p.h, p.down_part);
+    check(hipGetLastError(), "routed down launch");
+    kernels::finish_down_rows_raw_kernel<DeviceLayer, kChunk><<<dim3(L.hidden / 128U, chunks * kRowChunk), 32, 0, s>>>(
+        L, p.rc, p.down_part, v.raw);
+    check(hipGetLastError(), "routed down finish launch");
+}
+
+}  // namespace
+
+DeviceLayer upload_layer(const LayerImage& image) {
+    const LayerLayout& layout = image.layout;
+    void* memory = allocate(layout);
+    DeviceLayer L;
+    try {
+        L = place(layout, memory);
+        // One copy per part, straight from the image's vectors (no staging copy of the layer).
+        const void* src[part_count] = {image.gate.data(), image.up.data(), image.down.data(), image.gate_suh.data(), image.up_suh.data(),
+                                       image.down_suh.data(), image.gate_svh.data(), image.up_svh.data(), image.down_svh.data()};
+        for (std::size_t i = 0; i < part_count; ++i) {
+            const std::uint64_t n = layout.part_bytes[i];
+            if (n != 0U)
+                check(hipMemcpy(static_cast<std::uint8_t*>(memory) + layout.part_offset(static_cast<Part>(i)), src[i], n, hipMemcpyHostToDevice),
+                      "upload");
+        }
+    } catch (...) {
+        (void)hipFree(memory);
+        throw;
+    }
+    return L;
+}
+
+DeviceLayer upload_layer(Pack& pack, std::uint32_t layer, const RankSlice& s, std::uint32_t first, std::uint32_t count) {
+    const LayerLayout layout = pack.plan_layer(layer, s, first, count);
+    void* memory = allocate(layout);
+    DeviceLayer L;
+    try {
+        L = place(layout, memory);
+        auto* base = static_cast<std::uint8_t*>(memory);
+        pack.stream_layer(layout, [&](Part p, std::uint64_t offset, const std::uint8_t* data, std::uint64_t bytes) {
+            // One tensor's bytes (<= 2.9 MB at DS41 K2) per copy: pageable source, synchronous, the host blob is reused next.
+            check(hipMemcpy(base + layout.part_offset(p) + offset, data, bytes, hipMemcpyHostToDevice), "streamed upload");
+        });
+    } catch (...) {
+        (void)hipFree(memory);
+        throw;
+    }
     return L;
 }
 
@@ -88,22 +205,13 @@ std::size_t down_part_floats(const DeviceLayer& layer, std::uint32_t entries) no
 }
 
 void enqueue_k2_experts(const DecodeView& v, void* stream) {
-    const DeviceLayer& L = *v.layer;
     const auto s = static_cast<hipStream_t>(stream);
-    const unsigned entries = v.rows * v.top_k;
-    if (entries == 0U) return;
-    const dim3 gate_grid(L.local / 16U / kWaves, L.plan.gate_splits, entries * 2U);
-    kernels::gate_up_kernel<DeviceLayer, kBits, kWaves, kDepth, kStageHalves>
-        <<<gate_grid, 32 * kWaves, 0, s>>>(L, v.x, v.ids, v.top_k, v.gu_part);
-    check(hipGetLastError(), "gate/up launch");
-    kernels::finish_gate_up_kernel<DeviceLayer><<<dim3(L.local / 128U, entries), 32, 0, s>>>(
-        L, v.ids, v.swiglu_limit, v.gu_part, v.h);
-    check(hipGetLastError(), "finish launch");
-    const dim3 down_grid(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, entries);
-    kernels::down_kernel<DeviceLayer, kBits, kWaves, kDepth, kStageHalves>
-        <<<down_grid, 32 * kWaves, 0, s>>>(L, v.ids, v.h, v.down_part,
-            moe_core::decode_wide_down_stage(v.rows));
-    check(hipGetLastError(), "down launch");
+    if (v.rows * v.top_k == 0U) return;
+    switch (v.layer->bits) {
+    case 1: launch_entries<1>(v, s); break;
+    case 2: launch_entries<2>(v, s); break;
+    default: launch_entries<kernels::kMixedBits>(v, s); break;
+    }
 }
 
 void enqueue_k2_down_finish(const DecodeView& v, void* stream) {
@@ -113,6 +221,151 @@ void enqueue_k2_down_finish(const DecodeView& v, void* stream) {
     kernels::finish_down_kernel<DeviceLayer><<<dim3(L.hidden / 128U, v.rows), 32, 0, s>>>(
         L, v.ids, v.weights, v.top_k, v.down_part, v.y);
     check(hipGetLastError(), "down finish launch");
+}
+
+std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entries) noexcept {
+    return routed_parts(layer, entries, nullptr).bytes;
+}
+
+void enqueue_routed(const RoutedView& v, void* stream) {
+    const auto s = static_cast<hipStream_t>(stream);
+    const unsigned entries = v.rows * v.top_k;
+    if (entries == 0U) return;
+    const RoutedParts p = routed_parts(*v.layer, entries, v.workspace);
+    if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: routed workspace too small");
+    switch (v.layer->bits) {
+    case 1: launch_routed<1>(v, p, s); break;
+    case 2: launch_routed<2>(v, p, s); break;
+    default: launch_routed<kernels::kMixedBits>(v, p, s); break;
+    }
+}
+
+// ---------------------------------------------------------------- Experts (engine bank)
+
+struct Experts::Banks {
+    std::uint32_t first_layer = 0;
+    std::vector<DeviceLayer> layers;  // [layer - first_layer]; memory null = not bound
+    std::uint64_t bytes = 0;
+    ~Banks() {
+        for (auto& L : layers) free_layer(L);
+    }
+};
+
+Experts::~Experts() { release(); }
+Experts::Experts(Experts&& o) noexcept { *this = std::move(o); }
+Experts& Experts::operator=(Experts&& o) noexcept {
+    if (this != &o) {
+        release();
+        banks_ = std::move(o.banks_);
+        workspace_ = std::exchange(o.workspace_, nullptr);
+        workspace_bytes_ = std::exchange(o.workspace_bytes_, 0U);
+        max_rows_ = std::exchange(o.max_rows_, 0U);
+        top_k_ = std::exchange(o.top_k_, 0U);
+    }
+    return *this;
+}
+
+void Experts::release() noexcept {
+    if (workspace_ != nullptr) (void)hipFree(workspace_);
+    workspace_ = nullptr;
+    workspace_bytes_ = 0;
+    banks_.reset();
+}
+
+void Experts::load(const Options& o) {
+    release();
+    if (o.layers <= o.first_layer) throw std::invalid_argument("ds41 k2 experts: empty layer range");
+    if (o.max_rows == 0U || o.top_k == 0U) throw std::invalid_argument("ds41 k2 experts: max_rows and top_k must be positive");
+    auto banks = std::make_shared<Banks>();
+    banks->first_layer = o.first_layer;
+    banks->layers.resize(o.layers - o.first_layer);
+    Pack pack(o.pack, o.geometry);
+    const RankSlice slice = rank_slice(o.geometry, 0, 1);
+    std::array<std::uint64_t, 3> by_bits{};
+    for (std::uint32_t l = o.first_layer; l < o.layers; ++l) {
+        auto& L = banks->layers[l - o.first_layer];
+        L = upload_layer(pack, l, slice);
+        banks->bytes += L.bytes;
+        const auto lay = pack.plan_layer(l, slice);
+        const auto n = lay.matrices_by_bits();
+        for (std::size_t b = 0; b < 3; ++b) by_bits[b] += n[b];
+    }
+    banks_ = std::move(banks);
+    max_rows_ = o.max_rows;
+    top_k_ = o.top_k;
+    workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), max_rows_ * top_k_);
+    check(hipMalloc(&workspace_, workspace_bytes_), "routed workspace");
+    if (o.verbose)
+        std::fprintf(stderr, "ds41 k2 experts: %s layers [%u, %u) from %s: %.2f GiB (K2 %llu, K1 %llu matrices), workspace %.1f MiB "
+                     "(%u rows / pass), base routed tensors not loaded\n",
+                     identity().c_str(), o.first_layer, o.layers, o.pack.string().c_str(),
+                     static_cast<double>(banks_->bytes) / 1073741824.0, static_cast<unsigned long long>(by_bits[2]),
+                     static_cast<unsigned long long>(by_bits[1]), static_cast<double>(workspace_bytes_) / 1048576.0, max_rows_);
+}
+
+Experts Experts::share(std::uint32_t max_rows) const {
+    if (!active()) throw std::logic_error("ds41 k2 experts: share of an inactive bank");
+    Experts out;
+    out.banks_ = banks_;
+    out.max_rows_ = std::max(1U, max_rows);
+    out.top_k_ = top_k_;
+    out.workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), out.max_rows_ * top_k_);
+    check(hipMalloc(&out.workspace_, out.workspace_bytes_), "routed workspace");
+    return out;
+}
+
+bool Experts::replaces(std::uint32_t layer) const noexcept {
+    return banks_ != nullptr && layer >= banks_->first_layer && layer - banks_->first_layer < banks_->layers.size() &&
+           banks_->layers[layer - banks_->first_layer].memory != nullptr;
+}
+
+bool Experts::covers_layers(std::uint32_t first, std::uint32_t end) const noexcept {
+    for (std::uint32_t l = first; l < end; ++l)
+        if (!replaces(l)) return false;
+    return first < end;
+}
+
+std::uint64_t Experts::device_bytes() const noexcept { return banks_ != nullptr ? banks_->bytes : 0U; }
+
+std::uint32_t Experts::layer_bits(std::uint32_t layer) const noexcept {
+    return replaces(layer) ? banks_->layers[layer - banks_->first_layer].bits : 0U;
+}
+
+std::string Experts::identity_suffix() const {
+    if (!active()) return {};
+    bool k1 = false, k2 = false, mixed = false;
+    for (const auto& L : banks_->layers) {
+        if (L.memory == nullptr) continue;
+        k1 = k1 || L.bits == 1U;
+        k2 = k2 || L.bits == 2U;
+        mixed = mixed || L.bits == 0U;
+    }
+    return mixed || (k1 && k2) ? ":k21" : k1 ? ":k1" : ":k2";
+}
+
+std::string Experts::identity() const {
+    const auto suffix = identity_suffix();
+    return step_identity(1, suffix == ":k2" ? 2U : suffix == ":k1" ? 1U : 0U);
+}
+
+void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* ids, float* raw, std::uint32_t rows, float swiglu_limit,
+                      void* stream) const {
+    if (!replaces(layer)) throw std::invalid_argument("ds41 k2 experts: layer " + std::to_string(layer) + " is not bound");
+    const DeviceLayer& L = banks_->layers[layer - banks_->first_layer];
+    for (std::uint32_t r0 = 0; r0 < rows; r0 += max_rows_) {
+        const std::uint32_t n = std::min(max_rows_, rows - r0);
+        RoutedView v;
+        v.layer = &L;
+        v.rows = n;
+        v.top_k = top_k_;
+        v.swiglu_limit = swiglu_limit;
+        v.x = x + std::size_t{r0} * L.hidden;
+        v.ids = ids + std::size_t{r0} * top_k_;
+        v.raw = raw + std::size_t{r0} * top_k_ * L.hidden;
+        v.workspace = workspace_;
+        v.workspace_bytes = workspace_bytes_;
+        enqueue_routed(v, stream);
+    }
 }
 
 }  // namespace strix::ds41::k2

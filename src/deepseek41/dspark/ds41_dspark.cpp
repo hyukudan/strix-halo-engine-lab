@@ -277,6 +277,7 @@ std::vector<float> output_projection(const StageWeights& w, std::span<const floa
 }
 
 std::vector<float> moe(const StageWeights& w, std::span<const float> x, std::uint32_t rows) {
+    const auto experts = stage_experts(w);
     const auto router = reference_router(x, rows, hidden, w.router, experts, w.bias, w.bias_image, {}, top_k, route_scale);
     std::vector<A8Activation> xs;
     for (std::uint32_t r = 0; r < rows; ++r) xs.push_back(quantize_a8(x.subspan(static_cast<std::size_t>(r) * hidden, hidden)));

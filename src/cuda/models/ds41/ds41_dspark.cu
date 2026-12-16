@@ -420,6 +420,7 @@ struct DeviceStage {
     DeviceBuffer<std::uint8_t> routed_gate, routed_up, routed_down;
     std::uint64_t routed_gate_row = 0, routed_down_row = 0, routed_gate_expert = 0, routed_down_expert = 0;
     DeviceBuffer<std::uint32_t> remap;  // pruned stage: expert id -> compact index (empty: identity)
+    std::uint32_t experts = max_experts;  // router rows of the stage (stage_experts: 128, or a pruned sidecar's count)
     DeviceBuffer<std::uint8_t> shared_gate, shared_up, shared_down;
     float limit = swiglu_limit;
     DeviceBuffer<std::uint8_t> ring;
@@ -465,7 +466,7 @@ struct CudaDrafter::Impl {
     DeviceBuffer<std::uint8_t> block_entries{static_cast<std::size_t>(block_size) * entry_bytes};
     DeviceBuffer<float> key_scratch{static_cast<std::size_t>(max_keys) * head_dim};
     // MoE.
-    DeviceBuffer<float> scores{static_cast<std::size_t>(block_size) * experts}, route_weights{block_size * top_k};
+    DeviceBuffer<float> scores{static_cast<std::size_t>(block_size) * max_experts}, route_weights{block_size * top_k};
     DeviceBuffer<std::uint32_t> ids{block_size * top_k};
     DeviceBuffer<std::uint32_t> r_experts{block_size * top_k}, r_begins{block_size * top_k + 1U}, r_rows{block_size * top_k},
         r_slots{block_size * top_k}, r_order{block_size * top_k}, r_low{block_size}, r_counts{2};
@@ -571,6 +572,8 @@ struct CudaDrafter::Impl {
             d.q_norm = upload_span(h.q_norm, ring); d.kv_norm = upload_span(h.kv_norm, ring);
             d.q_a = DeviceQ8(h.q_a, ring); d.q_b = DeviceQ8(h.q_b, ring); d.kv = DeviceQ8(h.kv, ring); d.out_a = DeviceQ8(h.out_a, ring); d.out_b = DeviceQ8(h.out_b, ring);
             d.router = upload_span(h.router, ring);
+            d.experts = stage_experts(h);
+            const std::uint32_t experts = d.experts;
             d.routed_gate_row = h.routed.gate_row_bytes(); d.routed_down_row = h.routed.down_row_bytes();
             d.routed_gate_expert = d.routed_gate_row * inter; d.routed_down_expert = d.routed_down_row * hidden;
             if (s >= opt.keep.size() || opt.keep[s].empty()) {
@@ -580,9 +583,9 @@ struct CudaDrafter::Impl {
                 const auto& keep = opt.keep[s];
                 std::vector<std::uint32_t> remap(experts, 0U);
                 std::vector<std::uint8_t> kept(experts, 0U);
-                if (keep.size() < top_k || keep.size() > experts) throw std::invalid_argument("ds41 cuda dspark: keep top_k..128 experts per stage");
+                if (keep.size() < top_k || keep.size() > experts) throw std::invalid_argument("ds41 cuda dspark: keep top_k..E experts per stage");
                 for (std::uint32_t i = 0; i < keep.size(); ++i) {
-                    if (keep[i] >= experts || kept[keep[i]]) throw std::invalid_argument("ds41 cuda dspark: keep ids distinct and < 128");
+                    if (keep[i] >= experts || kept[keep[i]]) throw std::invalid_argument("ds41 cuda dspark: keep ids distinct and < E (the stage's experts)");
                     kept[keep[i]] = 1U;
                     remap[keep[i]] = i;
                 }
@@ -745,11 +748,11 @@ struct CudaDrafter::Impl {
     void moe(DeviceStage& s, const float* xin, float* out) {
         constexpr std::uint32_t rows = block_size;
         RouterView rv;
-        rv.x = xin; rv.rows = rows; rv.weight = {s.router.get(), experts, hidden}; rv.bias = s.bias.get(); rv.bias_image = s.bias_image.get();
+        rv.x = xin; rv.rows = rows; rv.weight = {s.router.get(), s.experts, hidden}; rv.bias = s.bias.get(); rv.bias_image = s.bias_image.get();
         rv.top_k = top_k; rv.route_scale = route_scale; rv.scores = scores.get(); rv.ids = ids.get(); rv.weights = route_weights.get();
         enqueue_router(rv, st);
         if (route_stats) {
-            route_count_kernel<<<1, rows * top_k, 0, st>>>(ids.get(), rows * top_k, route_counts.get() + static_cast<std::size_t>(&s - stage) * experts);
+            route_count_kernel<<<1, rows * top_k, 0, st>>>(ids.get(), rows * top_k, route_counts.get() + static_cast<std::size_t>(&s - stage) * max_experts);
             launch_check("dspark route counts");
         }
         const A8Rows xa = quantize(xin, rows, hidden);
@@ -758,9 +761,9 @@ struct CudaDrafter::Impl {
         sv.gate = {s.shared_gate.get(), inter, hidden}; sv.up = {s.shared_up.get(), inter, hidden}; sv.down = {s.shared_down.get(), hidden, inter};
         sv.limit = s.limit; sv.x = xa; sv.out = shared_out.get(); sv.workspace = shared_ws.get();
         enqueue_shared_expert(sv, st);
-        // Routes of the window (union in ascending id, entries in ascending row; split = experts / 2).
+        // Routes of the window (union in ascending id, entries in ascending row; split = the stage's experts / 2).
         MoeRoutesView mr;
-        mr.ids = ids.get(); mr.rows = rows; mr.top_k = top_k; mr.experts = experts; mr.split = experts / 2U;
+        mr.ids = ids.get(); mr.rows = rows; mr.top_k = top_k; mr.experts = s.experts; mr.split = s.experts / 2U;
         mr.out = MoeRoutes{r_experts.get(), r_begins.get(), r_rows.get(), r_slots.get(), r_order.get(), r_low.get(), r_counts.get()};
         enqueue_moe_routes(mr, st);
         mxfp4_gate_up_kernel<<<dim3(inter / 8U, rows * top_k), 256, 0, st>>>(
@@ -913,7 +916,7 @@ std::size_t CudaDrafter::add_vocabulary(std::span<const std::uint32_t> ids) {
 void CudaDrafter::set_route_stats(bool on) {
     auto& m = *impl_;
     if (on && m.route_counts.size() == 0U) {
-        m.route_counts.resize(std::size_t{stages} * experts);
+        m.route_counts.resize(std::size_t{stages} * max_experts);
         STRIX_CUDA_CHECK(cudaMemsetAsync(m.route_counts.get(), 0, m.route_counts.size() * sizeof(std::uint32_t), m.st));
     }
     m.route_stats = on;

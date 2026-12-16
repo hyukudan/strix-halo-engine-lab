@@ -84,11 +84,12 @@ std::string BatchForward::hybrid_head_identity() const {
                strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
            impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity +
-           (impl_->shared_mode == 2 ? ";ds41-shared-k2-v1" : "");
+           (impl_->shared_mode == 2 ? ";ds41-shared-k2-v1" : "") +
+           (impl_->k2.active() ? ";" + impl_->k2.identity() : std::string{});
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
     return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->hybrid_scratch.n * sizeof(float) +
-           impl_->routed_rot_lut.device_bytes();
+           impl_->routed_rot_lut.device_bytes() + impl_->k2.device_bytes() + impl_->k2.workspace_bytes();
 }
 
 std::string BatchForward::overlay_description() const {
@@ -1885,6 +1886,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             // selection, each expert once, its rows in row order
             const auto bv = route_view(layer);
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
+            if (m.k2.replaces(layer)) {  // trellis routed bank: the raw slots the combine reads
+                m.k2.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                break;
+            }
             if (m.routed_rot_lut.replaces(layer)) {
                 m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st,
                                          m.reuse_rot_lut_routes ? &bv : nullptr);

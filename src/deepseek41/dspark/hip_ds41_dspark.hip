@@ -131,31 +131,34 @@ __global__ __launch_bounds__(1024) void argmax_kernel(const float* logits, unsig
 
 // ---- router of the draft rows (reference_router of ds41_moe.hpp): one wave per (expert, row) for
 // the scores, then one block per row for the top-k ----
-__global__ __launch_bounds__(256) void draft_router_scores_kernel(const float* x, const float* weight, unsigned rows, float* scores) {
+// Score rows keep the 128-expert stride; a pruned stage (count < 128) fills its first `count` scores.
+__global__ __launch_bounds__(256) void draft_router_scores_kernel(const float* x, const float* weight, unsigned rows, unsigned count,
+                                                                  float* scores) {
     const unsigned lane = threadIdx.x % 32U, item = blockIdx.x * 8U + threadIdx.x / 32U;
-    if (item >= experts * rows) return;
-    const unsigned e = item % experts, r = item / experts;
+    if (item >= count * rows) return;
+    const unsigned e = item % count, r = item / count;
     const float* w = weight + static_cast<std::size_t>(e) * hidden;
     const float* xr = x + static_cast<std::size_t>(r) * hidden;
     float acc = 0.0F;
     for (unsigned i = lane; i < hidden; i += 32U) acc = acc + w[i] * xr[i];
     acc = butterfly(acc);
-    if (lane == 0U) scores[static_cast<std::size_t>(r) * experts + e] = router_score(acc);
+    if (lane == 0U) scores[static_cast<std::size_t>(r) * max_experts + e] = router_score(acc);
 }
 struct DraftRoutePolicy {
-    static constexpr unsigned threads = 128, max_top_k = top_k, expert_count = experts;
+    static constexpr unsigned threads = max_experts, max_top_k = top_k;
     const float* sc;
     float biased;
     std::uint32_t* ids;
     float* weights;
-    __device__ unsigned get_experts() const { return expert_count; }
+    unsigned count;  // the stage's experts; threads at or above it hold no candidate
+    __device__ unsigned get_experts() const { return count; }
     __device__ unsigned get_top_k() const { return max_top_k; }
     __device__ float score(unsigned e) const { return sc[e]; }
     __device__ void seed(unsigned t, unsigned k, const unsigned* chosen, float& value, unsigned& index) const {
         bool taken = false;
         for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == t;
         value = biased;
-        index = taken ? get_experts() : t;
+        index = taken || t >= count ? get_experts() : t;
     }
     __device__ void write(unsigned r, unsigned k, unsigned id, float denominator) const {
         ids[r * get_top_k() + k] = id;
@@ -163,11 +166,12 @@ struct DraftRoutePolicy {
     }
 };
 
-__global__ __launch_bounds__(128) void draft_router_select_kernel(const float* scores, const float* bias, std::uint32_t* ids, float* weights) {
+__global__ __launch_bounds__(128) void draft_router_select_kernel(const float* scores, const float* bias, unsigned count, std::uint32_t* ids,
+                                                                  float* weights) {
     const unsigned r = blockIdx.x, t = threadIdx.x;
-    const float* sc = scores + static_cast<std::size_t>(r) * experts;
-    const float biased = sc[t] + bias[t];
-    strix::moe_core::route_block_topk(DraftRoutePolicy{sc, biased, ids, weights}, r, t);
+    const float* sc = scores + static_cast<std::size_t>(r) * max_experts;
+    const float biased = t < count ? sc[t] + bias[t] : 0.0F;
+    strix::moe_core::route_block_topk(DraftRoutePolicy{sc, biased, ids, weights, count}, r, t);
 }
 
 // ---- MoE routes built on the device (build_window_routes of ds41_moe.hpp, one thread) ----
@@ -394,6 +398,7 @@ struct DeviceStage {
     Buffer<float> router, bias, bias_image;
     DeviceExperts routed, shared;
     Buffer<std::uint8_t> ring;
+    std::uint32_t experts = max_experts;  // routed experts of the stage (stage_experts)
 };
 
 // STRIX_DS41_DSPARK_MEMLOG=1: the amdgpu GTT in use (sysfs mem_info_gtt_used of the first GPU) at each stage of the
@@ -533,7 +538,7 @@ struct DeviceDrafter::Impl {
     Buffer<float> key_scratch{static_cast<std::size_t>(max_keys) * head_dim};
     Buffer<std::uint32_t> wo_experts, wo_begins, wo_entries;
     // MoE.
-    Buffer<float> scores{static_cast<std::size_t>(block_size) * experts}, route_weights{block_size * top_k};
+    Buffer<float> scores{static_cast<std::size_t>(block_size) * max_experts}, route_weights{block_size * top_k};
     Buffer<std::uint32_t> ids{block_size * top_k};
     Buffer<std::int8_t> act_codes{static_cast<std::size_t>(block_size) * top_k * inter};
     Buffer<float> act_deltas{static_cast<std::size_t>(block_size) * top_k * inter / 32U};
@@ -807,6 +812,7 @@ struct DeviceDrafter::Impl {
             d.q_norm = upload_span(h.q_norm); d.kv_norm = upload_span(h.kv_norm);
             d.q_a = DeviceQ8(h.q_a); d.q_b = DeviceQ8(h.q_b); d.kv = DeviceQ8(h.kv); d.out_a = DeviceQ8(h.out_a); d.out_b = DeviceQ8(h.out_b);
             d.router = upload_span(h.router); d.bias = upload_span(h.bias); d.bias_image = upload_span(h.bias_image);
+            d.experts = stage_experts(h);
             d.routed = DeviceExperts(h.routed); d.shared = DeviceExperts(h.shared);
             d.ring = Buffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             check(hipMemsetAsync(d.ring.data, 0, d.ring.count, stream), "clear ring");
@@ -974,12 +980,12 @@ struct DeviceDrafter::Impl {
         constexpr std::uint32_t rows = block_size;
         RouterView rv;
         rv.x = xin; rv.weight = s.router.data; rv.bias = s.bias.data; rv.bias_image = s.bias_image.data; rv.rows = rows; rv.hidden = hidden;
-        rv.experts = experts; rv.top_k = top_k; rv.route_scale = route_scale; rv.scores = scores.data; rv.ids = ids.data;
+        rv.experts = s.experts; rv.top_k = top_k; rv.route_scale = route_scale; rv.scores = scores.data; rv.ids = ids.data;
         rv.weights = route_weights.data;
         if (gpu_routes) {
-            STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_scores_kernel, dim3((experts * rows + 7U) / 8U), dim3(256), 0, stream, xin, s.router.data, rows,
-                               scores.data);
-            STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_select_kernel, dim3(rows), dim3(128), 0, stream, scores.data, s.bias.data, ids.data,
+            STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_scores_kernel, dim3((s.experts * rows + 7U) / 8U), dim3(256), 0, stream, xin, s.router.data, rows,
+                               s.experts, scores.data);
+            STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_select_kernel, dim3(rows), dim3(128), 0, stream, scores.data, s.bias.data, s.experts, ids.data,
                                route_weights.data);
             check(hipGetLastError(), "router launch");
         } else {
@@ -1001,14 +1007,14 @@ struct DeviceDrafter::Impl {
         sdown.deltas = shared_deltas.data; sdown.out = shared_out.data;
         enqueue_routes_product(st.down_format, sdown, stream);
         if (gpu_routes) {
-            STRIX_HIP_LAUNCH_GGL(Wave32, build_routes_kernel, dim3(1), dim3(32), 0, stream, ids.data, rows, top_k, experts / 2U, route_slot_rows,
+            STRIX_HIP_LAUNCH_GGL(Wave32, build_routes_kernel, dim3(1), dim3(32), 0, stream, ids.data, rows, top_k, s.experts / 2U, route_slot_rows,
                                route_slots, r_experts.data, r_begins.data, r_rows.data, r_slots.data, r_order.data, r_low.data);
             routed_window(s, route_slots, route_slot_rows, out);
             return;
         }
         // Routes built on the host from the router's ids (one sync).
         const auto host_ids = ids.download(stream);
-        const auto routes = build_window_routes(host_ids, rows, top_k, experts / 2U);
+        const auto routes = build_window_routes(host_ids, rows, top_k, s.experts / 2U);
         r_experts.upload(routes.experts.data(), routes.experts.size(), stream);
         r_begins.upload(routes.begins.data(), routes.begins.size(), stream);
         r_rows.upload(routes.rows.data(), routes.rows.size(), stream);
@@ -1343,7 +1349,7 @@ struct DeviceDrafter::Impl {
               ffn_mix(M * mix_count), pre_mix(M * mix_count), identity(M * mix_count), mix_scratch(M * (mix_count + 1U)), x(M * hidden),
               xn(M * hidden), y(M * hidden), hx(M * hidden), hxn(M * hidden), qa(M * q_rank), qan(M * q_rank), q(M * q_width),
               o(M * q_width), low(M * o_width), kv(M * head_dim), kv_normed(M * head_dim), block_entries(M * entry_bytes),
-              codes(M * q_width), deltas(M * q_width / 32U), sums(M * q_width / 32U), scores(M * experts), route_weights(M * top_k),
+              codes(M * q_width), deltas(M * q_width / 32U), sums(M * q_width / 32U), scores(M * max_experts), route_weights(M * top_k),
               ids(M * top_k), act_codes(M * top_k * inter), shared_codes(M * inter), act_deltas(M * top_k * inter / 32U),
               shared_deltas(M * inter / 32U), act_sums(M * top_k * inter / 32U), shared_sums(M * inter / 32U), raw(M * top_k * hidden),
               shared_out(M * hidden), r_experts(std::size_t{n} * batch::lane_route_slots),
@@ -1421,9 +1427,9 @@ struct DeviceDrafter::Impl {
     void batch_moe(DeviceStage& s, std::uint32_t lanes, const float* xin, float* out) {
         auto& b = *bs;
         const std::uint32_t rows = lanes * block_size;
-        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_scores_kernel, dim3((experts * rows + 7U) / 8U), dim3(256), 0, stream, xin, s.router.data, rows,
-                           b.scores.data);
-        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_select_kernel, dim3(rows), dim3(128), 0, stream, b.scores.data, s.bias.data, b.ids.data,
+        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_scores_kernel, dim3((s.experts * rows + 7U) / 8U), dim3(256), 0, stream, xin, s.router.data, rows,
+                           s.experts, b.scores.data);
+        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_select_kernel, dim3(rows), dim3(128), 0, stream, b.scores.data, s.bias.data, s.experts, b.ids.data,
                            b.route_weights.data);
         check(hipGetLastError(), "router launch");
         enqueue_quantize_a8(xin, hidden, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
@@ -1442,7 +1448,7 @@ struct DeviceDrafter::Impl {
         sdown.deltas = b.shared_deltas.data; sdown.out = b.shared_out.data;
         enqueue_routes_product(st.down_format, sdown, stream);
         // Routed experts: every lane's own slots (its rows' selections), in one launch.
-        STRIX_HIP_LAUNCH_GGL(Wave32, build_lane_routes_kernel, dim3(lanes), dim3(32), 0, stream, b.ids.data, experts / 2U, b.r_experts.data,
+        STRIX_HIP_LAUNCH_GGL(Wave32, build_lane_routes_kernel, dim3(lanes), dim3(32), 0, stream, b.ids.data, s.experts / 2U, b.r_experts.data,
                            b.r_begins.data, b.r_rows.data, b.r_slots.data, b.r_order.data, b.r_low.data);
         check(hipGetLastError(), "lane routes launch");
         const std::uint32_t slots = lanes * batch::lane_route_slots;
@@ -1792,7 +1798,7 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
     e4 += (B + 1U) + 2U * B * stream_width + 4U * B * mix_count + B * (mix_count + 1U) + 2U * B * hidden + 2U * B * q_rank + 2U * B * q_width +
           B * o_width + B * hidden + u64{max_keys} * head_dim + o_groups + (o_groups + 1U) + u64{o_groups} * B;      // tokens .. wo_entries
     e1 += B * entry_bytes;                                                                                         // block_entries
-    e4 += B * experts + 2U * B * K + 2U * (B * K * inter / 32U) + 2U * (B * inter / 32U) + B * K * hidden + B * hidden + 1U + 2U + B;
+    e4 += B * max_experts + 2U * B * K + 2U * (B * K * inter / 32U) + 2U * (B * inter / 32U) + B * K * hidden + B * hidden + 1U + 2U + B;
     e1 += B * K * inter + B * inter;                                                                               // act / shared codes
     e4 += slots + (slots + 1U) + 3U * B * K + B;                                                                   // device routes
     e4 += B * vocab + 2U + 2U + B * markov_rank + 2U * u64{markov_blocks} + B;                                     // logits .. confidence_out

@@ -78,6 +78,7 @@ public:
 
 // Where a layer's routed experts live during a prefill.
 enum class ExpertTier : std::uint8_t { device = 0, host = 1, file = 2 };
+struct CudaMoeSite;
 
 struct CudaPrefillOptions {
     std::uint32_t first_layer = 0, end_layer = 40;  // layers [first, end); embedding when first == 0, head when end == 40
@@ -92,6 +93,13 @@ struct CudaPrefillOptions {
     // chunk_rows, moe_chunk_rows) are allocated, the routed scratch is sized for decode_rows, and run() is refused.
     bool decode_only = false;
     std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;  // external MoE site owns every routed layer
+    // External routed experts (K2Experts::bind, strix/cuda/ds41_k2_experts.hpp): every routed-expert site of run() and
+    // step() is this callee's (a step whose CudaStepIo has its own moe_site keeps that one). The object reads no
+    // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp, prompt sweep or routed_overlay.
+    // In run() the shared expert is already in site.shared (shared_expert empty, no join) and the hc fields are null.
+    std::function<void(const CudaMoeSite&)> routed_site;
+    bool routed_site_graphs = false;     // routed_site enqueues only capturable work that stays valid across replays
+    std::uint32_t routed_site_epoch = 0;
     bool lean_state = true;                        // decode_only: Dmax rows and a 136 + Dmax ring; false restores original state
     bool cone = true;                               // exact suffix replay (only with the full 40 layers)
     std::uint32_t draft_rows = 0;                   // drafter seed rows the cone also covers

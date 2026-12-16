@@ -222,6 +222,103 @@ void test_pack() {
     std::puts("PASS synthetic K2 pack: per-rank tiles / suh / svh bitwise, refusals (K3, codebook, missing, range)");
 }
 
+// K1 and per-(expert, matrix) K2+K1 packs (Geometry bits 0): headers-only layout (K, offsets, part sizes, descriptor
+// words), the per-rank image bitwise against an independent extraction with each matrix's own K, uniform detection,
+// byte accounting against the K mix, refusal of a K3 matrix, and the identities of the three forms.
+void test_mixed_pack() {
+    const k2::Geometry g{256, 256, 4, 0};
+    const auto root = std::filesystem::temp_directory_path() / ("strix-k21-pack-test-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root / "L0");
+    std::filesystem::create_directories(root / "L1");
+    std::filesystem::create_directories(root / "L2");
+    std::mt19937 rng(4321);
+    // L0: mixed (w2 K2 everywhere, gate/up K1 on odd experts); L1: all K1; L2: expert 3 down stored as K3.
+    const auto mixed_bits = [](std::uint32_t e, int w) { return w == 2 || e % 2U == 0U ? 2U : 1U; };
+    Mat m[4][3];
+    std::vector<Tensor> l0, l1, l2;
+    for (std::uint32_t e = 0; e < g.experts; ++e)
+        for (int w = 0; w < 3; ++w) {
+            const std::uint32_t in = w < 2 ? g.hidden : g.inter, out = w < 2 ? g.inter : g.hidden, b = mixed_bits(e, w);
+            m[e][w] = {random_bytes(rng, std::size_t{in} * out * b / 8U), random_bytes(rng, 2U * in), random_bytes(rng, 2U * out)};
+            add_linear(l0, k2::pack_name(0, e, static_cast<k2::Mat>(w)), in, out, b, m[e][w]);
+            add_linear(l1, k2::pack_name(1, e, static_cast<k2::Mat>(w)), in, out, 1,
+                       {random_bytes(rng, std::size_t{in} * out / 8U), m[e][w].suh, m[e][w].svh});
+            const std::uint32_t b2 = e == 3U && w == 2 ? 3U : 2U;
+            add_linear(l2, k2::pack_name(2, e, static_cast<k2::Mat>(w)), in, out, b2,
+                       {random_bytes(rng, std::size_t{in} * out * b2 / 8U), m[e][w].suh, m[e][w].svh});
+        }
+    write_safetensors(root / "L0" / "x.L0.c00.safetensors", l0);
+    write_safetensors(root / "L1" / "x.L1.c00.safetensors", l1);
+    write_safetensors(root / "L2" / "x.L2.c00.safetensors", l2);
+    {
+        k2::Pack pack(root, g);
+        for (std::uint32_t ranks : {1U, 2U})
+            for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+                const auto s = k2::rank_slice(g, rank, ranks);
+                const auto lay = pack.plan_layer(0, s);
+                CHECK(lay.uniform_bits == 0U && lay.expert_count == 4U);
+                std::uint64_t at[3] = {0, 0, 0}, expected_bytes = 0;
+                for (std::uint32_t e = 0; e < 4; ++e) {
+                    for (int w = 0; w < 3; ++w) {
+                        const auto mat = static_cast<k2::Mat>(w);
+                        CHECK(lay.matrix_bits(e, mat) == mixed_bits(e, w));
+                        CHECK(lay.matrix_offset(e, mat) == at[w]);
+                        CHECK(lay.matrix_bytes(e, mat) == std::uint64_t{g.hidden} * s.count * mixed_bits(e, w) / 8U);
+                        const auto d = lay.descriptors()[std::size_t{e} * 3U + static_cast<std::size_t>(w)];
+                        CHECK((d >> k2::desc_bits_shift) == mixed_bits(e, w) && (d & k2::desc_offset_mask) == at[w]);
+                        at[w] += lay.matrix_bytes(e, mat);
+                    }
+                    expected_bytes += k2::expert_bytes(g, s, {mixed_bits(e, 0), mixed_bits(e, 1), mixed_bits(e, 2)});
+                }
+                CHECK(lay.part_bytes[0] == at[0] && lay.part_bytes[1] == at[1] && lay.part_bytes[2] == at[2]);
+                CHECK(lay.bytes() == expected_bytes);
+                CHECK(lay.part_offset(k2::Part::up) == at[0] && lay.part_offset(k2::Part::down) == at[0] + at[1]);
+                const auto counts = lay.matrices_by_bits();
+                CHECK(counts[1] == 4U && counts[2] == 8U);  // gate/up of experts 1 and 3
+                const auto img = pack.load_layer(0, s);
+                CHECK(img.gate_tile_bytes == 0U && img.bytes() == expected_bytes);
+                std::vector<std::uint8_t> gate, up, down;
+                std::vector<std::uint16_t> dsuh, gsvh;
+                for (std::uint32_t e = 0; e < 4; ++e) {
+                    const auto a = tiles(m[e][0].trellis, g.inter, mixed_bits(e, 0), 0, g.hidden / 16U, s.first / 16U, (s.first + s.count) / 16U);
+                    const auto b = tiles(m[e][1].trellis, g.inter, mixed_bits(e, 1), 0, g.hidden / 16U, s.first / 16U, (s.first + s.count) / 16U);
+                    const auto c = tiles(m[e][2].trellis, g.hidden, mixed_bits(e, 2), s.first / 16U, (s.first + s.count) / 16U, 0, g.hidden / 16U);
+                    gate.insert(gate.end(), a.begin(), a.end());
+                    up.insert(up.end(), b.begin(), b.end());
+                    down.insert(down.end(), c.begin(), c.end());
+                    const auto h1 = halves(m[e][2].suh, s.first, s.count), h2 = halves(m[e][0].svh, s.first, s.count);
+                    dsuh.insert(dsuh.end(), h1.begin(), h1.end());
+                    gsvh.insert(gsvh.end(), h2.begin(), h2.end());
+                }
+                CHECK(img.gate == gate && img.up == up && img.down == down);
+                CHECK(img.down_suh == dsuh && img.gate_svh == gsvh);
+            }
+        const auto k1 = pack.plan_layer(1, k2::rank_slice(g, 0, 1));
+        CHECK(k1.uniform_bits == 1U && k1.bytes() == k2::layer_bytes({256, 256, 4, 1}, k2::rank_slice(g, 0, 1), 4));
+        bool refused = false;
+        try {
+            (void)pack.plan_layer(2, k2::rank_slice(g, 0, 1));
+        } catch (const std::exception& ex) { refused = std::string(ex.what()).find("K3") != std::string::npos; }
+        CHECK(refused);
+        // Headers-only device bytes: the images and one descriptor word per (expert, matrix).
+        CHECK(k2::planned_device_bytes(root, g, 0, 2) ==
+              pack.plan_layer(0, k2::rank_slice(g, 0, 1)).bytes() + k1.bytes() + 2U * 8U * 12U);
+        // A strict K2 geometry still refuses the K1 matrices of the mixed layer (the incumbent contract).
+        k2::Pack strict(root, k2::Geometry{256, 256, 4, 2});
+        bool k2_only = false;
+        try {
+            (void)strict.plan_layer(0, k2::rank_slice(g, 0, 1));
+        } catch (const std::exception& ex) { k2_only = std::string(ex.what()).find("K1") != std::string::npos; }
+        CHECK(k2_only);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);  // the test's own temporary pack
+    CHECK(k2::step_identity(1, 1) == "ds41-expert-k1-v1:single" && k2::step_identity(1, 0) == "ds41-expert-k21-v1:single");
+    CHECK(k2::admitted_bits(1) && k2::admitted_bits(2) && !k2::admitted_bits(0) && !k2::admitted_bits(3));
+    std::puts("PASS K1 / K2+K1 packs: per-matrix K, offsets and descriptors, per-rank images bitwise, uniform K1 detection, "
+              "K3 refusal, planned device bytes, identities");
+}
+
 void test_lever() {
     const auto& row = k2::decode_k2_experts_lever;
     CHECK(row.name == std::string_view("decode_k2_experts") && row.exactness == strix::lever::Exactness::bit_changing && !row.default_on);
@@ -241,6 +338,7 @@ int main() {
     test_lane_window();
     test_split_plan();
     test_pack();
+    test_mixed_pack();
     test_lever();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

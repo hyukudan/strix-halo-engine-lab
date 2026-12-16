@@ -40,6 +40,7 @@ class Communicator;
 
 namespace strix::weight::hybrid_rot_lut { class Overlay; }
 namespace strix::ds41::hip_routed_rot_lut { class State; }
+namespace strix::ds41::k2 { class Experts; }
 namespace strix::hip_rot_lut { struct MatrixView; }
 
 namespace strix::deepseek41 {
@@ -165,6 +166,9 @@ struct PrefillOptions {
     // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
     std::shared_ptr<const weight::hybrid_rot_lut::Overlay> hybrid_overlay;
     const ds41::hip_routed_rot_lut::State* hybrid_banks = nullptr;
+    // STRIX_DS41_K2_EXPERTS=1 (BatchForward::share_prefill_weights; same lifetime as shared_weights): the batch forward's
+    // trellis routed bank, run on this prefill's own workspace; no _exps.weight tensor is loaded. nullptr: as before.
+    const ds41::k2::Experts* k2_experts = nullptr;
     const hip_rot_lut::MatrixView* hybrid_head = nullptr;  // rank-local HybridDevice window
     // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): the batch forward's prepared trellis
     // sites, bound in place of the Q8_0 tensors they replace (same lifetime as shared_weights). nullptr: Q8_0 as before.
