@@ -47,8 +47,9 @@ require a restart. Native bitwise identity and timing are pending.
   off. Other shapes and pipeline mode use the original M32 path. Longer
   groups still need another panel per 32 rows. Compare against `1` and
   `0` with the same window and arithmetic.
-- `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
-  from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
+- The rotated prompt workspace defaults to 2048 rows when both prompt
+  capacity and the MoE chunk admit 4096 rows, otherwise 256 rows.
+  `STRIX_ROT_LUT_PREFILL_ROWS` accepts 256, 512, 1024, 2048 or 4096.
   The memory estimate uses the same limit. This can
   increase peak memory or reduce the admitted prompt capacity. Set to `256`
   to restore the original bound. The startup line `ds41 rot-lut prefill`
@@ -57,9 +58,11 @@ require a restart. Native bitwise identity and timing are pending.
   `moe-window` check even though automatic mode also resolves to 4096.
   Check the request route after both ranks vote.
 
-With full external coverage, a 2048- or 4096-row bank requests a joint
-pass for pieces that fit. Set `STRIX_DS41_PREFILL_JOINT=0` to restore the
-ordinary threshold policy. Raw slots use the inactive residual when possible,
+With full external coverage the automatic joint pass requires at most
+1024 combined peer and local layer rows and must fit the bank and task
+window. Wider layers send peer half sums before processing local rows.
+`STRIX_DS41_PREFILL_JOINT=1` requests a joint pass subject to capacity.
+Set it to `0` to restore the ordinary prompt and layer threshold policy. Raw slots use the inactive residual when possible,
 then the compact layer arena. Startup reports net slot bytes saved against a
 separate allocation and the bytes deferred until group flash attention runs.
 The group admission estimate still reserves all members.

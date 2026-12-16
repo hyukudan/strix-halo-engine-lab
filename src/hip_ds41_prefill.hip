@@ -1139,7 +1139,8 @@ void PrefillMoe::reserve_joint() {
     if (!joint_) check(hipMalloc(&joint_, prefill_joint_layout(chunk_rows_, top_k_, w_.hidden).bytes), "prefill MoE joint scratch");
 }
 void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                                    float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass) {
+                                    float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass,
+                                    const std::function<void()>* on_peer_ready) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;
     if (half > 1U || !covers || (peer.rows && (!peer.ids || !peer.weights || !peer.codes || !peer.deltas || !out_peer)) ||
         (own.rows && (!own.ids || !own.weights || !own.codes || !own.deltas || !out_own)))
@@ -1147,14 +1148,27 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
     const auto queue = static_cast<hipStream_t>(stream);
     const std::uint64_t H = w_.hidden, G = H / (w_.external_slots ? 64U : 32U), K = top_k_;
     const auto [codes_at, deltas_at, ids_at, weights_at, total] = prefill_joint_layout(chunk_rows_, top_k_, w_.hidden);
-    reserve_joint();
-    auto* base = static_cast<unsigned char*>(joint_);
-    PrefillMoeInputs j;
-    j.codes = reinterpret_cast<const std::int8_t*>(base + codes_at);
-    j.deltas = reinterpret_cast<const float*>(base + deltas_at);
-    j.ids = reinterpret_cast<const std::uint32_t*>(base + ids_at);
-    j.weights = reinterpret_cast<const float*>(base + weights_at);
     const std::uint32_t np = peer.rows, rows_all = peer.rows + own.rows;
+    const bool direct = rows_all <= chunk_rows_ && (!np || !own.rows ||
+        (peer.codes + np * H == own.codes && peer.deltas + np * G == own.deltas &&
+         peer.ids + np * K == own.ids && peer.weights + np * K == own.weights));
+    PrefillMoeInputs j;
+    unsigned char* base = nullptr;
+    if (direct) {
+        j = np ? peer : own;
+    } else {
+        reserve_joint();
+        base = static_cast<unsigned char*>(joint_);
+        j.codes = reinterpret_cast<const std::int8_t*>(base + codes_at);
+        j.deltas = reinterpret_cast<const float*>(base + deltas_at);
+        j.ids = reinterpret_cast<const std::uint32_t*>(base + ids_at);
+        j.weights = reinterpret_cast<const float*>(base + weights_at);
+    }
+    const auto peer_ready = [&] {
+        if (peer_done) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
+        if (on_peer_ready) (*on_peer_ready)();
+    };
+    if (!np) peer_ready();
     // copies rows [from, from + n) of `src` to joint row `to`
     const auto copy = [&](const PrefillMoeInputs& src, std::uint32_t from, std::uint32_t n, std::uint32_t to) {
         if (n == 0U) return;
@@ -1166,8 +1180,10 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
     for (std::uint32_t r0 = 0; r0 < rows_all; r0 += chunk_rows_) {
         const std::uint32_t n = std::min(chunk_rows_, rows_all - r0);
         const std::uint32_t kp = r0 < np ? std::min(n, np - r0) : 0U;  // the chunk's peer rows come first
-        copy(peer, r0, kp, 0U);
-        copy(own, r0 + kp - np, n - kp, kp);
+        if (!direct) {
+            copy(peer, r0, kp, 0U);
+            copy(own, r0 + kp - np, n - kp, kp);
+        }
         j.rows = n;
         if (slot_pass != nullptr) {
             (*slot_pass)(j, stream);
@@ -1175,11 +1191,10 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
         } else {
             experts_rows(j, 0U, n, stream);
         }
-        half_rows(j.weights, 0U, kp, half, out_peer + static_cast<std::uint64_t>(r0) * H, stream);
-        if (peer_done && kp > 0U && r0 + kp == np) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
-        half_rows(j.weights, kp, n - kp, half, out_own + static_cast<std::uint64_t>(r0 + kp - np) * H, stream);
+        if (kp) half_rows(j.weights, 0U, kp, half, out_peer + static_cast<std::uint64_t>(r0) * H, stream);
+        if (kp && r0 + kp == np) peer_ready();
+        if (n > kp) half_rows(j.weights, kp, n - kp, half, out_own + static_cast<std::uint64_t>(r0 + kp - np) * H, stream);
     }
-    if (peer_done && np == 0U) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
 }
 void PrefillMoe::enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;

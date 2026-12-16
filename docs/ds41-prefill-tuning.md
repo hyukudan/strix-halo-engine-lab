@@ -1,12 +1,15 @@
 # Experimental exact prefill schedules
 
-The following experiments are off unless their environment switch is exactly `1`.
+Rotated input staging and packing use the asynchronous gather stream by
+default for row-split pairs with full external expert coverage. Set
+`STRIX_DS41_PREFILL_OVERLAP_INPUT=0` to use the main stream or `1` to
+request overlap on eligible rotated layers with partial coverage. Grouped
+passes, tasks and diagnostic timing retain the main stream.
 
-`STRIX_DS41_PREFILL_OVERLAP_INPUT=1` schedules rotated expert input staging
-and packing on the asynchronous gather stream after routing. The shared
-expert can read its original input in parallel. The main stream waits for
-the gather before consuming the routed input. This requires row splitting
-and excludes grouped passes, tasks and diagnostic timing.
+With separate passes the shared expert can run during input exchange.
+On a staged joint pass with full coverage it runs after the peer half-sum
+send starts and before the receive wait. Both schedules keep the original
+shared input and the canonical summation order.
 
 `STRIX_DS41_PREFILL_SKIP_NORM_SUMS=1` omits the signed A8 group sums
 at prefill RMSNorm sites where consumers use only codes and scales.
