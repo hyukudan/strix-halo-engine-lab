@@ -208,6 +208,21 @@ file tier's counters in a `tier3` event at the end of each request (file
 reads and their host time, pinned drops, victim drops, clean copies kept and
 dropped).
 
+### Keeping overflow experts in pinned RAM
+
+For a tiered rot-lut replica, use `--ram-expert-gib auto --no-file-tier`
+to require all nonresident experts to fit in the pinned tier. Set
+`--max-pinned-gib G` to the host's permitted ceiling and keep headroom with
+`--host-margin-gib`. Check the startup `tier_plan` event for `ram_experts`
+and zero `file_experts`. If the budget is insufficient, startup refuses.
+Allowing `--file-tier` keeps the remaining experts on disk. Pinning still
+requires reading the assets at startup.
+
+The standalone prefill driver uses a layer plan instead. Supply
+`--host-gib G` for automatic placement or `--tiers` with one letter per
+layer (`D` device, `H` pinned host, `F` file). An `H` layer is loaded
+once and transferred from host memory when its device slot is needed.
+
 ### Whole-device budgets: `--vram-total-gib` / `--ram-total-gib`
 
 `--vram-expert-gib` / `--ram-expert-gib` size the expert tiers only: the CUDA

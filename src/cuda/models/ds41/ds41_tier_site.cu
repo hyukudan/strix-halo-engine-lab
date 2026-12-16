@@ -164,6 +164,19 @@ struct TierSite::Impl {
     DeviceBuffer<std::int32_t> frozen;
     using Event = Handle<cudaEvent_t, cudaEventDestroy>;
     std::deque<Event> ev_fork, ev_join;
+    Handle<unsigned*, cudaFreeHost> prompt_bits;
+    Event prompt_done;
+    int pending_layer = -1;
+
+    // One outstanding hold per arena. The next demand fence normally covers
+    // this event too. Other consumers must drain it before mutating the cache.
+    void release_prompt(bool ordered = false) {
+        if (pending_layer < 0) return;
+        if (!ordered) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
+        if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
+        ts_check(ts_dg_keep(c, pending_layer, nullptr, 0), "release routed prompt");
+        pending_layer = -1;
+    }
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
     DeviceBuffer<std::uint8_t> rot_lut_ws_buf;  // allocated only when s.is_rot_lut(); stable across CUDA Graph replays
@@ -196,7 +209,12 @@ struct TierSite::Impl {
                 throw std::invalid_argument("invalid pack permutation or early routes");
             physical.resize(o.physical_ids.size());
             STRIX_CUDA_CHECK(cudaMemcpy(physical.get(), o.physical_ids.data(), physical.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
-            exported.resize(std::max(o.max_rows, o.prompt_rows) * K);
+            const unsigned words = s.experts / 32 + 1;
+            exported.resize(std::max(o.max_rows * K, words));
+            if (o.prompt_rows) {
+                STRIX_CUDA_CHECK(cudaMallocHost(&prompt_bits.value, words * sizeof(unsigned)));
+                STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&prompt_done.value, cudaEventDisableTiming));
+            }
             logical_slots.resize(s.experts);
         }
         if (s.is_rot_lut()) {
@@ -411,7 +429,10 @@ struct TierSite::Impl {
         (void)cudaDeviceSynchronize();
         in_token = false;
     }
-    ~Impl() { if (in_token) abort(); }
+    ~Impl() {
+        if (pending_layer >= 0) (void)cudaEventSynchronize(prompt_done);
+        if (in_token) abort();
+    }
 };
 
 TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(&reader, reader.shape(), options)) {}
@@ -583,7 +604,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
         }
         const unsigned* permutation = m.physical.size() ? m.physical.get() + l * s.experts : nullptr;
-        if (permutation) {
+        if (!prompt && permutation) {
             ::strix::cuda::core::gather_indices<<<1, 64, 0, st>>>(permutation, ids, m.exported.get(), rows * m.K, s.experts);
             STRIX_CUDA_CHECK(cudaGetLastError());
         }
@@ -602,18 +623,25 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         } hold{m, st};
         auto* history = prompt && rows > 256 && !m.prompt_layers.empty() ? &m.prompt_layers[l] : nullptr;
         if (prompt) {
-            std::vector<std::int32_t> demand(rows * m.K);
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(demand.data(), m.exported.get(), demand.size() * sizeof(std::int32_t),
+            if (m.pending_layer >= 0) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.prompt_done, 0));
+            ::strix::cuda::core::gather_index_set<<<1, 256, 0, st>>>(permutation, ids, m.exported.get(),
+                                                                    rows * m.K, s.experts);
+            STRIX_CUDA_CHECK(cudaGetLastError());
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(m.prompt_bits.value, m.exported.get(), (s.experts / 32 + 1) * sizeof(unsigned),
                                              cudaMemcpyDeviceToHost, st));
-            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
-            // Input staging uses no slot pointers. Queue it on the compute
-            // stream before the cache drains its private copy streams.
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
+            // Neither producer reads slots. Queue both before the CPU needs
+            // the actual union for TierStream's host-only admission API.
             if (shared_expert && !shared_join) shared_expert(st);
             enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
-            std::sort(demand.begin(), demand.end());
-            demand.erase(std::unique(demand.begin(), demand.end()), demand.end());
-            if (demand.front() < 0 || static_cast<unsigned>(demand.back()) >= s.experts)
-                throw std::invalid_argument("invalid prompt expert");
+            STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_fork[l]));
+            m.release_prompt(true);
+            const auto present = [&](unsigned id) { return m.prompt_bits.value[id / 32] & (1U << (id % 32)); };
+            if (present(s.experts)) throw std::invalid_argument("invalid prompt expert");
+            std::vector<std::int32_t> demand;
+            demand.reserve(s.experts);
+            for (unsigned id = 0; id < s.experts; ++id)
+                if (present(id)) demand.push_back(static_cast<std::int32_t>(id));
             ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
             hold.layer = g;
             if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
@@ -702,15 +730,18 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         if (!prediction || prediction->position != prompt_position - rows || prediction->rows != rows) next = nullptr;
         // Freeze the logical slot map before TierStream may republish any
         // non-held entries in this arena. The walks only use the snapshot.
-        if (next == &m) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
+        // A whole-layer hold protects every entry against republication.
+        const bool wait_snapshot = next == &m && history->window(prompt_position, rows).demand.size() != s.experts;
+        if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
         routed(st);
         if (next) {
-            if (next == &m) STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_join[l]));
+            if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_join[l]));
             // make_resident drains only the cache transfer streams. L stays
             // held on the compute stream while L+1 uses other budgeted slots.
             // Release the speculative keep immediately: residency survives it.
             const int layer = static_cast<int>(history->index);
             const auto& ids_next = prediction->demand;
+            if (next != &m) next->release_prompt();
             const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
             if (status == TS_OK) {
                 ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
@@ -720,9 +751,8 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             } else ts_check(status, "prefetch routed prompt");
         }
         if (prompt) {
-            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
-            if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
-            ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release routed prompt");
+            STRIX_CUDA_CHECK(cudaEventRecord(m.prompt_done, st));
+            m.pending_layer = g;
             hold.layer = -1;
         }
     }
@@ -820,6 +850,7 @@ void TierSite::begin_token(cudaStream_t stream) {
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
     if (!m.pairs && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
+    m.release_prompt();
     if (!m.pairs) ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
     m.step = stream;
@@ -1107,6 +1138,7 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
     if (impl_->pairs || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    m.release_prompt();
     const auto E = m.s.experts;
     std::vector<ExpertWeights> weights(std::size_t{m.L} * E);
 #if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
@@ -1188,6 +1220,7 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
     auto& m = *impl_;
     if (m.pairs || !m.groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    m.release_prompt();
 #if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
     const auto E = m.s.experts;
     // Pinned host staging for per-layer slot_of (E * 4 B = 1.5 KiB) and abort flag (4 B), avoiding pageable sync copies.
@@ -1370,6 +1403,7 @@ void TierSite::reset_cache() {
     if (impl_->pairs) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: reset_cache inside a token");
+    m.release_prompt();
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
     ts_check(ts_stats_dg(m.c, &m.before), "stats");  // the per-token deltas start from the rebased counters
@@ -1382,6 +1416,7 @@ void TierSite::reset_cache() {
 std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
     if (impl_->pairs || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     auto& m = *impl_;
+    m.release_prompt();
     std::mt19937_64 rng(seed);
     std::uint32_t bad = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1419,7 +1454,8 @@ std::uint64_t TierSite::host_bytes() const noexcept {
         for (const auto& group : impl_->groups) total += group->host_bytes();
         return total;
     }
-    return impl_->before.blocks * impl_->s.expert_bytes();
+    return impl_->before.blocks * impl_->s.expert_bytes() +
+           (impl_->prompt_bits.value ? (impl_->s.experts / 32 + 1) * sizeof(unsigned) : 0U);
 }
 
 }  // namespace strix::ds41::cuda

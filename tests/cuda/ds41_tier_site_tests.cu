@@ -487,6 +487,9 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
         dc::TierSite mapped(shape, pack, plan);
         run_tier(mapped, 1U, false);
         run_tier(mapped, 1U, false, true);
+        // Repeat the window before entering graph decode. Each arena has
+        // eight usable slots, enough for the six-ID single-row union.
+        run_tier(mapped, 1U, false, true);
         run_tier(mapped, test_rows, true);
         const auto timeline = mapped.collect();
         require(timeline.size() == layers && mapped.stats().disk_reads > 0, "pack file demand and layer order");
