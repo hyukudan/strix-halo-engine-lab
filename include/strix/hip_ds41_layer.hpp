@@ -41,7 +41,7 @@ void enqueue_hc_collapse(const float* hc_stream, const HcMix* mixes, std::uint32
 // out[r][k][i] = post[k] * sub[r][i] + sum_j comb[j][k] * residual[r][j][i] (out may not alias residual).
 // sub_low and sub_high (both or neither): sub[r][i] is (sub + sub_low) + sub_high, as HcSiteView::sub_low.
 void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
-                       float* out, void* stream, const float* sub_low = nullptr, const float* sub_high = nullptr);
+                       float* out, void* stream, const float* sub_low = nullptr, const float* sub_high = nullptr, bool bf16_store = false);
 
 // One launch per hyper-connection site boundary (the decode chain between two sublayers), bitwise the
 // composition of the separate calls:
@@ -118,7 +118,7 @@ struct HcCollapseRoute {
 inline constexpr std::uint32_t hc_site_one_launch_rows = 4;  // previous kernel, measured: one launch wins at 1-4 rows, loses at 8
 inline constexpr std::uint32_t hc_site_fast_one_launch_rows = 8;  // fast kernel
 [[nodiscard]] std::size_t hc_site_counter_count(std::uint32_t rows);
-void enqueue_hc_site(const HcSiteView& view, void* stream);
+void enqueue_hc_site(const HcSiteView& view, void* stream, bool bf16_store = false);
 // Fused RMSNorm (one wave per dot_chunk of the row, n a multiple of 32, n <= 32 * dot_chunk):
 //  input  x[r * x_stride + i], or the collapse of hc_stream (rows x (hc * n)) with mixes[r].pre
 //         (identity pre when mixes is null);
@@ -311,6 +311,8 @@ bool enqueue_q8_0_a8_fast_dense_groups(const Q8A8DensePrefillView& view, unsigne
 // with q8_0_a8_fast_core_supported first, so an expert is either wholly FAST or wholly exact.
 bool q8_0_a8_fast_core_supported(const Q8A8DensePrefillView& view);
 bool enqueue_q8_0_a8_fast_core(const Q8A8DensePrefillView& view, void* stream);
+// One chain per output. With up, the only output is the A8 of clamped SwiGLU.
+bool enqueue_fast_a8(const Q8A8DensePrefillView& view, unsigned groups, const std::uint8_t* up, float limit, void* stream);
 // FAST flash layers (ds41-attn-bf16flash-v1), q_b only: when the FAST dense form takes `view` (the same rule as above),
 // writes the BF16 image of q after RoPE (rope[r] for output row r; view.out_stride elements per row) into `image`
 // instead of view.out and returns true; the flash core reads it through query_op with the bits of the FP32 path.

@@ -799,6 +799,32 @@ void synthetic(std::mt19937& rng) {
                "dense prefill (WMMA) = product_q8_0 bitwise, width=" + std::to_string(width) + " rows=" + std::to_string(many));
     }
 
+    // A row tail crossing the 128-row CTA, multiple output groups, distinct gate/up weights.
+    {
+        constexpr unsigned rows = 131U, width = 256U, count = 96U;
+        Device<std::uint8_t> gate(random_q8(rng, count, width)), up(random_q8(rng, count, width));
+        DevA8 x(host_a8(random_vector(rng, rows * width, 1.0F), rows, width)), ref(rows, count), got(rows, count);
+        Device<float> g(rows * count), u(rows * count), out(rows * count);
+        Q8A8DensePrefillView v;
+        v.weight = gate.p; v.width = v.x_stride = width; v.count = v.out_stride = count; v.rows = rows;
+        v.codes = x.codes.p; v.deltas = x.deltas.p; v.out = g.p;
+        expect(enqueue_q8_0_a8_fast_core(v, nullptr), "fast gate");
+        v.weight = up.p; v.out = u.p;
+        expect(enqueue_q8_0_a8_fast_core(v, nullptr), "fast up");
+        v.weight = gate.p; v.out = out.p;
+        v.a8_codes = got.codes.p; v.a8_deltas = got.deltas.p; v.a8_sums = got.sums.p; v.a8_stride = count;
+        const auto equal = [&] {
+            return same_bits(ref.codes.down(), got.codes.down()) && same_bits(ref.deltas.down(), got.deltas.down()) &&
+                   same_bits(ref.sums.down(), got.sums.down());
+        };
+        enqueue_quantize_a8(g.p, count, rows, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        expect(enqueue_fast_a8(v, 1U, nullptr, 0.0F, nullptr) && equal() && same_bits(g.down(), out.down()), "dense pair A8");
+        enqueue_swiglu_a8(g.p, u.p, rows, count, 3.0F, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        expect(enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr) && equal(), "paired clamped SwiGLU A8");
+        v.exact = true;
+        expect(!enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr), "exact pin declines fused FAST");
+    }
+
     // Dense prefill with the outputs' A8 (o_a -> o_low): every tall form that reports it written gives the outputs of the same
     // call without A8 and the separate enqueue_quantize_a8 of them (GPU against GPU), at an output / A8 stride of two groups'
     // width with the second group's offset (the o_low layout). The second input set overflows some rows (activation deltas

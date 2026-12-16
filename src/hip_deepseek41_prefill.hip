@@ -1046,6 +1046,7 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::uint16_t> router_image;
     Dev<unsigned> router_flags;
     bool projection_wmma = false;
+    bool single_ob = false, dense_a8 = false, shared_a8 = false, hc_bf16 = false;
     int cur = 0;
     bool identity_pre = true;
     Dev<ds41::HcMix> mix_attn, mix_ffn;
@@ -1845,6 +1846,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // a split run, or a whole run below split_min_rows (the half sums' bound below); otherwise every row
     const auto split_stream_rows = storage.split, stream_rows = storage.local;
     // Draft numerical arms, scoped to this prefill instance.
+    m.single_ob = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_SINGLE_OB", false);
+    m.dense_a8 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
+    m.shared_a8 = options.fast_shared && strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
+    m.hc_bf16 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
     m.projection_wmma = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
     if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false)) {
         m.router_image = Dev<std::uint16_t>(H * c.n_routed_experts);
@@ -4602,9 +4607,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             all.exact = pin_exact(layer, ds41::kDenseOa);
                             all.weight = v.weight, all.width = v.width, all.count = c.o_lora_rank, all.rows = n, all.x_stride = QL;
                             all.codes = m.ocodes.p, all.deltas = m.odeltas.p, all.out = m.o_low.p, all.out_stride = OLL;
-                            const bool batched = ds41::enqueue_q8_0_a8_fast_dense_groups(
+                            if (m.dense_a8 && !m.dense_exact && n >= ds41::fast_profile::dense_min_rows()) {
+                                all.a8_codes = m.olcodes.p;
+                                all.a8_deltas = m.oldeltas.p;
+                                all.a8_sums = m.olsums.p;
+                                all.a8_stride = OLL;
+                                o_low_quantized = ds41::enqueue_fast_a8(all, groups, nullptr, 0.0F, st);
+                            }
+                            const bool batched = o_low_quantized || ds41::enqueue_q8_0_a8_fast_dense_groups(
                                 all, groups, std::size_t{c.o_lora_rank} * (v.width / 32U) * 34U, st);
-                            o_low_quantized = o_low_a8 && !batched;
+                            o_low_quantized = o_low_quantized || (o_low_a8 && !batched);
                             for (unsigned g = 0; !batched && g < groups; ++g) {
                                 ds41::Q8A8DensePrefillView d;
                                 d.weight = q8_rows(v.weight, std::size_t{g} * c.o_lora_rank, v.width);
@@ -4669,6 +4681,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         } else if (fast_o_b) {
                             v.width = OL;  // the whole K in one GEMM
                             m.fast(&v, 1U, n, nullptr, 0U, m.o_low.p, st);
+                        } else if (split && m.single_ob && !fp16_o_b && !m.dense_exact && !v.exact &&
+                                   n >= ds41::fast_profile::dense_min_rows() && OLL == OL && OL == 8192U) {
+                            v.width = OL;
+                            v.codes = m.olcodes.p;
+                            v.deltas = m.oldeltas.p;
+                            if (!ds41::enqueue_q8_0_a8_fast_core(v, st)) {
+                                v.width = OL / 2U;
+                                v.k_parts = 2U;
+                                m.dense(v, m.o_low.p, st, false);
+                            }
                         } else if (!fp16_o_b && prefill_o_b_one()) {
                             v.k_parts = 2U;  // h0 + h1, one call
                             v.codes = m.olcodes.p;
@@ -4753,12 +4775,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.collapse_out = m.x.p + std::size_t{o0} * H;
                     hc_collapsed = true;
                 }
-                ds41::enqueue_hc_site(v, st);
+                ds41::enqueue_hc_site(v, st, m.hc_bf16 && !m.dense_exact);
                 hc_mixed = true;
             } else if (no > 0U)
                 ds41::enqueue_hc_expand(sub, stream_now() + std::size_t{o0} * stream_row,
                                         (s.site == "attn" ? m.mix_attn.p : m.mix_ffn.p) + o0, no, H, m.streams[next].p + std::size_t{o0} * stream_row,
-                                        st, sub_low, sub_high);
+                                        st, sub_low, sub_high, m.hc_bf16 && !m.dense_exact);
             settle_sum(false);  // the terms are read (stream order): the staged half-sum lease goes back
             m.cur = next;
             if (s.site == "ffn") {
@@ -4925,6 +4947,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             const std::uint32_t n = std::min(kSharedFastRows, no - r);
                             const std::int8_t* c0 = xc + std::size_t{r} * H;
                             const float* d0 = xd + std::size_t{r} * H / 32U;
+                            if (m.shared_a8 && !m.dense_exact) {
+                                auto gu = product(wg, H, I, c0, d0, m.sh_gate.p, n);
+                                gu.a8_codes = m.sh_codes.p + std::size_t{r} * I;
+                                gu.a8_deltas = m.sh_deltas.p + std::size_t{r} * I / 32U;
+                                gu.a8_sums = m.sh_sums.p + std::size_t{r} * I / 32U;
+                                gu.a8_stride = I;
+                                if (ds41::enqueue_fast_a8(gu, 1U, wu, static_cast<float>(c.swiglu_limit), st)) continue;
+                            }
                             (void)ds41::enqueue_q8_0_a8_fast_core(product(wg, H, I, c0, d0, m.sh_gate.p, n), st);
                             (void)ds41::enqueue_q8_0_a8_fast_core(product(wu, H, I, c0, d0, m.sh_up.p, n), st);
                             ds41::enqueue_swiglu_a8(m.sh_gate.p, m.sh_up.p, n, I, static_cast<float>(c.swiglu_limit),
