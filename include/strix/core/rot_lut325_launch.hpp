@@ -149,6 +149,14 @@ struct PairList {
 
 inline constexpr unsigned kWmmaChunk = 32U;
 
+// Direct walks have one pair per group. For compacted walks the host
+// knows capacity only. Avoid reading back device counts to select a tile.
+[[nodiscard]] constexpr bool split_candidate(bool compacted, unsigned pairs, unsigned experts,
+                                             unsigned lanes, bool pipeline) noexcept {
+    return compacted && !pipeline && experts != 0U && lanes >= 2U && lanes <= 16U &&
+           pairs > std::uint64_t{kWmmaChunk} * experts;
+}
+
 // Bound the private prompt workspace independently of decode. A descriptor
 // covers at most one WMMA tile, not an entire prompt window.
 [[nodiscard]] constexpr unsigned prefill_window_rows(unsigned rows, unsigned cap = 256U) noexcept {

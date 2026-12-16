@@ -11,7 +11,7 @@ namespace strix::hip_rot_lut325 {
 }
 
 [[nodiscard]] inline int wmma_tile_mode() {
-    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split"}, 0);
+    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto"}, 0);
     return mode;
 }
 

@@ -435,8 +435,11 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
                         panels, s.groups(), 1U};
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
     const int mode = wmma_tile_mode();
-    const bool short_tiles = mode == 1 || (mode == 2 && rl::prefer_m16(a.pairs.pairs, s.experts));
     static const bool pipeline = envcfg::flag("STRIX_ROT_LUT_WMMA_PIPELINE", false, EnvFlagMatch::exact);
+    const bool split_tiles = mode == 3 || (mode == 4 && rl::split_candidate(
+        a.pairs.count != nullptr, a.pairs.pairs, s.experts, s.lanes(), pipeline));
+    const bool short_tiles = mode == 1 || (mode == 2 && rl::prefer_m16(a.pairs.pairs, s.experts)) ||
+                             (mode == 4 && !split_tiles);
     const auto dispatch = [&]<bool Pipeline>() {
         if (short_tiles && s.lanes() >= 4U)
             wmma_walk_a8<Ops, Epilogue, Pipeline, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
@@ -446,9 +449,9 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
         else if (s.lanes() == 2U) wmma_walk_a8<Ops, Epilogue, Pipeline, 2U><<<grid, kThreads, 0, stream>>>(w);
         else wmma_walk_a8<Ops, Epilogue, Pipeline, 1U><<<grid, kThreads, 0, stream>>>(w);
     };
-    if (mode == 3 && !pipeline && s.lanes() >= 4U && s.lanes() <= 16U)
+    if (split_tiles && !pipeline && s.lanes() >= 4U && s.lanes() <= 16U)
         wmma_walk_a8<Ops, Epilogue, false, 4U, 32U, 2U * kThreads, true><<<grid, 2U * kThreads, 0, stream>>>(w);
-    else if (mode == 3 && !pipeline && s.lanes() == 2U)
+    else if (split_tiles && !pipeline && s.lanes() == 2U)
         wmma_walk_a8<Ops, Epilogue, false, 2U, 32U, kThreads, true><<<grid, kThreads, 0, stream>>>(w);
     else if (pipeline) dispatch.template operator()<true>();
     else dispatch.template operator()<false>();
