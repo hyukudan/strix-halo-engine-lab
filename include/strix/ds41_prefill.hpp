@@ -207,6 +207,12 @@ inline std::uint32_t bounded_moe_window_rows(std::uint32_t base, std::uint32_t c
     const auto rows = automatic ? moe_window_rows(base, chunk, pass_rows, cap) : base;
     return task_cap != 0U && task_cap < rows ? task_cap : rows;
 }
+inline constexpr std::uint32_t kAutoJointRows = 1024U;
+// The padded send starts immediately after the live peer rows. Only the live
+// peer rows are unpacked, even when the local rank sends more rows.
+[[nodiscard]] constexpr bool joint_input_fits(std::uint32_t peer, std::uint32_t own, std::size_t capacity) {
+    return std::uint64_t{peer} + (peer > own ? peer : own) <= capacity;
+}
 // moe_joint_layer: one expert pass over [peer rows; own rows] when the LAYER's rows (peer + own, the same on both ranks)
 // are at most max_rows (0: never). The two-pass form overlaps the peer rows' half sums with the own rows but reads every
 // expert twice; below max_rows the saved reads outweigh the exposed half-sum wire (rows x hidden x 4 B over the link).

@@ -228,10 +228,12 @@ public:
     // set [peer; own], in chunks of chunk_rows rows: one route build and one expert pass per chunk, then the half sums of
     // the chunk's peer rows (into out_peer[row]) BEFORE those of its own rows (into out_own[row]); peer_done (optional)
     // is recorded on the stream right after the last peer row's half sum, so their send can start there. Every row
-    // gets the same bits as enqueue_half on its own set. Inputs are copied into scratch kept by this object.
+    // gets the same bits as enqueue_half on its own set. Contiguous single-window inputs bypass scratch.
+    // on_peer_ready runs once after the peer event is queued and before any local reduction.
     // slot_pass (optional): the expert pass of each joint chunk is that routed pass instead of this class's (half_from_slots).
     void enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                            float* out_own, void* stream, void* peer_done = nullptr, const SlotPass* slot_pass = nullptr);
+                            float* out_own, void* stream, void* peer_done = nullptr, const SlotPass* slot_pass = nullptr,
+                            const std::function<void()>* on_peer_ready = nullptr);
     // Selector between the decode window kernels (batches of 8 entries) and the WMMA kernels (batches of 16), the same
     // declared products, so the same bits. Default (STRIX_DS41_PREFILL_SELECT=hist): per owned expert, from its real
     // entry count in the chunk: at most window_mean entries -> window kernels, else WMMA; both run in the chunk. "mean":

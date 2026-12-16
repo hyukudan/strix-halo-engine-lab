@@ -281,9 +281,15 @@ void test_moe_growth() {
 
 void test_moe_schedule() {
     using strix::ds41::moe_joint_layer;
+    using strix::ds41::kAutoJointRows;
+    using strix::ds41::joint_input_fits;
+    expect(moe_joint_layer(511, 513, kAutoJointRows) && !moe_joint_layer(512, 513, kAutoJointRows) &&
+           !moe_joint_layer(1024, 1024, kAutoJointRows), "automatic joint crossover");
+    expect(joint_input_fits(511, 513, 1024) && !joint_input_fits(513, 511, 1024) &&
+           joint_input_fits(513, 511, 1026) && joint_input_fits(0, 512, 512), "joint padded send bounds");
     using strix::ds41::moe_window_rows;
     constexpr auto window = strix::core::rot_lut325::prefill_window_rows(4096U, 2048U);
-    expect(!moe_joint_layer(2048, 2048, 1024) && 2048U <= window && 4096U > window,
+    expect(!moe_joint_layer(2048, 2048, kAutoJointRows) && 2048U <= window && 4096U > window,
            "rot-lut: peer and own each fit one window, with a separate peer half-sum");
     // 11,594 rows split 5,795 / 5,800: one window of 6,144 rows instead of two of 4,096; never below the configured window
     expect(moe_window_rows(4096, 1024, 5800, 8192) == 6144U, "moe window: the pass rows in whole chunks");

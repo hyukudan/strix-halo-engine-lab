@@ -306,9 +306,11 @@ struct LayerTemps {
         temp(oldeltas, C * OL / 32U, attention, attention);
         temp(olsums, C * OL / 32U, attention, attention);
         temp(scores, R * c.n_routed_experts, ffn, ffn);
-        temp(sh_codes, R * I, ffn, ffn);
-        temp(sh_deltas, R * I / 32U, ffn, ffn);
-        temp(sh_sums, R * I / 32U, ffn, ffn);
+        // Joint split passes may run the shared expert after writing half_own.
+        const Phase shared_first = opts.world == 2U && opts.row_split && opts.hybrid_banks ? sum : ffn;
+        temp(sh_codes, R * I, shared_first, ffn);
+        temp(sh_deltas, R * I / 32U, shared_first, ffn);
+        temp(sh_sums, R * I / 32U, shared_first, ffn);
         temp(shared, R * H, sum, ffn);
         if (opts.world == 2U) {
             // The input gather can overlap the shared expert. Its unpack
@@ -1086,7 +1088,7 @@ struct DevicePrefill::Impl : LayerTemps {
         overlap = !(v != nullptr && v[0] == '0');
         split_min_rows = split_threshold(req);
         joint_max_rows = req.joint_max_rows;
-        // A wide external bank can take a whole split piece without
+        // Allow narrow joint layers on external banks without
         // overriding the D1 admission contract for ordinary MoE windows.
         wide_joint = req.hybrid_banks && req.joint_max_rows == PrefillOptions{}.joint_max_rows &&
                      !::strix::levers::raw("STRIX_DS41_PREFILL_JOINT") &&
@@ -1843,7 +1845,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                      m.external_moe_only ? bank_rows : options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U,
                      m.slot_offset ? "residual" : m.external_raw.p ? "arena" : "allocated",
                      static_cast<unsigned long long>(saved), static_cast<unsigned long long>(m.raw_growth),
-                     m.wide_joint && m.external_moe_only && bank_rows >= 2048U ? 1U : 0U);
+                     m.wide_joint && m.external_moe_only && bank_rows != 0U ? 1U : 0U);
     }
     if (m.distributed()) {
         const auto split_rows = storage.split;
@@ -3087,7 +3089,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             opt.rank = me;
             opt.epoch = generation;  // a stale peer Channel is refused by its first trailer, not by the drain deadline
             opt.stream = st;
-            opt.capacity = std::size_t{16} << 20U;
+            opt.capacity = std::max(std::size_t{16} << 20U, m.half_own.n * sizeof(float));
             opt.depth = 4;
             return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
         });
@@ -3139,7 +3141,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         return pf;
     };
-    const auto exchange_fields = [&](std::initializer_list<Field> fields, std::uint32_t own_rows, std::uint32_t peer_rows, std::uint32_t layer) {
+    const auto exchange_fields = [&](std::initializer_list<Field> fields, std::uint32_t own_rows, std::uint32_t peer_rows,
+                                     std::uint32_t layer, bool contiguous = false) {
         if (!m.pack || fields.size() == 1U) {
             for (const auto& f : fields) exchange_rows(f.own, own_rows, f.dst, peer_rows, f.row_bytes, layer);
             return;
@@ -3152,7 +3155,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, us, pf, m.pack_send.p);
         check(hipGetLastError(), "pack rows");
         exchange_rows(m.pack_send.p, n, m.pack_recv.p, n, std::size_t{pf.stride} * 4U, layer);
-        hipLaunchKernelGGL(unpack_rows_kernel, dim3(n), dim3(256), 0, us, pf, m.pack_recv.p);
+        if (contiguous && !peer_rows) return;
+        hipLaunchKernelGGL(unpack_rows_kernel, dim3(contiguous ? peer_rows : n), dim3(256), 0, us, pf, m.pack_recv.p);
         check(hipGetLastError(), "unpack rows");
     };
     const auto join_gather = [&] {
@@ -3215,7 +3219,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool skip_norm_sums = !baseline_run &&
         strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
     const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
-                               strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", false, strix::EnvFlagMatch::exact);
+                               strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", m.external_moe_only, strix::EnvFlagMatch::exact);
+    const std::uint32_t auto_joint_cap = m.wide_joint && m.external_moe_only ? ds41::kAutoJointRows : 0U;
+    bool want_joint = false, compact_input = false;
+    std::uint32_t* route_ids = nullptr;
+    float* route_weights = nullptr;
+    std::function<void()> deferred_shared;
     bool staged_on_comm = false;
     std::uint32_t moe_input_rows = 0;  // > 0: a staged MoE input is on the wire (rows of the message)
     // both ranks take the same path (staged_gather and the buffer size are the same on both): the same messages
@@ -3228,14 +3237,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         if (fork_input) start_gather();
         const hipStream_t producer = fork_input ? m.comm_stream : st;
         const auto group = rotated ? 64U : 32U;
-        const std::size_t p0 = local_of(peer, R.o0);
+        const std::size_t p0 = compact_input ? 0U : local_of(peer, R.o0);
         const std::size_t offset = std::size_t{own0} * H;
         if (rotated) {
             // The next residual is dead until FFN hc_post. Keep the shared
             // expert's A8g32 input intact while the rotated rows cross.
             auto* spare = m.streams[1 - m.cur].p;
-            auto* codes = reinterpret_cast<std::int8_t*>(spare);
-            auto* steps = spare + std::size_t{n} * H / sizeof(float);
+            const std::size_t peer_elements = std::size_t{Tp - local_of(peer, R.o0)} * H;
+            auto* codes = compact_input ? m.peer_xcodes.p + peer_elements : reinterpret_cast<std::int8_t*>(spare);
+            auto* steps = compact_input ? m.peer_xdeltas.p + peer_elements / group : spare + std::size_t{n} * H / sizeof(float);
             const auto size = std::size_t{own_rows} * H;
             if (own_rows)
                 check(hip_rot_lut325::stage_a8({own_rows, H, {m.x.p + offset, size}, {codes, size},
@@ -3248,15 +3258,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         const auto fields = {Field{routed_codes, m.peer_xcodes.p + p0 * H, H},
                              Field{routed_steps, m.peer_xdeltas.p + p0 * H / group, H / group * 4U},
-                             Field{m.ids.p + std::size_t{own0} * K, m.peer_ids.p + p0 * K, K * 4U},
-                             Field{m.route_w.p + std::size_t{own0} * K, m.peer_route_w.p + p0 * K, K * 4U}};
+                             Field{route_ids, m.peer_ids.p + p0 * K, K * 4U},
+                             Field{route_weights, m.peer_route_w.p + p0 * K, K * 4U}};
         moe_input_pack = pack_of(fields);
         const auto& pf = moe_input_pack;
         const std::size_t bytes = std::size_t{n} * pf.stride * 4U;
         auto* send = m.staged_gather && m.pack && n > 0U ? static_cast<std::uint32_t*>(prefill_wire.send_staging(bytes)) : nullptr;
         if (send == nullptr) {
             if (!fork_input) start_gather();
-            if (rotated) exchange_fields(fields, own_rows, Tp - local_of(peer, R.o0), layer);
+            if (rotated) exchange_fields(fields, own_rows, Tp - local_of(peer, R.o0), layer, compact_input);
             return;
         }
         hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, producer, pf, send);
@@ -4729,6 +4739,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             break;
         }
         case Op::router: {
+            const std::uint32_t peer_count = split ? Tp - local_of(peer, R0.o0) : 0U;
+            want_joint = split && (m.moe_joint || joint_sel || ds41::moe_joint_layer(peer_count, no, auto_joint_cap) ||
+                (prefill_joint_layer() && ds41::moe_joint_layer(peer_count, no, prefill_joint_layer_rows())));
+            // Reuse the peer arrays as [peer; own] without growing the arena. The send reads
+            // max(np, no) rows, but unpack must never write padding over the first own row.
+            compact_input = want_joint && m.pack && m.external_moe_only && m.routed_rot_lut.replaces(layer) &&
+                            peer_count + no <= m.routed_rot_lut.capacity() && ds41::joint_input_fits(peer_count, no, m.peer_xcodes.n / H);
+            const std::size_t route_at = std::size_t{compact_input ? peer_count : o0} * K;
+            route_ids = (compact_input ? m.peer_ids.p : m.ids.p) + route_at;
+            route_weights = (compact_input ? m.peer_route_w.p : m.route_w.p) + route_at;
             if (no == 0U) {
                 if (m.options.routing_loads) result.routing_loads.emplace_back(c.n_routed_experts, 0U);
                 if (split) begin_moe_input(R0, o0, no, layer);  // nothing of this rank's crosses, but the gather still pairs with the peer's
@@ -4746,13 +4766,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             v.top_k = K;
             v.route_scale = static_cast<float>(c.routed_scaling_factor);
             v.scores = m.scores.p;
-            v.ids = m.ids.p + std::size_t{o0} * K;
-            v.weights = m.route_w.p + std::size_t{o0} * K;
+            v.ids = route_ids;
+            v.weights = route_weights;
             ds41::enqueue_prefill_router(v, st);
-            if (m.options.trace) trace_router = download(m.ids.p + std::size_t{o0} * K, std::size_t{no} * K, st);
+            if (m.options.trace) trace_router = download(route_ids, std::size_t{no} * K, st);
             if (split) begin_moe_input(R0, o0, no, layer);  // the MoE input of this rank's rows is ready; the shared expert runs while it crosses
             if (m.options.routing_loads) {  // per-expert entries of this layer's output rows
-                const auto ids = download(m.ids.p + std::size_t{o0} * K, std::size_t{no} * K, st);
+                const auto ids = download(route_ids, std::size_t{no} * K, st);
                 std::vector<std::uint32_t> load(c.n_routed_experts, 0U);
                 for (const auto e : ids) ++load[e];
                 result.routing_loads.push_back(std::move(load));
@@ -4761,7 +4781,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         case Op::shared_expert: {
             if (no == 0U) break;
-            sync_time(moe_s, [&] {
+            const auto run_shared = [&, o0, no] {
                 if (const auto* gate = m.trellis_site(s.weights[0])) {
                     // STRIX_DS41_TRELLIS_PREFILL: the batch forward's whole shared expert (gate, up, clamped SwiGLU in F32,
                     // down) from the F32 normed x, kTrellisSharedRows rows at a time
@@ -4857,7 +4877,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 dv.deltas = m.sh_deltas.p;
                 dv.out = m.shared.p + std::size_t{o0} * H;
                 ds41::enqueue_prefill_down(ds41::WeightFormat::q8_0, dv, st);
-            });
+            };
+            // The plan step is stable. Capture its row bounds by value across dispatch iterations.
+            if (want_joint && overlap_input && staged_on_comm && moe_input_rows && m.staged_half &&
+                m.external_moe_only && no + (Tp - local_of(peer, R0.o0)) <= m.routed_rot_lut.capacity())
+                deferred_shared = run_shared;
+            else
+                sync_time(moe_s, run_shared);
             break;
         }
         case Op::routed_experts:
@@ -4997,8 +5023,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 ds41::PrefillMoeInputs in;
                 in.source_rows = m.x.p + std::size_t{o0} * H;
                 in.rows = no;
-                in.ids = m.ids.p + std::size_t{o0} * K;
-                in.weights = m.route_w.p + std::size_t{o0} * K;
+                in.ids = route_ids;
+                in.weights = route_weights;
                 in.codes = m.xcodes.p + std::size_t{o0} * H;
                 in.deltas = m.xdeltas.p + std::size_t{o0} * H / 32U;
                 in.shared = m.shared.p + std::size_t{o0} * H;
@@ -5035,7 +5061,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (split) {
                     // the MoE input of the peer's output rows; this rank's half of the peer's rows first, sent while this
                     // rank's own rows run; the peer's half of this rank's rows comes back; y = (shared + low) + high
-                    const std::uint32_t p0 = local_of(peer, R0.o0), np = Tp - p0;
+                    const std::uint32_t np = Tp - local_of(peer, R0.o0), p0 = compact_input ? 0U : Tp - np;
                     if (w.external_slots) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
@@ -5044,8 +5070,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         // Local routed codes and scales must also be ready on st.
                         if (staged_on_comm) join_gather();
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
-                        hipLaunchKernelGGL(unpack_rows_kernel, dim3(moe_input_rows), dim3(256), 0, st, moe_input_pack, recv);
-                        check(hipGetLastError(), "unpack rows");
+                        if (np) {
+                            hipLaunchKernelGGL(unpack_rows_kernel, dim3(np), dim3(256), 0, st, moe_input_pack, recv);
+                            check(hipGetLastError(), "unpack rows");
+                        }
                         moe_input_exchange->release(st);
                         moe_input_exchange.reset();
                         moe_input_rows = 0;
@@ -5054,8 +5082,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     } else {
                         exchange_fields({Field{m.xcodes.p + std::size_t{o0} * H, m.peer_xcodes.p + std::size_t{p0} * H, H},
                                          Field{m.xdeltas.p + std::size_t{o0} * H / 32U, m.peer_xdeltas.p + std::size_t{p0} * H / 32U, H / 32U * 4U},
-                                         Field{m.ids.p + std::size_t{o0} * K, m.peer_ids.p + std::size_t{p0} * K, K * 4U},
-                                         Field{m.route_w.p + std::size_t{o0} * K, m.peer_route_w.p + std::size_t{p0} * K, K * 4U}},
+                                         Field{route_ids, m.peer_ids.p + std::size_t{p0} * K, K * 4U},
+                                         Field{route_weights, m.peer_route_w.p + std::size_t{p0} * K, K * 4U}},
                                         no, np, layer);
                         join_gather();
                     }
@@ -5067,11 +5095,6 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     pin.deltas = m.peer_xdeltas.p + std::size_t{p0} * H / (w.external_slots ? 64U : 32U);
                     // both ranks send max(np, no) rows (the same message size); staged: in one message
                     const std::uint32_t nmax = std::max(np, no);
-                    // joint expert pass: the run rule (joint_sel: T <= joint_max_rows, or the group pass) or, with the joint-layer lever, the LAYER's rows
-                    // (np + no, the same on both ranks): the cone layers' second pass reads every expert again for few rows
-                    const bool want_joint = m.moe_joint || joint_sel ||
-                        (m.wide_joint && m.external_moe_only && m.routed_rot_lut.capacity() >= 2048U) ||
-                        (prefill_joint_layer() && ds41::moe_joint_layer(np, no, prefill_joint_layer_rows()));
                     const bool joint = want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
                     const std::size_t half_bytes = std::size_t{nmax} * H * 4U;
@@ -5091,8 +5114,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!staged) peer_half = m.half_other.p;
                     if (joint) {  // one expert pass over [peer rows; own rows], the peer rows' half sums first
                         cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
-                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0], external ? &slot_pass : nullptr);
-                        if (staged) prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
+                        const std::function<void()> post_peer = [&] {
+                            prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
+                        };
+                        moe.enqueue_half_joint(pin, in, moe_half, peer_half, m.half_own.p, st, m.half_ready[0],
+                                               external ? &slot_pass : nullptr, staged ? &post_peer : nullptr);
                     } else {  // task units: one per chunk pass (chunks(np) + chunks(no): the same count on both ranks)
                         for (std::uint32_t ch = 0; ch < pieces(np); ++ch) {
                             cut(PrefillUnitLevel::finest, s.layer, "moe.peer");
@@ -5105,6 +5131,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             cut(PrefillUnitLevel::finest, s.layer, "moe.own");
                             half_piece(in, ch, m.half_own.p);
                         }
+                    }
+                    if (deferred_shared) {
+                        deferred_shared();
+                        deferred_shared = {};
                     }
                     // task: the half sums' exchange and the canonical sum as their own unit (two-pass form: the joint
                     // pass is one unit already); the same place on both ranks

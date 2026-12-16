@@ -859,7 +859,15 @@ void check_chunked(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top
                 op.fill_pattern(); oo.fill_pattern();
                 hipEvent_t done{};
                 check(hipEventCreate(&done), "event");
-                moe.enqueue_half_joint(peer, own, which, op.data, oo.data, nullptr, done);
+                const auto untouched = oo.download();
+                unsigned posts = 0;
+                const std::function<void()> post_peer = [&] {
+                    ++posts;
+                    check(hipEventSynchronize(done), "joint peer ready");
+                    expect(bit_mismatches(oo.download(), untouched) == 0U, label + ": joint posted after own reduction");
+                };
+                moe.enqueue_half_joint(peer, own, which, op.data, oo.data, nullptr, done, nullptr, &post_peer);
+                expect(posts == 1U && moe.has_joint() == (chunk < rows), label + ": joint post count or scratch allocation");
                 check(hipDeviceSynchronize(), "joint");
                 (void)hipEventDestroy(done);
                 const auto& ref = which == 0U ? ref0 : ref1;
