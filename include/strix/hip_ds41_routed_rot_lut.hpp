@@ -270,17 +270,18 @@ public:
         }
 
         const bool use_wmma = rows >= kWmmaRowThreshold;
-        const unsigned tile_rows = use_wmma ? core::rot_lut325::kWmmaChunk : 0U;
+        const unsigned tile_rows = use_wmma ? hip_rot_lut325::wmma_tile_rows() : 0U;
         const unsigned chunk = use_wmma ? core::rot_lut325::kWmmaChunk : (rows == 1U ? 1U : 4U);
         const unsigned max_groups =
-            use_wmma ? std::min(P, bank_experts_ + P / core::rot_lut325::kWmmaChunk) : std::min(P, bank_experts_);
+            use_wmma ? std::min(P, bank_experts_ + P / tile_rows) : std::min(P, bank_experts_);
         core::rot_lut325::CompactPairsLaunch compact{
             ids, P, top_k_, expert_first_, expert_end_, tile_rows,
             plan_count_, plan_experts_, plan_begins_, plan_rows_, plan_slots_, nullptr};
         if (!built || !bind_rot_lut_routes(compact, *built))
             hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
 
-        const core::rot_lut325::PairList wide_pairs{compact.count, compact.experts, compact.begins, compact.rows, max_groups, P, false};
+        const core::rot_lut325::PairList wide_pairs{
+            compact.count, compact.experts, compact.begins, compact.rows, max_groups, P, false, nullptr, total_experts_};
         launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
         hip_check_prefixed(
             "ds41 routed rot-lut: ",
@@ -288,7 +289,7 @@ public:
                                      stream),
             "activation stage_a8");
         const core::rot_lut325::PairList down_pairs{
-            compact.count, compact.experts, compact.begins, nullptr, max_groups, P, true, compact.slots};
+            compact.count, compact.experts, compact.begins, nullptr, max_groups, P, true, compact.slots, total_experts_};
         launch_down(lb, P, a_n, y_n, raw_out, down_pairs, chunk, stream);
     }
 

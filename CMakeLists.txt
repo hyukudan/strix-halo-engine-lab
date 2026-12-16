@@ -6299,7 +6299,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # Schedule switches are cached on first use. Exercise each in a fresh process.
         foreach(bits IN ITEMS 275 325)
             set(moe_test strix-hip-rot-lut${bits}-moe-tests)
-            foreach(mode IN ITEMS 1 auto split pipeline)
+            foreach(mode IN ITEMS 1 auto split pipeline bm64)
                 set(tile "${mode}")
                 set(pipe 0)
                 if(mode STREQUAL "pipeline")

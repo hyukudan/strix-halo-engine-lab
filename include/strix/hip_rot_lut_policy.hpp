@@ -10,9 +10,15 @@ namespace strix::hip_rot_lut325 {
     return core::rot_lut325::prefill_window_rows(rows, 256U << mode);
 }
 
+inline constexpr int kBm64Mode = 5;
+
 [[nodiscard]] inline int wmma_tile_mode() {
-    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto"}, 0);
+    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto", "bm64"}, 0);
     return mode;
+}
+
+[[nodiscard]] inline unsigned wmma_tile_rows() {
+    return wmma_tile_mode() == kBm64Mode ? 64U : core::rot_lut325::kWmmaChunk;
 }
 
 }  // namespace strix::hip_rot_lut325

@@ -14,6 +14,7 @@
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
+#include "strix/core/rot_lut275.hpp"
 #include "strix/hip_rot_lut_policy.hpp"
 
 #include <type_traits>
@@ -421,6 +422,171 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 
 #undef STRIX_WMMA_SCHED_BARRIER
 
+// One complete panel per wave. Each consumer owns two adjacent K buckets,
+// kept independent through the last step to preserve the integer walk's tree.
+template <class Ops, class Epilogue, unsigned L>
+__global__ __launch_bounds__(256, 4) __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
+    using Format = typename Ops::Format;
+    constexpr unsigned M = Epilogue::kMatrices;
+    constexpr unsigned N = 256U / L;
+    constexpr unsigned pairs_per_n = L / 2U;
+    static_assert((M == 2 && L == 16) || (M == 1 && (L == 4 || L == 2)));
+    const unsigned group = blockIdx.y;
+    if (group >= *w.pairs.count) return;
+    const unsigned first = w.pairs.begins[group], count = w.pairs.begins[group + 1U] - first;
+    const unsigned expert = w.pairs.experts[group];
+    const unsigned tid = threadIdx.x, lane = tid % 32U;
+    const unsigned n0 = blockIdx.x * N;
+    if (expert >= w.experts) {
+        for (unsigned i = tid; i < count * N; i += 256U)
+            w.out[std::size_t{w.pairs.destination(first + i / N)} * w.rows + n0 + i % N] = __int_as_float(0x7fc00000);
+        return;
+    }
+    // Keep per-phase address calculations local instead of carrying every
+    // LDS offset and VMEM address across all 64 live accumulators.
+    const auto local_tid = [=]() {
+        unsigned id = tid;
+        asm volatile("" : "+v"(id));
+        return id;
+    };
+    __shared__ union Scratch {
+        iu8::Fragment b[4][256];
+        float partial[4][4][8][32];
+    } scratch;
+    __shared__ float scales[256];
+    // Stream the two halves of L=16 separately to stay below 32 KiB.
+    constexpr unsigned planes = L == 16U ? 8U : L;
+    __shared__ iu8::Fragment a[planes][4][16];
+    __shared__ float steps[planes][16];
+    __shared__ unsigned inputs[64];
+    __shared__ float gate[M == 2 ? 4 : 1][8][32];
+
+    #pragma unroll 1
+    for (unsigned base = 0; base < count; base += 64U) {
+        const unsigned live_m16 = (count - base + 15U) / 16U;
+        if (tid < 64U) {
+            const unsigned p = first + base + (base + tid < count ? tid : 0U);
+            inputs[tid] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (unsigned m = 0; m < M; ++m) {
+            float sum[4][2][8]{};
+            const std::size_t panel = (std::size_t{expert} * w.panels + blockIdx.x * 8U + local_tid() / 32U) * w.ksteps;
+            const auto* tiles = w.tiles[m] + panel * Format::kTileBytes;
+            auto next = Format::load(tiles, lane);
+            #pragma unroll 1
+            for (unsigned step = 0; step < w.ksteps; ++step) {
+                const auto words = next;
+                const unsigned producer = local_tid();
+                const unsigned cell = (producer % L) * N + producer / L;
+                scales[cell] = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
+                scratch.b[0][cell] = decode_b_fragment<Format, Ops, 0>(words);
+                scratch.b[1][cell] = decode_b_fragment<Format, Ops, 1>(words);
+                scratch.b[2][cell] = decode_b_fragment<Format, Ops, 2>(words);
+                scratch.b[3][cell] = decode_b_fragment<Format, Ops, 3>(words);
+
+                #pragma unroll
+                for (unsigned t = 0; t < 4U; ++t) {
+                    if (t && t >= live_m16) break;
+                    #pragma unroll
+                    for (unsigned j = 0; j < 2; ++j) {
+                        if (L == 16U || j == 0U) {
+                            // Four neighboring threads fetch one A group.
+                            #pragma unroll 1
+                            for (unsigned i = local_tid(); i < 16U * planes * 4U; i += 256U) {
+                                const unsigned row = i / (4U * planes), slot = i / 4U % planes;
+                                const unsigned g = step * L + (L == 16U ? slot * 2U + j : slot);
+                                const auto at = std::size_t{inputs[t * 16U + row]} * w.groups + g;
+                                a[slot][i % 4U][row] =
+                                    reinterpret_cast<const iu8::Fragment*>(w.codes + at * rl::kGroup)[i % 4U];
+                                if (i % 4U == 0U) steps[slot][row] = w.steps[at];
+                            }
+                            __syncthreads();
+                        }
+                        // Start the next panel after the first activation fence.
+                        if (t == 0U && j == 0U && step + 1U < w.ksteps)
+                            next = Format::load(tiles + std::size_t{step + 1U} * Format::kTileBytes, lane);
+                        const unsigned consumer = local_tid();
+                        const unsigned col = consumer / (32U * pairs_per_n) * 16U + consumer % 16U;
+                        const unsigned k = consumer / 32U % pairs_per_n * 2U + j;
+                        const unsigned slot = L == 16U ? k / 2U : k, b = k * N + col;
+                        // Unit float spacing throughout bias +/- 64*127*127.
+                        iu8::Accumulator dot;
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e) dot[e] = rl::kDotBias;
+                        auto av = a[slot][0][consumer % 16U], bv = scratch.b[0][b];
+                        #pragma unroll
+                        for (unsigned f = 1; f < 4; ++f) {
+                            const auto an = a[slot][f][consumer % 16U], bn = scratch.b[f][b];
+                            dot = iu8::signed_k16(av, bv, dot);
+                            av = an;
+                            bv = bn;
+                        }
+                        dot = iu8::signed_k16(av, bv, dot);
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e) {
+                            const float d = __int_as_float(dot[e]) - rl::kDotBiasFloat;
+                            const float s = scales[b] * steps[slot][2U * e + consumer / 16U % 2U];
+                            sum[t][j][e] = fmaf(d, s, sum[t][j][e]);
+                        }
+                        // Consume each completed group before reusing the activation plane.
+                        asm volatile("" : : "v"(sum[t][j][0]), "v"(sum[t][j][1]), "v"(sum[t][j][2]),
+                                     "v"(sum[t][j][3]), "v"(sum[t][j][4]), "v"(sum[t][j][5]),
+                                     "v"(sum[t][j][6]), "v"(sum[t][j][7]));
+                        if (L == 16U || j == 1U) __syncthreads();
+                    }
+                }
+            }
+            const unsigned out_tid = local_tid();
+            const unsigned out_wave = out_tid / 32U, out_lane = out_tid % 32U;
+            const unsigned col = out_wave / pairs_per_n * 16U + out_lane % 16U;
+            // Recycle the 16 KiB B image as four mailboxes, one per odd wave.
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t)
+                #pragma unroll
+                for (unsigned e = 0; e < 8; ++e) sum[t][0][e] += sum[t][1][e];
+            #pragma unroll
+            for (unsigned stride = 1; stride < pairs_per_n; stride *= 2U) {
+                if (out_wave % (2U * stride) == stride) {
+                    #pragma unroll
+                    for (unsigned t = 0; t < 4; ++t)
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            scratch.partial[out_wave / (2U * stride)][t][e][out_lane] = sum[t][0][e];
+                }
+                __syncthreads();
+                if (out_wave % (2U * stride) == 0U) {
+                    #pragma unroll
+                    for (unsigned t = 0; t < 4; ++t)
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            sum[t][0][e] += scratch.partial[out_wave / (2U * stride)][t][e][out_lane];
+                }
+                __syncthreads();
+            }
+            if (out_wave % pairs_per_n == 0U) {
+                #pragma unroll
+                for (unsigned t = 0; t < 4; ++t) {
+                    if (t >= live_m16) break;
+                    float left[8];
+                    #pragma unroll
+                    for (unsigned e = 0; e < 8; ++e) {
+                        if constexpr (M == 2) {
+                            if (!m) gate[t][e][out_lane] = sum[t][0][e];
+                            else left[e] = gate[t][e][out_lane];
+                        } else left[e] = sum[t][0][e];
+                    }
+                    if (m + 1U == M)
+                        store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 16U * t,
+                                             out_lane / 16U, n0 + col, left, sum[t][0]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 template <class Ops, class Runtime, class Epilogue>
 typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename Ops::Format::Shape>& a,
                                             typename Runtime::Stream stream) {
@@ -436,9 +602,26 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
     const int mode = wmma_tile_mode();
     static const bool pipeline = envcfg::flag("STRIX_ROT_LUT_WMMA_PIPELINE", false, EnvFlagMatch::exact);
+    using Shape = typename Ops::Format::Shape;
+    if constexpr (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape>) {
+        if (mode == kBm64Mode && a.pairs.count) {
+            const auto launch = [&]<unsigned L>() {
+                const typename Runtime::Grid bm_grid(s.rows / (256U / L), a.pairs.groups);
+                wmma_walk_bm64<Ops, Epilogue, L><<<bm_grid, 256U, 0, stream>>>(w);
+                return Runtime::last_error();
+            };
+            if constexpr (Epilogue::kMatrices == 2) {
+                if (s.lanes() == 16U && s.rows % 16U == 0U) return launch.template operator()<16U>();
+            } else {
+                if (s.lanes() == 4U && s.rows % 64U == 0U) return launch.template operator()<4U>();
+                if (s.lanes() == 2U && s.rows % 128U == 0U) return launch.template operator()<2U>();
+            }
+        }
+    }
+    const unsigned expected = a.pairs.expected_pairs(s.experts);
     const bool split_tiles = mode == 3 || (mode == 4 && rl::split_candidate(
-        a.pairs.count != nullptr, a.pairs.pairs, s.experts, s.lanes(), pipeline));
-    const bool short_tiles = mode == 1 || (mode == 2 && rl::prefer_m16(a.pairs.pairs, s.experts)) ||
+        a.pairs.count != nullptr, expected, s.experts, s.lanes(), pipeline));
+    const bool short_tiles = mode == 1 || (mode == 2 && rl::prefer_m16(expected, s.experts)) ||
                              (mode == 4 && !split_tiles);
     const auto dispatch = [&]<bool Pipeline>() {
         if (short_tiles && s.lanes() >= 4U)
