@@ -213,16 +213,20 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
-// Keep bit 0 compatible with FP32-only peers. Bit 1 requires bilateral admission.
+// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits.
+// Intersect the offers before choosing message lengths, including with older peers.
 inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4) {
-    return eligible ? (fast_moe && requested && usb4 ? 3U : 1U) : 0U;
+    return eligible ? (fast_moe ? (requested && usb4 ? 7U : 5U) : 1U) : 0U;
 }
-// The peer prefix crosses while the remaining peer and all local rows share one pass.
-// Both ranks must have voted for the full bank and the same two-message protocol.
-inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own, bool bf16 = false) {
-    if (!paired || peer != 2048U || own != 2048U) return 0U;
-    // Keep the lead byte budget fixed. The remaining peer rows join all local rows.
-    return bf16 ? 1024U : 512U;
+// Both ranks use the smaller live count. Move five eighths of BF16 rows
+// onto the joint pass, leaving three eighths for the shorter shared pass.
+inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own, bool bf16 = false,
+                                          bool flexible = true) {
+    const unsigned rows = peer < own ? peer : own;
+    if (!paired || rows < 512U) return 0U;
+    if (!flexible) return peer == 2048U && own == 2048U ? (bf16 ? 1024U : 512U) : 0U;
+    const unsigned capped = rows < 2048U ? rows : 2048U;
+    return (bf16 ? capped * 5U / 8U : capped / 4U) & ~63U;
 }
 // The padded send starts immediately after the live peer rows. Only the live
 // peer rows are unpacked, even when the local rank sends more rows.

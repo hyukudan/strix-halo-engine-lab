@@ -2903,7 +2903,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool bounded_oracle = bounded != 0U && prefill_decoder_replay_oracle();
     result.decoder_replay_rows = bounded;
     result.decoder_replay_oracle = bounded_oracle;
-    bool defer = false, paired_lead = false, half_bf16 = false;
+    bool defer = false, paired_lead = false, half_bf16 = false, flexible_lead = false;
     {
         static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
@@ -2918,9 +2918,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         if (grp == nullptr && m.distributed() && (m.options.cone || bounded != 0U) && m.options.layers == c.num_hidden_layers) {  // both ranks: the same decision
             // Piggyback on the run vote. A smaller bank on either rank preserves the one-message protocol.
+            const auto wire_rows = m.options.fast_moe ? (std::size_t{T} + 2U * W - 1U) / (2U * W) * W : 2048U;
             const bool offer = m.wide_joint && m.external_moe_only && m.task == nullptr && m.options.row_split &&
-                               T == 4096U && T >= m.split_min_rows && m.routed_rot_lut.capacity() >= T &&
-                               m.options.communicator->max_bytes() >= std::size_t{2048} * H * sizeof(float);
+                               (m.options.fast_moe ? T >= 1024U : T == 4096U) &&
+                               T >= m.split_min_rows && m.routed_rot_lut.capacity() >= T &&
+                               m.options.communicator->max_bytes() >= wire_rows * H * sizeof(float);
             const auto wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
                 offer && m.arms.want_half_bf16 && m.options.communicator->transport_name().starts_with("usb4"));
             const std::array<std::uint32_t, 4> mine{defer ? 1U : 0U, defer ? deferral_rows : 0U,
@@ -2928,7 +2930,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             std::array<std::uint32_t, 4> other{};
             m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64656631U, P0});
-            paired_lead = (wire & other[3] & 1U) != 0U;
+            flexible_lead = (wire & other[3] & 4U) != 0U;
+            paired_lead = (wire & other[3] & 1U) != 0U && (flexible_lead || T == 4096U);
             half_bf16 = (wire & other[3] & 2U) != 0U;
             if (!std::equal(mine.begin(), mine.begin() + 3, other.begin()))
                 throw std::runtime_error("deepseek41 prefill: the ranks disagree on the decoder deferral or the bounded decoder replay of the run at " + std::to_string(P0));
@@ -5262,7 +5265,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const std::uint32_t np = Tp - local_of(peer, R0.o0), p0 = compact_input ? 0U : Tp - np;
                     const bool joint = want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
-                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no, half_bf16);
+                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no,
+                                                            half_bf16, flexible_lead);
                     if (w.external_slots) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
@@ -5274,7 +5278,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         // The producer event covers staging and pack, not the host transfer.
                         // With shared work reserved for the tail, run a local suffix now.
                         // [peer tail; own prefix] stays contiguous for the joint pass.
-                        if (half_bf16 && lead && staged_on_comm && deferred_shared) {
+                        if (flexible_lead && lead && staged_on_comm && deferred_shared) {
                             joint_own.rows -= std::min(512U, lead);
                             half_piece(view(in, joint_own.rows), 0U,
                                        m.half_own.p + std::size_t{joint_own.rows} * H);
@@ -5332,7 +5336,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             moe.enqueue_half_joint(view(pin, lead), joint_own, moe_half, m.half_other.p + at,
                                                    m.half_own.p, st, nullptr, &slot_pass, nullptr);
                         });
-                        const auto tail = std::size_t{np} * H - at;
+                        // Window ownership can differ by a partial window. Send equal lengths
+                        // from the local-sized half buffers without converting stale rows.
+                        if (np < nmax)
+                            check(hipMemsetAsync(m.half_other.p + std::size_t{np} * H, 0,
+                                                 std::size_t{nmax - np} * H * sizeof(float), st), "pad half sum");
+                        const auto tail = std::size_t{nmax} * H - at;
                         exchange_slice(at, tail,
                             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 1U}, [&] {
                                 // The lead has finished. Widen it while the tail is in flight.
@@ -5342,7 +5351,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                     deferred_shared = {};
                                 }
                             });
-                        widen_slice(at, tail);
+                        widen_slice(at, std::size_t{no} * H - at);
                         sum_rows(me == 0U ? m.half_own.p : m.half_recv.p, me == 0U ? m.half_recv.p : m.half_own.p);
                         if (!m.moe_persist) check(hipStreamSynchronize(st), "moe");
                         return;

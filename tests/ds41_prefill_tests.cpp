@@ -288,21 +288,30 @@ void test_moe_schedule() {
            !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
     using strix::ds41::joint_wire_offer;
     constexpr auto bf = joint_wire_offer(true, true, true, true);
-    static_assert(bf == 3U && (bf & joint_wire_offer(false, true, true, true)) == 0U);
+    static_assert(bf == 7U && (bf & joint_wire_offer(false, true, true, true)) == 0U);
     static_assert((bf & joint_wire_offer(true, false, true, true)) == 1U);
-    static_assert((bf & joint_wire_offer(true, true, false, true)) == 1U);
-    static_assert((bf & joint_wire_offer(true, true, true, false)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, false, true)) == 5U);
+    static_assert((bf & joint_wire_offer(true, true, true, false)) == 5U);
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048) == 512);
     constexpr auto lead = joint_lead_rows(true, 2048, 2048, true);
-    static_assert(lead == 1024U && 4096U - lead == 3072U && 2048U - lead == lead);
-    static_assert(lead * sizeof(std::uint16_t) == joint_lead_rows(true, 2048, 2048) * sizeof(float));
+    static_assert(lead == 1280U && 2048U - lead == 768U);
+    static_assert(joint_lead_rows(true, 1691, 1690, true) == 1024U);
+    static_assert(joint_lead_rows(true, 1690, 1691, true) == 1024U);
+    static_assert(joint_lead_rows(true, 512, 512, true) == 320U);
+    static_assert(joint_lead_rows(true, 512, 512) == 128U);
+    static_assert(!joint_lead_rows(true, 256, 256, true));
+    static_assert(!joint_lead_rows(true, 512, 511));
     static_assert(!joint_lead_rows(false, 2048, 2048, true));
-    static_assert(!joint_lead_rows(true, 2040, 2056, true) && !joint_lead_rows(true, 2056, 2040, true));
-    static_assert(!joint_lead_rows(true, 1024, 1024, true));
-    static_assert(!joint_lead_rows(false, 2048, 2048));
-    static_assert(!joint_lead_rows(true, 2040, 2056) && !joint_lead_rows(true, 2056, 2040));
-    static_assert(!joint_lead_rows(true, 1024, 1024));
+    static_assert(joint_lead_rows(true, 2048, 2048, true, false) == 1024U);
+    static_assert(!joint_lead_rows(true, 2040, 2056, false, false));
+    for (unsigned rows = 512; rows <= 2048; ++rows) {
+        for (bool narrow : {false, true}) {
+            const unsigned prefix = joint_lead_rows(true, rows, rows + 1U, narrow);
+            expect(prefix && prefix < rows && prefix % 64U == 0U &&
+                   prefix == joint_lead_rows(true, rows + 1U, rows, narrow), "symmetric joint prefix");
+        }
+    }
     using strix::ds41::joint_input_fits;
     expect(moe_joint_layer(511, 513, kAutoJointRows) && !moe_joint_layer(512, 513, kAutoJointRows) &&
            !moe_joint_layer(1024, 1024, kAutoJointRows), "automatic joint crossover");
