@@ -29,6 +29,7 @@ public:
         std::uint32_t capacity_rows = 8;  // most rows of one site (routes and combine)
         std::uint32_t pass_rows = 8;      // rows per expert pass (the trellis workspace)
         bool verbose = true;
+        bool mma = false;  // draft unsplit FP16 Tensor Core arithmetic
     };
     K2Experts();
     ~K2Experts();

@@ -7,7 +7,7 @@
 //       [--expert-rank FILE] [--xfer-group N] [--xfer-piece-mib N] [--host-gib G | --host-gib-auto G (opportunistic, e.g. 32)] [--overlay OVERLAY.gguf] [--host-pin-order auto (default: interleave when the layer order streams >= 10 GB from the file, else layer)|interleave|layer|deadline|early] [--file-ring-mib N (0 = auto: 4096 out of --host-gib under interleave, else 256)]
 //       [--host-commit-floor-gib F (20 with --host-gib-auto)] [--host-pin-wait-s S] [--slots S] [--chunk C] [--moe-chunk M]
 //       [--no-host-promote | --host-promote] [--host-promote-max-gib G] [--baseline]
-//       [--k2-experts PACK_DIR [--k2-pass-rows N]]
+//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-mma]]
 // --k2-experts PACK_DIR (or STRIX_DS41_K2_EXPERTS=1 with STRIX_DS41_K2_PACK; FAST lever decode_k2_experts, default off):
 //   the routed experts of every prefill from the K2 / K1 / mixed trellis pack on the device
 //   (strix/cuda/ds41_k2_experts.hpp): no GGUF routed-expert bytes are read or kept (every tier file, no slots, no
@@ -1436,6 +1436,7 @@ int main(int argc, char** argv) {
     Config c;
     std::string tiers;
     std::string k2_arg;
+    bool k2_mma = false;
     std::uint32_t k2_pass_rows = 256;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1482,6 +1483,7 @@ int main(int argc, char** argv) {
         else if (a == "--tiers") tiers = next();
         else if (a == "--slots") o.slots = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--k2-experts") k2_arg = next();
+        else if (a == "--k2-mma") k2_mma = true;
         else if (a == "--k2-pass-rows") k2_pass_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--chunk") o.chunk_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--moe-chunk") o.moe_chunk_rows = static_cast<std::uint32_t>(std::stoul(next()));
@@ -1600,6 +1602,7 @@ int main(int argc, char** argv) {
     }
     std::filesystem::path k2_pack;
     try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg); } catch (const std::exception& e) { usage(e.what()); }
+    if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
     if (!k2_pack.empty()) {
         if (o.pass_rows != 0U || !tiers.empty() || o.expert_tp) usage("--k2-experts is not available with --pass-rows, --tiers or --expert-tp");
         c.fast_moe = false;  // the pack's routed experts replace the GGUF MoE arms
@@ -1686,6 +1689,7 @@ int main(int argc, char** argv) {
         if (!k2_pack.empty()) {
             strix::ds41::cuda::K2Experts::Options ko;
             ko.pack = k2_pack;
+            ko.mma = k2_mma;
             ko.first_layer = o.first_layer;
             ko.end_layer = o.end_layer;
             ko.capacity_rows = std::max(o.moe_chunk_rows, o.step_capacity());

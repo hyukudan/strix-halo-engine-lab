@@ -10,16 +10,18 @@
 //   (4) the DS41 site from a pack on disk (ds41::k2::Pack -> device images, routes, combine): y == (shared + low) +
 //       high of the emulated raw slots (ascending expert id, low = id < experts / 2), bitwise, in passes of 3 rows
 //       and in one pass.
-// Usage: strix-cuda-ds41-k2-experts-tests [--bench] [scratch dir]
+// Usage: strix-cuda-ds41-k2-experts-tests [--bench [--mma]] [scratch dir]
 //   --bench: one DS41 layer (384 experts, top 6) per K form on the device, routes + trellis experts per site, rows
 //   1 .. 512 (timing only; not a test).
 #include "strix/cuda/ds41_k2_experts.hpp"
 #include "strix/cuda/ds41_moe.hpp"
 
+#include "cuda/core/dense/trellis_row_mma.cuh"
 #include "cuda/core/trellis_experts.hpp"
 #include "cuda/core/trellis_experts_reference.hpp"
 
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <algorithm>
 #include <array>
@@ -167,7 +169,7 @@ void routes(const Routes& out, const std::uint32_t* ids, unsigned rows, unsigned
 }
 
 // Raw slots of the shared kernels for rows x (ids [rows][kTopK]).
-std::vector<float> device_raw(const DeviceTable& T, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows) {
+std::vector<float> device_raw(const tx::Table& table, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows) {
     Dev<float> dx(x.size()), raw(std::size_t{rows} * kTopK * H);
     Dev<std::uint32_t> did(ids.size()), scratch(kExperts);
     dx.put(x);
@@ -175,9 +177,9 @@ std::vector<float> device_raw(const DeviceTable& T, const std::vector<float>& x,
     Routes rt(rows, kTopK);
     routes(rt, did.p, rows, kTopK, kExperts, scratch.p);
     const unsigned entries = rows * kTopK;
-    Dev<std::uint8_t> ws(tx::workspace_bytes(T.t, entries));
+    Dev<std::uint8_t> ws(tx::workspace_bytes(table, entries));
     tx::View v;
-    v.table = T.t;
+    v.table = table;
     v.groups = {rt.r.experts, rt.r.begins, rt.r.rows, rt.r.slots, rt.r.counts, std::min(entries, kExperts)};
     v.x = dx.p;
     v.ids = did.p;
@@ -190,8 +192,90 @@ std::vector<float> device_raw(const DeviceTable& T, const std::vector<float>& x,
     return raw.get();
 }
 
+// Independent projection oracle. Decode with the host format reader and
+// multiply a dense row-major operand via WMMA, without packed fragment loads.
+__global__ void oracle_gemm(const __half* a, const __half* b, float* d, unsigned k, unsigned n) {
+    using namespace nvcuda::wmma;
+    fragment<matrix_a, 16, 16, 16, __half, row_major> x;
+    fragment<matrix_b, 16, 16, 16, __half, row_major> w;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.0F);
+    for (unsigned j = 0; j < k; j += 16) {
+        load_matrix_sync(x, a + blockIdx.y * 16 * k + j, k);
+        load_matrix_sync(w, b + j * n + blockIdx.x * 16, n);
+        mma_sync(acc, x, w, acc);
+    }
+    store_matrix_sync(d + blockIdx.y * 16 * n + blockIdx.x * 16, acc, n, mem_row_major);
+}
+
+std::vector<std::vector<float>> mma_sums(const ref::Matrix& m,
+                                         const std::vector<std::vector<std::uint16_t>>& t, unsigned) {
+    const unsigned blocks = (static_cast<unsigned>(t.size()) + 15U) / 16U;
+    std::vector<std::uint16_t> a(blocks * 16U * m.in), b(m.in * m.out);
+    for (std::size_t r = 0; r < t.size(); ++r) std::copy(t[r].begin(), t[r].end(), a.data() + r * m.in);
+    float tile[16][16];
+    for (unsigned k = 0; k < m.in; k += 16)
+        for (unsigned n = 0; n < m.out; n += 16) {
+            ref::decode_tile(m, k / 16, n / 16, tile);
+            for (unsigned i = 0; i < 16; ++i)
+                for (unsigned j = 0; j < 16; ++j)
+                    b[(k + i) * m.out + n + j] = ops::fh(tile[i][j]);
+        }
+    Dev<std::uint16_t> da(a.size()), db(b.size());
+    Dev<float> dd(blocks * 16U * m.out);
+    da.put(a);
+    db.put(b);
+    oracle_gemm<<<dim3(m.out / 16, blocks), 32>>>(reinterpret_cast<const __half*>(da.p),
+                                                  reinterpret_cast<const __half*>(db.p), dd.p, m.in, m.out);
+    CK(cudaGetLastError());
+    const auto d = dd.get();
+    std::vector<std::vector<float>> out;
+    for (std::size_t r = 0; r < t.size(); ++r) out.emplace_back(d.data() + r * m.out, d.data() + (r + 1) * m.out);
+    return out;
+}
+
+// Exercise both dense row schedules, including the existing wider rates,
+// against the same independent projection oracle with a partial second tile.
+bool row_projections() {
+    constexpr unsigned dim = 128, rows = 19;
+    std::mt19937 rng(772);
+    std::vector<std::vector<std::uint16_t>> t(rows, std::vector<std::uint16_t>(dim));
+    std::vector<std::uint16_t> flat;
+    for (auto& row : t) {
+        for (auto& x : row) x = random_scale(rng);
+        flat.insert(flat.end(), row.begin(), row.end());
+    }
+    Dev<std::uint16_t> a(flat.size());
+    a.put(flat);
+    Dev<float> d(rows * dim);
+    for (unsigned bits = 1; bits <= 6; ++bits) {
+        Mat w;
+        w.in = w.out = dim;
+        w.bits = bits;
+        w.tiles.resize(dim * dim * bits / 8);
+        for (auto& b : w.tiles) b = static_cast<std::uint8_t>(rng());
+        Dev<std::uint8_t> packed(w.tiles.size());
+        packed.put(w.tiles);
+        const ops::Matrix m{reinterpret_cast<const std::uint16_t*>(packed.p), nullptr, nullptr, dim, dim, bits};
+        const auto want = mma_sums(w.view(), t, 1);
+        for (bool pre : {false, true}) {
+            CK(cudaMemset(d.p, 0xff, d.n * sizeof(float)));
+            ops::launch_row_project(m, a.p, d.p, rows, nullptr, pre);
+            CK(cudaGetLastError());
+            const auto got = d.get();
+            for (unsigned r = 0; r < rows; ++r)
+                if (std::memcmp(got.data() + r * dim, want[r].data(), dim * sizeof(float))) {
+                    std::printf("K%u row projection mismatch at row %u pre=%d\n", bits, r, int(pre));
+                    return false;
+                }
+        }
+    }
+    std::printf("K1..K6 row projections vs dense WMMA PASS\n");
+    return true;
+}
+
 // Host emulation of every raw slot.
-std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows) {
+std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows, bool mma = false) {
     std::vector<float> raw(std::size_t{rows} * kTopK * H);
     for (unsigned e = 0; e < kExperts; ++e) {
         std::vector<const float*> xs;
@@ -202,7 +286,8 @@ std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector
                 slots.push_back(s);
             }
         if (xs.empty()) continue;
-        const auto out = ref::expert_rows(ex[e][0].view(), ex[e][1].view(), ex[e][2].view(), xs, kLimit, kGateSplits, kDownSplits);
+        const auto out = ref::expert_rows(ex[e][0].view(), ex[e][1].view(), ex[e][2].view(), xs, kLimit, kGateSplits, kDownSplits,
+                                          mma ? mma_sums : ref::split_sums);
         for (std::size_t i = 0; i < slots.size(); ++i) std::copy(out[i].begin(), out[i].end(), raw.begin() + std::ptrdiff_t(slots[i]) * H);
     }
     return raw;
@@ -295,10 +380,11 @@ void write_layer_pack(const std::filesystem::path& dir, const std::vector<Expert
 
 // y of the DS41 site (pack -> K2Experts) with the given pass rows.
 std::vector<float> site_y(const std::filesystem::path& dir, unsigned pass_rows, const std::vector<float>& x, const std::vector<std::uint32_t>& ids,
-                          const std::vector<float>& weights, const std::vector<float>& shared, unsigned rows) {
+                          const std::vector<float>& weights, const std::vector<float>& shared, unsigned rows, bool mma = false) {
     dc::K2Experts k;
     dc::K2Experts::Options o;
     o.pack = dir;
+    o.mma = mma;
     o.first_layer = 0;
     o.end_layer = 1;
     o.geometry = {H, I, kExperts, 0};
@@ -367,6 +453,9 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
     bool good = true;
     const auto ex = make_experts(cs.bits, rng);
     const DeviceTable T(ex);
+    auto mma_table = T.t;
+    mma_table.mma = true;
+    mma_table.gate_splits = mma_table.down_splits = 1;
     const auto dir = root / cs.name;
     write_layer_pack(dir, ex);
     std::uniform_real_distribution<float> xd(-0.05F, 0.05F), wd(0.05F, 0.6F);
@@ -386,9 +475,14 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         for (auto& v : x) v = xd(rng);
         for (auto& v : weights) v = wd(rng);
         for (auto& v : shared) v = xd(rng);
-        const auto raw = device_raw(T, x, sh.ids, rows);
-        const auto again = device_raw(T, x, sh.ids, rows);
+        const auto raw = device_raw(T.t, x, sh.ids, rows);
+        const auto again = device_raw(T.t, x, sh.ids, rows);
         const auto emu = emulated_raw(ex, x, sh.ids, rows);
+        if (rows == 2) {
+            const auto tc = device_raw(mma_table, x, sh.ids, rows);
+            std::printf("%-4s MMA vs split FP32: %zu / %zu different values (distinct identities)\n",
+                        cs.name, mismatches(tc, emu), emu.size());
+        }
         const std::size_t bad = mismatches(raw, emu), rerun = mismatches(raw, again);
         std::printf("%-4s rows %2u: raw vs host emulation %zu / %zu mismatches, rerun %zu\n", cs.name, rows, bad, raw.size(), rerun);
         good = good && bad == 0U && rerun == 0U;
@@ -414,7 +508,29 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
                     rows, b3, b1, want.size());
         good = good && b3 == 0U && b1 == 0U;
     }
-    return good;
+    constexpr unsigned count = 512;
+    std::vector<float> x(count * H), shared(count * H), weights(count * kTopK);
+    for (auto& v : x) v = xd(rng);
+    for (auto& v : shared) v = xd(rng);
+    for (auto& v : weights) v = wd(rng);
+    std::vector<std::uint32_t> ids;
+    for (unsigned r = 0; r < count; ++r) {
+        ids.push_back(0);
+        ids.push_back(1 + r % 3);
+    }
+    const auto want = emulated_raw(ex, x, ids, count, true);
+    const auto raw = device_raw(mma_table, x, ids, count);
+    const auto y = site_y(dir, count, x, ids, weights, shared, count, true);
+    const auto chunked = site_y(dir, 8, x, ids, weights, shared, count, true);
+    const auto bad = mismatches(raw, want), site_bad = mismatches(y, combine(want, ids, weights, shared, count));
+    std::size_t prefix_bad = mismatches(chunked, y);
+    for (unsigned r = 1; r <= 8; ++r) {
+        const auto prefix = device_raw(mma_table, x, ids, r);
+        prefix_bad += mismatches(prefix, std::vector<float>(raw.begin(), raw.begin() + r * kTopK * H));
+    }
+    std::printf("%-4s MMA vs dense WMMA rows 512: raw %zu, site %zu, 8-row passes and prefixes 1..8 %zu mismatches\n",
+                cs.name, bad, site_bad, prefix_bad);
+    return good && !bad && !site_bad && !prefix_bad;
 }
 
 // ---- --bench: one DS41 layer on the device
@@ -428,7 +544,7 @@ __global__ void fill_kernel(std::uint32_t* p, std::size_t n, std::uint32_t seed)
     }
 }
 
-int bench() {
+int bench(bool mma) {
     constexpr unsigned E = 384, K = 6;
     int dev = 0;
     CK(cudaGetDevice(&dev));
@@ -441,6 +557,7 @@ int bench() {
                           {"K1", [](unsigned, unsigned) { return 1U; }},
                           {"K2+K1", [](unsigned e, unsigned m) { return m == 2U || e % 2U == 0U ? 2U : 1U; }}};
     std::mt19937 rng(7);
+    std::printf("identity %s\n", mma ? tx::kMmaIdentity : tx::kIdentity);
     const unsigned row_set[] = {1, 2, 4, 8, 32, 128, 512};
     for (const auto& f : forms) {
         std::vector<std::uint64_t> desc(std::size_t{E} * 3U);
@@ -471,6 +588,8 @@ int bench() {
         t.inter = I;
         t.gate_splits = kGateSplits;
         t.down_splits = kDownSplits;
+        t.mma = mma;
+        if (mma) t.gate_splits = t.down_splits = 1;
         const double gib = double(region[0] + region[1] + region[2]) / double(1ULL << 30);
         std::printf("%s: %.2f GiB of routed tiles on the device\n", f.name, gib);
         for (const unsigned rows : row_set) {
@@ -540,19 +659,20 @@ int main(int argc, char** argv) try {
         std::printf("SKIP: no CUDA device\n");
         return 77;
     }
-    bool do_bench = false;
+    bool do_bench = false, mma = false;
     std::filesystem::path root = std::filesystem::temp_directory_path() / "strix_cuda_k2_experts_test";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench") do_bench = true;
+        else if (a == "--mma") mma = true;
         else root = a;
     }
-    if (do_bench) return bench();
+    if (do_bench) return bench(mma);
     std::mt19937 rng(20261216);
     const Case cases[] = {{"k2", [](unsigned, unsigned) { return 2U; }},
                           {"k1", [](unsigned, unsigned) { return 1U; }},
                           {"k21", [](unsigned e, unsigned m) { return m == 2U || e % 2U == 0U ? 2U : 1U; }}};
-    bool good = true;
+    bool good = row_projections();
     for (const auto& c : cases) good = run_case(c, root, rng) && good;
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

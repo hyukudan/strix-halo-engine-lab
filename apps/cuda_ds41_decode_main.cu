@@ -5,7 +5,7 @@
 //       [--tiers DHF.. | --device-gib G] [--slots S] [--eager | --graphs-ab] [--graph-warmup N] [--bucket B]
 //       [--timing | --timing-layers] [--stops K1,K2,..] [--stop-steps N] [--no-spin] [--no-lean-state] [--engram file|zero] [--json OUT]
 //       [--expert-tp] [--overlay OVERLAY.gguf] [--weight-dirs LIST] [--drive-readers N] [--weight-verify cached|always]
-//       [--k2-experts PACK_DIR [--k2-pass-rows N]]
+//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-mma]]
 // --k2-experts PACK_DIR (or STRIX_DS41_K2_EXPERTS=1 with STRIX_DS41_K2_PACK; FAST lever decode_k2_experts, default off):
 //   every routed-expert site (run() and step()) from the K2 / K1 / mixed trellis pack on the device
 //   (strix/cuda/ds41_k2_experts.hpp); the object reads no GGUF routed-expert bytes. --k2-pass-rows: rows per expert pass
@@ -311,6 +311,7 @@ int main(int argc, char** argv) {
     bool check_run = false, graphs_ab = false, io_bench = false, graph_sections = false, ref_feed = false;
     bool weight_dirs_given = false, weight_verify_given = false;
     std::string k2_arg;
+    bool k2_mma = false;
     std::uint32_t k2_pass_rows = 256;
     try {
         for (int i = 2; i < argc; ++i) {
@@ -370,6 +371,7 @@ int main(int argc, char** argv) {
             else if (a == "--commit-skip") commit_skip = static_cast<std::uint32_t>(std::stoul(next()));
             else if (a == "--trellis-shexp") o.trellis_shexp = next();
             else if (a == "--k2-experts") k2_arg = next();
+            else if (a == "--k2-mma") k2_mma = true;
             else if (a == "--k2-pass-rows") k2_pass_rows = static_cast<std::uint32_t>(std::stoul(next()));
             else usage(("unknown option " + a).c_str());
         }
@@ -449,6 +451,7 @@ int main(int argc, char** argv) {
     }
     std::filesystem::path k2_pack;
     try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg); } catch (const std::exception& e) { usage(e.what()); }
+    if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
     if (!k2_pack.empty() && (split || o.expert_tp || !o.weights_overlay.empty() || !o.trellis_shexp.empty()))
         usage("--k2-experts: one object, without --split / --expert-tp / --overlay / --trellis-shexp");
     try {
@@ -458,6 +461,7 @@ int main(int argc, char** argv) {
         if (!k2_pack.empty()) {
             strix::ds41::cuda::K2Experts::Options ko;
             ko.pack = k2_pack;
+            ko.mma = k2_mma;
             ko.first_layer = o.first_layer;
             ko.end_layer = o.end_layer;
             ko.capacity_rows = std::max(o.moe_chunk_rows, o.step_capacity());
