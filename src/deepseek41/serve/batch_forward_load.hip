@@ -1238,6 +1238,7 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     if (out.rank != m.options.rank || out.world != m.options.world)
         throw std::invalid_argument("ds41 prefill: mismatched batch partition");
     out.shared_weights = file_form_weights();
+    out.group_seed_consumer_stream = stream();
     out.shared_router_bf16.clear();
     out.shared_engram_f8.clear();
     for (const auto& name : m.router_bf16) out.shared_router_bf16.emplace(name, m.devh(name));

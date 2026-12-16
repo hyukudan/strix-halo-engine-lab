@@ -140,6 +140,9 @@ struct PrefillOptions {
     // rows of the drafter's seed (0: none): the last draft_rows rows of a run; the cone also covers them, and the run
     // keeps their inputs of the last three layers (both ranks hold every seed row; draft_seed())
     std::uint32_t draft_rows = 0;
+    // Enqueue all member seed reads before the next run_group, on this
+    // borrowed stream when set. Standalone callers default to a device join.
+    void* group_seed_consumer_stream = nullptr;
     bool routing_loads = false;          // record the routed experts' entry counts per layer (load-balance study)
     // world 2 with row_split: a run of fewer rows takes the tensor-parallel attention form instead (same bits; short
     // prompts: fewer exchanges per layer). Default 9: runs of one window (<= 8 rows) take the TP form (pair: 8 rows 115

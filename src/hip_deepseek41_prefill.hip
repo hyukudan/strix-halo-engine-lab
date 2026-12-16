@@ -998,6 +998,7 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<ds41::ArgmaxCandidate> gpartial, gcand_own, gcand_other, gcand0, gcand1, gbest;
     // Capture packed local rows here until the final layer, then reorder in place via idle q/o.
     Dev<float> group_seed[3];
+    bool group_seed_borrowed = false;
     // Every row-count threshold of a fresh run that can change its bits (route_class): bit 0 the row-split attention
     // (world 2: rows >= split_min_rows), bit 1 the joint MoE pass (rows <= joint_max_rows or STRIX_DS41_PREFILL_JOINT=1),
     // bit 2 a call of at least dense_min_rows rows (the q_b / o_a dense kernels)
@@ -5503,6 +5504,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (grp != nullptr) {
         // the members' states; the live solo sequence is discarded (the next single-sequence operation starts with run())
         m.group_used = nseg;
+        m.group_seed_borrowed = m.options.draft_rows != 0U;
         for (std::uint32_t sg = 0; sg < nseg; ++sg) {
             auto& sq = m.group[sg];
             sq.rows_done = seg_rows[sg];
@@ -5879,21 +5881,25 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
                 plan.dense[std::size_t{l} * ds41::kDenseSites + site] = prefill_plan::common_route(ptr, o.rank, l, site, mismatch);
         if (mismatch) throw std::logic_error("deepseek41 prefill: run_group: member-dense-dispatch-mismatch (equal classes, different routes)");
     }
-    // Vote a failed allocation in the existing contract exchange so the peer
-    // cannot enter a layer collective alone. Zero is never a valid version.
-    std::exception_ptr mirror_failure;
-    if (o.fast_attention && o.fast_attention_flash) {
-        try {
-            m.prepare_flash_mirrors(n);
-        } catch (...) {
-            mirror_failure = std::current_exception();
+    // Packed capture aliases the previous member slices starting at layer
+    // layers-3. Join outstanding drafter reads before allowing another pass,
+    // even if a solo run has since cleared group_used. Vote failures together.
+    std::exception_ptr setup_failure;
+    try {
+        if (m.group_seed_borrowed) {
+            const auto consumer = static_cast<hipStream_t>(o.group_seed_consumer_stream);
+            check(consumer ? hipStreamSynchronize(consumer) : hipDeviceSynchronize(), "group seed consumers");
+            m.group_seed_borrowed = false;
         }
+        if (o.fast_attention && o.fast_attention_flash) m.prepare_flash_mirrors(n);
+    } catch (...) {
+        setup_failure = std::current_exception();
     }
     if (m.distributed()) {  // both ranks: the same contract, members and canonical plans before the first layer collective
         std::uint32_t rows_fnv = 2166136261U;
         for (const auto r : plan.seg_rows) rows_fnv = (rows_fnv ^ r) * 16777619U;
         const auto dense_fingerprint = prefill_plan::fingerprint(member_plans);
-        const std::array<std::uint32_t, 10> mine{mirror_failure ? 0U : ds41::kGroupContractVersion, n, cls & 0xFFU, rows_fnv, m.options.fast_dense ? 1U : 0U,
+        const std::array<std::uint32_t, 10> mine{setup_failure ? 0U : ds41::kGroupContractVersion, n, cls & 0xFFU, rows_fnv, m.options.fast_dense ? 1U : 0U,
                                                 m.options.fast_moe ? 1U : 0U,
                                                 m.options.fast_attention ? (m.options.fast_attention_flash ? 2U : 1U) : 0U,
                                                 m.options.bf16_attention ? 1U : 0U,
@@ -5902,9 +5908,9 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
         std::array<std::uint32_t, 10> other{};
         m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
                                               dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x67727031U, n});
-        if (!mirror_failure && other != mine) throw std::runtime_error("deepseek41 prefill: run_group: the ranks disagree on the group contract / members / dense plans");
+        if (!setup_failure && other != mine) throw std::runtime_error("deepseek41 prefill: run_group: the ranks disagree on the group contract / members / dense plans");
     }
-    if (mirror_failure) std::rethrow_exception(mirror_failure);
+    if (setup_failure) std::rethrow_exception(setup_failure);
     m.defer_next = 0;  // exact levers off in a group pass: decoder deferral, Engram lookahead (snapshot points refused above)
     m.engram_next.clear();
     m.group_results.clear();
