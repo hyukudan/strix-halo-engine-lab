@@ -33,6 +33,14 @@ require a restart. Native bitwise identity and timing are pending.
   and ineligible WMMA walks use M16. The candidate prefetches independently
   of the pipeline switch. Restart to change modes. Device identity and
   performance qualification are pending.
+- `STRIX_ROT_LUT_WMMA_M16=bm64-gu` retains the `bm64` descriptor and Down
+  policy and adds cooperative gate/up for the same compacted regime.
+  Four waves per matrix share the activation tile. With 16 buckets
+  (including 5120 input columns), the block processes 32 rows and
+  requires a multiple of 16 outputs. With four or two buckets it processes
+  64 rows and requires a multiple of 32 or 64 outputs respectively.
+  Other gate/up shapes retain the `bm64` fallback. Restart to switch.
+  Native bitwise identity and performance qualification remain pending.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
   the two halves of a 32-row tile. Both consume a single decoded weight
   panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline

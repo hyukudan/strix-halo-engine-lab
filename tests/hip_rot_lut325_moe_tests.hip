@@ -666,7 +666,17 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
     for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U, 48U})
         block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
-    const bool bm64 = strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64Mode;
+    const bool bm64 = strix::hip_rot_lut325::bm64_mode(strix::hip_rot_lut325::wmma_tile_mode());
+    if (strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64GateUpMode) {
+        // Compare raw gate/up outputs before requantization can hide a changed bit.
+        // One expert receives 65 rows, exercising the tail and descriptor reuse.
+        for (unsigned columns : {384U, 768U, 5120U}) {
+            for (bool clamped : {false, true}) {
+                walk_case({128, columns, 1}, 65, 1, true, rl::kWmmaChunk, true, false, clamped);
+                ++walks;
+            }
+        }
+    }
     if (bm64) {
         // Both down layouts, with a full BM64 and a partial second tile.
         for (unsigned inter : {384U, 768U})

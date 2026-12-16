@@ -11,16 +11,21 @@ namespace strix::hip_rot_lut325 {
 }
 
 inline constexpr int kBm64Mode = 5;
+inline constexpr int kBm64GateUpMode = 6;
+
+[[nodiscard]] inline constexpr bool bm64_mode(int mode) {
+    return mode == kBm64Mode || mode == kBm64GateUpMode;
+}
 
 [[nodiscard]] inline int wmma_tile_mode() {
-    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto", "bm64"}, 0);
+    static const int mode = envcfg::choice("STRIX_ROT_LUT_WMMA_M16", {"0", "1", "auto", "split", "split-auto", "bm64", "bm64-gu"}, 0);
     return mode;
 }
 
 [[nodiscard]] inline unsigned wmma_tile_rows(unsigned pairs, unsigned routing_experts) {
     // Dividing the global capacity by the routing population gives the same
     // mean as scaling both quantities to the local expert bank.
-    if (wmma_tile_mode() == kBm64Mode && !core::rot_lut325::prefer_m16(pairs, routing_experts)) return 64U;
+    if (bm64_mode(wmma_tile_mode()) && !core::rot_lut325::prefer_m16(pairs, routing_experts)) return 64U;
     return core::rot_lut325::kWmmaChunk;
 }
 
