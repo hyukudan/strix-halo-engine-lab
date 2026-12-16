@@ -438,7 +438,6 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 // kept independent through the last step to preserve the integer walk's tree.
 template <class Ops, class Epilogue, unsigned Buckets>
 __global__ __launch_bounds__(256, Buckets == 16 ? 6 : (Buckets == 4 ? 8 : 10))
-__attribute__((amdgpu_num_vgpr(128)))
 void wmma_walk_bm64(dev::WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices;
