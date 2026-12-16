@@ -125,7 +125,8 @@ void enqueue_hc_site(const HcSiteView& view, void* stream);
 //  then   y = weight * (x * r) as rms_norm (chunked declaration);
 //  then   optionally RoPE on the tail [rope_offset, rope_offset + 2 * pairs) of y (as apply_rope);
 //  output y to out[r * out_stride + i] (optional) and its A8 activation (optional: codes/deltas/sums
-//         at r * a8_stride, quantize_a8 bitwise).
+//         at r * a8_stride, quantize_a8 bitwise). Null sums skips the integer
+//         reduction for consumers that only need codes and deltas.
 struct NormView {
     const float* x = nullptr;
     std::uint32_t x_stride = 0;

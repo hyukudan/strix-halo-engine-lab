@@ -213,6 +213,18 @@ void dev_norm(NormView v, Device<float>& out, DevA8* a8) {
     if (a8) { v.codes = a8->codes.p; v.deltas = a8->deltas.p; v.sums = a8->sums.p; v.a8_stride = v.n; }
     enqueue_norm(v, nullptr);
     check(hipDeviceSynchronize(), "norm sync");
+    if (a8 && v.x != out.p) {
+        Device<float> retained(std::size_t{v.rows} * v.n);
+        DevA8 compact(v.rows, v.n);
+        v.out = retained.p;
+        v.codes = compact.codes.p;
+        v.deltas = compact.deltas.p;
+        v.sums = nullptr;
+        enqueue_norm(v, nullptr);
+        check(hipDeviceSynchronize(), "norm without sums sync");
+        expect(same_bits(out.down(), retained.down()) && same_bits(a8->codes.down(), compact.codes.down()) &&
+                   same_bits(a8->deltas.down(), compact.deltas.down()), "norm without sums bitwise");
+    }
 }
 void dev_rope(Device<float>& x, std::uint32_t rows, std::uint32_t vectors, std::uint32_t row_stride, std::uint32_t vector_stride,
               std::uint32_t offset, const RopeTable& t, const std::vector<std::uint32_t>& positions, bool inverse) {
