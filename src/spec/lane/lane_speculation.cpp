@@ -268,8 +268,10 @@ void CohortLaneTarget::verify(std::span<const std::uint32_t> tokens, std::vector
     rows_ = group.rows;
     if (sampler_) {
         try {
-            device_selected_ = !sampler_->rng_digest() && backend_.sample_window(lane_, *sampler_, first_position_, greedy);
-            if (device_selected_) return;
+            if (!sampler_->rng_digest() && backend_.sample_window(lane_, *sampler_, first_position_, greedy)) {
+                device_picks_ = greedy;
+                return;
+            }
             spec::select_linear_rows(tokens.subspan(1), greedy, [&](std::uint32_t row) {
                 const auto position = first_position_ + row;
                 if (backend_.samples_policy_on_device(sampler_->policy()))
@@ -288,9 +290,9 @@ void CohortLaneTarget::commit(std::uint32_t k) {
     if (rows_ == 0U || k < 1U || k > rows_) throw std::logic_error("cohort lane target: commit outside the verified window");
     const std::uint32_t keep[1] = {k};
     backend_.commit(keep);
-    if (device_selected_) {
-        for (std::uint32_t i = 0; i < k; ++i) sampler_->count(TokenDecision{});
-        device_selected_ = false;
+    if (!device_picks_.empty()) {
+        for (const auto token : std::span(device_picks_).first(k)) sampler_->count(TokenDecision{token});
+        device_picks_.clear();
     }
     rows_ = 0;
 }

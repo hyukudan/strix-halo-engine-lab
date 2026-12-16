@@ -9,6 +9,8 @@
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
+#include "serve/thinking_loop_guard.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/spec/round_receipt.hpp"
 #include "strix/token_sampling_device.hpp"
@@ -130,6 +132,61 @@ protected:
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
 };
+
+void test_lane_thinking_close() {
+    struct Window : FakeBackend {
+        Window() : FakeBackend(1, 3, 64) {}
+        std::array<unsigned, 3> inputs{}, targets{};
+        bool sample_window(unsigned, strix::TokenSampler& sampler, std::uint64_t,
+                           std::span<unsigned> picks) override {
+            std::ranges::copy(targets, picks.begin());
+            strix::patch_target_rows(sampler.history.get(), picks.size(),
+                [&](std::size_t i) { return inputs[i]; },
+                [&](std::size_t i, const strix::LogitPatch& patch) {
+                    if (patch.force != UINT32_MAX) picks[i] = patch.force;
+                });
+            return true;
+        }
+    };
+    constexpr unsigned close = 63;
+    for (const auto policy : {strix::guarded_greedy_policy(), strix::TokenSamplingPolicy{0.6F, 10U}})
+    for (unsigned cap : {15U, 8U}) {
+        Window backend;
+        strix::TokenSamplerOptions options;
+        options.acceptance = strix::SampledAcceptance::coupled;
+        strix::TokenSampler sampler(policy, options);
+        auto metrics = std::make_shared<LoopMetrics>();
+        auto guard = std::make_shared<ThinkingLoopGuard>(close, cap, metrics);
+        sampler.history = guard;
+        CohortLaneTarget target(backend, 0, &sampler);
+        std::vector<unsigned> picks;
+        const unsigned before = cap == 15 ? 11U : 7U;
+        for (unsigned i = 1; i <= before; ++i) sampler.count(strix::TokenDecision{i});
+        // A rejected suffix containing a close must not end reasoning.
+        backend.inputs = {before, 40, 41};
+        backend.targets = {12, close, 42};
+        target.verify(backend.inputs, picks);
+        target.commit(1);
+        check(std::string_view(guard->closure_reason()) == "off", "discarded close ignored");
+        // Natural close matches the draft. Forced close replaces a mismatched draft.
+        const bool natural = cap == 15;
+        backend.inputs = {12, natural ? close : 13U, 20};
+        backend.targets = {natural ? close : 14U, 20, 21};
+        target.verify(backend.inputs, picks);
+        check(picks.front() == close, "lane selected close");
+        target.commit(natural ? 3U : 1U);
+        check(std::string_view(guard->closure_reason()) == (natural ? "natural" : "budget"),
+              "lane committed the selected close");
+        for (unsigned i = 0; i < 2; ++i) {
+            backend.inputs = {i == 0 && !natural ? close : 21U, 19, 20};
+            backend.targets = {19, 20, 21};
+            target.verify(backend.inputs, picks);
+            check(std::ranges::equal(picks, backend.targets), "answer stays unforced past cap");
+            target.commit(3);
+        }
+        check(metrics->answer == (natural ? 8U : 6U), "only kept answer rows counted");
+    }
+}
 
 class ResidentLaneFixture : public FakeBackend {
 public:
@@ -5009,6 +5066,7 @@ int main(int argc, char** argv) {
     test_decode_overlap();
     test_window_overlap();
     test_lane_spec_regime();
+    test_lane_thinking_close();
     test_deterministic_mixed_rounds();
     test_proposal_depth();
     test_decode_regime_draft_cap();

@@ -76,7 +76,8 @@ private:
     std::uint64_t first_position_ = 0;
     std::span<const std::uint32_t> stops_;
     std::uint32_t rows_ = 0;  // rows of the open window (0 = none)
-    bool device_selected_ = false;
+    // Own the device picks until commit determines which rows reach sampler history.
+    std::vector<std::uint32_t> device_picks_;
 };
 
 struct NativeLaneRequest {
