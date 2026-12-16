@@ -86,6 +86,7 @@ namespace strix::weight::hybrid_rot_lut {
 
 inline constexpr const char* kPackEnv = "STRIX_HYBRID_ROT_LUT_PACK";
 inline constexpr const char* kCheckpointEnv = "STRIX_HYBRID_ROT_LUT_CHECKPOINT";
+inline constexpr const char* kVerifyEnv = "STRIX_HYBRID_ROT_LUT_VERIFY";
 inline constexpr const char* kPackIdEnv = "STRIX_HYBRID_ROT_LUT_PACK_ID";
 inline constexpr const char* kRolesEnv = "STRIX_HYBRID_ROT_LUT_ROLES";
 inline constexpr const char* kRoutedEnv = "STRIX_HYBRID_ROT_LUT_ROUTED";
@@ -164,6 +165,7 @@ enum class Tier : std::uint8_t { exact, fast, turbo, baseline };
 struct Request {
     std::string pack;                 // empty: off
     std::optional<Digest256> checkpoint, pin;
+    bool trust_local_trailer = false;  // Environment route assumes a previously verified immutable pack.
     bool trust_pinned_trailer = false;  // Local immutable assets only. Does not verify payload bytes.
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
@@ -492,7 +494,8 @@ inline Request request_from(const Lookup& env) {
         const char* name;
         const char* value;
     } parameters[] = {{kCheckpointEnv, env(kCheckpointEnv)}, {kPackIdEnv, env(kPackIdEnv)}, {kRolesEnv, env(kRolesEnv)},
-                      {kWideEnv, env(kWideEnv)}, {kExactOptInEnv, env(kExactOptInEnv)}, {kRoutedEnv, env(kRoutedEnv)}};
+                      {kWideEnv, env(kWideEnv)}, {kExactOptInEnv, env(kExactOptInEnv)}, {kRoutedEnv, env(kRoutedEnv)},
+                      {kVerifyEnv, env(kVerifyEnv)}};
     if (const char* tier = env(kTierEnv); detail::is_set(tier)) request.tier = detail::parse_tier(tier);
     if (!on) {
         // A parameter without the pack would be read by nothing: refuse it by name instead of ignoring it.
@@ -501,6 +504,10 @@ inline Request request_from(const Lookup& env) {
         return request;
     }
     request.pack = pack;
+    const auto verify = parameters[6].value;
+    if (detail::is_set(verify) && std::string_view(verify) != "0" && std::string_view(verify) != "1")
+        detail::reject(kVerifyEnv, verify, "expected 0 or 1");
+    request.trust_local_trailer = !detail::is_set(verify) || std::string_view(verify) == "0";
     if (detail::is_set(parameters[0].value)) request.checkpoint = detail::parse_digest(kCheckpointEnv, parameters[0].value);
     if (detail::is_set(parameters[1].value)) request.pin = detail::parse_digest(kPackIdEnv, parameters[1].value);
     if (detail::is_set(parameters[2].value)) request.roles = detail::parse_roles(parameters[2].value);
@@ -543,11 +550,12 @@ inline Request request_from(const Lookup& env) {
 inline const Request& process_request() {
     static const Request request = [] {
         // The pure resolver validates and decides. Off (the default) records nothing, so a run without the pack keeps
-        // its effective-config text; on, the typed reads record the seven switches.
+        // its effective-config text; on, the typed reads record the switches.
         Request resolved = request_from([](const char* name) { return envcfg::lookup_unrecorded(name); });
         if (!resolved.on()) return resolved;
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_PACK"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_CHECKPOINT"));
+        static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_VERIFY"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_PACK_ID"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_ROLES"));
         static_cast<void>(envcfg::text("STRIX_HYBRID_ROT_LUT_ROUTED"));

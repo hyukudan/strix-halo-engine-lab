@@ -27,6 +27,7 @@ All are unset by default. Unset means the incumbent path, byte for byte.
 | Switch | Value | Meaning |
 |---|---|---|
 | `STRIX_HYBRID_ROT_LUT_PACK` | path | The pack. Unset, empty or `0`: off. |
+| `STRIX_HYBRID_ROT_LUT_VERIFY` | 0 (default), 1 | Use 0 only for previously verified immutable local packs. Checks the index, checkpoint and optional trailer pin. Set 1 to recompute the full SHA-256 before admission. |
 | `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
 | `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
 | `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |

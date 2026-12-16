@@ -299,6 +299,7 @@ SITE_TIERS = {
     # docs/engine/hybrid-rot-lut-overlay.md, include/strix/weight/hybrid_rot_lut_overlay.hpp. Opt-in candidate arm
     # (unset: off). The pack and its parameters are listed at the lowest tier that admits a pack without the explicit
     # opt-in (a 6-bit pack under FAST; tier_refusal() refuses a 4-bit entry below TURBO and everything under baseline).
+    "STRIX_HYBRID_ROT_LUT_VERIFY": "exact",
     "STRIX_HYBRID_ROT_LUT_PACK": "fast",
     "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
     "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",

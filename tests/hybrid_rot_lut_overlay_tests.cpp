@@ -189,6 +189,11 @@ void test_request() {
               r.exact_opt_in && r.tier == hy::Tier::fast,
           "every switch parsed");
     const hy::Request plain = hy::request_from(lookup({{hy::kPackEnv, "p"}}));
+    check(plain.trust_local_trailer &&
+              hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "0"}})).trust_local_trailer &&
+              !hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "1"}})).trust_local_trailer &&
+              throws_invalid([] { (void)hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "2"}})); }),
+          "local trailer by default, full verification on request");
     check(plain.roles == hy::kOverlayRoles && plain.wide == hy::WideRoute::off && !plain.exact_opt_in && !plain.checkpoint &&
               plain.tier == hy::Tier::exact,
           "defaults: all four roles, wide off, no opt-in, tier exact");
