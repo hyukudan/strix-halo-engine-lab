@@ -207,6 +207,19 @@ std::vector<float> dev_f16(const Device<std::uint16_t>& w, std::uint32_t width, 
     enqueue_f16_rows(v, nullptr);
     return out.down();
 }
+void projection_overflow() {
+    constexpr unsigned rows = 128, width = 128, count = 32;
+    std::vector<float> input(rows * width, 1.0F);
+    input[width] = 70000.0F;
+    input.back() = -70000.0F;
+    Device<float> x(input), out(rows * count);
+    Device<std::uint16_t> w(std::vector<std::uint16_t>(width * count, 0x3c00U));
+    Device<unsigned> flags(rows);
+    const auto exact = dev_f16(w, width, count, x, rows);
+    F16RowsView v{w.p, width, 0U, count, x.p, rows, width, count, out.p};
+    enqueue_f16_rows(v, nullptr, flags.p);
+    expect(same_bits(out.down(), exact), "projection repairs FP16 overflow in interior and final rows");
+}
 // Fused norm: input x (or hc stream + mixes), optional RoPE, outputs FP32 and A8.
 void dev_norm(NormView v, Device<float>& out, DevA8* a8) {
     v.out = out.p; v.out_stride = v.n;
@@ -1407,6 +1420,7 @@ int main() {
         f16_step_rows(rng);
     }
     else {
+        projection_overflow();
         synthetic(rng);
         f8_rows16(rng);
         f16_step_rows(rng);

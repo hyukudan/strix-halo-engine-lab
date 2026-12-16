@@ -643,7 +643,7 @@ struct PrefillRouterScore {
     __device__ float operator()(float z) const { return router_score(z); }
 };
 
-void enqueue_prefill_router(const RouterView& view, void* stream, std::uint16_t* image, unsigned* flags) {
+void enqueue_prefill_router(const RouterView& view, void* stream, RouterImage* image, unsigned* flags) {
     if (!view.x || (!view.weight && !view.weight_bf16) || reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U != 0U ||
         !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
         view.hidden % 32U != 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U || view.top_k > 16U ||
@@ -661,9 +661,14 @@ void enqueue_prefill_router(const RouterView& view, void* stream, std::uint16_t*
     namespace router = strix::moe_core::router_f16_wmma;
     if (image && flags && v.weight && !v.weight_bf16 && v.wide_stage && v.rows >= fast_profile::dense_min_rows() &&
         router::supported(v.rows, v.hidden, v.experts)) {
-        check(hipMemsetAsync(flags, 0, (v.rows + 1ULL) * sizeof(unsigned), queue), "router flags");
-        router::hip::convert_weights(v.weight, image, std::size_t{v.hidden} * v.experts, flags + v.rows, queue);
-        router::hip::logits(v.x, image, v.weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, flags + v.rows);
+        check(hipMemsetAsync(flags, 0, v.rows * sizeof(unsigned), queue), "router flags");
+        if (image->source != v.weight) {
+            check(hipMemsetAsync(image->overflow, 0, sizeof(unsigned), queue), "router overflow");
+            router::hip::convert_weights(v.weight, image->data, std::size_t{v.hidden} * v.experts, image->overflow, queue);
+            check(hipGetLastError(), "router image conversion");
+            image->source = v.weight;
+        }
+        router::hip::logits(v.x, image->data, v.weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, image->overflow);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (moe_core::route_block_scores_kernel<RouterView, PrefillRouterScore>),
                              dim3(v.rows), dim3(256), 0, queue, v);
         check(hipGetLastError(), "prefill WMMA router launch");

@@ -332,7 +332,7 @@ struct F16RowsView {
     // bit. Lanes kernel only (hip_ds41_f16_rows.hpp).
     const std::uint8_t* weight_f8 = nullptr;
 };
-void enqueue_f16_rows(const F16RowsView& view, void* stream, bool prefill_wmma = false);
+void enqueue_f16_rows(const F16RowsView& view, void* stream, unsigned* projection_flags = nullptr);
 // The F16 (or F8) rows of a decode step. Up to site_part_rows rows: enqueue_f16_rows itself. More: the rows in parts
 // of at most site_part_rows, each part the launch enqueue_f16_rows makes for a view of only those rows, so a wide step
 // keeps the decode kernels of a narrower step for every row. (enqueue_f16_rows alone would hand a plain F16 view above

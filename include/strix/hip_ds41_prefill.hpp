@@ -69,9 +69,15 @@ void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uin
                                   std::uint32_t split, std::uint32_t batch_rows, const PrefillExpertAssignmentsBuffers& out, void* stream,
                                   std::uint32_t first = 0, std::uint32_t end = 0);
 
+// One immutable layer on the owning prefill stream. Overflow belongs to the image, not the row scratch.
+struct RouterImage {
+    std::uint16_t* data;
+    unsigned* overflow;
+    const float* source = nullptr;
+};
 // Router of T rows (any count): the decode router's declared arithmetic per row (RouterView of
 // hip_ds41_formats.hpp: scores, ids and weights of every row equal enqueue_router's bitwise).
-void enqueue_prefill_router(const RouterView& view, void* stream, std::uint16_t* image = nullptr, unsigned* flags = nullptr);
+void enqueue_prefill_router(const RouterView& view, void* stream, RouterImage* image = nullptr, unsigned* flags = nullptr);
 [[nodiscard]] PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& buffers, std::uint32_t rows, std::uint32_t top_k,
                                                     std::uint32_t experts, std::uint32_t batch_rows);
 

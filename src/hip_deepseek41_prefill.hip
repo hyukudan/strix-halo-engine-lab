@@ -1045,8 +1045,8 @@ struct DevicePrefill::Impl : LayerTemps {
     // row buffers (max_positions rows unless noted)
     Dev<float> streams[2];
     Dev<std::uint16_t> router_image;
-    Dev<unsigned> router_flags;
-    bool projection_wmma = false;
+    Dev<unsigned> router_flags, router_overflow, projection_flags;
+    std::vector<ds41::RouterImage> router_layers;
     bool single_ob = false, dense_a8 = false, shared_a8 = false, hc_bf16 = false;
     int cur = 0;
     bool identity_pre = true;
@@ -1853,10 +1853,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.dense_a8 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
     m.shared_a8 = options.fast_shared && strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
     m.hc_bf16 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
-    m.projection_wmma = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
+    if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false))
+        m.projection_flags = Dev<unsigned>(T);
     if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false)) {
-        m.router_image = Dev<std::uint16_t>(H * c.n_routed_experts);
-        m.router_flags = Dev<unsigned>(stream_rows + 1U);
+        const std::size_t stride = std::size_t{H} * c.n_routed_experts;
+        m.router_image = Dev<std::uint16_t>(stride * options.layers);
+        m.router_overflow = Dev<unsigned>(options.layers);
+        m.router_flags = Dev<unsigned>(stream_rows);
+        for (unsigned l = 0; l < options.layers; ++l)
+            m.router_layers.push_back({m.router_image.p + l * stride, m.router_overflow.p + l});
     }
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
@@ -3787,6 +3792,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
         if (s.op == Op::hc_mix && s.site == "ffn") cut(PrefillUnitLevel::phase, s.layer, "ffn");  // ffn hc / norm, router, shared expert, MoE input
         const std::string p = "blk." + std::to_string(layer) + ".";
+        // Group and bounded replay row counts do not represent the solo dense plan.
+        const bool solo_wmma = !m.dense_exact && m.grp == nullptr && bounded == 0U;
         const Rows R0 = s.layer >= 0 ? rows[layer] : Rows{};   // global rows
         const Rows L0 = s.layer >= 0 ? lrows[layer] : Rows{};  // this rank's rows
         const std::uint32_t o0 = L0.o0, no = Tn - o0;  // this rank's output rows of the layer
@@ -4032,7 +4039,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.x_stride = width;
                     v.out_stride = count;
                     v.out = out + std::size_t{r0} * count;
-                    ds41::enqueue_f16_rows(v, st, m.projection_wmma && !m.dense_exact);
+                    ds41::enqueue_f16_rows(v, st, solo_wmma ? m.projection_flags.p : nullptr);
                 };
                 if (r.owns_kv) {
                     // this step writes the layer's compressed entries (its compressor, the peer's final entries): a mirror
@@ -4907,7 +4914,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             v.scores = m.scores.p;
             v.ids = route_ids;
             v.weights = route_weights;
-            ds41::enqueue_prefill_router(v, st, m.dense_exact ? nullptr : m.router_image.p, m.router_flags.p);
+            ds41::enqueue_prefill_router(v, st, solo_wmma && !m.router_layers.empty() ? &m.router_layers[layer] : nullptr,
+                                         m.router_flags.p);
             if (m.options.trace) trace_router = download(route_ids, std::size_t{no} * K, st);
             if (split) begin_moe_input(R0, o0, no, layer);  // the MoE input of this rank's rows is ready; the shared expert runs while it crosses
             if (m.options.routing_loads) {  // per-expert entries of this layer's output rows

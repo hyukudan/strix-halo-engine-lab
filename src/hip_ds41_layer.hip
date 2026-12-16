@@ -1652,7 +1652,18 @@ __device__ __forceinline__ void f16_rows_body(const F16RowsView& v, const std::u
         if (l == 0) out[static_cast<std::size_t>(r) * v.out_stride + o] = total;
     }
 }
-__global__ __launch_bounds__(256) void f16_rows_kernel(F16RowsView v) { f16_rows_body(v, v.weight, v.x, v.out); }
+// Flagged projections use the same FP32 activation chain and lane reduction as native rows.
+template <bool Repair>
+__global__ __launch_bounds__(256) void f16_rows_kernel(F16RowsView v, const unsigned* flags) {
+    if constexpr (Repair) {
+        const auto r = blockIdx.y;
+        if (!flags[r]) return;
+        v.x += std::size_t{r} * v.x_stride;
+        v.out += std::size_t{r} * v.out_stride;
+        v.rows = 1U;
+    }
+    f16_rows_body(v, v.weight, v.x, v.out);
+}
 
 // The same products as f16_rows_kernel, bit for bit (lane l sums i = l, l + 32, ... in that order, then the butterfly),
 // with more memory in flight: each wave owns Outputs consecutive outputs, reads their weight rows 16 bytes per lane
@@ -2524,7 +2535,7 @@ void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
     hip_check(hipGetLastError(), "Q8_0 x A8 pair launch");
 }
 
-void enqueue_f16_rows(const F16RowsView& v, void* stream, bool prefill_wmma) {
+void enqueue_f16_rows(const F16RowsView& v, void* stream, unsigned* projection_flags) {
     require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width && v.rows >= 1, "F16 rows view");
     if (v.rows > max_rows && v.rows <= 16U && f16_rows_lanes_supported(v)) {
         enqueue_f16_rows_lanes(v, stream);
@@ -2556,17 +2567,20 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream, bool prefill_wmma) {
             hip_check(hipGetLastError(), "F16 rows launch");
             return;
         }
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel<false>, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v, nullptr);
         hip_check(hipGetLastError(), "F16 rows launch");
         return;
     }
-    if (prefill_wmma && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
+    if (projection_flags && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
         v.width % 128U == 0U && v.count % 16U == 0U && v.x_stride == v.width && v.out_stride == v.count &&
         std::uint64_t{v.rows} * v.width < (1ULL << 30U) &&
         ((reinterpret_cast<std::uintptr_t>(v.x) | reinterpret_cast<std::uintptr_t>(v.weight)) & 15U) == 0U) {
         namespace tall = strix::core::f16_dense_tall;
+        hip_check(hipMemsetAsync(projection_flags, 0, v.rows * sizeof(unsigned), as_stream(stream)), "projection flags");
         tall::launch_matrix<true>(tall::MatrixForm::narrow4, v.x, v.rows, reinterpret_cast<const _Float16*>(v.weight),
-                                  v.width, v.count, v.out, v.out_stride, tall::RawStore{}, as_stream(stream));
+                                  v.width, v.count, v.out, v.out_stride, tall::Guarded<tall::RawStore>{{}, projection_flags}, as_stream(stream));
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel<true>, dim3((v.count + 7U) / 8U, v.rows),
+                             dim3(256), 0, as_stream(stream), v, projection_flags);
         hip_check(hipGetLastError(), "F16 prefill projection WMMA");
         return;
     }
@@ -3403,7 +3417,7 @@ bool enqueue_q8_0_a8_fast_dense_groups(const Q8A8DensePrefillView& v, unsigned g
 bool enqueue_fast_a8(const Q8A8DensePrefillView& v, unsigned groups, const std::uint8_t* up, float limit, void* stream) {
     namespace q = strix::core::f16_dense_tall::q8a8;
     if (!valid_q8_0_a8_dense_prefill_view(v) || !v.a8_codes || v.exact || v.k_parts != 1U || !groups ||
-        (up && groups != 1U) || std::uint64_t{v.width} * groups > v.x_stride ||
+        v.count % 32U || v.a8_stride % 32U || (up && groups != 1U) || std::uint64_t{v.width} * groups > v.x_stride ||
         std::uint64_t{v.count} * groups > std::min(v.out_stride, v.a8_stride)) return false;
     auto d = fast_dense_view(v);
     d.batch = groups;
