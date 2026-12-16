@@ -1,7 +1,7 @@
 // CUDA shared trellis routed experts (K1 / K2 / mixed descriptors): numeric contract in trellis_experts.hpp.
 #include "trellis_experts.hpp"
 
-#include "trellis_math.cuh"
+#include "dense/trellis_row_mma.cuh"
 #include "strix/moe/declared_exp.hpp"
 
 #include <cuda_fp16.h>
@@ -75,22 +75,6 @@ __global__ void input_kernel(Table t, const std::uint32_t* rows, const std::uint
     for (int j = 0; j < 4; ++j) o[b * 128U + lane + 32U * static_cast<unsigned>(j)] = fh(v[j]);
 }
 
-__device__ __forceinline__ __half2 as_half2(std::uint32_t u) {
-    __half2 h;
-    static_assert(sizeof(h) == 4, "half2");
-    memcpy(&h, &u, 4);
-    return h;
-}
-
-// Two mul1 codebook values (states s0, s1: the low 16 bits are read) as FP32: 0x6400 + bytesum(s * M) is the FP16
-// encoding of 1024 + bytesum, and one packed FP16 FMA with F16(0x1eee), F16(0xc931) rounds the exact value once:
-// the same values as trellis_ops::book (both FP16 multiplicands have <= 11 significant bits).
-__device__ __forceinline__ float2 book_pair(std::uint32_t s0, std::uint32_t s1) {
-    const unsigned q0 = __dp4a((s0 & 0xffffU) * 0x83dcd12dU, 0x01010101U, 0x6400U);
-    const unsigned q1 = __dp4a((s1 & 0xffffU) * 0x83dcd12dU, 0x01010101U, 0x6400U);
-    return __half22float2(__hfma2(as_half2(__byte_perm(q0, q1, 0x5410)), as_half2(0x1eee1eeeU), as_half2(0xc931c931U)));
-}
-
 // Lane l owns ring states 8 l .. 8 l + 7 of every tile: outputs n0 = l / 4 and n0 + 8, inputs kc = 2 (l % 4), kc + 1,
 // kc + 8, kc + 9 (state 8 l + f: f bit 0 = k & 1, bit 1 = k & 8, bit 2 = n & 8). Those states are the ring bits
 // [start, start + 16 + 7 K): the 32 bits from `start` (one funnel shift of two consecutive words) hold all of them.
@@ -115,7 +99,8 @@ __device__ __forceinline__ void tile_run(const std::uint32_t* __restrict__ tiles
         float w[8];
 #pragma unroll
         for (unsigned f = 0; f < 8U; f += 2U) {
-            const float2 v = book_pair(top >> (16U - f * B), top >> (16U - (f + 1U) * B));
+            const float2 v = __half22float2(trellis_ops::as_half2(
+                trellis_ops::packed_book_pair(top >> (16U - f * B), top >> (16U - (f + 1U) * B))));
             w[f] = v.x;
             w[f + 1U] = v.y;
         }
@@ -186,6 +171,20 @@ struct CoreArgs {
     float* part = nullptr;              // [mats][splits][entries][out_dim]
     unsigned entries = 0, in_dim = 0, out_dim = 0, splits = 0, mats = 0, mat0 = 0;
 };
+
+// Compact route offsets index the union, while descriptors index the actual
+// expert. Decode B directly into fragments to avoid a full FP16 expert image.
+__global__ void __launch_bounds__(128) grouped_mma(CoreArgs a) {
+    const unsigned mm = blockIdx.z % a.mats, j = blockIdx.z / a.mats, m = a.mat0 + mm;
+    if (j >= a.g.counts[0]) return;
+    const unsigned e = a.g.experts[j], begin = a.g.begins[j], rows = a.g.begins[j + 1] - begin;
+    const auto desc = a.t.desc[std::size_t{e} * 3 + m];
+    const auto* packed = reinterpret_cast<const std::uint16_t*>(a.t.tiles[m] + (desc & kDescOffsetMask));
+    const trellis_ops::Matrix w{packed, nullptr, nullptr, a.in_dim, a.out_dim, static_cast<unsigned>(desc >> kDescBitsShift)};
+    const std::size_t offset = std::size_t{mm} * a.entries + begin;
+    const unsigned strip = blockIdx.x * kWarps + threadIdx.x / 32;
+    trellis_ops::grouped_strip<true, true>(w, a.in + offset * a.in_dim, a.part + offset * a.out_dim, rows, strip, nullptr);
+}
 
 // Block (column group, split s, union slot j x matrix): kWarps tile columns of one (expert, matrix), the split's k tiles,
 // the expert's entries kRowChunk at a time (inputs staged in shared memory). K is uniform per block.
@@ -311,6 +310,10 @@ void validate(const Table& t) {
     if (t.gate_splits == 0U || t.down_splits == 0U || (t.hidden / 16U) % t.gate_splits != 0U || (t.inter / 16U) % t.down_splits != 0U)
         fail("splits must divide the k tiles");
     if (t.gate_splits > 65535U || t.down_splits > 65535U) fail("split count");
+    if (t.mma) {
+        if (t.gate_splits != 1 || t.down_splits != 1) fail("MMA requires unsplit K");
+        return;
+    }
     const std::size_t smem_gate = std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U;
     const std::size_t smem_down = std::size_t{kRowChunk} * (t.inter / t.down_splits) * 2U;
     if (smem_gate > 48U * 1024U || smem_down > 48U * 1024U) fail("split inputs exceed 48 KiB of shared memory");
@@ -337,7 +340,8 @@ void enqueue(const View& v, cudaStream_t stream) {
     a.mats = 2;
     a.mat0 = 0;
     const dim3 grid_gu((t.inter / 16U + kWarps - 1U) / kWarps, t.gate_splits, v.groups.max_union * 2U);
-    core_kernel<<<grid_gu, kWarps * 32U, std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U, stream>>>(a);
+    if (t.mma) grouped_mma<<<grid_gu, kWarps * 32U, 0, stream>>>(a);
+    else core_kernel<<<grid_gu, kWarps * 32U, std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U, stream>>>(a);
     check(cudaGetLastError(), "gate/up");
     finish_gate_up_kernel<<<warp_blocks(std::size_t{v.entries} * (t.inter / 128U)), kFinishThreads, 0, stream>>>(
         t, v.groups.slots, v.ids, v.entries, s.gate_up_part, v.limit, s.down_in);
@@ -350,7 +354,8 @@ void enqueue(const View& v, cudaStream_t stream) {
     a.mats = 1;
     a.mat0 = 2;
     const dim3 grid_d((t.hidden / 16U + kWarps - 1U) / kWarps, t.down_splits, v.groups.max_union);
-    core_kernel<<<grid_d, kWarps * 32U, std::size_t{kRowChunk} * (t.inter / t.down_splits) * 2U, stream>>>(a);
+    if (t.mma) grouped_mma<<<grid_d, kWarps * 32U, 0, stream>>>(a);
+    else core_kernel<<<grid_d, kWarps * 32U, std::size_t{kRowChunk} * (t.inter / t.down_splits) * 2U, stream>>>(a);
     check(cudaGetLastError(), "down");
     finish_down_kernel<<<warp_blocks(std::size_t{v.entries} * (t.hidden / 128U)), kFinishThreads, 0, stream>>>(
         t, v.groups.slots, v.ids, v.entries, s.down_part, v.raw);

@@ -9,7 +9,7 @@ namespace strix::cuda::core::trellis_ops {
 struct Expert { Matrix gate, up, down; };
 // Device pointers. Matrices have full (not TP-sharded) dimensions. No biases.
 // Trusted caller contract: each expert has gate/up H->I and down I->H;
-// all rates are K3..K6, mul1 marker 0x83dcd12d, complete H128 suh/svh.
+// all rates are K1..K6, mul1 marker 0x83dcd12d, complete H128 suh/svh.
 // Input, descriptors, packed data, output and workspace must not alias.
 struct Call {
     unsigned rows, experts, hidden, inter;
