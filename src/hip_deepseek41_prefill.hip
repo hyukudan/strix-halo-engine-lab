@@ -926,9 +926,9 @@ struct DevicePrefill::Impl : LayerTemps {
         for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
         // The flash runs join on the main stream before attention hc_post.
         // On the external route the inactive residual is free for this entire phase.
-        const auto partial = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
-        if (!flash_partial.p && (!external_moe_only || partial > std::min(streams[0].n, streams[1].n)))
-            flash_partial = Dev<float>(partial);
+        const auto flash_partial_elems = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
+        if (!flash_partial.p && (!external_moe_only || flash_partial_elems > std::min(streams[0].n, streams[1].n)))
+            flash_partial = Dev<float>(flash_partial_elems);
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
     // above (attn / prefill_ring / rows_done / local_rows_done / last_row_local are the solo sequence's), sized for
