@@ -50,7 +50,7 @@ hipError_t compact_pairs(const core::rot_lut325::CompactPairsLaunch& args, hipSt
     namespace compact = moe_core::expert_batch_decode;
     const compact::CompactRoutes routes{args.ids, nullptr, args.assignments, args.top_k, args.first, args.end};
     const compact::CompactOutput out{args.count, args.experts, args.begins, args.rows, args.slots,
-                                     args.inverse, nullptr, nullptr, args.first, args.tile_rows, false};
+                                     args.inverse, nullptr, nullptr, args.first, args.tile_rows, false, args.short_groups};
     const unsigned range = args.end - args.first;
     if (range <= 256U) return compact::enqueue_compact<256U, 256U>(routes, out, stream);
     if (range <= 384U) return compact::enqueue_compact<384U, 384U>(routes, out, stream);

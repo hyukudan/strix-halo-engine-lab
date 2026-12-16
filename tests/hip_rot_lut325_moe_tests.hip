@@ -261,15 +261,19 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     const bool tiled = grouped && !poison && chunk == rl::kWmmaChunk &&
                        strix::hip_rot_lut325::wmma_tile_rows() == 48U;
     const unsigned cap = tiled ? std::min(pairs, s.experts + pairs / 48U) : 0U;
-    const Buffer<unsigned> ge(cap), gb(cap + 1U), routes(ids);
+    const Buffer<unsigned> ge(cap), gb(cap + 1U), routes(ids), cold(s.experts + 1U);
     if (tiled) {
         ok(strix::hip_rot_lut325::compact_pairs({routes.data(), pairs, top, 0U, s.experts, 48U,
-                                                 dcount.data(), ge.data(), gb.data(), drows.data()}, nullptr));
+                                                 dcount.data(), ge.data(), gb.data(), drows.data(),
+                                                 nullptr, nullptr, cold.data()}, nullptr));
+        const auto shorts = cold.read();
+        unsigned short_count = 0;
         const auto begins = gb.read();
         const auto experts = ge.read();
         unsigned group = 0;
         for (unsigned e = 0; e < s.experts; ++e) {
             const unsigned n = static_cast<unsigned>(std::count(ids.begin(), ids.end(), e));
+            if (n && n <= 16U) check(shorts[++short_count] == group, "wrong M16 group");
             const unsigned tiles = (n + 47U) / 48U;
             for (unsigned t = 0; t < tiles; ++t, ++group) {
                 check(group < cap && experts[group] == e, "wrong tiled expert");
@@ -278,7 +282,8 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
             }
         }
         check(dcount.read()[0] == group && begins[group] == pairs, "wrong tiled coverage");
-        a.pairs = {dcount.data(), ge.data(), gb.data(), drows.data(), cap, pairs, false};
+        check(shorts[0] == short_count, "wrong M16 count");
+        a.pairs = {dcount.data(), ge.data(), gb.data(), drows.data(), cap, pairs, false, nullptr, 0U, cold.data()};
     }
     {
         auto bad = a;  // refusals: a short output, a misaligned image, a chunk the kernels do not have

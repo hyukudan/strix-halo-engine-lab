@@ -122,7 +122,7 @@ __device__ __forceinline__ void store_half(const dev::Pairs& pairs, float* out, 
 template <class Ops, class Epilogue, bool Pipeline, unsigned LaneMode, unsigned TileM = kTileM,
           unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads), bool split = false,
           bool local_reduce = false, bool sparse_only = false>
-__global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
+__global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w, const unsigned* short_groups = nullptr) {
     static_assert(LaneMode == 1U || LaneMode == 2U || LaneMode == 4U);
     static_assert(TileM == 32U || (TileM == 16U && LaneMode != 1U));
     // Two M16 consumers per K bucket. Keep the same K tree and CSR group,
@@ -133,7 +133,13 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     constexpr unsigned M = Epilogue::kMatrices;
     constexpr unsigned kGroupWaves = LaneMode;
 
-    const unsigned group = blockIdx.y;
+    unsigned group = blockIdx.y;
+    if constexpr (sparse_only) {
+        if (short_groups) {
+            if (group >= short_groups[0]) return;
+            group = short_groups[group + 1U];
+        }
+    }
     unsigned first = group, count = 1U;
     if (w.pairs.count) {
         if (group >= *w.pairs.count) return;
@@ -680,13 +686,15 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
                 wmma_walk_bm64<Ops, Epilogue, L><<<bm_grid, 256U, 0, stream>>>(w);
                 const auto status = Runtime::last_error();
                 if (status != Runtime::success) return status;
-                // Both grids read the same compact histogram. Reject whole
-                // blocks before staging, with no CPU readback or CSR rewrite.
+                // One short group per cold expert. Untiled callers retain the
+                // full histogram fallback without a host count readback.
+                const unsigned bound = a.pairs.short_groups && s.experts < a.pairs.groups ? s.experts : a.pairs.groups;
+                const typename Runtime::Grid companion((s.rows + kTileN - 1U) / kTileN, bound);
                 constexpr unsigned lanes = L == 2U ? 2U : 4U;
                 constexpr unsigned threads = lanes * 32U;
                 const auto sparse = [&]<bool Pipeline>() {
                     wmma_walk_a8<Ops, Epilogue, Pipeline, lanes, 16U, threads, false,
-                                 Epilogue::kMatrices == 2, true><<<grid, threads, 0, stream>>>(w);
+                                 Epilogue::kMatrices == 2, true><<<companion, threads, 0, stream>>>(w, a.pairs.short_groups);
                     return Runtime::last_error();
                 };
                 return pipeline ? sparse.template operator()<true>() : sparse.template operator()<false>();

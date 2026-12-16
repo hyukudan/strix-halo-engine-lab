@@ -40,6 +40,7 @@ struct CompactOutput {
     unsigned expert_base = 0U;
     unsigned tile_rows = 0U;  // Zero gives one descriptor per active expert.
     bool local_slots = false;
+    unsigned* short_groups = nullptr;  // count then group indices for the balanced 48-row walk
 };
 
 // One CTA owns an entire route image. Count and scan by expert; each wave
@@ -50,7 +51,7 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
     static_assert(ExpertCapacity <= Threads && Threads % 32U == 0U && Threads <= 1024U);
     constexpr unsigned waves = Threads / 32U;
     __shared__ unsigned counts[ExpertCapacity], starts[ExpertCapacity], max_count;
-    __shared__ unsigned wave_pairs[waves], wave_tiles[waves];
+    __shared__ unsigned wave_pairs[waves], wave_tiles[waves], wave_short[waves];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
     const unsigned range = r.end - r.first;
     if (tid < range) counts[tid] = 0U;
@@ -70,7 +71,10 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
     const unsigned tiles = slices(count, out.tile_rows);
     unsigned pairs = device_plan::detail::wave_scan(count, lane);
     unsigned groups = device_plan::detail::wave_scan(tiles, lane);
+    const bool cold = count != 0U && count <= 16U;
+    unsigned shorts = out.short_groups ? device_plan::detail::wave_scan(cold ? 1U : 0U, lane) : 0U;
     if (lane == 31U) {
+        if (out.short_groups) wave_short[wave] = shorts;
         wave_pairs[wave] = pairs;
         wave_tiles[wave] = groups;
     }
@@ -80,7 +84,11 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
     for (unsigned w = 0; w < wave; ++w) {
         pairs += wave_pairs[w];
         groups += wave_tiles[w];
+        if (out.short_groups) shorts += wave_short[w];
     }
+    // Inclusive scan leaves word zero for the count. Cold experts have one
+    // descriptor, and a balanced hot expert never contributes to this list.
+    if (out.short_groups && cold) out.short_groups[shorts] = groups - 1U;
     const unsigned first = pairs - count;
     if (tid < range) {
         starts[tid] = first;
@@ -98,6 +106,7 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
     }
     if (tid == Threads - 1U) {
         *out.count = groups;
+        if (out.short_groups) out.short_groups[0] = shorts;
         out.begins[groups] = pairs;
         if (out.expert_offsets) out.expert_offsets[range] = pairs;
         if (out.max_count) *out.max_count = max_count;

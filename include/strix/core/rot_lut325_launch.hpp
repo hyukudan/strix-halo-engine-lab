@@ -146,6 +146,8 @@ struct PairList {
     const std::uint32_t* output_slots{};
     // Routing population before expert partitioning. Zero means all experts are local.
     unsigned routing_experts{};
+    // Optional device count followed by M16 group indices, at most one per local expert.
+    const std::uint32_t* short_groups{};
 
     [[nodiscard]] constexpr unsigned expected_pairs(unsigned local) const noexcept {
         return routing_experts > local ? static_cast<unsigned>(std::uint64_t{pairs} * local / routing_experts) : pairs;
@@ -263,9 +265,10 @@ struct CompactPairsLaunch {
     std::uint32_t* rows{};
     std::uint32_t* slots{};
     std::uint32_t* inverse{};
+    std::uint32_t* short_groups{};  // 48-row plan only, 1 + (end - first) words
 
     [[nodiscard]] bool valid() const noexcept {
-        return ids && assignments && top_k && end > first && (end - first) <= 512U &&
+        return (!short_groups || tile_rows == 48U) && ids && assignments && top_k && end > first && (end - first) <= 512U &&
                count && experts && begins && rows;
     }
 };

@@ -377,7 +377,7 @@ struct RoutedLayerBytes {
     if (inter > hidden) bytes += pairs * inter * sizeof(float);  // otherwise gate/up borrows raw slots
     bytes += pairs * inter * sizeof(std::int8_t);                                                  // a_codes
     bytes += pairs * (inter / core::rot_lut_pair::kGroup) * sizeof(float);                         // a_steps
-    bytes += (1U + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
+    bytes += (2U + bank_experts + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
     return bytes;
 }
 
