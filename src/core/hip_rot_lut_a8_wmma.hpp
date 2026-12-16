@@ -425,7 +425,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 // One complete panel per wave. Each consumer owns two adjacent K buckets,
 // kept independent through the last step to preserve the integer walk's tree.
 template <class Ops, class Epilogue, unsigned L>
-__global__ __launch_bounds__(256, 4) __attribute__((amdgpu_num_vgpr(128))) void wmma_walk_bm64(dev::WalkA8 w) {
+__global__ __launch_bounds__(256, 4) void wmma_walk_bm64(dev::WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned M = Epilogue::kMatrices;
     constexpr unsigned N = 256U / L;
