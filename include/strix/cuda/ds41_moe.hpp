@@ -24,6 +24,9 @@
 
 namespace strix::ds41::cuda {
 
+// Separate from the token transaction limit. Prompt holds use physical unions.
+inline constexpr std::uint32_t kMaxTierPromptRows = 4096U;
+
 // Routed expert storage format for CUDA DS41 (TierSite, ExpertSweep, MoeLayer).
 // Default gguf_iq2_q2k keeps incumbent IQ2_XXS/Q2_K bit-identical.
 enum class RoutedFormat : std::uint8_t {
@@ -221,7 +224,8 @@ void enqueue_rot_lut_stage_input(const MoeShape& shape, const float* x_f32, std:
                                  const RotLutWorkspace& ws, cudaStream_t stream);
 void enqueue_rot_lut_range(const MoeShape& shape, const ExpertWeights& weights, std::uint32_t bank_experts,
                            const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
-                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream);
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt = false,
+                           bool compact = false);
 // The parts of a layer workspace (routes, the A8 activations of every slot, scratch), for taps and for running the
 // sites one by one.
 struct MoeLayerScratch {

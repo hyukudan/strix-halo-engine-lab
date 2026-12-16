@@ -404,7 +404,7 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
     d_ids.upload(h_ids);
 
     // Run TierSite eager (R=1 and R=4) + CUDA Graph capture/replay (R=4).
-    const auto run_tier = [&](dc::TierSite& active, unsigned rows, bool use_graph) {
+    const auto run_tier = [&](dc::TierSite& active, unsigned rows, bool use_graph, bool prompt = false) {
         d_raw.zero();
         d_y.zero();
         cudaGraphExec_t exec = nullptr;
@@ -420,7 +420,7 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
             STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
         }
-        active.begin_token(stream.get());
+        if (!prompt) active.begin_token(stream.get());
         if (use_graph) {
             STRIX_CUDA_CHECK(cudaGraphLaunch(exec, stream.get()));
         } else {
@@ -428,11 +428,11 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
                 active.enqueue(l, rows, {d_ws.get(), d_ws.size()}, dc::A8Rows{}, d_ids.get(), d_wts.get(), d_shared.get(),
                              d_raw.get() + std::size_t{l} * rows * k * shape.hidden,
                              d_y.get() + std::size_t{l} * rows * shape.hidden, {}, {}, stream.get(),
-                             nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get());
+                             nullptr, nullptr, nullptr, nullptr, nullptr, d_x.get(), prompt);
         }
-        active.finish_segments(stream.get());
+        if (!prompt) active.finish_segments(stream.get());
         STRIX_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-        active.end_token(rows);
+        if (!prompt) active.end_token(rows);
         if (exec) STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
         const auto got_raw = d_raw.download(std::size_t{rows} * k * shape.hidden);
         require(std::memcmp(got_raw.data(), ref_raw0.data(), got_raw.size() * sizeof(float)) == 0,
@@ -480,11 +480,13 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
         pack.rot_lut_layer_offsets.clear();
         pack.routed_overlay = std::make_shared<hy::Overlay>(
             hy::Overlay::probe(strix::ds41::hybrid_rot_lut::kRoutedFamily, request));
+        pack.prompt_rows = test_rows;
         pack.pinned_units = 4;
         const dc::TierPackPlan plan(*pack.routed_overlay, shape, layers);
         require(plan.groups.size() == 2, "one arena per pair geometry");
         dc::TierSite mapped(shape, pack, plan);
         run_tier(mapped, 1U, false);
+        run_tier(mapped, 1U, false, true);
         run_tier(mapped, test_rows, true);
         const auto timeline = mapped.collect();
         require(timeline.size() == layers && mapped.stats().disk_reads > 0, "pack file demand and layer order");

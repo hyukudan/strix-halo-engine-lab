@@ -36,11 +36,11 @@ __device__ __forceinline__ std::int8_t a8_code(float x, float peak, float inv) {
 
 // Grid (groups / 4 rounded up, rows). One wave rotates and codes one group.
 template <class Ops>
-__global__ void stage_a8(StageA8 s) {
+__device__ __forceinline__ void stage_a8_row(StageA8 s, unsigned row) {
     const unsigned g = blockIdx.x * kWaves + threadIdx.x / kLanes;
     if (g >= s.groups) return;
     const unsigned lane = threadIdx.x % kLanes;
-    const std::size_t group = std::size_t{blockIdx.y} * s.groups + g, first = group * kGroup;
+    const std::size_t group = std::size_t{row} * s.groups + g, first = group * kGroup;
     const float lo = s.input[first + lane], hi = s.input[first + lane + 32];
     const float a = half_transform<Ops>(negative(lane) ? -lo : lo, lane);
     const float b = half_transform<Ops>(negative(lane + 32) ? -hi : hi, lane);
@@ -57,6 +57,11 @@ __global__ void stage_a8(StageA8 s) {
     s.codes[first + lane] = coded ? a8_code(u, peak, inv) : std::int8_t{0};
     s.codes[first + lane + 32] = coded ? a8_code(v, peak, inv) : std::int8_t{0};
     if (!lane) s.steps[group] = finite ? peak / kCodeMax : __int_as_float(0x7fc00000);
+}
+
+template <class Ops>
+__global__ void stage_a8(StageA8 s) {
+    stage_a8_row<Ops>(s, blockIdx.y);
 }
 
 // Expert-major pair lists in the layout of moe_core/compact_route_plan.hpp,
@@ -207,7 +212,8 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
     using Format = typename Ops::Format;
     constexpr unsigned kTileBytes = Format::kTileBytes;
     constexpr unsigned M = Epilogue::kMatrices;
-    const unsigned panel0 = Ops::uniform_panel((blockIdx.x * kWaves + threadIdx.x / kLanes) * w.burst);
+    constexpr bool shared_panel = Chunk > 4U;
+    const unsigned panel0 = shared_panel ? blockIdx.x : Ops::uniform_panel((blockIdx.x * kWaves + threadIdx.x / kLanes) * w.burst);
     if (panel0 >= w.panels) return;
     const unsigned panel1 = panel0 + w.burst < w.panels ? panel0 + w.burst : w.panels;
     const unsigned lanes = 1U << w.lane_shift;
@@ -219,21 +225,37 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
         first = w.pairs.begins[group];
         count = w.pairs.begins[group + 1] - first;
     }
+    if constexpr (requires { Ops::kSparseOnly; })
+        if (count >= Ops::kWidePairs && w.pairs.experts[group] < w.experts) return;
+    // Stripe hot experts over independent blocks. Each pair still owns the
+    // complete K reduction, including the tail of a partially filled tile.
+    unsigned start = 0, step_pairs = Chunk;
+    if constexpr (shared_panel) {
+        // Only block-uniform exits are allowed before the panel barrier.
+        start = blockIdx.z * kWaves * Chunk;
+        if (start >= count) return;
+        step_pairs = gridDim.z * kWaves * Chunk;
+    }
     const unsigned expert = w.pairs.experts[group];
     const unsigned row0 = (panel0 << (5U - w.lane_shift)) + (lane >> w.lane_shift);
     const unsigned panel_rows = kLanes >> w.lane_shift;
     if (expert >= w.experts) {
-        if (!within)
+        if (!within && !start && (!shared_panel || threadIdx.x < kLanes))
             for (unsigned p = first; p < first + count; ++p)
                 for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows)
                     w.out[std::size_t{p} * w.rows + row] = __int_as_float(0x7fc00000);
         return;
     }
     const std::size_t stride = std::size_t{w.ksteps} * kTileBytes;
-    const std::size_t tile0 = (std::size_t{expert} * w.panels + panel0) * stride;
+    std::size_t tile0 = (std::size_t{expert} * w.panels + panel0) * stride;
+    if constexpr (shared_panel) {
+        Ops::template stage_panel<M>(w.tiles, tile0, stride);
+        tile0 = 0;
+        start += threadIdx.x / kLanes * Chunk;
+    }
     const std::size_t tile_end = tile0 + std::size_t{panel1 - panel0} * stride;
     #pragma unroll 1
-    for (unsigned base = 0; base < count; base += Chunk) {
+    for (unsigned base = start; base < count; base += step_pairs) {
         unsigned input[Chunk];
         #pragma unroll
         for (unsigned c = 0; c < Chunk; ++c) {
@@ -281,7 +303,8 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
                         unsigned level[16];
                         Format::template levels<Ops>(cur[m], level);
                         const float sc = Ops::widen(half_bits(cur[m].f)) * kUnit;
-                        #pragma unroll 1
+                        // Keep wide CUDA accumulators statically indexed in registers.
+                        #pragma unroll (Chunk > 4 ? Chunk : 1)
                         for (unsigned c = 0; c < Chunk; ++c) {
                             const std::size_t at = std::size_t{input[c]} * w.groups + g;
                             const auto* q = reinterpret_cast<const uint4*>(w.codes + at * kGroup);
@@ -327,7 +350,7 @@ unsigned runtime_cu_count() {
 // Chunk 1 for a step of a few rows, where almost every expert holds one
 // pair. Chunk 4 for small grouped windows. Chunk 32 (kWmmaChunk) dispatches
 // the bit-exact tiled integer WMMA walk when supported by Ops/Runtime,
-// falling back to Chunk 4 (identical bits) otherwise.
+// otherwise use the backend's register tile for dense lists or Chunk 4.
 template <class Ops, class Runtime, class Epilogue>
 typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::Format::Shape>& a, typename Runtime::Stream stream) {
     if (!a.valid(Epilogue::kMatrices)) return Runtime::invalid;
@@ -351,6 +374,28 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
                    s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                    panels, s.groups(), burst};
     const typename Runtime::Grid grid(1 + (panels - 1) / (kWaves * burst), a.pairs.groups);
+    if constexpr (requires { Ops::kWidePairs; }) {
+        if (a.chunk == kWmmaChunk && a.pairs.count) {
+            if constexpr (requires { Ops::template launch_imma<Epilogue>(w, grid, stream); }) {
+                if (a.allow_imma && Ops::template supports_imma<Epilogue>(w))
+                    return Ops::template launch_imma<Epilogue>(w, grid, stream);
+            }
+        }
+        if (a.chunk == kWmmaChunk && a.pairs.count && a.pairs.pairs / a.pairs.groups >= Ops::kWidePairs) {
+            const std::size_t bytes = std::size_t{ksteps} * Ops::Format::kTileBytes * Epilogue::kMatrices;
+            // Bound shared memory per block. Larger K panels keep the scalar walk.
+            if (bytes <= Ops::kPanelBytes) {
+                auto wide_grid = grid;
+                wide_grid.x = panels;
+                auto wide = w;
+                wide.burst = 1;
+                const unsigned tiles = a.pairs.pairs / a.pairs.groups / Ops::kWidePairs;
+                wide_grid.z = tiles < 8U ? tiles : 8U;
+                walk_a8<Ops, Epilogue, Ops::kWidePairs><<<wide_grid, kThreads, bytes, stream>>>(wide);
+                return Runtime::last_error();
+            }
+        }
+    }
     if (a.chunk == 1) walk_a8<Ops, Epilogue, 1><<<grid, kThreads, 0, stream>>>(w);
     else walk_a8<Ops, Epilogue, 4><<<grid, kThreads, 0, stream>>>(w);
     return Runtime::last_error();

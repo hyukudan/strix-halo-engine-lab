@@ -7,6 +7,7 @@
 #include "core/rot_lut325_device.hpp"
 
 #include <type_traits>
+#include "cuda/core/rot_lut_imma.cuh"
 
 namespace strix::cuda::core::rot_lut325 {
 namespace rl = strix::core::rot_lut325;
@@ -62,12 +63,61 @@ struct Tables325 {
     static constexpr auto x_levels = kXLevels, y_levels = kYLevels;
 };
 
+template<class Base>
+struct SparseWalk : Base {
+    static constexpr bool kSparseOnly = true;
+};
+
 // Each half-warp owns one copy of both codebooks in registers. A lane
 // holds one level per coordinate. Shuffles address the two 16-lane
 // subgroups independently, including repeated or divergent selectors.
 template <class Tables>
 struct Warp32Of {
+    // CUDA integer dot products reuse the decoded levels across a register tile.
+    static constexpr unsigned kWidePairs = 16U;
+    static constexpr unsigned kPanelBytes = 16U * 1024U;
+    static_assert(Tables::Format::kTileBytes % sizeof(uint4) == 0U);
+
+    // Four warps share the packed K panel. Copy each aligned vector once
+    // before assigning the warps independent groups of routed pairs.
+    template <unsigned M>
+    __device__ static __forceinline__ void stage_panel(const std::uint8_t** tiles, std::size_t offset, std::size_t bytes) {
+        extern __shared__ uint4 panel_words[];
+        const auto words = bytes / sizeof(uint4);
+        #pragma unroll
+        for (unsigned m = 0; m < M; ++m) {
+            const auto* src = reinterpret_cast<const uint4*>(tiles[m] + offset);
+            auto* dst = panel_words + m * words;
+            for (unsigned i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+            tiles[m] = reinterpret_cast<const std::uint8_t*>(dst);
+        }
+        __syncthreads();
+    }
     using Format = typename Tables::Format;
+    template<class E>
+    static bool supports_imma(const rl::device::WalkA8& w) {
+        if (w.rows % 8 || w.lane_shift < 4) return false;
+        cudaFuncAttributes attr{};
+        return cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>) == cudaSuccess && attr.binaryVersion >= 80;
+    }
+    template<class E>
+    static cudaError_t launch_imma(rl::device::WalkA8 w, dim3 grid, cudaStream_t stream)
+        requires (!std::is_same_v<std::remove_cv_t<decltype(Tables::x)>, Words8>) {
+        // The small-list pass also owns invalid experts and their poison stores.
+        int device = 0, sms = 0;
+        if (const auto err = cudaGetDevice(&device); err != cudaSuccess) return err;
+        if (const auto err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device); err != cudaSuccess)
+            return err;
+        w.burst = rl::select_walk_burst(w.panels, w.ksteps, grid.y, static_cast<unsigned>(sms));
+        grid.x = 1 + (w.panels - 1) / (4 * w.burst);
+        rl::device::walk_a8<SparseWalk<Warp32Of>, E, 4><<<grid, 128, 0, stream>>>(w);
+        if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        grid.x = w.rows / 8;
+        grid.z = 2;
+        if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16><<<grid, 128, 0, stream>>>(w);
+        else imma_walk<Warp32Of, E, 32><<<grid, 256, 0, stream>>>(w);
+        return cudaGetLastError();
+    }
     float x, y;
     template <class T>
     __device__ static __forceinline__ float entry(T t, unsigned lane) {
