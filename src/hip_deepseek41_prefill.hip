@@ -1047,7 +1047,34 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::uint16_t> router_image;
     Dev<unsigned> router_flags, router_overflow, projection_flags;
     std::vector<ds41::RouterImage> router_layers;
-    bool single_ob = false, dense_a8 = false, shared_a8 = false, hc_bf16 = false;
+    const ds41::fast_profile::DraftArms arms = ds41::fast_profile::draft_arms();
+    std::size_t projection_rows{}, router_rows{}, router_stride{};
+
+    bool prepare_draft_images() {
+        try {
+            // Publish only complete images. A declined vote can retry on a later request.
+            Dev<unsigned> projection;
+            if (arms.want_proj_wmma && !projection_flags.p) projection = Dev<unsigned>(projection_rows);
+            if (arms.want_router_wmma && router_layers.empty()) {
+                Dev<std::uint16_t> image(router_stride * options.layers);
+                Dev<unsigned> overflow(options.layers), flags(router_rows);
+                std::vector<ds41::RouterImage> views;
+                views.reserve(options.layers);
+                for (unsigned l = 0; l < options.layers; ++l)
+                    views.push_back({image.p + l * router_stride, overflow.p + l});
+                router_image = std::move(image);
+                router_overflow = std::move(overflow);
+                router_flags = std::move(flags);
+                router_layers = std::move(views);
+            }
+            if (projection.p) projection_flags = std::move(projection);
+            return true;
+        } catch (const std::runtime_error&) {
+            clear_allocation_error();
+        } catch (const std::bad_alloc&) {
+        }
+        return false;
+    }
     int cur = 0;
     bool identity_pre = true;
     Dev<ds41::HcMix> mix_attn, mix_ffn;
@@ -1849,20 +1876,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // a split run, or a whole run below split_min_rows (the half sums' bound below); otherwise every row
     const auto split_stream_rows = storage.split, stream_rows = storage.local;
     // Draft numerical arms, scoped to this prefill instance.
-    m.single_ob = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_SINGLE_OB", false);
-    m.dense_a8 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
-    m.shared_a8 = options.fast_shared && strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
-    m.hc_bf16 = options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
-    if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false))
-        m.projection_flags = Dev<unsigned>(T);
-    if (options.fast_dense && strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false)) {
-        const std::size_t stride = std::size_t{H} * c.n_routed_experts;
-        m.router_image = Dev<std::uint16_t>(stride * options.layers);
-        m.router_overflow = Dev<unsigned>(options.layers);
-        m.router_flags = Dev<unsigned>(stream_rows);
-        for (unsigned l = 0; l < options.layers; ++l)
-            m.router_layers.push_back({m.router_image.p + l * stride, m.router_overflow.p + l});
-    }
+    m.projection_rows = T;
+    m.router_rows = stream_rows;
+    m.router_stride = std::size_t{H} * c.n_routed_experts;
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
     if (options.draft_rows != 0U) {
@@ -2613,6 +2629,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
             why = "flash mirrors unavailable";
         }
     }
+    if (local && !m.prepare_draft_images()) {
+        local = false;
+        why = "draft images unavailable";
+    }
     // The D1 vote also agrees the opt-in W4A4 layer set, row threshold and physical limits
     // before allocating. A separate allocation vote releases both ranks on either failure.
     const bool d1_w4a4 = !pieces && prefix.resume == 0U && w4a4::decline_reason(true, false, m.expert_tp) == nullptr;
@@ -2730,6 +2750,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     }
     result.d1_admitted = true;
     result.profile_route = std::move(route);
+    if (const auto id = m.arms.identity(); !id.empty()) result.profile_route += "+" + id;
     result.deferred_snapshots = deferred;
     return result;
 }
@@ -2745,6 +2766,7 @@ PrefillResult DevicePrefill::extend_d1_piece(std::span<const std::uint32_t> toke
     if (m.rows_done < total) m.d1_piece_total = total;
     result.d1_admitted = true;
     result.profile_route = "d1 (pieces)";
+    if (const auto id = m.arms.identity(); !id.empty()) result.profile_route += "+" + id;
     return result;
 }
 
@@ -2760,6 +2782,7 @@ std::uint32_t DevicePrefill::positions() const noexcept { return impl_->rows_don
 PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std::uint32_t start, bool d1_resume) {
     auto& m = *impl_;
     m.d1_piece_total = 0;
+    if (m.options.fast_dense) (void)m.prepare_draft_images();
     // this object's FAST dense / MoE precision for every dispatch of the run (thread of the run: caller or task worker)
     const ds41::PrefillPrecisionScope precision_scope(ds41::PrefillPrecision{m.options.fast_dense, m.options.fast_moe, m.options.fast_moe_f16,
                                                                        m.options.fast_i4});
@@ -4045,7 +4068,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.x_stride = width;
                     v.out_stride = count;
                     v.out = out + std::size_t{r0} * count;
-                    ds41::enqueue_f16_rows(v, st, solo_wmma ? m.projection_flags.p : nullptr);
+                    ds41::enqueue_f16_rows(v, st, solo_wmma && m.options.fast_dense ? m.projection_flags.p : nullptr);
                 };
                 if (r.owns_kv) {
                     // this step writes the layer's compressed entries (its compressor, the peer's final entries): a mirror
@@ -4652,7 +4675,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             all.exact = pin_exact(layer, ds41::kDenseOa);
                             all.weight = v.weight, all.width = v.width, all.count = c.o_lora_rank, all.rows = n, all.x_stride = QL;
                             all.codes = m.ocodes.p, all.deltas = m.odeltas.p, all.out = m.o_low.p, all.out_stride = OLL;
-                            if (m.dense_a8 && !m.dense_exact && n >= ds41::fast_profile::dense_min_rows()) {
+                            if (m.options.fast_dense && m.arms.want_dense_a8 && !m.dense_exact && n >= ds41::fast_profile::dense_min_rows()) {
                                 all.a8_codes = m.olcodes.p;
                                 all.a8_deltas = m.oldeltas.p;
                                 all.a8_sums = m.olsums.p;
@@ -4726,7 +4749,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         } else if (fast_o_b) {
                             v.width = OL;  // the whole K in one GEMM
                             m.fast(&v, 1U, n, nullptr, 0U, m.o_low.p, st);
-                        } else if (split && m.single_ob && !fp16_o_b && !m.dense_exact && !v.exact &&
+                        } else if (split && m.options.fast_dense && m.arms.want_single_ob && !fp16_o_b && !m.dense_exact && !v.exact &&
                                    n >= ds41::fast_profile::dense_min_rows() && OLL == OL && OL == 8192U) {
                             v.width = OL;
                             v.codes = m.olcodes.p;
@@ -4820,12 +4843,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.collapse_out = m.x.p + std::size_t{o0} * H;
                     hc_collapsed = true;
                 }
-                ds41::enqueue_hc_site(v, st, m.hc_bf16 && !m.dense_exact);
+                const bool bf16_site = v.sub && v.fn && v.form == 2 && v.launches == 1 && !v.norm_weight;
+                ds41::enqueue_hc_site(v, st, bf16_site && m.options.fast_dense && m.arms.want_hc_bf16 && !m.dense_exact);
                 hc_mixed = true;
             } else if (no > 0U)
                 ds41::enqueue_hc_expand(sub, stream_now() + std::size_t{o0} * stream_row,
                                         (s.site == "attn" ? m.mix_attn.p : m.mix_ffn.p) + o0, no, H, m.streams[next].p + std::size_t{o0} * stream_row,
-                                        st, sub_low, sub_high, m.hc_bf16 && !m.dense_exact);
+                                        st, sub_low, sub_high, m.options.fast_dense && m.arms.want_hc_bf16 && !m.dense_exact);
             settle_sum(false);  // the terms are read (stream order): the staged half-sum lease goes back
             m.cur = next;
             if (s.site == "ffn") {
@@ -4920,7 +4944,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             v.scores = m.scores.p;
             v.ids = route_ids;
             v.weights = route_weights;
-            ds41::enqueue_prefill_router(v, st, solo_wmma && !m.router_layers.empty() ? &m.router_layers[layer] : nullptr,
+            ds41::enqueue_prefill_router(v, st, solo_wmma && m.options.fast_dense && !m.router_layers.empty() ? &m.router_layers[layer] : nullptr,
                                          m.router_flags.p);
             if (m.options.trace) trace_router = download(route_ids, std::size_t{no} * K, st);
             if (split) begin_moe_input(R0, o0, no, layer);  // the MoE input of this rank's rows is ready; the shared expert runs while it crosses
@@ -4993,7 +5017,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             const std::uint32_t n = std::min(kSharedFastRows, no - r);
                             const std::int8_t* c0 = xc + std::size_t{r} * H;
                             const float* d0 = xd + std::size_t{r} * H / 32U;
-                            if (m.shared_a8 && !m.dense_exact) {
+                            if (m.options.fast_shared && m.arms.want_shared_a8 && !m.dense_exact) {
                                 auto gu = product(wg, H, I, c0, d0, m.sh_gate.p, n);
                                 gu.a8_codes = m.sh_codes.p + std::size_t{r} * I;
                                 gu.a8_deltas = m.sh_deltas.p + std::size_t{r} * I / 32U;

@@ -10,8 +10,34 @@
 #include "strix/fast_profile.hpp"
 
 #include <cstdlib>
+#include <string>
 
 namespace strix::ds41::fast_profile {
+// The device, rank vote and cache namespace must observe the same startup intent.
+struct DraftArms {
+    bool want_single_ob = strix::envcfg::flag("STRIX_DS41_FAST_SINGLE_OB", false);
+    bool want_dense_a8 = strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
+    bool want_shared_a8 = strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
+    bool want_hc_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
+    bool want_proj_wmma = strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
+    bool want_router_wmma = strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false);
+
+    [[nodiscard]] std::string identity() const {
+        std::string id;
+        if (want_single_ob) id += "+single_ob";
+        if (want_dense_a8) id += "+dense_a8";
+        if (want_shared_a8) id += "+shared_a8";
+        if (want_hc_bf16) id += "+hc_bf16";
+        if (want_proj_wmma) id += "+proj_wmma";
+        if (want_router_wmma) id += "+router_wmma";
+        return id.empty() ? id : "d1-draft-v1" + id;
+    }
+};
+inline const DraftArms& draft_arms() {
+    static const DraftArms arms;
+    return arms;
+}
+
 inline constexpr strix::fast_profile::Member kMembers[] = {
     {"STRIX_DS41_FAST_ATTN", "2", "ds41-attn-bf16flash-v1", "1 2"},
     {"STRIX_DS41_FAST_MOE", "1", "ds41-moe-relaxed-v1"},

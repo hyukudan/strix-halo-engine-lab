@@ -396,6 +396,13 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
                     entry.promotion_reference.clear();
                 }
     }
+    if (const auto* d1 = out.find("d1_prefill"); d1 && d1->value == "1") {
+        // Explicit drafts participate in the receipt and paired fingerprint only on D1.
+        static constexpr p::Lever arms{"d1_draft_arms", {}, {}, {}, "", p::Kind::bit_changing,
+                                       {}, {}, {}, "", "unqualified draft"};
+        if (auto id = strix::ds41::fast_profile::draft_arms().identity(); !id.empty())
+            out.entries.push_back({&arms, std::move(id), p::Status::unqualified, {}, false, "explicit draft arms"});
+    }
     return out;
 }
 

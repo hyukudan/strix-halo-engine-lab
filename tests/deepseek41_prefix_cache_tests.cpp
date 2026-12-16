@@ -1,3 +1,4 @@
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
@@ -870,6 +871,10 @@ void test_namespace() {
         unsetenv(v);
     const auto base = ds::prefix_namespace_from_env(false);
     const auto d1 = ds::prefix_namespace_from_env(false, true);
+    const auto draft = strix::ds41::fast_profile::draft_arms().identity();
+    expect(base.text.find("arms=") == std::string::npos &&
+           (draft.empty() ? d1.text.find("arms=") == std::string::npos : d1.text.find("arms=" + draft + ";") != std::string::npos),
+           "draft arms belong only to their D1 namespace");
     const auto tp_prefill = ds::prefix_namespace_for_layout(false, true);
     const auto tp_d1 = ds::prefix_namespace_for_layout(false, true, true);
     expect(tp_prefill.tag != base.tag && tp_prefill.tag != d1.tag && tp_d1.tag != tp_prefill.tag && tp_d1.tag != d1.tag,

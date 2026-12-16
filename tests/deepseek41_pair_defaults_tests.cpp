@@ -1,3 +1,4 @@
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
@@ -714,6 +715,15 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
+            const auto draft = strix::ds41::fast_profile::draft_arms().identity();
+            const auto* arms = hit.find("d1_draft_arms");
+            check((arms != nullptr) == (expect_d1 && !draft.empty()), "arm receipt only on active D1");
+            if (arms) {
+                auto plain = hit;
+                plain.entries.pop_back();
+                check(arms->value == draft && hit.json().find(draft) != std::string::npos &&
+                      plain.fingerprint() != hit.fingerprint(), "drafts distinguish rank vote and receipt");
+            }
             {
                 auto trial = args;
                 trial.push_back("--allow-pending");
