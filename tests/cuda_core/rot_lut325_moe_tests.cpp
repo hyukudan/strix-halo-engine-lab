@@ -617,6 +617,9 @@ int main(int argc, char** argv) try {
     }
     stage_cases();
     // More than one register tile per expert, including a partial final tile.
+    // Cross multiple N=16 tiles and a partial 16-pair tail in both lane layouts.
+    walk_case({32, 1024, 1}, 97, 1, true, rl::kWmmaChunk, true, false, true);
+    walk_case({32, 2048, 1}, 97, 1, true, rl::kWmmaChunk, false, false);
     // 4096 input rows, uneven expert lists with partial tiles, 32 lanes per row.
     walk_case({8, 2048, 11}, 4096, 1, true, rl::kWmmaChunk, false, false);
     walk_case({16, 2048, 7}, 151, 4, true, rl::kWmmaChunk, false, false);
@@ -624,7 +627,7 @@ int main(int argc, char** argv) try {
     walk_case({37, 2048, 7}, 83, 4, true, rl::kWmmaChunk, true, false, true);
     walk_case({38, 1024, 7}, 83, 4, true, rl::kWmmaChunk, false, false);
     walk_case({8, 5120, 7}, 83, 4, true, rl::kWmmaChunk, true, true, true);
-    unsigned walks = 5;
+    unsigned walks = 8;
     for (const unsigned l : {1U, 2U, 4U, 8U, 16U, 32U})
         for (const unsigned chunk : {1U, 4U}) {
             walk_case({5 * 32 / l, 64 * l * 3, 3}, 1, 2, false, chunk, false, false);

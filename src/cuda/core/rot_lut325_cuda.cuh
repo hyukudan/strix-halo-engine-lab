@@ -131,6 +131,15 @@ struct Warp32Of {
         // Reuse the grid and burst planned with the cached SM count in launch_walk_a8.
         rl::device::walk_a8<SparseWalk<Warp32Of>, E, 4><<<grid, 128, 0, stream>>>(w);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        // Exchange the second 16-pair fragment for a second N fragment.
+        // Keep the 8-column schedule for banks with a ragged N=16 tail.
+        if (w.rows % 16 == 0) {
+            grid.x = w.rows / 16;
+            grid.z = 2;
+            if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16, true><<<grid, 128, 0, stream>>>(w);
+            else imma_walk<Warp32Of, E, 32, true><<<grid, 256, 0, stream>>>(w);
+            return cudaGetLastError();
+        }
         grid.x = w.rows / 8;
         grid.z = 2;
         if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16><<<grid, 128, 0, stream>>>(w);
