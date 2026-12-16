@@ -11,6 +11,23 @@ inline bool enabled(const char* name) {
     return value && std::strcmp(value, "1") == 0;
 }
 
+// Only equal whole-window halves can replace alternating ownership without
+// changing either rank's row budget. A zero cut retains the original map.
+struct WindowOwners {
+    unsigned cut;
+    constexpr unsigned owner(unsigned window) const {
+        return cut ? unsigned(window >= cut) : window % 2U;
+    }
+    constexpr unsigned before(unsigned rank, unsigned window) const {
+        if (!cut) return (window + 1U - rank) / 2U;
+        const auto first = window < cut ? window : cut;
+        return rank ? window - first : first;
+    }
+};
+constexpr WindowOwners window_owners(unsigned rows, unsigned width, bool full) {
+    return {full && width >= 64U && rows >= 256U && rows % (2U * width) == 0U ? rows / (2U * width) : 0U};
+}
+
 // Resource-based candidates, not a measured performance table. Not wired into dispatch:
 // the split-K prefill kernels stay the policy until a workload campaign selects one.
 constexpr unsigned attention_rows(unsigned positions, unsigned chunk_rows, unsigned heads,

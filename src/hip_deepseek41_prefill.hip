@@ -512,8 +512,9 @@ bool prefill_o_b_one() {
 // are independent in the MoE: the same bits; fewer expert reads per pass above 4,096 rows).
 // STRIX_DS41_PREFILL_JOINT_LAYER (default 1; 0 off): the joint expert pass when the LAYER's rows are at most
 // STRIX_DS41_PREFILL_JOINT_LAYER_ROWS (default 1024; ds41::moe_joint_layer), besides the prompt rule T <= joint_max_rows.
-// STRIX_DS41_PREFILL_WINDOW_DRAIN (default 1; 0 off; bit 1 = drain the main stream and the lanes before a chunk's windows,
-// bit 2 = after them): host synchronisation at the points --timing synchronises at. Bit 1 alone holds the whole gain: with
+// STRIX_DS41_PREFILL_WINDOW_DRAIN (default 0 on main-stream slabs, 1 on lanes).
+// Bit 1 drains the main stream and the lanes before a chunk's windows,
+// bit 2 after them. With
 // the main stream drained, the lanes' wait on chunk_ready is already satisfied when their window launches are queued.
 std::uint32_t split_threshold(const PrefillOptions& options) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
@@ -2382,12 +2383,13 @@ void PrefillTask::cancel() {
 
 namespace {
 // The global rows of `rank`'s local rows in a run of T rows: with row_split (world 2) window k of W rows belongs to rank
-// k % 2 and a rank's rows are compacted in window order; otherwise local rows = global rows (the run's own mapping).
-std::vector<std::uint32_t> rank_global_rows(bool split, std::uint32_t T, std::uint32_t W, std::uint32_t rank) {
+// owners.owner(k) and a rank's rows are compacted in window order; otherwise local rows = global rows (the run's own mapping).
+std::vector<std::uint32_t> rank_global_rows(bool split, std::uint32_t T, std::uint32_t W, std::uint32_t rank,
+                                            ds41::prefill_tuning::WindowOwners owners) {
     std::vector<std::uint32_t> rows;
     rows.reserve(split ? T / 2U + W : T);
     for (std::uint32_t g = 0; g < T; ++g)
-        if (!split || (g / W) % 2U == rank) rows.push_back(g);
+        if (!split || owners.owner(g / W) == rank) rows.push_back(g);
     return rows;
 }
 }  // namespace
@@ -3008,13 +3010,20 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         w4a4::decline_once(w4a4_run);
     }
 
-    // Rows of this rank. row_split (world 2): window k of W rows belongs to rank k % 2, and a rank computes its rows
+    // Rows of this rank. row_split (world 2): window k of W rows belongs to owners.owner(k), and a rank computes its rows
     // compacted in window order ("local rows", each with its own position); otherwise local rows = global rows.
     // The window table replaces wi * W arithmetic: a window belongs to one sequence (member), starts at its row0 in the
     // run's rows, has `rows` rows (the last window of a sequence may be partial) from position pos0, and sits at the
     // local row lrow0 of its owner. A group pass numbers the windows of each member from its own first window (k % 2 of
     // the member's window index: the owner of every row is the one of its solo run), the members one after the other.
     const bool split = m.distributed() && m.options.row_split && (grp != nullptr ? grp->split : T >= m.split_min_rows);
+    // A snapshot can need an interior peer window. Keep striped ownership
+    // for those runs, group passes and cones with unequal per-layer extents.
+    const bool full_split = split && !grp && m.snap_points.empty() &&
+        std::all_of(rows.begin(), rows.end(), [](const Rows& range) {
+            return !range.x0 && !range.k0 && !range.o0;
+        });
+    const auto owners = ds41::prefill_tuning::window_owners(T, W, full_split);
     const bool joint_sel = grp != nullptr ? grp->joint : T <= m.joint_max_rows;  // the joint MoE pass (forced in a group pass)
     const std::uint32_t me = m.options.rank, peer = 1U - me;
     struct Win { std::uint32_t seg = 0, row0 = 0, rows = 0, owner = 0, lrow0 = 0, pos0 = 0; };
@@ -3038,7 +3047,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             w.row0 = seg_row0[sg] + j * W;
             w.rows = std::min(W, seg_rows[sg] - j * W);
             w.pos0 = (grp != nullptr ? 0U : P0) + j * W;
-            w.owner = split ? j % 2U : me;
+            w.owner = split ? owners.owner(j) : me;
             w.lrow0 = lcount[w.owner];
             lcount[w.owner] += w.rows;
             wins.push_back(w);
@@ -3050,9 +3059,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     std::vector<std::uint32_t> mine_wins;  // the windows of this rank, in local row order
     for (std::uint32_t k = 0; k < nw; ++k)
         if (wins[k].owner == me) mine_wins.push_back(k);
-    const auto windows_before = [&](std::uint32_t rank, std::uint32_t k) { return split ? (k + 1U - rank) / 2U : k; };
+    const auto windows_before = [&](std::uint32_t rank, std::uint32_t k) { return split ? owners.before(rank, k) : k; };
     const auto local_of = [&](std::uint32_t rank, std::uint32_t g0) { return windows_before(rank, g0 / W) * W; };  // g0: window start (cone rows; a group pass: 0)
-    const auto window_owner = [&](std::uint32_t k) { return split ? k % 2U : me; };  // one sequence (the draft seed)
+    const auto window_owner = [&](std::uint32_t k) { return split ? owners.owner(k) : me; };  // one sequence (the draft seed)
     const std::uint32_t Tn = lcount[me], Tp = split ? lcount[peer] : 0U;
     if (std::size_t{Tn} * c.hc_mult * c.hidden_size > m.streams[0].n) throw std::logic_error("deepseek41 prefill: local rows exceed the residual streams");
     if (std::max(Tn, Tp) > m.dtokens.n) throw std::logic_error("deepseek41 prefill: rank rows exceed local storage");
@@ -3476,10 +3485,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         // lookahead: this rank's Engram rows of the next run (its history continues this run's), read after this run's own
         m.engram_ahead_requests.clear();
         if (grp == nullptr && !engram_next.empty() && !requests.empty() && m.engram_reader && m.engram_reader->payload_cache()) {  // without a cache nothing is reused
-            if (rank_global_rows(split, T, W, me) != global_row) throw std::logic_error("deepseek41 prefill: Engram lookahead row map");
+            if (rank_global_rows(split, T, W, me, owners) != global_row) throw std::logic_error("deepseek41 prefill: Engram lookahead row map");
             const auto Tx = static_cast<std::uint32_t>(engram_next.size());
             const bool split_next = m.distributed() && m.options.row_split && Tx >= m.split_min_rows;
-            const auto next_rows = rank_global_rows(split_next, Tx, W, me);
+            const auto next_rows = rank_global_rows(split_next, Tx, W, me,
+                ds41::prefill_tuning::window_owners(Tx, W, full_split && !m.options.cone));
             ds41::EngramHasher h = *m.hasher;
             std::vector<std::uint64_t> nids(next_rows.size() * per_token);
             std::size_t local = 0;
@@ -4181,6 +4191,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                           std::uint32_t& total) {
                         sc.ring_first = base + (grp != nullptr ? 0U : k_first);
                         sc.ring_n = grp != nullptr ? local : sub(local, k_first);
+                        // Contiguous owners share one causal boundary. The first
+                        // half supplies its halo, the second the saved state tail.
+                        if (owners.cut && !r.owns_kv && sc.ring_n > attn::kWindow) {
+                            sc.ring_first += sc.ring_n - attn::kWindow;
+                            sc.ring_n = attn::kWindow;
+                        }
                         sc.comp_first = base + (grp != nullptr ? 0U : x_first);
                         sc.comp_n = comp_of(grp != nullptr ? local : sub(local, x_first));
                         sc.words = words(sc.ring_n, sc.comp_n);
