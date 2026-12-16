@@ -4,9 +4,10 @@
 // gate/up@275 + down@325 and gate/up@325 + down@275). Shared by BatchForward and DeviceForward.
 //
 // No device kernels are defined here: staging, compact route planning, clamped SwiGLU walks (decode walk_a8 and
-// bit-exact WMMA iu8 tiled prefill), down projections and slot scatter all call the shared strix_hip_rot_lut
+// bit-exact WMMA iu8 tiled prefill), slot-indexed down projections all call the shared strix_hip_rot_lut
 // launchers (strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp).
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/ds41_rot_lut_routes.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_rot_lut225_launcher.hpp"
 #include "strix/hip_rot_lut275_launcher.hpp"
@@ -33,7 +34,7 @@ namespace hy = weight::hybrid_rot_lut;
 namespace rl = weight::rot_lut;
 namespace hrl = ds41::hybrid_rot_lut;
 
-inline constexpr unsigned kWmmaRowThreshold = 16U;
+inline constexpr unsigned kWmmaRowThreshold = 64U;
 
 struct LayerBank {
     std::shared_ptr<std::uint8_t> storage;
@@ -71,7 +72,6 @@ public:
         act_ = nullptr;
         a_codes_ = nullptr;
         a_steps_ = nullptr;
-        pair_out_ = nullptr;
         plan_count_ = nullptr;
         plan_experts_ = nullptr;
         plan_begins_ = nullptr;
@@ -84,10 +84,12 @@ public:
     }
 
     // Separate streams share immutable bank storage only. Each enqueue sequence owns its plan and A8 workspace.
-    [[nodiscard]] State share_banks() const {
+    [[nodiscard]] State share_banks(unsigned prompt_rows) const {
         State view;
         if (!active()) return view;
         view.copy_geometry(*this);
+        view.max_rows_ = hip_rot_lut325::prefill_window_rows(prompt_rows);
+        if (!view.max_rows_) throw std::invalid_argument("ds41 routed rot-lut: empty prefill workspace");
         view.banks_ = banks_;
         view.loaded_layers_ = loaded_layers_;
         view.identity_suffix_ = identity_suffix_;
@@ -95,6 +97,14 @@ public:
         return view;
     }
     [[nodiscard]] unsigned capacity() const noexcept { return max_rows_; }
+    [[nodiscard]] bool covers_layers(unsigned first, unsigned end) const noexcept {
+        for (unsigned l = first; l < end; ++l)
+            if (!replaces(l)) return false;
+        return first < end;
+    }
+    [[nodiscard]] std::uint64_t prompt_workspace_bytes(unsigned rows) const noexcept {
+        return hrl::routed_workspace_bytes(rows, top_k_, hidden_, inter_, bank_experts_);
+    }
 
     // Loads every replaced layer in [first_layer, layers) from `overlay` according to `plan` and allocates the
     // routed pair workspace. Leaves this object inactive (0 device bytes) if no active layer is replaced.
@@ -220,28 +230,38 @@ public:
     // Evaluates layer's routed experts into slot-indexed `raw_out` ([rows * top_k, hidden]) matching the contract
     // read by ds41::enqueue_half_sum / Op::combine.
     void enqueue(unsigned layer, const float* x, const std::uint32_t* ids, float* raw_out, unsigned rows,
-                 float swiglu_limit, hipStream_t stream) const {
-        if (!replaces(layer)) throw std::logic_error("ds41 routed rot-lut: layer is not replaced");
-        if (rows == 0U || rows > max_rows_) throw std::invalid_argument("ds41 routed rot-lut: rows out of workspace range");
+                 float swiglu_limit, hipStream_t stream, const BuildRoutesView* built = nullptr) const {
+        if (!rows || rows > max_rows_ || !replaces(layer))
+            throw std::invalid_argument("ds41 routed rot-lut: invalid layer or row count");
+        const std::size_t n = std::size_t{rows} * hidden_;
+        hip_check_prefixed("ds41 routed rot-lut: ",
+            hip_rot_lut325::stage_a8({rows, hidden_, {x, n}, {x_codes_, n}, {x_steps_, n / core::rot_lut_pair::kGroup}}, stream),
+            "input stage_a8");
+        enqueue_staged(layer, x_codes_, x_steps_, ids, raw_out, rows, swiglu_limit, stream, built);
+    }
+
+    // Borrow signed FWHT A8g64 rows through the gate/up launch on this stream.
+    void enqueue_staged(unsigned layer, const std::int8_t* codes, const float* steps, const std::uint32_t* ids,
+                        float* raw_out, unsigned rows, float swiglu_limit, hipStream_t stream,
+                        const BuildRoutesView* built = nullptr) const {
+        if (!replaces(layer) || !codes || !steps || !rows || rows > max_rows_)
+            throw std::invalid_argument("ds41 routed rot-lut: invalid staged input");
         const LayerBank& lb = banks_[layer];
         const unsigned P = rows * top_k_;
         const std::size_t x_n = std::size_t{rows} * hidden_;
         const std::size_t a_n = std::size_t{P} * inter_;
         const std::size_t y_n = std::size_t{P} * hidden_;
 
-        hip_check_prefixed(
-            "ds41 routed rot-lut: ",
-            hip_rot_lut325::stage_a8({rows, hidden_, {x, x_n}, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}},
-                                     stream),
-            "input stage_a8");
-
+        // Raw slots are scratch until down. The activation stage consumes every
+        // live gate/up value on this stream before down overwrites its slot.
+        float* act = act_ ? act_ : raw_out;
         const bool direct_all = (rows == 1U && expert_first_ == 0U && expert_end_ == total_experts_);
         if (direct_all) {
             const core::rot_lut325::PairList wide_pairs{nullptr, ids, nullptr, nullptr, P, P, false};
-            launch_gate_up(lb, rows, x_n, a_n, wide_pairs, 1U, swiglu_limit, stream);
+            launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, 1U, swiglu_limit, stream);
             hip_check_prefixed(
                 "ds41 routed rot-lut: ",
-                hip_rot_lut325::stage_a8({P, inter_, {act_, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
+                hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
                                          stream),
                 "activation stage_a8");
             const core::rot_lut325::PairList down_pairs{nullptr, ids, nullptr, nullptr, P, P, true};
@@ -254,24 +274,22 @@ public:
         const unsigned chunk = use_wmma ? core::rot_lut325::kWmmaChunk : (rows == 1U ? 1U : 4U);
         const unsigned max_groups =
             use_wmma ? std::min(P, bank_experts_ + P / core::rot_lut325::kWmmaChunk) : std::min(P, bank_experts_);
-        const core::rot_lut325::CompactPairsLaunch compact{
+        core::rot_lut325::CompactPairsLaunch compact{
             ids, P, top_k_, expert_first_, expert_end_, tile_rows,
             plan_count_, plan_experts_, plan_begins_, plan_rows_, plan_slots_, nullptr};
-        hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
+        if (!built || !bind_rot_lut_routes(compact, *built))
+            hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
 
-        const core::rot_lut325::PairList wide_pairs{plan_count_, plan_experts_, plan_begins_, plan_rows_, max_groups, P, false};
-        launch_gate_up(lb, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
+        const core::rot_lut325::PairList wide_pairs{compact.count, compact.experts, compact.begins, compact.rows, max_groups, P, false};
+        launch_gate_up(lb, codes, steps, act, rows, x_n, a_n, wide_pairs, chunk, swiglu_limit, stream);
         hip_check_prefixed(
             "ds41 routed rot-lut: ",
-            hip_rot_lut325::stage_a8({P, inter_, {act_, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
+            hip_rot_lut325::stage_a8({P, inter_, {act, a_n}, {a_codes_, a_n}, {a_steps_, a_n / core::rot_lut_pair::kGroup}},
                                      stream),
             "activation stage_a8");
-        const core::rot_lut325::PairList down_pairs{plan_count_, plan_experts_, plan_begins_, nullptr, max_groups, P, true};
-        launch_down(lb, P, a_n, y_n, pair_out_, down_pairs, chunk, stream);
-
-        const core::rot_lut325::ScatterPairsLaunch scatter{
-            P, hidden_, {pair_out_, y_n}, plan_slots_, plan_count_, plan_begins_, {raw_out, y_n}};
-        hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::scatter_pairs(scatter, stream), "scatter_pairs");
+        const core::rot_lut325::PairList down_pairs{
+            compact.count, compact.experts, compact.begins, nullptr, max_groups, P, true, compact.slots};
+        launch_down(lb, P, a_n, y_n, raw_out, down_pairs, chunk, stream);
     }
 
 private:
@@ -291,10 +309,9 @@ private:
         const std::size_t groups_cap = hrl::routed_max_plan_groups(max_rows_, top_k_, bank_experts_);
         x_codes_ = alloc_ws<std::int8_t>(std::size_t{max_rows_} * hidden_);
         x_steps_ = alloc_ws<float>(std::size_t{max_rows_} * (hidden_ / core::rot_lut_pair::kGroup));
-        act_ = alloc_ws<float>(pairs * inter_);
+        if (inter_ > hidden_) act_ = alloc_ws<float>(pairs * inter_);
         a_codes_ = alloc_ws<std::int8_t>(pairs * inter_);
         a_steps_ = alloc_ws<float>(pairs * (inter_ / core::rot_lut_pair::kGroup));
-        pair_out_ = alloc_ws<float>(pairs * hidden_);
         plan_count_ = alloc_ws<std::uint32_t>(1U);
         plan_experts_ = alloc_ws<std::uint32_t>(groups_cap);
         plan_begins_ = alloc_ws<std::uint32_t>(groups_cap + 1U);
@@ -302,27 +319,28 @@ private:
         plan_slots_ = alloc_ws<std::uint32_t>(pairs);
     }
 
-    void launch_gate_up(const LayerBank& lb, unsigned rows, std::size_t x_n, std::size_t a_n,
+    void launch_gate_up(const LayerBank& lb, const std::int8_t* codes, const float* steps,
+                        float* act, unsigned rows, std::size_t x_n, std::size_t a_n,
                         const core::rot_lut325::PairList& pairs, unsigned chunk, float limit, hipStream_t stream) const {
         if (lb.widths.gate_up == hy::kRoutedBits) {
             const core::rot_lut325::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut325::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut325: ", hip_rot_lut325::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         } else if (lb.widths.gate_up == hy::kRouted275Bits) {
             const core::rot_lut275::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut275::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut275: ", hip_rot_lut275::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         } else {
             const core::rot_lut225::Shape s{inter_, hidden_, bank_experts_};
             const core::rot_lut225::WalkA8Launch w{
                 s, {{lb.gate, static_cast<std::size_t>(lb.bytes.gate)}, {lb.up, static_cast<std::size_t>(lb.bytes.up)}},
-                rows, {x_codes_, x_n}, {x_steps_, x_n / core::rot_lut_pair::kGroup}, {act_, a_n}, pairs, chunk};
+                rows, {codes, x_n}, {steps, x_n / core::rot_lut_pair::kGroup}, {act, a_n}, pairs, chunk};
             hip_check_prefixed("ds41 routed rot-lut225: ", hip_rot_lut225::swiglu_clamped_a8(w, limit, stream),
                                "gate/up walk");
         }
@@ -374,7 +392,6 @@ private:
         act_ = std::exchange(o.act_, nullptr);
         a_codes_ = std::exchange(o.a_codes_, nullptr);
         a_steps_ = std::exchange(o.a_steps_, nullptr);
-        pair_out_ = std::exchange(o.pair_out_, nullptr);
         plan_count_ = std::exchange(o.plan_count_, nullptr);
         plan_experts_ = std::exchange(o.plan_experts_, nullptr);
         plan_begins_ = std::exchange(o.plan_begins_, nullptr);
@@ -390,7 +407,7 @@ private:
     std::vector<LayerBank> banks_;
     std::vector<void*> ws_blocks_;
     std::int8_t *x_codes_ = nullptr, *a_codes_ = nullptr;
-    float *x_steps_ = nullptr, *act_ = nullptr, *a_steps_ = nullptr, *pair_out_ = nullptr;
+    float *x_steps_ = nullptr, *act_ = nullptr, *a_steps_ = nullptr;
     std::uint32_t *plan_count_ = nullptr, *plan_experts_ = nullptr, *plan_begins_ = nullptr;
     std::uint32_t *plan_rows_ = nullptr, *plan_slots_ = nullptr;
     unsigned first_layer_ = 0U, layers_ = 0U, hidden_ = 0U, expert_width_ = 0U;

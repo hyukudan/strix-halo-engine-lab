@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime_api.h>
 #include "strix/core/rot_lut325_launch.hpp"
+#include "strix/hip_rot_lut_policy.hpp"
 
 namespace strix::hip_rot_lut325 {
 // Asynchronous wave32 launch. A bad device expert index yields NaN in

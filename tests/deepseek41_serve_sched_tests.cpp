@@ -335,6 +335,14 @@ void auto_rows() {
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30U;
     const auto gib = [&](double v) { return static_cast<std::uint64_t>(v * static_cast<double>(GiB)); };
     sc::AutoPrefillRoom r;
+    {
+        sc::AutoPrefillRoom hybrid;
+        hybrid.hybrid_scratch = 41823632U + 31464448U;
+        hybrid.device_free = hybrid.margin + sc::prefill_piece_bytes(4096U, 49152U) + hybrid.hybrid_scratch;
+        expect(sc::auto_prefill_rows(49152U, hybrid) == 4096U, "hybrid arena fits exactly");
+        ++hybrid.hybrid_scratch;
+        expect(sc::auto_prefill_rows(49152U, hybrid) == 2048U, "hybrid arena cannot spend the margin");
+    }
     r.wide_pieces = true;  // the serve's default envelope (context 49152, default window, no slabs)
     r.device_free = gib(34.4);
     r.mem_available = gib(38.7);

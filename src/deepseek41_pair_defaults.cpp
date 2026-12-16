@@ -356,7 +356,25 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
-    auto out = p::resolve(profile_engine(), inputs);
+    // Only the routed overlay benchmark may run these FAST cells outside
+    // their receipts. Keep entries alive for the lifetime of the resolution.
+    static constexpr auto routed_trial = [] {
+        auto table = profile_table;
+        for (auto& row : table)
+            if (row.name == std::string_view("d1_prefill") || row.name == std::string_view("decoder_replay"))
+                row.runnable[static_cast<unsigned>(p::Name::fast)] = true;
+        return table;
+    }();
+    // Resolution::json retains a pointer to the engine as well as its rows.
+    static const auto trial_engine = [] {
+        auto engine = profile_engine();
+        engine.table = routed_trial;
+        return engine;
+    }();
+    const bool trial = startup.allow_pending && startup.profile == p::Name::fast && prompt_tokens >= 2048U &&
+        prompt_tokens <= 12288U && lanes == 1U &&
+        std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
+    auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
@@ -544,7 +562,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         namespace hy = strix::weight::hybrid_rot_lut;
         const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kRoutedFamily, env, r.profile->profile, baseline);
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
-        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kRoutedFamily, hybrid));
+        if (hybrid.request.on() || hybrid.decline) {
+            const char* dense6 = env("STRIX_DS41_ROT_LUT_DENSE6");
+            const auto family = strix::ds41::hybrid_rot_lut::batch_family(
+                app == App::serve && dense6 && std::string_view(dense6) == "1" &&
+                !set(env("STRIX_DS41_TRELLIS")) && !set(env("STRIX_DS41_TRELLIS_MIX")), hybrid.request.tier);
+            notice(hy::describe(family, hybrid));
+        }
     }
     {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
         // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set

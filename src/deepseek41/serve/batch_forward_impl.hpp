@@ -185,6 +185,7 @@ using batch_forward_detail::seconds_since;
 struct BatchForward::Impl {
     BatchForwardOptions options;
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
+    bool reuse_rot_lut_routes = false;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -200,6 +201,8 @@ struct BatchForward::Impl {
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
     // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
+    Dev<float> hybrid_scratch;
+    std::string hybrid_linear_identity;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): tensors with no Q8_0 copy on this rank
     // (every reader runs their trellis site), the bytes not loaded, and the sites the device prefill binds for them

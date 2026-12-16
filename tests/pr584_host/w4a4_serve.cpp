@@ -240,7 +240,7 @@ struct Rank {
         for (auto l : spec::extras::engram_layer_ids) model.engram.layer_ids.push_back(static_cast<unsigned>(l));
     }
     struct { unsigned expert_split = 192; } plan;
-    bool moe_window_auto = true, moe_persist = true, expert_tp = false;
+    bool moe_window_auto = true, moe_persist = true, expert_tp = false, external_moe_only = false;
     unsigned split_min_rows = 0, expert_first = 0, expert_end = 192, cache_limit = 64;
     unsigned w4a4_pair_min_rows = 0;
     std::uint64_t w4a4_pair_mask = 0, w4a4_pair_down = 0;
@@ -309,6 +309,19 @@ struct Admission {
 };
 
 void fit() {
+    pool.reset(12U * kGiB, 12U * kGiB);
+    {
+        ds41::PrefillMoeWeights w;
+        w.hidden = 5120U;
+        w.inter = 1152U;
+        w.down_width = 1280U;
+        w.external_slots = true;
+        ds41::PrefillMoe slots(w, 6U, 384U, 384U, 256U, 0U, 384U, 0U, true);
+        require(slots.scratch_bytes() == 31464448U && slots.slot_workspace_bytes() == 0U &&
+                pool.allocations.size() == 1U, "external slots allocated incumbent scratch");
+        ds41::PrefillMoe mixed(w, 6U, 384U, 384U, 4096U);
+        require(mixed.scratch_bytes() == 574480128U, "mixed layers lost incumbent scratch");
+    }
     // At these boundaries raw byte sums fit. Rounding each allocation
     // separately used to cause a decline during the second vote.
     for (auto page : {4096U, 65536U, 2097152U}) {
@@ -697,6 +710,12 @@ void policy(std::uint64_t expected) {
     opts.group_members = 0U;
     opts.expert_tp = true;
     require(!DevicePrefill::whole_prompt_row_savings(opts), "expert TP took credit");
+    opts.first_layer = 0U;
+    opts.layers = 40U;
+    opts.hybrid_layers.assign(opts.layers, true);
+    require(DevicePrefill::whole_prompt_row_savings(opts) > 0U, "full external TP lost compact row storage");
+    opts.hybrid_layers.back() = false;
+    require(!DevicePrefill::whole_prompt_row_savings(opts), "partial external TP took credit");
     opts.expert_tp = false;
     opts.world = 1U;
     require(!DevicePrefill::whole_prompt_row_savings(opts), "single rank took credit");

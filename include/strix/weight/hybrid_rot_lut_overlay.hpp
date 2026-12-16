@@ -78,6 +78,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::weight::hybrid_rot_lut {
@@ -282,6 +283,13 @@ public:
     // Full 64-hex SHA-256 content identity of the verified pack (empty when off).
     [[nodiscard]] std::string content_hex() const;
     [[nodiscard]] const std::vector<AdmittedSite>& sites() const noexcept { return sites_; }
+    // Narrow host admission before planning and upload. A family may need a
+    // complete group of compatible projections. Never widen pack admission.
+    template <class Predicate>
+    void retain_bound(Predicate keep) {
+        for (auto& site : sites_)
+            if (site.bound && !keep(std::as_const(site))) site.bound = false;
+    }
     [[nodiscard]] const AdmittedSite* find(std::string_view tensor) const noexcept;
     // The vocabulary head of the pack (at most one is admitted), or nullptr.
     [[nodiscard]] const AdmittedSite* head() const noexcept;

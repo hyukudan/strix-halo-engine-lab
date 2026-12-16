@@ -172,6 +172,7 @@ struct AutoPrefillRoom {
     bool wide_pieces = false;
     std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
     bool row_split = true;                // the prefill's rows split between two ranks; false: world 1 (every row here)
+    std::uint64_t hybrid_scratch = 0;  // private routed workspace and lazy slot arena
 };
 // 32768-row pieces are no longer a candidate: with the deferred decoder cone of non-final pieces they measured slower
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
@@ -196,7 +197,7 @@ template <class Env>
 // The capacity it returns is not the default piece size: auto_piece_rows keeps the measured pieces for other requests.
 [[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r, std::uint32_t whole_rows = 0U) noexcept {
     std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
-    for (const auto hold : {r.own_weights, r.drafter, r.margin}) {
+    for (const auto hold : {r.own_weights, r.drafter, r.margin, r.hybrid_scratch}) {
         if (hold >= room) return 0U;
         room -= hold;
     }

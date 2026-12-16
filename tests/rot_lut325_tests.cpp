@@ -23,6 +23,15 @@
 
 namespace {
 namespace rl = strix::core::rot_lut325;
+static_assert(rl::prefer_m16(512U * 6U, 384U));
+static_assert(!rl::prefer_m16(1024U * 6U, 384U));
+static_assert(!rl::prefer_m16(4096U * 6U, 384U));
+static_assert(rl::prefer_m16(15U, 1U));
+static_assert(rl::prefill_window_rows(257U, 512U) == 257U && rl::prefill_window_rows(513U, 512U) == 512U);
+static_assert(rl::prefill_window_rows(2048U, 1024U) == 1024U && rl::prefill_window_rows(4096U, 999U) == 256U);
+static_assert(rl::prefill_window_rows(4096U, 2048U) == 2048U && rl::prefill_window_rows(8192U, 4096U) == 4096U);
+static_assert(rl::prefill_window_rows(0U) == 0U && rl::prefill_window_rows(15U) == 15U);
+static_assert(rl::prefill_window_rows(256U) == 256U && rl::prefill_window_rows(4096U) == 256U);
 namespace g32 = strix::weight::rot_lut;
 using Floats = std::vector<float>;
 using Block = std::array<float, rl::kGroup>;

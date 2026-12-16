@@ -83,10 +83,11 @@ std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
-           impl_->routed_rot_lut.identity_suffix();
+           impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity;
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
-    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->routed_rot_lut.device_bytes();
+    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->hybrid_scratch.n * sizeof(float) +
+           impl_->routed_rot_lut.device_bytes();
 }
 
 std::string BatchForward::overlay_description() const {
@@ -341,8 +342,7 @@ void BatchForward::import_state(std::uint32_t slot, const AttentionState& s) {
         }
     }
     S.hasher->reset();
-    std::vector<std::uint64_t> one(std::size_t{S.hasher->layers()} * S.hasher->columns());
-    for (const auto t : s.tokens) S.hasher->push(t, one);
+    for (const auto t : s.tokens) S.hasher->advance(t);
     S.position = s.position;
     check(hipStreamSynchronize(m.stream), "import state");
 }
@@ -587,32 +587,33 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     while (engram_in_range < engram_layers && e.layer_ids[engram_in_range] < layer_end) ++engram_in_range;
     std::uint32_t engram_first = 0;  // a TAIL step reads layer_ids [engram_first, engram_in_range) only
     while (engram_first < engram_in_range && e.layer_ids[engram_first] < first_layer) ++engram_first;
-    std::vector<std::uint64_t> engram_rows(std::size_t{R} * engram_layers * cols);  // [row][engram layer][column]
-    {
-        std::vector<std::uint64_t> one(std::size_t{engram_layers} * cols);
-        for (std::uint32_t r = 0; r < R; ++r) {
-            m.slots[rows[r].slot].hasher->push(rows[r].token, one);
-            std::copy(one.begin(), one.end(), engram_rows.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * one.size()));
-        }
+    const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
+    const bool engram_peer_rows = engram_async && m.engram_from_lead;
+    const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;
+    const bool local_lookup = !rows_from_lead && engram_in_range > engram_first;
+    const auto per_token = std::size_t{engram_layers} * cols;
+    std::vector<std::uint64_t> engram_rows(local_lookup ? R * per_token : 0U);
+    for (std::uint32_t r = 0; r < R; ++r) {
+        auto& hasher = *m.slots[rows[r].slot].hasher;
+        if (local_lookup) hasher.push(rows[r].token, std::span(engram_rows).subspan(r * per_token, per_token));
+        else hasher.advance(rows[r].token);
     }
     // STRIX_DS41_ENGRAM_ASYNC (DeviceForward::step_window): layer li's rows in [row][column] order, read straight into
     // its pinned staging on a reusable persistent worker thread (engram::StepWorker); Op::engram of the layer waits for
     // them and uploads them. The previous step ended synchronised.
     // engram_io is declared last: on unwinding it waits for the worker before the requests it reads go away.
-    const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
-    std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
+    std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async && local_lookup ? engram_in_range : 0U);
     double engram_read_seconds = 0.0;
     engram::StepWorker::Active engram_io;
-    const bool engram_peer_rows = engram_async && m.engram_from_lead;
-    const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;  // this rank takes rank 0's rows
-    if (engram_async) {
+    if (engram_async && local_lookup) {
         for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
+            layer_requests[li].reserve(std::size_t{R} * cols);
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
-        if (!rows_from_lead && run_ahead_step) m.run_ahead_engram->publish(0U);
-        if (!rows_from_lead) engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
+        if (run_ahead_step) m.run_ahead_engram->publish(0U);
+        engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
             const auto t0 = std::chrono::steady_clock::now();
             std::uint32_t li = engram_first;
             try {
@@ -647,6 +648,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         if (m.engram_reader) {  // every Engram layer of the range, every row, in one batch from the NVMe (O_DIRECT)
             const auto t0 = std::chrono::steady_clock::now();
             std::vector<ds41::EngramRowRequest> requests;
+            requests.reserve(std::size_t{R} * engram_count * cols);
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t li = engram_first; li < engram_in_range; ++li)
                     for (std::uint32_t k = 0; k < cols; ++k) requests.push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
@@ -750,7 +752,23 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool tp = m.distributed() && m.options.tp_attention;
     const std::uint32_t heads_local = tp ? c.num_attention_heads / 2U : c.num_attention_heads;
     const std::size_t D = attn::kHeadDim;
+    const auto linear6 = [&](const std::string& name, const float* input, float* output) {
+        const auto* site = m.hybrid.matrix(name);
+        if (!site || !m.hybrid.launch(site->device.view(), site->role, weight::hybrid_rot_lut::Pass::decode,
+                                     input, R, output, st))
+            throw std::logic_error("deepseek41: missing admitted rot-lut6 projection " + name);
+    };
     const auto enqueue_shared = [&](const auto& s) {
+        if (m.hybrid_scratch.p && m.hybrid.matrix(s.weights[0])) {
+            float* gate = m.hybrid_scratch.p;
+            float* up = gate + std::size_t{R} * I;
+            float* act = up + std::size_t{R} * I;
+            linear6(s.weights[0], m.x.p, gate);
+            linear6(s.weights[1], m.x.p, up);
+            ds41::enqueue_swiglu_f32(gate, up, R, I, static_cast<float>(c.swiglu_limit), act, st);
+            linear6(s.weights[2], act, m.shared.p);
+            return;
+        }
         if (const auto* gate = m.trellis_site(s.weights[0])) {  // trellis (ds41-trellis-k5-v1:shexp): F32 x, no A8
             if (const auto it = m.trellis_shared_halves.find(s.layer); it != m.trellis_shared_halves.end()) {
                 if (ds41::trellis_shared_grouped_enabled() && I == 2304U) {
@@ -887,13 +905,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool router_routes = ds41::r1fuse_routes();  // STRIX_DS41_R1FUSE_ROUTES: default on, =0 off
     bool q_a8 = false, routes_ready = false;
     std::uint32_t* layer_counts = m.built.counts.p;  // this layer's pair of the per-step counts
-    const auto route_view = [&] {
+    const auto route_view = [&](std::uint32_t layer) {
         ds41::BuildRoutesView bv;
         bv.ids = m.ids.p;
         bv.rows = R;
         bv.top_k = K;
         bv.split = m.expert_tp ? c.n_routed_experts : m.plan.expert_split;  // expert TP: every slot in the rank's fold
         bv.first = m.expert_first;
+        // Only a local rot-lut bank consumes rebased IDs. Other layers use global IDs.
+        if (m.reuse_rot_lut_routes && m.routed_rot_lut.replaces(layer)) bv.base = bv.first;
         bv.end = m.expert_end;
         bv.experts = m.built.experts.p;
         bv.begins = m.built.begins.p;
@@ -996,6 +1016,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // N8 with both read ahead in the o_b window: +3.3 % (p6). STRIX_DS41_PREFETCH_PAST_EXPERTS=1: the old scope.
                 if (w.ends_with("_exps.weight") && !past_experts) { left = 0; break; }
                 if (w.ends_with("_exps.weight") || w.find("engram_embd") != std::string::npos || w == "token_embd.weight") continue;
+                if (!m.hybrid_linear_identity.empty() && m.hybrid.matrix(w)) continue;
                 if (m.shared_mode == 1 && !past_experts && w.find("_shexp.") != std::string::npos) continue;
                 // trellis sites (their own pack, this process's prepared slices): the library allocation of each, when the
                 // linked strix-trellis exposes it (strix_weights_device_span)
@@ -1218,6 +1239,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 break;
             }
             if (s.op == Op::q_a || s.op == Op::kv) {
+                if (!m.hybrid_linear_identity.empty() && m.hybrid.matrix(s.weights[0])) {
+                    linear6(s.weights[0], m.x.p, s.op == Op::q_a ? m.qr.p : m.kv.p);
+                    break;
+                }
                 if (const auto* site = m.trellis_site(s.weights[0])) {
                     const auto* kv_site = m.trellis_site(p + "attn_kv.weight");
                     if (s.op == Op::q_a && kv_site && ds41::trellis_qakv_pair_enabled()) {
@@ -1784,7 +1809,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             v.ids = m.ids.p;
             v.weights = m.route_w.p;
             v.tickets = m.router_tickets.p;  // STRIX_DS41_ROUTER_FAST=1: the selection in the scores launch
-            routes_ready = router_routes && ds41::enqueue_router_routes(v, route_view(), st);
+            routes_ready = router_routes && ds41::enqueue_router_routes(v, route_view(layer), st);
             if (!routes_ready) ds41::enqueue_router(v, st);
             break;
         }
@@ -1835,10 +1860,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         case Op::routed_experts: {
             // routes of this rank's experts [expert_first, expert_end) from the router's ids: the union of every row's
             // selection, each expert once, its rows in row order
-            const auto bv = route_view();
+            const auto bv = route_view(layer);
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
             if (m.routed_rot_lut.replaces(layer)) {
-                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st,
+                                         m.reuse_rot_lut_routes ? &bv : nullptr);
                 break;
             }
             const ds41::RoutesView gate_routes{m.built.experts.p, m.built.begins.p, m.built.rows.p, m.built.slots.p, R * K, R, layer_counts};

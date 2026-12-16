@@ -60,12 +60,14 @@ __global__ void stage_a8(StageA8 s) {
 }
 
 // Expert-major pair lists in the layout of moe_core/compact_route_plan.hpp,
-// or direct pairs. Pair p writes output row p of the walk.
+// or direct pairs. Pair p writes row p unless remapped by the caller.
 struct Pairs {
     const std::uint32_t* count;    // null: direct. Group y is then pair y of expert experts[y].
     const std::uint32_t* experts;  // one per group
     const std::uint32_t* begins;   // count + 1 (unused when direct)
     const std::uint32_t* rows;     // input row of a pair. Null: the pair itself, or row zero
+    const std::uint32_t* output_slots;
+    __device__ unsigned destination(unsigned p) const { return output_slots ? output_slots[p] : p; }
     bool pair_inputs;              // with null rows: pair p reads input row p
 };
 
@@ -226,7 +228,7 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
         if (!within)
             for (unsigned p = first; p < first + count; ++p)
                 for (unsigned panel = panel0, row = row0; panel < panel1; ++panel, row += panel_rows)
-                    w.out[std::size_t{p} * w.rows + row] = __int_as_float(0x7fc00000);
+                    w.out[std::size_t{w.pairs.destination(p)} * w.rows + row] = __int_as_float(0x7fc00000);
         return;
     }
     const std::size_t stride = std::size_t{w.ksteps} * kTileBytes;
@@ -303,7 +305,7 @@ __global__ __launch_bounds__(kThreads) void walk_a8(WalkA8 w) {
                 #pragma unroll
                 for (unsigned c = 0; c < Chunk; ++c)
                     if (base + c < count)
-                        w.out[std::size_t{first + base + c} * w.rows + row] = Epilogue::value(sum[0][c], sum[M - 1][c]);
+                        w.out[std::size_t{w.pairs.destination(first + base + c)} * w.rows + row] = Epilogue::value(sum[0][c], sum[M - 1][c]);
             }
         }
     }
@@ -347,7 +349,7 @@ typename Runtime::Error launch_walk_a8(const BasicWalkA8Launch<typename Ops::For
     const unsigned burst = select_walk_burst(panels, ksteps, a.pairs.groups, runtime_cu_count<Runtime>());
     const WalkA8 w{{a.tiles[0].data(), a.tiles[Epilogue::kMatrices - 1].data()}, a.codes.data(), a.steps.data(),
                    a.out.data(),
-                   {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.pair_inputs},
+                   {a.pairs.count, a.pairs.experts, a.pairs.begins, a.pairs.rows, a.pairs.output_slots, a.pairs.pair_inputs},
                    s.rows, s.experts, static_cast<unsigned>(std::countr_zero(s.lanes())), ksteps,
                    panels, s.groups(), burst};
     const typename Runtime::Grid grid(1 + (panels - 1) / (kWaves * burst), a.pairs.groups);
