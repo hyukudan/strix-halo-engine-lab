@@ -22,8 +22,17 @@ require a restart. Native bitwise identity and timing are pending.
 - `STRIX_ROT_LUT_WMMA_M16=split-auto` tries split only for compacted walks
   with more than 32 pair slots per bank expert, 2 to 16 lanes and pipeline
   off. Otherwise it selects the same path as `1`. Capacity estimates
-  multiplicity without a device readback. This experimental threshold
+  local multiplicity using the fraction of experts resident on this rank.
+  Tensor-parallel banks retain the full pair count. This experimental threshold
   has no device qualification.
+- `STRIX_ROT_LUT_WMMA_M16=bm64` opts into 64-row compact descriptors
+  and cooperative HIP integer WMMA unpack for compacted Down at an
+  estimated 16 or more local pairs per expert. Below that threshold,
+  descriptors retain 32 rows. Down requires four buckets and a multiple
+  of 64 outputs, or two buckets and a multiple of 128 outputs. Gate/up
+  and ineligible WMMA walks use M16. The candidate prefetches independently
+  of the pipeline switch. Restart to change modes. Device identity and
+  performance qualification are pending.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
   the two halves of a 32-row tile. Both consume a single decoded weight
   panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline

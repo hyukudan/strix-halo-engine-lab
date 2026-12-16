@@ -529,7 +529,8 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         const Buffer<float> fp_out(std::size_t{pairs} * inter), fp_scratch(std::size_t{pairs} * (inter + hidden) + 16), fp_y(std::size_t{rows} * hidden);
         std::vector<double> a8, fp, stages[6];
         const bool detail = rows >= 1024U && experts <= 512U;
-        const unsigned groups = detail ? std::min(pairs, experts + pairs / rl::kWmmaChunk) : 0U;
+        const unsigned tile_rows = strix::hip_rot_lut325::wmma_tile_rows(pairs, experts);
+        const unsigned groups = detail ? std::min(pairs, experts + pairs / tile_rows) : 0U;
         const Buffer<std::uint32_t> group_count(1), ge(groups), gb(groups + 1U), gr(pairs), gi(pairs), gs(pairs);
         std::size_t touched = 0;
         for (unsigned s = 0; s < samples + 1; ++s) {
@@ -568,7 +569,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             if (detail) {
                 const auto reference = s ? std::vector<float>{} : w.out.read();
                 ok(hipEventRecord(t0, nullptr));
-                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, rl::kWmmaChunk,
+                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, tile_rows,
                     group_count.data(), ge.data(), gb.data(), gr.data(), gs.data(), gi.data()}, nullptr));
                 ok(hipEventRecord(t1, nullptr));
                 run_block(d, w, dx.span(), di.data(), dc.data(), &group_count, &ge, &gb, &gr, &gi,
@@ -665,8 +666,15 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
     for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U, 48U})
         block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
+    const bool bm64 = strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64Mode;
+    if (bm64) {
+        // Both down layouts, with a full BM64 and a partial second tile.
+        for (unsigned inter : {384U, 768U})
+            block_case(inter, 3072, 2, 129, 1, true, rl::kWmmaChunk, false);
+    }
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=24 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=%u window=1 exact-bits guards refusals negative-control\n",
+                walks, bm64 ? 26U : 24U);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

@@ -27,6 +27,14 @@ static_assert(rl::prefer_m16(512U * 6U, 384U));
 static_assert(!rl::prefer_m16(1024U * 6U, 384U));
 static_assert(!rl::prefer_m16(4096U * 6U, 384U));
 static_assert(rl::prefer_m16(15U, 1U));
+static_assert(rl::prefer_m16(511U * 6U, 192U));
+static_assert(!rl::prefer_m16(512U * 6U, 192U));
+constexpr rl::PairList below_ep{nullptr, nullptr, nullptr, nullptr, 1U, 1023U * 6U, false, nullptr, 384U};
+static_assert(rl::prefer_m16(below_ep.expected_pairs(192U), 192U));
+constexpr rl::PairList ep_pairs{nullptr, nullptr, nullptr, nullptr, 1U, 1025U * 6U, false, nullptr, 384U};
+static_assert(ep_pairs.expected_pairs(192U) == 3075U);
+static_assert(!rl::split_candidate(true, ep_pairs.expected_pairs(192U), 192U, 4U, false));
+static_assert(ep_pairs.expected_pairs(384U) == ep_pairs.pairs);
 static_assert(!rl::split_candidate(true, 32U * 384U, 384U, 4U, false));
 static_assert(rl::split_candidate(true, 33U * 384U, 384U, 4U, false));
 static_assert(!rl::split_candidate(false, 64U, 1U, 4U, false));
@@ -600,6 +608,12 @@ int main(int argc, char** argv) try {
         quality(&in);
     } else {
         check(argc == 1, "unexpected arguments");
+        constexpr int bound = 64 * 127 * 127;
+        for (int dot = -bound; dot <= bound; ++dot) {
+            const float decoded = std::bit_cast<float>(rl::kDotBias + dot) - rl::kDotBiasFloat;
+            check(std::bit_cast<unsigned>(decoded) == std::bit_cast<unsigned>(static_cast<float>(dot)),
+                  "seeded WMMA group conversion");
+        }
         butterflies();
         codec();
         registry();
