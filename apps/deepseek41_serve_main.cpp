@@ -3922,7 +3922,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             if (strix::session::is_embed_id(row.token)) throw std::logic_error("batch step: a virtual (image) id reached a step row");
         const auto first_rows = std::min<std::size_t>(plan.rows.size(), BatchForward::max_rows);
         std::copy_n(plan.rows.begin(), first_rows, c.row);
-        if (plan.rows.size() > first_rows) std::copy(plan.rows.begin() + first_rows, plan.rows.end(), c.extra_rows);
+        if (plan.rows.size() > first_rows) std::copy(plan.rows.begin() + static_cast<std::ptrdiff_t>(first_rows), plan.rows.end(), c.extra_rows);
         if (pool_ops.size() > std::size(c.op)) throw std::runtime_error("too many KV pool operations in one round");
         c.ops = static_cast<std::uint32_t>(pool_ops.size());
         std::copy(pool_ops.begin(), pool_ops.end(), c.op);
@@ -5838,12 +5838,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         a.dspark_max_inflight == UINT32_MAX)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
     const auto expert = strix::ds41::dspark::expert_window(a.dspark_window);
-    if (expert.bytes_per_second && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
+    if (expert.bytes_per_second != 0.0 && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
                                     (a.cohort() && !a.cohort_lane_spec)))
         throw std::invalid_argument("expert:GBps needs two-rank DSpark on the native or automatic singleton route");
     if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
-        if (!expert.bytes_per_second && a.dspark_window != "controller" &&
+        if (expert.bytes_per_second == 0.0 && a.dspark_window != "controller" &&
             (a.dspark_window.size() != 7U || !a.dspark_window.starts_with("fixed:") ||
              a.dspark_window.back() < '2' || a.dspark_window.back() > '6'))
             throw std::invalid_argument("--dspark-window is controller, expert:GBps (automatic singleton) or fixed:2..6");

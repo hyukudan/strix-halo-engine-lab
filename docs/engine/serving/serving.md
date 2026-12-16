@@ -1143,6 +1143,11 @@ low-novelty episodes the guard boosts only the end-thinking token at sentence
 breaks. The next episode doubles the boost and the fifth forces closure.
 Fenced code suspends this detector. Set `strix.recheck_threshold` to an integer
 from 2 through 100 to change the starting count, or 0 to disable the detector.
+The RTX replica admits FAST chats whose effective prompt ends with the
+opening control. Ordinary guarded chats use the plain target sampler.
+Guarded session turns use single target rows while thinking, maintain
+drafter state, then resume the session's configured window after closure.
+Qualification and raw dump requests keep their reference route.
 This lexical heuristic has host test coverage. Task accuracy and device
 performance remain unqualified.
 

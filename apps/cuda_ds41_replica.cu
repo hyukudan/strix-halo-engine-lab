@@ -112,7 +112,9 @@
 #include "cuda_ds41_replica_serve.hpp"
 #include "cuda/core/token_sampling_patch.cuh"
 #include "serve/thinking_loop_guard.hpp"
+#include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #include "strix/serve/thinking_budget.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
 #include "cuda_ds41_replica_vision.hpp"
 #include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
@@ -1308,6 +1310,23 @@ int main(int argc, char** argv) {
     };
     std::shared_ptr<const strix::serve::BpeTokenizer> guard_tokenizer;
     bool guard_requested = false;
+    std::vector<unsigned> guard_stops;
+    const auto admit_guard = [&] {
+        if (qual || !qual_dump.empty() || baseline_arena ||
+            !strix::serve::thinking_guard_enabled(prof.name, strix::envcfg::text("STRIX_DS41_BASELINE"))) return false;
+        if (!guard_tokenizer) {
+            guard_tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
+            for (auto id : strix::model_data::deepseek_v4_1_flash_1214::sampling::stop_tokens)
+                guard_stops.push_back(static_cast<unsigned>(id));
+            guard_stops.push_back(guard_tokenizer->eos_token());
+        }
+        return guard_tokenizer->find("<think>") < guard_tokenizer->vocab_size() &&
+               strix::serve::thinking_closure_usable(*guard_tokenizer, guard_stops);
+    };
+    const auto fresh_guard = [&](unsigned steps) {
+        return strix::serve::make_thinking_guard(guard_tokenizer, guard_tokenizer->find("</think>"),
+            strix::serve::ThinkingLoopGuard::budget(steps, 75), nullptr, guard_stops);
+    };
     const auto starts_thinking = [&](const auto& ids) {
         const auto n = std::min<std::size_t>(chat_prompt, ids.size());
         return n && ids[n - 1] == guard_tokenizer->find("<think>");
@@ -1431,7 +1450,19 @@ int main(int argc, char** argv) {
         }
     }
     };
-    prepare_request();
+    const auto prepare_chat_request = [&] {
+        prepare_request();
+        if (!any_chats || any_exact || !admit_guard()) return;
+        for (const auto& c : split(chats_arg, ','))
+            guard_requested |= starts_thinking(seqs.at(std::stoul(c)).second);
+        if (guard_requested && !request_sampler) {
+            request_sampler.emplace(strix::guarded_greedy_policy(), strix::TokenSamplerOptions{});
+            // Only the plain phase exposes target logits for every decision.
+            prepare_request();
+        }
+    };
+    if (serving) prepare_request();
+    else prepare_chat_request();
     if (!drafter_plain.empty())
         std::fprintf(stderr, "drafter: not loaded (%s); running the plain phases %s\n", drafter_sel.reason.c_str(), drafter_plain.c_str());
     std::shared_ptr<const strix::weight::Source> admitted;
@@ -3466,10 +3497,7 @@ int main(int argc, char** argv) {
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
                     if (guard_requested) {
                         sampler->history.reset();
-                        if (starts_thinking(sq.second))
-                            sampler->history = strix::serve::make_thinking_guard(guard_tokenizer,
-                                guard_tokenizer->find("</think>"), strix::serve::ThinkingLoopGuard::budget(chat_steps, 75),
-                                nullptr, {guard_tokenizer->eos_token()});
+                        if (starts_thinking(sq.second)) sampler->history = fresh_guard(chat_steps);
                     }
                     std::uint32_t next = 0;
                     if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
@@ -4079,11 +4107,31 @@ int main(int argc, char** argv) {
                             }
                             consume(session_request->session_tokens);
                             io.logits=session_request->session_logits.is_open() || chat_logits;
+                            // A session publishes its pending token first. Project no drafts while
+                            // the guard is live, but keep the drafter state current for the answer.
+                            std::shared_ptr<strix::serve::ThinkingLoopGuard> turn_guard;
+                            const auto& turn = session_request->session_tokens;
+                            const auto& prompt_ids = session_request->automatic ? session_request->full_history : turn;
+                            if (!prompt_ids.empty() && c.dump.empty() && admit_guard() &&
+                                prompt_ids.back() == guard_tokenizer->find("<think>")) {
+                                turn_guard = fresh_guard(c.steps);
+                                io.logits_last_row = true;
+                                io.transform_last_row = [turn_guard](float* row, unsigned vocab, cudaStream_t stream) {
+                                    strix::patch_cuda_logits_row(row, vocab, stream, turn_guard->patch());
+                                };
+                            }
                             sc::ProgressCadence decode_progress;std::uint32_t decode_windows=0;
                             for(std::uint32_t at=0;at<c.steps;) {
                                 std::vector<std::uint32_t> rows{next};
                                 std::uint32_t k=0;
-                                if(c.dspark&&c.steps-at>1) {
+                                if (turn_guard && io.transform_last_row) {
+                                    turn_guard->commit(next);
+                                    if (next == guard_tokenizer->find("</think>")) {
+                                        io.transform_last_row = {};
+                                        io.logits_last_row = false;
+                                    }
+                                }
+                                if(c.dspark&&!io.transform_last_row&&c.steps-at>1) {
                                     DeviceScope ds(ddev);const auto d=drafter->draft(next);
                                     k=std::min(c.fixed,c.steps-at-1);
                                     for(std::uint32_t j=1;j<=k;++j)rows.push_back(d.tokens[j]);
@@ -4092,10 +4140,19 @@ int main(int argc, char** argv) {
                                 const auto accepted = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                                     std::span<const std::uint32_t>(rows).subspan(1), result.tokens));
                                 const auto kept=accepted+1;next=result.tokens[accepted];
+                                if (io.transform_last_row) {
+                                    next = strix::serve::select_greedy_row(
+                                        static_cast<std::uint32_t>(guard_tokenizer->vocab_size()), result.logits);
+                                }
                                 session_request->session_output.insert(session_request->session_output.end(),rows.begin(),rows.begin()+kept);
                                 save_rows(rows,result,kept,true);p.commit_window(kept,next);
                                 if(c.dspark)append_committed(kept);at+=kept;f.emitted+=kept;
                                 if(decode_progress.ready(++decode_windows,at==c.steps))session_progress("decode",at,c.steps);
+                            }
+                            if (turn_guard) {
+                                io.transform_last_row = {};
+                                io.logits_last_row = false;
+                                emit("{\"event\":\"thinking\",\"closure_reason\":" + rs::json_str(turn_guard->closure_reason()) + "}");
                             }
                             f.consumed=f.accepted=p.position();f.pending=next;
                             f.draft=c.dspark?p.position():0;++f.turns;
@@ -4194,22 +4251,7 @@ int main(int argc, char** argv) {
                         if (reset_cache == "open" && !TierSite::can_reset_cache()) usage("--reset-cache open: this build's tierstream has no ts_dg_reset_open");
                         if (!TierSite::can_set_sched() && (wb_defer != launch_wb_defer || flush_ready != launch_flush_ready))
                             usage("--wb-defer / --flush-ready: this build's tierstream has no ts_dg_set_sched (a new worker is needed)");
-                        prepare_request();
-                        // Spool chats carry token IDs. Only an actual open marker admits the guard.
-                        const auto* guard_baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
-                        if (any_chats && !qual && qual_dump.empty() && !baseline_arena &&
-                            strix::serve::thinking_guard_enabled(prof.name, guard_baseline)) {
-                            if (!guard_tokenizer) guard_tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
-                            if (strix::serve::thinking_closure_usable(*guard_tokenizer, {})) {
-                                for (const auto& c : split(chats_arg, ','))
-                                    guard_requested |= starts_thinking(seqs.at(std::stoul(c)).second);
-                            }
-                            if (guard_requested && !request_sampler) {
-                                request_sampler.emplace(strix::guarded_greedy_policy(), strix::TokenSamplerOptions{});
-                                // Only the plain phase exposes target logits for every decision.
-                                prepare_request();
-                            }
-                        }
+                        prepare_chat_request();
                         note_plain(*name);
                         if (std::uint64_t{imported.position} + needed_extra64() > o.max_positions)
                             usage("the request needs more positions than the worker's --max-positions capacity");
