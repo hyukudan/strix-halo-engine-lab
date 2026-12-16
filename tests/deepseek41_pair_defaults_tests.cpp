@@ -721,6 +721,11 @@ void test_d1_request_profile() {
                 auto overlay = measured;
                 overlay.max_positions = 16384U;
                 overlay.hybrid_layers.assign(40U, true);
+                for (const auto n : {4095U, 4096U, 8128U, 16384U}) {
+                    const auto regular = resolve(n, overlay);
+                    check(regular.find("d1_prefill")->value == (expect_d1 && n >= 4096U ? "1" : "0"),
+                          "ordinary routed overlay keeps D1 prompt floor and EXACT bypass");
+                }
                 for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
                     const bool active = expect_d1 && n >= 2048U && n <= 12288U;
                     const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);

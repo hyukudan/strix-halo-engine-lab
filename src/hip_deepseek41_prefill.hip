@@ -1512,6 +1512,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             throw std::invalid_argument("ds41 prefill: routed rot-lut requires the resident batch partition without W4A4");
         const unsigned capacity = options.max_rows ? options.max_rows : options.max_positions;
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
+        std::fprintf(stderr, "ds41 rot-lut prefill: workspace rows=%u moe chunk=%u auto=%u\n",
+                     m.routed_rot_lut.capacity(), options.moe_chunk_rows, m.moe_window_auto ? 1U : 0U);
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
     if (options.k2_experts) {
