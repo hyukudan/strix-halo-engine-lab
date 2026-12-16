@@ -1514,6 +1514,12 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                     std::all_of(o.tiers.begin(), o.tiers.end(), [](ExpertTier t) { return t == ExpertTier::file; }),
                 "routed overlay requires a full external expert site");
     }
+    if (o.routed_site) {
+        require(!o.routed_overlay && !use_streamer && !o.expert_tp && !o.slots && !o.prompt_rows && !o.host_promote &&
+                    o.tiers.size() >= o.end_layer &&
+                    std::all_of(o.tiers.begin() + o.first_layer, o.tiers.begin() + o.end_layer, [](ExpertTier t) { return t == ExpertTier::file; }),
+                "routed_site requires every tier file, no slots, no expert streamer / expert_tp / prompt sweep / host promotion / overlay");
+    }
     m.model = std::make_unique<deepseek41::TargetModel>(o.routed_overlay
         ? deepseek41::validate_batch_target(m.file->info(), *o.routed_overlay)
         : deepseek41::validate_target(m.file->info()));
@@ -1998,6 +2004,7 @@ double CudaPrefill::decode_residency(std::uint32_t stop, bool release_run_buffer
     // promotes whole layers of the whole-layer provider, so the two are not combined.
     release_idle_preload();  // defer_idle_preload: the provider back in its idle state before the decode adopts its slots
     require(!m.streamer, "decode residency needs the whole-layer expert provider (no expert_residency / xfer_group_experts / xfer_piece_mib)");
+    require(!m.o.routed_site, "decode residency is not used with external routed experts (routed_site)");
     // bounded passes (pass_rows) keep one pass of row buffers and compact decoder rows: not a decode object
     require(m.o.pass_rows == 0U, "decode residency needs pass_rows 0");
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -3484,7 +3491,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             m.streamer->release(layer, st);  // after hc_post, as the provider
         } else {
             const auto t_wait = std::chrono::steady_clock::now();
-            const ExpertWeights w = m.experts->acquire(layer, st);
+            const bool external = static_cast<bool>(o.routed_site);  // the caller's routed experts: no expert bytes here
+            const ExpertWeights w = external ? ExpertWeights{} : m.experts->acquire(layer, st);
             result.layers[layer].expert_wait_ms = static_cast<float>(seconds_since(t_wait) * 1e3);
             mk.wait_end = mark();
             for (std::size_t si = 0; si < B; ++si) {
@@ -3503,6 +3511,22 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             segment(*gb, [&] {
             op("moe");
             chunks(o0, MC, [&](std::uint32_t r0, std::uint32_t n) {
+                if (external) {
+                    CudaMoeSite site;
+                    site.layer = layer;
+                    site.rows = n;
+                    site.stream = st;
+                    site.x = a8_at(Q->xa, r0, n);
+                    site.ids = Q->ids.get() + std::size_t{r0} * K;
+                    site.weights = Q->route_w.get() + std::size_t{r0} * K;
+                    site.shared = Q->shared.get() + std::size_t{r0} * H;
+                    site.raw = m.raw.get();
+                    site.y = Q->y.get() + std::size_t{r0} * H;
+                    site.workspace = {m.moe_ws.get(), m.moe_ws.size()};
+                    site.x_f32 = Q->x.get() + std::size_t{r0} * H;
+                    o.routed_site(site);
+                    return;
+                }
                 if (o.fast_moe && n >= 64U) {
                     MoeFastLayerView f;
                     f.shape = m.moe_shape;
@@ -3557,7 +3581,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             }
             });  // segment B
             }  // prompts (segment B)
-            m.experts->release(layer, st);  // after hc_post (the slot frees one small kernel later than before)
+            if (!external) m.experts->release(layer, st);  // after hc_post (the slot frees one small kernel later than before)
         }
         } else {
             mk.wait_end = mark();
@@ -4010,9 +4034,18 @@ void CudaPrefill::write_candidates(std::uint32_t rows, const std::uint8_t* in) {
     STRIX_CUDA_CHECK(cudaMemcpy(m.seq0().attn->candidates(), in, std::size_t{rows} * m.seq0().attn->cand_stride(), cudaMemcpyHostToDevice));
 }
 
-CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const CudaStepIo& io) {
+CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const CudaStepIo& step_io) {
     auto& m = *impl_;
     const auto& o = m.o;
+    CudaStepIo routed_io;
+    const bool options_site = o.routed_site && !step_io.moe_site;
+    if (options_site) {
+        routed_io = step_io;
+        routed_io.moe_site = o.routed_site;
+        routed_io.moe_site_graphs = o.routed_site_graphs;
+        routed_io.moe_site_epoch = o.routed_site_epoch;
+    }
+    const CudaStepIo& io = options_site ? routed_io : step_io;
     const auto& c = m.cfg;
     const auto& g = m.g;
     const auto t_step = std::chrono::steady_clock::now();
