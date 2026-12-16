@@ -2,6 +2,7 @@
 // {name, type, default, tier, doc}; doc is the first reference file, empty = undocumented.
 {"STRIX_ANYORDER", "flag", "on", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_ATTN_FLASH_PF", "flag", "on", "unclassified", ""},
+{"STRIX_ATTN_FLASH_SAME_KV", "flag", "off", "unclassified", ""},
 {"STRIX_ATTN_ROPE_TABLE", "flag", "on", "unclassified", ""},
 {"STRIX_ATTN_TAIL", "flag", "on", "unclassified", ""},
 {"STRIX_AUX_UNIT", "text", "site", "unclassified", "docs/engine/serving/aux-lane.md"},
@@ -343,6 +344,7 @@
 {"STRIX_DS41_FAST_PROJECTION_WMMA", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_FAST_ROUTER_WMMA", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_FILE_TIER", "text", "site", "profile", "docs/models/deepseek-v4.1/rtx-standalone.md"},
+{"STRIX_DS41_FLASH_POST_HEAD", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_FP16_CACHE", "text", "site", "unclassified", "docs/amd-approximate-prefill.md"},
 {"STRIX_DS41_FP16_CACHE_READONLY", "flag", "off", "unclassified", "docs/amd-approximate-prefill.md"},
 {"STRIX_DS41_FP16_TUNE", "text", "site", "unclassified", "docs/amd-approximate-prefill.md"},

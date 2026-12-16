@@ -4545,6 +4545,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         attn::hip::AttentionView fv = flash_views[k];
                         fv.rows = flash_runs[k].rows;
                         fv.partial = m.flash_partial.p ? m.flash_partial.p : m.streams[1 - m.cur].p;
+                        static strix::lever_cache<bool> fused{[] { return strix::envcfg::flag("STRIX_DS41_FLASH_POST_HEAD", false); }};
+                        if (fused.get()) fv.partial = nullptr;
+                        // The dense FP16 and trellis consumers still read the FP32 heads.
+                        if (fv.codes && !m.fp16_at(8U, layer, n) && !m.trellis_layer(layer)) fv.o = nullptr;
                         fv.tickets = nullptr;
                         if (fv.rows > m.options.chunk_rows) throw std::logic_error("ds41-attn-bf16flash-v1: a flash run exceeds the chunk partial");
                         attn::hip::enqueue_attention_flash_prefill(fv, st);

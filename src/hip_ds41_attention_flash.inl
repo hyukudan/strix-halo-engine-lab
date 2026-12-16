@@ -112,6 +112,13 @@ struct FlashAttentionFloorQ16Policy : FlashAttentionFloorPolicy {
         return FlashAttentionQ16Policy::query_op(v, wg);
     }
 };
+// Keep the incumbent natural-log sink, division, inverse RoPE and A8 arithmetic.
+template <class Base> struct FlashPostHead : Base {
+    static constexpr bool kSameKV = true;
+    __device__ static __forceinline__ void post_head(const AttentionView& v, unsigned wg, unsigned h, unsigned lane, const float* slot) {
+        attention_combine_head<false, 1U>(v, Base::row(v, wg), Base::head0(v, wg) + h, lane, 1U, slot);
+    }
+};
 // the row's single partial (the compact one-slot scratch) through the combine's code
 __global__ __launch_bounds__(32) void attention_flash_combine_kernel(AttentionView v) {
     attention_combine_head<false, 1U>(v, blockIdx.y, blockIdx.x, threadIdx.x, 1U);

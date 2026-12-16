@@ -1012,9 +1012,10 @@ __device__ __forceinline__ void attention_tile(const void* tile, unsigned cnt, u
 // polynomial with the range tests as selects. Slots: chunk slots per (row, head) in v.partial (kMaxChunks; the flash
 // form's single partial: 1, a compact R x heads x (2 + 512) scratch).
 template <bool Sel = false, unsigned Slots = kMaxChunks>
-__device__ __forceinline__ void attention_combine_head(const AttentionView& v, unsigned r, unsigned h, unsigned lane, unsigned chunks) {
+__device__ __forceinline__ void attention_combine_head(const AttentionView& v, unsigned r, unsigned h, unsigned lane, unsigned chunks,
+                                                      const float* local = nullptr) {
     static_assert(Slots >= 1U && Slots <= kMaxChunks, "chunk slots of the partial");
-    const float* part = v.partial + (static_cast<std::size_t>(r) * v.heads + h) * Slots * (2 + kHeadDim);
+    const float* part = local ? local : v.partial + (static_cast<std::size_t>(r) * v.heads + h) * Slots * (2 + kHeadDim);
     // every chunk's (m, l) and the lane's 16 accumulators are loaded at once (one memory round trip), then combined
     // in chunk order
     float mc[kMaxChunks], lc[kMaxChunks], pa[kMaxChunks][16], mm = -__builtin_inff();
@@ -1022,7 +1023,8 @@ __device__ __forceinline__ void attention_combine_head(const AttentionView& v, u
     for (unsigned c = 0; c < kMaxChunks; ++c) {
         if (c < chunks) {
             const float* pc = part + c * (2 + kHeadDim);
-            mc[c] = pc[0]; lc[c] = pc[1];
+            mc[c] = local ? pc[0] * 0.6931471805599453F : pc[0];
+            lc[c] = pc[1];
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) pa[c][i] = pc[2 + 16 * lane + i];
         }
@@ -1046,9 +1048,10 @@ __device__ __forceinline__ void attention_combine_head(const AttentionView& v, u
     for (unsigned i = 0; i < 16; ++i) acc[i] = acc[i] / lsum;
     rope512(acc, v.rope[r], lane, true);
     const std::size_t at = (static_cast<std::size_t>(r) * v.heads + h) * kHeadDim + 16 * lane;
-    float* out = v.o + at;
+    if (Slots != 1U || v.o) {
 #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) out[i] = acc[i];
+        for (unsigned i = 0; i < 16; ++i) v.o[at + i] = acc[i];
+    }
     if (v.codes == nullptr) return;
     // A8 of the 32-value group held by lanes 2k, 2k + 1 (16 values each), quantize_a8's bits: the order-free maximum
     // of |y|, delta = amax / 127 (1 for a zero or tiny group), code = rint(y / delta) clamped to +-127, exact sum.
@@ -1781,6 +1784,18 @@ void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream)
     // a floored list (policy ds41-decoder-replay-bounded-v1) is never longer
     const unsigned max_keys = kWindow + (v.idx_count != nullptr ? v.topk : 0U);
     using strix::attn_core::sparse::launch_flash_rows;
+    if (!v.partial) {
+        if (!v.o && !v.codes) throw std::invalid_argument("ds41 flash attention: missing output");
+        const auto launch = [&]<class Policy>() {
+            launch_flash_rows<FlashPostHead<Policy>, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
+        };
+        if (v.key_floor != 0U && v.q16) launch.template operator()<FlashAttentionFloorQ16Policy>();
+        else if (v.key_floor != 0U) launch.template operator()<FlashAttentionFloorPolicy>();
+        else if (v.q16) launch.template operator()<FlashAttentionQ16Policy>();
+        else launch.template operator()<FlashAttentionPolicy>();
+        hip_check(hipGetLastError(), "flash attention post head");
+        return;
+    }
     if (v.key_floor != 0U && v.q16 != nullptr)  // bounded replay + q16 query image
         launch_flash_rows<FlashAttentionFloorQ16Policy, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
     else if (v.key_floor != 0U)  // policy ds41-decoder-replay-bounded-v1: the floored instantiation

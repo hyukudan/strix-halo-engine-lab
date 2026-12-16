@@ -3274,6 +3274,7 @@ void hc_pre_rows_normed(const float* X, const float* fn, const float* base, cons
 // Same inputs (q-tilde from the absorb GEMM, the row's DSA list, the bf16 latent cache) and the same o-bar output
 // layout [C][32][512] FP32 for the out GEMM; e is not used. Not bitwise: a FAST identity.
 struct GlmMlaFlashPolicy {
+    static constexpr bool kAllowSameKV = true;
     struct Args {
         const std::uint16_t* latent;
         const std::uint32_t* tokens;
