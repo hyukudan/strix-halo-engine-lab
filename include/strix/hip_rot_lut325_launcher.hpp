@@ -23,5 +23,7 @@ namespace strix::hip_rot_lut325 {
 [[nodiscard]] hipError_t swiglu_clamped_a8(const core::rot_lut325::WalkA8Launch& args, float limit, hipStream_t stream);
 [[nodiscard]] hipError_t combine_pairs(const core::rot_lut325::CombineLaunch& args, hipStream_t stream);
 [[nodiscard]] hipError_t scatter_pairs(const core::rot_lut325::ScatterPairsLaunch& args, hipStream_t stream);
+[[nodiscard]] hipError_t tile_pairs(const core::rot_lut325::CompactPairsLaunch& args, const unsigned* active,
+                                    const unsigned* experts, const unsigned* begins, hipStream_t stream);
 [[nodiscard]] hipError_t compact_pairs(const core::rot_lut325::CompactPairsLaunch& args, hipStream_t stream);
 }  // namespace strix::hip_rot_lut325

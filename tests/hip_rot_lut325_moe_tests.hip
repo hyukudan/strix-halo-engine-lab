@@ -259,11 +259,11 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     // Exercise the production device cuts, then compare both walks to the
     // original expert-major host statement independent of descriptor boundaries.
     const bool tiled = grouped && !poison && chunk == rl::kWmmaChunk &&
-                       strix::hip_rot_lut325::wmma_tile_rows() == 48U;
-    const unsigned cap = tiled ? std::min(pairs, s.experts + pairs / 48U) : 0U;
+                       strix::hip_rot_lut325::wmma_tile_rows() == 64U;
+    const unsigned cap = tiled ? std::min(pairs, s.experts + pairs / 64U) : 0U;
     const Buffer<unsigned> ge(cap), gb(cap + 1U), routes(ids), cold(s.experts + 1U);
     if (tiled) {
-        ok(strix::hip_rot_lut325::compact_pairs({routes.data(), pairs, top, 0U, s.experts, 48U,
+        ok(strix::hip_rot_lut325::compact_pairs({routes.data(), pairs, top, 0U, s.experts, 64U,
                                                  dcount.data(), ge.data(), gb.data(), drows.data(),
                                                  nullptr, nullptr, cold.data()}, nullptr));
         const auto shorts = cold.read();
@@ -274,7 +274,7 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         for (unsigned e = 0; e < s.experts; ++e) {
             const unsigned n = static_cast<unsigned>(std::count(ids.begin(), ids.end(), e));
             if (n && n <= 16U) check(shorts[++short_count] == group, "wrong M16 group");
-            const unsigned tiles = (n + 47U) / 48U;
+            const unsigned tiles = (n + 63U) / 64U;
             for (unsigned t = 0; t < tiles; ++t, ++group) {
                 check(group < cap && experts[group] == e, "wrong tiled expert");
                 const unsigned size = begins[group + 1U] - begins[group];
@@ -283,6 +283,17 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
         }
         check(dcount.read()[0] == group && begins[group] == pairs, "wrong tiled coverage");
         check(shorts[0] == short_count, "wrong M16 count");
+        // A reused CSR must reproduce all active descriptors, including
+        // short indices shifted by cuts of earlier hot experts.
+        const Buffer<unsigned> active(l.count), reused_count(1U), re(cap), rb(cap + 1U), rc(s.experts + 1U);
+        ok(strix::hip_rot_lut325::tile_pairs({routes.data(), pairs, top, 0U, s.experts, 64U,
+                                              reused_count.data(), re.data(), rb.data(), drows.data(),
+                                              nullptr, nullptr, rc.data()},
+                                             active.data(), dexperts.data(), dbegins.data(), nullptr));
+        check(reused_count.read()[0] == group &&
+              std::equal(experts.begin(), experts.begin() + group, re.read().begin()) &&
+              std::equal(begins.begin(), begins.begin() + group + 1U, rb.read().begin()) &&
+              std::equal(shorts.begin(), shorts.begin() + short_count + 1U, rc.read().begin()), "reused CSR cuts");
         a.pairs = {dcount.data(), ge.data(), gb.data(), drows.data(), cap, pairs, false, nullptr, 0U, cold.data()};
     }
     {
@@ -727,6 +738,9 @@ int main(int argc, char** argv) try {
         }
     }
     if (bm64) {
+        // Carry both scans across a full wave and a partial wave.
+        walk_case({64, 768, 37}, 111, 1, true, rl::kWmmaChunk, false, false);
+        ++walks;
         for (bool gated : {false, true}) {
             walk_case({128, 768, 3}, 34, 1, true, rl::kWmmaChunk, gated, false, false, true);
             ++walks;

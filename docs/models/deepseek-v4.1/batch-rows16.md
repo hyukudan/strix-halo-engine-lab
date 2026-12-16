@@ -3,8 +3,11 @@
 For a routed rot-lut overlay, `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1` lets the
 untiled batch walk borrow the router's expert groups and slot map on the same
 stream. The input IDs, dimensions, expert range and bank base must match.
-Otherwise the walk builds its own groups. Tiled walks and device prefill keep
-their own plans. Set the switch on both ranks before loading. Unset or `0`
+BM64 batch walks borrow the matching row and slot arrays. One wave builds
+balanced descriptors of up to 64 rows and indexes groups of up to 16 rows
+for the M16 grid. Gate/up and down share those descriptors and indices.
+Mismatched inputs, 32-row tiles and device prefill keep their own plans.
+Set the switch on both ranks before loading. Unset or `0`
 keeps the original launches. This candidate awaits native identity and timing
 checks against that path with the same pack and profile.
 

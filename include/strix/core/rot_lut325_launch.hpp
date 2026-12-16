@@ -258,17 +258,17 @@ struct CompactPairsLaunch {
     const std::uint32_t* ids{};
     unsigned assignments{}, top_k{};
     unsigned first{}, end{};
-    unsigned tile_rows{};  // 0 for one group per active expert, 32 or balanced 48 for WMMA tiles
+    unsigned tile_rows{};  // 0 for one group per active expert, 32 or balanced 64 for WMMA tiles
     std::uint32_t* count{};
     std::uint32_t* experts{};
     std::uint32_t* begins{};
     std::uint32_t* rows{};
     std::uint32_t* slots{};
     std::uint32_t* inverse{};
-    std::uint32_t* short_groups{};  // 48-row plan only, 1 + (end - first) words
+    std::uint32_t* short_groups{};  // 64-row plan only, 1 + (end - first) words
 
     [[nodiscard]] bool valid() const noexcept {
-        return (!short_groups || tile_rows == 48U) && ids && assignments && top_k && end > first && (end - first) <= 512U &&
+        return (!short_groups || tile_rows == 64U) && ids && assignments && top_k && end > first && (end - first) <= 512U &&
                count && experts && begins && rows;
     }
 };

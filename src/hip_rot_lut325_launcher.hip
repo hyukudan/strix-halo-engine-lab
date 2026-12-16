@@ -45,6 +45,15 @@ hipError_t combine_pairs(const core::rot_lut325::CombineLaunch& args, hipStream_
 hipError_t scatter_pairs(const core::rot_lut325::ScatterPairsLaunch& args, hipStream_t stream) {
     return device::launch_scatter_pairs<Wave32, Runtime>(args, stream);
 }
+hipError_t tile_pairs(const core::rot_lut325::CompactPairsLaunch& args, const unsigned* active,
+                      const unsigned* experts, const unsigned* begins, hipStream_t stream) {
+    if (!args.valid() || !args.short_groups || args.inverse || !active || !experts || !begins) return hipErrorInvalidValue;
+    namespace compact = moe_core::expert_batch_decode;
+    const compact::CompactOutput out{args.count, args.experts, args.begins, args.rows, args.slots,
+                                     nullptr, nullptr, nullptr, args.first, args.tile_rows, false, args.short_groups};
+    compact::tile_compact<32U><<<1U, 32U, 0, stream>>>(active, experts, begins, out);
+    return hipGetLastError();
+}
 hipError_t compact_pairs(const core::rot_lut325::CompactPairsLaunch& args, hipStream_t stream) {
     if (!args.valid()) return hipErrorInvalidValue;
     namespace compact = moe_core::expert_batch_decode;

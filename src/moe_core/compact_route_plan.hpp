@@ -40,8 +40,48 @@ struct CompactOutput {
     unsigned expert_base = 0U;
     unsigned tile_rows = 0U;  // Zero gives one descriptor per active expert.
     bool local_slots = false;
-    unsigned* short_groups = nullptr;  // count then group indices for the balanced 48-row walk
+    unsigned* short_groups = nullptr;  // count then group indices for the balanced 64-row walk
 };
+
+// Balance BM64 cuts so a hot expert never leaves an unindexed M16 tail.
+__device__ inline void write_tiles(CompactOutput out, unsigned expert, unsigned first, unsigned count,
+                                   unsigned groups, unsigned tiles) {
+    const bool balance = out.short_groups && tiles > 1U;
+    const unsigned width = balance ? count / tiles : out.tile_rows;
+    const unsigned extra = balance ? count - width * tiles : 0U;
+    for (unsigned tile = 0; tile < tiles; ++tile) {
+        out.experts[groups - tiles + tile] = expert;
+        out.begins[groups - tiles + tile] = first + tile * width + (tile < extra ? tile : extra);
+    }
+}
+
+// One wave walks the producer's compact CSR in order. Only descriptors
+// and short indices are written. Row and scatter payloads stay borrowed.
+template <unsigned Wave>
+__global__ void tile_compact(const unsigned* active, const unsigned* experts, const unsigned* begins,
+                             CompactOutput out) {
+    static_assert(Wave == 32U);
+    const unsigned lane = threadIdx.x, n = *active;
+    unsigned groups = 0U, shorts = 0U;
+    for (unsigned base = 0; base < n; base += Wave) {
+        const unsigned i = base + lane;
+        const unsigned first = i < n ? begins[i] : 0U;
+        const unsigned count = i < n ? begins[i + 1U] - first : 0U;
+        const unsigned tiles = slices(count, out.tile_rows);
+        const bool cold = count && count <= 16U;
+        groups += device_plan::detail::wave_scan(tiles, lane);
+        shorts += device_plan::detail::wave_scan(cold ? 1U : 0U, lane);
+        if (cold) out.short_groups[shorts] = groups - 1U;
+        if (tiles) write_tiles(out, experts[i], first, count, groups, tiles);
+        groups = device_plan::detail::shuffle(groups, Wave - 1U);
+        shorts = device_plan::detail::shuffle(shorts, Wave - 1U);
+    }
+    if (!lane) {
+        *out.count = groups;
+        out.short_groups[0] = shorts;
+        out.begins[groups] = begins[n];
+    }
+}
 
 // One CTA owns an entire route image. Count and scan by expert; each wave
 // scatters one expert at a time in token/slot order. The inverse names the
@@ -94,15 +134,7 @@ __device__ void build_compact(CompactRoutes r, CompactOutput out) {
         starts[tid] = first;
         if (out.expert_offsets) out.expert_offsets[tid] = first;
         const unsigned e = r.first + tid - out.expert_base;
-        // The three-fragment walk streams the panel once per 48 rows. Distribute
-        // the remainder across passes so a hot expert never has an M16 tail.
-        const bool balance = out.tile_rows == 48U && tiles > 1U;
-        const unsigned width = balance ? count / tiles : out.tile_rows;
-        const unsigned extra = balance ? count - width * tiles : 0U;
-        for (unsigned tile = 0; tile < tiles; ++tile) {
-            out.experts[groups - tiles + tile] = e;
-            out.begins[groups - tiles + tile] = first + tile * width + (tile < extra ? tile : extra);
-        }
+        write_tiles(out, e, first, count, groups, tiles);
     }
     if (tid == Threads - 1U) {
         *out.count = groups;

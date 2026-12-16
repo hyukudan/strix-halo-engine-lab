@@ -1612,7 +1612,14 @@ static void test_rot_lut_routes() {
             check(ids[plan.slots[i]] == plan.experts[group] && plan.slots[i] / 2 == plan.rows[i], "scatter to original slot");
     plan = original;
     plan.tile_rows = 32;
-    check(!bind_rot_lut_routes(plan, built), "tiled walk keeps compact launch");
+    check(!bind_rot_lut_routes(plan, built), "32-row walk keeps compact launch");
+    plan.tile_rows = 64;
+    check(!bind_rot_lut_routes(plan, built), "BM64 requires its cold list");
+    unsigned cold[4]{};
+    plan.short_groups = cold;
+    check(bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.experts == scratch &&
+          plan.begins == scratch && plan.short_groups == cold && plan.rows == rows && plan.slots == slots,
+          "BM64 borrows payload with independent descriptors and cold list");
     plan = original;
     plan.first = built.first = 1;
     check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");

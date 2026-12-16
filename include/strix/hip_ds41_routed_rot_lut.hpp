@@ -276,8 +276,12 @@ public:
             use_wmma ? std::min(P, bank_experts_ + P / tile_rows) : std::min(P, bank_experts_);
         core::rot_lut325::CompactPairsLaunch compact{
             ids, P, top_k_, expert_first_, expert_end_, tile_rows,
-            plan_count_, plan_experts_, plan_begins_, plan_rows_, plan_slots_, nullptr, tile_rows == 48U ? plan_count_ + 1U : nullptr};
-        if (!built || !bind_rot_lut_routes(compact, *built))
+            plan_count_, plan_experts_, plan_begins_, plan_rows_, plan_slots_, nullptr, tile_rows == 64U ? plan_count_ + 1U : nullptr};
+        if (built && bind_rot_lut_routes(compact, *built)) {
+            if (tile_rows)
+                hip_check_prefixed("ds41 routed rot-lut: ",
+                    hip_rot_lut325::tile_pairs(compact, built->counts, built->experts, built->begins, stream), "tile_pairs");
+        } else
             hip_check_prefixed("ds41 routed rot-lut: ", hip_rot_lut325::compact_pairs(compact, stream), "compact_pairs");
 
         const core::rot_lut325::PairList wide_pairs{

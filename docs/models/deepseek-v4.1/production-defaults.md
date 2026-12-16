@@ -28,8 +28,8 @@ require a restart. Native bitwise identity and timing are pending.
 - `STRIX_ROT_LUT_WMMA_M16=bm64` opts into 64-row compact descriptors
   at every pass size. Each expert descriptor with 1–16 pairs uses M16.
   Descriptors with 17–64 pairs use cooperative HIP integer WMMA unpack
-  for eligible Down shapes. A final short descriptor of a larger expert
-  follows the same rule. Down requires four buckets and a multiple
+  for eligible Down shapes. Balanced cuts keep larger experts out of
+  the short list. Down requires four buckets and a multiple
   of 64 outputs, or two buckets and a multiple of 128 outputs. Gate/up
   and ineligible WMMA walks use M16. The candidate prefetches independently
   of the pipeline switch. Restart to change modes. Device identity and
@@ -80,8 +80,10 @@ The gather carries one FP32 step per 64 codes plus route IDs and weights.
 When all layers use external banks, a requested joint pass must fit the
 private window and the task chunk. Otherwise peer and own rows run separately.
 Both forms write down projections to the original route slots before reduction.
-Below 64 rows the untiled dot4 walk can borrow the batch CSR with
-`STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
+With `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`, the untiled dot4 walk can borrow
+the batch CSR below 64 rows. BM64 can reuse the same row and slot arrays
+at larger batch sizes and derive its descriptors and M16 list on device.
+Tile selection leaves the reduction order intact.
 
 ### Routed D1 and replay benchmark
 
