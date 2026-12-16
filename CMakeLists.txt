@@ -10349,7 +10349,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-parts-host-check)
     # decode with dense + hot experts: CudaPrefill::step with the parts-host at every MoE site
     add_executable(strix-cuda-ds41-hot-decode apps/cuda_ds41_hot_decode.cu)
-    target_link_libraries(strix-cuda-ds41-hot-decode PRIVATE strix_ds41_cuda_hot_residency strix_ds41_cuda_prefill)
+    target_link_libraries(strix-cuda-ds41-hot-decode PRIVATE strix_ds41_cuda_hot_residency strix_ds41_cuda_prefill strix_ds41_cuda_k2)
     list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-hot-decode)
     # independent replica with streamed routed experts (design notes) on tierstream's device-gated decode mode
     # (device arena + pinned host tier + lookahead): needs a CUDA build of tierstream (STRIX_TIERSTREAM_DIR)
