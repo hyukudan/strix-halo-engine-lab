@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #ifdef STRIX_MFILE_CONTRACT_STUB
@@ -109,6 +111,64 @@ std::string stripe(const Temp& temp, const std::vector<std::uint8_t>& data) {
 }
 #endif
 
+// The staged reader refuses an invalid request as a whole before any read is issued: no stage callback runs, the
+// output is untouched and the reader's counters do not move (record size, slice-size overflow, records past the end
+// of the file, including an offset whose off + record wraps).
+void staged_validation(FileReader& reader, const std::vector<std::uint8_t>& data) {
+    const std::uint64_t size = data.size();
+    std::vector<std::uint8_t> out(4U * FileReader::alignment, 0xA5);
+    const auto untouched = [&] { return std::all_of(out.begin(), out.end(), [](std::uint8_t v) { return v == 0xA5; }); };
+    const auto refused = [&](std::span<const std::uint64_t> offsets, std::size_t record, bool argument, const char* what) {
+        const auto before = reader.stats();
+        const std::size_t ends[2] = {offsets.size() ? offsets.size() - 1U : 0U, offsets.size()};
+        bool called = false, threw = false, right_type = false;
+        try {
+            reader.read_records_queued_staged(offsets, record, out.data(), ends, [&](std::size_t) { called = true; });
+        } catch (const std::invalid_argument&) {
+            threw = true;
+            right_type = argument;
+        } catch (const std::out_of_range&) {
+            threw = true;
+            right_type = !argument;
+        }
+        check(threw && right_type, what);
+        check(!called && untouched(), "refused request issued nothing");
+        const auto after = reader.stats();
+        check(after.reads == before.reads && after.bytes == before.bytes, "refused request moved no counters");
+    };
+    const std::uint64_t ok0 = 4000, ok1 = size - 264;
+    {
+        const std::uint64_t offs[2] = {ok0, ok1};
+        refused(offs, 0, true, "record size 0 refused");
+        refused(offs, FileReader::alignment + 1U, true, "record larger than a page refused");
+        refused(offs, 2U * FileReader::alignment, true, "record of two pages refused");
+    }
+    {   // valid records first: the old reader had issued them before meeting the bad one
+        const std::uint64_t at_end[3] = {ok0, ok1, size};
+        refused(at_end, 264, false, "record at EOF refused");
+        const std::uint64_t past[3] = {ok0, ok1, size - 263};
+        refused(past, 264, false, "record crossing EOF refused");
+        const std::uint64_t beyond[3] = {ok0, ok1, size + 4096};
+        refused(beyond, 264, false, "record beyond EOF refused");
+        const std::uint64_t wrap[3] = {ok0, ok1, std::numeric_limits<std::uint64_t>::max() - 100U};
+        refused(wrap, 264, false, "wrapping offset refused");
+    }
+    {   // a count whose bounce slices overflow size_t: refused from the count alone (the span is never dereferenced)
+        const std::uint64_t one = ok0;
+        const std::size_t huge = std::numeric_limits<std::size_t>::max() / (2U * FileReader::alignment) + 1U;
+        refused(std::span<const std::uint64_t>(&one, huge), 264, true, "slice-size overflow refused");
+    }
+    // the edges stay admitted: a full-page record ending at EOF and a last 264-byte record
+    std::vector<std::uint8_t> page(FileReader::alignment);
+    const std::uint64_t last_page[1] = {size - FileReader::alignment};
+    const std::size_t one_end[1] = {1};
+    reader.read_records_queued_staged(last_page, FileReader::alignment, page.data(), one_end, nullptr);
+    check(std::memcmp(page.data(), data.data() + last_page[0], page.size()) == 0, "page record at EOF");
+    const std::uint64_t last_rec[1] = {ok1};
+    reader.read_records_queued_staged(last_rec, 264, page.data(), one_end, nullptr);
+    check(std::memcmp(page.data(), data.data() + ok1, 264) == 0, "last record at EOF");
+}
+
 void exercise(FileReader& single, FileReader& reader, const std::vector<std::uint8_t>& data) {
     std::mt19937_64 rng(42);
     std::vector<std::uint8_t> a((1U << 20) + 8192), b(a.size());
@@ -195,6 +255,8 @@ void exercise(FileReader& single, FileReader& reader, const std::vector<std::uin
         threw = true;
     }
     check(threw, "staged ends validated");
+    staged_validation(single, data);
+    staged_validation(reader, data);
 }
 }  // namespace
 

@@ -231,7 +231,6 @@ raw-getenv src/spec/cost/cost_table_cache.cpp 3
 spin-wait apps/cuda_ds41_prefill_service_main.cu 1
 spin-wait apps/deepseek41_rank_main.cpp 1
 spin-wait src/cpu/core/routed_expert.cpp 1
-spin-wait src/cuda/models/ds41/ds41_prefill_driver.cu 1
 spin-wait src/cuda/models/qwen/qwen_prefill_driver.cu 1
 spin-wait src/dist_communicator.cpp 1
 spin-wait src/glm/serve/glm_serve_lead.hpp 1
