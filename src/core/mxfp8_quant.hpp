@@ -4,9 +4,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#if defined(__HIPCC__)
-#include <hip/hip_runtime.h>
-#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRIX_MXFP8_HD __host__ __device__ inline
@@ -42,19 +39,6 @@ STRIX_MXFP8_HD std::uint8_t encode(float value, std::uint8_t scale) {
 STRIX_MXFP8_HD float decode(const std::uint8_t* row, std::size_t width, std::size_t col) {
     return weight::scalar_float::e4m3(row[col]) * weight::scalar_float::e8m0(row[width + col / kBlock]);
 }
-
-#if defined(__HIPCC__)
-// A mixed-precision FMA with a +0 addend can erase the sign of a zero product.
-// Carry the original sign through the final bit store even under that lowering.
-template <class Half>
-__global__ void unpack_rows_f16(const std::uint8_t* src, unsigned width, std::uint16_t* dst) {
-    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= width) return;
-    const auto* row = src + std::size_t{blockIdx.y} * (width + width / kBlock);
-    const auto bits = __builtin_bit_cast(std::uint16_t, static_cast<Half>(decode(row, width, col)));
-    dst[std::size_t{blockIdx.y} * width + col] = static_cast<std::uint16_t>(bits | ((row[col] & 0x80U) << 8U));
-}
-#endif
 
 }  // namespace strix::core::mxfp8_quant
 

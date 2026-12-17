@@ -4,7 +4,7 @@
 // Without --iters, use one timed launch per arm/round at rows >=1024; five balanced rounds.
 #include "strix/hip_ds41_layer.hpp"
 #include "hip_ds41_engram_diag.hpp"
-#include "../src/core/mxfp8_quant.hpp"
+#include "../src/core/mxfp8_quant_hip.hpp"
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"

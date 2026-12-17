@@ -1,4 +1,4 @@
-#include "bf16_exchange.hpp"
+#include "bf16_exchange_hip.hpp"
 #include "exchange_format_hip.hpp"
 
 namespace strix::xport::hip {

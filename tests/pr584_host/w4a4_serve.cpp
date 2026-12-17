@@ -671,7 +671,7 @@ void reuse() {
 
 // Check the actual borrowed pointers against independent lists of
 // simultaneous readers and writers, including the asynchronous exchanges.
-void check_lifetimes(const LayerTemps& t) {
+void check_lifetimes(const LayerTemps& t, unsigned chunk_rows) {
     const auto base = reinterpret_cast<std::uintptr_t>(t.arena.p);
     const auto simultaneous = [&](const auto&... buffers) {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
@@ -688,9 +688,24 @@ void check_lifetimes(const LayerTemps& t) {
             require(ranges[i - 1].second <= ranges[i].first, "concurrent phase views overlap");
     };
     simultaneous(t.erows, t.emb, t.ekv);
-    simultaneous(t.qr, t.qcodes, t.qdeltas, t.qsums, t.kv, t.ckv, t.cscore, t.peer_kv, t.peer_ckv, t.peer_cscore,
-                 t.iq, t.iw, t.q, t.o, t.ocodes, t.odeltas, t.osums, t.o_low, t.olcodes, t.oldeltas, t.olsums,
-                 t.pack_send, t.pack_recv, t.y_own, t.y_other);
+    const auto attention = [&](const auto&... tp) {
+        simultaneous(t.qr, t.qcodes, t.qdeltas, t.qsums, t.kv, t.ckv, t.cscore, t.peer_kv, t.peer_ckv, t.peer_cscore,
+                     t.iq, t.iw, t.q, t.o, t.ocodes, t.odeltas, t.osums, t.o_low, t.olcodes, t.oldeltas, t.olsums,
+                     t.pack_send, t.pack_recv, tp...);
+    };
+    // TP attention runs only on unsplit passes, with one bank and this rank's
+    // half of the heads (chunk_rows x QH / 2 of q and o). Its outputs may
+    // borrow the idle tails of q and o; they must start past that half.
+    const auto head = std::size_t{chunk_rows} * cache::model::dims::n_heads * cache::model::dims::head_dim / 2U;
+    const auto in_tail = [head](const auto& y, const auto& owner) {
+        return y.p >= owner.p + head && y.p + y.n <= owner.p + owner.n;
+    };
+    if (t.y_own.p >= t.q.p && t.y_own.p < t.q.p + t.q.n) {
+        require(in_tail(t.y_own, t.q) && in_tail(t.y_other, t.o), "TP outputs overlap this rank's q or o heads");
+        attention();
+    } else {
+        attention(t.y_own, t.y_other);
+    }
     simultaneous(t.scores, t.sh_codes, t.sh_deltas, t.sh_sums, t.shared, t.pack_send, t.pack_recv);
     simultaneous(t.shared, t.half_own, t.half_other, t.half_recv);
     if (t.external_raw.n) simultaneous(t.external_raw, t.shared, t.half_own, t.half_other, t.half_recv);
@@ -740,14 +755,14 @@ void policy(std::uint64_t expected) {
         const auto elements = std::size_t{rows} * 6U * rank.model.config.hidden_size;
         dry.allocate_layer_temps(rank.model, opts, split, 1, true, elements, true);
         wide.allocate_layer_temps(rank.model, opts, split, 1, true, elements);
-        check_lifetimes(wide);
+        check_lifetimes(wide, opts.chunk_rows);
         require(!dry.arena.p && dry.raw_growth == wide.raw_growth && wide.external_raw.n == elements,
                 "external arena admission disagrees with allocation");
         if (rows == 2048U) require(!wide.raw_growth, "2048 raw slots grew the attention arena");
     }
     LayerTemps temps;
     temps.allocate_layer_temps(rank.model, opts, store, 1, true);
-    check_lifetimes(temps);
+    check_lifetimes(temps, opts.chunk_rows);
     const auto heads = cache::model::dims::n_heads * cache::model::dims::head_dim;
     require(temps.q.n == opts.chunk_rows * heads && temps.o.n == temps.q.n, "group attention lost chunk capacity");
     namespace sv = strix::serve;
@@ -814,7 +829,7 @@ void startup() {
         for (auto& s : rank.streams) s = Dev<float>(storage.local * H * hc);
         LayerTemps t;
         const auto plan = t.allocate_layer_temps(rank.model, rank.options, storage, 1, true);
-        check_lifetimes(t);
+        check_lifetimes(t, rank.options.chunk_rows);
         // Keep the server estimate for all other buffers. Credit only
         // physical bytes eliminated by the narrower rows and the arena.
         std::uint64_t separate = 0;
@@ -848,7 +863,7 @@ void startup() {
         Rank rank;
         LayerTemps t, original;
         t.allocate_layer_temps(rank.model, rank.options, storage, 4, true);
-        check_lifetimes(t);
+        check_lifetimes(t, rank.options.chunk_rows);
         require(t.q.n == 4U * C * QH && t.q.n > t.half_own.n, "early query banks were truncated");
         original.allocate_layer_temps(rank.model, rank.options, cache::row_storage(T, W, 9U, true, false), 1, false);
         require(!original.arena.p && original.iq.owned && original.q.owned && original.half_own.owned &&

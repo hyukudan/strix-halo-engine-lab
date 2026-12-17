@@ -266,6 +266,8 @@ NATIVE_HEADERS = {
     "src/moe_core/hip_h32.hpp",  # HIP H32 IQ4_NL expert lane exchange.
     "src/core/hc_prompt_wmma.hpp",  # HIP launch of the ragged FP32 HC dense WMMA projections (cx-pf-mmglm).
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
+    "src/core/mxfp8_quant_hip.hpp",  # HIP expansion of MXFP8 rows (contract: mxfp8_quant.hpp).
+    "src/xport/bf16_exchange_hip.hpp",  # HIP stream-ordered BF16 wire conversion.
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""
