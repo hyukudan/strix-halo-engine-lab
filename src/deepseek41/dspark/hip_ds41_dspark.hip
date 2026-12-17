@@ -2081,16 +2081,18 @@ void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t
     }
     check(hipEventRecord(fence.producer, as_stream(stream)), "append producer event");
     check(hipStreamWaitEvent(m.stream, fence.producer, 0U), "append producer dependency");
-    fence.armed = true;  // from here the drafter's stream may hold a wait on `producer`: retire before re-recording
-    m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
-    enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
-    m.append_device(m.main_x.data, rows);
-    if (const auto status = hipEventRecord(fence.done, m.stream); status != hipSuccess) {
-        (void)hipStreamSynchronize(m.stream);  // `producer` is retired once the drafter's stream drained
+    try {
+        m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
+        enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
+        m.append_device(m.main_x.data, rows);
+        check(hipEventRecord(fence.done, m.stream), "append done event");
+        fence.armed = true;
+        check(hipStreamWaitEvent(as_stream(stream), fence.done, 0U), "append consumer dependency");
+    } catch (...) {
+        (void)hipStreamSynchronize(m.stream);  // retire `producer` and staged reads on any error
         fence.armed = false;
-        check(status, "append done event");
+        throw;
     }
-    check(hipStreamWaitEvent(as_stream(stream), fence.done, 0U), "append consumer dependency");
 }
 
 DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,

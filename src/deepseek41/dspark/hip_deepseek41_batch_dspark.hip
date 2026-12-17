@@ -84,8 +84,8 @@ struct BatchSpeculator::Slots {
     bool coop_pending = false;
     void settle_coop() {
         if (!coop_pending) return;
-        coop_pending = false;
         check(hipEventSynchronize(coop_event), "coop candidate fence");
+        coop_pending = false;
     }
     Slots() = default;
     Slots(const Slots&) = delete;

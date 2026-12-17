@@ -3881,6 +3881,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // one batch step of `seqs` on both ranks, then the new tokens published
     double step_ema = 0.0;  // seconds per step (recent), for the deferred admission's W
     Clock::time_point decode_gap_from = Clock::now();  // throughput policy: when the decoding requests last advanced
+    bool due_yield_prefill = false;  // one-shot progress guarantee after an overdue decode preempted prefill
     // STRIX_DS41_SERVE_STEP_TRACE=1: one stderr line per decode step, device prefill and held step (ms since start)
     const bool step_trace = ::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
     const auto trace_t0 = Clock::now();
@@ -4552,9 +4553,16 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 // due-first (serve::DecodeDeadline, STRIX_SERVE_DUE_FIRST_MS): decode_gap_from survives a terminal unit,
                 // a cancellation and every admission, so an overdue decode step runs before the next prefill start (task
                 // begin, direct short prefill or group) and before an admit-first hold; that step restarts the clock.
-                const auto decoding_now = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; }));
-                const bool decode_due = sched.due_first.due(decoding_now, std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
-                if (decode_due && step_trace) std::fprintf(stderr, "steptrace due t %.1f seqs %zu\n", trace_ms(Clock::now()), decoding_now);
+                // A one-shot yield prevents prefill starvation when due_ms is shorter than inter-tick overhead.
+                bool decode_due = false;
+                if (sched.due_first.enabled()) {
+                    const bool yield_now = std::exchange(due_yield_prefill, false);
+                    if (!yield_now) {
+                        const auto decoding_now = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; }));
+                        decode_due = sched.due_first.due(decoding_now, std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
+                        if (decode_due && step_trace) std::fprintf(stderr, "steptrace due t %.1f seqs %zu\n", trace_ms(Clock::now()), decoding_now);
+                    }
+                }
                 bool prefilled_now = false;
                 if (!active && !decode_due) {
                     std::vector<Running*> waiting;
@@ -4635,14 +4643,17 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 // still in the queue after a prefill counts once: the loop admits it before the others step.
                 const std::size_t queued = sched.admit_first.select == serve::AdmitFirst::Select::never ? 0U : static_cast<std::size_t>(queue.snapshot().queued);
                 const auto waiting_prefill = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return r->device_prefill; }));
-                const bool hold = !decode_due && sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
-                    seqs.size(), std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
+                const double gap_now_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count();
+                const bool decode_due_hold = decode_due || sched.due_first.due(seqs.size(), gap_now_ms);
+                const bool hold = !decode_due_hold && sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
+                    seqs.size(), gap_now_ms);
                 if (hold) {
                     if (run_on) run_window.hold();
                     if (step_trace) std::fprintf(stderr, "steptrace hold t %.1f seqs %zu waiting %zu queued %zu\n", trace_ms(Clock::now()), seqs.size(), waiting_prefill, queued);
                 } else if (!seqs.empty()) {
                     decode_step(seqs);
                     decode_gap_from = Clock::now();
+                    if (decode_due && !active && waiting_prefill != 0U) due_yield_prefill = true;
                     if (active) ++active->steps_between;
                 }
                 if (active) {

@@ -3115,6 +3115,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                     break;
                 }
+                enqueue_half_sum(v, st);
                 xport::ds41_exchange_half_sum(*m.options.communicator, st, m.half_own.p, m.half_other.p, std::size_t{R} * H * 4U,
                     dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, position},
                     [&] {
