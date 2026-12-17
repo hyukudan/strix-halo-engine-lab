@@ -1,7 +1,8 @@
 // DSpark shortlist draft domain (strix/spec/dspark/shortlist_domain.hpp) and its DeepSeek V4.1 binding
 // (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp; DeviceDrafter STRIX_DS41_DSPARK_SHORTLIST):
 //   - switch off (unset / 0): no shortlist, the incumbent domain; invalid values refused; defaults = the model data;
-//   - admission matrix (explicit vocabulary, several contexts, split head keep the incumbent domain);
+//   - admission matrix (explicit vocabulary, several contexts, split head keep the incumbent domain; the split head
+//     keeps the shortlist only with an explicit 1 and replicated histories);
 //   - the domain: static + control at install, prompt ids observed without misses, committed ids scored then observed,
 //     edits that a packed device image (append at the end / rewrite in place, as DeviceDrafter::apply_edits) follows
 //     exactly, bounded slots with second-chance rewrites, the full head after a miss and on a miss window;
@@ -81,6 +82,33 @@ void test_admission() {
     for (const auto& c : cases) {
         const auto a = ds::admit(c.requested, c.full, c.sequences, c.world);
         EXPECT(a.on == c.on && std::strcmp(a.reason, c.reason) == 0, "admit -> %d %s", a.on, a.reason);
+    }
+    // Two ranks: only an explicit 1 with replicated histories keeps the domain on the split head; one rank ignores both.
+    const auto unset = ds::settings(nullptr, nullptr, nullptr), empty = ds::settings("", nullptr, nullptr);
+    const auto one = ds::settings("1", nullptr, nullptr), zero = ds::settings("0", nullptr, nullptr);
+    EXPECT(!unset.explicit_on && !empty.explicit_on && one.explicit_on && !zero.explicit_on, "explicit_on");
+    EXPECT(!ds::split_admitted(unset, true) && !ds::split_admitted(empty, true), "unset: the default 2-rank full head");
+    EXPECT(!ds::split_admitted(one, false), "explicit 1 without replicated histories: refused");
+    EXPECT(!ds::split_admitted(zero, true), "0: off");
+    EXPECT(ds::split_admitted(one, true), "explicit 1 + replicated histories: admitted");
+    struct Split {
+        const ds::Settings* s;
+        bool replicated, full;
+        std::uint32_t sequences, world;
+        bool on;
+        const char* reason;
+    };
+    const Split splits[] = {
+        {&unset, true, true, 1U, 2U, false, "split-head"},  {&unset, false, true, 4U, 2U, false, "split-head"},
+        {&one, false, true, 1U, 2U, false, "split-head"},   {&one, true, true, 1U, 2U, true, "shortlist-split"},
+        {&one, true, true, 8U, 2U, true, "shortlist-split"}, {&one, true, false, 1U, 2U, false, "explicit-vocabulary"},
+        {&zero, true, true, 1U, 2U, false, "off"},          {&one, true, true, 1U, 1U, true, "shortlist"},
+        {&unset, false, true, 1U, 1U, true, "shortlist"},   {&one, true, true, 1U, 3U, false, "world"},
+    };
+    for (const auto& c : splits) {
+        const auto a = ds::admit(c.s->requested, c.full, c.sequences, c.world, ds::split_admitted(*c.s, c.replicated));
+        EXPECT(a.on == c.on && std::strcmp(a.reason, c.reason) == 0, "split admit -> %d %s (want %d %s)", a.on, a.reason, c.on,
+               c.reason);
     }
 }
 

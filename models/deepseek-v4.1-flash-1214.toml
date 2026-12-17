@@ -132,7 +132,8 @@ physical_rows = 64
 # DSpark draft shortlist head (STRIX_DS41_DSPARK_SHORTLIST=0 restores the full head; default on with one rank,
 # silicon-verified +8.3 % one-rank decode; strix/spec/dspark/shortlist_domain.hpp over the shared hot-rare table and
 # miss window of strix/spec/dflash/shortlist_head.hpp). It applies when the requested draft vocabulary is the full one
-# (STRIX_DS41_DSPARK_VOCAB / --dspark-vocab full), with one drafting context on one rank: the head reads ids
+# (STRIX_DS41_DSPARK_VOCAB / --dspark-vocab full), with one drafting context on one rank (two EP2 cohort ranks only
+# with an explicit STRIX_DS41_DSPARK_SHORTLIST=1: the split head halves the domain): the head reads ids
 # [0, static_rows) in place, the control range [control_begin, control_end) (the tokenizer's added-token block:
 # template, thinking and tool ids) and dynamic_rows gathered rows of the prompt's and the committed stream's other ids;
 # after a miss, or miss_trigger misses in the last miss_window committed ids, the next draft runs the full head. The

@@ -195,8 +195,18 @@ shared planner's window at R rows. The target decides every committed token.
   `set_vocabulary` of a drafter with one or more contexts on a single rank takes the shared shortlist domain
   (`include/strix/spec/dspark/shortlist_domain.hpp` over the hot-rare table, miss window and fallback rule of
   `include/strix/spec/dflash/shortlist_head.hpp`). Each context owns its own shortlist domain and packed extra-row
-  buffer. Two-rank split heads use the full vocabulary for dynamic domains because
+  buffer. Two-rank split heads use the full vocabulary for dynamic domains by default because
   prompt history can differ between owners. Explicit restricted vocabularies remain unchanged.
+  **Two-rank opt-in (EP2 cohort):** with `STRIX_DS41_DSPARK_SHORTLIST=1` set explicitly on both ranks, a drafter whose
+  caller replicates histories (`DeviceDrafterOptions::replicated_history`; set only by the EP2 cohort pair, where both
+  ranks own every slot and make the same collective calls) keeps the shortlist domain on the split head (reason
+  `shortlist-split`). Each rank scores half of the domain by position, as for the full head: rank 0 the first
+  21,120 static rows, rank 1 the other 11,648 static rows and every packed extra row. Prediction from bytes alone
+  (Q8_0 rows of 5,440 bytes): about 115 MB per rank per shortlist draft instead of about 352 MB. Before each draft
+  call the ranks exchange an 8-byte digest of every lane's context, anchor, decision and domain. A mismatch throws on
+  both ranks, so neither rank starts an exchange the other would skip. The default (switch unset) and the
+  native-route cooperative draft (owner-local histories) keep the full split head unchanged. No two-rank device receipt
+  exists yet, so this mode stays opt-in.
   Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
   per-context extra rows) coalesce into one shared core head pass while each lane scores its own extra rows into its
   own context buffer. The head reads ids `[0, static_rows)` in place from the resident

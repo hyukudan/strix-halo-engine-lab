@@ -5175,6 +5175,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         const std::uint16_t* shared_embd = fwd.token_embd_device();
         auto dopts = dspark_options(a, rank);
         dopts.shared_token_embd = shared_embd;
+        // EP2 cohort: both ranks own every slot and make the same collective calls with the same histories, so an
+        // explicit STRIX_DS41_DSPARK_SHORTLIST=1 may keep the shortlist domain on the split head (checked per draft).
+        dopts.replicated_history = ep_dspark;
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr);
         const auto free_before = fwd.device_memory().first;
         const auto owned = ep_dspark ? CohortDspark::Owned(a.slots, 1U, 0U) : CohortDspark::Owned(a.slots, draft_ranks, rank);
