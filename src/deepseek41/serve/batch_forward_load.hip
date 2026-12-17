@@ -44,6 +44,14 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
     return out;
 }
 
+bool batch_expert_tp(const BatchForwardOptions& options, std::uint32_t inter) {
+    bool streamed = false;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    streamed = !options.native_experts.empty();
+#endif
+    return ds41::expert_tp::decode_enabled(options.world, inter, streamed);
+}
+
 // STRIX_DS41_K2_EXPERTS=1 (lever decode_k2_experts, default off) with STRIX_DS41_K2_PACK: the trellis pack whose routed
 // experts replace every layer's _exps.weight banks, or empty. One node holds every expert; two ranks are expert parallel
 // (rank r the whole experts of plan::uniform_rank_range, 192 + 192 at DS41, combined by the half-sum exchange as the
@@ -52,9 +60,11 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
 std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
     auto pack = ds41::k2::pack_from_env();
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    if (!options.native_experts.empty() && (options.world != 1 || options.first_layer || options.layers != 40 ||
+    if (!options.native_experts.empty() && ((options.world != 1 && options.world != 2) || options.first_layer || options.layers != 40 ||
         !pack.empty() || strix::weight::hybrid_rot_lut::process_request().on()))
-        throw std::invalid_argument("native b17 requires single transport, all layers and no other expert pack");
+        throw std::invalid_argument("native b17 requires single or EP2, all layers and no other expert pack");
+    if (!options.native_experts.empty() && options.world == 2 && batch_expert_tp(options, ds41::expert_tp::inter))
+        throw std::invalid_argument("native b17 requires whole experts; disable STRIX_DS41_EXPERT_TP");
 #endif
     if (!pack.empty() && options.world != 1U && options.world != 2U)
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node or two expert-parallel ranks");
@@ -98,7 +108,7 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
         if (routed_plan != nullptr && ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(*routed_plan, n)) continue;
         if (replaced.contains(n)) continue;  // trellis prefill binding: no Q8_0 copy (the trellis bytes are their own term)
         const std::uint64_t bytes = tensors.at(n)->byte_size;
-        if (n.ends_with("_exps.weight") && ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false))  // every expert's part
+        if (n.ends_with("_exps.weight") && batch_expert_tp(options, c.moe_intermediate_size))  // every expert's part
             sizes[n] = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
         else if (n.ends_with("_exps.weight"))
             sizes[n] = bytes / c.n_routed_experts * strix::plan::uniform_rank_cut(c.n_routed_experts, options.world);
@@ -373,7 +383,7 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
         out.head_rows = ds41::extra_hybrid_head_rows_bytes(true, trellis_headout, head_slices, W, first.count);
     }
     if (routed_plan != nullptr && routed_plan->replaced != 0U) {
-        const bool expert_tp = ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false);
+        const bool expert_tp = batch_expert_tp(options, c.moe_intermediate_size);
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
         const unsigned ef = expert_tp ? 0U : resident.begin;
         const unsigned ee = expert_tp ? c.n_routed_experts : resident.end;
@@ -478,7 +488,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         {
             const auto& cfg = m.model.config;
             const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
-            const bool every_expert = ds41::expert_tp::decode_enabled(options.world, cfg.moe_intermediate_size, false);
+            const bool every_expert = batch_expert_tp(options, cfg.moe_intermediate_size);
             const auto range = every_expert ? static_cast<std::uint32_t>(cfg.n_routed_experts) : static_cast<std::uint32_t>(resident.end - resident.begin);
             if (!ds41::build_routes_wide_available(static_cast<std::uint32_t>(cfg.num_experts_per_tok), range))
                 throw std::invalid_argument(wide + "needs the compact split route builder (more than 16 rows in one launch): it is switched off "
@@ -516,7 +526,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
         m.expert_first = resident.begin;
         m.expert_end = resident.end;
-        m.expert_tp = ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false);  // default on since P16
+        m.expert_tp = batch_expert_tp(options, c.moe_intermediate_size);  // default on since P16
         if (m.expert_tp) {
             if (!m.distributed() || c.moe_intermediate_size != ds41::expert_tp::inter)
                 throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_EXPERT_TP=1 needs two ranks and I = 2304");
@@ -1334,7 +1344,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (m.segment_graphs || c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
             c.n_routed_experts != 384 || c.num_experts_per_tok != 6)
             throw std::invalid_argument("native b17 requires DS41 Flash geometry and uncaptured execution");
-        m.native = std::make_unique<HipTierSite>(options.native_experts);
+        m.native = std::make_unique<HipTierSite>(options.native_experts,
+            NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first});
         for (auto& step : m.plan.steps)
             if (step.op == Op::routed_experts) step.identity = m.native->identity();
     }

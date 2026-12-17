@@ -1,0 +1,54 @@
+#include "deepseek41/serve/ds41_strix.hpp"
+#include "strix/ds41_prefill.hpp"
+#include <vector>
+
+using strix::deepseek41::NativeExpertSlice;
+using strix::serve::Json;
+
+int main() {
+    constexpr std::int64_t bytes = 18800640;
+    for (unsigned world : {1U, 2U}) {
+        for (unsigned rank = 0; rank < world; ++rank) {
+            const NativeExpertSlice slice{world, rank, rank * 192, 384 / world};
+            slice.validate();
+            // Interleave both halves so each row contributes three slots to each rank.
+            std::vector<std::uint32_t> ids(384);
+            for (unsigned i = 0; i < 192; ++i) {
+                ids[2 * i] = i + 192;
+                ids[2 * i + 1] = i;
+            }
+            const auto routes = strix::ds41::build_prefill_expert_assignments(
+                ids, 64, 6, 384, 192, 16, slice.first, slice.first + slice.count);
+            if (routes.batch_expert.size() != slice.count || routes.entry_slots.size() != slice.count) return 5;
+            for (unsigned i = 0; i < slice.count; ++i)
+                if (routes.batch_expert[i] != i || ids.at(routes.entry_slots[i]) != slice.first + i) return 6;
+            for (const auto stride : {bytes, bytes + 4096}) {
+                Json part = Json::object(), parts = Json::array(), bank = Json::object(), benefit = Json::array();
+                constexpr std::int64_t offset = 123456789012;
+                part.set("offset", offset);
+                part.set("bytes", bytes);
+                part.set("source", 7);
+                if (stride != bytes) part.set("stride", stride);
+                parts.push(part);
+                bank.set("parts", parts);
+                bank.set("n_units", 384);
+                for (int i = 0; i < 384; ++i) benefit.push(i);
+                bank.set("benefit", benefit);
+                const auto original = bank.dump();
+                slice.slice_layer(bank);
+                if (world == 1 && bank.dump() != original) return 1;
+                const auto& local = bank.find("parts")->as_array().front();
+                if (local.find("source")->as_int() != 7 || bank.find("n_units")->as_int() != slice.count) return 2;
+                for (unsigned i = 0; i < slice.count; ++i) {
+                    const unsigned global = rank * 192 + i;
+                    if (local.find("offset")->as_int() + i * stride != offset + global * stride ||
+                        bank.find("benefit")->as_array().at(i).as_int() != global) return 3;
+                }
+            }
+        }
+    }
+    try {
+        NativeExpertSlice{2, 1, 0, 192}.validate();
+        return 4;
+    } catch (const std::invalid_argument&) {}
+}

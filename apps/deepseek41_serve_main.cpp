@@ -5754,7 +5754,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                     "  --native-experts DIR/desc.json (b17, --transport single)\n"
+                     "  --native-experts DIR/desc.json (b17, single or EP2)\n"
 #endif
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
@@ -6004,8 +6004,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const auto& resolved = strix::deepseek41::pair_defaults::profile_resolution();
         // STRIX_DS41_K2_EXPERTS=1: two ranks bind the trellis bank expert parallel (whole experts per rank), so expert TP
         // defaults off there (an explicit STRIX_DS41_EXPERT_TP=1 is refused by the batch forward's load).
-        const bool k2_bank = !strix::ds41::k2::pack_from_env().empty();
-        tp::set_decode_default(!baseline_on && !k2_bank && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
+        bool whole_experts = !strix::ds41::k2::pack_from_env().empty();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!a.native_experts.empty() && a.world == 2) whole_experts = true;
+#endif
+        tp::set_decode_default(!baseline_on && !whole_experts && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
     }
     if (a.device_prefill) {
         const auto* forced = strix::envcfg::text("STRIX_DS41_PREFILL_EXPERT_TP");

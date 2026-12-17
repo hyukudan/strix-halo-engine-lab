@@ -1630,9 +1630,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
     m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get(), prefill_slim_binder(options));
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    if (options.native && (options.world != 1 || options.stream_experts || options.expert_tp || options.k2_experts ||
+    if (options.native && ((options.world != 1 && options.world != 2) || options.stream_experts || options.expert_tp || options.k2_experts ||
         options.hybrid_banks || ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4))
-        throw std::invalid_argument("native b17 requires single-rank A8 prefill without another expert owner");
+        throw std::invalid_argument("native b17 requires single-rank or EP2 A8 prefill without another expert owner");
 #endif
     const bool k2_wmma = options.k2_experts && k2_prefill_wmma();
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
@@ -5398,6 +5398,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                 if (m.options.native) m.options.native->hold(layer);
 #endif
+                const auto finish_moe = [&](bool streamed) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (m.options.native) {
+                        m.options.native->advance(layer, m.options.layers, st);
+                        return;
+                    }
+#endif
+                    if (!m.moe_persist || streamed) check(hipStreamSynchronize(st), "moe");
+                };
                 auto w = m.moe_weights(layer);
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
@@ -5662,7 +5671,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             });
                         if (no > lead) widen_slice(at, std::size_t{no} * H - at);
                         sum_rows(me == 0U ? m.half_own.p : m.half_recv.p, me == 0U ? m.half_recv.p : m.half_own.p);
-                        if (!m.moe_persist) check(hipStreamSynchronize(st), "moe");
+                        finish_moe(false);
                         return;
                     }
                     // A task parks only at a boundary its grant runs out at, and the scheduler may then run other exchanges
@@ -5731,7 +5740,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             prefill_half_exchange->release(st);
                             prefill_half_exchange.reset();
                         }
-                        if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
+                        finish_moe(m.options.stream_experts);
                         return;
                     }
                     hipStream_t cs = m.comm_stream;
@@ -5743,7 +5752,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const float* high = me == 0U ? m.half_recv.p : m.half_own.p;
                     sum_rows(low, high);
                     // a per-layer scratch is freed here; with streamed experts the slot is overwritten next
-                    if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
+                    finish_moe(m.options.stream_experts);
                     return;
                 }
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
@@ -5756,13 +5765,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
                     }
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
-                    if (m.options.native) {
-                        m.options.native->advance(layer, m.options.layers, st);
-                        return;
-                    }
-#endif
-                    if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
+                    finish_moe(m.options.stream_experts);
                     return;
                 }
                 const std::uint32_t chunks = moe.chunks(no);
@@ -5779,7 +5782,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (hc_fuse && m.distributed() && chunks > 0U)  // every chunk joined on st: the whole rows' terms
                     sum_rows(m.options.rank == 0U ? own : other, m.options.rank == 0U ? other : own);
                 // a per-layer scratch is freed here; with streamed experts the slot is overwritten next
-                if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
+                finish_moe(m.options.stream_experts);
             });
             break;
         }

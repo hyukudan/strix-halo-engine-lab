@@ -3,6 +3,7 @@
 #include "ds41_strix.hpp"
 #include "strix/serve/json.hpp"
 #include <recipes/ds41_strix.hpp>
+#include <recipes/ds41_strix_ep2.hpp>
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -38,21 +39,23 @@ struct HipTierSite::State {
     std::array<double, layers> hits{};
     double bandwidth = 0;
     std::string identity;
-    unsigned held = layers;
+    unsigned held = layers, local_count = experts;
     ~State() { if (ready) (void)hipFree(ready); }
     void pin(unsigned layer) {
         std::array<int32_t, experts> ids{};
         std::iota(ids.begin(), ids.end(), 0);
-        require_ts(ts_dg_make_resident(ctx.get(), static_cast<int>(layer), ids.data(), experts));
+        require_ts(ts_dg_make_resident(ctx.get(), static_cast<int>(layer), ids.data(), static_cast<int>(local_count)));
     }
 };
 HipTierSite::~HipTierSite() = default;
-HipTierSite::HipTierSite(const std::filesystem::path& path) : state_(std::make_unique<State>()) {
+HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice) : state_(std::make_unique<State>()) {
     auto& s = *state_;
+    slice.validate();
+    s.local_count = slice.count;
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open native expert descriptor");
     const std::string text{std::istreambuf_iterator<char>(input), {}};
-    const auto doc = serve::parse_json(text);
+    auto doc = serve::parse_json(text);
     const auto& banks = field(doc, "layers").as_array();
     if (banks.size() != layers) throw std::invalid_argument("native experts require 40 layers");
     for (unsigned i = 0; i < layers; ++i) {
@@ -68,7 +71,17 @@ HipTierSite::HipTierSite(const std::filesystem::path& path) : state_(std::make_u
     std::uint64_t hash = 14695981039346656037ULL;
     for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
     s.identity = "ds41-native-b17-v1-" + std::to_string(hash);
-    require_hip(hipMalloc(&s.ready, experts));
+    if (slice.world == 2) {
+        for (auto& [key, value] : doc.as_object())
+            if (key == "layers")
+                for (auto& bank : value.as_array()) slice.slice_layer(bank);
+        const auto local = doc.dump();
+        d = nullptr;
+        require_ts(ts_desc_from_json(local.data(), local.size(), &d));
+        s.desc.reset(d);
+        s.identity += "-ep2-r" + std::to_string(slice.rank);
+    }
+    require_hip(hipMalloc(&s.ready, slice.count));
     std::size_t free = 0, total = 0;
     require_hip(hipMemGetInfo(&free, &total));
     // On UMA the device aperture can exceed remaining physical memory.
@@ -82,17 +95,24 @@ HipTierSite::HipTierSite(const std::filesystem::path& path) : state_(std::make_u
         }
     ts_budget b;
     ts_options o;
-    std::vector<std::uint32_t> hot(layers * experts);
+    std::vector<std::uint32_t> hot(layers * slice.count);
     // Without a trace, distribute the startup prefix evenly over layers.
-    for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * experts + i / layers;
+    for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * slice.count + i / layers;
     ts_plan* raw = nullptr;
-    require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
+    if (slice.world == 2) {
+        ::ds41::strix_ep2::Rank ep{};
+        require_ts(::ds41::strix_ep2::plan(d, slice.rank, rows_per_part, free, hot, ep, &raw));
+        b = ep.budget;
+        o = ep.options;
+    } else {
+        require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
+    }
     std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
     // make_resident preserves the dynamic spare target. Both holds must
     // fit in the planned resident count alone, excluding ring and spares.
     ts_plan_totals totals{};
     ts_plan_get_totals(raw, &totals);
-    if (totals.n_resident < 2 * experts)
+    if (totals.n_resident < 2 * slice.count)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
     require_hip(hipGetDevice(&o.device));
     ts_ctx* ctx = nullptr;
@@ -142,7 +162,9 @@ void HipTierSite::advance(unsigned layer, unsigned end, void* stream) {
 }
 spec::ExpertWindow HipTierSite::price() const {
     std::lock_guard lock(state_->boundary);
-    return spec::ExpertWindow::streamed(experts, top_k, 3 * matrix, state_->hits, state_->bandwidth);
+    // Under the uniform routing model each rank sees top_k / world selections per row.
+    const unsigned active = top_k * state_->local_count / experts;
+    return spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
 }
 void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                          ds41::GateUpView gate, ds41::RoutesProductView down, void* stream) {
@@ -170,7 +192,17 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         return;
     }
     gate.resident.ready = down.resident.ready = s.ready;
-    const unsigned count = rows * top_k;
+    unsigned count = rows * top_k;
+    if (s.local_count != experts) {
+        // BuildRoutesView has already filtered and rebased the union. The
+        // export API takes a host count and accepts no padding or empty part.
+        require_hip(hipMemcpyAsync(&count, gate.routes.counts, sizeof(count), hipMemcpyDeviceToHost, queue));
+        require_hip(hipStreamSynchronize(queue));
+        if (!count) return;
+        if (count > s.local_count || count > rows * top_k)
+            throw std::runtime_error("native expert route count out of range");
+        ids = gate.routes.experts;
+    }
     const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
@@ -181,7 +213,7 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         require_ts(ts_dg_enqueue_export_part(ctx, g, p, reinterpret_cast<const int32_t*>(ids + off),
                                              static_cast<int>(std::min<unsigned>(ids_per_part, count - off)), stream));
     }
-    ds41::enqueue_resident_snapshot(w.resident, experts, s.ready, stream);
+    ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
     for (bool hits : {true, false}) {
         if (!hits)
             for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));

@@ -39,7 +39,7 @@ the layout against the host semantics, including segmented calls, combine modes 
 
 Build with `STRIX_ENABLE_HIP_RUNTIME=ON`, `STRIX_FAMILY_DEEPSEEK41=ON` and
 `STRIX_TIERSTREAM_DIR` pointing to a matching TierStream source tree with
-`recipes/ds41_strix.hpp` and the HIP device-gated API. Build TierStream with
+`recipes/ds41_strix.hpp`, `recipes/ds41_strix_ep2.hpp` and the HIP device-gated API. Build TierStream with
 `TS_HIP=ON` in its `build-hip` directory or specify the matching archive with
 `-DSTRIX_TIERSTREAM_LIB=PATH`.
 
@@ -50,9 +50,16 @@ strix-deepseek41-serve MODEL.gguf --transport single \
 
 The GGUF supplies the validated target, trunk and Engram. Its routed tensors
 are skipped during upload. Use the same model revision for the immutable
-descriptor and files. The execution identity hashes the descriptor text only.
+descriptor and files. The execution identity hashes the descriptor text and
+adds the rank for EP2.
 Each of 40 layers has 384 units in router order, one b17 part per expert
 containing gate, down and up. Other routed packs and expert TP are excluded.
+
+For EP2, replace `--transport single` with `--transport usb4auto --rank R`
+on each node, using ranks 0 and 1 and the same full descriptor. Rank 0 owns
+experts 0 through 191 and rank 1 owns 192 through 383. Each rank holds 192 units per prefill
+layer and budgets startup residency from available UMA. Decode reads the
+rank-local union count back before exporting its device IDs.
 
 The native route disables target graph capture. Decode processes a snapshot
 of ready slots before waiting for misses. The controller prices marginal cold

@@ -967,7 +967,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         bv.top_k = K;
         bv.split = m.expert_tp ? c.n_routed_experts : m.plan.expert_split;  // expert TP: every slot in the rank's fold
         bv.first = m.expert_first;
-        // Only a local rot-lut bank consumes rebased IDs. Other layers use global IDs.
+        // Rebase only the expert union. The combine still needs global order and slots.
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (m.native) bv.base = bv.first;
+#endif
         if (m.reuse_rot_lut_routes && m.routed_rot_lut.replaces(layer)) bv.base = bv.first;
         bv.end = m.expert_end;
         bv.experts = m.built.experts.p;
