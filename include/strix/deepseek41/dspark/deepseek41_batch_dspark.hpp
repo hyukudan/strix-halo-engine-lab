@@ -150,6 +150,7 @@ public:
     // world 2, rank 0: the slots whose window in the current plan came from prompt lookup (bit s); the server sends it
     // with the step. Rank 1: that mask for the step about to run, so follow_stage keeps those requests' cooperative
     // state (a lookup window flushes no drafter on either rank: the contexts stay identical).
+    [[nodiscard]] bool dspark_owner(std::size_t i) const { return drafted_.at(i) && !lookup_.at(i); }
     [[nodiscard]] std::uint32_t lookup_window_slots() const noexcept { return lookup_mask_; }
     void follow_lookup_windows(std::uint32_t mask) noexcept { lookup_mask_follow_ = mask; }
     void forget(std::uint32_t slot) {

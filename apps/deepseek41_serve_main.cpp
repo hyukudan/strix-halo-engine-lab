@@ -422,6 +422,8 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
     o.allow_graphs = a.allow_graphs;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     o.native_experts = a.native_experts;
+    // Native target steps publish multipart routes and wait on the host.
+    // Only the independent draft graph can honor the user's graph setting.
     if (!o.native_experts.empty()) o.allow_graphs = false;
 #endif
     o.cohort_graphs = a.cohort();
@@ -2444,7 +2446,7 @@ struct Running {
     bool device_prefill = false;  // the prompt goes through the device prefill before the next step
     // every request: prompt tokens resumed from the prefix cache / continued from an imported state (disjoint)
     strix::deepseek41::serve_observe::PromptAccount account;
-    // observed requests (submitted after the instrumentation armed): DSpark drafts proposed / accepted
+    // Every request: DSpark drafts proposed / accepted
     std::uint64_t proposed = 0, accepted = 0;
     std::uint64_t session_emitted = 0;
 };
@@ -2462,7 +2464,7 @@ struct ServeState {
     std::atomic<bool> draining{false}, failed{false};
     // copies the engine thread publishes in the per-step block (the HTTP threads read only these): the communicator's
     // counters at every step while armed, else at the first step after a status or metrics read asked for them
-    // (stats_wanted, which also refreshes the KV pool's largest free reservation); the speculator's while armed.
+    // (stats_wanted, which also refreshes the KV pool's largest free reservation); the speculator's on every step.
     // The reads ask at most once a second (wanted_at, by the clock read under the step lock, so the asks are a second
     // apart in lock order whatever the readers' delays) and pending asks coalesce: however often the status is polled,
     // the engine thread does, over any interval of T seconds, at most T + 2 communicator copies (88 bytes) and free-list
@@ -2492,15 +2494,15 @@ struct ServeState {
     };
     // under mutex: the counters and the communicator's copy (and asks the next step for a fresh one when the last ask is
     // a second old, by the clock read here under the lock, so asks are a second apart in lock order); the speculator's
-    // copy only while armed
-    Copy copy_locked(bool armed, strix::deepseek41::BatchSpecStats& spec_out) {
+    // copy on every snapshot
+    Copy copy_locked(strix::deepseek41::BatchSpecStats& spec_out) {
         if (const auto now = Clock::now(); now - wanted_at >= std::chrono::seconds(1)) {
             wanted_at = now;
             stats_wanted.store(true, std::memory_order_relaxed);
         }
-        if (armed) spec_out = spec;
+        spec_out = spec;
         return Copy{busy, steps, rows, decode_rows, prompt_rows, step_seconds, prefills, prefill_tokens, cached_tokens,
-                    prefill_seconds, prefill_cancellations, scheduler_max_unit_ms, cache, comm, pool_free, armed && spec_published};
+                    prefill_seconds, prefill_cancellations, scheduler_max_unit_ms, cache, comm, pool_free, spec_published};
     }
 };
 
@@ -2945,7 +2947,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         ServeState::Copy st;
         {
             const std::lock_guard lock(state.mutex);
-            st = state.copy_locked(armed, ss);
+            st = state.copy_locked(ss);
         }
         const bool spec_published = st.spec_published;
         serve::Json slots = serve::Json::object();
@@ -3084,7 +3086,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             group.set("mean_check_us", mean_us(cs.check));
         }
         out.set("group", std::move(group));
-        if (armed && spec && spec_published) {  // DSpark windows (the speculator's lifetime counters)
+        if (spec && spec_published) {  // DSpark windows (the speculator's lifetime counters)
             serve::Json d = serve::Json::object();
             d.set("steps", serve::Json(ss.steps));
             d.set("drafted_steps", serve::Json(ss.drafted_steps));
@@ -3126,20 +3128,24 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         ServeState::Copy st;
         {
             const std::lock_guard lock(state.mutex);  // copies only; formatting after it
-            st = state.copy_locked(armed, ss);
+            st = state.copy_locked(ss);
         }
         m << "# HELP strix_slots_busy Request slots in use.\n# TYPE strix_slots_busy gauge\nstrix_slots_busy " << st.busy << '\n';
         m << "# HELP strix_batch_steps_total Forward steps.\n# TYPE strix_batch_steps_total counter\nstrix_batch_steps_total " << st.steps << '\n';
         m << "# HELP strix_batch_rows_total Rows of the forward steps.\n# TYPE strix_batch_rows_total counter\nstrix_batch_rows_total " << st.rows << '\n';
         m << "# HELP strix_group_exchanges_total Exchanges with the peer rank.\n# TYPE strix_group_exchanges_total counter\nstrix_group_exchanges_total "
           << st.comm.exchanges << '\n';
+        const auto counter = [&](const char* name, const char* help, auto value) {
+            m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << " counter\n" << name << ' ' << value << '\n';
+        };
+        if (spec && spec_published) {
+            counter("strix_dspark_drafts_proposed_total", "DSpark drafts verified.", ss.drafts_verified);
+            counter("strix_dspark_drafts_accepted_total", "DSpark drafts accepted.", ss.drafts_accepted);
+        }
         if (!armed) return m.str();
         const auto& cs = st.comm;
         const double step_seconds = st.step_seconds;
         const bool spec_published = st.spec_published;
-        const auto counter = [&](const char* name, const char* help, auto value) {
-            m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << " counter\n" << name << ' ' << value << '\n';
-        };
         counter("strix_group_bytes_sent_total", "Bytes sent to the peer rank.", cs.bytes_sent);
         counter("strix_group_exchange_seconds_total", "Wall time inside the exchanges with the peer rank.", cs.seconds);
         counter("strix_group_exchange_stage_seconds_total", "Exchange time staging device data to host memory.", cs.stage);
@@ -3147,8 +3153,6 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         counter("strix_group_exchange_check_seconds_total", "Exchange time in checks and host to device copies.", cs.check);
         counter("strix_batch_step_seconds_total", "Wall time of the forward steps.", step_seconds);
         if (spec && spec_published) {
-            counter("strix_dspark_drafts_proposed_total", "DSpark drafts verified.", ss.drafts_verified);
-            counter("strix_dspark_drafts_accepted_total", "DSpark drafts accepted.", ss.drafts_accepted);
             counter("strix_dspark_windows_total", "DSpark windows (steps of a request with drafts).", ss.windows);
             m << "# HELP strix_dspark_depth_reached_total Drafts verified at each depth (after every earlier draft was correct).\n"
                  "# TYPE strix_dspark_depth_reached_total counter\n";
@@ -3381,11 +3385,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         st.finish = reason;
         st.sampling = "greedy";
         serve::record_job_sampling(st, r.sampler.get());
-        if (request(r).job.observation_complete()) {  // its armed period held to here: the drafts of every step were attributed
-            st.proposed = r.proposed;
-            st.accepted = r.accepted;
-            if (r.has_first) st.first_token_ms = std::chrono::duration<double, std::milli>(r.first_token - request(r).submitted).count();
-        }
+        st.proposed = r.proposed;
+        st.accepted = r.accepted;
+        if (request(r).job.observation_complete() && r.has_first)
+            st.first_token_ms = std::chrono::duration<double, std::milli>(r.first_token - request(r).submitted).count();
         std::string session_error = error;
         if (sessions && r.writes.allowed() && !request(r).job.session_id.empty() && error.empty() && reason != "cancelled" && !r.seq.generated.empty()) {
             auto message = serve::Json::object();
@@ -3901,7 +3904,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     const auto trace_ms = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - trace_t0).count(); };
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
     const bool comm_direct = comm != nullptr && comm->device_exchange() != nullptr;
-    strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // armed: drafts per request of a step
+    strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // drafts per request of a step
     // the next step's rows of `seqs` (DSpark windows or plain rows)
     const auto plan_seqs = [&](std::vector<BatchSequence*>& seqs) {
         strix::deepseek41::PlannedStep planned;
@@ -3926,7 +3929,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     const auto batch_step = [&](std::vector<BatchSequence*>& seqs, const strix::deepseek41::PlannedStep* pre = nullptr,
                                 const std::shared_ptr<strix::deepseek41::BatchSpeculator::ParkedPlan>& parked_plan = {}) {
         worked = true;
-        const bool armed = serve::observe_armed();  // one load per step: the draft tally and the published snapshot
+        const bool armed = serve::observe_armed();  // one load per step for communication diagnostics
         const auto t_loop = Clock::now();
         prof.gaps.step_begin(t_loop);
         strix::deepseek41::PlannedStep planned;
@@ -3996,32 +3999,19 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         std::vector<BatchRow> kept_rows(plan.rows.begin(), plan.rows.end());
         std::vector<std::uint32_t> kept_tokens(tokens.begin(), tokens.end());
         if (spec) {  // verify the windows, commit, advance the sequences; the rows the commits dropped leave the history
-            if (armed) tally.begin(seqs, plan.owner);
+            tally.begin(seqs, plan.owner);
             const auto commits = spec->finish(seqs, tokens);
-            if (armed) {
-                // seqs is a subsequence of `running` in its order (every caller builds it walking `running`): one merge
-                // walk pairs each sequence with its request
-                std::size_t i = 0;
+            // Usage belongs to the request even when dashboard sampling is off.
+            // Prompt lookup has separate counters in the speculator.
+            for (std::size_t i = 0; i < seqs.size(); ++i) {
+                const auto d = tally.after(i, *seqs[i]);
+                if (!d.proposed || !spec->dspark_owner(i)) continue;
                 for (auto& r : running) {
-                    if (i == seqs.size()) break;
-                    if (seqs[i] != &r->seq) continue;
-                    if (request(*r).job.observed) {
-                        const auto d = tally.after(i, r->seq);
-                        r->proposed += d.proposed;
-                        r->accepted += d.accepted;
-                    }
-                    ++i;
+                    if (&r->seq != seqs[i]) continue;
+                    r->proposed += d.proposed;
+                    r->accepted += d.accepted;
+                    break;
                 }
-                for (; i < seqs.size(); ++i)  // not reached by the callers: a sequence out of order is paired by a search
-                    for (auto& r : running)
-                        if (seqs[i] == &r->seq) {
-                            if (request(*r).job.observed) {
-                                const auto d = tally.after(i, r->seq);
-                                r->proposed += d.proposed;
-                                r->accepted += d.accepted;
-                            }
-                            break;
-                        }
             }
             std::array<std::uint32_t, 64> kept{}, seen{};
             kept.fill(0xFFFFFFFFU);
@@ -4103,7 +4093,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             state.step_seconds += dt;
             if (comm && (armed || wanted)) state.comm = comm->stats();  // unarmed: one branch; the copy only when a read asked for it
             if (wanted) state.pool_free = pool_free;
-            if (armed && spec) {
+            if (spec) {
                 state.spec = spec->stats();
                 state.spec_published = true;
             }
