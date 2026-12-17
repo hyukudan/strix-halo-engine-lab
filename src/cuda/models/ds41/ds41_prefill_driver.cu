@@ -2037,7 +2037,9 @@ std::string CudaPrefill::describe() const {
     s << ",\"budget\":{\"auto\":" << (m.o.auto_budget || m.o.vram_cap_gib > 0.0 ? "true" : "false") << ",\"vram_cap_gib\":" << m.o.vram_cap_gib
       << ",\"dense_gib\":" << m.dense_gib << ",\"used_before_experts_gib\":" << m.used_before_experts_gib << ",\"free_at_plan_gib\":" << m.free_at_plan_gib
       << ",\"device_expert_gib\":" << m.expert_budget_gib << ",\"host_expert_gib\":" << m.o.host_expert_gib << "}";
-    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib
+    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << (m.o.decode_only ? m.o.engram_cache_mb : m.o.engram_cache_mib)
+      << ",\"engram_page_cache_mib\":" << m.o.engram_cache_mib
+      << ",\"engram_record_cache_mib\":" << m.o.engram_cache_mb
       << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false")
       << ",\"engram_device_gate_requested\":" << (m.o.engram_device_gate ? "true" : "false");
     s << weight_io_fields();

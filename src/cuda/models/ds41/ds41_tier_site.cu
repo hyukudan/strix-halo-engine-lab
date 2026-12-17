@@ -499,7 +499,11 @@ struct TierSite::Impl {
             if (o.bank_keep) throw std::invalid_argument("tierstream lacks bank retention");
 #endif
 #ifdef SS_DG_CLEAN_EVICT
+#ifdef SS_DG_FILE_BACKED_EVICT
+            so.dg_clean_evict = native && three_tier && o.clean_evict ? SS_DG_FILE_BACKED_EVICT : unsigned(o.clean_evict);
+#else
             so.dg_clean_evict = o.clean_evict;
+#endif
 #else
             if (o.clean_evict) throw std::invalid_argument("tierstream lacks clean eviction");
 #endif

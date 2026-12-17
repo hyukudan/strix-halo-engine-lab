@@ -212,7 +212,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (0)\n"
-                         "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -463,6 +463,7 @@ int main(int argc, char** argv) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_VRAM_TOTAL_GIB"); v && *v) vram_given = caps.vram_total_gib = total_gib_value("STRIX_DS41_VRAM_TOTAL_GIB", v);
     if (const char* v = ::strix::levers::raw("STRIX_DS41_RAM_TOTAL_GIB"); v && *v) ram_given = caps.ram_total_gib = total_gib_value("STRIX_DS41_RAM_TOTAL_GIB", v);
     std::string receipt, cache_kind = "tierstream";
+    bool flush_ready_explicit = false;
     bool chat_logits = false, moe_v1b3 = false, router_form0 = false, qakv_auto = false, dsrtxk_on = true, fuse_on = true, flush_ready = false;
     bool pdl_on = true, attn_pf_on = true, winpf_off = false;
     std::optional<std::uint32_t> prompt_rows_override;
@@ -784,8 +785,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-rows") max_rows = u32();
         else if (a == "--stream-hashes") o.stream_hashes = true;  // eager steps: FNV of the last row's stream after each layer (csmoke)
         else if (a == "--cache") cache_kind = next();  // tierstream (the only cache)
-        else if (a == "--flush-ready") flush_ready = true;  // tierstream dg_flush_ready (diagnostic A/B)
-        else if (a == "--no-flush-ready") flush_ready = false;  // persist: a request turns it off again
+        else if (a == "--flush-ready") { flush_ready = true; flush_ready_explicit = true; }
+        else if (a == "--no-flush-ready") { flush_ready = false; flush_ready_explicit = true; }
         else if (a == "--engram-cache-mb") o.engram_cache_mb = u32();  // Engram records kept in RAM (default 512; 0 = off)
         // every Engram layer's rows of a step in one I/O queue, each layer released as its rows land, and the greedy
         // prefetch issued before the logits download (same bytes; default off pending A/B)
@@ -933,6 +934,17 @@ int main(int argc, char** argv) {
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
     const bool native = !native_path.empty();
+#ifdef _WIN32
+    // A device wait can be the last work submitted while WDDM batches
+    // the demand stream's ready write. Query after publication to kick it.
+    if (native && !baseline_arena && !flush_ready_explicit) flush_ready = true;
+#else
+    (void)flush_ready_explicit;
+#endif
+#ifdef SS_DG_FILE_BACKED_EVICT
+    if (native && !baseline_arena)
+        clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", true);
+#endif
     if (native && (pairs || stream_pairs || !k2_arg.empty() || layers_arg != 40U || verify_n))
         usage("--native-experts needs all layers and excludes K2, rot-lut and GGUF --verify");
     if (native) session_config.off("native experts require a distinct state identity");
@@ -1976,10 +1988,17 @@ int main(int argc, char** argv) {
             // Equal staging depth per arena, independent of the number of layers in each.
             const auto staging_extra = pack_plan && pack_plan->bank_bytes > arenas * unit_bytes ?
                 disk_staging * (pack_plan->bank_bytes - arenas * unit_bytes) : 0ULL;
-            const auto host_extra = 16ULL * shape.down_expert_bytes() + capture_reserve + staging_extra;
-            tin.extra_gib = static_cast<double>(host_extra) / 1073741824.0;
+            // Reserve the default four 64 MiB staging slots before sizing warm homes.
+            // TierStream shrinks the ring to its actual remaining pinned headroom.
             tin.file_tier = file_tier && TierSite::can_disk_tier();
             tin.staging = disk_staging * arenas;
+            const auto base_extra = 16ULL * shape.down_expert_bytes() + capture_reserve + staging_extra;
+            auto host_extra = base_extra;
+            if (native && tin.file_tier && !baseline_arena) {
+                tin.extra_gib = static_cast<double>(base_extra + (256ULL << 20)) / 1073741824.0;
+                if (!strix::ds41::rtx::tier_plan(tin).refuse) host_extra += 256ULL << 20;
+            }
+            tin.extra_gib = static_cast<double>(host_extra) / 1073741824.0;
             if (meter) {  // tierstream's planner: the caps minus the measured fixed parts size the arena and the pinned tier
                 namespace rtx = strix::ds41::rtx;
                 rtx::BudgetPlanIn bi;
@@ -2002,6 +2021,13 @@ int main(int argc, char** argv) {
                 bi.inclusive_bytes = tin.inclusive_gib < 0.0 ? SS_BUDGET_AUTO : rtx::budget_bytes(tin.inclusive_gib);
                 bi.inclusive_auto_cap_bytes = rtx::budget_bytes(tin.inclusive_auto_cap_gib);
                 bplan = rtx::budget_plan(bi);
+                if (bplan->refused() && host_extra != base_extra) {
+                    // Optional staging must not exclude a legal serial load.
+                    tin.extra_gib = static_cast<double>(base_extra) / 1073741824.0;
+                    bi.host_extra_bytes = base_extra;
+                    bi.host_request_blocks = rtx::tier_plan(tin).cap_units;
+                    bplan = rtx::budget_plan(bi);
+                }
                 emit("{\"event\":\"budget\",\"stage\":\"plan\"," + budget_caps_json() + ",\"plan\":{" + bplan->json() + "}}");
                 if (bplan->refused()) throw std::runtime_error(bplan->refusal());
                 if (caps.device_capped()) slots = static_cast<std::uint32_t>(bplan->out.arena_slots);
@@ -2115,6 +2141,12 @@ int main(int argc, char** argv) {
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
             to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
+            if (native && tplan.three_tier) {
+                // A RAM cap can be tighter than --max-pinned-gib. Do not let
+                // optional load buffers grow beyond the admitted plan.
+                const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0);
+                to.host_bytes = std::min<std::uint64_t>(to.host_bytes, planned - p.pinned_bytes() - capture_reserve);
+            }
             if (direct_pairs) {
                 namespace dsel = strix::ds41::rtx;
                 if (!arena_auto) to.device_bytes = std::min<std::uint64_t>(to.device_bytes, dsel::budget_bytes(arena_gib));
@@ -2407,7 +2439,9 @@ int main(int argc, char** argv) {
         }
         io.moe_site = [&](const CudaMoeSite& s) { route_site(s, false); };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
+        std::uint32_t active_predict = 0;
         const auto set_predict = [&](std::uint32_t k) {
+            active_predict = k;
             tier->set_predict(k);
             if (!epoch_of.count(k)) epoch_of[k] = static_cast<std::uint32_t>(epoch_of.size() + 1U);
             io.moe_site_epoch = epoch_of[k];
@@ -3068,6 +3102,7 @@ int main(int argc, char** argv) {
                    << ",\"engram_prefetched\":" << (s.engram_prefetched ? "true" : "false") << ",\"draft_dev_ms\":" << dtimes.device_ms
                    << ",\"draft_wall_ms\":" << dtimes.wall_ms << ",\"graph_captures\":" << s.graph_captures << ",\"lookups\":" << wt.st.lookups
                    << ",\"misses\":" << wt.st.misses << ",\"miss_layers\":" << wt.st.miss_layers << ",\"covered\":" << wt.st.covered << ",\"fetched\":" << wt.st.fetched
+                   << ",\"predict_k\":" << active_predict << ",\"predicted\":" << wt.st.predicted
                    << ",\"prefetched\":" << wt.st.prefetched << ",\"bank\":" << wt.st.ring << ",\"resurrected\":" << wt.st.resurrected
                    << ",\"stalled\":" << wt.st.stalled << ",\"evicted\":" << wt.st.evicted << ",\"writebacks\":" << wt.st.writebacks_done
                    << ",\"collected_mid\":" << wt.st.collected_mid << ",\"k\":" << k;
@@ -3658,7 +3693,8 @@ int main(int argc, char** argv) {
                     kb.erase(fpos);
                 }
                 const auto bpos = kb.find('b');
-                set_predict(static_cast<std::uint32_t>(std::stoul(kb.substr(0, bpos))));
+                const auto phase_k = static_cast<std::uint32_t>(std::stoul(kb.substr(0, bpos)));
+                set_predict(!phase_k && native && disk_prefetch && tplan.three_tier ? predict : phase_k);
                 tier->set_budgets(spares, bpos == std::string::npos ? pf_layer : static_cast<std::uint32_t>(std::stoul(kb.substr(bpos + 1))), pf_token);
                 for (const auto& c : split(chats_arg, ',')) {
                     const auto& sq = seqs.at(std::stoul(c));
@@ -3725,7 +3761,8 @@ int main(int argc, char** argv) {
                 const bool dphase = ph[0] == 'd';  // dchats: an alias of chats (the timeline always has dma_ms)
                 const auto kb = ph.substr(dphase ? 6 : 5);
                 const auto bpos = kb.find('b');
-                set_predict(static_cast<std::uint32_t>(std::stoul(kb.substr(0, bpos))));
+                const auto phase_k = static_cast<std::uint32_t>(std::stoul(kb.substr(0, bpos)));
+                set_predict(!phase_k && native && disk_prefetch && tplan.three_tier ? predict : phase_k);
                 const std::uint32_t budget = bpos == std::string::npos ? pf_layer : static_cast<std::uint32_t>(std::stoul(kb.substr(bpos + 1)));
                 tier->set_budgets(spares, budget, pf_token);
                 for (const auto& c : split(chats_arg, ',')) {
@@ -4320,9 +4357,10 @@ int main(int argc, char** argv) {
                         else session_resources->ram.clear_active();
                         if(c.op!="resume") {
                             io.logits=chat_logits;io.draft_hidden=c.dspark?hidden_cap:nullptr;
-                            // Match ordinary chats0/schats0: no speculative expert
-                            // prefetch budget or diagnostic Engram rereads in prompts.
-                            set_predict(0);tier->set_budgets(spares,0,pf_token);
+                            // Match ordinary chats0/schats0, including explicit disk prefetch.
+                            const auto request_k = native && disk_prefetch && tplan.three_tier ? predict : 0U;
+                            set_predict(request_k);
+                            tier->set_budgets(spares, request_k ? pf_layer : 0U, pf_token);
                             engram_check_on=false;p.set_engram_check(false);
                             auto f=session_request->session_input->snapshot.frontier;
                             auto next=static_cast<std::uint32_t>(f.pending);
