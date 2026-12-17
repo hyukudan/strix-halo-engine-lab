@@ -23,7 +23,8 @@ and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flas
 ## Run: the pair
 
 **Weights:**
-- **1214 checkpoint (`rot-lut` S2, `3.0242 bpw` + native Engram + `DSpark-MXFP4`, recommended):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2)
+- **1214 checkpoint (`rot-lut` S2, `3.0242 bpw` + native Engram + `DSpark-MXFP4`, recommended for 2× Strix Halo):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2)
+- **1214 single-GPU / single-node tier (calibrated EXL3 Trellis `K2+K1`, `1.1694 bpw`, `74.00 GiB`, fits 1× Strix Halo 128 GB or 1× RTX PRO 6000 96 GB with `DSpark-MXFP4`):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-k2k1-74g](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-k2k1-74g) — `1,026.5 tok/s` prefill / `46.8` C1 / `60.8` C4 on 1× Strix Halo; `97.4`–`124.4` plain / `160.6`–`186.1` DSpark / `1,510`–`1,605` prefill on 1× RTX PRO 6000.
 - **1017 checkpoint (legacy EXL3/GGUF):** [hyukudan/deepseek-v4.1-flash-gguf-mirror](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror) (the GGUF),
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6) (dense overlay) and
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3)
