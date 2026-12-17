@@ -78,49 +78,81 @@ __global__ void input_kernel(Table t, const std::uint32_t* rows, const std::uint
 // Lane l owns ring states 8 l .. 8 l + 7 of every tile: outputs n0 = l / 4 and n0 + 8, inputs kc = 2 (l % 4), kc + 1,
 // kc + 8, kc + 9 (state 8 l + f: f bit 0 = k & 1, bit 1 = k & 8, bit 2 = n & 8). Those states are the ring bits
 // [start, start + 16 + 7 K): the 32 bits from `start` (one funnel shift of two consecutive words) hold all of them.
-// NR rows (a compile-time count: no per-row branches); the next tile's two words are loaded one tile ahead.
+// NR rows (a compile-time count: no per-row branches).
+// Load schedule (no numeric effect): the warp loads G = 32 / (8 K) k tiles of its column per instruction, lane l word
+// l % 8 K of tile l / 8 K, so every sector is fetched once; D such loads (PF = D G tiles) stay in flight while earlier
+// tiles decode. Each lane takes its two words of a tile by shuffle, so its ring bits, decode and FMA order are those
+// of a one-tile-at-a-time loop.
+constexpr unsigned kPrefetchWords = 2;  // D: per-lane words in flight (8 K1 / 4 K2 tiles; 4 measured equal, more registers)
+
+// fma(w, x, acc) of two FP16 values (the low or high halves of FP16 pairs) into FP32: the product is exact in FP32, so
+// this is one rounded add, the same bits as fmaf of the widened values; sm_100+ issues it as one mixed-precision FMA.
+__device__ __forceinline__ float fma16(unsigned short w, unsigned short x, float acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    float d;
+    asm("fma.rn.f32.f16 %0, %1, %2, %3;" : "=f"(d) : "h"(w), "h"(x), "f"(acc));
+    return d;
+#else
+    return __fmaf_rn(__half2float(__ushort_as_half(w)), __half2float(__ushort_as_half(x)), acc);
+#endif
+}
+__device__ __forceinline__ float fma_lo(std::uint32_t w2, std::uint32_t x2, float acc) {
+    return fma16(static_cast<unsigned short>(w2 & 0xffffU), static_cast<unsigned short>(x2 & 0xffffU), acc);
+}
+__device__ __forceinline__ float fma_hi(std::uint32_t w2, std::uint32_t x2, float acc) {
+    return fma16(static_cast<unsigned short>(w2 >> 16U), static_cast<unsigned short>(x2 >> 16U), acc);
+}
+
 template <unsigned B, unsigned NR>
 __device__ __forceinline__ void tile_run(const std::uint32_t* __restrict__ tiles, unsigned tiles_n, unsigned tn, unsigned tk0, unsigned tk1,
                                          const __half* xs, unsigned split_ch, unsigned lane, float (&acc)[NR][2]) {
-    constexpr unsigned words = 8U * B, ring = 256U * B;
+    constexpr unsigned words = 8U * B, ring = 256U * B, G = 32U / words, D = kPrefetchWords, PF = D * G;
     const unsigned start = ((8U * lane + 1U) * B + ring - 16U) % ring;
     const unsigned w0 = start >> 5U, w1 = (w0 + 1U) % words, off = start & 31U;
     const unsigned kc = 2U * (lane & 3U);
     const std::size_t stride = std::size_t{tiles_n} * words;  // words from one k tile to the next of a column
-    const std::uint32_t* r = tiles + (std::size_t{tk0} * tiles_n + tn) * words;
-    std::uint32_t hi = __ldg(r + w0), lo = __ldg(r + w1);
-    for (unsigned tk = tk0; tk < tk1; ++tk) {
-        const std::uint32_t top = __funnelshift_l(lo, hi, off);  // ring bits [start, start + 32)
-        if (tk + 1U < tk1) {
-            r += stride;
-            hi = __ldg(r + w0);
-            lo = __ldg(r + w1);
-        }
-        float w[8];
+    const std::uint32_t* col = tiles + std::size_t{tn} * words + lane % words;
+    const unsigned sub = lane / words, last = tk1 - 1U;
+    // Group g0 .. g0 + G - 1 (tiles past the split's end re-read its last tile: in bounds, never decoded).
+    const auto load = [&](unsigned g0) { return __ldg(col + std::size_t{min(g0 + sub, last)} * stride); };
+    std::uint32_t buf[D];
 #pragma unroll
-        for (unsigned f = 0; f < 8U; f += 2U) {
-            const float2 v = __half22float2(trellis_ops::as_half2(
-                trellis_ops::packed_book_pair(top >> (16U - f * B), top >> (16U - (f + 1U) * B))));
-            w[f] = v.x;
-            w[f + 1U] = v.y;
-        }
-        const __half* xk = xs + (tk - tk0) * 16U + kc;
+    for (unsigned d = 0; d < D; ++d) buf[d] = tk0 + d * G < tk1 ? load(tk0 + d * G) : 0U;
+    for (unsigned tb = tk0; tb < tk1; tb += PF) {
 #pragma unroll
-        for (unsigned q = 0; q < NR; ++q) {
-            const __half* xr = xk + q * split_ch;
-            const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(xr));
-            const float2 x89 = __half22float2(*reinterpret_cast<const __half2*>(xr + 8));
-            float a = acc[q][0], c = acc[q][1];
-            a = __fmaf_rn(w[0], x01.x, a);
-            a = __fmaf_rn(w[1], x01.y, a);
-            a = __fmaf_rn(w[2], x89.x, a);
-            a = __fmaf_rn(w[3], x89.y, a);
-            c = __fmaf_rn(w[4], x01.x, c);
-            c = __fmaf_rn(w[5], x01.y, c);
-            c = __fmaf_rn(w[6], x89.x, c);
-            c = __fmaf_rn(w[7], x89.y, c);
-            acc[q][0] = a;
-            acc[q][1] = c;
+        for (unsigned d = 0; d < D; ++d) {
+            const std::uint32_t cur = buf[d];
+            if (tb + PF + d * G < tk1) buf[d] = load(tb + PF + d * G);
+#pragma unroll
+            for (unsigned g = 0; g < G; ++g) {
+                const unsigned tk = tb + d * G + g;
+                if (tk >= tk1) break;  // warp-uniform tail
+                const std::uint32_t hi = __shfl_sync(kFull, cur, static_cast<int>(g * words + w0));
+                const std::uint32_t lo = __shfl_sync(kFull, cur, static_cast<int>(g * words + w1));
+                const std::uint32_t top = __funnelshift_l(lo, hi, off);  // ring bits [start, start + 32)
+                std::uint32_t w[4];  // FP16 pairs (f, f + 1)
+#pragma unroll
+                for (unsigned f = 0; f < 8U; f += 2U)
+                    w[f / 2U] = trellis_ops::packed_book_pair(top >> (16U - f * B), top >> (16U - (f + 1U) * B));
+                const __half* xk = xs + (tk - tk0) * 16U + kc;
+#pragma unroll
+                for (unsigned q = 0; q < NR; ++q) {
+                    const __half* xr = xk + q * split_ch;
+                    const std::uint32_t x01 = *reinterpret_cast<const std::uint32_t*>(xr);
+                    const std::uint32_t x89 = *reinterpret_cast<const std::uint32_t*>(xr + 8);
+                    float a = acc[q][0], c = acc[q][1];
+                    a = fma_lo(w[0], x01, a);
+                    a = fma_hi(w[0], x01, a);
+                    a = fma_lo(w[1], x89, a);
+                    a = fma_hi(w[1], x89, a);
+                    c = fma_lo(w[2], x01, c);
+                    c = fma_hi(w[2], x01, c);
+                    c = fma_lo(w[3], x89, c);
+                    c = fma_hi(w[3], x89, c);
+                    acc[q][0] = a;
+                    acc[q][1] = c;
+                }
+            }
         }
     }
 }
@@ -188,7 +220,8 @@ __global__ void __launch_bounds__(128) grouped_mma(CoreArgs a) {
 
 // Block (column group, split s, union slot j x matrix): kWarps tile columns of one (expert, matrix), the split's k tiles,
 // the expert's entries kRowChunk at a time (inputs staged in shared memory). K is uniform per block.
-__global__ void __launch_bounds__(kWarps * 32U, 8) core_kernel(CoreArgs a) {
+// Seven blocks per SM (72 registers): at eight (64 registers) the wide-row instances spill.
+__global__ void __launch_bounds__(kWarps * 32U, 7) core_kernel(CoreArgs a) {
     extern __shared__ __half xs[];  // [kRowChunk][split_ch]
     const unsigned mm = blockIdx.z % a.mats, j = blockIdx.z / a.mats, m = a.mat0 + mm;
     if (j >= a.g.counts[0]) return;  // whole block
@@ -227,18 +260,19 @@ __global__ void finish_gate_up_kernel(Table t, const std::uint32_t* slots, const
     if (warp >= entries * nb) return;
     const unsigned b = warp % nb, i = warp / nb;
     const unsigned e = ids[slots[i]];
-    float g[4], u[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned n = b * 128U + lane + 32U * static_cast<unsigned>(j);
-        float gs = 0.0F, us = 0.0F;
+    // Splits outermost (each output still sums p_0, p_1, ... in order): one batch of loads covers four splits of all
+    // eight outputs instead of a dependent round per output.
+    float g[4] = {0.0F, 0.0F, 0.0F, 0.0F}, u[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    const float* pg = part + std::size_t{i} * I + b * 128U + lane;
+    const float* pu = pg + std::size_t{S} * entries * I;
 #pragma unroll 4
-        for (unsigned s = 0; s < S; ++s) {
-            gs = __fadd_rn(gs, part[((std::size_t{0} * S + s) * entries + i) * I + n]);
-            us = __fadd_rn(us, part[((std::size_t{1} * S + s) * entries + i) * I + n]);
+    for (unsigned s = 0; s < S; ++s) {
+        const std::size_t o = std::size_t{s} * entries * I;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            g[j] = __fadd_rn(g[j], pg[o + 32U * static_cast<unsigned>(j)]);
+            u[j] = __fadd_rn(u[j], pu[o + 32U * static_cast<unsigned>(j)]);
         }
-        g[j] = gs;
-        u[j] = us;
     }
     h128(g, lane);
     h128(u, lane);
@@ -264,14 +298,13 @@ __global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const st
     if (warp >= entries * nb) return;
     const unsigned b = warp % nb, i = warp / nb;
     const unsigned slot = slots[i], e = ids[slot];
-    float y[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned n = b * 128U + lane + 32U * static_cast<unsigned>(j);
-        float a = 0.0F;
+    float y[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // splits outermost, each output summed in split order
+    const float* pd = part + std::size_t{i} * H + b * 128U + lane;
 #pragma unroll 4
-        for (unsigned s = 0; s < S; ++s) a = __fadd_rn(a, part[(std::size_t{s} * entries + i) * H + n]);
-        y[j] = a;
+    for (unsigned s = 0; s < S; ++s) {
+        const std::size_t o = std::size_t{s} * entries * H;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) y[j] = __fadd_rn(y[j], pd[o + 32U * static_cast<unsigned>(j)]);
     }
     h128(y, lane);
 #pragma unroll
