@@ -92,7 +92,33 @@ engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* _
     for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) h[i] = h[i] + g * value[i];
 }
 
+__device__ std::uint64_t acquire_word(const std::uint64_t* word) {
+    std::uint64_t value;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(word) : "memory");
+    return value;
+}
+
+__global__ void wait_engram_kernel(const std::uint64_t* ready, const std::uint64_t* target, std::uint64_t timeout_ns) {
+    const auto seq = acquire_word(target);
+    std::uint64_t start, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    for (;;) {
+        const auto value = acquire_word(ready);
+        if (value == UINT64_MAX || !seq) break;
+        if (value >= seq) return;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        if (now - start >= timeout_ns) break;
+        __nanosleep(256);
+    }
+    asm volatile("trap;");
+}
 }  // namespace
+
+cudaError_t wait_engram(const std::uint64_t* ready, const std::uint64_t* target, cudaStream_t stream,
+                        std::uint64_t timeout_ns) {
+    wait_engram_kernel<<<1, 1, 0, stream>>>(ready, target, timeout_ns);
+    return cudaGetLastError();
+}
 
 bool folded_pdl_supported() {
     int device = 0, major = 0;

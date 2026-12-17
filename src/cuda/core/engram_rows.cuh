@@ -8,6 +8,12 @@
 
 namespace strix::engram::cuda {
 
+// All pointers address mapped host memory. The producer sets the target before
+// replay and release-stores ready after writing the rows. UINT64_MAX aborts.
+// Abort and timeout trap the graph so no consumer can read incomplete rows.
+cudaError_t wait_engram(const std::uint64_t* ready, const std::uint64_t* target, cudaStream_t stream,
+                        std::uint64_t timeout_ns = 30000000000ULL);
+
 inline constexpr std::uint32_t folded_max_chunks = 32;
 
 // One vector per ID, with E4M3 codes and one E8M0 scale per 32 values.
