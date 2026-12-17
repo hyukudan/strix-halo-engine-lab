@@ -120,6 +120,8 @@ void ThinkingLoopGuard::commit(std::uint32_t token) noexcept {
         reason_ = force_reason();
         if (!reason_) reason_ = "natural";
         closed_ = true;
+        checks_.fenced = false;
+        checks_.ticks = 0;
         if (policy_.answer_tail) tail_ = 1024;
         return;
     }

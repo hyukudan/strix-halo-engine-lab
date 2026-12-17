@@ -25,7 +25,7 @@ public:
           boundaries_(std::move(boundaries)), breakers_(std::move(breakers)), stops_(std::move(stops)),
           bytes_(std::move(bytes)), threshold_(threshold), policy_(policy) {}
     std::shared_ptr<SamplingHistory> fresh(unsigned limit) const override {
-        return std::make_shared<ThinkingLoopGuard>(close_, budget(limit, 75, limit_), metrics_,
+        return std::make_shared<ThinkingLoopGuard>(close_, limit_ ? budget(limit, 75, limit_) : 0, metrics_,
                                                    boundaries_, breakers_, stops_, bytes_, threshold_, policy_);
     }
     void commit(std::uint32_t token) noexcept override;

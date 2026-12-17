@@ -188,4 +188,20 @@ int main() {
     check(collapse.uniq4() < 0.42F && collapse.patch().force == close);
     for (unsigned i = 0; i < 300; ++i) collapse.commit(i);
     check(collapse.uniq4() == 1.F && collapse.patch().force == UINT32_MAX);
+    {
+        // Closing mid-fence must reset fence state so fenced code in the answer stays unpenalized.
+        const ThinkGuardPolicy v3{true, true, true};
+        const auto bytes = [](unsigned tok) -> std::string { return tok == 900 ? "```" : tok == 901 ? "." : "a"; };
+        const unsigned span[] = {10,11,12,13,14,15,16,17,901,18,19,20,21,22,23,24,25,26};
+        ThinkingLoopGuard mid(close, 0, {}, {901}, {901}, {}, bytes, 3, v3);
+        mid.commit(900); // open fence inside thinking
+        mid.commit(close);
+        mid.commit(900); // open fence in answer
+        for (int rep = 0; rep < 3; ++rep) for (unsigned t : span) mid.commit(t);
+        check(!mid.patch().size);
+        // fresh() must preserve unlimited (0) budget.
+        auto unlimited = mid.fresh(16384);
+        for (unsigned i = 0; i < 9000; ++i) unlimited->commit(1000 + i);
+        check(unlimited->patch().force == UINT32_MAX);
+    }
 }
