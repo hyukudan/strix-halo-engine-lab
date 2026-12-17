@@ -100,7 +100,7 @@ public:
     void ffn_input(std::uint32_t layer, cudaStream_t s);
     void ffn_core(std::uint32_t layer, cudaStream_t s);     // router + shared expert
     void ffn_output(std::uint32_t layer, cudaStream_t s);   // reads buffers().y
-    void head(cudaStream_t s);                             // logits + candidates
+    void head(cudaStream_t s, bool last_only = false);                             // logits + candidates
     [[nodiscard]] DenseOnfly dense_onfly() const noexcept { return onfly_; }
     struct OnflyStats {
         std::uint32_t tensors = 0;

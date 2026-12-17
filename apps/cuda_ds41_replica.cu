@@ -2648,6 +2648,7 @@ int main(int argc, char** argv) {
                 const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
+                prompt.prompt_all_tokens = qual;
                 if (packed) prompt.moe_site = [&](const CudaMoeSite& s) { route_site(s, true); };
                 else prompt.moe_site = {};
                 prompt.moe_site_graphs = false;

@@ -298,6 +298,13 @@ void test_chain(c::TensorFile& f, cudaStream_t s) {
             core.head(s);
         }
         if (index != reference.size()) throw std::runtime_error("chain tap count");
+        if (rows > 1U) {
+            // Compact outputs overwrite row zero, leaving the full head's last row as oracle.
+            core.set_tap({});
+            core.head(s, true);
+            same("last head logits", b.logits.get(), b.logits.get() + std::size_t{rows - 1U} * g.vocab, g.vocab);
+            same("last head candidate", b.candidates.get(), b.candidates.get() + (rows - 1U), 1U);
+        }
     }
 }
 } // namespace

@@ -427,28 +427,31 @@ void LayerCore::ffn_output(std::uint32_t layer, cudaStream_t s) {
     tap(label("hc_post", layer, "ffn", "pre_carry"), b_.pre_carry.get(), 4U);
 }
 
-void LayerCore::head(cudaStream_t s) {
+void LayerCore::head(cudaStream_t s, bool last_only) {
     require(has_head_, "layer core without the head");
+    // Compact the head outputs at row zero. The layer state still spans the full tile.
+    const std::uint32_t count = last_only ? 1U : rows_;
+    const std::size_t first = rows_ - count;
     NormView n;
-    n.hc_stream = b_.stream.get();
-    n.pre = b_.pre_carry.get();
+    n.hc_stream = b_.stream.get() + first * 4U * g_.hidden;
+    n.pre = b_.pre_carry.get() + first * 4U;
     n.pre_stride = 4;
     n.weight = output_norm_;
-    n.rows = rows_;
+    n.rows = count;
     n.n = g_.hidden;
     n.a8 = b_.xa.view();
-    n.a8.rows = rows_;
+    n.a8.rows = count;
     enqueue_norm(n, s);
     Q8A8View v;
     v.tiled = output_.view();
     v.count = g_.vocab;
     v.x = b_.xa.view();
-    v.x.rows = rows_;
+    v.x.rows = count;
     v.out = b_.logits.get();
     enqueue_q8_0_a8(v, s);
-    tap(label("head", 0xffffffffU, "", "logits"), b_.logits.get(), g_.vocab);
-    enqueue_argmax({b_.logits.get(), rows_, g_.vocab, 0, 0, b_.candidates.get(), b_.candidates.get() + max_rows_}, s);
-    tap(label("argmax", 0xffffffffU, "", "token"), reinterpret_cast<const float*>(b_.candidates.get()), 3U);
+    if (tap_) tap_(label("head", 0xffffffffU, "", "logits"), b_.logits.get(), count, g_.vocab, g_.vocab);
+    enqueue_argmax({b_.logits.get(), count, g_.vocab, 0, 0, b_.candidates.get(), b_.candidates.get() + max_rows_}, s);
+    if (tap_) tap_(label("argmax", 0xffffffffU, "", "token"), reinterpret_cast<const float*>(b_.candidates.get()), count, 3U, 3U);
 }
 
 }  // namespace strix::ds41::cuda

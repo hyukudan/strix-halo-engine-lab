@@ -396,6 +396,7 @@ struct CudaStepIo {
                                                   std::span<ExpertWeights>, cudaStream_t)>;
     PromptLayerAcquire prompt_layer_acquire;
     bool routed_prompt = false;
+    bool prompt_all_tokens = false;  // qualification needs every greedy token even without logits
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
     // on site.stream with the one-device combine's bits. Steps with a hook run eagerly (unless moe_site_graphs) and never read
@@ -466,7 +467,7 @@ struct CudaStepResult {
     std::uint32_t position = 0, rows = 0;        // the step's first position and rows
     const float* stream_view = nullptr;          // io.stream_view: rows x 4 x hidden in mapped host memory (until the next step)
     const float* mix_view = nullptr;             // io.stream_view: rows x 24
-    std::vector<std::uint32_t> tokens;           // greedy token of every row (head)
+    std::vector<std::uint32_t> tokens;           // greedy tokens (last only for routed prompts unless logits or prompt_all_tokens)
     std::vector<float> logits;                   // [logits_rows][vocab] (head, io.logits or io.logits_last_row)
     std::uint32_t logits_rows = 0;               // R when io.logits, 1 when io.logits_last_row, else 0
     std::vector<std::uint64_t> logits_fnv;       // per row (head, io.logits)

@@ -3973,6 +3973,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     const bool want_out = io.stream_out != nullptr || io.mix_out != nullptr || io.stream_view;
     if (want_out && D.io_out.size() < io_bytes) D.io_out.resize(io_bytes, true);
+    const bool last_head = io.routed_prompt && !io.logits && !io.prompt_all_tokens;
+    const std::uint32_t head_rows = last_head ? 1U : R;
     const bool want_all_logits = head && io.logits;
     const bool want_last_logits = head && !io.logits && io.logits_last_row;
     const bool want_logits = want_all_logits || want_last_logits;
@@ -4641,8 +4643,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             }
             if (head) {
                 op("head");
-                core.head(st);
-                store_mapped(hcand, b.candidates.get(), std::size_t{R} * 12U, st);
+                core.head(st, last_head);
+                store_mapped(hcand, b.candidates.get(), std::size_t{head_rows} * 12U, st);
                 op("end");
             }
         }
@@ -4799,8 +4801,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // device_ms bounded by done and wait once for the last requested output.
     if (want_logits) {
         if (io.transform_last_row)
-            io.transform_last_row(b.logits.get() + std::size_t{R - 1U} * V, V, st);
-        const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{R - 1U} * V;
+            io.transform_last_row(b.logits.get() + std::size_t{head_rows - 1U} * V, V, st);
+        const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{head_rows - 1U} * V;
         const std::size_t copy_bytes = want_all_logits ? std::size_t{R} * V * 4U : std::size_t{V} * 4U;
         if (o.routed_overlay && o.decode_graphs) store_mapped(D.logits.get(), src, copy_bytes, st);
         else STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), src, copy_bytes, cudaMemcpyDeviceToHost, st));
@@ -4847,8 +4849,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
 
     // ---- results
     if (head) {
-        result.tokens.resize(R);
-        for (std::uint32_t r = 0; r < R; ++r) {
+        result.tokens.resize(head_rows);
+        for (std::uint32_t r = 0; r < head_rows; ++r) {
             if (hcand[r * 3U + 2U] == 0U) throw std::runtime_error("ds41 cuda decode: non-finite logits");
             result.tokens[r] = hcand[r * 3U + 1U];
         }
