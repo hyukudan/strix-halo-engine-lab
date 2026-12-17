@@ -14,6 +14,7 @@
 #include "xport/ds41_adapter.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_native_fp8.hpp"
@@ -404,6 +405,7 @@ struct DeviceForward::Impl {
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
     bool engram_async = false;
+    std::optional<exec::HipHostReady> engram_ready;
     // STRIX_DS41_COMPRESS_RING=1: commit_window restores every ratio-2 carry in one kernel and does not synchronise (the
     // carries are only read by the stream's later work; host reads of them download, which synchronises).
     bool compress_ring = false;
@@ -1130,6 +1132,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.
     m.engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
+    if (m.engram_async && m.engram_reader) m.engram_ready.emplace();
     m.compress_ring = strix::envcfg::flag("STRIX_DS41_COMPRESS_RING", true);
     if (m.split_shared && (I % 64U != 0U || H % 2U != 0U)) throw std::invalid_argument("deepseek41 device forward: shared split geometry");
     if (m.split_shared)
@@ -1722,20 +1725,14 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     // STRIX_DS41_ENGRAM_ASYNC: layer li's batch is its rows in [row][column] order, read straight into its pinned
     // staging (the layout of the synchronous path); Op::engram of the layer waits for it, then uploads it. The previous
     // step ended synchronised, so no upload still reads the staging. engram_io is declared last: on unwinding it joins
-    // the reads before the requests and promises they use go away.
+    // the reads before the requests they use go away.
     const bool engram_async = m.engram_async && m.engram_reader && engram_count != 0U;
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
-    std::vector<std::promise<void>> engram_ready(layer_requests.size());
-    std::vector<std::future<void>> engram_wait;
     double engram_read_seconds = 0.0;
     std::future<void> engram_io;
     if (engram_async) {
-        for (std::uint32_t li = 0; li < engram_in_range; ++li) {
-            engram_wait.push_back(engram_ready[li].get_future());
-            if (li < engram_first) {  // a TAIL never runs the layers before its range
-                engram_ready[li].set_value();
-                continue;
-            }
+        m.engram_ready->publish(0U);
+        for (std::uint32_t li = engram_first; li < engram_in_range; ++li) {
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
@@ -1747,10 +1744,21 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 for (; li < engram_in_range; ++li) {
                     std::uint8_t* out = m.erows_pinned + std::size_t{li} * R * cols * 264U;
                     m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
-                    engram_ready[li].set_value();
+                    m.engram_ready->publish(std::uint64_t{li} + 1U);
                 }
             } catch (...) {
-                for (; li < engram_in_range; ++li) engram_ready[li].set_exception(std::current_exception());
+                // Release already submitted waits even on failure. The join below
+                // propagates the read error before advancing the sequence.
+                if (m.distributed()) {
+                    try {
+                        m.options.communicator->transport().abort_pair(
+                            {m.options.rank, pair::FailureReason::worker}, "deepseek41: Engram read failed");
+                    } catch (...) {}
+                }
+                const auto stride = std::size_t{R} * cols * 264U;
+                std::fill_n(m.erows_pinned + li * stride, (engram_in_range - li) * stride, std::uint8_t{0});
+                m.engram_ready->publish(engram_in_range);
+                throw;
             }
             engram_read_seconds = seconds_since(t0);
         });
@@ -2207,9 +2215,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             flush_post();  // the injection updates the expanded stream
             const std::size_t li = static_cast<std::size_t>(std::find(e.layer_ids.begin(), e.layer_ids.end(), layer) - e.layer_ids.begin());
             if (engram_async) {  // this layer's rows only: the later Engram layers' reads overlap the layers before them
-                const auto t_wait = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                engram_wait.at(li).get();
-                if (tr) tr->sync("engram_wait", t_wait, static_cast<int>(layer));
+                m.engram_ready->wait_on_stream(st, li + 1U);
                 const std::size_t at = li * R * cols * 264U;
                 check(hipMemcpyAsync(m.erows.p + at, m.erows_pinned + at, std::size_t{R} * cols * 264U, hipMemcpyHostToDevice, st),
                       "engram rows");
@@ -3301,6 +3307,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
     }
     flush_post();  // a FRONT stage (no head): the last layer's expansion is still pending with the fused hc sites
+    if (tr) tr->last_event(st);
+    check(hipStreamSynchronize(st), "step");
     if (engram_async) {
         engram_io.get();
         engram_seconds_ = engram_read_seconds;
@@ -3308,8 +3316,6 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             tr->sync("engram_async_read", std::chrono::steady_clock::now() -
                                               std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(engram_read_seconds)), -1);
     }
-    if (tr) tr->last_event(st);
-    check(hipStreamSynchronize(st), "step");
     if (tr) tr->mark("final_sync");
     if (m.options.op_timing) collect_op_timing(op_exchange);
     if (tr) tr->mark("collect_op_timing");

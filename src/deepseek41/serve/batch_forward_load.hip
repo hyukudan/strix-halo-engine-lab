@@ -1326,11 +1326,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                          ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();
-            if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
-                m.run_ahead_engram.emplace();
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
     }
+    // Local file reads can release uploads independently of transport run-ahead.
+    if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
+        m.run_ahead_engram.emplace();
     // Dispatch keepalive (strix/device/dispatch_keepalive.hpp): the host enqueues a step far ahead of the device, so the
     // dependent dispatch after a long kernel would lose the doorbell state; run_step arms it while a step is in flight.
     // Scheduling only (an empty dispatch on a private stream): no kernel, byte or order of the step changes.

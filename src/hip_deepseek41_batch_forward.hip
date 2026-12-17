@@ -642,32 +642,27 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
-        if (run_ahead_step) m.run_ahead_engram->publish(0U);
-        engram_io = m.engram_worker.start([&](engram::StepWorker& worker) {
+        m.run_ahead_engram->publish(0U);
+        engram_io = m.engram_worker.start([&](engram::StepWorker&) {
             const auto t0 = std::chrono::steady_clock::now();
             std::uint32_t li = engram_first;
             try {
                 for (; li < engram_in_range; ++li) {
                     std::uint8_t* out = m.erows_pinned.p + std::size_t{li} * R * cols * 264U;
                     m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
-                    if (run_ahead_step) m.run_ahead_engram->publish(std::uint64_t{li} + 1U);
-                    else worker.signal_stage(li + 1U);
+                    m.run_ahead_engram->publish(std::uint64_t{li} + 1U);
                 }
             } catch (...) {
-                if (run_ahead_step) {
-                    // Unblock submitted waits on error. Cancel the pair before opening the gate so neither
-                    // rank can commit a step that consumed an incomplete input.
-                    const auto error = std::current_exception();
+                if (m.options.communicator) {
                     try {
                         m.options.communicator->transport().abort_pair(
-                            {m.options.rank, pair::FailureReason::worker}, "deepseek41: run-ahead Engram read failed");
+                            {m.options.rank, pair::FailureReason::worker}, "deepseek41: Engram read failed");
                     } catch (...) {}
-                    const auto stride = std::size_t{R} * cols * 264U;
-                    std::fill_n(m.erows_pinned.p + std::size_t{li} * stride,
-                                std::size_t{engram_in_range - li} * stride, std::uint8_t{0});
-                    m.run_ahead_engram->publish(engram_in_range);
-                    std::rethrow_exception(error);
                 }
+                const auto stride = std::size_t{R} * cols * 264U;
+                std::fill_n(m.erows_pinned.p + std::size_t{li} * stride,
+                            std::size_t{engram_in_range - li} * stride, std::uint8_t{0});
+                m.run_ahead_engram->publish(engram_in_range);
                 throw;
             }
             engram_read_seconds = seconds_since(t0);
@@ -1175,8 +1170,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (rows_from_lead) {
                     wire.exchange(st, m.half_other.p, m.erows.p + at, row_bytes_all, rows_tag);
                 } else {
-                    if (run_ahead_step) m.run_ahead_engram->wait_on_stream(st, li + 1U);
-                    else engram_io.wait_stage(static_cast<std::uint32_t>(li + 1U));
+                    m.run_ahead_engram->wait_on_stream(st, li + 1U);
                     check(hipMemcpyAsync(m.erows.p + at, m.erows_pinned.p + at, row_bytes_all, hipMemcpyHostToDevice, st), "engram rows");
                     if (engram_peer_rows) wire.exchange(st, m.erows.p + at, m.half_other.p, row_bytes_all, rows_tag);
                 }
@@ -2529,14 +2523,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     if (front_cut != 0U) {  // a FRONT step: the cut after layer front_cut - 1 of every segment, as a TAIL step_boundary reads it
         namespace pipe = ds41::pipe;
         flush_post();  // the last layer's expansion is still pending with the fused hc sites
-        if (engram_async) {
-            engram_io.finish();
-            stats_.engram_seconds = engram_read_seconds;
-        }
         const auto fcut = pipe::plan_boundary(m.model.layers, front_cut);
         const auto geo = pipe::boundary_geometry(c);
         const std::size_t row_floats = std::size_t{hc} * H;
         check(hipStreamSynchronize(st), "front step");
+        if (engram_async) {
+            engram_io.finish();
+            stats_.engram_seconds = engram_read_seconds;
+        }
         front_out->clear();
         // Every piece of every segment's cut into ONE reusable pinned buffer, one copy each, and one wait for all of
         // them below (a wait per piece cost 2 to 7 round trips to the device per segment).
@@ -2585,16 +2579,12 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         stats_.seconds = seconds_since(t_step);
         return tokens_;
     }
-    const auto retire_engram = [&] {
+    if (!run_ahead_step) enqueue_counts();
+    check(hipStreamSynchronize(st), "step");
+    if (engram_async) {
         engram_io.finish();
         stats_.engram_seconds = engram_read_seconds;
-    };
-    if (!run_ahead_step) {
-        if (engram_async) retire_engram();
-        enqueue_counts();
     }
-    check(hipStreamSynchronize(st), "step");
-    if (run_ahead_step && engram_async) retire_engram();
     if (channel_step) m.decode_wire->drain_and_account(
         [&](std::uint64_t exchanges, std::uint64_t bytes, double producer_wait, double wire_seconds, double check_seconds) {
             m.options.communicator->account_borrowed_transport(exchanges, bytes, producer_wait, wire_seconds, check_seconds);
