@@ -20,7 +20,14 @@
 // tiles of --prompt-rows rows (up to 4096) run as routed prompts on the same bank. No --rot-lut-pack, exact phases,
 // census or --verify; fresh chats start at position 0 without --import-state; sessions are off.
 // --prompt-timing: the prompt_timing event (rows, windows, seconds, tok/s: host wall clock of the prompt ingest) without
-// the device events of --timing.
+// the device events of --timing. --prompt-op-timing (diagnostic; adds events, never quote its tok/s): the prompt_ops
+// event, the device ms of each step op summed over the prompt tiles.
+// --fast-dense (FAST lever, default off, quality gate not run): prompt tiles (routed prompts and sweeps) run the dense
+// Q8_0 x A8 sites and the shared expert on the relaxed int8 GEMM (cuda_ds41_dense_fast.hpp: not the exact bits);
+// decode and verify steps keep the exact kernels. Off (the default) and --baseline keep every bit.
+// --prompt-tile-kernels (EXACT schedule, default off pending its identity record): prompt tiles run the router, the
+// Engram projection, the dense Q8_0 x A8 sites and the shared expert on the prefill-shape kernels (same bits as the
+// decode kernels for any row count); --fast-dense takes the dense sites and the shared expert when both are given.
 // --k2-pass-rows: rows per trellis pass (default 256); --k2-mma: the unqualified FP16 Tensor Core draft arithmetic.
 // --k2-prompt-pass-rows N|auto (default auto; 0 = off, the incumbent passes): prompt tiles wider than --k2-pass-rows run
 // in passes of up to N rows (auto = --prompt-rows), admitted once after loading against the free device memory minus --arena-headroom-gib, the
@@ -497,6 +504,7 @@ int main(int argc, char** argv) {
     constexpr std::uint32_t kQualifySteps = 64;  // an exact phase qualifies only with at least this many compared steps
     bool timing = false;
     bool prompt_timing = false;  // --prompt-timing: the prompt_timing event (host wall clock) without --timing's device events
+    bool prompt_op_timing = false;  // --prompt-op-timing: per-op device ms of the prompt tiles (diagnostic events)
     CudaPrefillOptions o;
     // replica tracks dsrtxk_on / fuse_on / pdl_on explicitly so --dsrtxk-off / --fuse-off / --baseline clear cleanly.
     o.decode_fuse_hc = o.decode_fuse_shared = false;
@@ -531,6 +539,8 @@ int main(int argc, char** argv) {
         router_pf_explicit = hc_cluster = hc_pdl = false;
         o.engram_overlap = false;
         o.dense_onfly = strix::ds41::cuda::DenseOnfly::off;
+        o.fast_dense = false;
+        o.prompt_tile_kernels = false;
         q8_r1 = false;
         q8_r1_pad = false;
         draft_keep = 0;
@@ -664,6 +674,9 @@ int main(int argc, char** argv) {
         else if (a == "--lean-state") o.lean_state = true;
         else if (a == "--timing") timing = true;
         else if (a == "--prompt-timing") prompt_timing = true;
+        else if (a == "--prompt-op-timing") prompt_op_timing = prompt_timing = true;
+        else if (a == "--fast-dense") o.fast_dense = true;
+        else if (a == "--prompt-tile-kernels") o.prompt_tile_kernels = true;
         else if (a == "--qual-dump") qual_dump = next();
         else if (a == "--json") json_out = next();
         else if (a == "--timeline") timeline_out = next();
@@ -1288,6 +1301,8 @@ int main(int argc, char** argv) {
         field("decode_ob_expand", dsrtxk_on || o.decode_ob_expand);
         field("decode_moe_expand", dsrtxk_on || o.decode_moe_expand);
         str("dense_onfly", strix::ds41::cuda::dense_onfly_name(o.dense_onfly));
+        field("fast_dense", o.fast_dense);
+        field("prompt_tile_kernels", o.prompt_tile_kernels);
         field("moe_v1b3", dsrtxk_on || moe_v1b3);
         field("hc_cluster", dsrtxk_on || hc_cluster);
         field("hc_pdl", hc_pdl);
@@ -2625,6 +2640,8 @@ int main(int argc, char** argv) {
             }
             const auto prompt_start = std::chrono::steady_clock::now();
             const OnflyPromptScope onfly_prompt{p};  // --dense-nvfp4-onfly=keep: prompt windows on the Q8_0 forms
+            std::map<std::string, double> prompt_ops;
+            if (prompt_op_timing) p.set_timing(true, true);
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
                 const bool packed = (pack_plan || k2) && o.prompt_rows && count > max_rows;
@@ -2656,6 +2673,7 @@ int main(int argc, char** argv) {
                     if (!splice.empty()) prompt.embeds = splice.slice(at, at + n);
                     const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt, &prompt.embeds);
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
+                    for (const auto& [op_name, ms] : result.ops) prompt_ops[op_name] += ms;
                     qual_prompt(phase, pos, rows, result);
                     next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
@@ -2668,6 +2686,18 @@ int main(int argc, char** argv) {
             // The diagnostic census requires a TierSite transaction per window.
             if (!pack_plan && !k2 && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
+            if (prompt_op_timing) {
+                p.set_timing(timing, false);
+                std::ostringstream q;
+                q << "{\"event\":\"prompt_ops\",\"rows\":" << count << ",\"ms\":{";
+                bool first_op = true;
+                for (const auto& [op_name, ms] : prompt_ops) {
+                    q << (first_op ? "" : ",") << "\"" << op_name << "\":" << ms;
+                    first_op = false;
+                }
+                q << "}}";
+                emit(q.str());
+            }
             if (count && (timing || prompt_timing)) {
                 const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_start).count();
                 emit("{\"event\":\"prompt_timing\",\"rows\":" + std::to_string(count) +

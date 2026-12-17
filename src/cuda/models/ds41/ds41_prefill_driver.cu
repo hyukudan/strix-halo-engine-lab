@@ -3991,6 +3991,23 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                        (o.dense_onfly == DenseOnfly::keep && !sweep && !io.routed_prompt && !m.onfly_prompt);
     const Impl::Decode::Key key{R, bucket, stop, !embed, want_out, timing, io.sections_cut, m.sequence, hooked, hooked ? io.moe_site_epoch : 0U,
                                 io.draft_hidden, draft_first, io.draft_hidden_raw, onfly};
+    // Prompt tiles (routed prompts and sweeps; eager, never captured, so the graph key needs no field). Decode / verify
+    // steps always keep the decode kernels.
+    //  - prompt_tile_kernels (EXACT, same bits): the router, the Engram projection, the dense Q8_0 x A8 sites and the
+    //    shared expert on the prefill-shape kernels (cuda_ds41_prefill_kernels.hpp, cuda_ds41_prefill_q8.hpp) from
+    //    prefill_kernels_min_rows / prefill_q8_min_rows rows.
+    //  - fast_dense (FAST, not the exact bits; cuda_ds41_dense_fast.hpp): the dense Q8_0 x A8 sites and the shared
+    //    expert on the relaxed int8 GEMM (over prompt_tile_kernels for those sites).
+    namespace fdn = ::strix::ds41::cuda::fast;
+    const bool prompt_tile = !onfly && (sweep || io.routed_prompt);
+    const bool fast_prompt = o.fast_dense && prompt_tile;
+    const bool pk_prompt = o.prompt_tile_kernels && prompt_tile && o.prefill_kernels && R >= o.prefill_kernels_min_rows;
+    const bool pq8_prompt = o.prompt_tile_kernels && prompt_tile && !fast_prompt && o.prefill_q8 && R >= o.prefill_q8_min_rows;
+    const auto q8_site = [&](const Q8A8View& v) {
+        if (fast_prompt) fdn::enqueue_q8_0_a8(v, st);
+        else if (pq8_prompt) pk::enqueue_q8_0_a8_rows(v, st);
+        else enqueue_q8_0_a8(v, st);
+    };
     // ---- boundary sections of the cut: which sources, where they land in the staging / pinned buffers
     struct SecKv {
         std::uint32_t layer, ratio, n;
@@ -4120,7 +4137,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             e.k_norm = w.engram_k_norm;
             e.stream = b.stream.get();
             e.workspace = b.workspace.get();
-            enqueue_engram(e, st);
+            if (pk_prompt) pk::enqueue_engram(e, st);
+            else enqueue_engram(e, st);
         }
         op(o.decode_fuse_hc ? "hc_norm_attn" : "hc_mix_attn");
         {
@@ -4172,7 +4190,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.split_scratch_floats = b.split_storage().size();
             if (o.decode_qakv_s1) v.split = 1U;
             v.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(v, st);
+            q8_site(v);
         }
         op("q_norm");
         {
@@ -4234,7 +4252,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             qb.split_scratch = b.split_storage().get();
             qb.split_scratch_floats = b.split_storage().size();
             qb.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(qb, st);
+            q8_site(qb);
         }
         op("attention");
         if (o.decode_attn_fork) {
@@ -4277,11 +4295,19 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 a.split_scratch = b.split_storage().get();
                 a.split_scratch_floats = b.split_storage().size();
                 a.pdl = o.decode_pdl;
-                enqueue_q8_0_a8(a, st);
+                q8_site(a);
                 auto la = b.la.view();
                 la.rows = R;
                 enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
-                for (std::uint32_t h = 0; h < (o.decode_ob_one ? 1U : 2U); ++h) {
+                if (fast_prompt) {  // both K halves in one call; hc_expand below
+                    Q8A8View v;
+                    v.tiled = w.o_b.view();
+                    v.count = H;
+                    v.x = la;
+                    v.out = b.y.get();
+                    fdn::enqueue_q8_0_a8(v, st);
+                }
+                for (std::uint32_t h = 0; h < (fast_prompt ? 0U : pq8_prompt ? 2U : o.decode_ob_one ? 1U : 2U); ++h) {
                     Q8A8View v;
                     v.tiled = w.o_b.view();
                     v.count = H;
@@ -4290,8 +4316,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                     v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
                     v.out = b.y.get();
                     v.accumulate = h > 0;
-                    if (o.decode_ob_one) v.k_halves = 2U;  // both halves, same bits
-                    if (o.decode_ob_one && o.decode_ob_expand) {  // the hc_expand below, in the epilogue
+                    if (o.decode_ob_one && !pq8_prompt) v.k_halves = 2U;  // both halves, same bits
+                    if (o.decode_ob_one && o.decode_ob_expand && !pq8_prompt) {  // the hc_expand below, in the epilogue
                         v.hc_residual = b.stream.get();
                         v.hc_mixes = b.mix_attn.get();
                         v.hc_out = b.stream.get();
@@ -4300,12 +4326,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                     v.split_scratch = b.split_storage().get();
                     v.split_scratch_floats = b.split_storage().size();
                     v.pdl = o.decode_pdl;
-                    enqueue_q8_0_a8(v, st);
+                    q8_site(v);
                 }
             }
         }
         op("hc_post");
-        if (onfly || !(o.decode_ob_one && o.decode_ob_expand))
+        if (onfly || fast_prompt || pq8_prompt || !(o.decode_ob_one && o.decode_ob_expand))
             enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
         mark(layer, 1);
         op(o.decode_fuse_hc ? "hc_norm_ffn" : "hc_mix_ffn");
@@ -4362,7 +4388,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.scores = b.scores.get();
             rv.ids = b.route_ids.get();
             rv.weights = b.route_w.get();
-            if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st, true);
+            if (pk_prompt) pk::enqueue_router(rv, st);
+            else if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st, true);
             else enqueue_router(rv, st);
         }
         const auto shared_expert = [&](cudaStream_t s) {
@@ -4404,6 +4431,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             } else
 #endif
             if (onfly) enqueue_shared_expert_nvfp4(e, w.gate_up4.view(), w.down4.view(), s);
+            else if (fast_prompt) fdn::enqueue_shared_expert(e, s);
+            else if (pq8_prompt) pk::enqueue_shared_expert(e, s);
             else if (o.decode_fuse_shared && R == 1U) enqueue_shared_expert_fused(e, s);
             else enqueue_shared_expert(e, s);
         };

@@ -192,6 +192,10 @@ struct CudaPrefillOptions {
     // A8 rows of o from the attention's epilogue. NOT the exact bits (quality gate: KL against the exact logits).
     bool fast_attention = false;
     bool fast_index = true;  // with fast_attention: FP8 index scores (else the exact indexer per window)
+    // step() prompt tiles (routed prompts and sweeps; decode / verify steps keep the decode kernels):
+    // prompt_tile_kernels (EXACT, same bits): router, Engram projection, dense Q8_0 x A8 sites and shared expert on the
+    // prefill-shape kernels above (prefill_kernels / prefill_q8 and their minimum rows); fast_dense also applies there.
+    bool prompt_tile_kernels = false;
     int device = 0;
 
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
