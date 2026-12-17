@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include "ds41_strix.hpp"
 #include "strix/ds41_tier_order.hpp"
+#include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
 #include <recipes/ds41_strix.hpp>
 #include <recipes/ds41_strix_ep2.hpp>
@@ -95,12 +96,25 @@ struct HipTierSite::State {
     std::string identity;
     unsigned held = layers, local_count = experts;
     unsigned staged = layers;
+    unsigned warm_cap = 0, first_expert = 0;
+    std::array<std::vector<std::int32_t>,layers> warm;
+    std::vector<std::int32_t> retiring;
+    bool partial_hold = false;
+    ::strix::exec::WarmManifest manifest;
+    std::vector<::strix::exec::HotPromoter::Rank> priority;
+    void release_warm(unsigned layer) {
+        if (warm[layer].empty()) return;
+        require_ts(ts_dg_keep(ctx.get(),static_cast<int>(layer),nullptr,0));
+        warm[layer].clear();
+    }
     int device = 0;
     // Only the prefill owner touches the future. All context operations,
     // including interleaved decode, serialize through boundary.
     std::future<void> loading;
     ~State() {
         if (loading.valid()) loading.wait();
+        try { manifest.commit(priority); }
+        catch (const std::exception&) { std::fprintf(stderr,"could not save native span warm rank\n"); }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
         // One shutdown receipt per rank. Submission is best effort, so keep
         // calls distinct from reads actually issued and used by demand.
@@ -126,6 +140,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     auto& s = *state_;
     slice.validate();
     s.local_count = slice.count;
+    s.first_expert = slice.first;
     auto doc = read_descriptor(path, s.desc, s.identity, false);
     auto* d = s.desc.get();
     if (slice.world == 2) {
@@ -237,6 +252,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // Both holds must fit without ring or spare slots.
     if (totals.n_resident < 2 * slice.count)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
+    s.warm_cap = static_cast<unsigned>(std::min<std::uint64_t>(24,(totals.n_resident-2*slice.count)/layers));
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
@@ -280,9 +296,35 @@ ds41::PrefillMoeWeights HipTierSite::weights(unsigned layer, float limit) const 
     w.resident = {v.slot_of, v.unit_base, v.abort, v.absent_err, v.parts[0].stride, layer, v.guard_slot};
     return w;
 }
+void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if (!s.manifest.path.empty()) {
+        if (s.manifest.path!=policy.warm_manifest || s.manifest.identity!=policy.manifest_identity)
+            throw std::invalid_argument("native warm manifest changed on live target");
+        return;
+    }
+    ::strix::exec::WarmManifest manifest;
+    auto ranks = manifest.open(policy,layers,s.local_count);
+    for (auto r : ranks) {
+        auto& row = s.warm[r.layer];
+        if (row.size()<std::min(s.warm_cap,policy.warm_per_layer))
+            row.push_back(static_cast<std::int32_t>(r.expert));
+    }
+    for (unsigned l=0;l<layers;++l) {
+        auto& row = s.warm[l];
+        if (row.empty()) continue;
+        std::sort(row.begin(),row.end());
+        require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(l),row.data(),static_cast<int>(row.size())));
+    }
+    s.priority = std::move(ranks);
+    s.manifest = std::move(manifest);
+}
 void HipTierSite::hold(unsigned layer, unsigned end) {
     auto& s = *state_;
     std::lock_guard lock(s.boundary);
+    s.release_warm(layer);
+    s.partial_hold = false;
     if (s.held == layers) {
         s.pin(layer);
         s.held = layer;
@@ -294,18 +336,78 @@ void HipTierSite::hold(unsigned layer, unsigned end) {
     s.loading = std::async(std::launch::async, [&s, next = layer + 1] {
         require_hip(hipSetDevice(s.device));
         std::lock_guard guard(s.boundary);
+        s.release_warm(next);
         s.pin(next);
         s.staged = next;
     });
 }
-void HipTierSite::advance(unsigned layer, void* stream) {
+void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
+                             std::span<const unsigned> predictions) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if ((s.held != layers && s.held != layer) || s.loading.valid())
+        throw std::logic_error("invalid native span hold");
+    s.release_warm(layer);
+    using Span = ::strix::exec::LayerSpanPrefill;
+    bool dense = false;
+    const auto hits = Span::counts(ids, experts);
+    const auto order = Span::requests(std::span(hits).subspan(s.first_expert,s.local_count), coverage, dense);
+    std::vector<std::int32_t> demand(order.begin(), order.end());
+    if (demand.empty() && s.held==layers) return;
+    if (!demand.empty())
+        require_ts(ts_dg_make_resident(s.ctx.get(), static_cast<int>(layer), demand.data(), static_cast<int>(demand.size())));
+    s.held = layer;
+    s.partial_hold = true;
+    s.retiring.clear();
+    const auto ranks = warm ? ::strix::exec::HotPromoter::rank(layer,ids,k,experts,{},s.first_expert,s.local_count)
+                            : std::vector<::strix::exec::HotPromoter::Rank>{};
+    if (!s.manifest.path.empty() && !ranks.empty()) {
+        std::erase_if(s.priority,[&](auto r){return r.layer==layer;});
+        s.priority.insert(s.priority.end(),ranks.begin(),ranks.end());
+    }
+    for (auto r : ranks) {
+        if (s.retiring.size() >= std::min(warm,s.warm_cap)) break;
+        s.retiring.push_back(static_cast<std::int32_t>(r.expert));
+    }
+    std::vector<std::int32_t> ahead;
+    for (auto e : predictions)
+        if (e>=s.first_expert && e-s.first_expert<s.local_count)
+            ahead.push_back(static_cast<std::int32_t>(e-s.first_expert));
+    if (!ahead.empty() && layer+1 < layers) {
+        s.loading = std::async(std::launch::async,[&s,next=layer+1,ahead=std::move(ahead)] {
+            require_hip(hipSetDevice(s.device));
+            std::lock_guard guard(s.boundary);
+            s.release_warm(next);
+            require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
+            s.staged = next;
+        });
+    }
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    if (warm && s.rolling) {
+        auto& row = s.history.rows.at(layer);
+        row.count = 0;
+        for (auto r : ranks) {
+            if (row.count >= warm || row.count >= row.ids.size()) break;
+            row.ids[row.count++] = r.expert;
+        }
+    }
+#endif
+}
+void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     auto& s = *state_;
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
     if (s.loading.valid()) s.loading.get();
     std::lock_guard lock(s.boundary);
+    if (partial && s.held == layers) return; // empty replay cone
     if (s.held != layer) throw std::logic_error("native prefill lost its held layer");
-    require_ts(ts_dg_keep(s.ctx.get(), static_cast<int>(layer), nullptr, 0));
+    // Retain already registered slots until the first decode export.
+    // No expert payload crosses a PCIe or host-copy boundary here.
+    require_ts(ts_dg_keep(s.ctx.get(),static_cast<int>(layer),
+                          s.retiring.empty() ? nullptr : s.retiring.data(),static_cast<int>(s.retiring.size())));
+    s.warm[layer].swap(s.retiring);
+    s.retiring.clear();
     s.held = std::exchange(s.staged, layers);
+    s.partial_hold = partial && s.held != layers;
 }
 void HipTierSite::drain(void* stream) noexcept {
     auto& s = *state_;
@@ -314,6 +416,7 @@ void HipTierSite::drain(void* stream) noexcept {
         s.loading = {};
     }
     std::lock_guard lock(s.boundary);
+    s.retiring.clear();
     if (s.held == layers && s.staged == layers) return;
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
@@ -363,7 +466,9 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     gate.resident = down.resident = w.resident;
     // A sliced prefill may yield to a decode between MoE chunks. A held
     // layer is complete and cannot be exported as a layer token.
+    s.release_warm(layer);
     if (s.held == layer || s.staged == layer) {
+        if (s.partial_hold) throw std::logic_error("decode during unsliced span");
         ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
         ds41::enqueue_routes_product(w.down_format, down, stream);
         require_hip(hipStreamSynchronize(queue));

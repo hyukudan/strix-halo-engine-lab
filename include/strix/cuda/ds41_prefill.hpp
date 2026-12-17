@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 // deepseek41 CUDA prefill (sm_120): T prompt rows of layers [first, end) at once on one device, the plan of the HIP
 // DevicePrefill (deepseek41_prefill.hpp) on the CUDA layer kernels (cuda_ds41_core / _attention / _moe): every row gets
 // the bits its decode step would give, and the attention state left behind is the one T decode steps leave.
@@ -297,6 +298,7 @@ struct CudaPrefillOptions {
     // (row buffers + attention state; allocated before the expert budget, so they come out of the resident experts).
     // Context 0 is the run() one (max_positions). Empty: no batches.
     std::vector<std::uint32_t> batch_positions;
+    ::strix::exec::SpanPolicy layer_span{};
 };
 
 // One prompt of a closed batch (run_batch).

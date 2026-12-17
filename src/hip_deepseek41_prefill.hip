@@ -1600,6 +1600,25 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     PrefillOptions options = requested;
+    if (options.layer_span.dense_coverage > 0 && (!options.layer_span.planner.unified ||
+        !options.layer_span.planner.device.budget || options.layer_span.dense_coverage > 1 ||
+        !options.layer_span.bank_width || options.layer_span.bank_width > 48 || options.layer_span.warm_per_layer > 24))
+        throw std::invalid_argument("invalid native UMA span policy");
+    if (options.layer_span.planner.device.budget) {
+        const auto cap = options.max_rows ? options.max_rows : options.max_positions;
+        if (options.world == 2 && options.communicator) {
+            const auto& planner = options.layer_span.planner;
+            const std::array<unsigned,3> mine{planner.local(cap),planner.tile,cap};
+            std::array<unsigned,3> peer{};
+            options.communicator->exchange_host(std::as_bytes(std::span(mine)),std::as_writable_bytes(std::span(peer)),
+                dist::Tag{static_cast<unsigned>(dist::TagKind::control),0x53375350U,0U});
+            if (mine[1]!=peer[1] || mine[2]!=peer[2])
+                throw std::invalid_argument("incompatible EP span geometry");
+            options.layer_span.peer_rows = peer[0];
+        }
+        options.max_rows = options.layer_span.capacity(cap, options.world);
+        if (!options.max_rows) throw std::invalid_argument("no admissible HIP prefill span");
+    }
     options.expert_tp = prefill_expert_tp(requested);
     // STRIX_DS41_PREFILL_WINDOW=W: rows per attention call and row-split unit (same bits for any W)
     if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
@@ -1636,6 +1655,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     if (options.native && ((options.world != 1 && options.world != 2) || options.stream_experts || options.expert_tp || options.k2_experts ||
         options.hybrid_banks || ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4))
         throw std::invalid_argument("native b17 requires single-rank or EP2 A8 prefill without another expert owner");
+    if (options.native && options.layer_span.dense_coverage > 0 && !options.layer_span.warm_manifest.empty())
+        options.native->bind_warm(options.layer_span);
 #endif
     const bool k2_wmma = options.k2_experts && k2_prefill_wmma();
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
@@ -2987,6 +3008,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         hipStream_t stream;
         ~NativeDrain() { if (site) site->drain(stream); }
     } native_drain{m.options.native, st};
+    // A sliced task may yield to a decode and requires full layer holds.
+    std::vector<unsigned> predictions;
+    const bool native_union = m.options.native && !m.task &&
+                              m.options.layer_span.dense_coverage > 0;
+    Dev<float> sample_x, sample_weights;
+    Dev<unsigned> sample_ids;
+    if (native_union && T >= 1024) {
+        sample_x = Dev<float>(512ULL*H);
+        sample_weights = Dev<float>(512ULL*K);
+        sample_ids = Dev<unsigned>(512ULL*K);
+    }
+
 #endif
     std::int32_t cut_layer = -1;
     const auto t_run = std::chrono::steady_clock::now();
@@ -4072,7 +4105,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             cut_layer = s.layer;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
             const auto end = defer ? first_decoder : m.options.layers;
-            if (m.options.native && layer < end) m.options.native->hold(layer, end);
+            if (m.options.native && !native_union && layer < end) m.options.native->hold(layer, end);
 #endif
         }
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
@@ -5248,6 +5281,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const std::size_t route_at = std::size_t{compact_input ? peer_count : o0} * K;
             route_ids = (compact_input ? m.peer_ids.p : m.ids.p) + route_at;
             route_weights = (compact_input ? m.peer_route_w.p : m.route_w.p) + route_at;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            predictions.clear();
+#endif
             if (no == 0U) {
                 if (m.options.routing_loads) result.routing_loads.emplace_back(c.n_routed_experts, 0U);
                 if (split) begin_moe_input(R0, o0, no, layer);  // nothing of this rank's crosses, but the gather still pairs with the peer's
@@ -5272,10 +5308,46 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                          m.router_flags.p);
             if (m.options.trace) trace_router = download(route_ids, std::size_t{no} * K, st);
             if (split) begin_moe_input(R0, o0, no, layer);  // the MoE input of this rank's rows is ready; the shared expert runs while it crosses
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            if (native_union) {
+                // Only compact route metadata crosses the boundary. All
+                // expert bytes stay in the target's registered arena.
+                if (no >= 1024 && layer+1 < (defer ? first_decoder : m.options.layers)) {
+                    const auto next = std::find_if(m.plan.steps.begin(),m.plan.steps.end(),[&](const auto& step) {
+                        return step.op == Op::router && step.layer == static_cast<int>(layer+1);
+                    });
+                    if (next != m.plan.steps.end()) {
+                        const auto pitch = std::size_t{H}*sizeof(float);
+                        check(hipMemcpy2DAsync(sample_x.p,pitch,v.x,(no/512)*pitch,pitch,512,
+                                               hipMemcpyDeviceToDevice,st),"span router sample");
+                        auto probe = v;
+                        probe.x = sample_x.p;
+                        probe.rows = 512;
+                        probe.image_rows = nullptr;
+                        probe.weight = nullptr;
+                        probe.weight_bf16 = nullptr;
+                        if (m.options.shared_router_bf16.contains(next->weights[0]))
+                            probe.weight_bf16 = m.devh(next->weights[0]);
+                        else probe.weight = m.devf(next->weights[0]);
+                        probe.bias = m.devf(next->weights[1]);
+                        probe.bias_image = m.devf(next->weights[2]);
+                        probe.ids = sample_ids.p;
+                        probe.weights = sample_weights.p;
+                        ds41::enqueue_prefill_router(probe,st);
+                        predictions = ::strix::exec::LayerSpanPrefill::predictions(
+                            download(sample_ids.p,512ULL*K,st),c.n_routed_experts,m.options.layer_span.bank_width);
+                    }
+                }
+                if (!split) {
+                    const auto ids = download(route_ids, std::size_t{no} * K, st);
+                    m.options.native->hold_union(layer, ids, K, m.options.layer_span.dense_coverage,
+                                                 m.options.layer_span.warm_per_layer, predictions);
+                }
+            }
+#endif
             if (m.options.routing_loads) {  // per-expert entries of this layer's output rows
                 const auto ids = download(route_ids, std::size_t{no} * K, st);
-                std::vector<std::uint32_t> load(c.n_routed_experts, 0U);
-                for (const auto e : ids) ++load[e];
+                auto load = ::strix::exec::LayerSpanPrefill::counts(ids, c.n_routed_experts);
                 result.routing_loads.push_back(std::move(load));
             }
             break;
@@ -5412,7 +5484,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto finish_moe = [&](bool streamed) {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                     if (m.options.native) {
-                        m.options.native->advance(layer, st);
+                        m.options.native->advance(layer, st, native_union);
                         return;
                     }
 #endif
@@ -5614,6 +5686,27 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                         no, np, layer);
                         join_gather();
                     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (native_union && (no || np)) {
+                        // Peer routes are valid only after the gather. Rebuild
+                        // chronological order for the recency score.
+                        const auto local_ids = no ? download(route_ids,std::size_t{no}*K,st) : std::vector<unsigned>{};
+                        const auto remote_ids = np ? download(m.peer_ids.p+std::size_t{p0}*K,std::size_t{np}*K,st) : std::vector<unsigned>{};
+                        std::vector<unsigned> ids;
+                        ids.reserve(local_ids.size()+remote_ids.size());
+                        for (const auto& win : wins) {
+                            const auto& source = win.owner == me ? local_ids : remote_ids;
+                            const auto first = win.owner == me ? o0 : p0;
+                            const auto start = std::max(win.lrow0,first);
+                            if (start >= win.lrow0+win.rows) continue;
+                            const auto at = std::size_t{start-first}*K;
+                            const auto count = std::size_t{win.lrow0+win.rows-start}*K;
+                            ids.insert(ids.end(),source.data()+at,source.data()+at+count);
+                        }
+                        m.options.native->hold_union(layer,ids,K,m.options.layer_span.dense_coverage,
+                                                     m.options.layer_span.warm_per_layer,predictions);
+                    }
+#endif
                     ds41::PrefillMoeInputs pin;
                     if (k2_split) pin.source_rows = m.streams[1 - m.cur].p;
                     pin.rows = np;

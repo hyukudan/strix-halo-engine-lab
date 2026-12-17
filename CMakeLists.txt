@@ -9831,6 +9831,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ds41-w4a4-cache-tests)
     add_test(NAME strix-ds41-w4a4-cache-tests COMMAND strix-ds41-w4a4-cache-tests)
     # Context-scaled prefill buffers (strix/ds41_prefill_budget.hpp): candidate slots by local window, bit rows.
+    add_executable(layer_span_prefill_tests tests/layer_span_prefill_tests.cpp)
+    target_include_directories(layer_span_prefill_tests PRIVATE include)
+    target_compile_features(layer_span_prefill_tests PRIVATE cxx_std_20)
+    strix_target_warnings(layer_span_prefill_tests)
+    add_test(NAME layer_span_prefill_tests COMMAND layer_span_prefill_tests)
+
     add_executable(strix-ds41-prefill-budget-tests tests/ds41_prefill_budget_tests.cpp)
     target_include_directories(strix-ds41-prefill-budget-tests PRIVATE include)
     target_compile_features(strix-ds41-prefill-budget-tests PRIVATE cxx_std_20)

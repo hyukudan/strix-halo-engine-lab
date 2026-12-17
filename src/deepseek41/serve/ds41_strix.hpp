@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
 #include <array>
 #include <limits>
@@ -95,9 +96,12 @@ public:
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
+    void bind_warm(const ::strix::exec::SpanPolicy& policy);
     void hold(unsigned layer, unsigned end);
+    void hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
+                    std::span<const unsigned> predictions);
     void hint_window(std::span<const std::uint32_t> tokens);
-    void advance(unsigned layer, void* stream);
+    void advance(unsigned layer, void* stream, bool partial = false);
     void drain(void* stream) noexcept;
     spec::ExpertWindow price() const;
     const std::string& identity() const;
