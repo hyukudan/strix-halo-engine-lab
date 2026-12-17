@@ -2,6 +2,7 @@
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/logit_transform_selection.hpp"
 #include <stdexcept>
+#include <cstring>
 
 using strix::serve::ThinkingLoopGuard;
 static void check(bool ok) {
@@ -68,7 +69,54 @@ static void rechecks() {
     check(!boost(off) && off.patch().force == UINT32_MAX);
 }
 
+static void guard_v3() {
+    constexpr unsigned close = 9999;
+    constexpr strix::serve::ThinkGuardPolicy v3{true, true, true};
+    const auto paragraph = [](auto& guard, unsigned length) {
+        for (unsigned i = 0; i < length; ++i) guard.commit(i == 15 ? 42U : i);
+    };
+    for (unsigned copies : {1U, 2U}) {
+        ThinkingLoopGuard guard(close, 0, {}, {}, {42}, {}, {}, 3, v3);
+        for (unsigned n = 0; n < copies; ++n) paragraph(guard, 20);
+        check(guard.live());
+        guard.commit(close);
+        check(guard.live() && guard.preview());
+        paragraph(guard, 16);
+        const auto patch = guard.patch();
+        check(patch.force == UINT32_MAX && patch.size == copies - 1);
+        if (patch.size) check(patch.entries[0].token == 16 && patch.entries[0].delta == -40.F);
+        const unsigned remaining = copies == 2 ? 1024 : 1008;
+        for (unsigned i = 0; i < remaining; ++i) {
+            check(guard.live());
+            guard.commit(500 + i);
+        }
+        check(!guard.live() && !guard.preview() && !guard.patch().size);
+    }
+    ThinkingLoopGuard loop(close, 0, {}, {}, {}, {}, {}, 3, v3);
+    for (unsigned i = 0; i < 500 && loop.patch().force != close; ++i)
+        loop.commit(i % 100 == 50 ? i + 100 : i % 100);
+    check(loop.patch().force == close);
+    loop.commit(close);
+    check(std::string_view(loop.closure_reason()) == "paragraph_loop");
+    auto distinct = loop.fresh(10000);
+    for (unsigned i = 0; i < 2000; ++i) {
+        distinct->commit(i);
+        check(distinct->patch().force == UINT32_MAX && !distinct->patch().size);
+    }
+    ThinkingLoopGuard incumbent(close, 0, {}, {}, {42});
+    ThinkingLoopGuard off(close, 0, {}, {}, {42}, {}, {}, 3, {});
+    for (unsigned i = 0; i < 400; ++i) {
+        const auto id = i == 350 ? close : i == 250 ? 42U : 100 + i % 100;
+        incumbent.commit(id);
+        off.commit(id);
+        const auto a = incumbent.patch(), b = off.patch();
+        check(std::memcmp(&a, &b, sizeof a) == 0);
+        if (i == 120) check(a.size == 1 && a.entries[0].delta < -40.F);
+    }
+}
+
 int main() {
+    guard_v3();
     rechecks();
     using namespace strix::serve;
     using strix::profile::Name;

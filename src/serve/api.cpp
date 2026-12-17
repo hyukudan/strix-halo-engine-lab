@@ -821,7 +821,7 @@ struct ApiService::Impl {
         const bool guard = config.thinking_loop_guard &&
             thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
             tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
-        Json guard_policy = Json::Object{{"policy", "think-loop-guard-v2"}, {"changes_tokens", true},
+        Json guard_policy = Json::Object{{"policy", guard && thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"}, {"changes_tokens", true},
                                    {"default", guard}, {"greedy", guard}, {"sampled", guard && engine_samples},
                                    {"off", "strix.think_loop_guard"}};
         if (config.numeric_reasoning_effort || guard) {
@@ -1898,7 +1898,7 @@ struct ApiService::Impl {
                         throw ApiError(400, "invalid_request_error", "expected 0 (off) or 2..100", "strix.recheck_threshold");
                     threshold = static_cast<unsigned>(*n);
                 }
-                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold);
+                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold, thinking_guard_policy());
                 if (api_request_scope) api_request_scope->thinking_guard = guard;
                 job.sampling.history = std::move(guard);
             }

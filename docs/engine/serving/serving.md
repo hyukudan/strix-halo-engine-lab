@@ -1132,6 +1132,11 @@ and 24576 above 80, bounded by the request's remaining room.
 The separate `thinking_loop_guard` capability describes the token-changing
 `think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
 thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `STRIX_THINK_LOOP_GUARD_V3=1` before startup to opt into
+`think-loop-guard-v3` on eligible routes (default 0). It matches spans across
+punctuation outside code fences and adds the `paragraph_loop` closure reason.
+After closure it penalizes spans with two prior matching continuations for
+1024 tokens, renewing that window on a hit. Later loops go unchecked after expiry.
 Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
 Explicit hard budgets remain independent. Penalties and bias precede the
 guard. The terminal `strix.closure_reason` reports `natural`, `budget`,

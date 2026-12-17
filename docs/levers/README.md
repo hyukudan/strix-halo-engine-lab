@@ -54,6 +54,7 @@ Removal candidates, not proven dead.
 - `STRIX_DIST_LATENCY_TRACE`
 - `STRIX_DRAFT_SELECTOR_W6`
 - `STRIX_DS41_DSPARK_COSTLOG`
+- `STRIX_DS41_K2_WMMA_FOLD_XT`
 - `STRIX_DS41_LOOKUP_TOKENS`
 - `STRIX_DSRTX_STEP0_STATE`
 - `STRIX_ENGRAM_STAGGER`
@@ -594,6 +595,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_K2_PREFILL_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_K2_PREFILL_WMMA` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_K2_TIGHT_CHUNKS` | flag | off | exact | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_K2_WMMA_FOLD_XT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_LOOKUP` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_LOOKUP_LOG` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DS41_LOOKUP_MARGIN` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2431,6 +2433,7 @@ Removal candidates, not proven dead.
 | `STRIX_STEP_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_TENSOR_W6_DRAFT_PACK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TENSOR_W6_TARGET_PACK` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_THINK_LOOP_GUARD_V3` | flag | off | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_TIERED_HEAD` | flag | off | unclassified | `docs/engine/tiered-head.md` |
 | `STRIX_TIER_ASYNC_PROMOTION_MIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_TIER_COLD_STORAGE_MIB` | text | site | unclassified | **UNDOCUMENTED** |

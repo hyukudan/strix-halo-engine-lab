@@ -1440,7 +1440,7 @@ int main(int argc, char** argv) {
     };
     const auto fresh_guard = [&](unsigned steps) {
         return strix::serve::make_thinking_guard(guard_tokenizer, guard_tokenizer->find("</think>"),
-            strix::serve::ThinkingLoopGuard::budget(steps, 75), nullptr, guard_stops);
+            strix::serve::ThinkingLoopGuard::budget(steps, 75), nullptr, guard_stops, 3, strix::serve::thinking_guard_policy());
     };
     const auto starts_thinking = [&](const auto& ids) {
         const auto n = std::min<std::size_t>(chat_prompt, ids.size());
@@ -4316,7 +4316,7 @@ int main(int argc, char** argv) {
                                 std::uint32_t k=0;
                                 if (turn_guard && io.transform_last_row) {
                                     turn_guard->commit(next);
-                                    if (next == guard_tokenizer->find("</think>")) {
+                                    if (!turn_guard->live()) {
                                         io.transform_last_row = {};
                                         io.logits_last_row = false;
                                     }

@@ -10,6 +10,7 @@
 #include "strix/serve/serial_target.hpp"
 #include "strix/serve/request_fields.hpp"
 
+#include "strix/serve/reasoning_effort.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -1473,6 +1474,9 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         const auto caps = parse_json(call(service, "GET", "/v1/capabilities").body);
         check(at(at(caps, "thinking_loop_guard"), "greedy").as_bool() && at(caps, "thinking_budget").as_bool(),
               "DS41 guard and budget advertised");
+        check(at(at(caps, "thinking_loop_guard"), "policy").as_string() ==
+                  (thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"),
+              "DS41 advertises the resolved guard version");
         auto capped = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":64,"reasoning_effort":"minimal","thinking_budget":3})");
         const auto reply = post("/v1/chat/completions", capped, service);
         check(reply.status == 200 && at(at(parse_json(reply.body), "strix"), "closure_reason").as_string() == "budget" &&
