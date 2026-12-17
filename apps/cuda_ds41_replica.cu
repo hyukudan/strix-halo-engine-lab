@@ -1729,7 +1729,11 @@ int main(int argc, char** argv) {
         o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = !stream_pairs && !no_decode_graphs;
-        if (pairs && !stream_pairs) o.decode_graph_warmup = 0;  // instantiate before either tier service starts waiting
+        // An eager first window waits on the host for file rows between
+        // launches while the tier service is already waiting for exports.
+        // Capture and upload the whole shape before opening that token.
+        if (o.decode_graphs && (pairs || (o.engram_overlap && o.engram_device_gate && o.engram == "file")))
+            o.decode_graph_warmup = 0;
         o.timing = timing;
         o.timing_ops = false;
         // --vram-total-gib / --ram-total-gib / --budget-receipt: the device's use before this process's context (NVML),

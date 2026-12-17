@@ -6,6 +6,7 @@
 // per-layer and staged (issue_all) jobs, row cache off / on, buffered / unbuffered reader, blocking / spin waits.
 #include "../src/cuda/models/ds41/ds41_engram_io.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -149,8 +151,22 @@ void run(const Case& c, const fs::path& path, const std::vector<std::uint8_t>& d
         Buffers buf;
         submit(io, buf, kPredicted, 0, 1, size);
         io.wait_idle_checked();
+        const auto previous = gate[0];
         submit(io, buf, kPredicted, 1, R, size);
-        consume(io, c.spin);
+        // Model the first gated verify window. No host wait_layer call
+        // should be needed to release any layer of the new generation.
+        check(gate[0] == previous + 1U, n + ": tail job advances the gate");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (std::size_t i = 1; i <= kLayers; ++i) {
+            std::atomic_ref<std::uint64_t> ready(gate[i]);
+            while (ready.load(std::memory_order_acquire) != gate[0]) {
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error(n + ": timed out awaiting device gate " + std::to_string(i));
+                std::this_thread::yield();
+            }
+        }
+        check(rows_match(buf, data, kPredicted, 0, R), n + ": rows visible before host completion");
+        io.wait_idle_checked();
         for (std::size_t i = 1; i <= kLayers; ++i)
             check(gate[i] == gate[0] && gate[0] > 1, n + ": all layers published the latest job");
         check(rows_match(buf, data, kPredicted, 0, R), n + ": reused row 0 and rows 1..R-1");

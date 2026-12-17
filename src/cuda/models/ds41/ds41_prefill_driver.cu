@@ -3715,7 +3715,7 @@ std::uint32_t CudaPrefill::context_positions(std::size_t k) const noexcept {
 // (AttentionState::enqueue_layer): the same kernels, in the same order, as the reference's decode step; the attention
 // caches the prefill (or an import) left are continued in place (ring slots by position, compressed entries by
 // position / ratio, the ratio-2 carry). The host reads Engram rows during earlier layers. Device gates keep
-// the waits inside one graph. Other steps split at Engram layers for host waits.
+// the waits inside the captured segments. Eager steps use host waits.
 namespace {
 
 void wait_event(cudaEvent_t e, bool spin) {
@@ -4631,10 +4631,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }
     };
 
-    // Host waits split the step at Engram layers. Device waits are captured in layer_body.
+    // Retain segment boundaries for a tiered step so later Engram waits
+    // are not part of the graph serving the first export. Device waits
+    // stay in layer_body and all segments upload before before_segments.
     std::vector<std::uint32_t> cuts{first};
     for (std::uint32_t l = first + 1U; l < stop; ++l)
-        if (!gated && engram_li[l] != ~0U) cuts.push_back(l);
+        if ((!gated || hooked) && engram_li[l] != ~0U) cuts.push_back(l);
     cuts.push_back(stop);
     const std::size_t nseg = cuts.size() - 1U;
     if (use_graphs && cap.exec.size() != nseg) cap.exec.assign(nseg, nullptr);
