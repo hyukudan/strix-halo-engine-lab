@@ -203,7 +203,7 @@ __global__ __launch_bounds__(32) void plan_chunks_kernel(Layer L, RouteChunks rc
 // expert the offset and chunk list the serial walk gives: the same counts[expert_count], chunk_expert / first / n
 // (same chunk indices) and per-expert position ranges. The order of the entries inside one expert's range comes from
 // LDS atomics, as the global atomics of scatter_routes_kernel left it unspecified: every row keeps its own chains and
-// the raw output is written per entry, so no output bit depends on it. offsets / cursor are not written (LDS only).
+// the raw output is written per entry, so no output bit depends on it. The WMMA plan writes offsets for stable scatter.
 template <class Layer, int MaxR, unsigned MaxExperts, unsigned Threads>
 __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, const std::uint32_t* __restrict__ ids, unsigned entries,
                                                                      RouteChunks rc) {
@@ -236,7 +236,8 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
     unsigned pos = scan_n[t] - n_sum, chunk = scan_c[t] - c_sum;
     for (unsigned e = e0; e < e1; ++e) {
         const unsigned n = at[e];
-        at[e] = pos;
+        if constexpr (MaxR == 16) rc.offsets[e] = pos;
+        else at[e] = pos;
         for (unsigned f = 0; f < n; f += static_cast<unsigned>(MaxR)) {
             rc.chunk_expert[chunk] = e;
             rc.chunk_first[chunk] = pos + f;
@@ -246,6 +247,7 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
         pos += n;
     }
     if (t == Threads - 1U) rc.counts[experts] = scan_c[t];
+    if constexpr (MaxR == 16) return;  // stable scatter follows
     __syncthreads();
     for (unsigned i = t; i < entries; i += Threads) rc.order[atomicAdd(at + (ids[i] - first_id), 1U)] = i;
 }
@@ -257,6 +259,63 @@ __global__ __launch_bounds__(256) void scatter_routes_kernel(Layer L, const std:
     if (i >= entries) return;
     const unsigned e = ids[i] - L.expert_first;
     rc.order[rc.offsets[e] + atomicAdd(rc.cursor + e, 1U)] = i;
+}
+
+// One wave per expert. Keep the scalar tail on the same tokens across reruns:
+// atomic scatter can otherwise change which entries use WMMA.
+template <class Layer>
+__global__ __launch_bounds__(32) void stable_scatter_kernel(Layer L, const std::uint32_t* ids, unsigned entries, RouteChunks rc) {
+    const unsigned lane = threadIdx.x, e = blockIdx.x;
+    unsigned pos = rc.offsets[e];
+    for (unsigned base = 0; base < entries; base += 32U) {
+        const unsigned i = base + lane;
+        const bool match = i < entries && ids[i] == L.expert_first + e;
+        const unsigned mask = static_cast<unsigned>(__ballot(match));
+        if (match) rc.order[pos + static_cast<unsigned>(__popc(mask & ((1U << lane) - 1U)))] = i;
+        pos += static_cast<unsigned>(__popc(mask));
+    }
+}
+
+// A full prefill chunk is one FP16 wave tile. Keep the existing split boundaries,
+// FP32 partial layout and finishes. Short chunks retain the scalar reduction tree.
+template <int Bits, int MaxR, int Depth>
+__device__ __forceinline__ void routed_split(const std::uint32_t* w, unsigned output, unsigned kt, unsigned splits,
+                                             unsigned col, unsigned split, unsigned channels, const _Float16* xs,
+                                             unsigned n, unsigned lane, float* part, std::size_t stride) {
+    if constexpr (MaxR == 16) {
+        if (n == 16U) {
+            using Reader = core::trellis::Fragment<Bits>;
+            using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+            using Float8 = float __attribute__((ext_vector_type(8)));
+            const unsigned c = lane & 15U;
+            const Reader reader(static_cast<int>(c));
+            const unsigned tiles = channels / 16U;
+            const std::size_t pitch = (output / 16U) * (8U * Bits);
+            const auto* base = w + split * tiles * pitch + col * (8U * Bits);
+            Float8 sum{};
+            std::uint32_t raw[Reader::kLoads];
+            reader.issue(base, raw);
+            for (unsigned k = 0; k < tiles; ++k) {
+                std::uint32_t norm[Reader::kNormalized], frag[8];
+                reader.normalize(raw, norm);
+                if (k + 1U < tiles) reader.issue(base + (k + 1U) * pitch, raw);
+                Reader::decode16(norm, frag);
+                Half16 a;
+#pragma unroll
+                for (unsigned j = 0; j < 16U; ++j) a[j] = xs[c * channels + k * 16U + j];
+                sum = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, frag), sum);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j)
+                part[(2U * j + lane / 16U) * stride + col * 16U + c] = sum[j];
+            return;
+        }
+        for (unsigned r = 0; r < n; r += 4U)
+            expert_split_partials<Bits, 4, 4>(w, output, kt, splits, col, split, channels, xs + r * channels,
+                                              n - r < 4U ? n - r : 4U, lane, part + r * stride, stride);
+    } else {
+        expert_split_rows<Bits, MaxR, Depth>(w, output, kt, splits, col, split, channels, xs, n, lane, part, stride);
+    }
 }
 
 // grid (local / 16 / Waves, gate_splits, max_chunks * 2), block 32 * Waves. LDS: MaxR compact rows of split_ch halves.
@@ -288,7 +347,7 @@ __global__ __launch_bounds__(32 * Waves) void gate_up_rows_kernel(Layer L, const
     const unsigned col = blockIdx.x * Waves + wave;
     float* part = gu_part + ((static_cast<std::size_t>(first) * 2U + m) * splits + split) * L.local;
     with_matrix<Layer, Bits>(L, m == 0 ? L.gate : L.up, e, m, 0, [&](auto k, const std::uint32_t* w) {
-        expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
+        routed_split<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
                                                            static_cast<std::size_t>(2U) * splits * L.local);
     });
 }
@@ -347,7 +406,7 @@ __global__ __launch_bounds__(32 * Waves) void down_rows_kernel(Layer L, RouteChu
     const std::uint64_t back_per_bit = static_cast<std::uint64_t>(L.plan.down_k_tile0) * (L.hidden / 16U) * 32U;
     float* part = down_part + (static_cast<std::size_t>(first) * splits + split) * L.hidden;
     with_matrix<Layer, Bits>(L, L.down, e, 2U, back_per_bit, [&](auto k, const std::uint32_t* w) {
-        expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
+        routed_split<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
                                                            static_cast<std::size_t>(splits) * L.hidden);
     });
 }

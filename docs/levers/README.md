@@ -587,6 +587,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_IDX_CAND_FILTER` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_IDX_DIRECT` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_K2_PREFILL_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_K2_PREFILL_WMMA` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_LOOKUP` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_LOOKUP_LOG` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DS41_LOOKUP_MARGIN` | text | site | unclassified | **UNDOCUMENTED** |

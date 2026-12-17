@@ -236,12 +236,39 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         bank.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
         const auto reference = download(slots, count);
         for (unsigned width : {64U, 512U, 1024U}) {
-            auto wide = bank.share_prefill(width == 64U ? 1024U : width, width == 64U ? 0U : UINT64_MAX, 0U);
+            auto wide = bank.share_prefill(width == 64U ? 2048U : width, width == 64U ? 0U : UINT64_MAX, 0U);
             HIP_OK(hipMemset(slots, 0xff, count * sizeof(float)));
             wide.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
             const auto actual = download(slots, count);
             if (wide.max_rows() != width || std::memcmp(reference.data(), actual.data(), count * sizeof(float))) {
                 std::fprintf(stderr, "K2GPU prefill mismatch requested=%u admitted=%u\n", width, wide.max_rows());
+                same_routed = false;
+            }
+        }
+        // A 2048-row allocation covers the whole uneven pass. Require the
+        // scalar bypass to match bitwise and WMMA to repeat within the same plan.
+        static_assert(k2::smaller_pass(2048U) == 1024U);
+        auto tiled = bank.share_prefill(2048U, UINT64_MAX, 0U, true);
+        for (unsigned n : {15U, rows}) {
+            const auto size = std::size_t{n} * kTopK * g.hidden;
+            auto run_tiled = [&] {
+                HIP_OK(hipMemset(slots, 0xff, size * sizeof(float)));
+                tiled.enqueue(0U, source, route, slots, n, 10.0F, nullptr);
+                return download(slots, size);
+            };
+            const auto actual = run_tiled();
+            const auto repeat = run_tiled();
+            double error = 0.0, energy = 0.0;
+            for (std::size_t i = 0; i < size; ++i) {
+                const double delta = static_cast<double>(actual[i]) - reference[i];
+                error += delta * delta;
+                energy += static_cast<double>(reference[i]) * reference[i];
+            }
+            const double relative = std::sqrt(error / energy);
+            const bool identical = std::memcmp(reference.data(), actual.data(), size * sizeof(float)) == 0;
+            if (tiled.max_rows() != 2048U || std::memcmp(actual.data(), repeat.data(), size * sizeof(float)) ||
+                (n < 16U ? !identical : identical || !(relative < 1e-2))) {
+                std::fprintf(stderr, "K2GPU WMMA mismatch rows=%u relative_l2=%.3e\n", n, relative);
                 same_routed = false;
             }
         }

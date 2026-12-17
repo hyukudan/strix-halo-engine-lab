@@ -69,11 +69,17 @@ separate allocation and the bytes deferred until group flash attention runs.
 The group admission estimate still reserves all members.
 
 Single-node HIP trellis prefill requests 512 rows by default.
-`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 1024.
+`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 2048.
 Restart to change it. Prompt capacity, the MoE window and available memory
 can reduce it. The startup line reports the admitted width. Use 64 for the
-reference comparison. Wider passes retain eight-row expert tiles and are
-pending device parity and throughput checks.
+reference comparison. Scalar passes retain eight-row expert tiles.
+
+On gfx1151 FAST or TURBO, `STRIX_DS41_K2_PREFILL_WMMA=1` opts into
+`k21-wmma-f16-v1` and requests 2048 rows unless the row limit is set.
+Full 16-row expert chunks use FP16 WMMA with FP32 accumulation. This changes
+reduction order. Short chunks use scalar arithmetic. Restart with the switch
+unset or set to 0 to restore the scalar path. Device parity, quality and
+throughput checks are pending.
 
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.

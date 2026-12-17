@@ -39,6 +39,7 @@ namespace strix::ds41::k2 {
 // Preserve the reference pass as the last allocation attempt. The caller
 // bounds the request by both prompt capacity and the MoE window.
 constexpr std::uint32_t smaller_pass(std::uint32_t rows) noexcept {
+    if (rows > 1024U) return 1024U;
     return rows > 512U ? 512U : rows > 256U ? 256U : rows > 128U ? 128U : rows > 64U ? 64U : 0U;
 }
 

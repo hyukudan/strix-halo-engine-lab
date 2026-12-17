@@ -115,7 +115,7 @@ public:
     [[nodiscard]] Experts share(std::uint32_t max_rows) const;
     // The prefill share: `rows` rows per pass, halved (to at least 64) while the workspace plus `slot_bytes_per_row` per
     // row exceeds `budget`; 64 rows are taken even over the budget (with a warning on stderr).
-    [[nodiscard]] Experts share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row) const;
+    [[nodiscard]] Experts share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma = false) const;
     // Bytes share_prefill(rows, ..., slot_bytes_per_row) needs at `rows` rows per pass (admission accounting).
     [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const;
     void release() noexcept;
@@ -135,6 +135,7 @@ public:
                  void* stream) const;
 
 private:
+    bool wmma_ = false;
     struct Banks;
     std::shared_ptr<Banks> banks_;
     void* workspace_ = nullptr;

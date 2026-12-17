@@ -509,8 +509,20 @@ bool prefill_o_b_one() {
     const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_B_ONE");
     return !(v && v[0] == '0');
 }
-// Rows per pass the K2 prefill share asks for: STRIX_DS41_K2_PREFILL_ROWS (512) within the MoE chunk and the run's rows.
-std::uint32_t k2_prefill_wanted() { return envcfg::number<std::uint32_t>("STRIX_DS41_K2_PREFILL_ROWS", 512U, 64U, 1024U); }
+// Experimental FP16 reduction order is limited to opt-in gfx1151 prefill.
+bool k2_prefill_wmma() {
+    if (!envcfg::flag("STRIX_DS41_K2_PREFILL_WMMA", false, EnvFlagMatch::exact)) return false;
+    const auto& startup = pair_defaults::profile_resolution();
+    if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return false;
+    int device = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+    const std::string_view arch(prop.gcnArchName);
+    return arch.substr(0, arch.find(':')) == "gfx1151";
+}
+std::uint32_t k2_prefill_wanted() {
+    return envcfg::number<std::uint32_t>("STRIX_DS41_K2_PREFILL_ROWS", k2_prefill_wmma() ? 2048U : 512U, 64U, 2048U);
+}
 std::uint32_t k2_prefill_rows(const PrefillOptions& o) {
     return std::min({k2_prefill_wanted(), o.moe_chunk_rows, o.max_rows ? o.max_rows : o.max_positions});
 }
@@ -1610,6 +1622,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     if (options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
     m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get(), prefill_slim_binder(options));
+    const bool k2_wmma = options.k2_experts && k2_prefill_wmma();
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
     if (options.hybrid_banks) {
         if (options.stream_experts || options.expert_tp != requested.expert_tp ||
@@ -1638,7 +1651,10 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             const auto l = static_cast<unsigned>(step.layer);
             if (m.routed_rot_lut.replaces(l))
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
-            else if (options.k2_experts && options.k2_experts->replaces(l)) step.identity = options.k2_experts->identity();
+            else if (options.k2_experts && options.k2_experts->replaces(l)) {
+                step.identity = options.k2_experts->identity();
+                if (k2_wmma) step.identity += ":k21-wmma-f16-v1";
+            }
         }
     }
     m.file = std::make_unique<Mapped>(gguf);
@@ -2078,7 +2094,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const auto room = mem ? mem->available() : 0U;
         const auto budget = room > pending ? room - pending : 0U;
         const auto slot_bytes = ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes;
-        m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes);
+        m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes, k2_wmma);
+        if (k2_wmma) std::fprintf(stderr, "ds41 k2 prefill: experimental k21-wmma-f16-v1 enabled\n");
         m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
         // need: the requested width's workspace + raw slots; a width below the request means need > budget (budget = the
         // W4A4 memory's available bytes less shared weights still to load).

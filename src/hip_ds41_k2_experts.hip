@@ -22,7 +22,6 @@ constexpr int kWaves = 4;   // waves per gate/up and down CTA (one 16-column til
 constexpr int kDepth = 8;   // k tiles in flight per wave (R1 single depth of the strix-trellis S4 configuration)
 constexpr unsigned kStageHalves = 1024;  // LDS halves per CTA: >= the 128-blocks covering a gate split, >= a down split
 constexpr unsigned kRowHalves = 576;     // LDS halves per row of the routed form: >= a gate split and a down split
-constexpr int kChunk = static_cast<int>(kRowChunk);
 constexpr unsigned kRouteExperts = 1024;  // LDS route table of build_route_chunks_kernel (DS41: 384 experts, 192 at EP2)
 constexpr unsigned kRouteThreads = 256;
 
@@ -129,29 +128,33 @@ RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base
     return p;
 }
 
-template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p, hipStream_t s) {
+template <int Bits, int Chunk> void launch_routed(const RoutedView& v, const RoutedParts& p, hipStream_t s) {
+    constexpr int Waves = Chunk == 16 ? 8 : kWaves;
     const DeviceLayer& L = *v.layer;
     const unsigned entries = v.rows * v.top_k;
-    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, Chunk);
     if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
-        kernels::build_route_chunks_kernel<DeviceLayer, kChunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, v.ids, entries, p.rc);
+        kernels::build_route_chunks_kernel<DeviceLayer, Chunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, v.ids, entries, p.rc);
     } else {
         check(hipMemsetAsync(p.rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
         kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
-        kernels::plan_chunks_kernel<DeviceLayer, kChunk><<<1, 32, 0, s>>>(L, p.rc);
-        kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+        kernels::plan_chunks_kernel<DeviceLayer, Chunk><<<1, 32, 0, s>>>(L, p.rc);
+        if constexpr (Chunk != 16)
+            kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
     }
+    if constexpr (Chunk == 16)
+        kernels::stable_scatter_kernel<DeviceLayer><<<L.expert_count, 32, 0, s>>>(L, v.ids, entries, p.rc);
     check(hipGetLastError(), "route launches");
-    kernels::gate_up_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
-        <<<dim3(L.local / 16U / kWaves, L.plan.gate_splits, chunks * 2U), 32 * kWaves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
+    kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
+        <<<dim3(L.local / 16U / Waves, L.plan.gate_splits, chunks * 2U), 32 * Waves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
     check(hipGetLastError(), "routed gate/up launch");
-    kernels::finish_gate_up_rows_kernel<DeviceLayer, kChunk><<<dim3(L.local / 128U, chunks * kRowChunk), 32, 0, s>>>(
+    kernels::finish_gate_up_rows_kernel<DeviceLayer, Chunk><<<dim3(L.local / 128U, chunks * Chunk), 32, 0, s>>>(
         L, p.rc, v.swiglu_limit, p.gu_part, p.h);
     check(hipGetLastError(), "routed finish launch");
-    kernels::down_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
-        <<<dim3(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, chunks), 32 * kWaves, 0, s>>>(L, p.rc, p.h, p.down_part);
+    kernels::down_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
+        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, chunks), 32 * Waves, 0, s>>>(L, p.rc, p.h, p.down_part);
     check(hipGetLastError(), "routed down launch");
-    kernels::finish_down_rows_raw_kernel<DeviceLayer, kChunk><<<dim3(L.hidden / 128U, chunks * kRowChunk), 32, 0, s>>>(
+    kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, chunks * Chunk), 32, 0, s>>>(
         L, p.rc, p.down_part, v.raw);
     check(hipGetLastError(), "routed down finish launch");
 }
@@ -233,18 +236,20 @@ std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entri
     return routed_parts(layer, entries, nullptr).bytes;
 }
 
-void enqueue_routed(const RoutedView& v, void* stream) {
+template <int Chunk> static void enqueue_chunks(const RoutedView& v, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
     const RoutedParts p = routed_parts(*v.layer, entries, v.workspace);
     if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: routed workspace too small");
     switch (v.layer->bits) {
-    case 1: launch_routed<1>(v, p, s); break;
-    case 2: launch_routed<2>(v, p, s); break;
-    default: launch_routed<kernels::kMixedBits>(v, p, s); break;
+    case 1: launch_routed<1, Chunk>(v, p, s); break;
+    case 2: launch_routed<2, Chunk>(v, p, s); break;
+    default: launch_routed<kernels::kMixedBits, Chunk>(v, p, s); break;
     }
 }
+
+void enqueue_routed(const RoutedView& v, void* stream) { enqueue_chunks<kRowChunk>(v, stream); }
 
 // ---------------------------------------------------------------- Experts (engine bank)
 
@@ -262,6 +267,7 @@ Experts::Experts(Experts&& o) noexcept { *this = std::move(o); }
 Experts& Experts::operator=(Experts&& o) noexcept {
     if (this != &o) {
         release();
+        wmma_ = std::exchange(o.wmma_, false);
         banks_ = std::move(o.banks_);
         workspace_ = std::exchange(o.workspace_, nullptr);
         workspace_bytes_ = std::exchange(o.workspace_bytes_, 0U);
@@ -272,6 +278,7 @@ Experts& Experts::operator=(Experts&& o) noexcept {
 }
 
 void Experts::release() noexcept {
+    wmma_ = false;
     if (workspace_ != nullptr) (void)hipFree(workspace_);
     workspace_ = nullptr;
     workspace_bytes_ = 0;
@@ -320,14 +327,15 @@ Experts Experts::share(std::uint32_t max_rows) const {
     return out;
 }
 
-Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row) const {
-    if (!active() || !rows || rows > 1024U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
+Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma) const {
+    if (!active() || !rows || rows > 2048U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
     for (; rows > 64U; rows = smaller_pass(rows)) {
         const auto bytes = routed_workspace_bytes(banks_->layers.front(), rows * top_k_);
         if (bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) continue;
         Experts out;
         out.banks_ = banks_;
         out.top_k_ = top_k_;
+        out.wmma_ = wmma;
         out.max_rows_ = rows;
         out.workspace_bytes_ = bytes;
         const auto status = hipMalloc(&out.workspace_, bytes);
@@ -338,7 +346,9 @@ Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::ui
     if (const auto need = prefill_share_bytes(rows, slot_bytes_per_row); need > budget)
         std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller width; "
                      "allocated unchecked)\n", rows, static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget));
-    return share(rows);
+    auto out = share(rows);
+    out.wmma_ = wmma;
+    return out;
 }
 
 std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const {
@@ -396,7 +406,8 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
         v.raw = raw + std::size_t{r0} * top_k_ * L.hidden;
         v.workspace = workspace_;
         v.workspace_bytes = workspace_bytes_;
-        enqueue_routed(v, stream);
+        if (wmma_ && n >= 16U) enqueue_chunks<16>(v, stream);
+        else enqueue_routed(v, stream);
     }
 }
 
