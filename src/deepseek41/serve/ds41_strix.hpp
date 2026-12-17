@@ -70,6 +70,7 @@ class HipTierSite {
 public:
     HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice);
     ~HipTierSite();
+    static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);

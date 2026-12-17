@@ -30,6 +30,47 @@ const serve::Json& field(const serve::Json& j, const char* name) {
     return *v;
 }
 
+using Descriptor = std::unique_ptr<ts_desc, decltype(&ts_desc_free)>;
+serve::Json read_descriptor(const std::filesystem::path& path, Descriptor& desc, std::string& identity, bool slim) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open native expert descriptor");
+    const std::string text{std::istreambuf_iterator<char>(input), {}};
+    auto doc = serve::parse_json(text);
+    const auto& banks = field(doc, "layers").as_array();
+    if (banks.size() != layers) throw std::invalid_argument("native experts require 40 layers");
+    for (unsigned i = 0; i < layers; ++i) {
+        const auto& parts = field(banks[i], "parts").as_array();
+        if (parts.size() != 1 || field(parts.front(), "format").as_string() != "x-ds41-mxfp4-b17" ||
+            field(banks[i], "index").as_int() != i || field(banks[i], "top_k").as_int() != top_k ||
+            field(banks[i], "n_units").as_int() != experts || field(parts.front(), "bytes").as_int() != 3 * matrix)
+            throw std::invalid_argument("native experts require DS41 b17 w1/w2/w3 units");
+    }
+    if (slim) {
+        const auto& files = field(doc, "sources").as_array();
+        if (files.size() != layers) throw std::invalid_argument("native slim source count");
+        for (unsigned i = 0; i < layers; ++i) {
+            const auto& part = field(banks[i], "parts").as_array().front();
+            if (field(part, "source").as_int() != i || field(part, "offset").as_int() != 0 ||
+                field(part, "stride").as_int() != 3 * matrix ||
+                std::filesystem::file_size(field(files[i], "path").as_string()) != experts * 3 * matrix)
+                throw std::invalid_argument("invalid native slim bank");
+        }
+    }
+    ts_desc* d = nullptr;
+    require_ts(ts_desc_from_json(text.data(), text.size(), &d));
+    desc.reset(d);
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+    identity = "ds41-native-b17-v1-" + std::to_string(hash);
+    return doc;
+}
+}
+
+std::string HipTierSite::slim_identity(const std::filesystem::path& path) {
+    Descriptor desc(nullptr, ts_desc_free);
+    std::string identity;
+    read_descriptor(path, desc, identity, true);
+    return identity;
 }
 struct HipTierSite::State {
     std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
@@ -65,25 +106,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     auto& s = *state_;
     slice.validate();
     s.local_count = slice.count;
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("cannot open native expert descriptor");
-    const std::string text{std::istreambuf_iterator<char>(input), {}};
-    auto doc = serve::parse_json(text);
-    const auto& banks = field(doc, "layers").as_array();
-    if (banks.size() != layers) throw std::invalid_argument("native experts require 40 layers");
-    for (unsigned i = 0; i < layers; ++i) {
-        const auto& parts = field(banks[i], "parts").as_array();
-        if (parts.size() != 1 || field(parts.front(), "format").as_string() != "x-ds41-mxfp4-b17" ||
-            field(banks[i], "index").as_int() != i || field(banks[i], "top_k").as_int() != top_k ||
-            field(banks[i], "n_units").as_int() != experts || field(parts.front(), "bytes").as_int() != 3 * matrix)
-            throw std::invalid_argument("native experts require DS41 b17 w1/w2/w3 units");
-    }
-    ts_desc* d = nullptr;
-    require_ts(ts_desc_from_json(text.data(), text.size(), &d));
-    s.desc.reset(d);
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
-    s.identity = "ds41-native-b17-v1-" + std::to_string(hash);
+    auto doc = read_descriptor(path, s.desc, s.identity, false);
+    auto* d = s.desc.get();
     if (slice.world == 2) {
         for (auto& [key, value] : doc.as_object())
             if (key == "layers")
@@ -106,6 +130,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             free = std::min(free, kib * 1024U);
             break;
         }
+    // The drafter and remaining serving workspaces are allocated after this
+    // site. Neither recipe can see those allocations in hipMemGetInfo yet.
+    constexpr std::size_t deferred = 16ULL << 30;
+    if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
+    free -= deferred;
     ts_budget b;
     ts_options o;
     std::vector<std::uint32_t> hot(layers * slice.count);
@@ -127,6 +156,10 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
     ts_plan_totals totals{};
     ts_plan_get_totals(raw, &totals);
+#ifdef STRIX_HIP_TIER_BUFFERED
+    // Without a staging adapter Linux direct reads can fail on HIP pages.
+    o.direct_io = 0;
+#endif
     require_hip(hipGetDevice(&o.device));
     // The prior is bound to the sliced descriptor (including file offsets).
     // ts_open validates its identity and copies the table.

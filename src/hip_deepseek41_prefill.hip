@@ -1578,6 +1578,9 @@ bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
 // A slim target's routed banks when the batch forward lends its K2 bank: the same pack (STRIX_DS41_K2_PACK) binds every
 // layer (validate_prefill_target); else the rot-lut overlay and mask as before.
 SlimRoutedBinder prefill_slim_binder(const PrefillOptions& o) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (o.native) return [id = o.native->identity()](const Config&) { return id; };
+#endif
     return o.k2_experts != nullptr ? ds41::k2::slim_binder(ds41::k2::pack_from_env()) : SlimRoutedBinder{};
 }
 

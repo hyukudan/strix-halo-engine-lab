@@ -83,7 +83,17 @@ TargetModel validate_for_batch(const std::filesystem::path& gguf, const BatchFor
     namespace hy = strix::weight::hybrid_rot_lut;
     const hy::Overlay slim_probe = hy::process_request().on()
         ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-    return validate_batch_target(read_file(gguf), slim_probe, ds41::k2::slim_binder(k2_pack_for(options)));
+    const auto pack = k2_pack_for(options);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty())
+        return validate_batch_target(read_file(gguf), slim_probe, [&](const Config& c) {
+            if (c.num_hidden_layers != 40 || c.n_routed_experts != 384 || c.num_experts_per_tok != 6 ||
+                c.hidden_size != 5120 || c.moe_intermediate_size != 2304)
+                throw std::invalid_argument("native slim geometry");
+            return HipTierSite::slim_identity(options.native_experts);
+        });
+#endif
+    return validate_batch_target(read_file(gguf), slim_probe, ds41::k2::slim_binder(pack));
 }
 
 std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
