@@ -53,7 +53,8 @@ struct ReaderOptions {
 };
 
 // Shared default CLOCK payload cache budget for Engram row readers: min(MemAvailable / 64, requested MiB),
-// governed by STRIX_ENGRAM_PAYLOAD_CACHE_MIB (default 256 MiB, 0 disables caching, max 2048 MiB).
+// governed by STRIX_ENGRAM_PAYLOAD_CACHE_MIB (default 256 MiB, 0 disables caching, max 8192 MiB).
+// Larger budgets above 2048 MiB opt into using up to MemAvailable.
 [[nodiscard]] std::uint64_t default_payload_cache_budget(std::uint64_t default_mib = 256U);
 
 class RowReader {

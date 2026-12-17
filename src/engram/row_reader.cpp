@@ -97,7 +97,7 @@ struct RowReader::PayloadCache {
 
     PayloadCache(std::uint64_t budget, std::size_t row) : row_bytes(row) {
         // At most four index words per entry after rounding the table up to a power of two.
-        const std::size_t capacity = static_cast<std::size_t>(std::min<std::uint64_t>(budget / (entry_bytes(row) + 16U), 1U << 24U));
+        const std::size_t capacity = static_cast<std::size_t>(std::min<std::uint64_t>(budget / (entry_bytes(row) + 16U), 1U << 25U));
         if (capacity == 0) return;
         std::size_t size = 1;
         while (size < 2U * capacity) size *= 2U;
@@ -425,7 +425,7 @@ ReaderStats RowReader::stats() const {
 }
 
 std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
-    const auto mib = ::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", default_mib, 0U, 2048U);
+    const auto mib = ::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", default_mib, 0U, 8192U);
     if (mib == 0U) return 0U;
     std::uint64_t budget = mib << 20U;
 #if !defined(_WIN32)
@@ -434,7 +434,7 @@ std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
     std::uint64_t kib = 0;
     while (info >> key >> kib >> unit) {
         if (key == "MemAvailable:") {
-            budget = std::min<std::uint64_t>(budget, (kib * 1024ULL) / 64ULL);
+            budget = std::min<std::uint64_t>(budget, (kib * 1024ULL) / (mib > 2048U ? 1ULL : 64ULL));
             break;
         }
     }
