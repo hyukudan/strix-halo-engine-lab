@@ -136,6 +136,7 @@
 #include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/spec/selector/cohort_arms.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/weight/file_receipt.hpp"
 
@@ -213,7 +214,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
-                         "         --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -433,6 +434,7 @@ int main(int argc, char** argv) {
     std::uint32_t bank_keep = 0;
     try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
+    std::optional<bool> hybrid_request;
     bool suffix_truncate = true;
     bool staging_given = false, inclusive_given = false, overlap_given = false, gate_given = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
@@ -750,6 +752,8 @@ int main(int argc, char** argv) {
             if (disk_landings > 4096) usage("--disk-landings must be 0..4096");
         }
         else if (a == "--winpf") { winpf_on = true; winpf_off = false; }
+        else if (a == "--hybrid-proposer") hybrid_request = true;
+        else if (a == "--no-hybrid-proposer") hybrid_request = false;
         else if (a == "--no-suffix-truncate") suffix_truncate = false;
         else if (a == "--disk-prefetch" || a == "--no-disk-prefetch") {
             disk_explicit = true;
@@ -981,6 +985,8 @@ int main(int argc, char** argv) {
     if (native && (pairs || stream_pairs || !k2_arg.empty() || layers_arg != 40U || verify_n))
         usage("--native-experts needs all layers and excludes K2, rot-lut and GGUF --verify");
     if (native) session_config.off("native experts require a distinct state identity");
+    const bool hybrid_on = !baseline_arena && hybrid_request.value_or(
+        prof.name == rprof::Name::fast || prof.name == rprof::Name::turbo || (native && file_tier));
     if (native_fast && (!native || baseline_arena || (prof.name != rprof::Name::fast && prof.name != rprof::Name::turbo)))
         usage("--native-mxfp4-fast needs --native-experts and --profile fast or turbo without baseline");
     if (o.engram_cache_mb > 32768U) usage("--engram-cache-mb must be in 0..32768");
@@ -1323,6 +1329,7 @@ int main(int argc, char** argv) {
         field("ce_pacing", ce_pacing);
         field("wb_stream", wb_stream);
         field("file_tier", file_tier);
+        field("hybrid_proposer", hybrid_on);
         field("suffix_truncate", native && file_tier && suffix_truncate && !baseline_arena);
         const auto gib_str = [](double g) {
             if (g < 0) return std::string("auto");
@@ -1575,7 +1582,7 @@ int main(int argc, char** argv) {
     if (max_rows > 8U) usage("--max-rows 1..8");
     if (any_window && max_rows < 2U) usage("window phases need --max-rows >= 2");
     if (any_draft && draft_file.empty()) usage("spec / schats phases need --draft");
-    if (any_draft && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
+    if (any_draft && !hybrid_on && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
     if (pairs && (verify_n || any_exact || !any_chats || layers_arg != 40U || census))
         usage("--rot-lut-pack requires full chat phases without GGUF arena verification or census");
     if (k2_on && (verify_n || any_exact || census))
@@ -2172,6 +2179,7 @@ int main(int argc, char** argv) {
             to.disk_landings = tplan.three_tier ? landings : 0U;
             to.disk_queue = disk_queue;
             to.hits_first = hits_first;
+            to.marginal_shadow = census && native && !baseline_arena;
             to.diag = !timeline_out.empty() || census;
             to.disk_queue_adapt = disk_queue_adapt;
             to.bank_keep = bank_keep;
@@ -3020,11 +3028,19 @@ int main(int argc, char** argv) {
             double ms = 0, draft_ms = 0, verify_ms = 0, append_ms = 0, misses = 0, fetched = 0, prefetched = 0, covered = 0, lookups = 0;
         };
         const auto speculate = [&](std::uint32_t next, std::uint32_t count, const std::string& phase, bool compare, SpecTotals& tot,
-                                  strix::spec::CohortDraftArms* arms = nullptr) {
+                                  strix::spec::CohortDraftArms* arms = nullptr,
+                                  std::span<const std::uint32_t> prompt = {}) {
+            std::optional<strix::spec::HybridArbiter> hybrid;
+            if (hybrid_on && drafter && !fixed_drafts) {
+                hybrid.emplace().commit(imported.tokens);
+                hybrid->commit(prompt);
+                hybrid->commit(std::span(&next, 1));
+            }
             const std::uint32_t begin = p.position(), end = begin + count;
             std::chrono::steady_clock::time_point prev_t0{};
             bool prev_counted = false;
             std::uint32_t prev_kept = 0;
+            strix::spec::MarginalMissCutter cutter;
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
@@ -3034,7 +3050,7 @@ int main(int argc, char** argv) {
             std::size_t prev_census_id = std::size_t(-1);
             const auto credit = [&](double cycle) {
                 if (census && prev_census_id != std::size_t(-1)) census_records[prev_census_id].cycle_ms = cycle;  // the previous window's full cycle
-                if (cycle > 0 && prev_rows > 0 && (!seeded || controller_learn)) {  // controller: verify[R] = the window's full cycle minus its draft step
+                if (cycle > 0 && prev_rows > 0 && prev_rows <= dspark_rows() && (!seeded || controller_learn)) {  // controller: verify[R] = the window's full cycle minus its draft step
                     ewma(costs.verify[prev_rows], costs.samples[prev_rows], std::max(0.0, cycle - prev_draft) * 1e-3);
                     controller.set_costs(costs);
                 }
@@ -3068,7 +3084,9 @@ int main(int argc, char** argv) {
                 bool probe_here = probe;
                 for (const auto& n : probe_names)
                     if (!n.empty() && (phase == n || phase.rfind(n + "#", 0) == 0)) probe_here = true;
-                const bool want = drafter && (fixed_drafts || probe_here || controller.draft_next());
+                const bool active = hybrid && !probe_here;
+                const bool launch = !active || hybrid->begin(std::min(max_rows, remaining) - 1U);
+                const bool want = launch && drafter && (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
                     : strix::spec::CohortDraftArms::Choice{};
@@ -3083,11 +3101,16 @@ int main(int argc, char** argv) {
                     k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d);
                     k = std::min({k, max_rows - 1U, remaining - 1U, strix::ds41::dspark::block_size});
                 }
+                if (active && drafted) k = controller.hybrid_depth(d, k);
                 const auto proposed = k;
                 if (drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
                     k = controller.safe_drafts(d, k, prev_verify * 1e-3, wait_per_row_ms * 1e-3);
+                const auto neural = k;
                 std::vector<std::uint32_t> rows{next};
-                for (std::uint32_t j = 1; j <= k; ++j) rows.push_back(d.tokens[j]);
+                const auto prefix = std::span<const std::uint32_t>(d.tokens).subspan(1, k);
+                const auto candidates = active ? hybrid->finish(prefix) : prefix;
+                rows.insert(rows.end(), candidates.begin(), candidates.end());
+                k = static_cast<unsigned>(candidates.size());
                 if (choice.source == strix::spec::Source::lookup) {
                     const auto copy = arms->copy();
                     rows.insert(rows.end(), copy.begin(), copy.end());
@@ -3097,6 +3120,8 @@ int main(int argc, char** argv) {
                 if (drafted && k && window_engram_prefetch) p.prefetch_engram(rows);
                 WindowTimes wt;
                 census_phase = phase;
+                auto* shadow = tier->marginal_shadow();
+                if (shadow) shadow->prices = cutter.prices();
                 const auto s = run_window(rows, wt);
                 const auto a = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                     std::span<const std::uint32_t>(rows).subspan(1), s.tokens));
@@ -3173,14 +3198,19 @@ int main(int argc, char** argv) {
                     arms->commit(emitted);
                     arms->observe(choice, emitted, win_ms);
                 }
-                if (drafted && k > 0) controller.observe(d, k, a);
+                if (hybrid) {
+                    if (active) hybrid->observe(a);
+                    hybrid->commit(std::span<const std::uint32_t>(s.tokens).first(kept));
+                    os << ",\"neural_prefix\":" << neural << ",\"retrieved\":" << k - neural;
+                }
+                if (drafted && neural) controller.observe(d, neural, std::min(neural, a));
                 // costs: draft = every draft step run (also when it chose no draft); verify[R] = the window's full cycle (start
                 // to the next start: target, commit, append, vocabulary, controller, JSON) minus its draft step, set when the
                 // next window starts (credit); extra = 0, so the no-draft alternative carries the same per-window work
                 if (drafted && (!seeded || controller_learn)) ewma(costs.draft, draft_samples, draft_ms * 1e-3);
                 costs.extra = 0.0F;
                 controller.set_costs(costs);
-                os << ",\"suffix_dropped\":" << (drafted ? proposed - k : 0U);
+                os << ",\"suffix_dropped\":" << (drafted ? proposed - neural : 0U);
                 os << ",\"cycle_prev_ms\":" << cycle << ",\"ms\":" << win_ms << ",\"draft_ms\":" << draft_ms << ",\"step_ms\":" << wt.step_ms << ",\"finish_ms\":" << wt.finish_ms
                    << ",\"boundary_ms\":" << wt.boundary_ms << ",\"append_ms\":" << append_ms << ",\"device_ms\":" << s.device_ms
                    << ",\"engram_wait_ms\":" << s.engram_wait_seconds * 1e3 << ",\"engram_wait_first_ms\":" << s.engram_wait_first_seconds * 1e3
@@ -3199,6 +3229,16 @@ int main(int argc, char** argv) {
                        << "],\"l1\":[" << wt.st.l1_issued << "," << wt.st.l1_used << "," << wt.st.l1_late << "," << wt.st.l1_reverted << "," << wt.st.l1_priced_out
                        << "," << wt.st.l1_skipped_ahead << "],\"budget_stops\":" << wt.st.prior_budget_stops << "}";
                 if (census) {
+                    if (shadow) {
+                        if (shadow->rows) {
+                            os << ",\"shadow_not_ready_by_depth\":[";
+                            for (unsigned j = 0; j < shadow->rows; ++j) os << (j ? "," : "") << shadow->cold[j];
+                            os << "],\"shadow_rows\":" << shadow->suggested
+                               << ",\"shadow_service_ms\":" << shadow->prices.service;
+                        }
+                        cutter.observe(static_cast<unsigned>(rows.size()), a, win_ms,
+                                       static_cast<double>(wt.st.disk_wait_ns) * 1e-6, wt.st.disk_reads);
+                    }
                     census_records[wt.census_id].append_ms = append_ms;
                     os << ",\"cycle_prev_id\":";
                     if (prev_census_id != std::size_t(-1)) os << prev_census_id; else os << "null";
@@ -3822,7 +3862,7 @@ int main(int argc, char** argv) {
                     outv.assign(1, next);  // the prompt's greedy token, then one output per committed row
                     spec_out = &outv;
                     std::optional<strix::spec::CohortDraftArms> arms;
-                    if (phases_arg == "auto") {
+                    if (phases_arg == "auto" && !(hybrid_on && drafter && !fixed_drafts)) {
                         constexpr auto capacity = strix::ds41::dspark::lookup_capacity;
                         arms.emplace(drafter != nullptr, capacity);
                         const auto history = std::span<const std::uint32_t>(imported.tokens);
@@ -3830,7 +3870,8 @@ int main(int argc, char** argv) {
                         arms->commit(std::span<const std::uint32_t>(sq.second).first(P));
                         arms->commit(std::span(&next, 1U));
                     }
-                    (void)speculate(next, chat_steps, name, false, tot, arms ? &*arms : nullptr);
+                    (void)speculate(next, chat_steps, name, false, tot, arms ? &*arms : nullptr,
+                                    std::span<const std::uint32_t>(sq.second).first(P));
                     spec_out = nullptr;
                     // fail fast: this speculative chat against its plain arm when that ran already
                     if (const auto* b = canonical_chat(c); b && !same_tokens(*b, outv)) {
@@ -4487,6 +4528,10 @@ int main(int argc, char** argv) {
                                     strix::patch_cuda_logits_row(row, vocab, stream, turn_guard->patch());
                                 };
                             }
+                            std::optional<strix::spec::HybridArbiter> turn_hybrid;
+                            if (hybrid_on && c.dspark && c.fixed) {
+                                turn_hybrid.emplace().commit(prompt_ids);
+                            }
                             sc::ProgressCadence decode_progress;std::uint32_t decode_windows=0;
                             for(std::uint32_t at=0;at<c.steps;) {
                                 std::vector<std::uint32_t> rows{next};
@@ -4498,10 +4543,20 @@ int main(int argc, char** argv) {
                                         io.logits_last_row = false;
                                     }
                                 }
-                                if(c.dspark&&!io.transform_last_row&&c.steps-at>1) {
-                                    DeviceScope ds(ddev);const auto d=drafter->draft(next);
-                                    k=std::min(c.fixed,c.steps-at-1);
-                                    for(std::uint32_t j=1;j<=k;++j)rows.push_back(d.tokens[j]);
+                                if (turn_hybrid) turn_hybrid->commit(std::span(&next, 1));
+                                const bool propose = c.dspark && !io.transform_last_row && c.steps-at > 1;
+                                if (propose) {
+                                    const auto cap = std::min({c.fixed, c.steps-at-1, strix::ds41::dspark::block_size});
+                                    strix::ds41::dspark::Draft d{};
+                                    if (!turn_hybrid || turn_hybrid->begin(cap)) {
+                                        DeviceScope ds(ddev);
+                                        d = drafter->draft(next);
+                                        k = cap;
+                                    }
+                                    const auto prefix = std::span<const std::uint32_t>(d.tokens).subspan(1, k);
+                                    const auto copy = turn_hybrid ? turn_hybrid->finish(prefix) : prefix;
+                                    rows.insert(rows.end(), copy.begin(), copy.end());
+                                    k = static_cast<unsigned>(copy.size());
                                 }
                                 if (k && window_engram_prefetch) p.prefetch_engram(rows);
                                 WindowTimes wt;const auto result=run_window(rows,wt);
@@ -4514,6 +4569,10 @@ int main(int argc, char** argv) {
                                 }
                                 session_request->session_output.insert(session_request->session_output.end(),rows.begin(),rows.begin()+kept);
                                 save_rows(rows,result,kept,true);p.commit_window(kept,next);
+                                if (turn_hybrid && propose) {
+                                    turn_hybrid->observe(accepted);
+                                    turn_hybrid->commit(std::span<const std::uint32_t>(rows).subspan(1, accepted));
+                                }
                                 if(c.dspark)append_committed(kept);at+=kept;f.emitted+=kept;
                                 if(decode_progress.ready(++decode_windows,at==c.steps))session_progress("decode",at,c.steps);
                             }

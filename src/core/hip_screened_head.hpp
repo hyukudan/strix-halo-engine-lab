@@ -163,7 +163,11 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
             const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
             const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);
             const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-            if constexpr (Bits < 8U) {
+            if constexpr (Bits == 6U) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j)
+                    inner = __fmaf_rn(static_cast<float>(screened_head::six_bit_code(base, 8U * u + j)), xv[j], inner);
+            } else if constexpr (Bits < 8U) {
                 using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
                 const unsigned word = *reinterpret_cast<const Word*>(base + sizeof(Word) * u);
 #pragma unroll
@@ -491,7 +495,11 @@ __device__ __forceinline__ void pass1_lanes_body(PlaneView plane, const float* x
         for (unsigned l = 0; l < Lanes; ++l) acc[l] = 0.0F;
         for (unsigned u = lane; u < units; u += 32U) {
             float q[8];
-            if constexpr (Bits < 8U) {
+            if constexpr (Bits == 6U) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j)
+                    q[j] = static_cast<float>(screened_head::six_bit_code(base, 8U * u + j));
+            } else if constexpr (Bits < 8U) {
                 using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
                 const unsigned word = *reinterpret_cast<const Word*>(base + sizeof(Word) * u);
 #pragma unroll

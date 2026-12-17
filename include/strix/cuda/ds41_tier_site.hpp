@@ -22,6 +22,7 @@
 
 #include "strix/cuda/ds41_moe.hpp"
 #include "strix/ds41_tier_stats.hpp"
+#include "strix/spec/marginal_miss_cutter.hpp"
 #include "strix/ds41_weight_read_options.hpp"
 
 #include <cuda_runtime.h>
@@ -102,6 +103,7 @@ struct TierSiteOptions {
     // keys by seed priority (then key order) take the pinned tier and the rest stay in the model file (read on demand,
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
+    bool marginal_shadow = false;
     bool hits_first = false;  // mixed routed windows only, frozen at open
     bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
     std::uint32_t bank_keep = 0;
@@ -172,6 +174,8 @@ public:
     void hint_window(const std::uint32_t* tokens, std::uint32_t rows);
     [[nodiscard]] bool winpf() const noexcept;
 
+    // Mapped census data, host access only between completed windows.
+    [[nodiscard]] ::strix::spec::MarginalMissCutter::Shadow* marginal_shadow() noexcept;
     void begin_token(cudaStream_t stream);
     void poll_landings();
     void finish_segments(cudaStream_t stream);

@@ -1,10 +1,12 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
 #include "strix/levers.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -121,6 +123,23 @@ double WindowController::probability(std::uint32_t depth, float confidence) cons
     for (std::uint32_t j = 0; j < block_size; ++j) bs += seen_[j][b], bh += hits_[j][b];
     const double q = (static_cast<double>(bh) + 1.0) / (static_cast<double>(bs) + 2.0);
     return (static_cast<double>(hits_[depth][b]) + 4.0 * q) / (static_cast<double>(seen_[depth][b]) + 4.0);
+}
+
+std::uint32_t WindowController::hybrid_depth(const Draft& draft, std::uint32_t limit) const {
+    limit = std::min(limit, block_size);
+    if (!(costs_.draft > 0) || !(costs_.verify[1] > 0)) return limit;
+    std::array<double, block_size> survival{};
+    double best = 1. / verify_cost(1);
+    std::uint32_t depth = 0;
+    for (unsigned j = 0; j < limit; ++j) {
+        survival[j] = probability(j, draft.confidence[j]);
+        const auto rate = window_rate(j + 1U, survival);
+        if (rate > best) {
+            depth = j + 1U;
+            best = rate;
+        }
+    }
+    return depth;
 }
 
 // Price before packing. Only a prefix is exported, so all later state and
@@ -654,13 +673,25 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     std::vector<std::uint32_t> out{t};
     const bool chaining = chain != nullptr && chain->on();
     if (chaining && !drafter.enable_chain(chain->context)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2: this drafter has no chained block");
+    std::optional<spec::HybridArbiter> hybrid;
+    if (policy.hybrid_proposer && !chaining) {
+        hybrid.emplace().commit(prompt);
+        hybrid->commit(first);
+    }
     while (out.size() < count) {
         t0 = clock::now();
-        const auto d = drafter.draft(t);
+        const bool launch = !hybrid || hybrid->begin(count - static_cast<unsigned>(out.size()));
+        const auto d = launch ? drafter.draft(t) : Draft{};
         st.draft_seconds += since(t0);
-        std::uint32_t k = policy.choose(d);
+        std::uint32_t k = launch ? policy.choose(d) : 0U;
         // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
         ChainDraft proposal = chain_draft(d, nullptr);
+        if (hybrid) {
+            if (policy.controller) k = policy.controller->hybrid_depth(d, k);
+            const auto copy = hybrid->finish(std::span(d.tokens).subspan(1, k));
+            std::copy(copy.begin(), copy.end(), proposal.tokens.begin() + 1);
+            k = static_cast<unsigned>(copy.size());
+        }
         bool chained = false;
         if (chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
             t0 = clock::now();
@@ -698,7 +729,9 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         const auto prefix = spec::prefix_acceptance(k, accepted, out.size() >= count);
         for (std::size_t j = 0; j < prefix.tested && j < block_size; ++j) ++st.reached_at_depth[j];
         // the window policy learns block 1 only (its depths 1..5); a chained window's block-1 part is a full window
-        policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), block_size), std::min(accepted, block_size));
+        const auto depth = hybrid ? hybrid->neural_count() : block_size;
+        if (launch) policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), depth), std::min(accepted, depth));
+        if (hybrid) hybrid->observe(accepted);
         if (chained) {
             ++st.chain_windows;
             st.chain_accepted += accepted;
@@ -711,6 +744,7 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         out.push_back(g);
         t0 = clock::now();
         drafter.append(rows, static_cast<std::uint32_t>(rows.size() / main_width));
+        if (hybrid) hybrid->commit(std::span(out).last(accepted + 1U));
         drafter.add_context(std::span<const std::uint32_t>(out).last(accepted + 1U));
         st.draft_seconds += since(t0);
         t = g;

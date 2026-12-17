@@ -16,6 +16,7 @@
 #include "strix/serve/json.hpp"
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
 #include "../../core/moe_resident_first.cuh"
+#include "../../core/marginal_miss.cuh"
 #endif
 
 #include "strix/bp_codec.hpp"
@@ -258,6 +259,9 @@ struct TierSite::Impl {
     using Hint = ::strix::cuda::core::RouteMailbox<kMaxPred>;
     Handle<Hint*, cudaFreeHost> hints;
     Hint* device_hints = nullptr;
+    using Shadow = ::strix::spec::MarginalMissCutter::Shadow;
+    Handle<Shadow*, cudaFreeHost> shadow;
+    Shadow* device_shadow = nullptr;
     unsigned next_hint = 2;
     std::uint64_t hint_ids = 0;
     DeviceBuffer<float> d_scores, d_pred_w;
@@ -487,6 +491,13 @@ struct TierSite::Impl {
 #ifdef SS_DG_DISK_TIER
         if (three_tier) {  // only then: a full pinned tier keeps the two-tier library path byte for byte
             so.dg_disk_tier = 1U;
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+            if (o.marginal_shadow) {
+                STRIX_CUDA_CHECK(cudaHostAlloc(&shadow.value, sizeof(Shadow), cudaHostAllocMapped));
+                *shadow.value = {};
+                STRIX_CUDA_CHECK(cudaHostGetDevicePointer(&device_shadow, shadow.value, 0));
+            }
+#endif
             // File speculation is host-only. A serial reader or zero landing
             // budget falls back to demand reads, never speculative arena slots.
 #ifdef SS_DG_LANDING
@@ -856,6 +867,13 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             hold.layer = g;
             if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
         } else {
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+            if (m.device_shadow && l < 8U && rows > 1U && rows <= ::strix::spec::MarginalMissCutter::max_rows) {
+                ::strix::cuda::core::marginal_miss_shadow<<<1, 32, 0, st>>>(
+                    permutation ? m.exported.get() : ids, rows, m.K, s.experts, ReadySlot{m.v, l}, m.device_shadow);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+            }
+#endif
             ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
         }
@@ -1059,6 +1077,10 @@ void TierSite::set_budgets(std::uint32_t spare_target, std::uint32_t prefetch_pe
     ts_check(ts_dg_set_budgets(impl_->c, spare_target, prefetch_per_layer, prefetch_per_token), "budgets");
 }
 
+::strix::spec::MarginalMissCutter::Shadow* TierSite::marginal_shadow() noexcept {
+    return impl_->shadow.value;
+}
+
 void TierSite::begin_token(cudaStream_t stream) {
     if (!impl_->groups.empty()) {
         for (auto& group : impl_->groups) group->begin_token(stream);
@@ -1068,6 +1090,7 @@ void TierSite::begin_token(cudaStream_t stream) {
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
     if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     m.release_prompt();
+    if (m.device_shadow) *m.shadow.value = Impl::Shadow{m.shadow.value->prices};
     if (m.device_hints) {
         m.next_hint = 2;
         for (unsigned g = 2; g < m.L; ++g) m.hints.value[g].count = 0;
