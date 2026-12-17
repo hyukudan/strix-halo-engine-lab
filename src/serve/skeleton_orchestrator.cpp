@@ -111,7 +111,16 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
     Children children;
     children.tickets.reserve(16);
     GenerationStats stats;
+    auto first_emit = start;
+    const auto accumulate = [&](const GenerationStats& part) {
+        stats.prefill_ms += part.prefill_ms;
+        stats.cached_tokens += part.cached_tokens;
+        stats.cycles += part.cycles;
+        stats.proposed += part.proposed;
+        stats.accepted += part.accepted;
+    };
     const auto emit = [&](std::span<const std::uint32_t> ids) {
+        if (!stats.generated_tokens) first_emit = std::chrono::steady_clock::now();
         if (!parent.publish_decode(request.prompt.size(), ids)) return false;
         stats.generated_tokens += ids.size();
         return true;
@@ -130,7 +139,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         }
         if (parent.cancelled()) return;
         if (!ticket->error().empty()) throw std::runtime_error(ticket->error());
-        if (!outline) stats = ticket->stats();
+        if (outline) accumulate(ticket->stats());
+        else stats = ticket->stats();
         children.tickets.clear();
     };
     const auto execute = [&] {
@@ -140,10 +150,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         const auto hint = tokenizer.encode("\nPlan the answer in the user's language. Return only a JSON array of 2 to " +
             std::to_string(k) + " independent section titles, or [] for a sequential task.\n", false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
-        planner.max_tokens = std::min(512U, request.max_tokens / 2);
-        if (planner.prompt.size() + planner.max_tokens > context) return single(request, nullptr);
+        planner.max_tokens = std::min(planner_max_tokens, request.max_tokens / 2);
+        if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context) return single(request, nullptr);
         Ids outline;
-        single(std::move(planner), &outline);
+        single(planner, &outline);
         if (parent.cancelled()) return;
         const auto stop = [&](auto id) {
             return std::find(request.stop_tokens.begin(), request.stop_tokens.end(), id) != request.stop_tokens.end();
@@ -162,7 +172,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (titles.empty() || titles.size() > k || spent + titles.size() > request.max_tokens)
             return single(request, nullptr);
 
-        Ids prefix = request.prompt;
+        Ids prefix = std::move(planner.prompt);
         prefix.insert(prefix.end(), thought.begin(), thought.end());
         if (thought.empty()) prefix.insert(prefix.end(), outline.begin(), outline.end());
         session::ParallelJob plan;
@@ -218,6 +228,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 if (!stream.push(i, ids, done)) return;
                 if (done) {
                     const auto child = ticket->stats();
+                    accumulate(child);
                     if (child.finish != "stop") stats.finish = child.finish;
                     stats.sampling = child.sampling;
                     ticket.reset();
@@ -225,7 +236,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
             }
         }
-        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const auto end = std::chrono::steady_clock::now();
+        if (stats.generated_tokens)
+            stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
+        const auto seconds = std::chrono::duration<double>(end - start).count();
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
         stats.engine_extra.emplace_back("effective_wall_tps",
             std::to_string(seconds > 0 ? static_cast<double>(stats.generated_tokens) / seconds : 0.0));
