@@ -1653,7 +1653,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
             else if (options.k2_experts && options.k2_experts->replaces(l)) {
                 step.identity = options.k2_experts->identity();
-                if (k2_wmma) step.identity += ":k21-wmma-f16-v2";
+                if (k2_wmma) step.identity += ":k21-wmma-f16-v1";
             }
         }
     }
@@ -2095,11 +2095,11 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const auto budget = room > pending ? room - pending : 0U;
         const auto slot_bytes = ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes;
         m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes, k2_wmma);
-        if (k2_wmma) std::fprintf(stderr, "ds41 k2 prefill: experimental k21-wmma-f16-v2 enabled\n");
+        if (k2_wmma) std::fprintf(stderr, "ds41 k2 prefill: experimental k21-wmma-f16-v1 enabled\n");
         m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
         // need: the requested width's workspace + raw slots; a width below the request means need > budget (budget = the
         // W4A4 memory's available bytes less shared weights still to load).
-        const auto need = options.k2_experts->prefill_share_bytes(rows, slot_bytes, k2_wmma);
+        const auto need = options.k2_experts->prefill_share_bytes(rows, slot_bytes);
         std::fprintf(stderr, "ds41 k2 prefill: requested=%u rows=%u bytes=%llu need=%llu budget=%llu (room %llu - pending %llu) raw=%s%s\n",
                      wanted, m.k2.max_rows(), static_cast<unsigned long long>(m.k2.workspace_bytes()),
                      static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget),
@@ -2224,7 +2224,7 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
     // the memory left: reserved here so a wide prefill piece cannot leave it to fall back to 64 rows per pass.
     if (o.k2_experts != nullptr && o.k2_experts->active())
         need += o.k2_experts->prefill_share_bytes(k2_prefill_rows(o),
-                                                  ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes, k2_prefill_wmma());
+                                                  ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes);
     return need;
 }
 std::string DevicePrefill::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }

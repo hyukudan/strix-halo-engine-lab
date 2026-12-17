@@ -262,7 +262,8 @@ __global__ __launch_bounds__(256) void scatter_routes_kernel(Layer L, const std:
     rc.order[rc.offsets[e] + atomicAdd(rc.cursor + e, 1U)] = i;
 }
 
-// One wave per expert keeps the WMMA route order deterministic.
+// One wave per expert. Keep the scalar tail on the same tokens across reruns:
+// atomic scatter can otherwise change which entries use WMMA.
 template <class Layer>
 __global__ __launch_bounds__(32) void stable_scatter_kernel(Layer L, const std::uint32_t* ids, unsigned entries, RouteChunks rc) {
     const unsigned lane = threadIdx.x, e = blockIdx.x;
@@ -276,30 +277,45 @@ __global__ __launch_bounds__(32) void stable_scatter_kernel(Layer L, const std::
     }
 }
 
-// Keep the FP32 wave tile live across LDS stages. Inactive rows still
-// participate in WMMA and never read unstaged inputs.
-using WaveSum = float __attribute__((ext_vector_type(8)));
-template <int Bits>
-__device__ __forceinline__ void accumulate_stage(const std::uint32_t* w, unsigned output, unsigned col, unsigned start,
-                                                unsigned channels, const _Float16* xs, unsigned n, unsigned lane, WaveSum& sum) {
-    using Reader = core::trellis::Fragment<Bits>;
-    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
-    const unsigned c = lane & 15U;
-    const Reader reader(static_cast<int>(c));
-    const unsigned tiles = channels / 16U;
-    const std::size_t pitch = (output / 16U) * (8U * Bits);
-    const auto* base = w + start / 16U * pitch + col * (8U * Bits);
-    std::uint32_t raw[Reader::kLoads];
-    reader.issue(base, raw);
-    for (unsigned k = 0; k < tiles; ++k) {
-        std::uint32_t norm[Reader::kNormalized], frag[8];
-        reader.normalize(raw, norm);
-        if (k + 1U < tiles) reader.issue(base + (k + 1U) * pitch, raw);
-        Reader::decode16(norm, frag);
-        Half16 a;
+// A full prefill chunk is one FP16 wave tile. Keep the existing split boundaries,
+// FP32 partial layout and finishes. Short chunks retain the scalar reduction tree.
+template <int Bits, int MaxR, int Depth>
+__device__ __forceinline__ void routed_split(const std::uint32_t* w, unsigned output, unsigned kt, unsigned splits,
+                                             unsigned col, unsigned split, unsigned channels, const _Float16* xs,
+                                             unsigned n, unsigned lane, float* part, std::size_t stride) {
+    if constexpr (MaxR == 16) {
+        if (n == 16U) {
+            using Reader = core::trellis::Fragment<Bits>;
+            using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+            using Float8 = float __attribute__((ext_vector_type(8)));
+            const unsigned c = lane & 15U;
+            const Reader reader(static_cast<int>(c));
+            const unsigned tiles = channels / 16U;
+            const std::size_t pitch = (output / 16U) * (8U * Bits);
+            const auto* base = w + split * tiles * pitch + col * (8U * Bits);
+            Float8 sum{};
+            std::uint32_t raw[Reader::kLoads];
+            reader.issue(base, raw);
+            for (unsigned k = 0; k < tiles; ++k) {
+                std::uint32_t norm[Reader::kNormalized], frag[8];
+                reader.normalize(raw, norm);
+                if (k + 1U < tiles) reader.issue(base + (k + 1U) * pitch, raw);
+                Reader::decode16(norm, frag);
+                Half16 a;
 #pragma unroll
-        for (unsigned j = 0; j < 16U; ++j) a[j] = c < n ? xs[c * channels + k * 16U + j] : _Float16{};
-        sum = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, frag), sum);
+                for (unsigned j = 0; j < 16U; ++j) a[j] = xs[c * channels + k * 16U + j];
+                sum = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, frag), sum);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j)
+                part[(2U * j + lane / 16U) * stride + col * 16U + c] = sum[j];
+            return;
+        }
+        for (unsigned r = 0; r < n; r += 4U)
+            expert_split_partials<Bits, 4, 4>(w, output, kt, splits, col, split, channels, xs + r * channels,
+                                              n - r < 4U ? n - r : 4U, lane, part + r * stride, stride);
+    } else {
+        expert_split_rows<Bits, MaxR, Depth>(w, output, kt, splits, col, split, channels, xs, n, lane, part, stride);
     }
 }
 
@@ -312,66 +328,29 @@ __global__ __launch_bounds__(32 * Waves) void gate_up_rows_kernel(Layer L, const
     if (c >= rc.counts[L.expert_count]) return;
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     const unsigned e = rc.chunk_expert[c], first = rc.chunk_first[c], n = rc.chunk_n[c];
-    if constexpr (MaxR == 16) {
-        static_assert(Waves == 8 && RowHalves % 128U == 0U);
-        const unsigned col = blockIdx.x * Waves + wave;
-        const std::uint16_t* suh = (m == 0 ? L.gate_suh : L.up_suh) + static_cast<std::size_t>(e) * L.hidden;
-        auto stage = [&](unsigned c0, unsigned width) {
-            const unsigned b0 = c0 / 128U, b1 = (c0 + width + 127U) / 128U, nb = b1 - b0;
-            // Each wave transforms whole 128-blocks of one row (the input transform's bits: RN16 on the store) and keeps the
-            // split's channels of the block in the row's compact LDS row.
-            for (unsigned t = wave; t < n * nb; t += Waves) {
-                const unsigned r = t / nb, b = b0 + t % nb;
-                const float* row = x + static_cast<std::size_t>(rc.order[first + r] / top_k) * L.hidden;
-                float v[4];
-                transform_values(row, suh, b * 128U, lane, v);
+    const unsigned splits = L.plan.gate_splits, split_ch = L.hidden / splits;
+    const std::uint16_t* suh = (m == 0 ? L.gate_suh : L.up_suh) + static_cast<std::size_t>(e) * L.hidden;
+    const unsigned c0 = split * split_ch, b0 = c0 / 128U, b1 = (c0 + split_ch + 127U) / 128U, nb = b1 - b0;
+    // Each wave transforms whole 128-blocks of one row (the input transform's bits: RN16 on the store) and keeps the
+    // split's channels of the block in the row's compact LDS row.
+    for (unsigned t = wave; t < n * nb; t += Waves) {
+        const unsigned r = t / nb, b = b0 + t % nb;
+        const float* row = x + static_cast<std::size_t>(rc.order[first + r] / top_k) * L.hidden;
+        float v[4];
+        transform_values(row, suh, b * 128U, lane, v);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned ch = b * 128U + lane + 32U * static_cast<unsigned>(j);
-                    if (ch >= c0 && ch < c0 + width) xs[r * width + (ch - c0)] = static_cast<_Float16>(v[j]);
-                }
-            }
-        };
-        WaveSum sum{};
-        for (unsigned start = 0; start < L.hidden; start += RowHalves) {
-            const unsigned width = L.hidden - start < RowHalves ? L.hidden - start : RowHalves;
-            stage(start, width);
-            __syncthreads();
-            with_matrix<Layer, Bits>(L, m == 0 ? L.gate : L.up, e, m, 0, [&](auto k, const std::uint32_t* w) {
-                accumulate_stage<decltype(k)::value>(w, L.local, col, start, width, xs, n, lane, sum);
-            });
-            __syncthreads();
+        for (int j = 0; j < 4; ++j) {
+            const unsigned ch = b * 128U + lane + 32U * static_cast<unsigned>(j);
+            if (ch >= c0 && ch < c0 + split_ch) xs[r * split_ch + (ch - c0)] = static_cast<_Float16>(v[j]);
         }
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) {
-            const unsigned r = 2U * j + lane / 16U;
-            if (r < n) gu_part[((first + r) * 2U + m) * L.local + col * 16U + lane % 16U] = sum[j];
-        }
-    } else {
-        const unsigned splits = L.plan.gate_splits, split_ch = L.hidden / splits;
-        const std::uint16_t* suh = (m == 0 ? L.gate_suh : L.up_suh) + static_cast<std::size_t>(e) * L.hidden;
-        const unsigned c0 = split * split_ch, b0 = c0 / 128U, b1 = (c0 + split_ch + 127U) / 128U, nb = b1 - b0;
-        // Each wave transforms whole 128-blocks of one row (the input transform's bits: RN16 on the store) and keeps the
-        // split's channels of the block in the row's compact LDS row.
-        for (unsigned t = wave; t < n * nb; t += Waves) {
-            const unsigned r = t / nb, b = b0 + t % nb;
-            const float* row = x + static_cast<std::size_t>(rc.order[first + r] / top_k) * L.hidden;
-            float v[4];
-            transform_values(row, suh, b * 128U, lane, v);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned ch = b * 128U + lane + 32U * static_cast<unsigned>(j);
-                if (ch >= c0 && ch < c0 + split_ch) xs[r * split_ch + (ch - c0)] = static_cast<_Float16>(v[j]);
-            }
-        }
-        __syncthreads();
-        const unsigned col = blockIdx.x * Waves + wave;
-        float* part = gu_part + ((static_cast<std::size_t>(first) * 2U + m) * splits + split) * L.local;
-        with_matrix<Layer, Bits>(L, m == 0 ? L.gate : L.up, e, m, 0, [&](auto k, const std::uint32_t* w) {
-            expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
-                                                               static_cast<std::size_t>(2U) * splits * L.local);
-        });
     }
+    __syncthreads();
+    const unsigned col = blockIdx.x * Waves + wave;
+    float* part = gu_part + ((static_cast<std::size_t>(first) * 2U + m) * splits + split) * L.local;
+    with_matrix<Layer, Bits>(L, m == 0 ? L.gate : L.up, e, m, 0, [&](auto k, const std::uint32_t* w) {
+        routed_split<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
+                                                           static_cast<std::size_t>(2U) * splits * L.local);
+    });
 }
 
 // grid (local / 128, max_chunks * MaxR), block 32: position first + r of chunk c.
@@ -410,7 +389,6 @@ __global__ __launch_bounds__(32) void finish_gate_up_rows_kernel(Layer L, RouteC
 }
 
 // grid (H / 16 / Waves, down_end - down_first, max_chunks), block 32 * Waves.
-// For full-K WMMA the output pointer addresses raw slots instead of partials.
 template <class Layer, int Bits, int MaxR, int Waves, int Depth, unsigned RowHalves>
 __global__ __launch_bounds__(32 * Waves) void down_rows_kernel(Layer L, RouteChunks rc, const _Float16* h, float* down_part) {
     alignas(16) __shared__ _Float16 xs[MaxR * RowHalves];
@@ -418,56 +396,20 @@ __global__ __launch_bounds__(32 * Waves) void down_rows_kernel(Layer L, RouteChu
     if (c >= rc.counts[L.expert_count]) return;
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     const unsigned e = rc.chunk_expert[c], first = rc.chunk_first[c], n = rc.chunk_n[c];
-    auto stage = [&](unsigned local0, unsigned split_ch) {
-        for (unsigned i = threadIdx.x; i < n * split_ch; i += 32U * Waves) {
-            const unsigned r = i / split_ch, k = i % split_ch;
-            xs[i] = h[static_cast<std::size_t>(first + r) * L.local + local0 + k];
-        }
-    };
-    if constexpr (MaxR == 16) {
-        static_assert(Waves == 8 && RowHalves % 128U == 0U);
-        const unsigned col = blockIdx.x * Waves + wave;
-        WaveSum sum{};
-        for (unsigned start = 0; start < L.local; start += RowHalves) {
-            const unsigned split_ch = L.local - start < RowHalves ? L.local - start : RowHalves;
-            stage(start, split_ch);
-            __syncthreads();
-            with_matrix<Layer, Bits>(L, L.down, e, 2U, 0, [&](auto k, const std::uint32_t* w) {
-                accumulate_stage<decltype(k)::value>(w, L.hidden, col, start, split_ch, xs, n, lane, sum);
-            });
-            __syncthreads();
-        }
-        // Exchange eight 16-column fragments for whole H128 blocks.
-        __shared__ float tile[16][128];
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j)
-            tile[2U * j + lane / 16U][wave * 16U + lane % 16U] = sum[j];
-        __syncthreads();
-        for (unsigned r = wave; r < n; r += Waves) {
-            float acc[4];
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) acc[j] = tile[r][lane + 32U * j];
-            hadamard128(acc, lane);
-            float* raw = down_part + static_cast<std::size_t>(rc.order[first + r]) * L.hidden;
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                const unsigned i = blockIdx.x * 128U + lane + 32U * j;
-                raw[i] = materialize(acc[j] * half_bits(L.down_svh[static_cast<std::size_t>(e) * L.hidden + i]));
-            }
-        }
-    } else {
-        const unsigned split = L.plan.down_first + blockIdx.y, splits = L.plan.down_splits, inter = L.inter;
-        const unsigned split_ch = inter / splits, local0 = split * split_ch - L.plan.down_k_tile0 * 16U;
-        stage(local0, split_ch);
-        __syncthreads();
-        const unsigned col = blockIdx.x * Waves + wave;
-        const std::uint64_t back_per_bit = static_cast<std::uint64_t>(L.plan.down_k_tile0) * (L.hidden / 16U) * 32U;
-        float* part = down_part + (static_cast<std::size_t>(first) * splits + split) * L.hidden;
-        with_matrix<Layer, Bits>(L, L.down, e, 2U, back_per_bit, [&](auto k, const std::uint32_t* w) {
-            expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
-                                                               static_cast<std::size_t>(splits) * L.hidden);
-        });
+    const unsigned split = L.plan.down_first + blockIdx.y, splits = L.plan.down_splits, inter = L.inter;
+    const unsigned split_ch = inter / splits, local0 = split * split_ch - L.plan.down_k_tile0 * 16U;
+    for (unsigned i = threadIdx.x; i < n * split_ch; i += 32U * Waves) {
+        const unsigned r = i / split_ch, k = i % split_ch;
+        xs[i] = h[static_cast<std::size_t>(first + r) * L.local + local0 + k];
     }
+    __syncthreads();
+    const unsigned col = blockIdx.x * Waves + wave;
+    const std::uint64_t back_per_bit = static_cast<std::uint64_t>(L.plan.down_k_tile0) * (L.hidden / 16U) * 32U;
+    float* part = down_part + (static_cast<std::size_t>(first) * splits + split) * L.hidden;
+    with_matrix<Layer, Bits>(L, L.down, e, 2U, back_per_bit, [&](auto k, const std::uint32_t* w) {
+        routed_split<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
+                                                           static_cast<std::size_t>(splits) * L.hidden);
+    });
 }
 
 // grid (H / 128, max_chunks * MaxR), block 32: raw[order[pos]] = H32(sum over ALL down splits in ascending order) * svh,

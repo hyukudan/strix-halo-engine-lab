@@ -106,7 +106,7 @@ struct RoutedParts {
     float* down_part = nullptr;
     std::size_t bytes = 0;
 };
-RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base, bool direct_down = false) {
+RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
     RoutedParts p;
     std::size_t at = 0;
     auto take = [&](std::size_t n) {
@@ -124,7 +124,7 @@ RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base
     p.rc.chunk_n = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
     p.gu_part = reinterpret_cast<float*>(take(4U * gu_part_floats(L, entries)));
     p.h = reinterpret_cast<_Float16*>(take(2U * std::size_t{entries} * L.local));
-    if (!direct_down) p.down_part = reinterpret_cast<float*>(take(4U * down_part_floats(L, entries)));
+    p.down_part = reinterpret_cast<float*>(take(4U * down_part_floats(L, entries)));
     p.bytes = at;
     return p;
 }
@@ -146,20 +146,18 @@ template <int Bits, int Chunk> void launch_routed(const RoutedView& v, const Rou
     if constexpr (Chunk == 16)
         kernels::stable_scatter_kernel<DeviceLayer><<<L.expert_count, 32, 0, s>>>(L, v.ids, entries, p.rc);
     check(hipGetLastError(), "route launches");
-    kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, Chunk == 16 ? 512U : kRowHalves>
+    kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
         <<<dim3(L.local / 16U / Waves, L.plan.gate_splits, chunks * 2U), 32 * Waves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
     check(hipGetLastError(), "routed gate/up launch");
     kernels::finish_gate_up_rows_kernel<DeviceLayer, Chunk><<<dim3(L.local / 128U, chunks * Chunk), 32, 0, s>>>(
         L, p.rc, v.swiglu_limit, p.gu_part, p.h);
     check(hipGetLastError(), "routed finish launch");
-    kernels::down_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, Chunk == 16 ? 256U : kRowHalves>
-        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, chunks), 32 * Waves, 0, s>>>(L, p.rc, p.h, Chunk == 16 ? v.raw : p.down_part);
+    kernels::down_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
+        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, chunks), 32 * Waves, 0, s>>>(L, p.rc, p.h, p.down_part);
     check(hipGetLastError(), "routed down launch");
-    if constexpr (Chunk != 16) {
-        kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, chunks * Chunk), 32, 0, s>>>(
-            L, p.rc, p.down_part, v.raw);
-        check(hipGetLastError(), "routed down finish launch");
-    }
+    kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, chunks * Chunk), 32, 0, s>>>(
+        L, p.rc, p.down_part, v.raw);
+    check(hipGetLastError(), "routed down finish launch");
 }
 
 }  // namespace
@@ -243,7 +241,7 @@ template <int Chunk> static void enqueue_chunks(const RoutedView& v, void* strea
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
-    const RoutedParts p = routed_parts(*v.layer, entries, v.workspace, Chunk == 16);
+    const RoutedParts p = routed_parts(*v.layer, entries, v.workspace);
     if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: routed workspace too small");
     switch (v.layer->bits) {
     case 1: launch_routed<1, Chunk>(v, p, s); break;
@@ -330,22 +328,11 @@ Experts Experts::share(std::uint32_t max_rows) const {
     return out;
 }
 
-// The single-rank bank owns all K tiles. Never mutate the shared decode plan.
-static DeviceLayer wmma_layer(DeviceLayer layer) {
-    layer.plan.gate_splits = layer.plan.down_splits = layer.plan.down_end = 1U;
-    return layer;
-}
-
 Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma) const {
     if (!active() || !rows || rows > 2048U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
-    for (;; rows = smaller_pass(rows)) {
-        const auto bytes = prefill_share_bytes(rows, 0, wmma);
-        if (bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) {
-            if (rows > 64U) continue;
-            const auto need = prefill_share_bytes(rows, slot_bytes_per_row, wmma);
-            std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller width; "
-                         "allocated unchecked)\n", rows, static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget));
-        }
+    for (; rows > 64U; rows = smaller_pass(rows)) {
+        const auto bytes = routed_workspace_bytes(banks_->layers.front(), rows * top_k_);
+        if (bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) continue;
         Experts out;
         out.banks_ = banks_;
         out.top_k_ = top_k_;
@@ -354,19 +341,20 @@ Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::ui
         out.workspace_bytes_ = bytes;
         const auto status = hipMalloc(&out.workspace_, bytes);
         if (status == hipSuccess) return out;
-        if (rows <= 64U || status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
+        if (status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
         if (const auto last = hipGetLastError(); last != status) check(last, "prefill routed workspace retry");
     }
+    if (const auto need = prefill_share_bytes(rows, slot_bytes_per_row); need > budget)
+        std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller width; "
+                     "allocated unchecked)\n", rows, static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget));
+    auto out = share(rows);
+    out.wmma_ = wmma;
+    return out;
 }
 
-std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row, bool wmma) const {
+std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const {
     if (!active()) return 0U;
-    const auto& layer = banks_->layers.front();
-    // Short passes (including the last pass) retain the scalar split plan.
-    auto bytes = routed_workspace_bytes(layer, std::min(rows, wmma ? 15U : rows) * top_k_);
-    if (wmma && rows >= 16U)
-        bytes = std::max(bytes, routed_parts(wmma_layer(layer), rows * top_k_, nullptr, true).bytes);
-    return bytes + std::uint64_t{rows} * slot_bytes_per_row;
+    return routed_workspace_bytes(banks_->layers.front(), rows * top_k_) + std::uint64_t{rows} * slot_bytes_per_row;
 }
 
 bool Experts::replaces(std::uint32_t layer) const noexcept {
@@ -431,13 +419,8 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
         v.raw = raw + std::size_t{r0} * top_k_ * L.hidden;
         v.workspace = workspace_;
         v.workspace_bytes = workspace_bytes_;
-        if (wmma_ && n >= 16U) {
-            const auto full = wmma_layer(L);
-            v.layer = &full;
-            enqueue_chunks<16>(v, stream);
-        } else {
-            enqueue_routed(v, stream);
-        }
+        if (wmma_ && n >= 16U) enqueue_chunks<16>(v, stream);
+        else enqueue_routed(v, stream);
     }
 }
 

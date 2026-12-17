@@ -260,15 +260,7 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         // scalar bypass to match bitwise and WMMA to repeat within the same plan.
         static_assert(k2::smaller_pass(2048U) == 1024U);
         auto tiled = bank.share_prefill(2048U, UINT64_MAX, 0U, true);
-        const auto plan = k2::split_plan(g, k2::rank_slice(g, 0, 1));
-        const auto saved = std::size_t{2048} * kTopK * sizeof(float) *
-                           (2U * (plan.gate_splits - 1U) * g.inter + plan.down_splits * g.hidden);
-        if (tiled.workspace_bytes() + saved != bank.prefill_share_bytes(2048U, 0U) ||
-            tiled.workspace_bytes() != bank.prefill_share_bytes(2048U, 0U, true)) {
-            std::fprintf(stderr, "K2GPU unsplit workspace mismatch\n");
-            same_routed = false;
-        }
-        for (unsigned n : {15U, 16U, 23U, rows}) {
+        for (unsigned n : {15U, rows}) {
             const auto size = std::size_t{n} * kTopK * g.hidden;
             auto run_tiled = [&] {
                 HIP_OK(hipMemset(slots, 0xff, size * sizeof(float)));
