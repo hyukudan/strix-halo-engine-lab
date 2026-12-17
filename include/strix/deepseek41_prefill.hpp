@@ -47,6 +47,9 @@ namespace strix::hip_rot_lut { struct MatrixView; }
 namespace strix::deepseek41 {
 
 struct PrefillOptions {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    class HipTierSite* native = nullptr;
+#endif
     bool fp16_dense = false;          // non-exact, optional hipBLASLt backend
     bool prompt_q8_f16 = false;       // explicit FP16 WMMA on full Q8_0 projection views
     bool bf16_attention = false;      // non-exact, prefill only, independent of dense

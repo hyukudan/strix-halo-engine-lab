@@ -6,6 +6,11 @@
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
 // differs is where each row's state lives: per request (slot) instead of one sequence. See the header.
 namespace strix::deepseek41 {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+spec::ExpertWindow BatchForward::native_price() const {
+    return impl_->native ? impl_->native->price() : spec::ExpertWindow{};
+}
+#endif
 namespace {
 
 // One definition of each row constant: the host plan (strix/deepseek41_batch_rows.hpp) names the launch parts of the
@@ -89,6 +94,9 @@ std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+           (impl_->native ? ";" + impl_->native->identity() : std::string{}) +
+#endif
            impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity +
            (impl_->shared_mode == 2 ? ";ds41-shared-k2-v1" : "") +
            (impl_->k2.active() ? ";" + impl_->k2.identity() : std::string{}) + impl_->dense_u6_suffix;
@@ -1105,6 +1113,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 }
                 // TP: this rank's rows of q_b and wo_a (the upper or lower half); wo_b is read by K-halves of every row
                 if (tp && w.ends_with("attn_output_b.weight")) continue;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                if (m.native && w.ends_with("_exps.weight")) continue;
+#endif
                 if (m.prefetch_stream != nullptr && !m.weights.contains(w)) continue;
                 const auto& d = m.weights.at(w);
                 // A contiguous prefetch of down would also fetch the peer's K blocks.
@@ -1939,6 +1950,28 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             const std::uint64_t down_row = m.expert_tp ? ds41::expert_tp::device_down_row_bytes() : row_bytes(ds41::WeightFormat::q2_k, I);
             const std::uint64_t gate_stride = gate_row * EI, down_stride = down_row * H;
             ds41::GateUpView gu;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            if (m.native) {
+                gu.hidden = H;
+                gu.inter = EI;
+                gu.routes = gate_routes;
+                gu.codes = m.codes.p;
+                gu.deltas = m.deltas.p;
+                gu.limit = static_cast<float>(c.swiglu_limit);
+                gu.act_codes = m.act_codes.p;
+                gu.act_deltas = m.act_deltas.p;
+                gu.act_sums = m.act_sums.p;
+                ds41::RoutesProductView down;
+                down.width = EI;
+                down.outputs = H;
+                down.routes = down_routes;
+                down.codes = m.act_codes.p;
+                down.deltas = m.act_deltas.p;
+                down.out = m.raw.p;
+                m.native->decode(layer, m.ids.p, R, gu, down, st);
+                break;
+            }
+#endif
             gu.gate = m.dev(s.weights[0]) - gate_stride * m.expert_first;
             gu.up = m.dev(s.weights[1]) - gate_stride * m.expert_first;
             gu.expert_stride_bytes = gate_stride;

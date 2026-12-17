@@ -665,6 +665,10 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
         if (nlookup == 0U) given.clear();
         stats_.lookup_seconds += since(t_lookup);
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (const auto price = target_.native_price(); price.bytes_per_second > 0.0)
+        controller_.set_expert_window(price);
+#endif
     // stage 1: who drafts (the first decode step of every request count is plain: its cost is measured first)
     std::vector<bool> drafting(nd, false);
     std::uint32_t budget1 = budget - lookup_rows;

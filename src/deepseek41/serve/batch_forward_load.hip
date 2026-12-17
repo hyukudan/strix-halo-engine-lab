@@ -51,6 +51,11 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
 // ledger, the host sizing and the prefill's binding read this one switch.
 std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
     auto pack = ds41::k2::pack_from_env();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty() && (options.world != 1 || options.first_layer || options.layers != 40 ||
+        !pack.empty() || strix::weight::hybrid_rot_lut::process_request().on()))
+        throw std::invalid_argument("native b17 requires single transport, all layers and no other expert pack");
+#endif
     if (!pack.empty() && options.world != 1U && options.world != 2U)
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node or two expert-parallel ranks");
     if (!pack.empty() && options.world == 2U && ds41::expert_tp::decode_enabled(options.world, ds41::expert_tp::inter, false))
@@ -86,6 +91,9 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
     const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
         if (hybrid_head && n == "output.weight") continue;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!options.native_experts.empty() && n.ends_with("_exps.weight")) continue;
+#endif
         if (k2_skips(k2_pack, n)) continue;  // trellis routed bank (its own term, hybrid_bytes_for)
         if (routed_plan != nullptr && ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(*routed_plan, n)) continue;
         if (replaced.contains(n)) continue;  // trellis prefill binding: no Q8_0 copy (the trellis bytes are their own term)
@@ -557,6 +565,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.trellis_replaced = trellis_replaced_names(m.plan, options);
     const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!options.native_experts.empty() && n.ends_with("_exps.weight")) continue;
+#endif
         if (k2_skips(k2_pack, n)) continue;  // plan-time skip: replaced by the trellis routed bank (STRIX_DS41_K2_EXPERTS)
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         if (n == "output.weight" && !m.hybrid_head.empty()) continue;
@@ -1318,6 +1329,16 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.keepalive = ::strix::device::HipDispatchKeepalive::make(keepalive);
         std::fprintf(stderr, "ds41 %s\n", ::strix::device::keepalive_receipt(keepalive).c_str());
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty()) {
+        if (m.segment_graphs || c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
+            c.n_routed_experts != 384 || c.num_experts_per_tok != 6)
+            throw std::invalid_argument("native b17 requires DS41 Flash geometry and uncaptured execution");
+        m.native = std::make_unique<HipTierSite>(options.native_experts);
+        for (auto& step : m.plan.steps)
+            if (step.op == Op::routed_experts) step.identity = m.native->identity();
+    }
+#endif
     load_seconds_ = seconds_since(t_load);
 }
 
@@ -1325,6 +1346,9 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     const auto& m = *impl_;
     if (out.rank != m.options.rank || out.world != m.options.world)
         throw std::invalid_argument("ds41 prefill: mismatched batch partition");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    out.native = m.native.get();
+#endif
     out.shared_weights = file_form_weights();
     out.group_seed_consumer_stream = stream();
     out.shared_router_bf16.clear();

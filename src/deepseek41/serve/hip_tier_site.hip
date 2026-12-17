@@ -1,0 +1,202 @@
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+#include <hip/hip_runtime.h>
+#include "ds41_strix.hpp"
+#include "strix/serve/json.hpp"
+#include <recipes/ds41_strix.hpp>
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <mutex>
+#include <numeric>
+#include <stdexcept>
+
+namespace strix::deepseek41 {
+namespace {
+constexpr unsigned layers = 40, experts = 384, top_k = 6;
+constexpr unsigned rows_per_part = TS_DG_MAX_IDS / top_k;
+constexpr unsigned ids_per_part = rows_per_part * top_k;
+constexpr std::uint64_t matrix = 5120ULL * 2304 / 32 * 17;
+void require_ts(ts_status status) {
+    if (status != TS_OK) throw std::runtime_error(std::string("native experts: ") + ts_last_error());
+}
+void require_hip(hipError_t status) {
+    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+}
+const serve::Json& field(const serve::Json& j, const char* name) {
+    const auto* v = j.find(name);
+    if (!v) throw std::invalid_argument(std::string("native descriptor missing ") + name);
+    return *v;
+}
+
+}
+struct HipTierSite::State {
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
+    std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
+    ts_dg_device_view view{};
+    std::mutex boundary;
+    std::uint8_t* ready = nullptr;
+    std::array<double, layers> hits{};
+    double bandwidth = 0;
+    std::string identity;
+    unsigned held = layers;
+    ~State() { if (ready) (void)hipFree(ready); }
+    void pin(unsigned layer) {
+        std::array<int32_t, experts> ids{};
+        std::iota(ids.begin(), ids.end(), 0);
+        require_ts(ts_dg_make_resident(ctx.get(), static_cast<int>(layer), ids.data(), experts));
+    }
+};
+HipTierSite::~HipTierSite() = default;
+HipTierSite::HipTierSite(const std::filesystem::path& path) : state_(std::make_unique<State>()) {
+    auto& s = *state_;
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open native expert descriptor");
+    const std::string text{std::istreambuf_iterator<char>(input), {}};
+    const auto doc = serve::parse_json(text);
+    const auto& banks = field(doc, "layers").as_array();
+    if (banks.size() != layers) throw std::invalid_argument("native experts require 40 layers");
+    for (unsigned i = 0; i < layers; ++i) {
+        const auto& parts = field(banks[i], "parts").as_array();
+        if (parts.size() != 1 || field(parts.front(), "format").as_string() != "x-ds41-mxfp4-b17" ||
+            field(banks[i], "index").as_int() != i || field(banks[i], "top_k").as_int() != top_k ||
+            field(banks[i], "n_units").as_int() != experts || field(parts.front(), "bytes").as_int() != 3 * matrix)
+            throw std::invalid_argument("native experts require DS41 b17 w1/w2/w3 units");
+    }
+    ts_desc* d = nullptr;
+    require_ts(ts_desc_from_json(text.data(), text.size(), &d));
+    s.desc.reset(d);
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+    s.identity = "ds41-native-b17-v1-" + std::to_string(hash);
+    require_hip(hipMalloc(&s.ready, experts));
+    std::size_t free = 0, total = 0;
+    require_hip(hipMemGetInfo(&free, &total));
+    // On UMA the device aperture can exceed remaining physical memory.
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key, unit;
+    std::size_t kib = 0;
+    while (meminfo >> key >> kib >> unit)
+        if (key == "MemAvailable:") {
+            free = std::min(free, kib * 1024U);
+            break;
+        }
+    ts_budget b;
+    ts_options o;
+    std::vector<std::uint32_t> hot(layers * experts);
+    // Without a trace, distribute the startup prefix evenly over layers.
+    for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * experts + i / layers;
+    ts_plan* raw = nullptr;
+    require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
+    std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
+    // make_resident preserves the dynamic spare target. Both holds must
+    // fit in the planned resident count alone, excluding ring and spares.
+    ts_plan_totals totals{};
+    ts_plan_get_totals(raw, &totals);
+    if (totals.n_resident < 2 * experts)
+        throw std::runtime_error("native experts: insufficient UMA for two held layers");
+    require_hip(hipGetDevice(&o.device));
+    ts_ctx* ctx = nullptr;
+    require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
+    s.ctx.reset(ctx);
+    require_ts(ts_dg_get_device_view(ctx, &s.view));
+    if (s.view.n_parts != 1 || s.view.parts[0].bytes != 3 * matrix || s.view.n_gated != layers)
+        throw std::runtime_error("native slot geometry mismatch");
+    for (int i = 0; i < static_cast<int>(layers); ++i)
+        if (ts_dg_gated_index(ctx, i) != i) throw std::runtime_error("native layer mapping mismatch");
+    s.hits.fill(1.0);
+}
+const std::string& HipTierSite::identity() const { return state_->identity; }
+ds41::PrefillMoeWeights HipTierSite::weights(unsigned layer, float limit) const {
+    const auto& v = state_->view;
+    const auto* base = static_cast<const std::uint8_t*>(v.parts[0].base);
+    ds41::PrefillMoeWeights w;
+    w.gate_up_format = w.down_format = ds41::WeightFormat::mxfp4;
+    w.gate = base;
+    w.down = base + matrix;
+    w.up = base + 2 * matrix;
+    w.hidden = 5120;
+    w.inter = 2304;
+    w.limit = limit;
+    w.gate_row_bytes = w.hidden / 32 * 17;
+    w.down_row_bytes = w.inter / 32 * 17;
+    w.resident = {v.slot_of, v.unit_base, v.abort, v.absent_err, v.parts[0].stride, layer, v.guard_slot};
+    return w;
+}
+void HipTierSite::hold(unsigned layer) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if (s.held == layer) return;
+    if (s.held != layers) require_ts(ts_dg_keep(s.ctx.get(), static_cast<int>(s.held), nullptr, 0));
+    s.pin(layer);
+    s.held = layer;
+}
+void HipTierSite::advance(unsigned layer, unsigned end, void* stream) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if (s.held != layer) throw std::logic_error("native prefill lost its held layer");
+    // Current readers retain their slots throughout the next layer's I/O.
+    if (layer + 1 < end) s.pin(layer + 1);
+    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+    require_ts(ts_dg_keep(s.ctx.get(), static_cast<int>(layer), nullptr, 0));
+    s.held = layer + 1 < end ? layer + 1 : layers;
+}
+spec::ExpertWindow HipTierSite::price() const {
+    std::lock_guard lock(state_->boundary);
+    return spec::ExpertWindow::streamed(experts, top_k, 3 * matrix, state_->hits, state_->bandwidth);
+}
+void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
+                         ds41::GateUpView gate, ds41::RoutesProductView down, void* stream) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    auto* ctx = s.ctx.get();
+    const auto queue = static_cast<hipStream_t>(stream);
+    const int g = static_cast<int>(layer);
+    const auto w = weights(layer, gate.limit);
+    gate.gate = w.gate;
+    gate.up = w.up;
+    gate.row_bytes = w.gate_row_bytes;
+    gate.expert_stride_bytes = matrix;
+    down.weights = w.down;
+    down.row_bytes = w.down_row_bytes;
+    down.expert_stride_bytes = matrix;
+    gate.resident = down.resident = w.resident;
+    // A sliced prefill may yield to a decode between MoE chunks. A held
+    // layer is complete and cannot be exported as a layer token.
+    if (s.held == layer) {
+        ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+        ds41::enqueue_routes_product(w.down_format, down, stream);
+        require_hip(hipStreamSynchronize(queue));
+        s.hits[layer] = 1.0;
+        return;
+    }
+    gate.resident.ready = down.resident.ready = s.ready;
+    const unsigned count = rows * top_k;
+    const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
+    ts_dg_stats before{}, after{};
+    require_ts(ts_stats_dg(ctx, &before));
+    require_ts(ts_dg_begin_layer(ctx, g, parts));
+    require_ts(ts_dg_enqueue_begin(ctx, stream));
+    for (int p = 0; p < parts; ++p) {
+        const unsigned off = static_cast<unsigned>(p) * ids_per_part;
+        require_ts(ts_dg_enqueue_export_part(ctx, g, p, reinterpret_cast<const int32_t*>(ids + off),
+                                             static_cast<int>(std::min<unsigned>(ids_per_part, count - off)), stream));
+    }
+    ds41::enqueue_resident_snapshot(w.resident, experts, s.ready, stream);
+    for (bool hits : {true, false}) {
+        if (!hits)
+            for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
+        gate.resident.hits = down.resident.hits = hits;
+        ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+        ds41::enqueue_routes_product(w.down_format, down, stream);
+    }
+    require_ts(ts_dg_enqueue_end_layer(ctx, stream));
+    require_hip(hipStreamSynchronize(queue));
+    require_ts(ts_dg_end_rows(ctx, rows));
+    require_ts(ts_stats_dg(ctx, &after));
+    const auto lookups = after.lookups - before.lookups;
+    if (lookups) s.hits[layer] = 1.0 - static_cast<double>(after.misses - before.misses) / static_cast<double>(lookups);
+    if (after.disk_read_ns && after.disk_read_bytes)
+        s.bandwidth = static_cast<double>(after.disk_read_bytes) / static_cast<double>(after.disk_read_ns);
+}
+}
+#endif

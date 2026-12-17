@@ -552,6 +552,14 @@ void test_controller() {
 // Batch window controller: cost model, stage 1 (who drafts) and stage 2 (rows) under the row budget, exploration,
 // per-request survival, and a toy batch whose every request must end with its greedy tokens.
 void test_batch_controller() {
+    const std::array<double, 2> rates{1.0, 0.5};
+    const auto native = strix::spec::ExpertWindow::streamed(384, 6, 18800640, rates, 4.0);
+    expect(native.bytes_per_expert == 9400320 && native.bytes_per_second == 4e9,
+           "native traffic uses only cold units, full rank and decimal GB/s");
+    WindowController cold;
+    std::array<double, 40> misses{};
+    cold.set_native_io(misses, 1.0);
+    expect(!cold.draft_next(), "cold I/O can select plain decode without a sweep");
     const auto price = expert_window("expert:100");
     expect(price.marginal_bytes(1, 2) > price.marginal_bytes(5, 6) &&
            price.marginal_bytes(5, 6) > 1.4e9 && price.marginal_bytes(1, 2) < 1.6e9,

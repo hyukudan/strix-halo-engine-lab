@@ -14,9 +14,9 @@ arithmetic order; each was qualified exact and not slower on the two-node worklo
   The open descriptor owns file identity; model bytes must remain immutable for the reader's
   lifetime, as for resident weights. The cache never spans readers or model files.
 
-The payload cache budget includes its fixed entries and hash index. It is at most 1/64 of
-`MemAvailable` and 256 MiB. `STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB=0..256` can lower the
-budget; it does not enable the feature. Unavailable RAM information, invalid sizing, or
+The payload cache budget includes its fixed entries and hash index. The automatic limit is 1/64 of
+`MemAvailable` capped at 256 MiB. `STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB=0..8192` overrides the
+budget up to available RAM. It does not enable the feature. Unavailable RAM information, invalid sizing, or
 allocation failure disables the optional cache. Direct reads retain their existing aligned
 page buffers; the cache stores only useful row payloads. Duplicate outputs are copied only
 after every unique miss has completed successfully. Invalid row requests are rejected before
@@ -34,3 +34,34 @@ storage and byte identity with caching off at multiple worker counts. The trace 
 accepts one request per line of comma-separated token ids, resets hash history between
 requests, and checks every payload against an uncached reader. HIP attention tests check
 the layout against the host semantics, including segmented calls, combine modes and A8.
+
+## Native b17 experts on HIP (experimental)
+
+Build with `STRIX_ENABLE_HIP_RUNTIME=ON`, `STRIX_FAMILY_DEEPSEEK41=ON` and
+`STRIX_TIERSTREAM_DIR` pointing to a matching TierStream source tree with
+`recipes/ds41_strix.hpp` and the HIP device-gated API. Build TierStream with
+`TS_HIP=ON` in its `build-hip` directory or specify the matching archive with
+`-DSTRIX_TIERSTREAM_LIB=PATH`.
+
+```sh
+strix-deepseek41-serve MODEL.gguf --transport single \
+  --native-experts PACK/desc.json --dspark DSPARK.gguf --dspark-window controller
+```
+
+The GGUF supplies the validated target, trunk and Engram. Its routed tensors
+are skipped during upload. Use the same model revision for the immutable
+descriptor and files. The execution identity hashes the descriptor text only.
+Each of 40 layers has 384 units in router order, one b17 part per expert
+containing gate, down and up. Other routed packs and expert TP are excluded.
+
+The native route disables target graph capture. Decode processes a snapshot
+of ready slots before waiting for misses. The controller prices marginal cold
+experts using per-layer hits and cumulative bytes per read nanosecond.
+Prefill defaults to automatic row admission. Each admitted piece holds one
+layer across its MoE chunks and loads the next while current kernels finish.
+Prompts larger than the admitted capacity require multiple pieces.
+Explicit row and fixed-window settings remain available.
+
+Qualification is pending. Run the synthetic reversed-slot HIP prefill test,
+then compare tokens, logits and state with a contiguous b17 reference.
+Recheck GGUF, K2/K1 and rot-lut identities separately before promotion.

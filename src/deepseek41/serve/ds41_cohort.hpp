@@ -93,6 +93,7 @@ struct CohortDecoderConfig {
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
     spec::ExpertWindow expert_window{};
+    std::function<spec::ExpertWindow()> native_price;
     // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
     // the same collective calls. Off = one call per sampled row.
     bool sample_batch = false;
@@ -616,7 +617,7 @@ private:
 class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy {
 public:
     explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
-        : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows) {
+        : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows), native_price_(config.native_price) {
         controller_.set_expert_window(config.expert_window);
         if (config.native_calibration) controller_.seed_serving_prior();
     }
@@ -629,6 +630,10 @@ public:
         }
         const auto limit = std::min(request.room, dspark::BatchWindowController::max_window);
         if (fixed_rows_ != 0U) return limit > 1U;
+        if (native_price_) {
+            const auto price = native_price_();
+            if (price.bytes_per_second > 0.0) controller_.set_expert_window(price);
+        }
         return controller_.plan_drafts(std::span(&request.lane, 1U), std::span(&limit, 1U), limit).front();
     }
 
@@ -653,6 +658,7 @@ private:
     dspark::BatchWindowController controller_;
     std::vector<std::optional<std::uint64_t>> orders_;
     std::uint32_t fixed_rows_;
+    std::function<spec::ExpertWindow()> native_price_;
     dspark::Draft draft_{};
 };
 

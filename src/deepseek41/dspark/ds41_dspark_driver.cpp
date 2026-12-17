@@ -135,6 +135,15 @@ double WindowController::window_rate(std::uint32_t drafts, const std::array<doub
     return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
 }
 
+void WindowController::set_native_io(std::span<const double> hit_rates, double nvme_gbps) {
+    expert_ = spec::ExpertWindow::streamed(384, 6, 3.0 * 5120 * 2304 / 32 * 17, hit_rates, nvme_gbps);
+    if (expert_.bytes_per_second && expert_.bytes_per_expert) {
+        // Do not force a full cold verification sweep before pricing the first step.
+        sweep_ = block_size;
+        explore_ = false;
+    }
+}
+
 bool WindowController::draft_next() {
     explore_ = false;
     ++decisions_;

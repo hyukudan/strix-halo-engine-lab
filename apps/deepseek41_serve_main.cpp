@@ -243,6 +243,9 @@ using Clock = std::chrono::steady_clock;
 namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
 
 struct Args : strix::deepseek41::ServeCachePolicy {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::filesystem::path native_experts;
+#endif
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
     std::string group_id = "local";
@@ -417,6 +420,10 @@ std::uint32_t max_serve_slots(const Args& a) {
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
     strix::deepseek41::BatchForwardOptions o;
     o.allow_graphs = a.allow_graphs;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    o.native_experts = a.native_experts;
+    if (!o.native_experts.empty()) o.allow_graphs = false;
+#endif
     o.cohort_graphs = a.cohort();
     o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
@@ -5253,6 +5260,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.keep_draft_probes = strix::spec::continuous_draft_probes_enabled();
     cc.decode_route = a.decode_route;
     cc.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!a.native_experts.empty()) cc.native_price = [&fwd] { return fwd.native_price(); };
+#endif
     cc.native_calibration = strix::envcfg::flag("STRIX_DS41_DSPARK_CALIB", serve_warm_on());
     cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
     cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
@@ -5743,6 +5753,9 @@ void describe(const Args& a) {
 static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) try {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                     "  --native-experts DIR/desc.json (b17, --transport single)\n"
+#endif
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
                      "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
@@ -5785,6 +5798,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "60000", 0);
     (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "60000", 0);
     Args a;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    bool explicit_prefill_rows = false;
+#endif
     a.pair_import_commit = pair_import_commit;
     a.sampler_options = sampler_options;
     a.session_explicit = session_explicit;
@@ -5799,6 +5815,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         if (s == "--deploy") a.deploy = next();
         else if (s == "--deploy-check") a.deploy_check = true;
         else if (strix::pair::is_mode_option(s)) strix::pair::take_mode(a.pair_mode, s, next);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        else if (s == "--native-experts") {
+            a.native_experts = next();
+            if (a.native_experts.empty()) throw std::invalid_argument("--native-experts needs a b17 descriptor");
+        }
+#endif
         else if (s == "--rank") a.rank = u32();
         else if (s == "--transport") a.transport = next();
         else if (s == "--group-manifest") a.manifest = next();
@@ -5896,6 +5918,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         }
         else if (s == "--prefill-rows") {
             const auto v = next();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            explicit_prefill_rows = true;
+#endif
             a.prefill_rows_auto = v == "auto";
             if (!a.prefill_rows_auto) a.prefill_rows = static_cast<std::uint32_t>(std::stoul(v));
         }
@@ -5912,6 +5937,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!a.native_experts.empty() && !explicit_prefill_rows) a.prefill_rows_auto = true;
+#endif
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
     if (a.transport == "single") a.world = 1U;  // world 1: one process, every expert, no peer

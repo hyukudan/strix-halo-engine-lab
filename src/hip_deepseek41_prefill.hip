@@ -18,6 +18,7 @@
 #include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/ds41_k2_slim.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
+#include "deepseek41/serve/ds41_strix.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -1288,6 +1289,9 @@ struct DevicePrefill::Impl : LayerTemps {
             if (options.stream_experts) return slots[layer % 2U].kinds.at(kind).p;
             return dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (options.native) return options.native->weights(layer, static_cast<float>(c.swiglu_limit));
+#endif
         ds41::PrefillMoeWeights w;
         w.external_slots = routed_rot_lut.replaces(layer) || k2.replaces(layer);
         if (!w.external_slots) {
@@ -1564,6 +1568,9 @@ namespace {
 // of the batch forward's expert slices. Standalone prefill owns its layout.
 bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
     if (o.trellis != nullptr && o.trellis->replaced.contains(std::string(name))) return true;  // bound trellis site, no Q8_0 copy
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (o.native && name.ends_with("_exps.weight")) return true;
+#endif
     if (o.k2_experts != nullptr && name.ends_with("_exps.weight")) return true;  // trellis routed bank, no GGUF bank
     return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
 }
@@ -1622,6 +1629,11 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     if (options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
     m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get(), prefill_slim_binder(options));
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (options.native && (options.world != 1 || options.stream_experts || options.expert_tp || options.k2_experts ||
+        options.hybrid_banks || ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4))
+        throw std::invalid_argument("native b17 requires single-rank A8 prefill without another expert owner");
+#endif
     const bool k2_wmma = options.k2_experts && k2_prefill_wmma();
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
     if (options.hybrid_banks) {
@@ -1651,6 +1663,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     for (auto& step : m.plan.steps) {
         if (step.op == Op::routed_experts && step.layer >= 0) {
             const auto l = static_cast<unsigned>(step.layer);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            if (options.native) {
+                step.identity = options.native->identity();
+                continue;
+            }
+#endif
             if (m.routed_rot_lut.replaces(l))
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
             else if (options.k2_experts && options.k2_experts->replaces(l)) {
@@ -5377,6 +5395,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer))
                         throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                if (m.options.native) m.options.native->hold(layer);
+#endif
                 auto w = m.moe_weights(layer);
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
@@ -5735,6 +5756,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
                     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (m.options.native) {
+                        m.options.native->advance(layer, m.options.layers, st);
+                        return;
+                    }
+#endif
                     if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
                     return;
                 }

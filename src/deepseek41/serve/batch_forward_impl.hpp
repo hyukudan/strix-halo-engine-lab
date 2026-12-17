@@ -40,6 +40,7 @@
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
+#include "ds41_strix.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -186,6 +187,9 @@ using batch_forward_detail::seconds_since;
 
 struct BatchForward::Impl {
     BatchForwardOptions options;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::unique_ptr<HipTierSite> native;
+#endif
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
     bool reuse_rot_lut_routes = false;
     TargetModel model;

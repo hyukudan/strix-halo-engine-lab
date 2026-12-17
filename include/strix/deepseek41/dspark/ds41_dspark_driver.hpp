@@ -134,6 +134,7 @@ public:
     void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
+    void set_native_io(std::span<const double> hit_rates, double nvme_gbps);
     [[nodiscard]] bool draft_next();
     [[nodiscard]] std::uint32_t choose(const Draft& d);
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted);
