@@ -212,8 +212,8 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "strix-cuda-ds41-replica: %s\n", why);
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
-    std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (0)\n"
-                         "         --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+    std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
+                         "         --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
     try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
     bool suffix_truncate = true;
+    bool staging_given = false, inclusive_given = false, overlap_given = false, gate_given = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
     std::uint32_t disk_landings = 32;
     bool winpf_on = false;
@@ -547,7 +548,7 @@ int main(int argc, char** argv) {
         attn_warps = 0;
         records_inline = router_form0 = qakv_auto = true;
         router_pf_explicit = hc_cluster = hc_pdl = false;
-        o.engram_overlap = false;
+        o.engram_device_gate = o.engram_overlap = false;
         o.dense_onfly = strix::ds41::cuda::DenseOnfly::off;
         o.fast_dense = false;
         o.prompt_tile_kernels = false;
@@ -741,7 +742,7 @@ int main(int argc, char** argv) {
             else usage("--dense-nvfp4-onfly[=free|keep|off]");
         }
         else if (a == "--ram-expert-gib") ram_expert_gib = gib_or_auto(-1.0);
-        else if (a == "--ram-inclusive-gib") ram_inclusive_gib = gib_or_auto(-1.0);
+        else if (a == "--ram-inclusive-gib") { inclusive_given = true; ram_inclusive_gib = gib_or_auto(-1.0); }
         else if (a == "--file-tier") file_tier = true;
         else if (a == "--no-file-tier") file_tier = false;
         else if (a == "--disk-landings") {
@@ -755,6 +756,7 @@ int main(int argc, char** argv) {
             disk_prefetch = a == "--disk-prefetch";
         }
         else if (a == "--disk-staging") {
+            staging_given = true;
             disk_staging = u32();
             if (disk_staging < 1 || disk_staging > 256) usage("--disk-staging must be 1..256");
         } else if (a == "--disk-queue") {
@@ -804,9 +806,14 @@ int main(int argc, char** argv) {
         else if (a == "--engram-cache-mb") o.engram_cache_mb = u32();  // Engram records kept in RAM (default 512; 0 = off)
         // every Engram layer's rows of a step in one I/O queue, each layer released as its rows land, and the greedy
         // prefetch issued before the logits download (same bytes; default off pending A/B)
-        else if (a == "--engram-device-gate") o.engram_device_gate = true;
-        else if (a == "--engram-overlap") o.engram_overlap = true;
-        else if (a == "--no-engram-overlap") o.engram_overlap = false;
+        else if (a == "--engram-device-gate" || a == "--no-engram-device-gate") {
+            gate_given = true;
+            o.engram_device_gate = a == "--engram-device-gate";
+        }
+        else if (a == "--engram-overlap" || a == "--no-engram-overlap") {
+            overlap_given = true;
+            o.engram_overlap = a == "--engram-overlap";
+        }
         else if (a == "--winpf-prior") winpf_prior_file = next();
         else if (a == "--winpf-l1-cap") winpf_knobs.l1_cap = u32();
         else if (a == "--winpf-pmin") winpf_knobs.l1_pmin = std::stof(next());
@@ -951,9 +958,17 @@ int main(int argc, char** argv) {
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
     const bool native = !native_path.empty();
-    if (native && file_tier && !baseline_arena && !winpf_off && !winpf_prior_file.empty()) {
+    const bool native_file = native && file_tier && !baseline_arena;
+    const bool bounded_share = native_file && !clean_evict && (!inclusive_given || ram_inclusive_gib < 0.0);
+    if (native_file) {
+        // The next router supplies predictions even without a window prior.
+        if (!staging_given) disk_staging = 32;
+        if (!no_decode_graphs && !o.stream_hashes) {
+            if (!overlap_given) o.engram_overlap = true;
+            if (!gate_given) o.engram_device_gate = o.engram_overlap;
+        }
         if (!disk_explicit) disk_prefetch = true;
-        if (!prior_floor_explicit)
+        if (!winpf_off && !winpf_prior_file.empty() && !prior_floor_explicit)
             winpf_knobs.prior_pmin = static_cast<float>(strix::spec::PrefetchGatePolicy{}.p_min_disk);
     }
 #ifdef _WIN32
@@ -962,10 +977,6 @@ int main(int argc, char** argv) {
     if (native && !baseline_arena && !flush_ready_explicit) flush_ready = true;
 #else
     (void)flush_ready_explicit;
-#endif
-#ifdef SS_DG_FILE_BACKED_EVICT
-    if (native && !baseline_arena)
-        clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", true);
 #endif
     if (native && (pairs || stream_pairs || !k2_arg.empty() || layers_arg != 40U || verify_n))
         usage("--native-experts needs all layers and excludes K2, rot-lut and GGUF --verify");
@@ -1320,7 +1331,7 @@ int main(int argc, char** argv) {
             return gs.str();
         };
         str("ram_expert_gib", gib_str(ram_expert_gib));
-        str("ram_inclusive_gib", gib_str(ram_inclusive_gib));
+        str("ram_inclusive_gib", bounded_share ? "auto" : gib_str(ram_inclusive_gib));
         field("tier_hits_first", hits_first);
         field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
         field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
@@ -2011,11 +2022,22 @@ int main(int argc, char** argv) {
             tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
             tin.file_tier = file_tier && TierSite::can_disk_tier();
+            // Reserve demand staging before speculative landings. An explicit
+            // staging depth is a hard request and follows normal refusal rules.
+            const auto fit_native_stages = [&](std::uint64_t cap) {
+                if (!native_file || !tin.file_tier || cap <= tin.host_spares + 1ULL) return;
+                const auto room = (cap - tin.host_spares - 1ULL) / arenas;
+                if (!staging_given && room && disk_staging > room)
+                    disk_staging = static_cast<std::uint32_t>(room);
+                if (room < disk_staging + landings)
+                    landings = room > disk_staging ? static_cast<std::uint32_t>(room - disk_staging) : 0U;
+            };
+            tin.extra_gib = static_cast<double>(16ULL * shape.down_expert_bytes() + capture_reserve) / 1073741824.0;
+            fit_native_stages(strix::ds41::rtx::tier_plan(tin).cap_units);
             // Both planners charge a landing as one extra host stride per arena.
             // Leave room for demand staging, spares and at least one pinned home.
 #ifdef SS_DG_LANDING
             if (tin.file_tier && disk_prefetch && disk_queue > 1) {
-                tin.extra_gib = static_cast<double>(16ULL * shape.down_expert_bytes() + capture_reserve) / 1073741824.0;
                 const auto cap = strix::ds41::rtx::tier_plan(tin).cap_units;
                 const auto fixed = std::uint64_t{tin.host_spares} + disk_staging * arenas + 1U;
                 if (cap > fixed) landings = static_cast<std::uint32_t>(std::min<std::uint64_t>(disk_landings, (cap - fixed) / arenas));
@@ -2064,6 +2086,14 @@ int main(int argc, char** argv) {
                     bi.host_request_blocks = rtx::tier_plan(tin).cap_units;
                     bplan = rtx::budget_plan(bi);
                 }
+                if (bplan->refused() && native_file && caps.host_capped()) {
+                    fit_native_stages(bplan->out.host_cap_units);
+                    tin.staging = (disk_staging + landings) * arenas;
+                    if (bi.staging != tin.staging) {
+                        bi.staging = tin.staging;
+                        bplan = rtx::budget_plan(bi);
+                    }
+                }
                 emit("{\"event\":\"budget\",\"stage\":\"plan\"," + budget_caps_json() + ",\"plan\":{" + bplan->json() + "}}");
                 if (bplan->refused()) throw std::runtime_error(bplan->refusal());
                 if (caps.device_capped()) slots = static_cast<std::uint32_t>(bplan->out.arena_slots);
@@ -2075,6 +2105,8 @@ int main(int argc, char** argv) {
             const double have_dev = static_cast<double>(free_b) / 1073741824.0;
             tplan = strix::ds41::rtx::tier_plan(tin);
             if (bplan) strix::ds41::rtx::check_budget_parity(tplan, *bplan);
+            // Partition only the admitted blocks, after both planners agree on capacity.
+            if (bounded_share) strix::ds41::rtx::reserve_native_backings(tplan, tin);
             // host blocks + the two load bounce buffers + the engine's own pinned buffers (Engram rows, staging)
             const double need_host = tplan.need_host_gib, pinned_peak = tplan.pinned_peak_gib;
             std::ostringstream os;
@@ -2082,7 +2114,10 @@ int main(int argc, char** argv) {
                << ",\"host_need_gib\":" << need_host << ",\"session_capture_reserve_bytes\":" << capture_reserve << "}";
             emit(os.str());
             std::ostringstream ts;  // the plan: GiB and experts per tier (also for 'auto')
-            ts << "{\"event\":\"tier_plan\",\"vram_gib\":" << tplan.vram_gib << ",\"vram_experts\":" << tplan.resident << ",\"ram_gib\":" << tplan.ram_gib
+            const bool file_backed = native && tplan.three_tier && clean_evict;
+            if (file_backed && !residency_seed.empty())
+                std::fprintf(stderr, "tier: file-backed eviction can retain pinned copies during residency seeding\n");
+            ts << "{\"event\":\"tier_plan\",\"file_backed\":" << (file_backed ? "true" : "false") << ",\"vram_gib\":" << tplan.vram_gib << ",\"vram_experts\":" << tplan.resident << ",\"ram_gib\":" << tplan.ram_gib
                << ",\"ram_experts\":" << tplan.pinned << ",\"ram_auto\":" << (tplan.ram_auto ? "true" : "false") << ",\"file_gib\":" << tplan.file_gib
                << ",\"file_experts\":" << tplan.disk << ",\"file_tier\":" << (tplan.three_tier ? "true" : "false") << ",\"file_tier_allowed\":" << (tin.file_tier ? "true" : "false")
                << ",\"spare_blocks\":" << tplan.spare_blocks << ",\"inclusive_experts\":" << tplan.inclusive << ",\"inclusive_gib\":" << tplan.inclusive_gib
@@ -3242,8 +3277,8 @@ int main(int argc, char** argv) {
         const CudaStepIo io0 = io;  // the step io right after setup: every request starts from it
         const auto drain_request_state = [&]() {
             p.wait_io();
-            STRIX_CUDA_CHECK(cudaDeviceSynchronize());
-            if (drafter && ddev != target_device) {
+            STRIX_CUDA_CHECK(cudaStreamSynchronize(p.step_stream()));
+            if (drafter) {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));
             }
@@ -3944,7 +3979,6 @@ int main(int argc, char** argv) {
             emit(os.str());
         }
         if(!qual_dump.empty()) {
-            p.wait_io();STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             namespace qs=strix::ds41::session;
             qs::write_file(qual_dump+".attention.bin",strix::deepseek41::serialize_attention_state(p.export_state()));
             qs::Bytes draft_bytes;
@@ -3979,8 +4013,6 @@ int main(int argc, char** argv) {
                         }
             }
             import_request_state();
-            p.wait_io();
-            STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             io = io0;
             hinted_rows = 0;
             emit("{\"event\":\"warmup\",\"steps\":" + std::to_string(wsteps) + ",\"graph_captures\":" + std::to_string(wcaptures) + ",\"ms\":" +
@@ -4000,7 +4032,6 @@ int main(int argc, char** argv) {
             return out.encode();
         };
         const auto session_capture_now=[&](sc::Frontier frontier) {
-            p.wait_io();STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             auto& c=*session_resources->capture[session_resources->capture_slot++%2];
             p.capture_state(c);c.seal();
             sc::Snapshot s;s.compat=session_resources->compat;s.frontier=frontier;
@@ -4382,7 +4413,7 @@ int main(int argc, char** argv) {
                         }
                     } else if(c.op=="park") {
                         if(session_resources->ram.active()==c.id) {
-                            session_device_touched=true;p.wait_io();STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+                            session_device_touched=true;
                             p.reset_sequence();session_resources->ram.clear_active();
                         }
                     } else {
@@ -4391,7 +4422,6 @@ int main(int argc, char** argv) {
                         if(session_request->runtime)std::tie(PERSIST_RUNTIME_VARS)=*session_request->runtime;
                         else std::tie(PERSIST_RUNTIME_VARS)=launch_runtime;
                         apply_env();configure_request();reset_request_state();
-                        p.wait_io();STRIX_CUDA_CHECK(cudaDeviceSynchronize());
                         const auto tc=std::chrono::steady_clock::now();
                         const bool keep_live=session_keep_live && c.op=="turn";
                         if(!keep_live)p.import_state(*session_request->session_attention);
@@ -4713,8 +4743,7 @@ int main(int argc, char** argv) {
             spool.release();
             failures = 0;
         }
-        if (!residency_save.empty()) {  // the residency now (most recent first), for the next load's seed
-            STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+        if (!residency_save.empty()) {  // after the terminal drain
             const auto keys = tier->residency(/*for_seed=*/true);
             std::ostringstream rs_out;
             rs_out << "ds41-residency-v1 sha256=" << target_sha256 << " layers=" << L << " experts=" << E << " n=" << keys.size() << "\n";

@@ -220,6 +220,22 @@ int main() {
     assert(b.three_tier && b.refuse == nullptr && b.disk > 0 && b.pinned + b.disk == nonres && b.staging == 8);
     assert(b.need_host_gib <= in.host_avail_gib + 1e-9 && b.pinned_peak_gib <= in.max_pinned_gib + 1e-9);
     assert(b.need_host_gib > in.host_avail_gib - 2.0 * 9953280.0 / gib);  // uses the room (floor of one unit)
+    {
+        auto native = in;
+        native.staging = 32;
+        for (const auto homes : {1U, 2U, 1024U, 4322U}) {
+            native.ram_gib = (homes + native.staging + native.host_spares) * double(native.unit_bytes) / gib;
+            native.host_avail_gib = 100;
+            auto plan = tier_plan(native);
+            const auto peak = plan.pinned_peak_gib;
+            assert(plan.pinned == homes);
+            reserve_native_backings(plan, native);
+            assert(plan.inclusive == (homes <= 2 ? homes - 1 : homes == 1024 ? 176U : 512U));
+            assert(plan.pinned >= 1 && plan.pinned + plan.disk == nonres);
+            assert(plan.pinned + plan.spare_blocks + plan.staging == plan.cap_units);
+            assert(plan.pinned_peak_gib == peak && peak <= native.max_pinned_gib);
+        }
+    }
     // (c) without the file tier the plan stays two-tier (the budget checks refuse as before)
     in.file_tier = false;
     auto c = tier_plan(in);

@@ -3789,7 +3789,7 @@ std::uint32_t CudaPrefill::sequence() const noexcept { return impl_->sequence; }
 void CudaPrefill::reset_sequence() {
     auto& m = *impl_;
     if (m.dec) m.dec->cancel_pending_engram(m);
-    STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
     m.seq0().attn->reset(m.st);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
     m.seq0().last_T = 0;
@@ -3854,7 +3854,7 @@ void CudaPrefill::import_state(const deepseek41::AttentionState& state) {
     require(state.position >= 1U && state.position < m.o.max_positions, "imported position 1..max_positions - 1");
     require(state.tokens.size() == state.position, "imported state: tokens of every position");
     if (m.dec) m.dec->cancel_pending_engram(m);
-    STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
     m.seq0().attn->import_state(state, m.st);
     // the index sources' last selection is not imported: the next step selects again
     m.seq0().last_T = state.position;

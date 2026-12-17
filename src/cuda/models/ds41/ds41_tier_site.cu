@@ -779,13 +779,14 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         m.pairs->enqueue(l, x_f32, rows, ids, raw, s.limit, st);
     } else {
         const int g = static_cast<int>(l);
-        int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
+        // TierStream publishes this count as n_pred_promised before the export flag.
+        // The side producer and main export must capture the same count.
+        const int n_pred = fork ? static_cast<int>(rows * m.predict) : 0;
         if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
             std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
             route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
-            n_pred = static_cast<int>(rows * m.predict);
             ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()), "enqueue predict");
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
         }

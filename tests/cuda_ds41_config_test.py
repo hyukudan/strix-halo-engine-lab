@@ -107,6 +107,16 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     if not baseline_exe:
         native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
         cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
+        assert cfg["disk_prefetch"] and cfg["predict"] == 8 and cfg["disk_staging"] == 32
+        assert cfg["ram_inclusive_gib"] == "auto" and not cfg["tier_clean_evict"]
+        assert cfg["engram_overlap"] and cfg["engram_device_gate"]
+        off = call(native + ["--no-disk-prefetch", "--disk-staging", "8", "--ram-inclusive-gib", "0",
+                             "--no-engram-overlap", "--predict", "0"])
+        assert not off["disk_prefetch"] and off["disk_staging"] == 8 and off["predict"] == 0
+        assert off["ram_inclusive_gib"] == "0" and not off["engram_device_gate"]
+        assert not call(native + ["--no-engram-device-gate"])["engram_device_gate"]
+        assert not call(native + ["--no-decode-graphs"])["engram_device_gate"]
+        assert call(native, extra={"STRIX_DS41_TIER_CLEAN_EVICT": "1"})["tier_clean_evict"]
         assert cfg["wide_prefill_rows"] == 4096 and cfg["engram_cache_mb"] == 32768
         assert cfg["routed_format"] == "cuda-ds41-mxfp4-e8m0-v1" and cfg["tier_hits_first"]
         assert not call(native, extra={"STRIX_DS41_TIER_HITS_FIRST": "0"})["tier_hits_first"]
