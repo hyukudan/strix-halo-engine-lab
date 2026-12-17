@@ -107,6 +107,12 @@ void set_index_candidate_filter(int mode);
 [[nodiscard]] bool index_candidate_filter();
 void set_index_direct(int mode);
 [[nodiscard]] bool index_direct();
+// STRIX_DS41_IDX_SCAN_TILE (default off, =1 on; EXACT schedule): enqueue_index_scores' scalar scores of a call whose key
+// set does not stay resident in the device cache take the cache-aware tile of strix/attn/index_scan_plan.hpp (wider row
+// groups, then two keys per thread) and the batch-local scan end; the same scores bit for bit. Calls whose keys fit
+// keep today's launch; the segment launcher and the BF16 tensor scores are unchanged. Tests / A-B: 0 off, 1 on, -1 env.
+void set_index_scan_tile(int mode);
+[[nodiscard]] bool index_scan_tile();
 
 // heads: the query heads of this call (all 64, or a tensor-parallel rank's 32): q, sink, o and partial hold them
 // contiguously (head index local to the call); the shared KV head is the same for every head.

@@ -161,6 +161,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_HOST_EXCHANGE", PrefillLeverClass::reload},
     {"STRIX_DS41_IDX_CAND_FILTER", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_DIRECT", PrefillLeverClass::cached},
+    {"STRIX_DS41_IDX_SCAN_TILE", PrefillLeverClass::cached},
     {"STRIX_DS41_K2_PREFILL_ROWS", PrefillLeverClass::reload},
     {"STRIX_DS41_K2_PREFILL_WMMA", PrefillLeverClass::reload},
     {"STRIX_DS41_LATE_HC_LAYERS", PrefillLeverClass::reload},

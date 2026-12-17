@@ -50,6 +50,9 @@ SITE_TIERS = {
     "STRIX_DS41_SHARED_OVERLAP": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: cache-aware tile of the DS41 scalar index scores; every score is
+    # the incumbent expression for the same (row, key) operands, stored under the same condition. Default off.
+    "STRIX_DS41_IDX_SCAN_TILE": "exact",
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
     "STRIX_DS41_TIER_HITS_FIRST": "exact",
     "STRIX_DS41_TIER_BANK_KEEP": "exact",

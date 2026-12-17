@@ -1376,6 +1376,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-ds41-index-segments-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-ds41-index-segments-tests)
     add_test(NAME strix-ds41-index-segments-tests COMMAND strix-ds41-index-segments-tests)
+    # Cache-aware tile of the scalar index-score scan (STRIX_DS41_IDX_SCAN_TILE): admission, traffic, same stores.
+    add_executable(strix-index-scan-plan-tests tests/index_scan_plan_tests.cpp)
+    target_include_directories(strix-index-scan-plan-tests PRIVATE include)
+    target_compile_features(strix-index-scan-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-index-scan-plan-tests)
+    add_test(NAME strix-index-scan-plan-tests COMMAND strix-index-scan-plan-tests)
     # DS41 decode A8 operands: written only for a reader that takes them (trellis sites read F32).
     add_executable(strix-ds41-a8-readers-tests tests/ds41_a8_readers_tests.cpp)
     target_include_directories(strix-ds41-a8-readers-tests PRIVATE include)
