@@ -391,7 +391,23 @@ std::vector<std::uint32_t> BatchWindowController::choose_rows(std::span<const st
             expected[i].push_back(e);
         }
     }
-    return search(expected, lim, budget, static_cast<int>(drafting));
+    auto rows = search(expected, lim, budget, static_cast<int>(drafting));
+    // Both ranks must receive the same packed prefix. Estimate the exposed
+    // wait before packing, never shorten a rank's already exported union.
+    if (expert_.cold_wait_per_row > 0 && drafting) {
+        double tokens = 0;
+        for (std::size_t i = 0; i < n; ++i) tokens += expected[i][rows[i] - 1U];
+        const double price = step_cost(rows, 0) / tokens;  // exclude draft and commit
+        for (std::size_t i = 0; i < n; ++i) {
+            if (rows[i] <= expert_.min_verify_rows) continue;
+            std::vector<double> survival(rows[i], 1.0), stall(rows[i], expert_.cold_wait_per_row);
+            for (std::size_t j = 1; j < rows[i]; ++j)
+                survival[j] = expected[i][j] - expected[i][j - 1];
+            rows[i] = static_cast<std::uint32_t>(spec::causal_suffix_truncate_row(
+                survival, price, stall, expert_.min_verify_rows));
+        }
+    }
+    return rows;
 }
 
 void BatchWindowController::observe(std::uint32_t slot, const Draft& d, std::uint32_t verified, std::uint32_t accepted) {

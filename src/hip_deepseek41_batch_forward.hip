@@ -600,6 +600,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         m.rope_pinned.p[W + r] = attn::rope_row(attn::RopeKind::compressed, row_pos[r]);
         m.rope_pinned.p[2U * W + r] = attn::rope_row(attn::RopeKind::compressed, row_pos[r] / 2U * 2U);
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (m.native) m.native->hint_window({m.token_pinned.p, R});
+#endif
     check(hipMemcpyAsync(m.token.p, m.token_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "tokens");
     check(hipMemcpyAsync(m.pos.p, m.pos_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "positions");
     check(hipMemcpyAsync(m.pos64.p, m.pos64_pinned.p, R * 8U, hipMemcpyHostToDevice, st), "positions");

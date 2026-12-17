@@ -591,6 +591,19 @@ void test_batch_controller() {
     // are 1.70, 2.19, 2.533 against approximately 62, 77, 93 ms.
     expect(depth(70, true) == 2U && depth(70, false) > 2U, "prose optimum shortens to two drafts");
     expect(depth(99, true) == 5U, "high survival code keeps the full block");
+    {
+        BatchWindowController model(1);
+        Draft draft{};
+        for (int i = 0; i < 64; ++i) model.observe(0, draft, 5, 5);
+        const std::uint32_t lane = 0, cap = 6;
+        const auto choose = [&] { return model.choose_rows({&lane, 1}, {&cap, 1}, cap, {true}, {&draft, 1}).front(); };
+        expect(choose() == cap, "hot window retained");
+        strix::spec::ExpertWindow cold_price;
+        cold_price.cold_wait_per_row = 1.0;
+        cold_price.min_verify_rows = 4;
+        model.set_expert_window(cold_price);
+        expect(choose() == 4, "cold wait caps the planned prefix before packing");
+    }
     WindowController single;
     single.set_expert_window(price);
     expect(std::abs(single.verify_cost(2) - single.verify_cost(1) - price.seconds(1, 2, 0.0)) < 1e-9,

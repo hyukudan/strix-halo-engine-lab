@@ -3,12 +3,34 @@
 #include <limits>
 
 namespace strix::deepseek41 {
+struct NativeLookahead {
+    unsigned min_rows = 0;
+    std::string prior;
+};
+
 struct NativeExpertSlice {
     unsigned world, rank, first, count;
 
     void validate() const {
         if ((world != 1 && world != 2) || rank >= world || count != 384 / world || first != rank * count)
             throw std::invalid_argument("invalid native expert partition");
+    }
+
+    [[nodiscard]] NativeLookahead lookahead(const serve::Json& descriptor) const {
+        validate();
+        const auto* config = descriptor.find("x-lookahead");
+        if (!config) return {};
+        const auto* minimum = config->find("min_rows");
+        if (!minimum || (minimum->as_int() != 3 && minimum->as_int() != 4))
+            throw std::invalid_argument("lookahead min_rows must be 3 or 4");
+        NativeLookahead result{static_cast<unsigned>(minimum->as_int()), {}};
+        if (const auto* files = config->find("priors")) {
+            if (files->as_array().size() != world)
+                throw std::invalid_argument("lookahead requires one prior per rank");
+            result.prior = files->as_array().at(rank).as_string();
+            if (result.prior.empty()) throw std::invalid_argument("empty lookahead prior path");
+        }
+        return result;
     }
 
     // The global descriptor has already passed TierStream validation. Keep
@@ -52,6 +74,7 @@ public:
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
     void hold(unsigned layer);
+    void hint_window(std::span<const std::uint32_t> tokens);
     void advance(unsigned layer, unsigned end, void* stream);
     spec::ExpertWindow price() const;
     const std::string& identity() const;

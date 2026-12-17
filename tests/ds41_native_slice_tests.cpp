@@ -11,6 +11,20 @@ int main() {
         for (unsigned rank = 0; rank < world; ++rank) {
             const NativeExpertSlice slice{world, rank, rank * 192, 384 / world};
             slice.validate();
+            Json descriptor = Json::object(), config = Json::object(), files = Json::array();
+            if (slice.lookahead(descriptor).min_rows != 0) return 7;
+            config.set("min_rows", 3);
+            for (unsigned r = 0; r < world; ++r) files.push(std::to_string(r));
+            config.set("priors", files);
+            descriptor.set("x-lookahead", config);
+            const auto lookahead = slice.lookahead(descriptor);
+            if (lookahead.min_rows != 3 || lookahead.prior != std::to_string(rank)) return 8;
+            config.set("min_rows", 2);
+            descriptor.set("x-lookahead", config);
+            try {
+                (void)slice.lookahead(descriptor);
+                return 9;
+            } catch (const std::invalid_argument&) {}
             // Interleave both halves so each row contributes three slots to each rank.
             std::vector<std::uint32_t> ids(384);
             for (unsigned i = 0; i < 192; ++i) {

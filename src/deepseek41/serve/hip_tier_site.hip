@@ -37,6 +37,9 @@ struct HipTierSite::State {
     std::mutex boundary;
     std::uint8_t* ready = nullptr;
     std::array<double, layers> hits{};
+    std::array<double, layers> wait_per_row{};
+    unsigned min_rows = 0;
+    bool prior_enabled = false, hint_pending = false;
     double bandwidth = 0;
     std::string identity;
     unsigned held = layers, local_count = experts;
@@ -115,9 +118,37 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     if (totals.n_resident < 2 * slice.count)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
     require_hip(hipGetDevice(&o.device));
+    // The prior is bound to the sliced descriptor (including file offsets).
+    // ts_open validates its identity and copies the table.
+    constexpr spec::PrefetchGatePolicy policy;
+    std::string prior;
+    const auto config = slice.lookahead(doc);
+    s.min_rows = config.min_rows;
+    if (!config.prior.empty()) {
+        std::ifstream file(path.parent_path() / config.prior, std::ios::binary);
+        prior.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        if (prior.empty() || file.bad()) throw std::runtime_error("cannot read native token prior");
+        o.dg_prior = prior.data();
+        o.dg_prior_len = prior.size();
+        // The native queue covers demand and speculation together.
+        if (totals.n_disk) o.dg_disk_queue = policy.max_inflight_disk_prefetch;
+    }
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
+    if (!prior.empty()) {
+        ts_dg_winpf_params params{};
+        ts_dg_winpf_defaults(&params);
+        params.enable = 1;
+        params.top_k = top_k;
+        params.prior_layers = 5;
+        // One threshold for the entire table: never let a file-backed
+        // candidate through the cheaper warm gate on a mixed placement.
+        params.prior_pmin = static_cast<float>(totals.n_disk ? policy.p_min_disk : policy.p_min_warm);
+        params.prior_cap = totals.n_disk ? 1U : policy.max_warm_per_layer;
+        require_ts(ts_dg_winpf_set(ctx, &params));
+        s.prior_enabled = true;
+    }
     require_ts(ts_dg_get_device_view(ctx, &s.view));
     if (s.view.n_parts != 1 || s.view.parts[0].bytes != 3 * matrix || s.view.n_gated != layers)
         throw std::runtime_error("native slot geometry mismatch");
@@ -160,11 +191,28 @@ void HipTierSite::advance(unsigned layer, unsigned end, void* stream) {
     require_ts(ts_dg_keep(s.ctx.get(), static_cast<int>(layer), nullptr, 0));
     s.held = layer + 1 < end ? layer + 1 : layers;
 }
+void HipTierSite::hint_window(std::span<const std::uint32_t> tokens) {
+    auto& s = *state_;
+    if (!s.prior_enabled || tokens.empty() || tokens.size() > TS_DG_MAX_IDS) return;
+    std::lock_guard lock(s.boundary);
+    // An EP rank with no local routes may not have opened a layer token
+    // since the previous hint. Never append a second window to that hint.
+    if (s.held != layers || s.hint_pending) return;
+    std::array<std::int32_t, TS_DG_MAX_IDS> symbols{};
+    std::copy(tokens.begin(), tokens.end(), symbols.begin());
+    require_ts(ts_dg_window_hint(s.ctx.get(), symbols.data(), nullptr, static_cast<unsigned>(tokens.size())));
+    s.hint_pending = true;
+}
 spec::ExpertWindow HipTierSite::price() const {
     std::lock_guard lock(state_->boundary);
     // Under the uniform routing model each rank sees top_k / world selections per row.
     const unsigned active = top_k * state_->local_count / experts;
-    return spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
+    auto price = spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
+    if (state_->min_rows) {
+        price.min_verify_rows = state_->min_rows;
+        price.cold_wait_per_row = std::accumulate(state_->wait_per_row.begin(), state_->wait_per_row.end(), 0.0);
+    }
+    return price;
 }
 void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                          ds41::GateUpView gate, ds41::RoutesProductView down, void* stream) {
@@ -174,6 +222,7 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     const auto queue = static_cast<hipStream_t>(stream);
     const int g = static_cast<int>(layer);
     const auto w = weights(layer, gate.limit);
+    s.wait_per_row[layer] = 0;
     gate.gate = w.gate;
     gate.up = w.up;
     gate.row_bytes = w.gate_row_bytes;
@@ -207,6 +256,7 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
     require_ts(ts_dg_begin_layer(ctx, g, parts));
+    s.hint_pending = false;
     require_ts(ts_dg_enqueue_begin(ctx, stream));
     for (int p = 0; p < parts; ++p) {
         const unsigned off = static_cast<unsigned>(p) * ids_per_part;
@@ -225,6 +275,9 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     require_hip(hipStreamSynchronize(queue));
     require_ts(ts_dg_end_rows(ctx, rows));
     require_ts(ts_stats_dg(ctx, &after));
+    // Use exposed wall wait, not the summed durations of overlapped reads.
+    if (rows && after.disk_wait_ns > before.disk_wait_ns)
+        s.wait_per_row[layer] = static_cast<double>(after.disk_wait_ns - before.disk_wait_ns) * 1e-9 / rows;
     const auto lookups = after.lookups - before.lookups;
     if (lookups) s.hits[layer] = 1.0 - static_cast<double>(after.misses - before.misses) / static_cast<double>(lookups);
     if (after.disk_read_ns && after.disk_read_bytes)

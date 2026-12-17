@@ -69,6 +69,29 @@ layer across its MoE chunks and loads the next while current kernels finish.
 Prompts larger than the admitted capacity require multiple pieces.
 Explicit row and fixed-window settings remain available.
 
+### Experimental window lookahead
+
+Add a top-level descriptor entry `"x-lookahead": {"min_rows": 3, "priors": ["rank0.prior"]}`
+to opt in. For EP2 supply two paths in rank order, relative to the descriptor.
+Each file must be a validated token prior for that rank's sliced descriptor.
+Omit `priors` to test prefix planning alone. Remove `x-lookahead` to restore
+the original schedule. Reload after changing the descriptor.
+
+Before layer zero, each rank hints the packed tokens for layers zero through
+four. A warm-only placement uses a probability floor of 0.055 and at most
+three copies per layer. With disk units the single table uses 0.12 for all
+units and one candidate per layer. The native queue then caps **all** reads
+at two, including demand reads. This can reduce demand concurrency.
+
+For adaptive DSpark windows the planner estimates exposed wait per row
+from the last layer observations. It cuts before the first eligible row
+whose estimated wait exceeds cumulative survival times verification cost
+per expected output token. Choose `min_rows` of 3 or 4 to protect that
+many rows including the anchor. This prediction runs before packing.
+The layer export API does not identify a new cold miss per row before
+demand, so a surprise miss still waits and both ranks finish the agreed
+batch. Fixed windows bypass this prediction. No device gain is established.
+
 Qualification is pending. Run the synthetic reversed-slot HIP prefill test,
 then compare tokens, logits and state with a contiguous b17 reference.
 Recheck GGUF, K2/K1 and rot-lut identities separately before promotion.
