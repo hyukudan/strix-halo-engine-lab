@@ -44,6 +44,10 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: opt-in launch geometry of the HIP K1/K2 decode / verify chunk
+    # kernels; every split partial keeps the one-split chain (same bits).
+    "STRIX_DS41_K2_GATE_GROUP": "exact",
+    "STRIX_DS41_K2_TIGHT_CHUNKS": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
     # docs/models/deepseek-v4.1/production-defaults.md: the batch decode shared expert on its own stream (event fork /
     # join around the router and the routed experts); same kernels and views. Default off.

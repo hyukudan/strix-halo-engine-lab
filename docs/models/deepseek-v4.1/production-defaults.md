@@ -72,6 +72,16 @@ The group admission estimate still reserves all members.
 The direct schedule uses the same unweighted raw slots and ascending split reduction.
 Default off pending device bitwise and timing checks. Restart to change the setting.
 
+HIP K1/K2 decode and verify chunks (up to eight rows per expert) stream each wave's
+weight ring without draining it: the ring is issued before the LDS input staging, the
+barrier orders LDS only and every slot is reissued after use. The input transform issues
+its loads together. Every split partial keeps its one-split chain and the finishes are
+unchanged, so the outputs are bitwise those of the previous schedule. Two launch-geometry
+options keep those bits and are off by default pending device timing:
+`STRIX_DS41_K2_GATE_GROUP=2` or `4` streams that many consecutive gate/up splits per wave
+(one partial per split), and `STRIX_DS41_K2_TIGHT_CHUNKS=1` launches at most one chunk slot
+per routed entry instead of the general chunk bound. Restart to change either setting.
+
 Single-node HIP trellis prefill requests 512 rows by default.
 `STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 2048.
 Restart to change it. Prompt capacity, the MoE window and available memory

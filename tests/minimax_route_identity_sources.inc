@@ -311,7 +311,7 @@
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
 {"src/moe_core/exl3_rot_residency.hpp", 0x8c8cd9e376645194ULL},
 {"src/moe_core/exl3_rot_source.hpp", 0xb101d7f32d8e01f0ULL},
-{"src/moe_core/exl3_trellis.hpp", 0x5052033c726c77b6ULL},
+{"src/moe_core/exl3_trellis.hpp", 0x4c7e18020e8c1604ULL},
 {"src/moe_core/expert_activation.hpp", 0x9a19cd053ccd83fcULL},
 {"src/moe_core/expert_batch_decode_plan.hpp", 0x01d0477d5a640875ULL},
 {"src/moe_core/expert_gemm_select.hpp", 0x665a38d9e4cb9a92ULL},

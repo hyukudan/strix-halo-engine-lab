@@ -25,6 +25,32 @@ constexpr unsigned kStageHalves = 1024;  // LDS halves per CTA: >= the 128-block
 constexpr unsigned kRowHalves = 576;     // LDS halves per row of the routed form: >= a gate split and a down split
 constexpr unsigned kRouteExperts = 1024;  // LDS route table of build_route_chunks_kernel (DS41: 384 experts, 192 at EP2)
 constexpr unsigned kRouteThreads = 256;
+constexpr unsigned kGateGroupSplitHalves = 320;  // LDS halves per gate split a grouped CTA admits (DS41: H 5120 / 16 splits)
+
+// Opt-in launch geometry of the decode / verify chunk kernels (Chunk 8), read once per process. Both keep every bit:
+//   STRIX_DS41_K2_GATE_GROUP = 2 | 4   one gate/up wave streams that many consecutive gate splits (gate_splits / G CTAs
+//                                       along y) and stores each split's partial on its own (default 1: one split per CTA)
+//   STRIX_DS41_K2_TIGHT_CHUNKS = 1     launch min(entries, chunk bound) chunk slots: a chunk holds at least one entry, so
+//                                       the slots past the entries are the ones that return on the chunk count
+struct ChunkGeometry {
+    unsigned gate_group = 1;
+    bool tight = false;
+};
+const ChunkGeometry& chunk_geometry() {
+    static const ChunkGeometry geometry = [] {
+        ChunkGeometry g;
+        const int group = envcfg::integer("STRIX_DS41_K2_GATE_GROUP", 1);
+        g.gate_group = group == 2 || group == 4 ? static_cast<unsigned>(group) : 1U;
+        g.tight = envcfg::flag("STRIX_DS41_K2_TIGHT_CHUNKS", false);
+        return g;
+    }();
+    return geometry;
+}
+// The admitted gate group of a layer: the requested one when it divides the gate splits and its rows fit the LDS stage.
+unsigned gate_group(const DeviceLayer& L, unsigned requested) {
+    const unsigned gate_ch = L.hidden / L.plan.gate_splits;
+    return L.plan.gate_splits % requested == 0U && gate_ch <= kGateGroupSplitHalves ? requested : 1U;
+}
 
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("ds41 k2 experts: ") + what + ": " + hipGetErrorString(e));
@@ -146,16 +172,33 @@ template <int Bits, int Chunk> void launch_routed(const RoutedView& v, const Rou
     if constexpr (Chunk == 16)
         kernels::stable_scatter_kernel<DeviceLayer><<<L.expert_count, 32, 0, s>>>(L, v.ids, entries, p.rc);
     check(hipGetLastError(), "route launches");
-    kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
-        <<<dim3(L.local / 16U / Waves, L.plan.gate_splits, chunks * 2U), 32 * Waves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
+    unsigned launch = chunks, group = 1U;  // chunk slots launched; gate splits per gate/up CTA
+    if constexpr (Chunk != 16) {
+        const ChunkGeometry& geometry = chunk_geometry();
+        if (geometry.tight) launch = std::min(chunks, entries);
+        group = gate_group(L, geometry.gate_group);
+    }
+    const auto gate_up = [&](auto g) {
+        constexpr unsigned G = decltype(g)::value;
+        constexpr unsigned Halves = kernels::gate_group_row_halves(G, kRowHalves, kGateGroupSplitHalves);
+        kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, Halves, G>
+            <<<dim3(L.local / 16U / Waves, L.plan.gate_splits / G, launch * 2U), 32 * Waves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
+    };
+    if constexpr (Chunk != 16) {
+        if (group == 4U) gate_up(std::integral_constant<unsigned, 4>{});
+        else if (group == 2U) gate_up(std::integral_constant<unsigned, 2>{});
+        else gate_up(std::integral_constant<unsigned, 1>{});
+    } else {
+        gate_up(std::integral_constant<unsigned, 1>{});
+    }
     check(hipGetLastError(), "routed gate/up launch");
-    kernels::finish_gate_up_rows_kernel<DeviceLayer, Chunk><<<dim3(L.local / 128U, chunks * Chunk), 32, 0, s>>>(
+    kernels::finish_gate_up_rows_kernel<DeviceLayer, Chunk><<<dim3(L.local / 128U, launch * Chunk), 32, 0, s>>>(
         L, p.rc, v.swiglu_limit, p.gu_part, p.h);
     check(hipGetLastError(), "routed finish launch");
     kernels::down_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
-        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, chunks), 32 * Waves, 0, s>>>(L, p.rc, p.h, p.down_part);
+        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, launch), 32 * Waves, 0, s>>>(L, p.rc, p.h, p.down_part);
     check(hipGetLastError(), "routed down launch");
-    kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, chunks * Chunk), 32, 0, s>>>(
+    kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, launch * Chunk), 32, 0, s>>>(
         L, p.rc, p.down_part, v.raw);
     check(hipGetLastError(), "routed down finish launch");
 }
