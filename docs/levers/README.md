@@ -44,7 +44,6 @@ Removal candidates, not proven dead.
 - `STRIX_CUDA_SCREENED_HEAD_PDL`
 - `STRIX_CUDA_SCREENED_HEAD_STREAM_WEIGHTS`
 - `STRIX_DECODE_ADVANCE_TRACE`
-- `STRIX_DECODE_GRAPH_STATS`
 - `STRIX_DECODE_KV_C1`
 - `STRIX_DENSE_FMA_ROWS_SPLIT`
 - `STRIX_DENSE_WIDE_VERIFY`
@@ -348,7 +347,7 @@ Removal candidates, not proven dead.
 | `STRIX_DECODE_ADVANCE_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DECODE_ATTN_ROW_SHARE` | flag | on | unclassified | `docs/models/qwen3.8-27b/README.md` |
 | `STRIX_DECODE_FUSE` | flag | on | unclassified | `docs/optimizations.json` |
-| `STRIX_DECODE_GRAPH_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_DECODE_GRAPH_STATS` | flag | off | diagnostic | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DECODE_KV_C1` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DECODE_PLE_FUSED` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_DECODE_STEP_REPLAY` | flag | site | unclassified | **UNDOCUMENTED** |
@@ -468,6 +467,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_BASELINE` | text | site | unclassified | `docs/ds41-prefill-tuning.md` |
 | `STRIX_DS41_BATCH_ENGRAM_ASYNC` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_BATCH_GRAPHS` | flag | off | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_BATCH_GRAPH_SPANS` | flag | on | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -576,6 +576,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_FP16_CACHE_READONLY` | flag | off | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP16_TUNE` | text | site | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP8_W` | text | site | unclassified | `docs/models/deepseek-v4.1/formats.md` |
+| `STRIX_DS41_HALF_SUM_CHUNKS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_HC_COLLAPSE_ONCE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_HC_SITE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_HC_SITE_FAST` | flag | on | unclassified | **UNDOCUMENTED** |

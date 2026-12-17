@@ -514,6 +514,14 @@ See the [transport routing guide](../../coord/transport-routing.md).
   +4..7 %, R1 -1 % (two host streams instead of four), batch tied.
   The same comparison found 2b at latency_qos_us 0 slower across these cells.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
+- `STRIX_DS41_HALF_SUM_CHUNKS=K` (1 to 4, default 1) splits the batch decode MoE half sum on the decode Channel
+  (`STRIX_DS41_DECODE_XPORT` channel route) into K row chunks. Each chunk is summed into its own TX slot and posted
+  before the next is summed. The shared expert or read-ahead overlaps every chunk on the wire, and each chunk's combine
+  waits only for its own RX slot. A row's half sum reads only its own routes, and the combine is elementwise, so the
+  sums and their order are unchanged (EXACT). Both ranks agree on K at load; a mismatch keeps one message and the
+  startup line `ds41 decode half-sum chunks` reports requested and effective values. Other exchange routes keep one
+  message. The predicted C8/C16 gain is not measured yet, so the lever stays opt-in until an interleaved pair A/B with
+  identical ids and logits gives a receipt.
 
 ### One node: `--transport single` (world 1, unqualified)
 

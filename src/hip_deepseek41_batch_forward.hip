@@ -541,7 +541,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     break;
                 case Op::o_b: opt.run_ahead_jobs += frames(hidden) + ob_split(H); break;
                 case Op::shared_expert: opt.run_ahead_jobs += frames(std::size_t{W} * I * sizeof(float)) + 1U; break;
-                case Op::combine: opt.run_ahead_jobs += frames(hidden); break;
+                case Op::combine: opt.run_ahead_jobs += frames(hidden) + m.half_sum_chunks - 1U; break;
                 case Op::head: opt.run_ahead_jobs += W + frames(head); break;
                 case Op::argmax: opt.run_ahead_jobs += 2U + frames(head); break;
                 default: break;
@@ -1957,6 +1957,49 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order:
                     //   replicated: (s + low) + high; partial: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
                     const std::size_t bytes = std::size_t{R} * H * 4U;
+                    if (const std::uint32_t chunks = std::min(m.half_sum_chunks, R); chunks > 1U) {
+                        // STRIX_DS41_HALF_SUM_CHUNKS: chunk k's rows [r0, r0 + rn) summed into its own TX slot and posted
+                        // before chunk k + 1 is summed; the shared expert (or the read-ahead) after the last post, as for
+                        // one message; then each chunk's combine behind its own RX wait, in posting order.
+                        using Staged = xport::Ds41RawSlotsStagedExchange<std::remove_reference_t<decltype(wire)>, hipStream_t, dist::Tag>;
+                        const std::uint32_t rows_per = (R + chunks - 1U) / chunks;
+                        std::array<std::optional<Staged>, Impl::max_half_sum_chunks> posted;
+                        std::array<float*, Impl::max_half_sum_chunks> chunk_own{};
+                        std::uint32_t parts = 0;
+                        for (std::uint32_t r0 = 0; r0 < R; r0 += rows_per, ++parts) {
+                            const std::uint32_t rn = std::min(rows_per, R - r0);
+                            const std::size_t part_bytes = std::size_t{rn} * H * 4U;
+                            auto* own = static_cast<float*>(wire.send_staging(part_bytes));
+                            ds41::HalfSumView part = v;
+                            part.order = v.order + std::size_t{r0} * K;
+                            part.low_counts = v.low_counts + r0;
+                            part.rows = rn;
+                            part.out = own;
+                            ds41::enqueue_half_sum(part, st);
+                            if (partial_shared) ds41::enqueue_add_inplace_f32(own, m.shared.p + std::size_t{r0} * H, std::size_t{rn} * H, st);
+                            chunk_own[parts] = own;
+                            posted[parts].emplace(wire, st, own, part_bytes,
+                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, parts});
+                        }
+                        if (!partial_shared) {
+                            if (deferred_shared) {
+                                enqueue_shared(*deferred_shared);
+                                deferred_shared = nullptr;
+                            } else if (m.prefetch_bytes) {
+                                prefetch_after(s);
+                            }
+                        }
+                        for (std::uint32_t k = 0, r0 = 0; k < parts; ++k, r0 += rows_per) {
+                            const std::size_t at = std::size_t{r0} * H, n = std::size_t{std::min(rows_per, R - r0)} * H;
+                            const auto* peer = static_cast<const float*>(posted[k]->finish(st));
+                            const float* low = m.options.rank == 0U ? chunk_own[k] : peer;
+                            const float* high = m.options.rank == 0U ? peer : chunk_own[k];
+                            if (partial_shared) ds41::enqueue_add_f32(low, high, n, m.y.p + at, st);
+                            else ds41::enqueue_canonical_sum(m.shared.p + at, low, high, n, m.y.p + at, st);
+                            posted[k]->release(st);
+                        }
+                        break;
+                    }
                     auto* own = static_cast<float*>(wire.send_staging(bytes));
                     v.out = own;
                     ds41::enqueue_half_sum(v, st);
@@ -2243,6 +2286,112 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             }
             return recent;
         };
+        if (capture && m.graph_spans) {
+            // STRIX_DS41_BATCH_GRAPH_SPANS: every maximal run of at least two device-only steps is one graph (stage = its
+            // first step). Their launches read fixed buffers, the weights and the step's device inputs (tokens, positions,
+            // rope rows), never a host value of the step. What breaks a span: the Engram rows (host reads and their
+            // exchange), the per-segment attention kernels (slot caches, segment positions and carry flips on the host),
+            // the tensor-parallel o_b and the MoE half-sum exchanges, the head and argmax (their own graphs and replies).
+            // One rank has no exchanges, so a layer is two spans: up to window_write, and from o_a to the next layer's.
+            const auto span_step = [&](const Step& s) {
+                switch (s.op) {
+                case Op::embed: case Op::hc_mix: case Op::hc_pre: case Op::rms_norm: case Op::hc_post:
+                case Op::q_a: case Op::q_b: case Op::kv: case Op::o_a:
+                case Op::router: case Op::shared_expert: case Op::routed_experts:
+                    return true;
+                case Op::o_b: return !tp;
+                case Op::combine: return !m.distributed();
+                default: return false;
+                }
+            };
+            // The host bookkeeping the steps read and write (Impl::SpanHostState). A replay runs no host code: it
+            // starts only from the recorded entry state and leaves the recorded exit state.
+            const auto host_state = [&] {
+                Impl::SpanHostState h;
+                h.cur = m.cur;
+                h.identity_pre = m.identity_pre;
+                h.x_a8 = x_a8;
+                h.q_a8 = q_a8;
+                h.kv_done = kv_done;
+                h.routes_ready = routes_ready;
+                h.post_on = post.on;
+                h.post_sub = post.sub;
+                h.post_sub_low = post.sub_low;
+                h.post_sub_high = post.sub_high;
+                h.post_residual = post.residual;
+                h.post_mixes = post.mixes;
+                h.site_mix = site_mix;
+                h.late_mix = late_mix;
+                h.deferred_shared = deferred_shared;
+                h.pending_layer = pending_sum.layer;
+                h.pending_shared = pending_sum.shared;
+                h.pending_low = pending_sum.low;
+                h.pending_high = pending_sum.high;
+                h.capture_at = capture_at;
+                h.layer_counts = layer_counts;
+                return h;
+            };
+            const auto set_host_state = [&](const Impl::SpanHostState& h) {
+                m.cur = h.cur;
+                m.identity_pre = h.identity_pre;
+                x_a8 = h.x_a8;
+                q_a8 = h.q_a8;
+                kv_done = h.kv_done;
+                routes_ready = h.routes_ready;
+                post.on = h.post_on;
+                post.sub = h.post_sub;
+                post.sub_low = h.post_sub_low;
+                post.sub_high = h.post_sub_high;
+                post.residual = h.post_residual;
+                post.mixes = static_cast<const ds41::HcMix*>(h.post_mixes);
+                site_mix = static_cast<const Step*>(h.site_mix);
+                late_mix = static_cast<const Step*>(h.late_mix);
+                deferred_shared = static_cast<const Step*>(h.deferred_shared);
+                pending_sum = PendingSum{h.pending_layer, h.pending_shared, h.pending_low, h.pending_high};
+                capture_at = h.capture_at;
+                layer_counts = h.layer_counts;
+            };
+            const auto eager = [&](std::size_t first, std::size_t end) {
+                for (auto j = first; j < end; ++j) (void)enqueue_op(j);  // capture excludes FRONT steps: never false
+            };
+            const auto run_span = [&](std::size_t first, std::size_t end) {
+                auto* programs = segment_programs(false);
+                if (!programs) return eager(first, end);
+                auto& spans = programs->metadata.spans;
+                if (spans.size() < steps.size()) spans.resize(steps.size());
+                auto& rec = spans[first];
+                const auto entry = host_state();
+                if (rec.recorded && (rec.end != end || !(rec.entry == entry))) {
+                    if (m.span_entry_mismatches++ == 0U)
+                        std::fprintf(stderr, "deepseek41 batch graphs: the span at step %zu entered from another host state; "
+                                     "such spans run eagerly\n", first);
+                    return eager(first, end);
+                }
+                bool ran = false;
+                m.segment_graphs->run(programs, first, st, [&] {
+                    set_host_state(entry);  // a declined recording runs the span again, eagerly, from the same state
+                    ran = true;
+                    eager(first, end);
+                });
+                if (ran) rec = Impl::SpanRecord{true, end, entry, host_state()};
+                else set_host_state(rec.exit);
+            };
+            const unsigned captures_before = m.segment_graphs->instantiations();
+            for (std::size_t i = first_step; i < steps.size(); ++i) {
+                std::size_t end = i;
+                while (end < steps.size() && span_step(steps[end])) ++end;
+                if (end - i < 2U) {
+                    if (!enqueue_op(i)) break;
+                    continue;
+                }
+                run_span(i, end);
+                i = end - 1U;
+            }
+            if (const unsigned captures = m.segment_graphs->instantiations(); captures != captures_before)
+                ::strix::serve::DecodeGraphStats("deepseek41", m.options.rank).capture("batch-spans", R, captures_before, captures);
+            settle_sum();
+            return;
+        }
         for (std::size_t i = first_step; i < steps.size(); ++i) {
             // Q8 projections consume fixed workspace rows. Position-dependent
             // state starts at window_write. Keep the optional paired path eager.

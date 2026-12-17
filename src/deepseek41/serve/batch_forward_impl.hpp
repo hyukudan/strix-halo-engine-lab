@@ -243,10 +243,42 @@ struct BatchForward::Impl {
         bool input_ready;
         bool operator==(const SegmentBinding&) const = default;
     };
+    // The host bookkeeping of the step loop that a captured span reads and changes (run_step's enqueue_op). A replay
+    // runs no host code, so it applies the exit state recorded with the graph, and only from the recorded entry state.
+    struct SpanHostState {
+        int cur = 0;
+        bool identity_pre = false, x_a8 = false, q_a8 = false, kv_done = false, routes_ready = false, post_on = false;
+        const float* post_sub = nullptr;
+        const float* post_sub_low = nullptr;
+        const float* post_sub_high = nullptr;
+        const float* post_residual = nullptr;
+        const void* post_mixes = nullptr;
+        const void* site_mix = nullptr;
+        const void* late_mix = nullptr;
+        const void* deferred_shared = nullptr;
+        std::int64_t pending_layer = -1;
+        const float* pending_shared = nullptr;
+        const float* pending_low = nullptr;
+        const float* pending_high = nullptr;
+        std::int64_t capture_at = -1;
+        std::uint32_t* layer_counts = nullptr;
+        bool operator==(const SpanHostState&) const = default;
+    };
+    struct SpanRecord {
+        bool recorded = false;
+        std::size_t end = 0U;  // one past the span's last step
+        SpanHostState entry, exit;
+    };
+    // Per cohort width: one record per stage (the span's first step); empty until the first span of the width runs.
+    struct SpanRecords {
+        std::vector<SpanRecord> spans;
+    };
     // Two input states per cohort width. After a cache worth of recaptures, stay eager.
     static constexpr std::size_t graph_capacity = 64U;
-    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity>;
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity, SpanRecords>;
     std::unique_ptr<SegmentGraphs> segment_graphs;
+    bool graph_spans = false;               // STRIX_DS41_BATCH_GRAPH_SPANS with STRIX_DS41_BATCH_GRAPHS
+    std::uint64_t span_entry_mismatches = 0;  // spans run eagerly: the entry state differed from the recorded one
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;
@@ -401,6 +433,10 @@ struct BatchForward::Impl {
     // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
     bool engram_from_lead = false;
     Dev<float> half_own, half_other;  // R x H, including the local shared partial in split mode
+    // STRIX_DS41_HALF_SUM_CHUNKS (1..4, default 1): the decode Channel's MoE half sum in this many row chunks, each its
+    // own message (one TX slot each, within the Channel's depth). Both ranks agree at load; a mismatch keeps 1.
+    static constexpr std::uint32_t max_half_sum_chunks = 4U;
+    std::uint32_t half_sum_chunks = 1U;
     // 0 replicated, 1 replicated with overlap (default), 2 intermediate-axis TP (different reduction order).
     int shared_mode = 0;
     // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they

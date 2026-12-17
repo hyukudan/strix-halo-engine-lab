@@ -422,8 +422,6 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
-    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact))
-        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(2U * options.layers);
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
@@ -442,6 +440,14 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.model = validate_for_batch(gguf, options);
     if (!m.model.slim_banks.empty()) std::fprintf(stderr, "deepseek41 batch forward: slim-banks=%s\n", m.model.slim_banks.c_str());
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
+        // STRIX_DS41_BATCH_GRAPH_SPANS (default on with the graphs, =0 the two fixed segments per layer): every maximal
+        // run of device-only steps between exchanges and position-dependent attention, one stage per first step.
+        m.graph_spans = ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPH_SPANS", true, EnvFlagMatch::exact);
+        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(
+            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()));
+        std::fprintf(stderr, "deepseek41 batch forward: target graphs=%s\n", m.graph_spans ? "spans" : "segments");
+    }
     if (strix::weight::hybrid_rot_lut::process_request().on())
         hybrid_overlay = batch_overlay(m.model, options, &hybrid_regime);
     routed_plan = plan_routed_for(m.model, hybrid_overlay);
@@ -1211,6 +1217,18 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const bool eager = xport::decode_eager_bytes(1U) != 0U;
             m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
                 dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
+            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
+            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
+            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
+                                                                                  Impl::max_half_sum_chunks);
+            const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
+            std::byte peer_chunks{};
+            options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x68736368U, 0U});
+            m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
+            if (requested_chunks != 1U || m.half_sum_chunks != 1U)
+                std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
+                             m.half_sum_chunks);
         }
         if (requested_channel || m.decode_xport)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(requested_channel),

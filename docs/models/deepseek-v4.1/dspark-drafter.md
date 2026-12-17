@@ -116,6 +116,16 @@ shared planner's window at R rows. The target decides every committed token.
   verify window use `cohort_wide`. Native shutdown reports target counts separately
   from drafts. Verify complete IDs, logits and state against eager on both ranks before
   using timing results. Device identity and performance qualification remain open.
+  With the batch graphs on, `STRIX_DS41_BATCH_GRAPH_SPANS` (default on; `=0` keeps the two fixed segments per layer
+  described above) captures every maximal run of at least two device-only steps as one graph. A run ends at an Engram
+  read, the per-segment attention kernels (window write, compressor, indexer and attention), a tensor-parallel o_b or
+  MoE half-sum exchange, and the head. The hyper-connection sites, projections, o_a, router, shared and routed experts
+  and their stores fall inside. One rank has no exchanges, so each layer is two graphs. Trellis and K2 sites keep their
+  per-stream workspaces. A replay applies the host state recorded with the graph and replays only from the recorded
+  entry state; any other entry state runs that span eagerly and prints one notice. The kernels and their order match
+  eager execution, so the result is EXACT by construction. Device identity against eager remains to be checked.
+  Startup prints `deepseek41 batch forward: target graphs=spans|segments`, and `STRIX_DECODE_GRAPH_STATS=1` reports
+  new span captures under route `batch-spans`.
 - **HIP draft graphs (experimental, off by default).** Set `STRIX_DS41_DSPARK_GRAPHS=1` on each
   drafting rank. Set it to `0` or pass `--no-graphs` to the pair server to keep eager execution.
   Device MoE routing is required. Each drafter caches up to 128 executables across stage shapes,
