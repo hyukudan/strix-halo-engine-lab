@@ -68,8 +68,8 @@ plan = read("src/moe_core/device_plan.hpp")
 methods = function("bool flash_attn_at(") + "\n"
 if "std::uint32_t min_ratio() const" in source:
     methods += function("std::uint32_t min_ratio() const") + "\n"
-if "void prepare_flash_mirrors()" in source:
-    methods += function("void prepare_flash_mirrors()")
+if "void prepare_flash_mirrors(" in source:
+    methods += function("void prepare_flash_mirrors(")
 (out / "methods.inc").write_text(methods)
 # DAYAUDIT 2: every run installs its own FAST dense / MoE precision before any dispatch
 run_from = function("PrefillResult DevicePrefill::run_from(")

@@ -72,6 +72,8 @@ struct DevicePrefill {
         bool fast_attn_at(unsigned) const { return options.fast_attention && !options.bf16_attention; }
         struct SeqState { unsigned prefill_capacity = 0; Dev<std::uint16_t> ring16, kv16; };
         std::vector<SeqState> group;  // group-pass members (their own flash mirrors)
+        bool external_moe_only = false;
+        Dev<float> streams[2];
         int dense_rebuilds = 0;
         void rebuild_dense_classes() { ++dense_rebuilds; }
 #include "methods.inc"
@@ -193,8 +195,12 @@ void precision_test() {
     pre.set_precision_for_new_sequence(p);
     require(m.ring16.p && m.kv16.p && m.flash_attn_at(0), "new flash arm did not prepare mirrors");
     require(m.ring16.n == std::size_t{m.prefill_capacity} * attn::kHeadDim, "ring allocation size");
-    const auto rows = std::size_t{m.prefill_capacity} - m.options.window_rows - attn::kWindow;
+    // ae9bd996df: the solo compressed mirror covers max_positions (multi-piece D1)
+    const auto rows = std::max<std::size_t>(m.options.max_positions, std::size_t{m.prefill_capacity} - m.options.window_rows - attn::kWindow);
     require(m.kv16.n == (rows / 2U + 1U) * attn::kHeadDim, "densest compressed allocation size");
+    // 099e4df94d: only run_group prepares member mirrors
+    for (const auto& member : m.group) require(!member.ring16.p && !member.kv16.p, "precision transition allocated member mirrors");
+    m.prepare_flash_mirrors(static_cast<unsigned>(m.group.size()));
     const int allocated = allocations;
     std::vector<const std::uint16_t*> member_buffers;
     for (const auto& member : m.group) {
@@ -209,6 +215,7 @@ void precision_test() {
     require(member_buffers[0] != member_buffers[2] && member_buffers[1] != member_buffers[3], "members own distinct mirrors");
     pre.set_precision_for_new_sequence(PrefillOptions{});
     pre.set_precision_for_new_sequence(p);
+    m.prepare_flash_mirrors(static_cast<unsigned>(m.group.size()));
     require(allocations == allocated && m.flash_attn_at(0), "mirror reuse between arms");
     for (std::size_t i = 0; i < m.group.size(); ++i)
         require(m.group[i].ring16.p == member_buffers[2U * i] && m.group[i].kv16.p == member_buffers[2U * i + 1U],
