@@ -402,6 +402,7 @@ int main(int argc, char** argv) {
     const std::string model = argv[1];
     std::string vision_path, image_file, routed_pack, k2_arg, native_path;
     bool native_fast = false;
+    bool no_decode_graphs = false;
     bool stream_pairs = false, trusted_slim = false, k2_mma = false;
     std::uint32_t k2_pass_rows = 256, k2_prompt_pass_rows = 0, k2_mma_min_rows = 0;
     bool k2_prompt_pass_auto = true, k2_prompt_pass_given = false;  // default auto: the EXACT wide prompt passes
@@ -862,6 +863,7 @@ int main(int argc, char** argv) {
         else if (a == "--qual") qual = true;                          // qualification records (runtime)
         else if (a == "--residency-save") residency_save = next();    // write the residency at exit
         else if (a == "--residency-seed") residency_seed = next();    // seed the placement from such a file
+        else if (a == "--no-decode-graphs") no_decode_graphs = true;
         else if (a == "--warmup-graphs") warmup_graphs = next();      // capture the common graphs at load
         else if (a == "--test-hooks") test_hooks_arg = true;          // open tierstream with dg_test_hooks (pressure)
         else if (a == "--reset-cache") reset_cache = next();          // persist: warm (default) | open
@@ -1115,6 +1117,7 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { usage(e.what()); }
     }
     if (residency_save == "none") residency_save.clear();
+    if (no_decode_graphs) warmup_graphs = "none";
     if (warmup_graphs == "none") warmup_graphs.clear();
     const auto resolve_keep = [&](const auto& emit) {
         CudaDrafterOptions dopt;
@@ -1263,6 +1266,7 @@ int main(int argc, char** argv) {
         field("controller_explore", controller_explore); field("controller_learn", controller_learn);
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
+        field("decode_graphs", !stream_pairs && !no_decode_graphs && !o.stream_hashes);
         field("wide_prefill_rows", o.prompt_rows);
         field("max_rows", max_rows); str("window", window_arg); field("pressure_spares", pressure_spares);
         field("pressure_free", pressure_free); field("pressure_recent", pressure_recent);
@@ -1677,7 +1681,7 @@ int main(int argc, char** argv) {
         o.decode_rows = 8;
         o.share_step_storage = true;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
-        o.decode_graphs = !stream_pairs;
+        o.decode_graphs = !stream_pairs && !no_decode_graphs;
         if (pairs && !stream_pairs) o.decode_graph_warmup = 0;  // instantiate before either tier service starts waiting
         o.timing = timing;
         o.timing_ops = false;
@@ -3186,7 +3190,7 @@ int main(int argc, char** argv) {
                 tier->set_winpf(w);
             }
             hinted_rows = 0;
-            p.set_decode_graphs(!stream_pairs);
+            p.set_decode_graphs(o.decode_graphs);
             io = io0;
             if (drafter && route_stats) {
                 DeviceScope ds(ddev);
@@ -3287,7 +3291,7 @@ int main(int argc, char** argv) {
                 // destinations not targeted keep their canary pattern, the guard regions around A and B stay intact, and
                 // the output streams equal the smoke phase's hashes in both passes
                 if (smoke_ref.empty()) throw std::runtime_error("gsmoke needs an earlier smoke phase (its hashes)");
-                if (o.stream_hashes) throw std::runtime_error("gsmoke needs graphs (no --stream-hashes)");
+                if (!o.decode_graphs || o.stream_hashes) throw std::runtime_error("gsmoke needs decode graphs");
                 set_predict(static_cast<std::uint32_t>(std::stoul(ph.substr(6))));
                 const std::uint32_t H = shape.hidden;
                 const std::size_t body = std::size_t{8} * 3U * H, guard = 4096;

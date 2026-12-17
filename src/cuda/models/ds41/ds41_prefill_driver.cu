@@ -4720,7 +4720,6 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             segment_body(j);
             return;
         }
-        capture_segment(j);  // a no-op: the launch loop captured every missing segment first
         STRIX_CUDA_CHECK(cudaGraphLaunch(cap.exec[j], st));
     };
     // Engram rows of the step's tokens (the history follows every step): one job on the Engram I/O thread with the
@@ -4806,8 +4805,21 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         if (at == 0U) result.engram_wait_first_seconds += waited;
     };
 
-    if (use_graphs)  // capture + instantiate before anything of the step runs (nothing of the gated step spins yet)
-        for (std::size_t j = 0; j < nseg; ++j) capture_segment(j);
+    if (use_graphs) {
+        // Finish first-use uploads before before_segments starts the service
+        // deadline. A lazy upload on launch can otherwise stall behind a wait
+        // in an earlier segment. Cached replays need no extra synchronization.
+        bool uploaded = false;
+        for (std::size_t j = 0; j < nseg; ++j) {
+            if (cap.exec[j]) continue;
+            capture_segment(j);
+            if (io.before_segments) {
+                STRIX_CUDA_CHECK(cudaGraphUpload(cap.exec[j], st));
+                uploaded = true;
+            }
+        }
+        if (uploaded) STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+    }
     STRIX_CUDA_CHECK(cudaEventRecord(D.start->e, st));
     if (io.before_segments) io.before_segments(st);
     for (std::size_t j = 0; j < nseg; ++j) {

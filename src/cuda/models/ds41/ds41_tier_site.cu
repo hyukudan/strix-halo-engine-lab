@@ -172,7 +172,6 @@ struct TierSite::Impl {
     std::vector<std::uint32_t> unit_base;  // host copy of the view's unit_base
     // the predictor runs on a forked branch of the step (captured with it)
     Stream side;
-    std::unique_ptr<Stream> early_capture;
     DeviceBuffer<std::int32_t> frozen;
     using Event = Handle<cudaEvent_t, cudaEventDestroy>;
     std::deque<Event> ev_fork, ev_join;
@@ -335,7 +334,6 @@ struct TierSite::Impl {
         if (o.hits_first) {
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
             if (o.max_rows * K > 64) throw std::invalid_argument("hits-first supports at most 64 routed ids");
-            early_capture = std::make_unique<Stream>();
             frozen.resize(E);
 #else
             throw std::invalid_argument("hits-first requires tierstream ss_dg_slot_if_ready");
@@ -461,6 +459,11 @@ struct TierSite::Impl {
             so.source_identities = &expected;
         }
         so.verify_hash = o.verify_hash ? 1 : 0;
+        // One context covers prompt holds and subsequent gated decode. Allow
+        // cold disk fills and first replay to drain, keeping the service and
+        // device on the same finite deadline. Wide prompts can touch all experts.
+        if (three_tier && native)
+            so.dg_wait_timeout_ms = std::max(so.dg_wait_timeout_ms, o.prompt_rows > 1 ? 120000U : 30000U);
         so.dg_max_ids = o.max_rows * K;
         so.dg_prefetch_per_layer = o.prefetch_per_layer;
         so.dg_prefetch_per_token = o.prefetch_per_token;
@@ -882,7 +885,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         };
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
         if (m.o.hits_first) {
-            ::strix::cuda::core::enqueue_resident_first(rv, ReadySlot{m.v, l}, m.frozen.get(), st, m.early_capture->get(),
+            ::strix::cuda::core::enqueue_resident_first(rv, ReadySlot{m.v, l}, m.frozen.get(), st,
                 routed, [](cudaError_t status) { STRIX_CUDA_CHECK(status); });
         }
 #endif
