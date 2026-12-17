@@ -13,6 +13,10 @@ struct ExpertWindow {
     std::uint32_t experts = 0, active = 0;
     double bytes_per_expert = 0.0;  // rank-local share summed across routed layers
     double bytes_per_second = 0.0;
+    // Exposed wait per additional row, separate from the transfer volume
+    // already priced by seconds(). Zero disables predictive suffix cuts.
+    double cold_wait_per_row = 0.0;
+    std::uint32_t min_verify_rows = 3;
 
     // Aggregate the expected cold bytes of one additional expert per
     // layer. Unmeasured layers contribute no speculative I/O penalty.
