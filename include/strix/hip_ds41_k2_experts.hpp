@@ -117,7 +117,7 @@ public:
     // row exceeds `budget`; 64 rows are taken even over the budget (with a warning on stderr).
     [[nodiscard]] Experts share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma = false) const;
     // Bytes share_prefill(rows, ..., slot_bytes_per_row) needs at `rows` rows per pass (admission accounting).
-    [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const;
+    [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row, bool wmma = false) const;
     void release() noexcept;
 
     [[nodiscard]] bool active() const noexcept { return banks_ != nullptr; }
