@@ -212,7 +212,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (0)\n"
-                         "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -433,6 +433,8 @@ int main(int argc, char** argv) {
     try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
     bool disk_prefetch = false;       // --disk-prefetch: predictions may read file-tier experts (default: demand only)
+    std::uint32_t disk_landings = 32;
+    bool winpf_on = false;
     std::uint32_t disk_staging = 8;   // --disk-staging N: pinned staging buffers of the file reads
     // --disk-queue auto|N: file reads in flight (0 = library default, 1 = one at a time). Default auto = the library's
     // clamp(3 x read locations, 4, 8): one drive 4 (measured at 24+32 on tierstream's serialization fixes: 4 in flight
@@ -535,6 +537,7 @@ int main(int argc, char** argv) {
     const auto baseline = [&]() {
         session_config.off("baseline");
         dsrtxk_on = fuse_on = pdl_on = attn_pf_on = false;
+        winpf_on = false;
         winpf_off = true;
         o.decode_fuse_hc = o.decode_fuse_shared = false;
         o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = false;
@@ -559,6 +562,7 @@ int main(int argc, char** argv) {
         ram_expert_gib = -1.0;
         ram_inclusive_gib = 0.0;
         disk_prefetch = false;
+        disk_landings = 32;
         disk_staging = 8;
         disk_queue = 1;
         hits_first = false;
@@ -738,6 +742,11 @@ int main(int argc, char** argv) {
         else if (a == "--ram-inclusive-gib") ram_inclusive_gib = gib_or_auto(-1.0);
         else if (a == "--file-tier") file_tier = true;
         else if (a == "--no-file-tier") file_tier = false;
+        else if (a == "--disk-landings") {
+            disk_landings = u32();
+            if (disk_landings > 4096) usage("--disk-landings must be 0..4096");
+        }
+        else if (a == "--winpf") { winpf_on = true; winpf_off = false; }
         else if (a == "--disk-prefetch") disk_prefetch = true;
         else if (a == "--no-disk-prefetch") disk_prefetch = false;
         else if (a == "--disk-staging") {
@@ -799,7 +808,7 @@ int main(int argc, char** argv) {
         else if (a == "--winpf-prior-cap") winpf_knobs.prior_cap = u32();
         else if (a == "--winpf-prior-pmin") winpf_knobs.prior_pmin = std::stof(next());
         else if (a == "--winpf-revert") winpf_knobs.revert_unused = u32() != 0U;
-        else if (a == "--no-winpf") winpf_off = true;
+        else if (a == "--no-winpf") { winpf_off = true; winpf_on = false; }
         else if (a == "--prompt-rows") {
             const auto pr = u32();
             if (pr > kMaxTierPromptRows) usage("--prompt-rows must be in 0..4096");
@@ -1301,6 +1310,7 @@ int main(int argc, char** argv) {
         field("tier_hits_first", hits_first);
         field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
         field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
+        field("disk_landings", disk_landings); field("winpf", winpf_on);
         field("disk_prefetch", disk_prefetch); field("disk_staging", disk_staging); if (disk_queue == strix::ds41::cuda::kDiskQueueAuto) str("disk_queue", "auto"); else field("disk_queue", disk_queue);
         str("vram_total_gib", caps.device_capped() ? gib_str(caps.vram_total_gib) : std::string("none"));
         str("ram_total_gib", caps.host_capped() ? gib_str(caps.ram_total_gib) : std::string("none"));
@@ -1922,6 +1932,7 @@ int main(int argc, char** argv) {
         const bool direct_pairs = pairs && !pack_plan;
         // every routed expert resident outside tierstream (the pair pack or the K2 bank): no arena, spares or plan
         const bool resident_routes = direct_pairs || k2_on;
+        std::uint32_t landings = 0;
         const auto arenas = pack_plan ? static_cast<unsigned>(pack_plan->groups.size()) : 1U;
         const auto unit_bytes = pack_plan ? pack_plan->mean_bytes : shape.expert_bytes();
         // --arena-gib = the experts kept on the device; the free-slot target comes on top of it
@@ -1985,13 +1996,24 @@ int main(int argc, char** argv) {
             tin.host_margin_gib = host_margin_gib;
             tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
+            tin.file_tier = file_tier && TierSite::can_disk_tier();
+            // Both planners charge a landing as one extra host stride per arena.
+            // Leave room for demand staging, spares and at least one pinned home.
+#ifdef SS_DG_LANDING
+            if (tin.file_tier && disk_prefetch && disk_queue > 1) {
+                tin.extra_gib = static_cast<double>(16ULL * shape.down_expert_bytes() + capture_reserve) / 1073741824.0;
+                const auto cap = strix::ds41::rtx::tier_plan(tin).cap_units;
+                const auto fixed = std::uint64_t{tin.host_spares} + disk_staging * arenas + 1U;
+                if (cap > fixed) landings = static_cast<std::uint32_t>(std::min<std::uint64_t>(disk_landings, (cap - fixed) / arenas));
+            }
+#endif
+            const auto host_stages = disk_staging + landings;
             // Equal staging depth per arena, independent of the number of layers in each.
             const auto staging_extra = pack_plan && pack_plan->bank_bytes > arenas * unit_bytes ?
-                disk_staging * (pack_plan->bank_bytes - arenas * unit_bytes) : 0ULL;
+                host_stages * (pack_plan->bank_bytes - arenas * unit_bytes) : 0ULL;
             // Reserve the default four 64 MiB staging slots before sizing warm homes.
             // TierStream shrinks the ring to its actual remaining pinned headroom.
-            tin.file_tier = file_tier && TierSite::can_disk_tier();
-            tin.staging = disk_staging * arenas;
+            tin.staging = host_stages * arenas;
             const auto base_extra = 16ULL * shape.down_expert_bytes() + capture_reserve + staging_extra;
             auto host_extra = base_extra;
             if (native && tin.file_tier && !baseline_arena) {
@@ -2050,7 +2072,7 @@ int main(int argc, char** argv) {
                << ",\"ram_experts\":" << tplan.pinned << ",\"ram_auto\":" << (tplan.ram_auto ? "true" : "false") << ",\"file_gib\":" << tplan.file_gib
                << ",\"file_experts\":" << tplan.disk << ",\"file_tier\":" << (tplan.three_tier ? "true" : "false") << ",\"file_tier_allowed\":" << (tin.file_tier ? "true" : "false")
                << ",\"spare_blocks\":" << tplan.spare_blocks << ",\"inclusive_experts\":" << tplan.inclusive << ",\"inclusive_gib\":" << tplan.inclusive_gib
-               << ",\"staging\":" << tplan.staging << ",\"ram_room_gib\":" << tplan.room_gib << ",\"disk_prefetch\":" << (disk_prefetch ? "true" : "false")
+               << ",\"staging\":" << tplan.staging << ",\"disk_landings\":" << (tplan.three_tier ? landings : 0U) << ",\"ram_room_gib\":" << tplan.room_gib << ",\"disk_prefetch\":" << (disk_prefetch ? "true" : "false")
                << ",\"weight_dirs\":" << rs::json_str(o.weight_read.weight_dirs) << "}";
             emit(ts.str());
             if (file_tier && !TierSite::can_disk_tier()) std::fprintf(stderr, "file tier: the linked tierstream has no SS_DG_DISK_TIER; refusing as before\n");
@@ -2093,6 +2115,7 @@ int main(int argc, char** argv) {
             if (tplan.three_tier) to.pinned_units = static_cast<std::uint32_t>(tplan.pinned);
             to.disk_prefetch = disk_prefetch;
             to.disk_staging = disk_staging;
+            to.disk_landings = tplan.three_tier ? landings : 0U;
             to.disk_queue = disk_queue;
             to.hits_first = hits_first;
             to.diag = !timeline_out.empty() || census;
@@ -2108,10 +2131,10 @@ int main(int argc, char** argv) {
                     if (!residency_auto) usage(e.what());
                     std::fprintf(stderr, "residency: %s; using routes order\n", e.what());
                 }
-                const bool seeded_residency = !keys.empty();
+                const auto seeded_residency = keys.size();
                 keys.insert(keys.end(), to.seed.begin(), to.seed.end());
                 to.seed = std::move(keys);
-                if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(to.seed.size()) + "}");
+                if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(seeded_residency) + "}");
             }
             to.split = E / 2U;
             to.native_mxfp4_fast = native_fast;
@@ -3301,9 +3324,11 @@ int main(int argc, char** argv) {
             if (const auto io = p.weight_io_fields(); !io.empty())
                 emit("{\"event\":\"weight_io\",\"before_phase\":" + rs::json_str(ph) + io + "}");
             const std::uint32_t occurrence = seen_phase[ph]++;  // repeated phases (bracketing) are summarised apart
-            {  // window prefetch: on only in this phase if its name ends in 'w' (placement only: exact either way)
+            {  // Resolve window prefetch per phase, including explicit zero-K chat lookahead.
                 TierWinpf w = winpf_knobs;
-                w.enable = winpf_phase(ph) || (!winpf_off && !baseline_arena && !winpf_prior_file.empty());
+                w.enable = !winpf_off && !baseline_arena &&
+                    (winpf_phase(ph) || !winpf_prior_file.empty() ||
+                     ((disk_prefetch || winpf_on) && ph.starts_with("schats0")));
                 tier->set_winpf(w);
             }
             engram_check_on = engram_check_env && ph.find("chats") == std::string::npos;
@@ -3694,7 +3719,9 @@ int main(int argc, char** argv) {
                 }
                 const auto bpos = kb.find('b');
                 const auto phase_k = static_cast<std::uint32_t>(std::stoul(kb.substr(0, bpos)));
-                set_predict(!phase_k && native && disk_prefetch && tplan.three_tier ? predict : phase_k);
+                const bool lookahead = native && ((disk_prefetch && tplan.three_tier) ||
+                                                  (winpf_on && tier->winpf()));
+                set_predict(!phase_k && lookahead ? predict : phase_k);
                 tier->set_budgets(spares, bpos == std::string::npos ? pf_layer : static_cast<std::uint32_t>(std::stoul(kb.substr(bpos + 1))), pf_token);
                 for (const auto& c : split(chats_arg, ',')) {
                     const auto& sq = seqs.at(std::stoul(c));
@@ -4665,7 +4692,7 @@ int main(int argc, char** argv) {
         }
         if (!residency_save.empty()) {  // the residency now (most recent first), for the next load's seed
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
-            const auto keys = tier->residency();
+            const auto keys = tier->residency(/*for_seed=*/true);
             std::ostringstream rs_out;
             rs_out << "ds41-residency-v1 sha256=" << target_sha256 << " layers=" << L << " experts=" << E << " n=" << keys.size() << "\n";
             for (std::size_t i = 0; i < keys.size(); ++i) rs_out << keys[i] << ((i + 1) % 32 == 0 ? "\n" : " ");

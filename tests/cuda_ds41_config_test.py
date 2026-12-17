@@ -160,6 +160,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert diff(call(['--no-ce-pacing']), call(['--no-ce-pacing', '--no-wb-stream'])) == {'wb_stream'}
     # Three-tier placement: the file tier (instead of the refusal) is on by default, the RAM tier auto, no clean copies.
     assert default['file_tier'] is True and default['ram_expert_gib'] == 'auto' and default['ram_inclusive_gib'] == '0'
+    assert default['disk_landings'] == 32
+    assert call(['--disk-landings', '0'])['disk_landings'] == 0
+    assert call(['--winpf'])['winpf'] is True
+    assert call(['--winpf', '--no-winpf'])['winpf'] is False
     assert default['disk_prefetch'] is False and default['disk_staging'] == 8
     assert diff(default, call(['--no-file-tier'])) == {'file_tier'}
     assert call(extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is False

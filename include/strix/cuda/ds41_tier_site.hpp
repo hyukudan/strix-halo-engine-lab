@@ -106,6 +106,7 @@ struct TierSiteOptions {
     bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
     std::uint32_t bank_keep = 0;
     bool disk_prefetch = false;            // predictions may read file-tier experts too (off: demand reads only)
+    std::uint32_t disk_landings = 0;
     std::uint32_t disk_staging = 8;        // pinned staging buffers of the file reads
     std::uint32_t disk_queue = 0;          // file reads in flight at once (0 = the library default, 1 = one at a time,
                                            // kDiskQueueAuto = the library resolves it from the read locations; 4 without that)
@@ -188,9 +189,9 @@ public:
     // false (and changes nothing) when the linked tierstream has no runtime setter (SS_DG_SET_SCHED).
     static bool can_set_sched() noexcept;
     // Between tokens: the device-resident experts (layer * experts + id) in recency order, most recent first
-    // (ts_dg_residency; empty when the linked tierstream has none). Cold-start fix #3: written at shutdown, the next
-    // load's seed order.
-    [[nodiscard]] std::vector<std::uint32_t> residency() const;
+    // (ts_dg_residency). With for_seed, request restart priority across both tiers
+    // when supported. Those keys need not be device-resident.
+    [[nodiscard]] std::vector<std::uint32_t> residency(bool for_seed = false) const;
     static bool can_set_policy() noexcept;
     static bool can_auto_evict() noexcept;
     void set_policy(std::uint32_t policy);

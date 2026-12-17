@@ -481,7 +481,12 @@ struct TierSite::Impl {
 #ifdef SS_DG_DISK_TIER
         if (three_tier) {  // only then: a full pinned tier keeps the two-tier library path byte for byte
             so.dg_disk_tier = 1U;
-            so.dg_disk_prefetch = o.disk_prefetch ? 1U : 0U;
+            // File speculation is host-only. A serial reader or zero landing
+            // budget falls back to demand reads, never speculative arena slots.
+#ifdef SS_DG_LANDING
+            so.dg_landing_blocks = o.disk_prefetch ? o.disk_landings : 0U;
+            so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
+#endif
             so.dg_disk_staging = o.disk_staging;
 #if defined(SS_DG_DISK_QUEUE_ADAPT) && defined(SS_DG_DISK_QUEUE_AUTO)
             if (o.disk_queue_adapt && o.disk_queue != kDiskQueueAuto)
@@ -1304,16 +1309,22 @@ std::string TierSite::tier3_json() const {
 #endif
 }
 
-std::vector<std::uint32_t> TierSite::residency() const {
+std::vector<std::uint32_t> TierSite::residency(bool for_seed) const {
+    (void)for_seed;
     std::vector<std::uint32_t> out;
     if (impl_->resident() || !impl_->groups.empty()) return out;
 #ifdef SS_DG_RESIDENCY
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: residency inside a token");
     std::uint32_t total = 0;
-    ts_check(ss_dg_residency(m.c, nullptr, 0, &total), "residency");
+#ifdef SS_DG_SEED_ORDER
+    const auto query = for_seed ? ss_dg_seed_order : ss_dg_residency;
+#else
+    const auto query = ss_dg_residency;
+#endif
+    ts_check(query(m.c, nullptr, 0, &total), "residency");
     std::vector<ss_dg_unit> u(total);
-    ts_check(ss_dg_residency(m.c, u.data(), total, &total), "residency");
+    ts_check(query(m.c, u.data(), total, &total), "residency");
     if (m.unit_base.size() < 2U) throw std::runtime_error("ds41 tier site: no unit base");
     const std::uint32_t E = m.unit_base[1] - m.unit_base[0];
     for (std::uint32_t i = 0; i < total && i < u.size(); ++i) out.push_back(static_cast<std::uint32_t>(u[i].gated) * E + static_cast<std::uint32_t>(u[i].unit));
