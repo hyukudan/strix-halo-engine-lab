@@ -23,6 +23,8 @@ constexpr int kDepth = 8;   // k tiles in flight per wave (R1 single depth of th
 constexpr unsigned kStageHalves = 1024;  // LDS halves per CTA: >= the 128-blocks covering a gate split, >= a down split
 constexpr unsigned kRowHalves = 576;     // LDS halves per row of the routed form: >= a gate split and a down split
 constexpr int kChunk = static_cast<int>(kRowChunk);
+constexpr unsigned kRouteExperts = 1024;  // LDS route table of build_route_chunks_kernel (DS41: 384 experts, 192 at EP2)
+constexpr unsigned kRouteThreads = 256;
 
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("ds41 k2 experts: ") + what + ": " + hipGetErrorString(e));
@@ -131,10 +133,14 @@ template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p
     const DeviceLayer& L = *v.layer;
     const unsigned entries = v.rows * v.top_k;
     const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
-    check(hipMemsetAsync(p.rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
-    kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
-    kernels::plan_chunks_kernel<DeviceLayer, kChunk><<<1, 32, 0, s>>>(L, p.rc);
-    kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+    if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
+        kernels::build_route_chunks_kernel<DeviceLayer, kChunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, v.ids, entries, p.rc);
+    } else {
+        check(hipMemsetAsync(p.rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
+        kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+        kernels::plan_chunks_kernel<DeviceLayer, kChunk><<<1, 32, 0, s>>>(L, p.rc);
+        kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
+    }
     check(hipGetLastError(), "route launches");
     kernels::gate_up_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
         <<<dim3(L.local / 16U / kWaves, L.plan.gate_splits, chunks * 2U), 32 * kWaves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);

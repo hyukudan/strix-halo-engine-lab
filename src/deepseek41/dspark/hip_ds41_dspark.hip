@@ -939,6 +939,8 @@ struct DeviceDrafter::Impl {
         if (group_open || !programs.empty()) (void)hipStreamSynchronize(stream);
         programs.clear();
         if (group_event) (void)hipEventDestroy(group_event);
+        for (auto* e : append_events)
+            if (e) (void)hipEventDestroy(e);
         (void)hipStreamDestroy(stream);
     }
 
@@ -995,6 +997,7 @@ struct DeviceDrafter::Impl {
     // upload keeps its own wait and the shared staging vectors below.
     bool group_open = false;
     hipEvent_t group_event = nullptr;
+    hipEvent_t append_events[2] = {nullptr, nullptr};  // append_hidden_device: producer -> drafter, append -> producer
     std::deque<std::vector<float>> leased_rope;
     std::deque<std::vector<std::uint32_t>> leased_ids;
     void settle_group() {
@@ -2014,12 +2017,31 @@ void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t
     auto& m = *impl_;
     if (rows == 0U || rows > Impl::max_rows || !main_hidden) throw std::invalid_argument("ds41 dspark append geometry");
     m.settle_group();
-    if (stream) check(hipStreamSynchronize(as_stream(stream)), "producer");
-    else check(hipDeviceSynchronize(), "producer");
+    if (!stream || as_stream(stream) == m.stream) {  // legacy null stream (or the drafter's own): the host waits
+        if (stream) check(hipStreamSynchronize(as_stream(stream)), "producer");
+        else check(hipDeviceSynchronize(), "producer");
+        m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
+        enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
+        m.append_device(m.main_x.data, rows);
+        check(hipStreamSynchronize(m.stream), "append");
+        return;
+    }
+    // Device-side ordering in place of the two host waits (same kernels, same inputs, same order on the drafter's
+    // stream, so the context bits are unchanged): the drafter's stream runs behind everything the producer enqueued so
+    // far (the staged rows), and the producer's stream runs behind this append, so a later write of the staging rows
+    // on the producer's stream (DeviceTapStaging::stage, SpecTailDrafter::stage) cannot overtake their reads. Work the
+    // host enqueues next on the drafter's stream (the draft) is ordered after the append by the stream itself. The RoPE
+    // rows' host vector is reused only after upload_rope's own stream wait.
+    if (!m.append_events[0]) {
+        for (auto& e : m.append_events) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "append event");
+    }
+    check(hipEventRecord(m.append_events[0], as_stream(stream)), "append producer event");
+    check(hipStreamWaitEvent(m.stream, m.append_events[0], 0U), "append producer dependency");
     m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
     enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
     m.append_device(m.main_x.data, rows);
-    check(hipStreamSynchronize(m.stream), "append");
+    check(hipEventRecord(m.append_events[1], m.stream), "append done event");
+    check(hipStreamWaitEvent(as_stream(stream), m.append_events[1], 0U), "append consumer dependency");
 }
 
 DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,
@@ -2038,6 +2060,9 @@ void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> tap
     if (drafter_.group_open()) drafter_.settle_group();
     auto& rows = rows_.at(slot);
     if (count > capacity - rows) flush(slot);
+    // A flush made target_stream_ wait for the drafter's reads of the staging rows (append_hidden_device); a write on
+    // another stream waits for them on the host instead.
+    if (stream != target_stream_ && target_stream_) check(hipStreamSynchronize(as_stream(target_stream_)), "staging reuse");
     const auto at = std::size_t{first} * row_elements_;
     auto* out = buffer_ + (std::size_t{slot} * capacity + rows) * main_width;
     enqueue_main_hidden(taps[0] + at, taps[1] + at, taps[2] + at, count, out, stream);

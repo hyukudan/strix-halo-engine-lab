@@ -154,7 +154,8 @@ __global__ __launch_bounds__(32) void finish_down_kernel(Layer L, const std::int
 // bits do not depend on which rows share its chunk). The engine's raw output is unweighted per entry: the engine's
 // own combine applies the router weights.
 //
-// Chunk list (built on the stream by count_routes_kernel, plan_chunks_kernel and scatter_routes_kernel):
+// Chunk list (built on the stream by build_route_chunks_kernel, or by count_routes_kernel, plan_chunks_kernel and
+// scatter_routes_kernel when the experts exceed its LDS table):
 //   order[i]                 entry (row * top_k + slot) at position i; the positions of one expert are contiguous
 //   chunk_expert / first / n chunk c covers positions [first, first + n) of local expert chunk_expert, n <= MaxR
 //   counts[0]                the number of chunks (CTAs past it return)
@@ -196,6 +197,59 @@ __global__ __launch_bounds__(32) void plan_chunks_kernel(Layer L, RouteChunks rc
     }
     rc.counts[L.expert_count] = chunks;
 }
+// One-launch form of count_routes_kernel + plan_chunks_kernel + scatter_routes_kernel (no counts clear, no single-lane
+// walk): grid 1, block Threads; L.expert_count <= MaxExperts (the caller checks). The counts live in LDS; each thread
+// owns a contiguous range of experts in ascending id, so a block prefix scan of (entries, chunks) per range gives every
+// expert the offset and chunk list the serial walk gives: the same counts[expert_count], chunk_expert / first / n
+// (same chunk indices) and per-expert position ranges. The order of the entries inside one expert's range comes from
+// LDS atomics, as the global atomics of scatter_routes_kernel left it unspecified: every row keeps its own chains and
+// the raw output is written per entry, so no output bit depends on it. offsets / cursor are not written (LDS only).
+template <class Layer, int MaxR, unsigned MaxExperts, unsigned Threads>
+__global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, const std::uint32_t* __restrict__ ids, unsigned entries,
+                                                                     RouteChunks rc) {
+    static_assert((Threads & (Threads - 1U)) == 0U && Threads >= 32U, "power-of-two block of whole waves");
+    __shared__ std::uint32_t at[MaxExperts];  // count, then the expert's next free position
+    __shared__ std::uint32_t scan_n[Threads], scan_c[Threads];
+    const unsigned t = threadIdx.x, experts = L.expert_count, first_id = L.expert_first;
+    for (unsigned e = t; e < experts; e += Threads) at[e] = 0U;
+    __syncthreads();
+    for (unsigned i = t; i < entries; i += Threads) atomicAdd(at + (ids[i] - first_id), 1U);
+    __syncthreads();
+    const unsigned per = (experts + Threads - 1U) / Threads;
+    const unsigned e0 = t * per < experts ? t * per : experts, e1 = e0 + per < experts ? e0 + per : experts;
+    unsigned n_sum = 0U, c_sum = 0U;
+    for (unsigned e = e0; e < e1; ++e) {
+        const unsigned n = at[e];
+        n_sum += n;
+        c_sum += (n + static_cast<unsigned>(MaxR) - 1U) / static_cast<unsigned>(MaxR);
+    }
+    scan_n[t] = n_sum;
+    scan_c[t] = c_sum;
+    __syncthreads();
+    for (unsigned d = 1U; d < Threads; d <<= 1U) {  // inclusive Hillis-Steele scan (integers: exact in any order)
+        const unsigned an = t >= d ? scan_n[t - d] : 0U, ac = t >= d ? scan_c[t - d] : 0U;
+        __syncthreads();
+        scan_n[t] += an;
+        scan_c[t] += ac;
+        __syncthreads();
+    }
+    unsigned pos = scan_n[t] - n_sum, chunk = scan_c[t] - c_sum;
+    for (unsigned e = e0; e < e1; ++e) {
+        const unsigned n = at[e];
+        at[e] = pos;
+        for (unsigned f = 0; f < n; f += static_cast<unsigned>(MaxR)) {
+            rc.chunk_expert[chunk] = e;
+            rc.chunk_first[chunk] = pos + f;
+            rc.chunk_n[chunk] = n - f < static_cast<unsigned>(MaxR) ? n - f : static_cast<unsigned>(MaxR);
+            ++chunk;
+        }
+        pos += n;
+    }
+    if (t == Threads - 1U) rc.counts[experts] = scan_c[t];
+    __syncthreads();
+    for (unsigned i = t; i < entries; i += Threads) rc.order[atomicAdd(at + (ids[i] - first_id), 1U)] = i;
+}
+
 // grid ceil(entries / 256), block 256.
 template <class Layer>
 __global__ __launch_bounds__(256) void scatter_routes_kernel(Layer L, const std::uint32_t* ids, unsigned entries, RouteChunks rc) {

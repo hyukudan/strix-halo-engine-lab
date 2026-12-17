@@ -77,8 +77,23 @@ struct BatchSpeculator::Slots {
     std::uint32_t count = 0;
     std::unique_ptr<ds::DeviceTapStaging> taps;
     std::vector<std::vector<std::uint32_t>> context;   // committed tokens not yet in the slot's draft vocabulary
-    // The cooperative callback completes both transfers before the next exchange.
+    // The cooperative callback waits for its D2H before the host exchange; its H2D (from coop_in) is fenced by
+    // coop_event, which the next exchange (or the destructor) waits for before coop_in is rewritten or freed.
     std::vector<std::byte> coop_out, coop_in;
+    hipEvent_t coop_event = nullptr;
+    bool coop_pending = false;
+    void settle_coop() {
+        if (!coop_pending) return;
+        coop_pending = false;
+        check(hipEventSynchronize(coop_event), "coop candidate fence");
+    }
+    Slots() = default;
+    Slots(const Slots&) = delete;
+    Slots& operator=(const Slots&) = delete;
+    ~Slots() {
+        if (coop_pending) (void)hipEventSynchronize(coop_event);
+        if (coop_event) (void)hipEventDestroy(coop_event);
+    }
 };
 
 BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options)
@@ -389,8 +404,10 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
     // (STRIX_DS41_DSPARK_MARKOV=cand, once per draft) in exchanges of at most 64 KiB (the control channel's limit)
     drafter_->set_rank(options_.rank, 2U, [this](void* stream, const void* local, void* remote, std::size_t bytes) {
         constexpr std::size_t chunk = std::size_t{64} << 10U;
-        auto& o = slots_->coop_out;
-        auto& i = slots_->coop_in;
+        auto& S = *slots_;
+        auto& o = S.coop_out;
+        auto& i = S.coop_in;
+        S.settle_coop();  // the previous exchange's H2D has read i
         o.assign(std::max(bytes, round_bytes), std::byte{});
         i.assign(o.size(), std::byte{});
         check(hipMemcpyAsync(o.data(), local, bytes, hipMemcpyDeviceToHost, static_cast<hipStream_t>(stream)), "coop candidate");
@@ -399,8 +416,12 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
             const std::size_t n = std::min(chunk, o.size() - off);
             options_.exchange(std::span<const std::byte>(o).subspan(off, n), std::span<std::byte>(i).subspan(off, n));
         }
+        // No host wait: the kernels that read `remote` are later on the same stream, and coop_event keeps i alive and
+        // unchanged until the copy has read it (same bytes, same order: the draft is unchanged).
         check(hipMemcpyAsync(remote, i.data(), bytes, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)), "coop candidate");
-        check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "coop candidate");  // i is on this frame
+        if (!S.coop_event) check(hipEventCreateWithFlags(&S.coop_event, hipEventDisableTiming), "coop candidate fence");
+        check(hipEventRecord(S.coop_event, static_cast<hipStream_t>(stream)), "coop candidate fence");
+        S.coop_pending = true;
     });
     struct OneRank {  // the drafter scans the whole head again however the draft ends
         ds41::dspark::DeviceDrafter& d;
