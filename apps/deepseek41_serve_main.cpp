@@ -454,7 +454,10 @@ thread_local strix::pair::Lockstep control_lock(0);
 thread_local bool control_single = false;
 
 ds_control::Frame::Block exchange_control_frame(BatchForward& fwd, const Control& out) {
-    if (control_single) return ds_control::Frame::Block{};
+    if (control_single) {
+        fwd.exchange_host({}, {});  // world 1: keep the pair path's drain of the model stream at every control round
+        return ds_control::Frame::Block{};
+    }
     return ds_control::exchange_frame(out, control_lock,
                                       [&](auto sent, auto received) { fwd.exchange_host(sent, received); });
 }

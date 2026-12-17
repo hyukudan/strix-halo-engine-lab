@@ -509,6 +509,12 @@ bool prefill_o_b_one() {
     const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_B_ONE");
     return !(v && v[0] == '0');
 }
+// Rows per pass the K2 prefill share asks for: STRIX_DS41_K2_PREFILL_ROWS (512) within the MoE chunk and the run's rows.
+std::uint32_t k2_prefill_wanted() { return envcfg::number<std::uint32_t>("STRIX_DS41_K2_PREFILL_ROWS", 512U, 64U, 1024U); }
+std::uint32_t k2_prefill_rows(const PrefillOptions& o) {
+    return std::min({k2_prefill_wanted(), o.moe_chunk_rows, o.max_rows ? o.max_rows : o.max_positions});
+}
+
 // Routed-MoE and window schedule (bitwise; read per call, defaults from the shared resolver deepseek41_pair_defaults):
 // STRIX_DS41_PREFILL_MOE_PASS_WINDOW (default 1; 0 off): one MoE window per pass (ds41::moe_window_rows) up to
 // STRIX_DS41_PREFILL_MOE_WINDOW_CAP rows (default 16384; =8192 the previous cap), instead of moe_chunk_rows windows (rows
@@ -2065,8 +2071,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
     if (options.k2_experts) {
-        const auto wanted = envcfg::number<std::uint32_t>("STRIX_DS41_K2_PREFILL_ROWS", 512U, 64U, 1024U);
-        const auto rows = std::min({wanted, options.moe_chunk_rows, options.max_rows ? options.max_rows : options.max_positions});
+        const auto wanted = k2_prefill_wanted();
+        const auto rows = k2_prefill_rows(options);
         const auto mem = m.w4a4_memory();
         const auto pending = m.pending_shared_bytes();
         const auto room = mem ? mem->available() : 0U;
@@ -2074,9 +2080,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const auto slot_bytes = ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes;
         m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes);
         m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
-        std::fprintf(stderr, "ds41 k2 prefill: requested=%u rows=%u bytes=%llu budget=%llu raw=%s\n",
+        // need: the requested width's workspace + raw slots; a width below the request means need > budget (budget = the
+        // W4A4 memory's available bytes less shared weights still to load).
+        const auto need = options.k2_experts->prefill_share_bytes(rows, slot_bytes);
+        std::fprintf(stderr, "ds41 k2 prefill: requested=%u rows=%u bytes=%llu need=%llu budget=%llu (room %llu - pending %llu) raw=%s%s\n",
                      wanted, m.k2.max_rows(), static_cast<unsigned long long>(m.k2.workspace_bytes()),
-                     static_cast<unsigned long long>(budget), m.slot_offset ? "residual" : "allocated");
+                     static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget),
+                     static_cast<unsigned long long>(room), static_cast<unsigned long long>(pending),
+                     m.slot_offset ? "residual" : "allocated",
+                     m.k2.max_rows() < rows ? " [narrowed: need > budget]" : rows < wanted ? " [capped by moe chunk / run rows]" : "");
     }
     if (!m.routed_rot_lut.active() && !m.k2.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
         const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
@@ -2191,6 +2203,11 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
         if (o.stream_experts && exps) need += bytes;
         else if (it == o.shared_weights.end() || !it->second.matches(bytes, prefill_layout(o, n, tp))) need += bytes;
     }
+    // The K2 trellis bank's prefill share (workspace + raw slots at the requested width), taken after construction from
+    // the memory left: reserved here so a wide prefill piece cannot leave it to fall back to 64 rows per pass.
+    if (o.k2_experts != nullptr && o.k2_experts->active())
+        need += o.k2_experts->prefill_share_bytes(k2_prefill_rows(o),
+                                                  ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes);
     return need;
 }
 std::string DevicePrefill::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }

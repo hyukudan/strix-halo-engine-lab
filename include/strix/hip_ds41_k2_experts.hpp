@@ -113,7 +113,11 @@ public:
     // The same device layers with a workspace of its own (a second engine of the process: DevicePrefill next to
     // BatchForward); `max_rows` rows per pass.
     [[nodiscard]] Experts share(std::uint32_t max_rows) const;
+    // The prefill share: `rows` rows per pass, halved (to at least 64) while the workspace plus `slot_bytes_per_row` per
+    // row exceeds `budget`; 64 rows are taken even over the budget (with a warning on stderr).
     [[nodiscard]] Experts share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row) const;
+    // Bytes share_prefill(rows, ..., slot_bytes_per_row) needs at `rows` rows per pass (admission accounting).
+    [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const;
     void release() noexcept;
 
     [[nodiscard]] bool active() const noexcept { return banks_ != nullptr; }

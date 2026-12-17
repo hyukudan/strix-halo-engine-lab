@@ -329,7 +329,15 @@ Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::ui
         if (status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
         if (const auto last = hipGetLastError(); last != status) check(last, "prefill routed workspace retry");
     }
+    if (const auto need = prefill_share_bytes(rows, slot_bytes_per_row); need > budget)
+        std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller width; "
+                     "allocated unchecked)\n", rows, static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget));
     return share(rows);
+}
+
+std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const {
+    if (!active()) return 0U;
+    return routed_workspace_bytes(banks_->layers.front(), rows * top_k_) + std::uint64_t{rows} * slot_bytes_per_row;
 }
 
 bool Experts::replaces(std::uint32_t layer) const noexcept {
