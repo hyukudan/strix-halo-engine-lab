@@ -690,7 +690,14 @@ void check_lifetimes(const LayerTemps& t) {
     simultaneous(t.erows, t.emb, t.ekv);
     simultaneous(t.qr, t.qcodes, t.qdeltas, t.qsums, t.kv, t.ckv, t.cscore, t.peer_kv, t.peer_ckv, t.peer_cscore,
                  t.iq, t.iw, t.q, t.o, t.ocodes, t.odeltas, t.osums, t.o_low, t.olcodes, t.oldeltas, t.olsums,
-                 t.pack_send, t.pack_recv, t.y_own, t.y_other);
+                 t.pack_send, t.pack_recv);
+    // Split attention uses full q/o. TP uses one bank and borrows its
+    // unused second halves for the two outputs (including with early banks).
+    const auto half = t.o.n / 2U;
+    require(t.q.n >= t.o.n && t.y_own.p == t.q.p + half && t.y_other.p == t.o.p + half &&
+            t.y_own.n && t.y_other.n && t.y_own.n <= half && t.y_other.n <= half,
+            "TP outputs must fit the inactive halves of the first q/o bank");
+    simultaneous(t.y_own, t.y_other);
     simultaneous(t.scores, t.sh_codes, t.sh_deltas, t.sh_sums, t.shared, t.pack_send, t.pack_recv);
     simultaneous(t.shared, t.half_own, t.half_other, t.half_recv);
     if (t.external_raw.n) simultaneous(t.external_raw, t.shared, t.half_own, t.half_other, t.half_recv);
