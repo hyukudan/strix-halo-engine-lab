@@ -2,7 +2,8 @@
 // (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp; DeviceDrafter STRIX_DS41_DSPARK_SHORTLIST):
 //   - switch off (unset / 0): no shortlist, the incumbent domain; invalid values refused; defaults = the model data;
 //   - admission matrix (explicit vocabulary, several contexts, split head keep the incumbent domain; the split head
-//     keeps the shortlist only with an explicit 1 and replicated histories);
+//     keeps the shortlist only with an explicit 1 and replicated histories; the set_rank admission words agree only
+//     when both ranks opted in alike with the same geometry, and a one-sided opt-in throws on both ranks);
 //   - the domain: static + control at install, prompt ids observed without misses, committed ids scored then observed,
 //     edits that a packed device image (append at the end / rewrite in place, as DeviceDrafter::apply_edits) follows
 //     exactly, bounded slots with second-chance rewrites, the full head after a miss and on a miss window;
@@ -110,6 +111,26 @@ void test_admission() {
         EXPECT(a.on == c.on && std::strcmp(a.reason, c.reason) == 0, "split admit -> %d %s (want %d %s)", a.on, a.reason, c.on,
                c.reason);
     }
+    // set_rank's admission words: both ranks hold both words, so each verdict (or refusal) is the same on both ranks.
+    const auto throws = [](const ds::SplitWord& a, const ds::SplitWord& b) {
+        try {
+            (void)ds::split_agreed(a, b);
+        } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const auto w_one = ds::split_admission_word(one, true), w_unset = ds::split_admission_word(unset, true);
+    const auto w_zero = ds::split_admission_word(zero, true), w_norep = ds::split_admission_word(one, false);
+    const auto w_rows = ds::split_admission_word(ds::settings("1", "1000", nullptr), true);
+    const auto w_slots = ds::split_admission_word(ds::settings("1", nullptr, "64"), true);
+    EXPECT(w_one[0] == ds::kSplitWordTag && w_one[1] == 1U && w_unset[1] == 0U && w_norep[1] == 0U, "admission word flag");
+    EXPECT(w_unset == w_zero && w_unset == w_norep, "not admitted: one word whatever the geometry");
+    EXPECT(ds::split_agreed(w_one, w_one) && !ds::split_agreed(w_unset, w_unset) && !ds::split_agreed(w_zero, w_unset),
+           "equal words: both ranks keep (or both drop) the split shortlist");
+    EXPECT(throws(w_one, w_unset) && throws(w_unset, w_one), "one-sided opt-in throws on both ranks");
+    EXPECT(throws(w_one, w_zero) && throws(w_zero, w_one), "1 against 0 throws on both ranks");
+    EXPECT(throws(w_one, w_rows) && throws(w_rows, w_one), "different static rows throw on both ranks");
+    EXPECT(throws(w_one, w_slots) && throws(w_slots, w_one), "different dynamic slots throw on both ranks");
+    EXPECT(throws(w_one, ds::SplitWord{}) && throws(ds::SplitWord{}, w_one), "a peer without the word throws");
 }
 
 // The packed device image as DeviceDrafter::apply_edits keeps it.

@@ -10,7 +10,9 @@
 // dynamic extra-row table) and a single rank, or two ranks when the switch is set to 1 explicitly and the caller
 // certifies replicated histories (DeviceDrafterOptions::replicated_history: both ranks feed every context the same ids
 // in the same order, as the EP2 cohort pair does). The split head then halves the shortlist domain by position, like
-// the full one, and the ranks compare a digest of every draft's domain and decision before scoring (a mismatch throws).
+// the full one. The ranks agree the admission once at set_rank (split_admission_word, exchanged before any draft; a rank
+// that opted in alone, or with other rows / slots, throws on both ranks) and compare a digest of every draft's domain,
+// decision and depth before scoring (a mismatch throws on both ranks).
 // Draft identity "shortlist": the drafts can differ from the full head's, the target verifies every drafted row, so
 // served ids are unchanged.
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
@@ -18,6 +20,7 @@
 #include "strix/spec/dspark/markov_cand_plan.hpp"
 #include "strix/spec/dspark/shortlist_domain.hpp"
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 
@@ -61,6 +64,28 @@ struct Admission {
 // Whether two ranks keep a dynamic shortlist domain: the explicit opt-in and histories both ranks replicate.
 [[nodiscard]] constexpr bool split_admitted(const Settings& s, bool replicated_history) noexcept {
     return s.requested && s.explicit_on && replicated_history;
+}
+// The words two ranks with replicated histories exchange once at set_rank (world 2), before any draft and any domain
+// install: a tag, whether this rank keeps the dynamic domain on the split head (split_admitted) and, if so, its geometry
+// (static rows, dynamic slots; zero when not admitted). Both ranks see both words, so unequal words (one rank opted in
+// alone, or different rows / slots) throw on both ranks before either drafts: no rank makes a per-draft digest exchange
+// its peer would not make.
+inline constexpr std::uint32_t kSplitWordTag = 0x44534C32U;  // "DSL2"
+using SplitWord = std::array<std::uint32_t, 4>;
+[[nodiscard]] constexpr SplitWord split_admission_word(const Settings& s, bool replicated_history) noexcept {
+    if (!split_admitted(s, replicated_history)) return {kSplitWordTag, 0U, 0U, 0U};
+    return {kSplitWordTag, 1U, s.config.geometry.static_rows, s.config.geometry.dynamic_rows};
+}
+// Both ranks' words -> whether the pair keeps the split shortlist (true), keeps the full split head (false) or refuses
+// (std::runtime_error, raised on both ranks since each holds both words).
+[[nodiscard]] inline bool split_agreed(const SplitWord& local, const SplitWord& peer) {
+    if (local != peer)
+        throw std::runtime_error(
+            local[0] != peer[0] ? "ds41 dspark shortlist-split: the peer rank sent no shortlist admission word"
+            : local[1] != peer[1]
+                ? "ds41 dspark shortlist-split: only one rank set STRIX_DS41_DSPARK_SHORTLIST=1 (set it on both ranks, or on neither)"
+                : "ds41 dspark shortlist-split: the ranks' STRIX_DS41_DSPARK_SHORTLIST_ROWS / _SLOTS differ");
+    return local[1] == 1U;
 }
 // Whether a vocabulary install takes the shortlist domain. split: split_admitted (only read with two ranks).
 [[nodiscard]] constexpr Admission admit(bool requested, bool full_vocabulary, std::uint32_t sequences,

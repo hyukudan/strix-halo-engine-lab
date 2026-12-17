@@ -655,18 +655,22 @@ struct DeviceDrafter::Impl {
     const char* sl_reason = "off";
     std::vector<::strix::spec::dspark::shortlist_domain::Edit> sl_edits;
     // Two ranks with replicated histories (Options::replicated_history) and an explicit STRIX_DS41_DSPARK_SHORTLIST=1:
-    // the split head keeps the dynamic domain, halved by position as local_rows() halves any domain. Every draft first
-    // exchanges an 8-byte digest of its lanes' contexts, anchors, decisions and domains; both ranks compare and throw on
-    // a mismatch (each sees the other's digest, so neither goes on to an exchange the other would not make).
+    // the split head keeps the dynamic domain, halved by position as local_rows() halves any domain. set_rank first
+    // exchanges both ranks' admission words (shortlist::split_admission_word; unequal words throw on both ranks), so the
+    // per-draft exchanges below run on both ranks or on neither. Every draft then exchanges an 8-byte digest of its lanes'
+    // contexts, anchors, depths, decisions and domains; both ranks compare and throw on a mismatch (each sees the other's
+    // digest, so neither goes on to an exchange the other would not make).
     bool replicated_history = false;
     [[nodiscard]] bool split_shortlist() const noexcept {
         return world == 2U && shortlist::split_admitted(sl_settings, replicated_history);
     }
     static void sl_mix(std::uint64_t& key, std::uint64_t v) noexcept { key = (key ^ v) * 1099511628211ULL; }
-    // One lane of a draft's digest: the selected context's domain and the decision taken for it.
-    void sl_digest_lane(std::uint64_t& key, std::uint32_t sequence, std::uint32_t token, bool full) const noexcept {
+    // One lane of a draft's digest: the selected context's domain, the draft depth and the decision taken for it.
+    void sl_digest_lane(std::uint64_t& key, std::uint32_t sequence, std::uint32_t token, std::uint32_t depth,
+                        bool full) const noexcept {
         sl_mix(key, sequence);
         sl_mix(key, token);
+        sl_mix(key, depth);
         sl_mix(key, sl.has_value() ? 1U : 0U);
         sl_mix(key, full ? 1U : 0U);
         sl_mix(key, core);
@@ -1847,6 +1851,18 @@ std::size_t DeviceDrafter::add_vocabulary(std::span<const std::uint32_t> ids) {
 }
 void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchange exchange) {
     if (world == 0U || world > 2U || rank >= world || (world == 2U && !exchange)) throw std::invalid_argument("ds41 dspark rank");
+    // Replicated histories (a pair-level option both ranks pass alike): agree the split-shortlist admission once, before
+    // any draft or domain install, so a rank-local switch cannot leave one rank making per-draft digest exchanges its
+    // peer does not make. Unequal words throw on both ranks (shortlist::split_agreed).
+    if (world == 2U && impl_->replicated_history) {
+        const auto word = shortlist::split_admission_word(impl_->sl_settings, true);
+        Buffer<std::uint32_t> mine(word.data(), word.size()), theirs(word.size());
+        exchange(impl_->stream, mine.data, theirs.data, sizeof(word));
+        const auto got = theirs.download(impl_->stream);
+        shortlist::SplitWord peer{};
+        std::copy(got.begin(), got.end(), peer.begin());
+        (void)shortlist::split_agreed(word, peer);
+    }
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
@@ -2195,7 +2211,7 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
                           m.sl->decide(token).head == ::strix::spec::dflash::shortlist::HeadKind::full;
     if (m.split_shortlist()) {  // two ranks over one shortlist domain: both must hold the same domain and decision
         std::uint64_t key = Impl::sl_digest_seed;
-        m.sl_digest_lane(key, m.active, token, full_now);
+        m.sl_digest_lane(key, m.active, token, depth, full_now);
         m.sl_agree_check(key);
     }
     if (full_now) {  // shortlist: the full head now
@@ -2248,7 +2264,7 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             m.sl && requests[i].token < vocab &&
             m.sl->decide(requests[i].token).head == ::strix::spec::dflash::shortlist::HeadKind::full;
         lane_full[i] = static_cast<std::uint8_t>(full_now);
-        if (split_check) m.sl_digest_lane(split_key, requests[i].sequence, requests[i].token, full_now);
+        if (split_check) m.sl_digest_lane(split_key, requests[i].sequence, requests[i].token, requests[i].depth, full_now);
         const std::uint32_t eff_core = full_now ? vocab : m.core;
         const std::uint32_t eff_extra = full_now ? 0U : static_cast<std::uint32_t>(m.extra_host.size());
         lane_requests[i] = {requests[i].sequence, requests[i].depth, eff_core, eff_extra};

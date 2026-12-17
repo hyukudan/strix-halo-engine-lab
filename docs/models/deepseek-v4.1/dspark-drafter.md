@@ -202,9 +202,12 @@ shared planner's window at R rows. The target decides every committed token.
   ranks own every slot and make the same collective calls) keeps the shortlist domain on the split head (reason
   `shortlist-split`). Each rank scores half of the domain by position, as for the full head: rank 0 the first
   21,120 static rows, rank 1 the other 11,648 static rows and every packed extra row. Prediction from bytes alone
-  (Q8_0 rows of 5,440 bytes): about 115 MB per rank per shortlist draft instead of about 352 MB. Before each draft
-  call the ranks exchange an 8-byte digest of every lane's context, anchor, decision and domain. A mismatch throws on
-  both ranks, so neither rank starts an exchange the other would skip. The default (switch unset) and the
+  (Q8_0 rows of 5,440 bytes): about 115 MB per rank per shortlist draft instead of about 352 MB. When the drafter
+  enters two-rank mode (`set_rank`), the ranks exchange their admission words once, before any draft: whether the
+  rank opted in and its static rows and dynamic slots. If only one rank set the switch, or the geometries differ,
+  both ranks throw at startup. Before each draft call the ranks exchange an 8-byte digest of every lane's context,
+  anchor, draft depth, decision and domain. A mismatch throws on both ranks, so neither rank starts an exchange the
+  other would skip. The default (switch unset) and the
   native-route cooperative draft (owner-local histories) keep the full split head unchanged. No two-rank device receipt
   exists yet, so this mode stays opt-in.
   Under `STRIX_DS41_DSPARK_BATCH_1PASS=1`, lanes sharing the same `core` prefix (including shortlist lanes with
