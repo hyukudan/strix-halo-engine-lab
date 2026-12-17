@@ -4003,7 +4003,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             // Prompt lookup has separate counters in the speculator.
             for (std::size_t i = 0; i < seqs.size(); ++i) {
                 const auto d = tally.after(i, *seqs[i]);
-                if (!d.proposed || !spec->dspark_owner(i)) continue;
+                const auto slot = seqs[i]->slot;
+                if (!d.proposed || (slot < 32U && (spec->lookup_window_slots() & (1U << slot)))) continue;
                 for (auto& r : running) {
                     if (&r->seq != seqs[i]) continue;
                     r->proposed += d.proposed;
