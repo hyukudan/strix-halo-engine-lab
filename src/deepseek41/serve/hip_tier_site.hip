@@ -7,6 +7,7 @@
 #include <recipes/ds41_strix_ep2.hpp>
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <fstream>
 #include <future>
 #include <utility>
@@ -88,6 +89,7 @@ struct HipTierSite::State {
     // Last observed routes are already rank-local, including EP unions.
     NativeRouteHistory history;
     bool rolling = false;
+    std::uint64_t hint_calls = 0;
 #endif
     double bandwidth = 0;
     std::string identity;
@@ -99,6 +101,18 @@ struct HipTierSite::State {
     std::future<void> loading;
     ~State() {
         if (loading.valid()) loading.wait();
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+        // One shutdown receipt per rank. Submission is best effort, so keep
+        // calls distinct from reads actually issued and used by demand.
+        ts_dg_stats stats{};
+        if (rolling && ts_stats_dg(ctx.get(), &stats) == TS_OK)
+            std::fprintf(stderr, "ds41 native local_experts=%u hint_calls=%llu landing_issued=%llu "
+                                 "landing_promoted=%llu landing_late=%llu\n", local_count,
+                         static_cast<unsigned long long>(hint_calls),
+                         static_cast<unsigned long long>(stats.landing_issued),
+                         static_cast<unsigned long long>(stats.landing_promoted),
+                         static_cast<unsigned long long>(stats.landing_late));
+#endif
         if (ready) (void)hipFree(ready);
     }
     void pin(unsigned layer) {
@@ -384,6 +398,7 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     if (s.rolling) {
         s.history.suggest(layer, [&](unsigned next, const auto& hint) {
             require_ts(ts_dg_landing_hint(ctx, next, hint.ids.data(), hint.count));
+            ++s.hint_calls;
         });
     }
 #endif
@@ -416,11 +431,16 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
 #endif
     require_ts(ts_stats_dg(ctx, &after));
     // Use exposed wall wait, not the summed durations of overlapped reads.
-    if (rows && after.disk_wait_ns > before.disk_wait_ns)
-        s.wait_per_row[layer] = static_cast<double>(after.disk_wait_ns - before.disk_wait_ns) * 1e-9 / rows;
+    const auto exposed = [](const ts_dg_stats& stats) {
+        return stats.disk_wait_ns + stats.landing_wait_ns;
+    };
+    if (rows && exposed(after) > exposed(before))
+        s.wait_per_row[layer] = static_cast<double>(exposed(after) - exposed(before)) * 1e-9 / rows;
     const auto lookups = after.lookups - before.lookups;
     if (lookups) s.hits[layer] = 1.0 - static_cast<double>(after.misses - before.misses) / static_cast<double>(lookups);
-    s.bandwidth = native_exposed_gbps(after.disk_read_bytes, after.disk_wait_ns);
+    // A promoted unit also satisfied a miss. Do not count unused speculative
+    // reads toward the effective demand rate.
+    s.bandwidth = native_exposed_gbps(after.disk_read_bytes + after.landing_promoted * (3 * matrix), exposed(after));
 }
 }
 #endif
