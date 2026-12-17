@@ -2949,7 +2949,6 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             const std::lock_guard lock(state.mutex);
             st = state.copy_locked(ss);
         }
-        const bool spec_published = st.spec_published;
         serve::Json slots = serve::Json::object();
         slots.set("total", serve::Json(static_cast<std::uint64_t>(a.slots)));
         slots.set("busy", serve::Json(static_cast<std::uint64_t>(st.busy)));
@@ -3086,7 +3085,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             group.set("mean_check_us", mean_us(cs.check));
         }
         out.set("group", std::move(group));
-        if (spec && spec_published) {  // DSpark windows (the speculator's lifetime counters)
+        if (spec && st.spec_published) {  // DSpark windows (the speculator's lifetime counters)
             serve::Json d = serve::Json::object();
             d.set("steps", serve::Json(ss.steps));
             d.set("drafted_steps", serve::Json(ss.drafted_steps));
@@ -3138,21 +3137,20 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         const auto counter = [&](const char* name, const char* help, auto value) {
             m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << " counter\n" << name << ' ' << value << '\n';
         };
-        if (spec && spec_published) {
+        if (spec && st.spec_published) {
             counter("strix_dspark_drafts_proposed_total", "DSpark drafts verified.", ss.drafts_verified);
             counter("strix_dspark_drafts_accepted_total", "DSpark drafts accepted.", ss.drafts_accepted);
         }
         if (!armed) return m.str();
         const auto& cs = st.comm;
         const double step_seconds = st.step_seconds;
-        const bool spec_published = st.spec_published;
         counter("strix_group_bytes_sent_total", "Bytes sent to the peer rank.", cs.bytes_sent);
         counter("strix_group_exchange_seconds_total", "Wall time inside the exchanges with the peer rank.", cs.seconds);
         counter("strix_group_exchange_stage_seconds_total", "Exchange time staging device data to host memory.", cs.stage);
         counter("strix_group_exchange_wire_seconds_total", "Exchange time on the transport, waiting for the peer included.", cs.wire);
         counter("strix_group_exchange_check_seconds_total", "Exchange time in checks and host to device copies.", cs.check);
         counter("strix_batch_step_seconds_total", "Wall time of the forward steps.", step_seconds);
-        if (spec && spec_published) {
+        if (spec && st.spec_published) {
             counter("strix_dspark_windows_total", "DSpark windows (steps of a request with drafts).", ss.windows);
             m << "# HELP strix_dspark_depth_reached_total Drafts verified at each depth (after every earlier draft was correct).\n"
                  "# TYPE strix_dspark_depth_reached_total counter\n";
