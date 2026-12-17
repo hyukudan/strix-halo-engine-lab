@@ -93,7 +93,7 @@ struct CohortDecoderConfig {
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
     spec::ExpertWindow expert_window{};
-    std::function<spec::ExpertWindow()> native_price;
+    std::function<spec::ExpertWindow()> native_price{};
     // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
     // the same collective calls. Off = one call per sampled row.
     bool sample_batch = false;
