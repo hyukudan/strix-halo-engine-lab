@@ -223,6 +223,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_OVERLAP", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_OVERLAP_ENGRAM", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_OVERLAP_INPUT", PrefillLeverClass::runtime},
+    {"STRIX_DS41_PREFILL_OVERLAP_USB4", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_A8_FUSED", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_B_ONE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_LOW_A8_FUSED", PrefillLeverClass::runtime},

@@ -49,6 +49,7 @@ SITE_TIERS = {
     # join around the router and the routed experts); same kernels and views. Default off.
     "STRIX_DS41_SHARED_OVERLAP": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_USB4": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
     # docs/models/deepseek-v4.1/production-defaults.md: cache-aware tile of the DS41 scalar index scores; every score is
     # the incumbent expression for the same (row, key) operands, stored under the same condition. Default off.

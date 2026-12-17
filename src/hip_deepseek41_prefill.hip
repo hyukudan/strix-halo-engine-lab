@@ -3398,6 +3398,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool baseline_run = baseline_value && std::strcmp(baseline_value, "1") == 0;
     const bool skip_norm_sums = !baseline_run &&
         strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
+    const bool resume_usb4 = !baseline_run && m.task && !grp && split && !m.options.stream_experts &&
+        m.options.communicator->transport_name().starts_with("usb4") &&
+        strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_USB4", false, strix::EnvFlagMatch::exact);
     const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
                                strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", m.external_moe_only, strix::EnvFlagMatch::exact);
     const std::uint32_t auto_joint_cap = m.wide_joint && m.external_moe_only ?
@@ -5574,6 +5577,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // held past this step when the ffn hc_post reads the sum in place (settle_sum releases it there)
                     auto& prefill_half_exchange = half_sum_lease;
                     if (!staged) peer_half = m.half_other.p;
+                    xport::HalfSumProgress progress;
+                    const auto transfer = [&](auto work) {
+                        const auto row = progress.next_row;
+                        const auto count = std::min(C, nmax - row);
+                        const auto offset = std::size_t{row} * H;
+                        xport::ds41_exchange_half_sum(prefill_wire, m.comm_stream,
+                            m.half_other.p + offset, m.half_recv.p + offset, std::size_t{count} * H * sizeof(float),
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, row / C}, work);
+                        progress.next_row += count;
+                    };
                     if (joint) {  // one expert pass over [peer rows; own rows], the peer rows' half sums first
                         cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
                         const std::function<void()> post_peer = [&] {
@@ -5591,7 +5604,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         if (staged) prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
                         for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                             cut(PrefillUnitLevel::finest, s.layer, "moe.own");
-                            half_piece(in, ch, m.half_own.p);
+                            const auto compute = [&] { half_piece(in, ch, m.half_own.p); };
+                            if (resume_usb4 && !staged && progress.can_post(pieces(no) - ch, pieces(np), nmax)) {
+                                // The task drains both streams before parking. RX stays in its
+                                // private arena until the sum, never in the shared wire slot.
+                                if (!progress.next_row)
+                                    check(hipStreamWaitEvent(m.comm_stream, m.half_ready[0], 0), "peer half ready");
+                                transfer(compute);
+                            } else compute();
                         }
                     }
                     if (deferred_shared) {
@@ -5614,14 +5634,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         return;
                     }
                     hipStream_t cs = m.comm_stream;
-                    check(hipStreamWaitEvent(cs, m.half_ready[0], 0), "peer half ready");
-                    for (std::uint32_t q0 = 0; q0 < nmax; q0 += C) {
-                        const std::uint32_t qn = std::min(C, nmax - q0);
-                        xport::ds41_exchange_half_sum(prefill_wire, cs,
-                            m.half_other.p + std::size_t{q0} * H, m.half_recv.p + std::size_t{q0} * H,
-                            std::size_t{qn} * H * 4U,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, q0 / C}, [] {});
-                    }
+                    if (!progress.next_row) check(hipStreamWaitEvent(cs, m.half_ready[0], 0), "peer half ready");
+                    while (progress.next_row < nmax) transfer([] {});
                     check(hipEventRecord(m.half_received, cs), "half received");
                     check(hipStreamWaitEvent(st, m.half_received, 0), "half join");
                     const float* low = me == 0U ? m.half_own.p : m.half_recv.p;

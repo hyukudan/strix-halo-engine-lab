@@ -644,6 +644,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_OVERLAP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_OVERLAP_ENGRAM` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_OVERLAP_INPUT` | flag | site | exact | `docs/ds41-prefill-tuning.md` |
+| `STRIX_DS41_PREFILL_OVERLAP_USB4` | flag | off | exact | `docs/ds41-prefill-tuning.md` |
 | `STRIX_DS41_PREFILL_O_A8_FUSED` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_B_ONE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_LOW_A8_FUSED` | text | site | unclassified | `docs/measured-gains.es.md` |
