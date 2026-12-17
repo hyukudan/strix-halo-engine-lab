@@ -17,6 +17,7 @@
 #include "strix/session/embed_splice.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_dense_nvfp4.hpp"
 #include "strix/cuda/ds41_moe.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
@@ -228,6 +229,12 @@ struct CudaPrefillOptions {
     // with a moe_site hook, the FFN site's hc_expand in the site's combine (CudaMoeSite::hc_*); same bits
     bool decode_moe_expand = true;
     bool decode_graphs = true;
+    // TURBO-class dense onfly route (opt in; strix/cuda/ds41_dense_nvfp4.hpp, arithmetic nvfp4-a8-v1): the dense Q8_0
+    // sites of the layers (q_a + kv, q_b, o_a, o_b, shared gate + up, down; not the head) converted at load to NVFP4
+    // images and read by step()'s GEMVs on the same A8 rows. keep: decode steps read the images, prompt steps (prompt
+    // sweeps, routed prompts, set_dense_onfly_prompt) and run() the tiled Q8_0 forms (their bits unchanged); free: no
+    // tiled Q8_0 dense forms in VRAM, every step reads the images and run() is refused. off: the exact route only.
+    DenseOnfly dense_onfly = DenseOnfly::off;
     std::uint32_t decode_graph_warmup = 1;
     std::uint32_t decode_bucket = 512;              // positions per graph bucket
     // Non-resident expert layers in a step (exactness checks, not a speed path): the step synchronises after the
@@ -603,6 +610,9 @@ public:
     // Turns the graph runs on or off for the next runs (A/B in one process; the captured graphs are kept).
     void set_graphs(bool on) noexcept;
     void set_decode_graphs(bool on) noexcept;
+    // dense_onfly keep: the next steps are prompt steps (true; their dense sites read the tiled Q8_0 forms) or decode
+    // steps (false, the default; the NVFP4 images). No effect with off or free.
+    void set_dense_onfly_prompt(bool prompt) noexcept;
     void set_timing(bool on, bool ops) noexcept;
     // Turns the fast attention on or off for the next runs (a policy by prompt length in one process). On needs
     // fast_attention at construction (its buffers); returns whether it is on. A change drops the captured graphs.

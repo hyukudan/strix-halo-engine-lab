@@ -158,6 +158,28 @@ unqualified. It excludes `--rot-lut-pack`, exact phases against a GGUF-expert re
 `--verify`. Sessions are off. Fresh chats start at position 0 without `--import-state`.
 `--trust-local-slim` accepts the receipt metadata of a local slim base instead of a full SHA-256 pass.
 
+## Dense NVFP4 onfly (`--dense-nvfp4-onfly`)
+
+`--dense-nvfp4-onfly[=free|keep|off]` converts the dense Q8_0 projections of every layer at load into
+`nvfp4-a8-v1` images with the shared converter `nvfp4-rtn-g16-ts-amax`
+([strix/cuda/core/nvfp4_a8.hpp](../../../include/strix/cuda/core/nvfp4_a8.hpp); binding
+[strix/cuda/ds41_dense_nvfp4.hpp](../../../include/strix/cuda/ds41_dense_nvfp4.hpp)). The converted sites are
+`q_a` + `kv`, `q_b`, `o_a`, `o_b`, and the shared expert gate + up and down. The LM head stays Q8_0 because the
+drafter reads it too. Each source tensor has its own tensor scale. The converter reads the same staged Q8_0
+bytes as the tiled repack, so the load reads nothing extra from the file. The step GEMVs use the A8 activation
+rows that the exact route already produces, so only the weight form changes. An image takes 4.5 bits per weight
+against 8.5 for Q8_0, which is 53 % of the converted bytes. The load prints the exact byte counts in its
+`dense onfly` line, and `--print-config` reports `dense_onfly`.
+
+- `free` (the bare flag): the tiled Q8_0 forms of those sites are never allocated. Every step reads the
+  images, including prompt windows. `CudaPrefill::run()` is refused.
+- `keep`: both forms stay in VRAM. Prompt windows and prompt sweeps read Q8_0, so their bits match the exact
+  route, and decode and DSpark verify steps read the images.
+- `off` (default) or `=0`: the exact route. `--baseline` resets it to `off`.
+
+This is a TURBO-class onfly route: it changes the bits, and the quality gate has not run, so it is unqualified
+and opt-in only.
+
 ## Expert placement: VRAM, pinned RAM, NVMe
 
 The routed experts (40 layers x 384, 9.95 MB each, 142.4 GiB) live in a

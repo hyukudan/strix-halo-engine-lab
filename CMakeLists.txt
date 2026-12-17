@@ -10154,15 +10154,21 @@ if(STRIX_ENABLE_CUDA_DS41)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixCudaBackend.cmake)
     set(STRIX_DS41_CUDA_SOURCES src/cuda/models/ds41/ds41_cuda_common.cu src/cuda/models/ds41/ds41_core.cu src/cuda/models/ds41/ds41_core_norm.cu
         src/cuda/models/ds41/ds41_core_moe.cu src/cuda/models/ds41/ds41_core_io.cu ${STRIX_CUDA_CORE_DENSE_SOURCES} src/cuda/models/ds41/ds41_core_mma.cu src/cuda/models/ds41/ds41_router_v2.cu
-        src/cuda/models/ds41/ds41_core_layer.cu
+        src/cuda/models/ds41/ds41_core_layer.cu src/cuda/models/ds41/ds41_dense_nvfp4.cu
         src/cuda/core/dense/q8_a8_packed.cu src/cuda/core/device_image.cu src/cuda/core/engram_rows.cu
         src/cuda/core/route_select_ordered.cu)
     # Every deepseek41 CUDA binary resolves its device through the start gate before its first allocation.
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/StrixDevice.cmake)
+    # Shared nvfp4-a8-v1 converter (strix/cuda/core/nvfp4_a8_cuda.hpp) and its host oracles, for the DS41 dense
+    # onfly route (--dense-nvfp4-onfly). The Qwen-only configuration compiles the same sources into strix_qwen_cuda.
+    add_library(strix_cuda_nvfp4_a8 STATIC src/cuda/core/nvfp4_a8.cu src/cuda/core/nvfp4_a8_reference.cpp)
+    target_include_directories(strix_cuda_nvfp4_a8 PUBLIC include)
+    target_link_libraries(strix_cuda_nvfp4_a8 PUBLIC strix-weight CUDA::cudart)
     add_library(strix_ds41_cuda STATIC ${STRIX_DS41_CUDA_SOURCES})
-    target_link_libraries(strix_ds41_cuda PUBLIC strix_ds41_layer strix_ds41_formats strix_family_deepseek41 strix_device strix_cuda_core CUDA::cudart)
+    target_link_libraries(strix_ds41_cuda PUBLIC strix_ds41_layer strix_ds41_formats strix_family_deepseek41 strix_device strix_cuda_core CUDA::cudart
+        strix_cuda_nvfp4_a8)
     target_include_directories(strix_ds41_cuda PUBLIC include)
-    set(strix_ds41_cuda_targets strix_ds41_cuda)
+    set(strix_ds41_cuda_targets strix_ds41_cuda strix_cuda_nvfp4_a8)
     # CUDA backend core, model-agnostic: logprob partials of device rows (same contract as src/hip_logprob_partials.hip)
     add_library(strix_cuda_logprob STATIC src/cuda/logprob_partials.cu)
     target_link_libraries(strix_cuda_logprob PUBLIC strix_core CUDA::cudart)
@@ -10181,6 +10187,11 @@ if(STRIX_ENABLE_CUDA_DS41)
         target_link_libraries(strix-cuda-ds41-core-tests PRIVATE strix_ds41_cuda strix_ds41_layer strix_ds41_formats)
         add_test(NAME strix-cuda-ds41-core-tests COMMAND strix-cuda-ds41-core-tests)
         list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-core-tests)
+        # dense onfly binding of the shared nvfp4-a8-v1 core: image and GEMV == the shared host oracles, bitwise
+        add_executable(strix-cuda-ds41-dense-nvfp4-tests tests/cuda/ds41_dense_nvfp4_tests.cu)
+        target_link_libraries(strix-cuda-ds41-dense-nvfp4-tests PRIVATE strix_ds41_cuda)
+        add_test(NAME strix-cuda-ds41-dense-nvfp4-tests COMMAND strix-cuda-ds41-dense-nvfp4-tests)
+        list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-dense-nvfp4-tests)
         # real weights (STRIX_DS41_FIXTURE_GGUF: dense tensors of layers 0-2, embedding, head); skips without it
         add_executable(strix-cuda-ds41-core-real-tests tests/cuda/ds41_core_real_tests.cu)
         target_link_libraries(strix-cuda-ds41-core-real-tests PRIVATE strix_ds41_cuda strix_family_deepseek41)

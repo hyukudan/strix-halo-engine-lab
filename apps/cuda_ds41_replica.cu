@@ -180,6 +180,15 @@ namespace rs = strix::ds41::replica_serve;
 // --serve: once the worker is loaded, a usage error belongs to the request (rc 2), never ends the worker
 bool g_serving = false;
 
+// --dense-nvfp4-onfly=keep: the steps enqueued in this scope are prompt steps (dense sites on the tiled Q8_0 forms).
+struct OnflyPromptScope {
+    CudaPrefill& p;
+    explicit OnflyPromptScope(CudaPrefill& prefill) : p(prefill) { p.set_dense_onfly_prompt(true); }
+    ~OnflyPromptScope() { p.set_dense_onfly_prompt(false); }
+    OnflyPromptScope(const OnflyPromptScope&) = delete;
+    OnflyPromptScope& operator=(const OnflyPromptScope&) = delete;
+};
+
 [[noreturn]] void usage(const char* why) {
     if (g_serving) throw rs::RequestReject(why);
     std::fprintf(stderr, "strix-cuda-ds41-replica: %s\n", why);
@@ -510,6 +519,7 @@ int main(int argc, char** argv) {
         records_inline = router_form0 = qakv_auto = true;
         router_pf_explicit = hc_cluster = hc_pdl = false;
         o.engram_overlap = false;
+        o.dense_onfly = strix::ds41::cuda::DenseOnfly::off;
         q8_r1 = false;
         q8_r1_pad = false;
         draft_keep = 0;
@@ -661,6 +671,16 @@ int main(int argc, char** argv) {
             const double g = gib_or_auto(-2.0);
             arena_auto = g == -2.0;
             if (!arena_auto) arena_gib = g;
+        }
+        // TURBO-class dense onfly route (opt in, default off; nvfp4-a8-v1, quality gate not run): bare = free (no tiled
+        // Q8_0 dense forms in VRAM; prompt windows also read the images), =keep (prompt windows keep the Q8_0 bits),
+        // =off / =0 (the exact route)
+        else if (a == "--dense-nvfp4-onfly" || a.rfind("--dense-nvfp4-onfly=", 0) == 0) {
+            const std::string v = a.size() > 19 ? a.substr(20) : "free";
+            if (v == "free" || v == "1") o.dense_onfly = strix::ds41::cuda::DenseOnfly::free;
+            else if (v == "keep") o.dense_onfly = strix::ds41::cuda::DenseOnfly::keep;
+            else if (v == "off" || v == "0") o.dense_onfly = strix::ds41::cuda::DenseOnfly::off;
+            else usage("--dense-nvfp4-onfly[=free|keep|off]");
         }
         else if (a == "--ram-expert-gib") ram_expert_gib = gib_or_auto(-1.0);
         else if (a == "--ram-inclusive-gib") ram_inclusive_gib = gib_or_auto(-1.0);
@@ -1233,6 +1253,7 @@ int main(int argc, char** argv) {
         field("decode_attn_fork", dsrtxk_on || o.decode_attn_fork);
         field("decode_ob_expand", dsrtxk_on || o.decode_ob_expand);
         field("decode_moe_expand", dsrtxk_on || o.decode_moe_expand);
+        str("dense_onfly", strix::ds41::cuda::dense_onfly_name(o.dense_onfly));
         field("moe_v1b3", dsrtxk_on || moe_v1b3);
         field("hc_cluster", dsrtxk_on || hc_cluster);
         field("hc_pdl", hc_pdl);
@@ -2552,6 +2573,7 @@ int main(int argc, char** argv) {
                 }
             }
             const auto prompt_start = std::chrono::steady_clock::now();
+            const OnflyPromptScope onfly_prompt{p};  // --dense-nvfp4-onfly=keep: prompt windows on the Q8_0 forms
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
                 const bool packed = (pack_plan || k2) && o.prompt_rows && count > max_rows;
@@ -3588,6 +3610,7 @@ int main(int argc, char** argv) {
                     if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
                         next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
                     } else {
+                        const OnflyPromptScope onfly_prompt{p};  // --dense-nvfp4-onfly=keep: prompt rows on the Q8_0 forms
                         for (std::uint32_t at = 0; at < P; ++at) {
                             const bool sample_row = sampler && at + 1U == P;
                             if (sampler) {

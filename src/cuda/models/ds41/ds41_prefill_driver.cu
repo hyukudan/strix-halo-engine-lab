@@ -796,6 +796,7 @@ struct CudaPrefill::Impl {
     // decode residency (decode_residency()): the run's tiers, whether the run-only buffers are released, last stats
     std::vector<ExpertTier> run_tiers;
     bool decode_mode = false, run_buffers_released = false;
+    bool onfly_prompt = false;  // set_dense_onfly_prompt
     std::size_t run_buffer_bytes = 0;  // the run-only row / chunk buffers (released between a run and the next)
     std::string last_residency;        // JSON of the last decode_residency()
     // CUDA graphs of the layer segments (options.graphs): A and B per layer, captured for one T
@@ -1113,10 +1114,12 @@ struct CudaPrefill::Impl::Decode {
         const float* draft_hidden = nullptr;  // CudaStepIo::draft_hidden (the captured kernel writes there)
         std::uint32_t draft_first = 0;
         const float* draft_raw = nullptr;     // CudaStepIo::draft_hidden_raw
+        bool onfly = false;                   // dense sites on the NVFP4 images (dense_onfly)
         bool operator<(const Key& k) const {
-            return std::tie(rows, bucket, stop, stream_in, stream_out, timing, sections_cut, sequence, moe_site, moe_epoch, draft_hidden, draft_first, draft_raw) <
+            return std::tie(rows, bucket, stop, stream_in, stream_out, timing, sections_cut, sequence, moe_site, moe_epoch, draft_hidden, draft_first,
+                            draft_raw, onfly) <
                    std::tie(k.rows, k.bucket, k.stop, k.stream_in, k.stream_out, k.timing, k.sections_cut, k.sequence, k.moe_site, k.moe_epoch,
-                            k.draft_hidden, k.draft_first, k.draft_raw);
+                            k.draft_hidden, k.draft_first, k.draft_raw, k.onfly);
         }
     };
     struct Captured {
@@ -1360,7 +1363,16 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
 
     // dense weights of the range (tensor-core forms), embedding and head
     const std::size_t dense0 = device_buffer_bytes();
-    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage);
+    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage,
+                                         o.dense_onfly);
+    if (o.dense_onfly != DenseOnfly::off) {
+        const auto& os = m.core->onfly_stats();
+        std::fprintf(stderr,
+                     "dense onfly %s: %u Q8_0 tensors (%.3f GB) -> nvfp4-a8-v1 images (%.3f GB, converter nvfp4-rtn-g16-ts-amax) in %.2f s; "
+                     "tiled Q8_0 dense forms %s\n",
+                     dense_onfly_name(o.dense_onfly), os.tensors, double(os.source_bytes) / 1e9, double(os.image_bytes) / 1e9, os.seconds,
+                     o.dense_onfly == DenseOnfly::free ? "not allocated" : "kept for prompt steps");
+    }
     m.attn_w.assign(c.num_hidden_layers, {});
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -1947,6 +1959,7 @@ std::string CudaPrefill::describe() const {
       << ",\"decode_qakv_s1\":" << (m.o.decode_qakv_s1 ? "true" : "false")
       << ",\"decode_ob_expand\":" << (m.o.decode_ob_expand && m.o.decode_ob_one ? "true" : "false")
       << ",\"decode_moe_expand\":" << (m.o.decode_moe_expand ? "true" : "false")
+      << ",\"dense_onfly\":\"" << dense_onfly_name(m.o.dense_onfly) << "\""
       << ",\"overlay\":\"" << m.file->overlay_description() << "\"";
     s << ",\"host_tier_policy\":\"" << (m.o.host_tier_implicit ? "implicit" : "explicit")
       << "\",\"host_requested_bytes\":" << pins.requested_bytes
@@ -2296,6 +2309,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_batch(std::span<const CudaBatchI
 std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBatchItem> items, const std::vector<std::size_t>& ctx) {
     auto& m = *impl_;
     require(!m.o.decode_only, "run() on a decode_only object (it has no prefill buffers)");
+    require(m.o.dense_onfly != DenseOnfly::free, "run() with dense_onfly free (no tiled Q8_0 dense forms; use step() windows or keep)");
     require(m.sequence == 0U, "run() on sequence slot 0 only (its prefill graphs read slot 0's attention state)");
     if (m.dec) m.dec->cancel_pending_engram(m);
     if (m.decode_mode) {  // undo decode_residency(): the run's tiers and buffers (the decode graphs held their addresses)
@@ -3686,6 +3700,7 @@ std::uint32_t CudaPrefill::position() const noexcept { return impl_->seq0().last
 std::uint32_t CudaPrefill::next_token() const noexcept { return impl_->seq0().last_next; }
 std::uint32_t CudaPrefill::cand_stride() const noexcept { return impl_->seq0().attn->cand_stride(); }
 void CudaPrefill::set_decode_graphs(bool on) noexcept { impl_->o.decode_graphs = on; }
+void CudaPrefill::set_dense_onfly_prompt(bool prompt) noexcept { impl_->onfly_prompt = prompt; }
 void CudaPrefill::clear_decode_graphs() noexcept {
     (void)cudaDeviceSynchronize();
     if (impl_->dec) impl_->dec->graphs.clear();
@@ -3971,8 +3986,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     const std::uint32_t draft_first = io.draft_hidden ? (io.draft_hidden_first != ~0U ? io.draft_hidden_first : c.num_hidden_layers - 3U) : 0U;
     require(!io.draft_hidden_raw || io.draft_hidden, "draft_hidden_raw needs draft_hidden");
     require(!io.draft_hidden || (draft_first >= first && draft_first + 3U <= stop), "draft_hidden layers inside the step's layers");
+    // dense onfly: free -> every step on the images; keep -> decode steps only (prompt steps keep the Q8_0 bits)
+    const bool onfly = o.dense_onfly == DenseOnfly::free ||
+                       (o.dense_onfly == DenseOnfly::keep && !sweep && !io.routed_prompt && !m.onfly_prompt);
     const Impl::Decode::Key key{R, bucket, stop, !embed, want_out, timing, io.sections_cut, m.sequence, hooked, hooked ? io.moe_site_epoch : 0U,
-                                io.draft_hidden, draft_first, io.draft_hidden_raw};
+                                io.draft_hidden, draft_first, io.draft_hidden_raw, onfly};
     // ---- boundary sections of the cut: which sources, where they land in the staging / pinned buffers
     struct SecKv {
         std::uint32_t layer, ratio, n;
@@ -4135,7 +4153,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             else enqueue_norm(n, st);
         }
         op("qa_kv");
-        {
+        if (onfly) {
+            Nvfp4A8View v;
+            v.weight = w.qa_kv4.view();
+            v.count = b.qkv_stride;
+            v.x = b.xa.view();
+            v.x.rows = R;
+            v.out = b.qkv.get();
+            enqueue_nvfp4_a8(v, st);
+        } else {
             Q8A8View v;
             v.tiled = w.qa_kv.view();
             v.count = b.qkv_stride;
@@ -4190,7 +4216,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             STRIX_CUDA_CHECK(cudaEventRecord(D.attn_join[layer]->e, side));
         }
         op("q_b");
-        {
+        if (onfly) {
+            Nvfp4A8View qb;
+            qb.weight = w.q_b4.view();
+            qb.count = g.q_out;
+            qb.x = b.qa.view();
+            qb.x.rows = R;
+            qb.out = b.q.get();
+            enqueue_nvfp4_a8(qb, st);
+        } else {
             Q8A8View qb;
             qb.tiled = w.q_b.view();
             qb.count = g.q_out;
@@ -4215,44 +4249,64 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             auto oa = b.oa.view();
             oa.rows = R;
             enqueue_quantize_a8({b.o.get(), R, g.q_out, 0, oa}, st);
-            Q8A8View a;
-            a.tiled = w.o_a.view();
-            a.count = ol;
-            a.per_group = g.o_lora;
-            a.width = g.q_out / g.o_groups;
-            a.x = oa;
-            a.out = b.o_low.get();
-            a.split_scratch = b.split_storage().get();
-            a.split_scratch_floats = b.split_storage().size();
-            a.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(a, st);
-            auto la = b.la.view();
-            la.rows = R;
-            enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
-            for (std::uint32_t h = 0; h < (o.decode_ob_one ? 1U : 2U); ++h) {
-                Q8A8View v;
-                v.tiled = w.o_b.view();
+            if (onfly) {  // o_a grouped, A8, o_b over the full K in one launch; hc_expand below
+                Nvfp4A8View a;
+                a.weight = w.o_a4.view();
+                a.count = ol;
+                a.per_group = g.o_lora;
+                a.x = oa;
+                a.out = b.o_low.get();
+                enqueue_nvfp4_a8(a, st);
+                auto la = b.la.view();
+                la.rows = R;
+                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
+                Nvfp4A8View v;
+                v.weight = w.o_b4.view();
                 v.count = H;
-                v.k_offset = h * half;
-                v.width = half;
-                v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
+                v.x = la;
                 v.out = b.y.get();
-                v.accumulate = h > 0;
-                if (o.decode_ob_one) v.k_halves = 2U;  // both halves, same bits
-                if (o.decode_ob_one && o.decode_ob_expand) {  // the hc_expand below, in the epilogue
-                    v.hc_residual = b.stream.get();
-                    v.hc_mixes = b.mix_attn.get();
-                    v.hc_out = b.stream.get();
-                    v.hc_hidden = H;
+                enqueue_nvfp4_a8(v, st);
+            } else {
+                Q8A8View a;
+                a.tiled = w.o_a.view();
+                a.count = ol;
+                a.per_group = g.o_lora;
+                a.width = g.q_out / g.o_groups;
+                a.x = oa;
+                a.out = b.o_low.get();
+                a.split_scratch = b.split_storage().get();
+                a.split_scratch_floats = b.split_storage().size();
+                a.pdl = o.decode_pdl;
+                enqueue_q8_0_a8(a, st);
+                auto la = b.la.view();
+                la.rows = R;
+                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
+                for (std::uint32_t h = 0; h < (o.decode_ob_one ? 1U : 2U); ++h) {
+                    Q8A8View v;
+                    v.tiled = w.o_b.view();
+                    v.count = H;
+                    v.k_offset = h * half;
+                    v.width = half;
+                    v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
+                    v.out = b.y.get();
+                    v.accumulate = h > 0;
+                    if (o.decode_ob_one) v.k_halves = 2U;  // both halves, same bits
+                    if (o.decode_ob_one && o.decode_ob_expand) {  // the hc_expand below, in the epilogue
+                        v.hc_residual = b.stream.get();
+                        v.hc_mixes = b.mix_attn.get();
+                        v.hc_out = b.stream.get();
+                        v.hc_hidden = H;
+                    }
+                    v.split_scratch = b.split_storage().get();
+                    v.split_scratch_floats = b.split_storage().size();
+                    v.pdl = o.decode_pdl;
+                    enqueue_q8_0_a8(v, st);
                 }
-                v.split_scratch = b.split_storage().get();
-                v.split_scratch_floats = b.split_storage().size();
-                v.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(v, st);
             }
         }
         op("hc_post");
-        if (!(o.decode_ob_one && o.decode_ob_expand)) enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
+        if (onfly || !(o.decode_ob_one && o.decode_ob_expand))
+            enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
         mark(layer, 1);
         op(o.decode_fuse_hc ? "hc_norm_ffn" : "hc_mix_ffn");
         {
@@ -4349,7 +4403,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 linear(ts[2], m.tr_act.get(), b.shared.get());
             } else
 #endif
-            if (o.decode_fuse_shared && R == 1U) enqueue_shared_expert_fused(e, s);
+            if (onfly) enqueue_shared_expert_nvfp4(e, w.gate_up4.view(), w.down4.view(), s);
+            else if (o.decode_fuse_shared && R == 1U) enqueue_shared_expert_fused(e, s);
             else enqueue_shared_expert(e, s);
         };
         if (shared_fork) {
