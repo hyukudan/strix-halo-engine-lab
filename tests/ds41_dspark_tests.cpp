@@ -472,9 +472,25 @@ void test_driver() {
     const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5};
     ToyTarget plain;
     const auto greedy = generate_greedy(plain, prompt, 300);
-    for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller"}) {
+    {
+        struct Repeat final : SpeculativeTarget {
+            std::uint32_t step(std::uint32_t id) override { return id % 4 + 1; }
+            void main_hidden(std::span<float> row) const override { std::fill(row.begin(), row.end(), 0.F); }
+        } repeat;
+        struct NeverLaunch final : Drafter {
+            void append(std::span<const float>, std::uint32_t) override {}
+            Draft draft(std::uint32_t) override { throw std::logic_error("verbatim window launched neural draft"); }
+        } never;
         WindowPolicy policy;
-        if (std::string(window) == "controller") policy.controller = std::make_shared<WindowController>();
+        policy.hybrid_proposer = true;
+        const std::vector<std::uint32_t> seed{1,2,3,4,1,2,3,4,1,2,3,4};
+        const auto generated = generate_speculative(repeat, never, seed, 65, policy);
+        expect(generated == generate_greedy(repeat, seed, 65), "retrieval-only windows equal greedy");
+    }
+    for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller", "hybrid"}) {
+        WindowPolicy policy;
+        if (std::string(window) == "hybrid") policy.hybrid_proposer = true;
+        else if (std::string(window) == "controller") policy.controller = std::make_shared<WindowController>();
         else if (std::string(window).rfind("auto", 0) == 0) policy.automatic = true;
         else if (std::string(window).rfind("survival", 0) == 0) policy.survival = std::make_shared<SurvivalController>(policy.cost);
         else policy.drafts = static_cast<std::uint32_t>(std::stoul(std::string(window).substr(6)));
@@ -493,6 +509,19 @@ void test_driver() {
 // The window controller: measured costs with interpolation, the initial sweep, the gate against single steps,
 // exploration every 16th decision, and the same decisions for two copies fed the same inputs (the two ranks).
 void test_controller() {
+    {
+        WindowController ctl;
+        WindowController::Costs costs{};
+        costs.verify[1] = costs.verify[2] = 1.F;
+        costs.draft = .5F;
+        ctl.set_costs(costs);
+        Draft candidate{};
+        for (unsigned i = 0; i < 16; ++i) ctl.observe(candidate, 1, 0);
+        expect(ctl.hybrid_depth(candidate, 1) == 0, "poor first-token survival vetoes neural proposal");
+        candidate.confidence[0] = 1.F;
+        for (unsigned i = 0; i < 16; ++i) ctl.observe(candidate, 1, 1);
+        expect(ctl.hybrid_depth(candidate, 1) == 1, "profitable first-token survival admits neural proposal");
+    }
     WindowController::Costs c;
     c.verify[1] = 0.050F;
     c.verify[6] = 0.088F;
