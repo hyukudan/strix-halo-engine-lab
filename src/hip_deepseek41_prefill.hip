@@ -3398,9 +3398,23 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool baseline_run = baseline_value && std::strcmp(baseline_value, "1") == 0;
     const bool skip_norm_sums = !baseline_run &&
         strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
+    // Resumable USB4 half sums change where each rank posts the half-sum chunks, so both ranks must agree. The D1
+    // request vote never covers this path (D1 declines task runs), so task runs vote here, before the first unit:
+    // a rank-local switch would leave one rank blocked mid-unit on a half-sum tag its peer posts only at moe.sum.
     const bool resume_usb4 = !baseline_run && m.task && !grp && split && !m.options.stream_experts &&
         m.options.communicator->transport_name().starts_with("usb4") &&
         strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_USB4", false, strix::EnvFlagMatch::exact);
+    if (m.task != nullptr && grp == nullptr && m.distributed()) {  // both ranks of a task run: the same round
+        constexpr std::uint32_t kUsb4ResumeVote = 0x55534252U;
+        const std::array<std::uint32_t, 1> mine{resume_usb4 ? kUsb4ResumeVote : 0U};
+        std::array<std::uint32_t, 1> other{};
+        m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
+                                              dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x75736272U, P0});
+        if (mine[0] != other[0])
+            throw std::runtime_error(std::string("deepseek41 prefill: the ranks disagree on STRIX_DS41_PREFILL_OVERLAP_USB4 (this rank: ") +
+                                     (resume_usb4 ? "on" : "off") + "; peer: " + (other[0] != 0U ? "on" : "off") +
+                                     ") of the run at " + std::to_string(P0) + "; set it on both ranks or neither");
+    }
     const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
                                strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", m.external_moe_only, strix::EnvFlagMatch::exact);
     const std::uint32_t auto_joint_cap = m.wide_joint && m.external_moe_only ?

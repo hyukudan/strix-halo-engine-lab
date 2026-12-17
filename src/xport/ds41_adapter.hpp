@@ -104,7 +104,11 @@ void ds41_exchange_half_sum(Communicator& half_communicator, StreamType half_str
     try {
         overlap_work();
     } catch (...) {
-        finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
+        // Drain the posted exchange, but never let its failure replace the overlap's exception.
+        try {
+            finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
+        } catch (...) {
+        }
         throw;
     }
     finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});

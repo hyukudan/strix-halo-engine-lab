@@ -50,7 +50,8 @@ same live attention state.
 ### Resumable USB4 half sums
 
 Set `STRIX_DS41_PREFILL_OVERLAP_USB4=1` on both ranks before starting
-resumable row-split prefill. Default off. This experimental schedule applies
+resumable row-split prefill. Default off. Each distributed task run votes
+the switch with its peer before the first unit; a mismatch fails the run. This experimental schedule applies
 to two-pass FP32 copy exchanges on USB4 outside baseline, grouped and
 streamed-expert runs. Staged and joint paths keep their existing schedules.
 Each common local expert unit posts at most one chunk before launching
