@@ -1,5 +1,6 @@
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/cuda/ds41_prefill.hpp"
 
 #include "strix/cuda/ds41_hot_residency.hpp"
 #include "strix/cuda/ds41_moe_v2.hpp"
@@ -148,6 +149,8 @@ struct TierSite::Impl {
     TierSiteOptions o;
     using Pairs = ::strix::cuda::core::RoutedPairs<DeviceBuffer>;
     std::unique_ptr<Pairs> pairs;
+    bool external = false;  // RoutedStorage::external: every site goes to o.external_site
+    [[nodiscard]] bool resident() const noexcept { return pairs != nullptr || external; }
     std::string identity;
     MoeShape s;
     std::uint32_t L = 0, K = 0, predict = 0, residents = 0;
@@ -193,6 +196,13 @@ struct TierSite::Impl {
         : o(opt), s(shape), L(opt.layers), K(shape.top_k ? shape.top_k : 6) {
         s.top_k = K;
         s.format = o.routed_format;
+        if (o.routed_storage == TierSiteOptions::RoutedStorage::external) {
+            if (!o.external_site) throw std::invalid_argument("ds41 tier site: external storage needs an external site");
+            external = true;
+            identity = o.external_identity;
+            residents = L * s.experts;
+            return;
+        }
         if (o.routed_storage == TierSiteOptions::RoutedStorage::resident_pairs) {
             if (s.is_rot_lut()) throw std::invalid_argument("ds41 tier site: resident pairs take the pack, not a routed rot-lut format");
             if (!o.routed_overlay || !o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
@@ -416,7 +426,7 @@ struct TierSite::Impl {
         ts_check(ts_stats_dg(c, &before), "stats");
     }
     void abort() noexcept {
-        if (pairs) { if (in_token) (void)cudaStreamSynchronize(step); in_token = false; return; }
+        if (resident()) { if (in_token) (void)cudaStreamSynchronize(step); in_token = false; return; }
         if (!c.value) return;
         // The close path publishes host_abort, joins readers and drains DMA.
         // It must see a device completion stamp to reclaim the arena. Fence
@@ -552,6 +562,31 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
                        const float* x_f32, bool prompt, std::uint32_t prompt_position) {
     auto& m = *impl_;
+    if (m.external) {  // the caller's resident bank: the whole site (routes, experts, shared expert, combine) is its own
+        if (rows == 0 || rows > std::max(m.o.max_rows, m.o.prompt_rows) || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
+        CudaMoeSite site;
+        site.prompt_position = prompt_position;
+        site.layer = l;
+        site.rows = rows;
+        site.stream = st;
+        site.x = x;
+        site.ids = ids;
+        site.weights = weights;
+        site.shared = shared;
+        site.workspace = workspace;
+        site.raw = raw;
+        site.y = y;
+        site.shared_expert = shared_expert;
+        site.shared_join = shared_join;
+        site.hc_residual = hc_residual;
+        site.hc_mixes = hc_mixes;
+        site.hc_out = hc_out;
+        site.hc_pre_carry = hc_pre_carry;
+        site.x_f32 = x_f32;
+        site.route_other = route_other;
+        m.o.external_site(site);
+        return;
+    }
     const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
     if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size())))
         throw std::invalid_argument("invalid tiered pack prompt");
@@ -782,7 +817,7 @@ void TierSite::set_predict(std::uint32_t k) {
         for (auto& group : impl_->groups) group->set_predict(k);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     if (impl_->o.max_rows * k > kMaxPred || k > impl_->o.max_predict) throw std::invalid_argument("ds41 tier site: predict");
     impl_->predict = k;
 }
@@ -792,7 +827,7 @@ void TierSite::set_winpf(const TierWinpf& w) {
         for (auto& group : impl_->groups) group->set_winpf(w);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_winpf inside a token");
     ss_dg_winpf_params p;
@@ -829,7 +864,7 @@ void TierSite::set_pressure(std::uint32_t free_per_token, std::uint32_t evict_re
         for (auto& group : impl_->groups) group->set_pressure(free_per_token, evict_recent);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     ts_check(ss_test_dg_pressure(impl_->c, free_per_token, evict_recent), "pressure");
 }
 
@@ -838,7 +873,7 @@ void TierSite::set_budgets(std::uint32_t spare_target, std::uint32_t prefetch_pe
         for (auto& group : impl_->groups) group->set_budgets(std::min(spare_target, group->impl_->o.spare_slots), prefetch_per_layer, prefetch_per_token);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     ts_check(ts_dg_set_budgets(impl_->c, spare_target, prefetch_per_layer, prefetch_per_token), "budgets");
 }
 
@@ -849,13 +884,13 @@ void TierSite::begin_token(cudaStream_t stream) {
     }
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
-    if (!m.pairs && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
+    if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     m.release_prompt();
-    if (!m.pairs) ts_check(ts_begin(m.c, nullptr, 0), "begin");
+    if (!m.resident()) ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
     m.step = stream;
     m.fenced = false;
-    if (!m.pairs) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
+    if (!m.resident()) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
 }
 
 void TierSite::finish_segments(cudaStream_t stream) {
@@ -865,7 +900,7 @@ void TierSite::finish_segments(cudaStream_t stream) {
     }
     auto& m = *impl_;
     if (!m.in_token || m.fenced || m.step != stream) throw std::logic_error("ds41 tier site: invalid token fence");
-    if (!m.pairs) ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
+    if (!m.resident()) ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
     m.fenced = true;
 }
 
@@ -882,7 +917,7 @@ void TierSite::end_token(std::uint32_t rows) {
     }
     auto& m = *impl_;
     if (!m.in_token || !m.fenced) throw std::logic_error("ds41 tier site: incomplete token");
-    if (m.pairs) {
+    if (m.resident()) {
         m.last.lookups = m.L * rows * m.K;
         m.in_token = false;
         return;
@@ -959,7 +994,7 @@ std::vector<TierLayer> TierSite::collect() {
         return result;
     }
     if (m.in_token) throw std::logic_error("ds41 tier site: collect inside a token");
-    if (m.pairs) {
+    if (m.resident()) {
         std::vector<TierLayer> layers(m.L);
         for (auto& layer : layers) layer.ids = m.last.lookups / m.L;
         return layers;
@@ -1119,7 +1154,7 @@ std::string TierSite::tier3_json() const {
 
 std::vector<std::uint32_t> TierSite::residency() const {
     std::vector<std::uint32_t> out;
-    if (impl_->pairs || !impl_->groups.empty()) return out;
+    if (impl_->resident() || !impl_->groups.empty()) return out;
 #ifdef SS_DG_RESIDENCY
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: residency inside a token");
@@ -1135,7 +1170,7 @@ std::vector<std::uint32_t> TierSite::residency() const {
 }
 
 void TierSite::with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume) {
-    if (impl_->pairs || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
     m.release_prompt();
@@ -1218,7 +1253,7 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
 
 void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLayerAcquire&)>& consume) {
     auto& m = *impl_;
-    if (m.pairs || !m.groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (m.resident() || !m.groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
     m.release_prompt();
 #if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
@@ -1360,7 +1395,7 @@ void TierSite::set_policy(std::uint32_t policy) {
         for (auto& group : impl_->groups) group->set_policy(policy);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_policy inside a token");
 #ifdef SS_DG_SET_POLICY
@@ -1377,7 +1412,7 @@ void TierSite::set_sched(bool wb_defer, bool flush_ready) {
         for (auto& group : impl_->groups) group->set_sched(wb_defer, flush_ready);
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_sched inside a token");
 #ifdef SS_DG_SET_SCHED
@@ -1400,7 +1435,7 @@ void TierSite::reset_cache() {
         for (auto& group : impl_->groups) group->reset_cache();
         return;
     }
-    if (impl_->pairs) return;
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: reset_cache inside a token");
     m.release_prompt();
@@ -1414,7 +1449,7 @@ void TierSite::reset_cache() {
 }
 
 std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
-    if (impl_->pairs || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     auto& m = *impl_;
     m.release_prompt();
     std::mt19937_64 rng(seed);
@@ -1445,6 +1480,7 @@ std::uint64_t TierSite::device_bytes() const noexcept {
         for (const auto& group : impl_->groups) total += group->device_bytes();
         return total;
     }
+    if (impl_->external) return impl_->o.external_bytes;
     return impl_->pairs ? impl_->pairs->bytes() : std::uint64_t{impl_->v.slots} * impl_->s.expert_bytes();
 }
 

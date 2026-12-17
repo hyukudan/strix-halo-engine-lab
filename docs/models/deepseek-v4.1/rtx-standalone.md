@@ -140,6 +140,24 @@ A request containing only `--quit` stops it. This is a file-queue worker.
 The model can also be read from two NVMe drives at once (a verified partial stripe on the second drive):
 [rtx-two-drives.md](rtx-two-drives.md).
 
+## Resident K2 / K1 trellis experts (`--k2-experts`)
+
+`--k2-experts PACK_DIR` (or `STRIX_DS41_K2_EXPERTS=1` with `STRIX_DS41_K2_PACK`) loads every routed expert
+from a K2, K1 or mixed K2+K1 trellis pack into VRAM (`K2Experts::bind`,
+[strix/cuda/ds41_k2_experts.hpp](../../../include/strix/cuda/ds41_k2_experts.hpp)). The pack must fit on the
+card together with the dense part, the attention state and the drafter. The model may be the slim base GGUF,
+whose routed banks are placeholders: the load checks that the pack plans every layer and prints
+`slim-banks=k2:<identity>:<fingerprint>`. The tier site then runs in its external form, so the replica
+creates no tierstream arena, pinned tier or prediction. Decode and DSpark verify steps replay CUDA graphs.
+Prompt tiles of `--prompt-rows` rows (up to 4096) run as routed prompts on the same bank.
+`--k2-pass-rows N` sets the rows per trellis pass (default 256). `--k2-mma` selects the unqualified FP16
+Tensor Core draft arithmetic.
+
+This route is the FAST lever `decode_k2_experts`. It is off by default, and the gate has not run, so it is
+unqualified. It excludes `--rot-lut-pack`, exact phases against a GGUF-expert reference, census and
+`--verify`. Sessions are off. Fresh chats start at position 0 without `--import-state`.
+`--trust-local-slim` accepts the receipt metadata of a local slim base instead of a full SHA-256 pass.
+
 ## Expert placement: VRAM, pinned RAM, NVMe
 
 The routed experts (40 layers x 384, 9.95 MB each, 142.4 GiB) live in a

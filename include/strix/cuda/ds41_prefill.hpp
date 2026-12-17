@@ -96,7 +96,8 @@ struct CudaPrefillOptions {
     std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;  // external MoE site owns every routed layer
     // External routed experts (K2Experts::bind, strix/cuda/ds41_k2_experts.hpp): every routed-expert site of run() and
     // step() is this callee's (a step whose CudaStepIo has its own moe_site keeps that one). The object reads no
-    // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp, prompt sweep or routed_overlay.
+    // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp or routed_overlay; a decode-only
+    // object's prompt tiles (prompt_rows) run as routed prompts on this site (CudaStepIo::routed_prompt), no GGUF sweep.
     // In run() the shared expert is already in site.shared (shared_expert empty, no join) and the hc fields are null.
     std::function<void(const CudaMoeSite&)> routed_site;
     // The routed site's binder of a slim target's placeholder banks (K2Experts::bind; deepseek41_model.hpp
@@ -195,7 +196,7 @@ struct CudaPrefillOptions {
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
     // Separate admission from verify. Both use the same physical step buffers and attention state.
     bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
-    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 4096)
+    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs / routed_site 4096)
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph

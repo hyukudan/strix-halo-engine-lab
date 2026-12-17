@@ -10376,7 +10376,7 @@ if(STRIX_ENABLE_CUDA_DS41)
             target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_serve)
         endif()
         target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_session strix_ds41_cuda_tier strix_ds41_cuda_prefill strix_ds41_cuda_dspark
-                              strix_ds41_rtx_profile strix_spec)
+                              strix_ds41_cuda_k2 strix_ds41_rtx_profile strix_spec)
         target_compile_definitions(strix-cuda-ds41-replica PRIVATE STRIX_TIERSTREAM_SHA256="${strix_tierstream_sha256}")
         list(APPEND strix_ds41_cuda_targets strix-cuda-ds41-replica)
         if(BUILD_TESTING)

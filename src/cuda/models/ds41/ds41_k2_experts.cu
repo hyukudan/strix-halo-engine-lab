@@ -206,7 +206,8 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
 void K2Experts::bind(CudaPrefillOptions& o) const {
     const auto& k = m_->o;
     if (!active()) throw std::logic_error("ds41 k2 experts: bind before load");
-    if (o.expert_tp || o.routed_overlay || o.prompt_rows) throw std::invalid_argument("ds41 k2 experts: not with expert_tp, a routed overlay or a prompt sweep");
+    if (o.expert_tp || o.routed_overlay || (o.prompt_rows && !o.decode_only))
+        throw std::invalid_argument("ds41 k2 experts: not with expert_tp, a routed overlay or a prompt sweep (prompt tiles: decode-only routed prompts)");
     if (o.first_layer < k.first_layer || o.end_layer > k.end_layer) throw std::invalid_argument("ds41 k2 experts: the pack does not cover the object's layers");
     if (std::max(o.moe_chunk_rows, o.step_capacity()) > k.capacity_rows)
         throw std::invalid_argument("ds41 k2 experts: capacity below the object's MoE chunk / step rows");

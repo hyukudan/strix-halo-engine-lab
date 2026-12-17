@@ -1490,8 +1490,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     require(o.decode_rows >= 1U && o.decode_rows <= 8U && o.decode_bucket > 0U, "decode rows 1..8, decode bucket > 0");
     require(!o.share_step_storage || (o.decode_only && !o.expert_tp && !o.pass_rows),
             "shared step storage needs serialized decode-only steps");
-    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_overlay ? kMaxTierPromptRows : 128U) && !o.expert_tp &&
-            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs <=4096)");
+    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_overlay || o.routed_site ? kMaxTierPromptRows : 128U) && !o.expert_tp &&
+            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs / routed site <=4096)");
     require(o.window_rows >= 1U && o.window_rows <= at::kMaxCallRows, "window rows 1..64");
     require(o.chunk_rows > 0U && o.chunk_rows % o.window_rows == 0U && o.moe_chunk_rows > 0U && o.max_positions > 0U,
             "positive chunk rows, a multiple of window rows");
@@ -1510,10 +1510,10 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                 "routed overlay requires a full external expert site");
     }
     if (o.routed_site) {
-        require(!o.routed_overlay && !use_streamer && !o.expert_tp && !o.slots && !o.prompt_rows && !o.host_promote &&
+        require(!o.routed_overlay && !use_streamer && !o.expert_tp && !o.slots && (!o.prompt_rows || o.decode_only) && !o.host_promote &&
                     o.tiers.size() >= o.end_layer &&
                     std::all_of(o.tiers.begin() + o.first_layer, o.tiers.begin() + o.end_layer, [](ExpertTier t) { return t == ExpertTier::file; }),
-                "routed_site requires every tier file, no slots, no expert streamer / expert_tp / prompt sweep / host promotion / overlay");
+                "routed_site requires every tier file, no slots, no expert streamer / expert_tp / host promotion / overlay (prompt tiles decode-only)");
     }
     // A slim GGUF loads only with a routed binder: the rot-lut overlay, or the routed site's pack (K2Experts::bind).
     m.model = std::make_unique<deepseek41::TargetModel>(o.routed_overlay
@@ -1647,7 +1647,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));
     m.moe_ws.resize(decode_alloc.bytes("moe_ws"));
-    if (o.prompt_rows && !o.routed_overlay) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
+    // A routed site (like the overlay) owns the prompt tile's experts: routed prompt steps, no GGUF expert sweep.
+    if (o.prompt_rows && !o.routed_overlay && !o.routed_site) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
     if (!o.trellis_shexp.empty()) {
 #ifdef STRIX_DS41_CUDA_TRELLIS
         const std::uint32_t I = c.moe_intermediate_size, HS = c.hidden_size;
@@ -4062,7 +4063,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     require(!sweep || (m.sweep && !io.moe_site && !io.sections_cut &&
             (io.prompt_layer_acquire || io.prompt_experts.size() == std::size_t{o.end_layer} * c.n_routed_experts)),
             "invalid prompt sweep binding");
-    require(!io.routed_prompt || (o.routed_overlay && io.moe_site && !io.moe_site_graphs && !io.sections_cut),
+    require(!io.routed_prompt || ((o.routed_overlay || o.routed_site) && io.moe_site && !io.moe_site_graphs && !io.sections_cut),
             "invalid routed prompt binding");
     require(R >= 1U && R <= (sweep || io.routed_prompt ? o.prompt_rows : o.decode_rows), "step exceeds phase row capacity");
     require(P + R <= o.max_positions, "step positions below max_positions");

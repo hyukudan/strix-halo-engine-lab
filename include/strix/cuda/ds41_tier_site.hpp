@@ -41,6 +41,7 @@ namespace strix::weight::hybrid_rot_lut { class Overlay; }
 namespace strix::ds41::cuda {
 
 class GgufExpertReader;
+struct CudaMoeSite;
 
 // Window prefetch knobs (tierstream ss_dg_winpf_params; design notes).
 struct TierWinpf {
@@ -57,9 +58,15 @@ inline constexpr std::uint32_t kDiskQueueAuto = 0xFFFFFFFFu;
 
 struct TierSiteOptions {
     // Routed expert residency: tiered (the streaming tier cache, any RoutedFormat) or resident_pairs (one admitted
-    // rot-lut pair pack resident on the device, walked by cuda::core::rot_lut_routed; routed_format must stay gguf_iq2_q2k).
-    enum class RoutedStorage { tiered, resident_pairs };
+    // rot-lut pair pack resident on the device, walked by cuda::core::rot_lut_routed; routed_format must stay gguf_iq2_q2k)
+    // or external (every expert resident in a caller-owned bank: each site is handed whole to external_site, e.g.
+    // K2Experts::enqueue of strix/cuda/ds41_k2_experts.hpp; no library, no arena, no prediction). Both resident forms
+    // keep the token brackets, stats and knobs as no-ops so a caller drives every form through one object.
+    enum class RoutedStorage { tiered, resident_pairs, external };
     RoutedStorage routed_storage = RoutedStorage::tiered;
+    std::function<void(const CudaMoeSite&)> external_site;  // external: routes, experts, shared expert and combine
+    std::string external_identity;                          // external: routed_identity()
+    std::uint64_t external_bytes = 0;                       // external: device_bytes() (the bank's images + workspace)
     std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;
     bool stream_selected = false;
     WeightReadOptions weight_read;

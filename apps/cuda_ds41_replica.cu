@@ -10,6 +10,16 @@
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
+//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-mma]]
+//
+// --k2-experts PACK_DIR (or STRIX_DS41_K2_EXPERTS=1 with STRIX_DS41_K2_PACK; FAST lever decode_k2_experts, default off,
+// unqualified): every routed expert of every layer from a K2 / K1 / mixed K2+K1 trellis pack resident on this device
+// (strix/cuda/ds41_k2_experts.hpp, K2Experts::bind). MODEL.gguf may be the slim base (placeholder routed banks; the
+// pack plans every layer and the load records slim-banks=k2:<identity>:<fingerprint>). The tier site runs in its
+// external form (no tierstream arena, pinned tier or prediction): decode and verify steps replay CUDA graphs, prompt
+// tiles of --prompt-rows rows (up to 4096) run as routed prompts on the same bank. No --rot-lut-pack, exact phases,
+// census or --verify; fresh chats start at position 0 without --import-state; sessions are off.
+// --k2-pass-rows: rows per trellis pass (default 256); --k2-mma: the unqualified FP16 Tensor Core draft arithmetic.
 //
 // Defaults: dsrtxk, fusions, deferred records, router form 2, qakv-s1, unpadded q8-r1,
 // keep-64, warm controller (chat scope), deferred WB, Engram RAM 512 MB, pipelined load.
@@ -90,6 +100,7 @@
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/cuda/ds41_k2_experts.hpp"
 #include "strix/cuda/core/l2_policy.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
@@ -361,8 +372,9 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { usage(e.what()); }
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
-    std::string vision_path, image_file, routed_pack;
-    bool stream_pairs = false, trusted_slim = false;
+    std::string vision_path, image_file, routed_pack, k2_arg;
+    bool stream_pairs = false, trusted_slim = false, k2_mma = false;
+    std::uint32_t k2_pass_rows = 256;
     bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
@@ -599,6 +611,9 @@ int main(int argc, char** argv) {
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
         else if (a == "--rot-lut-pack") routed_pack = next();
+        else if (a == "--k2-experts") k2_arg = next();
+        else if (a == "--k2-pass-rows") k2_pass_rows = u32();
+        else if (a == "--k2-mma") k2_mma = true;
         else if (a == "--trust-local-slim") trusted_slim = true;
         else if (a == "--rot-lut-stream") stream_pairs = true;
         else if (a == "--vision") vision_path = next();
@@ -831,6 +846,18 @@ int main(int argc, char** argv) {
     }
     parse_args(launch_args);
     const bool pairs = !routed_pack.empty();
+    // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
+    std::filesystem::path k2_pack;
+    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
+    const bool k2_on = !k2_pack.empty();
+    if (k2_mma && !k2_on) usage("--k2-mma requires a K2 expert pack");
+    if (k2_on) {
+        if (pairs || stream_pairs) usage("--k2-experts excludes --rot-lut-pack / --rot-lut-stream (one routed expert owner)");
+        if (baseline_arena) usage("baseline excludes arithmetic candidates");
+        if (k2_pass_rows == 0U) usage("--k2-pass-rows must be positive");
+        session_config.off("K2 expert pack requires a distinct state identity");
+        residency_seed = residency_save = "none";  // no tierstream arena: nothing to seed or save
+    }
     if (stream_pairs && (!pairs || !serve_dir.empty() || phases_arg != "chats0"))
         usage("--rot-lut-stream requires --rot-lut-pack and standalone --phases chats0");
     if (baseline_arena && (pairs || vision_tensor)) usage("baseline excludes arithmetic candidates");
@@ -958,8 +985,8 @@ int main(int argc, char** argv) {
     const bool strict_target_pin = strix::deepseek41::is_pinned_filename(
         strix::deepseek41::PinnedFileKind::target_q2, fs::path(model).filename().string());
     std::string target_sha256 = std::string(strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex);
-    if (trusted_slim && (!pairs || strict_target_pin || receipt.empty() || o.weight_read.weight_verify == "always"))
-        usage("--trust-local-slim needs a local slim receipt, --rot-lut-pack and cached verification");
+    if (trusted_slim && (!(pairs || k2_on) || strict_target_pin || receipt.empty() || o.weight_read.weight_verify == "always"))
+        usage("--trust-local-slim needs a local slim receipt, --rot-lut-pack or --k2-experts, and cached verification");
     if (trusted_slim) std::fprintf(stderr, "trusted local slim: receipt metadata and pinned pack trailer only, no full SHA-256\n");
     if (!strict_target_pin && !receipt.empty()) {
         try { target_sha256 = strix::weight::read_receipt_sha256(receipt); }
@@ -1053,13 +1080,13 @@ int main(int argc, char** argv) {
     }
     // Enable hits_first automatically for multi-row verify windows (R >= 2) when not explicitly configured or baseline.
     if (!hits_first_explicit && !baseline_arena && max_rows >= 2U) hits_first = true;
-    if (pairs) hits_first = false;  // pack slot translation follows the demand fence
+    if (pairs || k2_on) hits_first = false;  // pack slot translation follows the demand fence; K2: no arena
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
     o.prompt_rows = prompt_rows_override.value_or(!stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
     const bool wide_prefill = o.prompt_rows != 0U;
     if (stream_pairs && wide_prefill) usage("streamed pairs exclude wide prompts");
-    if (!pairs && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack");
+    if (!pairs && !k2_on && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack or --k2-experts");
     if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
@@ -1180,7 +1207,10 @@ int main(int argc, char** argv) {
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
-        str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "auto-tiered-pair-a8g64-v1-unqualified" : "gguf");
+        str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "auto-tiered-pair-a8g64-v1-unqualified"
+            : k2_on ? "k2-trellis-resident-unqualified" : "gguf");
+        str("k2_experts", k2_on ? k2_pack.string() : "off");
+        field("k2_pass_rows", k2_pass_rows); field("k2_mma", k2_mma);
         field("vision", !vision_path.empty());
         field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
@@ -1277,7 +1307,7 @@ int main(int argc, char** argv) {
     strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
     // A pack chat can start at position zero without importing a different arithmetic identity.
-    const bool fresh_chat = pairs && state_file.empty() &&
+    const bool fresh_chat = (pairs || k2_on) && state_file.empty() &&
         std::ranges::all_of(split(phase_list(), ','), [](const auto& phase) {
             return phase.starts_with("chats") || phase.starts_with("schats");
         });
@@ -1388,6 +1418,8 @@ int main(int argc, char** argv) {
     if (any_draft && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
     if (pairs && (verify_n || any_exact || !any_chats || layers_arg != 40U || census))
         usage("--rot-lut-pack requires full chat phases without GGUF arena verification or census");
+    if (k2_on && (verify_n || any_exact || census))
+        usage("--k2-experts: no GGUF arena verification (--verify), census or exact phases against a GGUF-expert reference");
     if (any_exact && ref_file.empty()) usage("exact phases need --ref");
     if (layers_arg < 40 && (any_exact || any_chats)) usage("--layers < 40 runs smoke phases only");
     if (layers_arg < 40 && ref_file.empty()) usage("smoke phases need --ref (its fed tokens)");
@@ -1577,6 +1609,25 @@ int main(int argc, char** argv) {
                 strix::ds41::hybrid_rot_lut::kRoutedFamily, request, stream_pairs ? "cuda-staged" : "cuda-tiered", std::cerr));
             if (!o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
         }
+        // routed experts from a K2 / K1 trellis pack, resident on this device (declared before the objects that call it)
+        std::unique_ptr<strix::ds41::cuda::K2Experts> k2;
+        if (k2_on) {
+            strix::ds41::cuda::K2Experts::Options ko;
+            ko.pack = k2_pack;
+            ko.mma = k2_mma;
+            ko.first_layer = 0;
+            ko.end_layer = layers_arg;
+            ko.capacity_rows = std::max({o.moe_chunk_rows, o.step_capacity(), max_rows});
+            ko.pass_rows = std::min(k2_pass_rows, std::min(ko.capacity_rows, 4096U / ko.top_k));
+            k2 = std::make_unique<strix::ds41::cuda::K2Experts>();
+            k2->load(ko);
+            k2->bind(o);  // every routed site of the object and the slim binder; no GGUF routed-expert bytes
+            emit(k2->describe());
+            if (meter) {
+                STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+                meter->stage("k2_experts");
+            }
+        }
         CudaPrefill p(model, o);
         std::unique_ptr<rs::VisionTower> vision;
         if (!vision_path.empty()) {
@@ -1626,7 +1677,7 @@ int main(int argc, char** argv) {
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             meter->stage("drafter");
         }
-        auto reader = pairs ? nullptr : std::make_unique<GgufExpertReader>(model);
+        auto reader = pairs || k2_on ? nullptr : std::make_unique<GgufExpertReader>(model);
         const auto& cfg = p.target().config;
         auto shape = reader ? reader->shape() : MoeShape{cfg.hidden_size, cfg.moe_intermediate_size,
             cfg.n_routed_experts, cfg.num_experts_per_tok, static_cast<float>(cfg.swiglu_limit)};
@@ -1706,27 +1757,29 @@ int main(int argc, char** argv) {
             }
         }
         const bool direct_pairs = pairs && !pack_plan;
+        // every routed expert resident outside tierstream (the pair pack or the K2 bank): no arena, spares or plan
+        const bool resident_routes = direct_pairs || k2_on;
         const auto arenas = pack_plan ? static_cast<unsigned>(pack_plan->groups.size()) : 1U;
         const auto unit_bytes = pack_plan ? pack_plan->mean_bytes : shape.expert_bytes();
         // --arena-gib = the experts kept on the device; the free-slot target comes on top of it
         std::uint32_t slots = static_cast<std::uint32_t>(arena_gib * 1073741824.0 / static_cast<double>(unit_bytes)) + spares;
-        const std::uint32_t spare_reserve = direct_pairs ? 0U : std::max(spares, pressure_spares);
-        if (direct_pairs) slots = L * E;
+        const std::uint32_t spare_reserve = resident_routes ? 0U : std::max(spares, pressure_spares);
+        if (resident_routes) slots = L * E;
         else if (pack_plan) slots = std::min(slots, L * E + spare_reserve);
         if (!arena_auto && slots <= spare_reserve)
             throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
-        const std::uint64_t bank_reserve = direct_pairs ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * (pack_plan ? pack_plan->bank_bytes : unit_bytes);
+        const std::uint64_t bank_reserve = resident_routes ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * (pack_plan ? pack_plan->bank_bytes : unit_bytes);
         // Predictor runs concurrently. Route scratch already landed in the step owner.
         const auto pair_rows = std::max(max_rows, o.prompt_rows);
-        const std::uint64_t site_reserve = direct_pairs ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
+        const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         // Fixed expert budgets also need the per-arena wide pair scratch.
         const auto fixed_site_reserve = o.prompt_rows > max_rows ? site_reserve : 0ULL;
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
-        if (arena_auto && !direct_pairs) {
+        if (arena_auto && !resident_routes) {
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1751,7 +1804,7 @@ int main(int argc, char** argv) {
               << ",\"host_cap_bytes\":" << (caps.host_capped() ? strix::ds41::rtx::budget_bytes(caps.ram_total_gib) : 0U);
             return c.str();
         };
-        if (direct_pairs) {
+        if (resident_routes) {
             tplan.resident = stream_pairs ? 0U : slots;
         } else {
             std::size_t free_b = 0, total_b = 0;
@@ -1840,6 +1893,12 @@ int main(int argc, char** argv) {
             TierSiteOptions to;
             to.ledger = tier_ledger.get();
             to.model = model;
+            if (k2) {  // the K2 bank owns every site: routes, trellis experts, shared expert and combine
+                to.routed_storage = TierSiteOptions::RoutedStorage::external;
+                to.external_site = [bank = k2.get()](const CudaMoeSite& s) { bank->enqueue(s); };
+                to.external_identity = k2->identity();
+                to.external_bytes = k2->device_bytes() + k2->workspace_bytes();
+            }
             if (direct_pairs) {
                 to.routed_storage = TierSiteOptions::RoutedStorage::resident_pairs;
                 to.routed_overlay = o.routed_overlay;
@@ -1878,7 +1937,7 @@ int main(int argc, char** argv) {
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(to.seed.size()) + "}");
             }
             to.split = E / 2U;
-            to.prompt_rows = pack_plan ? o.prompt_rows : 0U;
+            to.prompt_rows = pack_plan || k2 ? o.prompt_rows : 0U;
             to.max_rows = max_rows;  // verify windows: banks and dg_max_ids of R rows (R x top_k <= 64)
             to.max_predict = std::max(predict, 8U);
             to.moe_v1b3 = moe_v1b3;
@@ -1918,7 +1977,7 @@ int main(int argc, char** argv) {
             if (pack_plan) {
                 to.routed_overlay = o.routed_overlay;
                 tier = std::make_unique<TierSite>(shape, to, *pack_plan);
-            } else tier = direct_pairs ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
+            } else tier = resident_routes ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
             if (pairs) emit("{\"event\":\"routed_pack\",\"trusted\":" + std::string(trusted_slim ? "true" : "false") + ",\"qualified\":false,\"identity\":" +
                             rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
@@ -1937,12 +1996,12 @@ int main(int argc, char** argv) {
         ss_budget_stats charges{};
         charges.struct_size = sizeof(charges);
         strix::ds41::rtx::budget_check(ss_budget_ledger_stats(tier_ledger.get(), &charges));
-        const auto library = direct_pairs ? tier->device_bytes() : charges.kind[SS_BUDGET_DEVICE].current;
+        const auto library = resident_routes ? tier->device_bytes() : charges.kind[SS_BUDGET_DEVICE].current;
         const auto inv = p.step_inventory();
         const auto hidden_bytes = (hidden_dev.size() + hidden_raw.size()) * sizeof(float);
         const auto draft_bytes = drafter ? drafter->device_bytes() : 0U;
         const auto persistent = pack_plan ? tier->device_bytes() - bank_reserve :
-            direct_pairs ? tier->device_bytes() : std::uint64_t{slots} * unit_bytes;
+            resident_routes ? tier->device_bytes() : std::uint64_t{slots} * unit_bytes;
         if (library < tier->device_bytes() || tier->device_bytes() != persistent + bank_reserve ||
             tier->predictor_bytes() != site_reserve)
             throw std::runtime_error("replica device inventory differs from the admitted arena or predictor");
@@ -2037,7 +2096,7 @@ int main(int argc, char** argv) {
                << ",\"l2_persist_bytes\":" << strix::cuda::core::l2::reservation()
                << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
-               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (stream_pairs ? 0U : pairs ? slots : tier->device_bytes() / shape.expert_bytes())
+               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (stream_pairs ? 0U : pairs || k2_on ? slots : tier->device_bytes() / shape.expert_bytes())
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
                << ",\"arena_headroom_bytes\":" << (arena_auto ? headroom_bytes : (std::uint64_t{3} << 29))
                << ",\"arena_graph_reserve_bytes\":" << (arena_auto ? graph_reserve : 0U)
@@ -2469,7 +2528,7 @@ int main(int argc, char** argv) {
             const auto prompt_start = std::chrono::steady_clock::now();
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
-                const bool packed = pack_plan && o.prompt_rows && count > max_rows;
+                const bool packed = (pack_plan || k2) && o.prompt_rows && count > max_rows;
                 const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
@@ -2508,7 +2567,7 @@ int main(int argc, char** argv) {
                 }
             };
             // The diagnostic census requires a TierSite transaction per window.
-            if (!pack_plan && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
+            if (!pack_plan && !k2 && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
             if (count && timing) {
                 const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_start).count();
