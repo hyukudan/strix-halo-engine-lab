@@ -1446,7 +1446,7 @@ int main(int argc, char** argv) {
         const auto n = std::min<std::size_t>(chat_prompt, ids.size());
         return n && ids[n - 1] == guard_tokenizer->find("<think>");
     };
-    std::optional<strix::TokenSampler> request_sampler;
+    std::optional<rs::RequestSampler> request_sampler;
     const auto prepare_request = [&]() {
     phases = split(phase_list(), ',');
     if (!image_file.empty()) {
@@ -1573,7 +1573,7 @@ int main(int argc, char** argv) {
         for (const auto& c : split(chats_arg, ','))
             guard_requested |= starts_thinking(seqs.at(std::stoul(c)).second);
         if (guard_requested && !request_sampler) {
-            request_sampler.emplace(strix::guarded_greedy_policy(), strix::TokenSamplerOptions{});
+            request_sampler.emplace(strix::guarded_greedy_policy());
             // Only the plain phase exposes target logits for every decision.
             prepare_request();
         }
@@ -2384,7 +2384,7 @@ int main(int argc, char** argv) {
         // Optional qualification observer; empty in production requests.
         rs::QualificationRows ordinary_rows;
         const auto do_step = [&](const std::vector<std::uint32_t>& fed, const std::string& phase, std::uint32_t k, bool count,
-                                 bool compare, strix::TokenSampler* sampler = nullptr) {
+                                 bool compare, rs::RequestSampler* sampler = nullptr) {
             const std::uint32_t pos = p.position();
             const auto t0 = std::chrono::steady_clock::now();
             // full loop: step start to the next step start (everything the host does per token, checks included)
@@ -2628,7 +2628,7 @@ int main(int argc, char** argv) {
         };
         // All prompt producers share the same commit, sampling and drafter handoff.
         const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
-                                       bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
+                                       bool draft, const std::string& phase, auto&& progress, rs::RequestSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
             strix::session::EmbedSplice splice;
             if (!image_file.empty()) {
@@ -3684,9 +3684,10 @@ int main(int argc, char** argv) {
                     const std::string name = ph + "#" + std::to_string(occurrence) + "-" + c + "-" + (parts.size() > 1 ? parts[1] : std::string("x"));
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
+                    if (sampler) sampler->begin_chat(std::span(sq.second).first(P));
                     if (guard_requested) {
-                        sampler->history.reset();
-                        if (starts_thinking(sq.second)) sampler->history = fresh_guard(chat_steps);
+                        sampler->target.history.reset();
+                        if (starts_thinking(sq.second)) sampler->target.history = fresh_guard(chat_steps);
                     }
                     std::uint32_t next = 0;
                     if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
@@ -3706,9 +3707,9 @@ int main(int argc, char** argv) {
                     if (sampler) {
                         io.logits = chat_logits;
                         io.logits_last_row = !chat_logits;
-                        if (sampler->history)
+                        if (sampler->target.history && !sampler->plan.penalties().active())
                             io.transform_last_row = [sampler](float* row, unsigned vocab, cudaStream_t stream) {
-                                strix::patch_cuda_logits_row(row, vocab, stream, sampler->history->patch());
+                                strix::patch_cuda_logits_row(row, vocab, stream, sampler->target.history->patch());
                             };
                     }
                     auto& outv = chat_plain[kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c];
@@ -3723,7 +3724,7 @@ int main(int argc, char** argv) {
                         outv.push_back(next);
                     }
                     if (guard_requested) {
-                        const auto* guard = static_cast<const strix::serve::ThinkingLoopGuard*>(sampler->history.get());
+                        const auto* guard = static_cast<const strix::serve::ThinkingLoopGuard*>(sampler->target.history.get());
                         emit("{\"event\":\"thinking\",\"closure_reason\":" +
                              rs::json_str(guard ? guard->closure_reason() : "off") + "}");
                     }
@@ -4468,7 +4469,7 @@ int main(int argc, char** argv) {
                 if (rc == 0 && !quit && !ping) {
                     try {
                         emit("{\"event\":\"request_start\",\"name\":" + rs::json_str(*name) + ",\"seq\":" + std::to_string(served) +
-                             (request_sampler ? rs::sampling_receipt_fields(request_sampler->policy()) : std::string{}) + "}");
+                             (request_sampler ? rs::sampling_receipt_fields(request_sampler->policy(), request_sampler->penalties) : std::string{}) + "}");
                         if (!session_used && reset_cache == "open") {  // the expert cache back to the open state (quiescent: drained above)
                             drain_request_state();
                             const auto tr = std::chrono::steady_clock::now();
@@ -4553,7 +4554,7 @@ int main(int argc, char** argv) {
                 os << "{\"name\":" << rs::json_str(*name) << ",\"rc\":" << rc << ",\"load_id\":" << load_id << ",\"served\":" << served
                    << (session_used ? ",\"session_result\":"+session_request->session_result : std::string{}) << ",\"wall_s\":" << wall_s << ",\"failures\":" << failures << ",\"fatal\":" << (fatal ? "true" : "false")
                    << ",\"quit\":" << (quit ? "true" : "false") << ",\"json\":" << rs::json_str(json_out);
-                if (request_sampler && rc != 2) os << rs::sampling_receipt_fields(request_sampler->policy());
+                if (request_sampler && rc != 2) os << rs::sampling_receipt_fields(request_sampler->policy(), request_sampler->penalties);
                 if((session_attempt||sampling_rejected)&&!error.empty()) {
                     const auto failure=session_used?session_error.value_or(sc::protocol_error(error)):sc::Error("invalid_request",400,error);
                     os<<",\"error\":{\"code\":"<<rs::json_str(failure.code)
