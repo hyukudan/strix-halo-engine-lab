@@ -5792,6 +5792,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-speculation-cycle-tests)
     add_test(NAME strix-speculation-cycle-tests COMMAND strix-speculation-cycle-tests)
 
+    add_executable(hybrid_proposer_tests tests/hybrid_proposer_tests.cpp)
+    target_link_libraries(hybrid_proposer_tests PRIVATE strix_spec)
+    strix_target_warnings(hybrid_proposer_tests)
+    add_test(NAME hybrid_proposer_tests COMMAND hybrid_proposer_tests)
+    set_tests_properties(hybrid_proposer_tests PROPERTIES LABELS "cpu")
+
     add_executable(strix-prompt-lookup-draft-tests tests/prompt_lookup_draft_tests.cpp)
     target_link_libraries(strix-prompt-lookup-draft-tests PRIVATE strix_core)
     strix_target_warnings(strix-prompt-lookup-draft-tests)
