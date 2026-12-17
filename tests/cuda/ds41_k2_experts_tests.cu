@@ -578,6 +578,16 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         const auto raw = device_raw(mixed_table, x, ids, rows);
         const auto want = emulated_raw(ex, x, ids, rows, false, min_rows);
         const auto split = emulated_raw(ex, x, ids, rows);
+        // Equality belongs to MMA. Exercise both empty-list cases and the
+        // split worker stepping through multiple groups on gate/up.
+        mixed_table.mma_min_rows = 4;
+        const auto all_mma = device_raw(mixed_table, x, ids, rows);
+        mixed_table.mma_min_rows = rows + 1U;
+        const auto all_split = device_raw(mixed_table, x, ids, rows);
+        const auto mma_bad = mismatches(all_mma, device_raw(mma_table, x, ids, rows));
+        const auto split_bad = mismatches(all_split, split);
+        std::printf("%-4s compact dispatch all MMA %zu, all split %zu mismatches\n", cs.name, mma_bad, split_bad);
+        good = good && mma_bad == 0U && split_bad == 0U;
         std::size_t small_bad = 0, big_same = 0, big_n = 0;
         for (unsigned sl = 0; sl < rows * kTopK; ++sl) {
             const std::vector<float> a(raw.begin() + std::ptrdiff_t(sl) * H, raw.begin() + std::ptrdiff_t(sl + 1U) * H);

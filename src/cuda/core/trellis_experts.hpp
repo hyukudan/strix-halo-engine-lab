@@ -93,6 +93,9 @@ struct Scratch {
     std::uint16_t* down_in = nullptr;
     float* down_part = nullptr;
     std::uint32_t* inverse = nullptr;  // [slot] -> grouped entry
+    // Mixed only. Each list has a count followed by grouped indices.
+    std::uint32_t *split_groups = nullptr, *mma_groups = nullptr;
+    std::uint8_t* use_mma = nullptr;  // [grouped entry]
 };
 [[nodiscard]] std::size_t workspace_bytes(const Table& t, std::uint32_t entries) noexcept;
 [[nodiscard]] Scratch scratch_views(const Table& t, std::uint32_t entries, void* workspace) noexcept;
