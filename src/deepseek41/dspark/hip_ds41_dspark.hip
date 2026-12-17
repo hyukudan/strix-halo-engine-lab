@@ -2101,7 +2101,10 @@ DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,
     check(hipMalloc(reinterpret_cast<void**>(&buffer_), bytes(slots)), "tap staging");
 }
 
-DeviceTapStaging::~DeviceTapStaging() { (void)hipFree(buffer_); }
+DeviceTapStaging::~DeviceTapStaging() {
+    if (target_stream_) (void)hipStreamSynchronize(as_stream(target_stream_));
+    (void)hipFree(buffer_);
+}
 
 void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first,
                             std::uint32_t count, void* stream) {

@@ -60,10 +60,8 @@ public:
         ++generation_;
         cv_.notify_all();
     }
-    // the job's layer i is in (spin: poll, else block)
-    void wait_layer(std::uint32_t i, bool spin) {
-        if (spin)
-            while (layers_done_.load(std::memory_order_acquire) <= i) std::this_thread::yield();
+    // the job's layer i is in (wait on condition variable when not yet published)
+    void wait_layer(std::uint32_t i, bool /*spin*/) {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return layers_done_.load(std::memory_order_acquire) > i; });
         if (error_) std::rethrow_exception(error_);
