@@ -209,6 +209,17 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
                 yr[std::size_t{r} * g.hidden + n] = out;
             }
         same_routed = uniform_ok && std::memcmp(yr.data(), y1.data(), 4 * ny) == 0;
+        // Compare R1 slots before weighting, including the expert shared by both routed rows.
+        k2::Experts single;
+        single.load({dir, 0U, 1U, g, kTopK, 1U, false});
+        HIP_OK(hipMemset(draw, 0xff, raw.size() * sizeof(float)));
+        for (unsigned r = 0; r < kRows; ++r)
+            single.enqueue(0U, dx + r * g.hidden, rv.ids + r * kTopK, draw + r * kTopK * g.hidden, 1U, 10.0F, nullptr);
+        const auto actual = download(draw, raw.size());
+        if (std::memcmp(raw.data(), actual.data(), raw.size() * sizeof(float))) {
+            std::fprintf(stderr, "K2GPU R1 raw slot mismatch\n");
+            same_routed = false;
+        }
         HIP_OK(hipFree(dws));
         k2::free_layer(L);
     }

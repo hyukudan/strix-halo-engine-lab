@@ -68,6 +68,10 @@ then the compact layer arena. Startup reports net slot bytes saved against a
 separate allocation and the bytes deferred until group flash attention runs.
 The group admission estimate still reserves all members.
 
+`STRIX_DS41_K2_DIRECT_R1=1` skips route planning for single-row HIP K1/K2 expert calls.
+The direct schedule uses the same unweighted raw slots and ascending split reduction.
+Default off pending device bitwise and timing checks. Restart to change the setting.
+
 Single-node HIP trellis prefill requests 512 rows by default.
 `STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 2048.
 Restart to change it. Prompt capacity, the MoE window and available memory

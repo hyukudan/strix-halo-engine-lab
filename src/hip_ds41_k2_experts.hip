@@ -2,6 +2,7 @@
 // -ffp-contract=off (engine flags): the finishes keep the library's operation order.
 #include "strix/hip_ds41_k2_experts.hpp"
 
+#include "strix/env_flags.hpp"
 #include "moe_core/split_trellis_kernels.hpp"
 
 #include <hip/hip_runtime.h>
@@ -394,6 +395,18 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
                       void* stream) const {
     if (!replaces(layer)) throw std::invalid_argument("ds41 k2 experts: layer " + std::to_string(layer) + " is not bound");
     const DeviceLayer& L = banks_->layers[layer - banks_->first_layer];
+    static const bool direct_r1 = envcfg::flag("STRIX_DS41_K2_DIRECT_R1", false);
+    if (rows == 1U && direct_r1) {
+        const auto p = routed_parts(L, top_k_, workspace_);
+        // The decode view reads the same in-range global IDs through their signed counterpart.
+        const DecodeView v{&L, rows, top_k_, swiglu_limit, x, reinterpret_cast<const std::int32_t*>(ids),
+                           nullptr, p.gu_part, p.h, p.down_part, nullptr};
+        enqueue_k2_experts(v, stream);
+        kernels::finish_down_rows_raw_kernel<DeviceLayer, 1>
+            <<<dim3(L.hidden / 128U, top_k_), 32, 0, static_cast<hipStream_t>(stream)>>>(L, ids, p.down_part, raw);
+        check(hipGetLastError(), "direct raw finish launch");
+        return;
+    }
     for (std::uint32_t r0 = 0; r0 < rows; r0 += max_rows_) {
         const std::uint32_t n = std::min(max_rows_, rows - r0);
         RoutedView v;

@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 
 #include "moe_core/decode_schedule.hpp"
 #include "moe_core/exl3_trellis.hpp"
@@ -413,19 +414,28 @@ __global__ __launch_bounds__(32 * Waves) void down_rows_kernel(Layer L, RouteChu
 
 // grid (H / 128, max_chunks * MaxR), block 32: raw[order[pos]] = H32(sum over ALL down splits in ascending order) * svh,
 // unweighted (the engine's combine applies the router weight).
-template <class Layer, int MaxR>
-__global__ __launch_bounds__(32) void finish_down_rows_raw_kernel(Layer L, RouteChunks rc, const float* down_part, float* raw) {
-    const unsigned c = blockIdx.y / static_cast<unsigned>(MaxR), r = blockIdx.y % static_cast<unsigned>(MaxR);
-    if (c >= rc.counts[L.expert_count] || r >= rc.chunk_n[c]) return;
-    const unsigned lane = threadIdx.x, block = blockIdx.x, pos = rc.chunk_first[c] + r;
-    const unsigned splits = L.plan.down_splits, e = rc.chunk_expert[c];
+// Direct entries already occupy their destination slots. Only the addressing differs.
+template <class Layer, int MaxR, class Routes = RouteChunks>
+__global__ __launch_bounds__(32) void finish_down_rows_raw_kernel(Layer L, Routes rc, const float* down_part, float* raw) {
+    const unsigned lane = threadIdx.x, block = blockIdx.x, splits = L.plan.down_splits;
+    unsigned pos, e, entry;
+    if constexpr (MaxR == 1 && std::is_pointer_v<Routes>) {
+        pos = entry = blockIdx.y;
+        e = rc[entry] - L.expert_first;
+    } else {
+        const unsigned c = blockIdx.y / static_cast<unsigned>(MaxR), r = blockIdx.y % static_cast<unsigned>(MaxR);
+        if (c >= rc.counts[L.expert_count] || r >= rc.chunk_n[c]) return;
+        pos = rc.chunk_first[c] + r;
+        entry = rc.order[pos];
+        e = rc.chunk_expert[c];
+    }
     const float* p = down_part + static_cast<std::size_t>(pos) * splits * L.hidden + block * 128U + lane;
     float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     for (unsigned s = 0; s < splits; ++s)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[j] += p[static_cast<std::size_t>(s) * L.hidden + 32U * static_cast<unsigned>(j)];
     hadamard128(acc, lane);
-    float* out = raw + static_cast<std::size_t>(rc.order[pos]) * L.hidden;
+    float* out = raw + static_cast<std::size_t>(entry) * L.hidden;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned i = block * 128U + lane + 32U * static_cast<unsigned>(j);
