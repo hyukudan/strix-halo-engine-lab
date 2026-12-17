@@ -238,6 +238,11 @@ struct CudaPrefillOptions {
     // Engram rows of the next token read as soon as a head step knows its greedy token (R1): the next step whose
     // token is that one finds its rows in (or in flight), any other token drops them and reads its own. Same bytes.
     bool engram_prefetch = true;
+    // Decode Engram I/O schedule (the same bytes, default OFF pending its device A/B): a step's job issues every
+    // Engram layer's file rows as one queue and releases each layer as its own rows land (a later Engram layer no longer
+    // waits behind the earlier layers' read latency), and a head step issues its greedy-token prefetch as soon as the
+    // step's graph is done, before the logits download is waited for.
+    bool engram_overlap = false;
     // The pair's P15 target identity on this device (docs/models/deepseek-v4.1/expert-tp2-i1152-v1.md): decode steps compute the routed
     // experts' down products and combine in the order of ds41-expert-tp2-i1152-v1 (two K-half parts per output, each
     // folded over the row's experts, then (shared + S0) + S1). run() (prefill) keeps the EP order, as the pair's prefill.

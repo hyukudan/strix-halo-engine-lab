@@ -51,6 +51,13 @@ public:
     // wake-ups, no page cache): the latency of a decode step's few records (Windows; elsewhere read_records with one
     // record per job).
     void read_records_queued(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out);
+    // read_records_queued over consecutive stages: records [ends[s-1], ends[s]) form stage s (ends ascending, the last
+    // = offsets.size()). Every stage's reads are issued at once (one queue), then stage_done(s) runs as soon as stage s's
+    // records are in `out`, in stage order (the same bytes as one read_records_queued per stage; Windows overlaps the
+    // stages' latencies, elsewhere one read_records_queued per stage). An error stops the callbacks and is thrown after
+    // every issued read has completed.
+    void read_records_queued_staged(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out,
+                                    std::span<const std::size_t> ends, const std::function<void(std::size_t stage)>& stage_done);
     // An LRU cache of the pages read_records reads, kept across calls (bytes rounded down to pages; 0: none).
     void set_page_cache(std::size_t bytes);
 

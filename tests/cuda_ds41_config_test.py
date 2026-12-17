@@ -250,8 +250,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--residency-seed', 'none'], {'residency_seed'}),
                         (['--controller-scope', 'run'], {'controller_scope'}),
                         (['--host-spares', '96'], {'host_spares'}),
-                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'})]:
+                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'}),
+                        (['--hc-pdl'], {'hc_pdl'}), (['--engram-overlap'], {'engram_overlap'})]:
         assert diff(default, call(flags)) == keys, flags
+    assert default['hc_pdl'] is False and default['engram_overlap'] is False  # opt-in pending their device A/B
+    assert call(['--hc-pdl', '--engram-overlap', '--baseline']) == old
     assert diff(default, call(extra={'DG_LOAD_SERIAL': '1'})) == {'load_serial'}
     assert call(['--baseline'], extra={'DG_LOAD_SERIAL': '0'})['load_serial'] is False
     # Ordering: baseline resets earlier options; later flags override their own items.

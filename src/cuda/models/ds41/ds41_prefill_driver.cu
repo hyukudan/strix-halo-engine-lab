@@ -978,10 +978,13 @@ namespace {
 // by layer (one overlapped read per record, all of a layer in flight at once); the step waits per layer. A job is
 // issued at the start of a step or, for the next token, as soon as a head step knows its greedy token. With a cache
 // (cache_records > 0) a record already read is copied from RAM (the file is immutable): only the misses are read.
+// issue_all (CudaPrefillOptions::engram_overlap): every layer's misses of a job are issued as one queue and each layer
+// is released as soon as its own records are in (the same bytes; a later layer no longer waits behind the earlier
+// layers' read latency). The cache then fills after the job, so a job's hits are the records cached before it.
 class EngramIoThread {
 public:
-    explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0)
-        : reader_(reader), cache_(cache_records), th_([this] { loop(); }) {}
+    explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0, bool issue_all = false)
+        : reader_(reader), cache_(cache_records), issue_all_(issue_all), th_([this] { loop(); }) {}
     ~EngramIoThread() {
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -1084,6 +1087,47 @@ private:
         }
     }
 
+    // every layer's records of a job: the cache hits copied first, then every miss in one staged queue; layer i is
+    // released (layers_done_ = i + 1) once its misses are in; the misses enter the cache after the last layer (an
+    // insertion never evicts a hit this job still copies)
+    void read_job_staged(const std::vector<std::vector<std::uint64_t>>& offsets, const std::vector<std::uint8_t*>& outs) {
+        const std::size_t L = offsets.size();
+        miss_at_.clear();
+        miss_off_.clear();
+        miss_layer_end_.assign(L, 0U);
+        for (std::size_t i = 0; i < L; ++i) {
+            const auto& offs = offsets[i];
+            for (std::size_t k = 0; k < offs.size(); ++k) {
+                const auto it = cache_.cap ? cache_.where.find(offs[k]) : cache_.where.end();
+                if (it != cache_.where.end()) {
+                    std::memcpy(outs[i] + k * kRecord, cache_.rows.data() + std::size_t{it->second} * kRecord, kRecord);
+                    cache_.ref[it->second] = 1;
+                } else {
+                    miss_at_.push_back(k);
+                    miss_off_.push_back(offs[k]);
+                }
+            }
+            miss_layer_end_[i] = miss_off_.size();
+        }
+        miss_rows_.resize(miss_off_.size() * kRecord);
+        const auto release = [&](std::size_t i) {
+            for (std::size_t j = i ? miss_layer_end_[i - 1U] : 0U; j < miss_layer_end_[i]; ++j)
+                std::memcpy(outs[i] + miss_at_[j] * kRecord, miss_rows_.data() + j * kRecord, kRecord);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                layers_done_.store(static_cast<std::uint32_t>(i + 1U), std::memory_order_release);
+            }
+            cv_.notify_all();
+        };
+        if (miss_off_.empty()) {
+            for (std::size_t i = 0; i < L; ++i) release(i);
+            return;
+        }
+        reader_.read_records_queued_staged(miss_off_, kRecord, miss_rows_.data(), miss_layer_end_, release);
+        if (cache_.cap)
+            for (std::size_t j = 0; j < miss_off_.size(); ++j) cache_.insert(miss_off_[j], miss_rows_.data() + j * kRecord);
+    }
+
     void loop() {
 #ifdef _WIN32
         // the completions of the reads are delivered to this thread: it must not wait behind normal-priority work
@@ -1104,6 +1148,21 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             const double issue0 = reader_.stats().issue_seconds;
             std::exception_ptr err;
+            if (issue_all_ && offsets.size() > 1U) {
+                try {
+                    read_job_staged(offsets, outs);
+                } catch (...) {
+                    err = std::current_exception();
+                }
+                if (err) {  // the layers not yet released end with the error (wait_layer rethrows it)
+                    {
+                        std::lock_guard<std::mutex> g(mu_);
+                        if (!error_) error_ = err;
+                        layers_done_.store(static_cast<std::uint32_t>(offsets.size()), std::memory_order_release);
+                    }
+                    cv_.notify_all();
+                }
+            } else
             for (std::size_t i = 0; i < offsets.size(); ++i) {
                 try {
                     if (!err && !offsets[i].empty()) read_layer(offsets[i], outs[i]);
@@ -1142,6 +1201,8 @@ private:
     std::vector<std::size_t> miss_at_;
     std::vector<std::uint64_t> miss_off_;
     std::vector<std::uint8_t> miss_rows_;
+    std::vector<std::size_t> miss_layer_end_;  // read_job_staged: the misses of layers [0, i] end at miss_layer_end_[i]
+    bool issue_all_ = false;
     std::thread th_;  // last: starts after the members above exist
 };
 
@@ -2161,7 +2222,8 @@ std::string CudaPrefill::describe() const {
     s << ",\"budget\":{\"auto\":" << (m.o.auto_budget || m.o.vram_cap_gib > 0.0 ? "true" : "false") << ",\"vram_cap_gib\":" << m.o.vram_cap_gib
       << ",\"dense_gib\":" << m.dense_gib << ",\"used_before_experts_gib\":" << m.used_before_experts_gib << ",\"free_at_plan_gib\":" << m.free_at_plan_gib
       << ",\"device_expert_gib\":" << m.expert_budget_gib << ",\"host_expert_gib\":" << m.o.host_expert_gib << "}";
-    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib;
+    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib
+      << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false");
     s << weight_io_fields();
     s << ",\"gpu\":" << to_json(m.gpu) << ",\"code\":\"sm_" << m.dev.binary_version << "\",\"load_s\":" << m.load_seconds << "}";
     return s.str();
@@ -4477,7 +4539,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.scores = b.scores.get();
             rv.ids = b.route_ids.get();
             rv.weights = b.route_w.get();
-            if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st);
+            if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st, true);
             else enqueue_router(rv, st);
         }
         const auto shared_expert = [&](cudaStream_t s) {
@@ -4781,7 +4843,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             if (l < stop) step_li.push_back(engram_li[l]);
         }
     if (file_engram && !D.engram_io)
-        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U);
+        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U,
+                                                        o.engram_overlap);
     // the job of `nrows` rows `rows` ([row][layer][column]) of the Engram layers `lis` into D.engram from row `r0` on
     // (r0 = 1: row 0 came with a prefetch; its records stay in the re-read check)
     const auto submit_engram = [&](const std::vector<std::uint64_t>& rows, std::uint32_t nrows, const std::vector<std::uint32_t>& lis,
@@ -4881,7 +4944,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     result.enqueue_seconds = seconds_since(t_step);
     if (io.after_launch) io.after_launch();  // the caller's host work while the step runs
-    wait_event(want_logits ? D.logits_ready->e : D.done->e, o.decode_spin);
+    // engram_overlap: the job's end and the next token's prefetch as soon as the step's work is done (hcand is stored
+    // before D.done), while the logits download completes; otherwise after the last requested output
+    const bool engram_early = o.engram_overlap && want_logits;
+    wait_event(want_logits && !engram_early ? D.logits_ready->e : D.done->e, o.decode_spin);
     if (!use_graphs) ++cap.eager_steps;
     if (file_engram && job_li.size() == step_li.size()) {
         // every layer of the job is in already (the segments waited for each)
@@ -4912,6 +4978,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         D.pf_position = P + 1U;
         D.pf_token = next;
     }
+    if (engram_early) wait_event(D.logits_ready->e, o.decode_spin);
 
     // ---- results
     if (head) {

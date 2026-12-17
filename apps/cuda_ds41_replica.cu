@@ -101,6 +101,7 @@
 #include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/cuda/ds41_k2_experts.hpp"
+#include "strix/ds41_k2_slim.hpp"
 #include "strix/cuda/core/l2_policy.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
@@ -497,6 +498,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> req_env;  // --env NAME=VALUE (request variables, applied at the request's start)
     bool print_config = false, baseline_arena = false, residency_auto = false;
     bool q8_r1 = true, q8_r1_pad = false, router_pf_explicit = false, hc_cluster = false;
+    bool hc_pdl = false;  // --hc-pdl: hc partials, split/norm and the router v2 launched with PDL (same bits; default off)
     const auto baseline = [&]() {
         session_config.off("baseline");
         dsrtxk_on = fuse_on = pdl_on = attn_pf_on = false;
@@ -506,7 +508,8 @@ int main(int argc, char** argv) {
         o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = o.decode_pdl = moe_v1b3 = false;
         attn_warps = 0;
         records_inline = router_form0 = qakv_auto = true;
-        router_pf_explicit = hc_cluster = false;
+        router_pf_explicit = hc_cluster = hc_pdl = false;
+        o.engram_overlap = false;
         q8_r1 = false;
         q8_r1_pad = false;
         draft_keep = 0;
@@ -713,6 +716,10 @@ int main(int argc, char** argv) {
         else if (a == "--flush-ready") flush_ready = true;  // tierstream dg_flush_ready (diagnostic A/B)
         else if (a == "--no-flush-ready") flush_ready = false;  // persist: a request turns it off again
         else if (a == "--engram-cache-mb") o.engram_cache_mb = u32();  // Engram records kept in RAM (default 512; 0 = off)
+        // every Engram layer's rows of a step in one I/O queue, each layer released as its rows land, and the greedy
+        // prefetch issued before the logits download (same bytes; default off pending A/B)
+        else if (a == "--engram-overlap") o.engram_overlap = true;
+        else if (a == "--no-engram-overlap") o.engram_overlap = false;
         else if (a == "--winpf-prior") winpf_prior_file = next();
         else if (a == "--winpf-l1-cap") winpf_knobs.l1_cap = u32();
         else if (a == "--winpf-pmin") winpf_knobs.l1_pmin = std::stof(next());
@@ -763,6 +770,10 @@ int main(int argc, char** argv) {
         // clustered hc split/norm (sm_90+); same bits. The 25-warp partials stay: with the cluster the 5-warp form
         // measured slower on the PRO (hc mixes+norm 11.26 vs 10.88 us); --hc-partial5 keeps it opt-in
         else if (a == "--hc-cluster") hc_cluster = true;
+        // the FFN / attention hc partials -> split/norm -> router v2 chain launched with PDL (sm_90+; same bits, only
+        // launch latency and the constant fn / router weight loads overlap the predecessor); default off pending A/B
+        else if (a == "--hc-pdl") hc_pdl = true;
+        else if (a == "--no-hc-pdl") hc_pdl = false;
         else if (a == "--hc-partial5") strix::ds41::cuda::set_hc_partial_warps(5);  // 5-warp hc partials (same bits)
         else if (a == "--moe-v1b3") moe_v1b3 = true;                  // v1b gate/up + v3 down (same bits)
         else if (a == "--dsrtxk-off") { dsrtxk_on = false; pdl_on = false; attn_pf_on = false; }  // the dsrtxk options off (baseline arm)
@@ -1224,6 +1235,8 @@ int main(int argc, char** argv) {
         field("decode_moe_expand", dsrtxk_on || o.decode_moe_expand);
         field("moe_v1b3", dsrtxk_on || moe_v1b3);
         field("hc_cluster", dsrtxk_on || hc_cluster);
+        field("hc_pdl", hc_pdl);
+        field("engram_overlap", o.engram_overlap);
         field("decode_pdl", pdl_on || o.decode_pdl);
         str("winpf_prior", winpf_prior_file);
         field("winpf_l1_cap", winpf_knobs.l1_cap); field("winpf_pmin", winpf_knobs.l1_pmin);
@@ -1300,6 +1313,8 @@ int main(int argc, char** argv) {
     strix::ds41::cuda::set_q8_r1(q8_r1);
     strix::ds41::cuda::set_q8_r1_pad(q8_r1_pad);
     strix::ds41::cuda::set_hc_norm_cluster(dsrtxk_on || hc_cluster);
+    strix::ds41::cuda::set_hc_pdl(hc_pdl);
+    strix::ds41::cuda::set_router_v2_pdl(hc_pdl);
     if (router_pf_explicit) strix::ds41::cuda::set_router_v2_form(2);
     if (router_form0) strix::ds41::cuda::set_router_v2_form(0);
     if (qakv_auto) o.decode_qakv_s1 = false;  // --qakv-auto wins over --qakv-s1 and the default  // --router-pf0 wins over --router-pf and the default
@@ -1617,6 +1632,17 @@ int main(int argc, char** argv) {
             ko.mma = k2_mma;
             ko.first_layer = 0;
             ko.end_layer = layers_arg;
+            {  // geometry, top-k and SwiGLU limit from the model's config (not the Options defaults)
+                const auto info = strix::deepseek41::read_file(model);
+                const auto* e = info.find_metadata("deepseek41.config");
+                if (!e || !e->string_value) throw std::invalid_argument("--k2-experts: the model has no deepseek41.config");
+                const auto kc = strix::deepseek41::parse_config_json(*e->string_value);
+                if (kc.num_experts_per_tok == 0U || !std::isfinite(kc.swiglu_limit) || kc.swiglu_limit <= 0.0)
+                    throw std::invalid_argument("--k2-experts: the model config has no routed top-k / SwiGLU limit");
+                ko.geometry = strix::ds41::k2::target_geometry(kc);
+                ko.top_k = kc.num_experts_per_tok;
+                ko.limit = static_cast<float>(kc.swiglu_limit);
+            }
             ko.capacity_rows = std::max({o.moe_chunk_rows, o.step_capacity(), max_rows});
             ko.pass_rows = std::min(k2_pass_rows, std::min(ko.capacity_rows, 4096U / ko.top_k));
             k2 = std::make_unique<strix::ds41::cuda::K2Experts>();

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdio>
+#include <exception>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -620,9 +621,42 @@ void FileReader::read_records_queued(std::span<const std::uint64_t> offsets, std
 #ifdef _WIN32
     // every record's page(s) as one overlapped read issued from this thread (queue depth = records, no pool wake-ups),
     // then all waited for
+    const std::size_t ends[1] = {offsets.size()};
+    read_records_queued_staged(offsets, record, out, ends, nullptr);
+#else
+    read_records(offsets, record, out, 1);
+#endif
+}
+
+void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out,
+                                            std::span<const std::size_t> ends, const std::function<void(std::size_t stage)>& stage_done) {
+    if (ends.empty() || ends.back() != offsets.size()) throw std::invalid_argument("read_records_queued_staged: stage ends");
+    for (std::size_t s = 1; s < ends.size(); ++s)
+        if (ends[s] < ends[s - 1U]) throw std::invalid_argument("read_records_queued_staged: stage ends not ascending");
+#if defined(_WIN32)
+#ifdef STRIX_HAVE_TIERSTREAM_MFILE
+    const bool one_queue = mfile_ == nullptr;
+#else
+    const bool one_queue = true;
+#endif
+#else
+    const bool one_queue = false;
+#endif
+    if (!one_queue) {  // one read_records_queued per stage (no overlap across stages)
+        std::size_t at = 0;
+        for (std::size_t s = 0; s < ends.size(); ++s) {
+            read_records_queued(offsets.subspan(at, ends[s] - at), record, out + at * record);
+            at = ends[s];
+            if (stage_done) stage_done(s);
+        }
+        return;
+    }
+#ifdef _WIN32
+    // every record's page(s) of every stage as one overlapped read issued from this thread (queue depth = records),
+    // then waited for in order; a stage is copied out as soon as its last record is in
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = offsets.size();
-    AlignedPage pages = aligned_alloc_bytes(n * 2U * alignment);
+    AlignedPage pages = aligned_alloc_bytes(std::max<std::size_t>(n, 1U) * 2U * alignment);
     std::vector<OVERLAPPED> ov(n);
     std::vector<HANDLE> events(n, nullptr);
     std::vector<std::uint64_t> base(n);
@@ -653,6 +687,23 @@ void FileReader::read_records_queued(std::span<const std::uint64_t> offsets, std
         }
     }
     const double issue = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::size_t stage = 0, from = 0;
+    std::exception_ptr callback_error;
+    // stages that end at or before record i are complete once records [0, i) are in (no error so far)
+    const auto finish_stages = [&](std::size_t in) {
+        while (stage < ends.size() && ends[stage] <= in && error.empty() && !callback_error) {
+            for (std::size_t k = from; k < ends[stage]; ++k)
+                std::memcpy(out + k * record, pages.get() + k * 2U * alignment + (offsets[k] - base[k]), record);
+            from = ends[stage];
+            try {
+                if (stage_done) stage_done(stage);
+            } catch (...) {
+                callback_error = std::current_exception();
+            }
+            ++stage;
+        }
+    };
+    finish_stages(0);  // empty leading stages
     for (std::size_t i = 0; i < issued; ++i) {
         DWORD got = 0;
         if (!GetOverlappedResult(static_cast<HANDLE>(handle_), &ov[i], &got, TRUE) && error.empty())
@@ -660,16 +711,15 @@ void FileReader::read_records_queued(std::span<const std::uint64_t> offsets, std
         else if (got < want[i] && error.empty())
             error = "short record read in " + path_.string();
         CloseHandle(events[i]);
+        if (issued == n) finish_stages(i + 1U);
     }
     if (!error.empty()) throw std::runtime_error(error);
-    for (std::size_t i = 0; i < n; ++i) std::memcpy(out + i * record, pages.get() + i * 2U * alignment + (offsets[i] - base[i]), record);
+    if (callback_error) std::rethrow_exception(callback_error);
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.bytes += n * record;
     stats_.reads += n;
     stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     stats_.issue_seconds += issue;
-#else
-    read_records(offsets, record, out, 1);
 #endif
 }
 

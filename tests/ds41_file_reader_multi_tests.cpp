@@ -174,6 +174,27 @@ void exercise(FileReader& single, FileReader& reader, const std::vector<std::uin
     }
     for (std::size_t i = 0; i < offsets.size(); ++i)
         check(std::memcmp(b.data() + i * 264, data.data() + offsets[i], 264) == 0, "record oracle");
+    // staged: every stage's records in `out` when its callback runs, in stage order (empty stages included)
+    const std::vector<std::size_t> ends = {0, 3, 3, offsets.size()};
+    for (FileReader* r : {&single, &reader}) {
+        std::fill(b.begin(), b.end(), std::uint8_t{0});
+        std::vector<std::size_t> seen;
+        r->read_records_queued_staged(offsets, 264, b.data(), ends, [&](std::size_t s) {
+            for (std::size_t i = s ? ends[s - 1U] : 0U; i < ends[s]; ++i)
+                check(std::memcmp(b.data() + i * 264, data.data() + offsets[i], 264) == 0, "staged record in at its stage");
+            seen.push_back(s);
+        });
+        check(seen == std::vector<std::size_t>({0, 1, 2, 3}), "staged callbacks in order");
+        check(a == b, "staged equality");
+    }
+    bool threw = false;
+    try {
+        const std::size_t bad[2] = {4, 2};
+        reader.read_records_queued_staged(offsets, 264, b.data(), bad, nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "staged ends validated");
 }
 }  // namespace
 
