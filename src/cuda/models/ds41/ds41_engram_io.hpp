@@ -49,11 +49,26 @@ public:
     EngramIoThread(const EngramIoThread&) = delete;
     EngramIoThread& operator=(const EngramIoThread&) = delete;
 
+    // At embedding entry or draft arrival both offset lists are known. Queue
+    // them as one job, L1 first. wait_layer(0) releases L1 independently.
+    void submit_lookahead(std::vector<std::uint64_t> l1, std::uint8_t* out1,
+                          std::vector<std::uint64_t> l14, std::uint8_t* out14) {
+        std::vector<std::vector<std::uint64_t>> offsets;
+        offsets.push_back(std::move(l1));
+        offsets.push_back(std::move(l14));
+        submit(std::move(offsets), {out1, out14}, true);
+    }
+
     // offsets[i] of the records of layer i into outs[i] (the previous job must be complete: wait_idle_checked when its
     // records are used, else wait_idle). Submitting forgets the previous job's error.
-    void submit(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs) {
+    void submit(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs,
+                bool lookahead = false) {
         std::lock_guard<std::mutex> g(mu_);
         if (busy_) throw std::logic_error("ds41 cuda decode: Engram job submitted while one is in flight");
+        if (outs.size() != offsets.size()) throw std::invalid_argument("Engram output count");
+        for (std::size_t i = 0; i < offsets.size(); ++i)
+            if (!offsets[i].empty() && !outs[i]) throw std::invalid_argument("missing Engram output");
+        staged_ = issue_all_ || lookahead;
         if (!gate_.empty()) {
             if (gate_.size() <= offsets.size() || generation_ == UINT64_MAX - 1)
                 throw std::logic_error("invalid Engram gate capacity or sequence");
@@ -222,13 +237,13 @@ private:
                 cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
                 if (stop_) return;
                 seen = generation_;
-                offsets = offsets_;
-                outs = outs_;
+                offsets = std::move(offsets_);
+                outs = std::move(outs_);
             }
             const auto t0 = std::chrono::steady_clock::now();
             const double issue0 = reader_.stats().issue_seconds;
             std::exception_ptr err;
-            if (issue_all_ && offsets.size() > 1U) {
+            if (staged_ && offsets.size() > 1U) {
                 try {
                     read_job_staged(offsets, outs);
                 } catch (...) {
@@ -285,7 +300,7 @@ private:
     std::vector<std::uint64_t> miss_off_;
     std::vector<std::uint8_t> miss_rows_;
     std::vector<std::size_t> miss_layer_end_;  // read_job_staged: the misses of layers [0, i] end at miss_layer_end_[i]
-    bool issue_all_ = false;
+    bool issue_all_ = false, staged_ = false;
     std::span<std::uint64_t> gate_;  // target, then ready words in job order
     std::thread th_;  // last: starts after the members above exist
 };

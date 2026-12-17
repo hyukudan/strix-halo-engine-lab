@@ -168,6 +168,21 @@ int main() try {
         out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
         check(static_cast<bool>(out), "write the test file");
     }
+    {
+        FileReader reader(path, false, 2);
+        std::uint64_t gate[3]{};
+        EngramIoThread io(reader, 8, false, gate);
+        std::uint8_t first[kRecord]{}, late[kRecord]{};
+        for (int pass = 0; pass < 2; ++pass) {
+            io.submit_lookahead({4000}, first, {16384}, late);
+            io.wait_layer(0, false);
+            check(std::memcmp(first, data.data() + 4000, kRecord) == 0, "L1 lookahead");
+            io.wait_layer(1, false);
+            io.wait_idle_checked();
+            check(std::memcmp(late, data.data() + 16384, kRecord) == 0, "L14 lookahead");
+            check(gate[1] == gate[0] && gate[2] == gate[0], "paired lookahead generation");
+        }
+    }
     std::size_t cases = 0;
     for (std::size_t fail_layer = 0; fail_layer < kLayers; ++fail_layer)
         for (bool staged : {false, true})
