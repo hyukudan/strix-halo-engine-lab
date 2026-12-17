@@ -206,26 +206,49 @@ struct CoreArgs {
 
 // Compact route offsets index the union, while descriptors index the actual
 // expert. Decode B directly into fragments to avoid a full FP16 expert image.
+// Mixed (Table::mma_min_rows): only the groups of at least mma_min_rows entries, their raw sums written as split 0 of
+// the split core's partial layout (the finish reads that one split for them).
+template <bool Mixed = false>
 __global__ void __launch_bounds__(128) grouped_mma(CoreArgs a) {
     const unsigned mm = blockIdx.z % a.mats, j = blockIdx.z / a.mats, m = a.mat0 + mm;
     if (j >= a.g.counts[0]) return;
     const unsigned e = a.g.experts[j], begin = a.g.begins[j], rows = a.g.begins[j + 1] - begin;
+    if constexpr (Mixed) {
+        if (rows < a.t.mma_min_rows) return;  // whole block: the split core owns this group
+    }
     const auto desc = a.t.desc[std::size_t{e} * 3 + m];
     const auto* packed = reinterpret_cast<const std::uint16_t*>(a.t.tiles[m] + (desc & kDescOffsetMask));
     const trellis_ops::Matrix w{packed, nullptr, nullptr, a.in_dim, a.out_dim, static_cast<unsigned>(desc >> kDescBitsShift)};
     const std::size_t offset = std::size_t{mm} * a.entries + begin;
+    const std::size_t part_at = Mixed ? std::size_t{mm} * a.splits * a.entries + begin : offset;
     const unsigned strip = blockIdx.x * kWarps + threadIdx.x / 32;
-    trellis_ops::grouped_strip<true, true>(w, a.in + offset * a.in_dim, a.part + offset * a.out_dim, rows, strip, nullptr);
+    trellis_ops::grouped_strip<true, true>(w, a.in + offset * a.in_dim, a.part + part_at * a.out_dim, rows, strip, nullptr);
+}
+
+// Mixed dispatch: true when entry i (grouped order) belongs to a union group of at least min_rows entries.
+__device__ __forceinline__ bool mma_entry(const std::uint32_t* begins, const std::uint32_t* counts, unsigned i, unsigned min_rows) {
+    unsigned lo = 0, hi = counts[0];  // the last j with begins[j] <= i: begins[lo] <= i < begins[hi]
+    while (hi - lo > 1U) {
+        const unsigned mid = (lo + hi) / 2U;
+        if (begins[mid] <= i) lo = mid;
+        else hi = mid;
+    }
+    return begins[lo + 1U] - begins[lo] >= min_rows;
 }
 
 // Block (column group, split s, union slot j x matrix): kWarps tile columns of one (expert, matrix), the split's k tiles,
 // the expert's entries kRowChunk at a time (inputs staged in shared memory). K is uniform per block.
 // Seven blocks per SM (72 registers): at eight (64 registers) the wide-row instances spill.
+// Mixed: groups of at least Table::mma_min_rows entries are left to grouped_mma<true>.
+template <bool Mixed = false>
 __global__ void __launch_bounds__(kWarps * 32U, 7) core_kernel(CoreArgs a) {
     extern __shared__ __half xs[];  // [kRowChunk][split_ch]
     const unsigned mm = blockIdx.z % a.mats, j = blockIdx.z / a.mats, m = a.mat0 + mm;
     if (j >= a.g.counts[0]) return;  // whole block
     const unsigned e = a.g.experts[j], b0 = a.g.begins[j], b1 = a.g.begins[j + 1U];
+    if constexpr (Mixed) {
+        if (b1 - b0 >= a.t.mma_min_rows) return;  // whole block
+    }
     const std::uint64_t d = a.t.desc[std::size_t{e} * 3U + m];
     const unsigned bits = static_cast<unsigned>(d >> kDescBitsShift);
     const auto* tiles = reinterpret_cast<const std::uint32_t*>(a.t.tiles[m] + (d & kDescOffsetMask));
@@ -252,19 +275,27 @@ __global__ void __launch_bounds__(kWarps * 32U, 7) core_kernel(CoreArgs a) {
 }
 
 // Warp -> (entry i, 128-block b of I): split sums, H128 x svh for gate and up, clamped SwiGLU, the down input transform.
+template <bool Mixed = false>
 __global__ void finish_gate_up_kernel(Table t, const std::uint32_t* slots, const std::uint32_t* ids, unsigned entries, const float* part,
-                                      float limit, std::uint16_t* down_in) {
+                                      float limit, std::uint16_t* down_in, const std::uint32_t* begins, const std::uint32_t* counts) {
     const unsigned lane = threadIdx.x & 31U;
     const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
-    const unsigned I = t.inter, nb = I / 128U, S = t.gate_splits;
+    const unsigned I = t.inter, nb = I / 128U;
     if (warp >= entries * nb) return;
     const unsigned b = warp % nb, i = warp / nb;
+    unsigned S = t.gate_splits;
+    if constexpr (Mixed) {
+        if (mma_entry(begins, counts, i, t.mma_min_rows)) S = 1U;
+    } else {
+        (void)begins;
+        (void)counts;
+    }
     const unsigned e = ids[slots[i]];
     // Splits outermost (each output still sums p_0, p_1, ... in order): one batch of loads covers four splits of all
     // eight outputs instead of a dependent round per output.
     float g[4] = {0.0F, 0.0F, 0.0F, 0.0F}, u[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     const float* pg = part + std::size_t{i} * I + b * 128U + lane;
-    const float* pu = pg + std::size_t{S} * entries * I;
+    const float* pu = pg + std::size_t{t.gate_splits} * entries * I;
 #pragma unroll 4
     for (unsigned s = 0; s < S; ++s) {
         const std::size_t o = std::size_t{s} * entries * I;
@@ -290,13 +321,21 @@ __global__ void finish_gate_up_kernel(Table t, const std::uint32_t* slots, const
 }
 
 // Warp -> (entry i, 128-block b of H): the down finish into the entry's raw slot.
+template <bool Mixed = false>
 __global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const std::uint32_t* ids, unsigned entries, const float* part,
-                                   float* raw) {
+                                   float* raw, const std::uint32_t* begins, const std::uint32_t* counts) {
     const unsigned lane = threadIdx.x & 31U;
     const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
-    const unsigned H = t.hidden, nb = H / 128U, S = t.down_splits;
+    const unsigned H = t.hidden, nb = H / 128U;
     if (warp >= entries * nb) return;
     const unsigned b = warp % nb, i = warp / nb;
+    unsigned S = t.down_splits;
+    if constexpr (Mixed) {
+        if (mma_entry(begins, counts, i, t.mma_min_rows)) S = 1U;
+    } else {
+        (void)begins;
+        (void)counts;
+    }
     const unsigned slot = slots[i], e = ids[slot];
     float y[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // splits outermost, each output summed in split order
     const float* pd = part + std::size_t{i} * H + b * 128U + lane;
@@ -345,6 +384,7 @@ void validate(const Table& t) {
     if (t.gate_splits > 65535U || t.down_splits > 65535U) fail("split count");
     if (t.mma) {
         if (t.gate_splits != 1 || t.down_splits != 1) fail("MMA requires unsplit K");
+        if (t.mma_min_rows != 0U) fail("per-group MMA dispatch excludes the all-MMA form");
         return;
     }
     const std::size_t smem_gate = std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U;
@@ -372,12 +412,24 @@ void enqueue(const View& v, cudaStream_t stream) {
     a.splits = t.gate_splits;
     a.mats = 2;
     a.mat0 = 0;
+    const bool mixed = t.mma_min_rows != 0U;
     const dim3 grid_gu((t.inter / 16U + kWarps - 1U) / kWarps, t.gate_splits, v.groups.max_union * 2U);
+    const std::size_t smem_gu = std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U;
     if (t.mma) grouped_mma<<<grid_gu, kWarps * 32U, 0, stream>>>(a);
-    else core_kernel<<<grid_gu, kWarps * 32U, std::size_t{kRowChunk} * (t.hidden / t.gate_splits) * 2U, stream>>>(a);
+    else if (!mixed) core_kernel<<<grid_gu, kWarps * 32U, smem_gu, stream>>>(a);
+    else {
+        core_kernel<true><<<grid_gu, kWarps * 32U, smem_gu, stream>>>(a);
+        check(cudaGetLastError(), "gate/up split part");
+        grouped_mma<true><<<dim3(grid_gu.x, 1U, grid_gu.z), kWarps * 32U, 0, stream>>>(a);
+    }
     check(cudaGetLastError(), "gate/up");
-    finish_gate_up_kernel<<<warp_blocks(std::size_t{v.entries} * (t.inter / 128U)), kFinishThreads, 0, stream>>>(
-        t, v.groups.slots, v.ids, v.entries, s.gate_up_part, v.limit, s.down_in);
+    const unsigned fgu = warp_blocks(std::size_t{v.entries} * (t.inter / 128U));
+    if (!mixed)
+        finish_gate_up_kernel<<<fgu, kFinishThreads, 0, stream>>>(t, v.groups.slots, v.ids, v.entries, s.gate_up_part, v.limit, s.down_in,
+                                                                 nullptr, nullptr);
+    else
+        finish_gate_up_kernel<true><<<fgu, kFinishThreads, 0, stream>>>(t, v.groups.slots, v.ids, v.entries, s.gate_up_part, v.limit,
+                                                                       s.down_in, v.groups.begins, v.groups.counts);
     check(cudaGetLastError(), "gate/up finish");
     a.in = s.down_in;
     a.part = s.down_part;
@@ -387,11 +439,21 @@ void enqueue(const View& v, cudaStream_t stream) {
     a.mats = 1;
     a.mat0 = 2;
     const dim3 grid_d((t.hidden / 16U + kWarps - 1U) / kWarps, t.down_splits, v.groups.max_union);
+    const std::size_t smem_d = std::size_t{kRowChunk} * (t.inter / t.down_splits) * 2U;
     if (t.mma) grouped_mma<<<grid_d, kWarps * 32U, 0, stream>>>(a);
-    else core_kernel<<<grid_d, kWarps * 32U, std::size_t{kRowChunk} * (t.inter / t.down_splits) * 2U, stream>>>(a);
+    else if (!mixed) core_kernel<<<grid_d, kWarps * 32U, smem_d, stream>>>(a);
+    else {
+        core_kernel<true><<<grid_d, kWarps * 32U, smem_d, stream>>>(a);
+        check(cudaGetLastError(), "down split part");
+        grouped_mma<true><<<dim3(grid_d.x, 1U, grid_d.z), kWarps * 32U, 0, stream>>>(a);
+    }
     check(cudaGetLastError(), "down");
-    finish_down_kernel<<<warp_blocks(std::size_t{v.entries} * (t.hidden / 128U)), kFinishThreads, 0, stream>>>(
-        t, v.groups.slots, v.ids, v.entries, s.down_part, v.raw);
+    const unsigned fd = warp_blocks(std::size_t{v.entries} * (t.hidden / 128U));
+    if (!mixed)
+        finish_down_kernel<<<fd, kFinishThreads, 0, stream>>>(t, v.groups.slots, v.ids, v.entries, s.down_part, v.raw, nullptr, nullptr);
+    else
+        finish_down_kernel<true><<<fd, kFinishThreads, 0, stream>>>(t, v.groups.slots, v.ids, v.entries, s.down_part, v.raw,
+                                                                   v.groups.begins, v.groups.counts);
     check(cudaGetLastError(), "down finish");
 }
 

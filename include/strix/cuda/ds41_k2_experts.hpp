@@ -30,6 +30,11 @@ public:
         std::uint32_t pass_rows = 8;      // rows per expert pass (the trellis workspace)
         bool verbose = true;
         bool mma = false;  // draft unsplit FP16 Tensor Core arithmetic
+        // draft per-group dispatch (tx::kMixedIdentity): in passes of more than window_rows rows, union groups of at least
+        // this many entries take the Tensor Core core, smaller groups the split core; 0 = off. Excludes `mma`. Passes of at
+        // most window_rows rows (decode and verify windows) run the kIdentity kernels and launches unchanged.
+        std::uint32_t mma_min_rows = 0;
+        std::uint32_t window_rows = 8;  // the engine's decode / verify window capacity
     };
     K2Experts();
     ~K2Experts();
@@ -42,6 +47,14 @@ public:
     void enqueue(const CudaMoeSite& site) const;
     // Makes `o` call this object for every routed-expert site and read no routed-expert weights of its own.
     void bind(CudaPrefillOptions& o) const;
+    // Prompt passes wider than pass_rows (an EXACT schedule: every entry's arithmetic is independent of its pass). Admits
+    // the widest pass of at most `rows` rows (<= capacity_rows) whose route arrays and trellis workspace fit the device's
+    // free memory minus `reserve_bytes` (and `cap_bytes` when nonzero), allocates it once and returns the admitted rows;
+    // pass_rows when no wider pass fits or rows <= pass_rows. Sites of more than pass_rows rows then run in passes of the
+    // admitted width; smaller sites (decode and verify windows, captured graphs) keep the load-time buffers. Call once,
+    // after the process's other device allocations.
+    std::uint32_t admit_prompt_passes(std::uint32_t rows, std::size_t reserve_bytes, std::size_t cap_bytes = 0);
+    [[nodiscard]] std::uint32_t prompt_pass_rows() const noexcept;
     [[nodiscard]] std::size_t device_bytes() const noexcept;     // layer images and descriptor tables
     [[nodiscard]] std::size_t workspace_bytes() const noexcept;  // routes, passes and trellis scratch
     [[nodiscard]] std::string identity() const;                  // ds41 step identity + the CUDA arithmetic identity

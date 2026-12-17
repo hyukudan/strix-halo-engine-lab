@@ -10,7 +10,7 @@
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
-//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-mma]]
+//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-prompt-pass-rows N|auto] [--k2-mma | --k2-mma-min-rows N]]
 //
 // --k2-experts PACK_DIR (or STRIX_DS41_K2_EXPERTS=1 with STRIX_DS41_K2_PACK; FAST lever decode_k2_experts, default off,
 // unqualified): every routed expert of every layer from a K2 / K1 / mixed K2+K1 trellis pack resident on this device
@@ -19,7 +19,16 @@
 // external form (no tierstream arena, pinned tier or prediction): decode and verify steps replay CUDA graphs, prompt
 // tiles of --prompt-rows rows (up to 4096) run as routed prompts on the same bank. No --rot-lut-pack, exact phases,
 // census or --verify; fresh chats start at position 0 without --import-state; sessions are off.
+// --prompt-timing: the prompt_timing event (rows, windows, seconds, tok/s: host wall clock of the prompt ingest) without
+// the device events of --timing.
 // --k2-pass-rows: rows per trellis pass (default 256); --k2-mma: the unqualified FP16 Tensor Core draft arithmetic.
+// --k2-prompt-pass-rows N|auto (default auto; 0 = off, the incumbent passes): prompt tiles wider than --k2-pass-rows run
+// in passes of up to N rows (auto = --prompt-rows), admitted once after loading against the free device memory minus --arena-headroom-gib, the
+// graph reserve and the session capture reserve (and the --vram-total-gib cap); an EXACT schedule (same bits), narrowed
+// or refused when it does not fit. --k2-mma-min-rows N (default 0 = off; excludes --k2-mma): per-group dispatch in
+// prompt passes (more than --max-rows rows), union groups of at least N entries on the Tensor Core draft core, smaller
+// groups on the exact split core (identity cuda-trellis-experts-k21-mixed-v1:N); decode and verify windows keep the
+// exact kernels.
 //
 // Defaults: dsrtxk, fusions, deferred records, router form 2, qakv-s1, unpadded q8-r1,
 // keep-64, warm controller (chat scope), deferred WB, Engram RAM 512 MB, pipelined load.
@@ -384,7 +393,8 @@ int main(int argc, char** argv) {
     const std::string model = argv[1];
     std::string vision_path, image_file, routed_pack, k2_arg;
     bool stream_pairs = false, trusted_slim = false, k2_mma = false;
-    std::uint32_t k2_pass_rows = 256;
+    std::uint32_t k2_pass_rows = 256, k2_prompt_pass_rows = 0, k2_mma_min_rows = 0;
+    bool k2_prompt_pass_auto = true, k2_prompt_pass_given = false;  // default auto: the EXACT wide prompt passes
     bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
@@ -486,6 +496,7 @@ int main(int argc, char** argv) {
     bool records_inline = false;   // --records-inline: no deferred step records (the earlier order of host work)
     constexpr std::uint32_t kQualifySteps = 64;  // an exact phase qualifies only with at least this many compared steps
     bool timing = false;
+    bool prompt_timing = false;  // --prompt-timing: the prompt_timing event (host wall clock) without --timing's device events
     CudaPrefillOptions o;
     // replica tracks dsrtxk_on / fuse_on / pdl_on explicitly so --dsrtxk-off / --fuse-off / --baseline clear cleanly.
     o.decode_fuse_hc = o.decode_fuse_shared = false;
@@ -627,6 +638,23 @@ int main(int argc, char** argv) {
         else if (a == "--k2-experts") k2_arg = next();
         else if (a == "--k2-pass-rows") k2_pass_rows = u32();
         else if (a == "--k2-mma") k2_mma = true;
+        else if (a == "--k2-mma-min-rows") k2_mma_min_rows = u32();
+        else if (a == "--k2-prompt-pass-rows") {
+            const std::string v = next();
+            k2_prompt_pass_given = true;
+            k2_prompt_pass_auto = v == "auto";
+            k2_prompt_pass_rows = 0;
+            if (!k2_prompt_pass_auto) {
+                try {
+                    std::size_t used = 0;
+                    const unsigned long n = std::stoul(v, &used);
+                    if (used != v.size() || n > 0xffffffffUL) throw std::out_of_range(v);
+                    k2_prompt_pass_rows = static_cast<std::uint32_t>(n);
+                } catch (const std::exception&) {
+                    usage("--k2-prompt-pass-rows takes a row count or auto");
+                }
+            }
+        }
         else if (a == "--trust-local-slim") trusted_slim = true;
         else if (a == "--rot-lut-stream") stream_pairs = true;
         else if (a == "--vision") vision_path = next();
@@ -635,6 +663,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-lean-state") o.lean_state = false;
         else if (a == "--lean-state") o.lean_state = true;
         else if (a == "--timing") timing = true;
+        else if (a == "--prompt-timing") prompt_timing = true;
         else if (a == "--qual-dump") qual_dump = next();
         else if (a == "--json") json_out = next();
         else if (a == "--timeline") timeline_out = next();
@@ -882,6 +911,9 @@ int main(int argc, char** argv) {
     try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     const bool k2_on = !k2_pack.empty();
     if (k2_mma && !k2_on) usage("--k2-mma requires a K2 expert pack");
+    if ((k2_mma_min_rows || k2_prompt_pass_given) && !k2_on)
+        usage("--k2-mma-min-rows / --k2-prompt-pass-rows require a K2 expert pack");
+    if (k2_mma && k2_mma_min_rows) usage("--k2-mma-min-rows excludes --k2-mma");
     if (k2_on) {
         if (pairs || stream_pairs) usage("--k2-experts excludes --rot-lut-pack / --rot-lut-stream (one routed expert owner)");
         if (baseline_arena) usage("baseline excludes arithmetic candidates");
@@ -1241,7 +1273,9 @@ int main(int argc, char** argv) {
         str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "auto-tiered-pair-a8g64-v1-unqualified"
             : k2_on ? "k2-trellis-resident-unqualified" : "gguf");
         str("k2_experts", k2_on ? k2_pack.string() : "off");
-        field("k2_pass_rows", k2_pass_rows); field("k2_mma", k2_mma);
+        field("k2_pass_rows", k2_pass_rows); field("k2_mma", k2_mma); field("k2_mma_min_rows", k2_mma_min_rows);
+        if (k2_prompt_pass_auto) str("k2_prompt_pass_rows", "auto");
+        else field("k2_prompt_pass_rows", k2_prompt_pass_rows);
         field("vision", !vision_path.empty());
         field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
@@ -1651,6 +1685,8 @@ int main(int argc, char** argv) {
             strix::ds41::cuda::K2Experts::Options ko;
             ko.pack = k2_pack;
             ko.mma = k2_mma;
+            ko.mma_min_rows = k2_mma_min_rows;
+            ko.window_rows = max_rows;  // decode / verify windows keep the exact kernels under --k2-mma-min-rows
             ko.first_layer = 0;
             ko.end_layer = layers_arg;
             {  // geometry, top-k and SwiGLU limit from the model's config (not the Options defaults)
@@ -2136,6 +2172,21 @@ int main(int argc, char** argv) {
                                   gib(bs.measured_device_peak), bs.measured_device_peak_at, gib(bs.measured_host_peak), bs.measured_host_peak_at);
             return ok;
         };
+        // wider prompt passes for the K2 bank: admitted now, against what every other load-time owner left free
+        if (k2 && o.prompt_rows > max_rows && (k2_prompt_pass_auto || k2_prompt_pass_rows)) {
+            const std::uint32_t want = k2_prompt_pass_auto ? o.prompt_rows : std::min(k2_prompt_pass_rows, o.prompt_rows);
+            std::uint64_t cap = 0;
+            if (caps.device_capped()) {
+                auto fixed = strix::ds41::rtx::budget_bytes(caps.vram_margin_gib) + (256ULL << 20);
+                if (meter)
+                    for (const auto& stage : meter->stages()) fixed += stage.second;
+                const auto total_cap = strix::ds41::rtx::budget_bytes(caps.vram_total_gib);
+                cap = total_cap > fixed ? total_cap - fixed : 1U;  // 1 byte: nothing wider fits
+            }
+            (void)k2->admit_prompt_passes(want, static_cast<std::size_t>(headroom_bytes + graph_reserve + capture_reserve),
+                                          static_cast<std::size_t>(cap));
+            emit(k2->describe());
+        }
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         {
             std::ostringstream os;
@@ -2617,7 +2668,7 @@ int main(int argc, char** argv) {
             // The diagnostic census requires a TierSite transaction per window.
             if (!pack_plan && !k2 && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
-            if (count && timing) {
+            if (count && (timing || prompt_timing)) {
                 const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_start).count();
                 emit("{\"event\":\"prompt_timing\",\"rows\":" + std::to_string(count) +
                      ",\"windows\":" + std::to_string(windows) + ",\"seconds\":" + std::to_string(elapsed) +

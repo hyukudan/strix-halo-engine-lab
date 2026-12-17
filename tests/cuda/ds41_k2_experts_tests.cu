@@ -9,8 +9,12 @@
 //       relative L2 < 1e-2 (FP16 activations);
 //   (4) the DS41 site from a pack on disk (ds41::k2::Pack -> device images, routes, combine): y == (shared + low) +
 //       high of the emulated raw slots (ascending expert id, low = id < experts / 2), bitwise, in passes of 3 rows
-//       and in one pass.
-// Usage: strix-cuda-ds41-k2-experts-tests [--bench [--mma]] [scratch dir]
+//       and in one pass, and with a load-time pass of 3 rows plus admitted wide prompt passes (admit_prompt_passes);
+//   (5) per-group dispatch (Table::mma_min_rows = 16, 40 rows: three groups of >= 16 entries, one of 4): raw slots ==
+//       the emulation with the MMA sums for the populated groups and the split sums for the small one, bitwise (the
+//       small group's slots equal the all-split emulation, the populated ones differ from it: negative control);
+//       the DS41 site with the same threshold, and 2- and 11-row windows below it == the exact split emulation.
+// Usage: strix-cuda-ds41-k2-experts-tests [--bench [--mma | --mma-min-rows N] [--rows A,B,..]] [scratch dir]
 //   --bench: one DS41 layer (384 experts, top 6) per K form on the device, routes + trellis experts per site, rows
 //   1 .. 512 (timing only; not a test).
 #include "strix/cuda/ds41_k2_experts.hpp"
@@ -275,7 +279,9 @@ bool row_projections() {
 }
 
 // Host emulation of every raw slot.
-std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows, bool mma = false) {
+// mma: every expert with the MMA sums; mma_min_rows > 0: the experts with at least that many entries (per-group dispatch).
+std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector<float>& x, const std::vector<std::uint32_t>& ids, unsigned rows, bool mma = false,
+                                unsigned mma_min_rows = 0) {
     std::vector<float> raw(std::size_t{rows} * kTopK * H);
     for (unsigned e = 0; e < kExperts; ++e) {
         std::vector<const float*> xs;
@@ -286,8 +292,9 @@ std::vector<float> emulated_raw(const std::vector<Expert>& ex, const std::vector
                 slots.push_back(s);
             }
         if (xs.empty()) continue;
+        const bool use_mma = mma || (mma_min_rows != 0U && xs.size() >= mma_min_rows);
         const auto out = ref::expert_rows(ex[e][0].view(), ex[e][1].view(), ex[e][2].view(), xs, kLimit, kGateSplits, kDownSplits,
-                                          mma ? mma_sums : ref::split_sums);
+                                          use_mma ? mma_sums : ref::split_sums);
         for (std::size_t i = 0; i < slots.size(); ++i) std::copy(out[i].begin(), out[i].end(), raw.begin() + std::ptrdiff_t(slots[i]) * H);
     }
     return raw;
@@ -378,13 +385,17 @@ void write_layer_pack(const std::filesystem::path& dir, const std::vector<Expert
     write_pack(dir / "x.L0.c00.safetensors", data, meta);
 }
 
-// y of the DS41 site (pack -> K2Experts) with the given pass rows.
+// y of the DS41 site (pack -> K2Experts) with the given pass rows; wide_rows > 0: then admit prompt passes of that many
+// rows (no reserve); mma_min_rows: per-group dispatch.
 std::vector<float> site_y(const std::filesystem::path& dir, unsigned pass_rows, const std::vector<float>& x, const std::vector<std::uint32_t>& ids,
-                          const std::vector<float>& weights, const std::vector<float>& shared, unsigned rows, bool mma = false) {
+                          const std::vector<float>& weights, const std::vector<float>& shared, unsigned rows, bool mma = false,
+                          unsigned wide_rows = 0, unsigned mma_min_rows = 0, unsigned window_rows = 8) {
     dc::K2Experts k;
     dc::K2Experts::Options o;
     o.pack = dir;
     o.mma = mma;
+    o.mma_min_rows = mma_min_rows;
+    o.window_rows = window_rows;
     o.first_layer = 0;
     o.end_layer = 1;
     o.geometry = {H, I, kExperts, 0};
@@ -394,6 +405,13 @@ std::vector<float> site_y(const std::filesystem::path& dir, unsigned pass_rows, 
     o.pass_rows = std::min(pass_rows, rows);
     o.verbose = false;
     k.load(o);
+    if (wide_rows) {
+        const unsigned admitted = k.admit_prompt_passes(wide_rows, 0);
+        if (admitted != std::min(wide_rows, rows) && admitted > o.pass_rows) {
+            std::printf("admit_prompt_passes: %u admitted of %u\n", admitted, wide_rows);
+            std::exit(1);
+        }
+    }
     Dev<float> dx(x.size()), dw(weights.size()), dsh(shared.size()), raw(std::size_t{rows} * kTopK * H), y(std::size_t{rows} * H);
     Dev<std::uint32_t> did(ids.size());
     dx.put(x);
@@ -503,10 +521,49 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         const auto want = combine(emu, sh.ids, weights, shared, rows);
         const auto y3 = site_y(dir, 3, x, sh.ids, weights, shared, rows);
         const auto y1 = site_y(dir, rows, x, sh.ids, weights, shared, rows);
-        const std::size_t b3 = mismatches(y3, want), b1 = mismatches(y1, want);
-        std::printf("%-4s rows %2u: DS41 site y (pack, routes, combine) vs host: passes of 3 %zu, one pass %zu mismatches / %zu\n", cs.name,
-                    rows, b3, b1, want.size());
-        good = good && b3 == 0U && b1 == 0U;
+        const auto yw = site_y(dir, 3, x, sh.ids, weights, shared, rows, false, rows);
+        const auto ym = site_y(dir, rows, x, sh.ids, weights, shared, rows, false, 0, 16);  // every group below 16
+        // threshold 2 reached by the populated groups, but the pass is a window (window_rows = rows): the exact kernels
+        const auto yv = site_y(dir, rows, x, sh.ids, weights, shared, rows, false, 0, 2, rows);
+        const std::size_t b3 = mismatches(y3, want), b1 = mismatches(y1, want), bw = mismatches(yw, want), bm = mismatches(ym, want),
+                          bv = mismatches(yv, want);
+        std::printf("%-4s rows %2u: DS41 site y (pack, routes, combine) vs host: passes of 3 %zu, one pass %zu, admitted wide pass %zu, "
+                    "per-group dispatch below its threshold %zu, in a window %zu mismatches / %zu\n", cs.name, rows, b3, b1, bw, bm, bv,
+                    want.size());
+        good = good && b3 == 0U && b1 == 0U && bw == 0U && bm == 0U && bv == 0U;
+    }
+    {  // per-group dispatch: experts 0 (40 entries), 1 and 2 (18 each) on the MMA core, expert 3 (4 entries) on the split core
+        constexpr unsigned rows = 40, min_rows = 16;
+        std::vector<std::uint32_t> ids;
+        for (unsigned r = 0; r < rows; ++r) {
+            ids.push_back(0);
+            ids.push_back(r < 36U ? 1U + r % 2U : 3U);
+        }
+        std::vector<float> x(std::size_t{rows} * H), weights(std::size_t{rows} * kTopK), shared(std::size_t{rows} * H);
+        for (auto& v : x) v = xd(rng);
+        for (auto& v : weights) v = wd(rng);
+        for (auto& v : shared) v = xd(rng);
+        auto mixed_table = T.t;
+        mixed_table.mma_min_rows = min_rows;
+        const auto raw = device_raw(mixed_table, x, ids, rows);
+        const auto want = emulated_raw(ex, x, ids, rows, false, min_rows);
+        const auto split = emulated_raw(ex, x, ids, rows);
+        std::size_t small_bad = 0, big_same = 0, big_n = 0;
+        for (unsigned sl = 0; sl < rows * kTopK; ++sl) {
+            const std::vector<float> a(raw.begin() + std::ptrdiff_t(sl) * H, raw.begin() + std::ptrdiff_t(sl + 1U) * H);
+            const std::vector<float> b(split.begin() + std::ptrdiff_t(sl) * H, split.begin() + std::ptrdiff_t(sl + 1U) * H);
+            if (ids[sl] == 3U) small_bad += mismatches(a, b);
+            else {
+                big_same += mismatches(a, b) == 0U;
+                ++big_n;
+            }
+        }
+        const auto y = site_y(dir, 3, x, ids, weights, shared, rows, false, rows, min_rows);
+        const std::size_t bad = mismatches(raw, want), site_bad = mismatches(y, combine(want, ids, weights, shared, rows));
+        std::printf("%-4s per-group dispatch (>= %u entries on MMA) rows %u: raw vs mixed emulation %zu, small group vs split %zu, "
+                    "populated slots equal to split %zu / %zu (want 0), site %zu mismatches\n",
+                    cs.name, min_rows, rows, bad, small_bad, big_same, big_n, site_bad);
+        good = good && bad == 0U && small_bad == 0U && big_same == 0U && site_bad == 0U;
     }
     constexpr unsigned count = 512;
     std::vector<float> x(count * H), shared(count * H), weights(count * kTopK);
@@ -544,7 +601,7 @@ __global__ void fill_kernel(std::uint32_t* p, std::size_t n, std::uint32_t seed)
     }
 }
 
-int bench(bool mma) {
+int bench(bool mma, unsigned mma_min_rows, const std::vector<unsigned>& rows_arg) {
     constexpr unsigned E = 384, K = 6;
     int dev = 0;
     CK(cudaGetDevice(&dev));
@@ -557,8 +614,9 @@ int bench(bool mma) {
                           {"K1", [](unsigned, unsigned) { return 1U; }},
                           {"K2+K1", [](unsigned e, unsigned m) { return m == 2U || e % 2U == 0U ? 2U : 1U; }}};
     std::mt19937 rng(7);
-    std::printf("identity %s\n", mma ? tx::kMmaIdentity : tx::kIdentity);
-    const unsigned row_set[] = {1, 2, 4, 8, 32, 128, 512};
+    const std::string suffix = mma_min_rows ? ":" + std::to_string(mma_min_rows) : std::string();
+    std::printf("identity %s%s\n", mma ? tx::kMmaIdentity : mma_min_rows ? tx::kMixedIdentity : tx::kIdentity, suffix.c_str());
+    const std::vector<unsigned> row_set = rows_arg.empty() ? std::vector<unsigned>{1, 2, 4, 8, 32, 128, 512} : rows_arg;
     for (const auto& f : forms) {
         std::vector<std::uint64_t> desc(std::size_t{E} * 3U);
         std::array<std::uint64_t, 3> region{};
@@ -589,6 +647,7 @@ int bench(bool mma) {
         t.gate_splits = kGateSplits;
         t.down_splits = kDownSplits;
         t.mma = mma;
+        t.mma_min_rows = mma_min_rows;
         if (mma) t.gate_splits = t.down_splits = 1;
         const double gib = double(region[0] + region[1] + region[2]) / double(1ULL << 30);
         std::printf("%s: %.2f GiB of routed tiles on the device\n", f.name, gib);
@@ -660,14 +719,25 @@ int main(int argc, char** argv) try {
         return 77;
     }
     bool do_bench = false, mma = false;
+    unsigned mma_min_rows = 0;
+    std::vector<unsigned> bench_rows;
     std::filesystem::path root = std::filesystem::temp_directory_path() / "strix_cuda_k2_experts_test";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench") do_bench = true;
         else if (a == "--mma") mma = true;
+        else if (a == "--mma-min-rows" && i + 1 < argc) mma_min_rows = static_cast<unsigned>(std::stoul(argv[++i]));
+        else if (a == "--rows" && i + 1 < argc) {
+            const std::string list = argv[++i];
+            for (std::size_t at = 0; at < list.size();) {
+                const std::size_t comma = std::min(list.find(',', at), list.size());
+                bench_rows.push_back(static_cast<unsigned>(std::stoul(list.substr(at, comma - at))));
+                at = comma + 1U;
+            }
+        }
         else root = a;
     }
-    if (do_bench) return bench(mma);
+    if (do_bench) return bench(mma, mma_min_rows, bench_rows);
     std::mt19937 rng(20261216);
     const Case cases[] = {{"k2", [](unsigned, unsigned) { return 2U; }},
                           {"k1", [](unsigned, unsigned) { return 1U; }},

@@ -70,8 +70,9 @@ struct K2Experts::Impl {
         std::array<std::uint64_t, 3> by_bits{};
     };
     std::vector<std::unique_ptr<Layer>> layers;  // [layer - first_layer]
-    RouteArrays all, pass;
-    DeviceMemory scratch, work;
+    RouteArrays all, pass, wide;  // wide: the admitted prompt passes (admit_prompt_passes)
+    DeviceMemory scratch, work, wide_work;
+    std::uint32_t wide_rows = 0;  // > pass_rows once admitted
     std::size_t image_bytes = 0, work_bytes = 0;
     std::uint32_t uniform_bits = 0;  // K of every matrix of every layer, else 0
     std::array<std::uint64_t, 3> by_bits{};
@@ -117,6 +118,7 @@ void K2Experts::load(const Options& o) {
         t.hidden = o.geometry.hidden;
         t.inter = o.geometry.inter;
         t.mma = o.mma;
+        t.mma_min_rows = o.mma_min_rows;
         t.gate_splits = o.mma ? 1U : plan.gate_splits;
         t.down_splits = o.mma ? 1U : plan.down_splits;
         tx::validate(t);
@@ -148,6 +150,11 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
     const auto& L = *m.layers[site.layer - o.first_layer];
     const cudaStream_t st = site.stream;
     const std::uint32_t R = site.rows, K = o.top_k, H = o.geometry.hidden, E = o.geometry.experts;
+    // a site wider than the load-time pass uses the admitted prompt passes when there are any
+    const bool wide = m.wide_rows > o.pass_rows && R > o.pass_rows;
+    const std::uint32_t pass_rows = wide ? m.wide_rows : o.pass_rows;
+    const RouteArrays& pass = wide ? m.wide : m.pass;
+    void* const work = wide ? m.wide_work.p : m.work.p;
     MoeRoutesView rv;
     rv.ids = site.ids;
     rv.rows = R;
@@ -157,19 +164,20 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
     rv.scratch = static_cast<std::uint32_t*>(m.scratch.p);
     rv.out = m.all.r;
     enqueue_moe_routes(rv, st);
-    for (std::uint32_t p0 = 0; p0 < R; p0 += o.pass_rows) {
-        const std::uint32_t n = std::min(o.pass_rows, R - p0);
+    for (std::uint32_t p0 = 0; p0 < R; p0 += pass_rows) {
+        const std::uint32_t n = std::min(pass_rows, R - p0);
         MoeRoutes use = m.all.r;
         if (n != R) {
             MoeRoutesView pv = rv;
             pv.ids = site.ids + std::size_t{p0} * K;
             pv.rows = n;
-            pv.out = m.pass.r;
+            pv.out = pass.r;
             enqueue_moe_routes(pv, st);
-            use = m.pass.r;
+            use = pass.r;
         }
         tx::View v;
         v.table = L.table;
+        if (n <= o.window_rows) v.table.mma_min_rows = 0U;  // windows: the exact kernels (per-group dispatch is for prompts)
         v.groups.experts = use.experts;
         v.groups.begins = use.begins;
         v.groups.rows = use.rows;
@@ -181,7 +189,7 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
         v.entries = n * K;
         v.limit = o.limit;
         v.raw = site.raw + std::size_t{p0} * K * H;
-        v.workspace = m.work.p;
+        v.workspace = work;
         tx::enqueue(v, st);
     }
     if (site.shared_expert) site.shared_expert(st);
@@ -229,11 +237,45 @@ void K2Experts::bind(CudaPrefillOptions& o) const {
     o.fast_moe = false;
 }
 
+std::uint32_t K2Experts::admit_prompt_passes(std::uint32_t rows, std::size_t reserve_bytes, std::size_t cap_bytes) {
+    auto& m = *m_;
+    if (!active()) throw std::logic_error("ds41 k2 experts: admission before load");
+    if (m.wide_rows) throw std::logic_error("ds41 k2 experts: prompt passes already admitted");
+    const auto& o = m.o;
+    rows = std::min(rows, o.capacity_rows);
+    if (rows <= o.pass_rows) return o.pass_rows;
+    const auto need = [&](std::uint32_t r) {
+        return RouteArrays::bytes(r, o.top_k) + 1024U + tx::workspace_bytes(m.layers.front()->table, r * o.top_k);
+    };
+    ok(cudaDeviceSynchronize(), "admission sync");
+    std::size_t free_b = 0, total_b = 0;
+    ok(cudaMemGetInfo(&free_b, &total_b), "admission free memory");
+    std::size_t room = free_b > reserve_bytes ? free_b - reserve_bytes : 0U;
+    if (cap_bytes) room = std::min(room, cap_bytes);
+    // the widest pass that fits, in steps of 8 rows (need() grows with the rows)
+    std::uint32_t admitted = rows;
+    while (admitted > o.pass_rows && need(admitted) > room) admitted = admitted > o.pass_rows + 8U ? (admitted - 1U) / 8U * 8U : o.pass_rows;
+    if (o.verbose)
+        std::fprintf(stderr, "{\"event\":\"k2_prompt_passes\",\"requested_rows\":%u,\"admitted_rows\":%u,\"bytes\":%zu,\"free_bytes\":%zu,"
+                             "\"reserve_bytes\":%zu,\"cap_bytes\":%zu}\n",
+                     rows, admitted, admitted > o.pass_rows ? need(admitted) : std::size_t{0}, free_b, reserve_bytes, cap_bytes);
+    if (admitted <= o.pass_rows) return o.pass_rows;
+    m.wide.allocate(admitted, o.top_k);
+    m.wide_work.allocate(tx::workspace_bytes(m.layers.front()->table, admitted * o.top_k), "wide trellis workspace");
+    m.wide_rows = admitted;
+    m.work_bytes += m.wide.mem.n + m.wide_work.n;
+    return admitted;
+}
+
+std::uint32_t K2Experts::prompt_pass_rows() const noexcept { return m_->wide_rows ? m_->wide_rows : m_->o.pass_rows; }
+
 std::size_t K2Experts::device_bytes() const noexcept { return m_->image_bytes; }
 std::size_t K2Experts::workspace_bytes() const noexcept { return m_->work_bytes; }
 
 std::string K2Experts::identity() const {
-    return k2::step_identity(1, m_->uniform_bits) + ";" + (m_->o.mma ? tx::kMmaIdentity : tx::kIdentity);
+    const auto& o = m_->o;
+    const std::string core = o.mma ? tx::kMmaIdentity : o.mma_min_rows ? std::string(tx::kMixedIdentity) + ":" + std::to_string(o.mma_min_rows) : tx::kIdentity;
+    return k2::step_identity(1, m_->uniform_bits) + ";" + core;
 }
 
 std::string K2Experts::describe() const {
@@ -242,7 +284,8 @@ std::string K2Experts::describe() const {
     s << "{\"event\":\"k2_experts\",\"layers\":[" << m.o.first_layer << "," << m.o.end_layer << "],\"matrices_k1\":" << m.by_bits[1]
       << ",\"matrices_k2\":" << m.by_bits[2] << ",\"device_gib\":" << double(m.image_bytes) / double(1ULL << 30)
       << ",\"workspace_gib\":" << double(m.work_bytes) / double(1ULL << 30) << ",\"pass_rows\":" << m.o.pass_rows
-      << ",\"capacity_rows\":" << m.o.capacity_rows << ",\"identity\":\"" << identity() << "\"}";
+      << ",\"capacity_rows\":" << m.o.capacity_rows << ",\"prompt_pass_rows\":" << prompt_pass_rows()
+      << ",\"mma_min_rows\":" << m.o.mma_min_rows << ",\"identity\":\"" << identity() << "\"}";
     return s.str();
 }
 

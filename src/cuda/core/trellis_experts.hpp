@@ -28,6 +28,11 @@ inline constexpr const char* kIdentity = "cuda-trellis-experts-k21-v1";
 // Draft arithmetic identity. One ascending-K m16n8k16 FP32 accumulator
 // chain replaces the split core above. Transform and finish order stay fixed.
 inline constexpr const char* kMmaIdentity = "cuda-trellis-experts-k21-mma-v1";
+// Draft per-group dispatch (Table::mma_min_rows): a union group of at least mma_min_rows entries runs the kMmaIdentity
+// core, a smaller group the split core of kIdentity; transforms and finishes are those of the chosen core. The bits of
+// an entry depend on its group's population, so the identity carries the threshold ("...-mixed-v1:<rows>"). A window
+// whose groups all stay below the threshold (decode and verify windows of fewer rows) gives kIdentity's bits.
+inline constexpr const char* kMixedIdentity = "cuda-trellis-experts-k21-mixed-v1";
 inline constexpr unsigned kRowChunk = 8;        // entries of one expert sharing every decoded tile
 inline constexpr unsigned kDescBitsShift = 56;  // descriptor word: byte offset | K << 56
 inline constexpr std::uint64_t kDescOffsetMask = (std::uint64_t{1} << kDescBitsShift) - 1U;
@@ -43,6 +48,7 @@ struct Table {
     std::uint32_t hidden = 0, inter = 0;          // multiples of 128; H / 16 and I / 16 divisible by the splits
     std::uint32_t gate_splits = 0, down_splits = 0;
     bool mma = false;  // requires both split counts to be one
+    std::uint32_t mma_min_rows = 0;  // > 0 (needs !mma): per-group dispatch, kMixedIdentity; 0 = off
 };
 
 // Routed entries grouped by expert (the MoeRoutes form of the engine's routes): union slot j < counts[0] holds the

@@ -153,6 +153,26 @@ Prompt tiles of `--prompt-rows` rows (up to 4096) run as routed prompts on the s
 `--k2-pass-rows N` sets the rows per trellis pass (default 256). `--k2-mma` selects the unqualified FP16
 Tensor Core draft arithmetic.
 
+`--k2-prompt-pass-rows N|auto` (default `auto` = `--prompt-rows`; `0` restores the incumbent passes) runs prompt tiles wider than
+`--k2-pass-rows` in wider trellis passes. The replica sizes them once, after every other load-time allocation
+(`K2Experts::admit_prompt_passes`). It admits the widest pass of up to N rows whose route arrays and trellis
+workspace fit the free device memory, minus `--arena-headroom-gib`, the graph reserve and the session capture
+reserve, and within the `--vram-total-gib` cap. It narrows the pass in steps of 8 rows, or keeps
+`--k2-pass-rows` when nothing wider fits, so it does not allocate past the budget. The scalar workspace is
+about 400 KB per routed entry. The `k2_prompt_passes` line on stderr and the second `k2_experts` event record
+the requested and admitted rows. This is an EXACT schedule: every entry's arithmetic is independent of its
+pass, so the tokens and state digests match the narrow passes. Decode and verify windows keep the
+load-time buffers and their captured graphs.
+
+`--k2-mma-min-rows N` (default 0 = off; excludes `--k2-mma`) dispatches per expert group in prompt passes
+(more than `--max-rows` rows). A union group of at least N routed entries takes the Tensor Core draft core,
+and smaller groups take the exact split core. The identity is `cuda-trellis-experts-k21-mixed-v1:N`. Each
+entry's bits depend on its group's population. Decode and verify windows run the exact kernels and launches
+unchanged, so their arithmetic is the incumbent's. The prompt state is not: prompt prefill changes bits,
+and the lever is unqualified like `--k2-mma`.
+`--prompt-timing` prints the `prompt_timing` event (host wall clock of the prompt ingest) without the
+device events of `--timing`.
+
 This route is the FAST lever `decode_k2_experts`. It is off by default, and the gate has not run, so it is
 unqualified. It excludes `--rot-lut-pack`, exact phases against a GGUF-expert reference, census and
 `--verify`. Sessions are off. Fresh chats start at position 0 without `--import-state`.
