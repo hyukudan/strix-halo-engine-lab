@@ -4,6 +4,20 @@ From the P17.1 timing campaign (3 interleaved rounds per arm, every arm's tokens
 reference). Code defaults change only what was measured as a gain and is exact; the production identity needs the
 deployment's environment (pack paths), listed below.
 
+## Skeleton Thinking
+
+Use `--skeleton-planner-tokens N` at server startup to cap planning on native
+and cohort routes. The default is 512. The planner uses at most half the
+request token budget and falls back to one generation if the outline is
+unusable. Changing the cap or retaining the planner hint in section prompts
+can change generated tokens.
+
+Skeleton Thinking is opt-in via `strix.skeleton` set to `on` or `auto`.
+Native serving (including `--transport single`) uses `--slots` for admission,
+the `X-Strix-Http-Slots` header and the status fallback. At least two slots
+are required. Check `strix.skeleton` in the final receipt for the decision.
+Native device and prefix-cache comparisons are pending.
+
 ## Experimental routed rot-lut prefill
 
 Set both ranks identically before startup. Changes to these controls

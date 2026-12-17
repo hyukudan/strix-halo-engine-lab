@@ -22,6 +22,7 @@
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
 //       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 16384]
+//       [--skeleton-planner-tokens N]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
@@ -196,6 +197,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <atomic>
 #include <chrono>
@@ -256,6 +258,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
     bool pool_explicit = false;
     std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
+    std::optional<std::uint32_t> skeleton_planner_tokens;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
     bool default_thinking = sampling_defaults::default_thinking;
     bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
@@ -2722,6 +2725,7 @@ void frames_import_session(const Args& a, ServeState& state, ImportBox& box, str
 void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t eos, bool expert_tp, bool engine_samples) {
     config.model_id = a.model_id;
     config.default_max_tokens = a.default_max_tokens;
+    if (a.skeleton_planner_tokens) config.planner_max_tokens = *a.skeleton_planner_tokens;
     config.default_thinking = a.default_thinking;  // --default-thinking (off: chat mode unless the request enables thinking)
     config.sampling_policy = engine_samples ? "sampling-v1" : a.http_sampling_greedy ? "greedy" : "reject";
     config.responses = a.http_responses;
@@ -2850,6 +2854,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     }
     const bool engine_samples = stage == nullptr;
     configure_pair_http(config, a, tokenizer->eos_token(), fwd.expert_tp(), engine_samples);
+    config.http_slots = a.slots;
     config.sessions_enabled = a.session_ram_bytes != 0;
     config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason, coop = dspark_coop(a),
                                  admission = a.prefill_admission](serve::Json& out) {
@@ -5864,6 +5869,15 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         }
         else if (s == "--model-id") a.model_id = next();
         else if (s == "--default-max-tokens") a.default_max_tokens = u32();
+        else if (s == "--skeleton-planner-tokens") {
+            const auto value = next();
+            std::uint32_t limit = 0;
+            const auto end = value.data() + value.size();
+            const auto [ptr, error] = std::from_chars(value.data(), end, limit);
+            if (error != std::errc{} || ptr != end || !limit)
+                throw std::invalid_argument(s + " requires a positive 32-bit integer");
+            a.skeleton_planner_tokens = limit;
+        }
         else if (s == "--import-parked") a.import_parked = u32();
         else if (s == "--import-timeout-ms") {
             a.import_timeout_ms = u32();

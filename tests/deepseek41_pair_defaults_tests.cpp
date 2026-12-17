@@ -328,9 +328,11 @@ void test_off_switches() {
         check(!has_arg(w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--no-mtp"}), "--dspark"), "serve: --no-mtp");
         // explicit flags come after the defaults, so the parsers keep the user's value
         const auto s = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--slots", "4", "--prefill-path", "rows",
-                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096"});
+                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096",
+                                              "--skeleton-planner-tokens", "96"});
         const auto f = flags(s.args);
-        check(f.at("--slots") == "4" && f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
+        check(f.at("--skeleton-planner-tokens") == "96" && f.at("--slots") == "4" &&
+                  f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
                   f.at("--peer-timeout") == "60" && f.at("--prefill-rows") == "4096",
               "serve: explicit flags win\n" + pd::describe(pd::App::serve, s));
         check(std::count(s.args.begin(), s.args.end(), "--dspark-vocab") == 1, "serve: an explicit --dspark-vocab is not doubled");
