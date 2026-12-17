@@ -1173,7 +1173,7 @@ struct DevicePrefill::Impl : LayerTemps {
         joint_max_rows = req.joint_max_rows;
         // Allow narrow joint layers on external banks without
         // overriding the D1 admission contract for ordinary MoE windows.
-        wide_joint = req.hybrid_banks && req.joint_max_rows == PrefillOptions{}.joint_max_rows &&
+        wide_joint = (req.hybrid_banks || req.k2_experts) && req.joint_max_rows == PrefillOptions{}.joint_max_rows &&
                      !::strix::levers::raw("STRIX_DS41_PREFILL_JOINT") &&
                      !::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS");
         if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
@@ -1633,15 +1633,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
     if (options.k2_experts) {
-        // One node holds every expert; two ranks are expert parallel (the bank's shard of whole experts, every row on both
-        // ranks: the F32 MoE input rows the bank reads, then the half-sum exchange of this rank's slots). The row split
-        // carries only the A8 staged rows to the peer, so it is refused (BatchForward::share_prefill_weights clears it).
-        const bool ep2 = options.world == 2U && options.k2_experts->shard() && !options.expert_tp && !options.row_split;
+        const bool ep2 = options.world == 2U && options.k2_experts->shard() && !options.expert_tp;
         if ((options.world != 1U && !ep2) || (options.world == 1U && options.k2_experts->shard()) || options.stream_experts ||
             options.hybrid_banks ||
             ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
             throw std::invalid_argument("ds41 prefill: the trellis routed bank (STRIX_DS41_K2_EXPERTS) is a one-node or expert-parallel "
-                                        "(no row split, no expert TP) resident partition without stream_experts, rot-lut banks or W4A4");
+                                        "(no expert TP) resident partition without stream_experts, rot-lut banks or W4A4");
         if (!options.k2_experts->covers_layers(options.first_layer, options.layers))
             throw std::invalid_argument("ds41 prefill: the trellis routed bank does not cover the prefill's layers");
         // All layers use external slots. Allocate the routed workspace after
@@ -1978,7 +1975,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         if (options.row_split) {
             bool want = true;
             if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
-            const std::size_t bytes = split_rows * H * 4U;
+            const std::size_t bytes = split_rows * (H + (options.k2_experts ? 2U * K : 0U)) * 4U;
             auto* comm = options.communicator;
             if (want && comm->send_staging(std::min(bytes, comm->max_bytes())) != nullptr) {
                 const std::size_t before = comm->max_bytes();
@@ -2121,7 +2118,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
                 throw std::runtime_error("ds41 k2 prefill: EP2 ranks could not agree on the routed pass width");
         }
         if (k2_wmma) std::fprintf(stderr, "ds41 k2 prefill: experimental k21-wmma-f16-v2 enabled\n");
-        m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
+        m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, options.row_split ? storage.local : R,
+                                                  m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size, options.row_split);
         // need: the requested width's workspace + raw slots; a width below the request means need > budget (budget = the
         // W4A4 memory's available bytes less shared weights still to load).
         const auto need = options.k2_experts->prefill_share_bytes(rows, slot_bytes, k2_wmma);
@@ -3003,7 +3001,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto wire_rows = m.options.fast_moe ? (std::size_t{T} + 2U * W - 1U) / (2U * W) * W : 2048U;
             const bool offer = m.wide_joint && m.external_moe_only && m.task == nullptr && m.options.row_split &&
                                (m.options.fast_moe ? T >= 1024U : T == 4096U) &&
-                               T >= m.split_min_rows && m.routed_rot_lut.capacity() >= T &&
+                               T >= m.split_min_rows && (m.k2.active() || m.routed_rot_lut.capacity() >= T) &&
                                m.options.communicator->max_bytes() >= wire_rows * H * sizeof(float);
             const auto wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
                 offer && m.arms.want_half_bf16 && m.options.communicator->transport_name().starts_with("usb4"),
@@ -3454,6 +3452,35 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // both ranks take the same path (staged_gather and the buffer size are the same on both): the same messages
     const auto begin_moe_input = [&](const Rows& R, std::uint32_t own0, std::uint32_t own_rows, std::uint32_t layer) {
         const std::uint32_t n = std::max(own_rows, Tp - local_of(peer, R.o0));
+        if (m.k2.replaces(layer)) {
+            // The inactive residual holds peer F32 rows until hc_post. The bank consumes
+            // [peer; own] as two views, so no local copy or A8 round trip is needed.
+            auto* dst = m.streams[1 - m.cur].p;
+            auto* src = m.x.p + std::size_t{own0} * H;
+            const auto np = Tp - local_of(peer, R.o0);
+            const Field ids_field{route_ids, m.peer_ids.p, K * 4U};
+            const Field weights_field{route_weights, m.peer_route_w.p, K * 4U};
+            moe_input_pack = pack_of({Field{src, dst, H * sizeof(float)}, ids_field, weights_field});
+            const auto bytes = std::size_t{n} * moe_input_pack.stride * sizeof(std::uint32_t);
+            auto* send = m.staged_gather && m.pack && n ? static_cast<std::uint32_t*>(prefill_wire.send_staging(bytes)) : nullptr;
+            if (overlap_input || !send) start_gather();
+            if (!send) {
+                // The device pack buffers fit routes but not an F32 hidden row.
+                exchange_rows(src, own_rows, dst, np, H * sizeof(float), layer);
+                exchange_fields({ids_field, weights_field}, own_rows, np, layer);
+                return;
+            }
+            const auto producer = overlap_input ? m.comm_stream : st;
+            if (own_rows) {
+                hipLaunchKernelGGL(pack_rows_kernel, dim3(own_rows), dim3(256), 0, producer, moe_input_pack, send);
+                check(hipGetLastError(), "pack K2 rows");
+            }
+            staged_on_comm = overlap_input;
+            moe_input_exchange.emplace(prefill_wire, producer, send, bytes,
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, ++exchange_seq});
+            moe_input_rows = n;
+            return;
+        }
         const bool rotated = m.routed_rot_lut.replaces(layer);
         // Fork after routing. Only the rotated path has a separate input image
         // in the inactive residual. The shared expert reads the original A8.
@@ -5511,12 +5538,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (split) {
                     // the MoE input of the peer's output rows; this rank's half of the peer's rows first, sent while this
                     // rank's own rows run; the peer's half of this rank's rows comes back; y = (shared + low) + high
-                    const std::uint32_t np = Tp - local_of(peer, R0.o0), p0 = compact_input ? 0U : Tp - np;
-                    const bool joint = want_joint && (!w.external_slots ||
+                    const bool k2_split = m.k2.replaces(layer);
+                    const std::uint32_t np = Tp - local_of(peer, R0.o0), p0 = compact_input || k2_split ? 0U : Tp - np;
+                    const bool joint = !k2_split && want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
-                    const auto lead = ds41::joint_lead_rows(paired_lead && joint && w.external_slots, np, no,
+                    // K2 streams both views in bounded passes even when the full layer exceeds MC.
+                    const auto lead = ds41::joint_lead_rows(paired_lead && (joint || k2_split) && w.external_slots, np, no,
                                                             half_bf16, flexible_lead, full_peer_lead);
-                    if (w.external_slots) {
+                    if (w.external_slots && !k2_split) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
                     }
@@ -5545,6 +5574,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         join_gather();
                     }
                     ds41::PrefillMoeInputs pin;
+                    if (k2_split) pin.source_rows = m.streams[1 - m.cur].p;
                     pin.rows = np;
                     pin.ids = m.peer_ids.p + std::size_t{p0} * K;
                     pin.weights = m.peer_route_w.p + std::size_t{p0} * K;
@@ -5574,8 +5604,18 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                                                            count, st), "widen half sum");
                         };
                         const std::size_t at = std::size_t{lead} * H;
-                        half_piece(view(pin, 0U, lead), 0U, m.half_other.p);
+                        const auto half_range = [&](const ds41::PrefillMoeInputs& input, std::uint32_t first,
+                                                    std::uint32_t end, float* out) {
+                            for (auto r = first; r < end; r += TMC)
+                                half_piece(view(input, r, end - r), 0U, out + std::size_t{r} * H);
+                        };
+                        half_range(pin, 0U, lead, m.half_other.p);
                         exchange_slice(0U, at, half_tag, [&] {
+                            if (k2_split) {
+                                half_range(pin, lead, np, m.half_other.p);
+                                half_range(in, 0U, no, m.half_own.p);
+                                return;
+                            }
                             if (lead == np) {
                                 half_piece(in, 0U, m.half_own.p);
                                 return;

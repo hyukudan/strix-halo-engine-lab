@@ -433,6 +433,9 @@ int main() {
     }
     constexpr auto spare = 2064U * 4U * 5120U;
     constexpr auto offset = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120);
+    constexpr auto fp32 = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120, true);
+    static_assert(fp32 == 2080U * 5120U && fp32 + 1024U * 6U * 5120U <= spare);
+    static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 1030, 6, 5120, true) == 0U);
     static_assert(offset * 4U >= 2080U * 5120U * 17U / 16U && offset + 1024U * 6U * 5120U <= spare);
     static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 2048, 6, 5120) == 0U);
     constexpr auto external = strix::ds41::prefill_external_layout(256U, 6U, 5120U);

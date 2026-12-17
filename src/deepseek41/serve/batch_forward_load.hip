@@ -1345,9 +1345,6 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     out.hybrid_head = m.hybrid_head.size() == 1U ? &m.hybrid_head.front().second.view : nullptr;
     out.trellis = m.prefill_trellis;  // STRIX_DS41_TRELLIS_PREFILL=1 only (else nullptr: Q8_0 as before)
     out.k2_experts = m.k2.active() ? &m.k2 : nullptr;  // STRIX_DS41_K2_EXPERTS=1 only
-    // K2 on two expert-parallel ranks: the bank reads F32 MoE input rows, which the row split does not send to the peer, so
-    // the prefill keeps every row on both ranks (tensor-parallel attention, the half-sum exchange of each rank's slots).
-    if (m.k2.shard()) out.row_split = false;
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,
