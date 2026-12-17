@@ -183,11 +183,17 @@ struct WmmaParts {
     _Float16* h = nullptr;
     std::size_t bytes = 0;
 };
+// Cache across workspace sizing and launch. Restart to change the experiment.
+bool fold_xt() {
+    static const bool enabled = envcfg::flag("STRIX_DS41_K2_WMMA_FOLD_XT", false);
+    return enabled;
+}
+
 WmmaParts wmma_parts(const DeviceLayer& L, std::uint32_t entries, void* base, bool shard) {
     WmmaParts p;
     Carver w{base};
     p.rc = route_parts(w, L, entries, kernels::wmma_prefill::kRows, shard);
-    p.xt = w.take<_Float16>(2U * 2U * std::size_t{entries} * L.hidden);
+    if (!fold_xt()) p.xt = w.take<_Float16>(2U * 2U * std::size_t{entries} * L.hidden);
     p.h = w.take<_Float16>(2U * std::size_t{entries} * L.local);
     p.bytes = w.at;
     return p;
@@ -254,13 +260,18 @@ template <int Bits> void launch_wmma(const RoutedView& v, const WmmaParts& p, hi
     const unsigned entries = v.rows * v.top_k;
     const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, wp::kRows);
     launch_route_chunks<static_cast<int>(wp::kRows)>(L, v.ids, entries, p.rc, s, v.shard);
-    const dim3 transform_grid((L.hidden / 128U + wp::kWaves - 1U) / wp::kWaves, entries);
-    if (v.shard)
-        kernels::wmma_transform_kernel<ShardLayer><<<transform_grid, wp::kThreads, 0, s>>>(ShardLayer{L}, v.x, v.ids, v.top_k, p.rc, p.xt);
-    else
-        kernels::wmma_transform_kernel<DeviceLayer><<<transform_grid, wp::kThreads, 0, s>>>(L, v.x, v.ids, v.top_k, p.rc, p.xt);
-    check(hipGetLastError(), "wmma transform launch");
-    kernels::wmma_gate_up_kernel<DeviceLayer, Bits><<<dim3(L.local / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, v.swiglu_limit, p.xt, p.h);
+    if (fold_xt()) {
+        kernels::wmma_gate_up_kernel<DeviceLayer, Bits><<<dim3(L.local / 128U, chunks), wp::kThreads, 0, s>>>(
+            L, p.rc, v.swiglu_limit, wp::RoutedInput{v.x, v.top_k}, p.h);
+    } else {
+        const dim3 transform_grid((L.hidden / 128U + wp::kWaves - 1U) / wp::kWaves, entries);
+        if (v.shard)
+            kernels::wmma_transform_kernel<ShardLayer><<<transform_grid, wp::kThreads, 0, s>>>(ShardLayer{L}, v.x, v.ids, v.top_k, p.rc, p.xt);
+        else
+            kernels::wmma_transform_kernel<DeviceLayer><<<transform_grid, wp::kThreads, 0, s>>>(L, v.x, v.ids, v.top_k, p.rc, p.xt);
+        check(hipGetLastError(), "wmma transform launch");
+        kernels::wmma_gate_up_kernel<DeviceLayer, Bits><<<dim3(L.local / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, v.swiglu_limit, p.xt, p.h);
+    }
     check(hipGetLastError(), "wmma gate/up launch");
     kernels::wmma_down_kernel<DeviceLayer, Bits><<<dim3(L.hidden / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, p.h, v.raw);
     check(hipGetLastError(), "wmma down launch");
