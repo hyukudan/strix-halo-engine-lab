@@ -7,6 +7,8 @@ using strix::deepseek41::NativeExpertSlice;
 using strix::serve::Json;
 
 int main() {
+    using strix::deepseek41::native_exposed_gbps;
+    if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     constexpr std::int64_t bytes = 18800640;
     for (unsigned world : {1U, 2U}) {
         const unsigned width = 384 / world;
@@ -26,6 +28,23 @@ int main() {
         for (unsigned rank = 0; rank < world; ++rank) {
             const NativeExpertSlice slice{world, rank, rank * 192, 384 / world};
             slice.validate();
+            strix::deepseek41::NativeRouteHistory history;
+            for (auto& row : history.rows) {
+                row.ids[0] = width - 1;
+                row.count = 1;
+            }
+            unsigned calls = 0;
+            for (unsigned layer = 0; layer < 40; ++layer) {
+                unsigned expected = layer + 1;
+                history.suggest(layer, [&](unsigned next, const auto& row) {
+                    if (next != expected++ || row.ids[0] >= slice.count) throw std::logic_error("bad local hint");
+                    ++calls;
+                });
+            }
+            if (calls != 77) return 23;
+            history.rows[39].count = 0;
+            history.suggest(38, [&](unsigned, const auto&) { ++calls; });
+            if (calls != 77) return 24;
             Json descriptor = Json::object(), config = Json::object(), files = Json::array();
             if (slice.lookahead(descriptor).min_rows != 0) return 7;
             config.set("min_rows", 3);

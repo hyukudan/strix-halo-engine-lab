@@ -2981,6 +2981,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const auto cut = [&](PrefillUnitLevel level, std::int32_t next_layer, const char* kind) {
         if (m.task != nullptr) m.task->boundary(level, next_layer, kind);
     };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    struct NativeDrain {
+        HipTierSite* site;
+        hipStream_t stream;
+        ~NativeDrain() { if (site) site->drain(stream); }
+    } native_drain{m.options.native, st};
+#endif
     std::int32_t cut_layer = -1;
     const auto t_run = std::chrono::steady_clock::now();
     if (m.w4a4_routed) m.w4a4_routed->begin_prompt();
@@ -4063,6 +4070,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             if (cut_layer >= 0) cut(PrefillUnitLevel::layer, s.layer, "pre");
             else if (m.task != nullptr) m.task->layer = s.layer, m.task->kind = "setup+pre";
             cut_layer = s.layer;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            const auto end = defer ? first_decoder : m.options.layers;
+            if (m.options.native && layer < end) m.options.native->hold(layer, end);
+#endif
         }
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
         if (s.op == Op::hc_mix && s.site == "ffn") cut(PrefillUnitLevel::phase, s.layer, "ffn");  // ffn hc / norm, router, shared expert, MoE input
@@ -5398,13 +5409,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer))
                         throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
-                if (m.options.native) m.options.native->hold(layer);
-#endif
                 const auto finish_moe = [&](bool streamed) {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                     if (m.options.native) {
-                        m.options.native->advance(layer, m.options.layers, st);
+                        m.options.native->advance(layer, st);
                         return;
                     }
 #endif

@@ -1,8 +1,29 @@
 #pragma once
 #include "strix/serve/json.hpp"
+#include <array>
 #include <limits>
 
 namespace strix::deepseek41 {
+// One previous local row per layer. Empty EP unions invalidate stale advice.
+struct NativeRouteHistory {
+    struct Row {
+        std::array<std::uint32_t, 6> ids{};
+        unsigned count = 0;
+    };
+    std::array<Row, 40> rows{};
+    template<class Submit>
+    void suggest(unsigned layer, Submit submit) const {
+        for (unsigned next = layer + 1; next <= layer + 2 && next < rows.size(); ++next)
+            if (rows[next].count) submit(next, rows[next]);
+    }
+};
+
+// disk_read_ns sums concurrent readers. Only service wait is exposed to
+// verification. Bytes per nanosecond are decimal GB/s for ExpertWindow.
+inline double native_exposed_gbps(std::uint64_t bytes, std::uint64_t wait_ns) {
+    return wait_ns ? static_cast<double>(bytes) / static_cast<double>(wait_ns) : 0.0;
+}
+
 struct NativeLookahead {
     unsigned min_rows = 0;
     std::string prior;
@@ -74,9 +95,10 @@ public:
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
-    void hold(unsigned layer);
+    void hold(unsigned layer, unsigned end);
     void hint_window(std::span<const std::uint32_t> tokens);
-    void advance(unsigned layer, unsigned end, void* stream);
+    void advance(unsigned layer, void* stream);
+    void drain(void* stream) noexcept;
     spec::ExpertWindow price() const;
     const std::string& identity() const;
 private:
