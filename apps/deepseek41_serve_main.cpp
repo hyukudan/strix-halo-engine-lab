@@ -451,13 +451,16 @@ constexpr std::size_t kImportChunk = std::size_t{64} << 10U;  // BatchForward::e
 // Lockstep round of this rank's Control channel. Each rank runs its whole Control conversation on one thread (lead() /
 // follow(); the --emulate peer is a second thread in the same process), so the counter is per thread.
 thread_local strix::pair::Lockstep control_lock(0);
+thread_local bool control_single = false;
 
 ds_control::Frame::Block exchange_control_frame(BatchForward& fwd, const Control& out) {
+    if (control_single) return ds_control::Frame::Block{};
     return ds_control::exchange_frame(out, control_lock,
                                       [&](auto sent, auto received) { fwd.exchange_host(sent, received); });
 }
 
 Control accept_control_frame(BatchForward& fwd, const Control& out, const ds_control::Frame::Block& received) {
+    if (control_single) return out;
     return ds_control::accept_frame(out, received, fwd.row_limit(), control_lock,
                                     [&](auto sent, auto in) { fwd.exchange_host(sent, in); });
 }
@@ -2083,6 +2086,7 @@ using PrefillFactory = std::function<std::unique_ptr<SlotPrefill>(Args&)>;
 void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
             StepTokenDigest& step_tokens, StepProfile& step_profile) {
     control_lock = strix::pair::Lockstep(1U);
+    control_single = false;
     Args a = initial;
     dog.pause(true);
     auto sessions = make_sessions(a, 1U);
@@ -2754,6 +2758,7 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
 void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
           StepTokenDigest& step_tokens, StepProfile& step_profile, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     control_lock = strix::pair::Lockstep(0U);
+    control_single = initial.single();
     Args a = initial;
     dog.pause(true);
     auto sessions = make_sessions(a, 0U);
