@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/weight/borrowed_shard.hpp"
@@ -189,6 +190,7 @@ struct PrefillOptions {
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).
     std::uint32_t group_members = 0;
     std::uint32_t group_rows = 64;
+    ::strix::exec::SpanPolicy layer_span{};
 };
 
 // Rows of the explicit prompt tile (core::prompt_projection::kMinRows, checked where both are visible): a prompt of at
