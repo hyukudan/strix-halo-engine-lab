@@ -45,6 +45,9 @@ SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: the batch decode shared expert on its own stream (event fork /
+    # join around the router and the routed experts); same kernels and views. Default off.
+    "STRIX_DS41_SHARED_OVERLAP": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",

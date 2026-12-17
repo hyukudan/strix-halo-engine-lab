@@ -260,6 +260,7 @@ struct BatchForward::Impl {
         const void* site_mix = nullptr;
         const void* late_mix = nullptr;
         const void* deferred_shared = nullptr;
+        bool shared_forked = false;  // STRIX_DS41_SHARED_OVERLAP: a shared expert forked and not yet joined
         std::int64_t pending_layer = -1;
         const float* pending_shared = nullptr;
         const float* pending_low = nullptr;
@@ -453,6 +454,16 @@ struct BatchForward::Impl {
     std::uint64_t prefetch_row_bytes = 0;
     hipStream_t prefetch_stream = nullptr;
     hipEvent_t prefetch_ready = nullptr;
+    // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert of each layer on this queue, forked from
+    // `stream` after the A8 of x (shared_fork) and joined back after the routed experts (shared_join), so it runs
+    // alongside the router and the routed experts. It reads x / its A8 and writes only the shared expert's scratch and
+    // `shared`; same kernels, same inputs, same bits. Created at load (and reserved on the trellis context); used only
+    // with the replicated shared expert before the routed experts (shared_mode 0, no shexp-tp): world 1, or world 2
+    // with STRIX_DS41_BATCH_SHARED=off. Both events and the fork/join work inside the batch graphs' capture.
+    hipStream_t shared_stream = nullptr;
+    hipEvent_t shared_fork = nullptr, shared_join = nullptr;
+    bool shared_stream_trellis = false;     // shared_stream holds its own trellis workspace (released with the context)
+    std::uint64_t shared_stream_bytes = 0;  // that workspace (opt-in memory, outside footprint())
     Dev<std::uint32_t> never;
     std::vector<float> logits_host;  // [row][slice or vocab]
     std::uint64_t fixed_bytes = 0, expert_bytes = 0, state_bytes = 0, workspace = 0;

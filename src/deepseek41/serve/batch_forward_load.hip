@@ -487,6 +487,13 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (!path.empty()) m.overlay = std::make_unique<ds41::WeightOverlay>(path, m.model.manifest);
     }
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
+    // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert's queue and its fork / join events
+    // (Impl::shared_stream); admitted below once the shared expert's mode is known, else released.
+    if (strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false)) {
+        check(hipStreamCreateWithFlags(&m.shared_stream, hipStreamNonBlocking), "shared overlap stream");
+        check(hipEventCreateWithFlags(&m.shared_fork, hipEventDisableTiming), "shared overlap fork event");
+        check(hipEventCreateWithFlags(&m.shared_join, hipEventDisableTiming), "shared overlap join event");
+    }
     const auto& c = m.model.config;
     {
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
@@ -760,6 +767,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.trellis_announced = m.trellis->announced_identity(m.trellis_classes, tp_env != nullptr && *tp_env == '1');
         m.trellis_library = m.trellis->library_workspace_bytes() + (m.trellis_oa ? m.trellis_oa->library_workspace_bytes() : 0U);
         m.trellis_device = m.trellis->device_bytes() + m.trellis->staging_bytes() + (m.trellis_oa ? m.trellis_oa->staging_bytes() : 0U);
+        // A trellis shared expert on the overlap queue needs that queue's own workspace (enqueue on an unreserved stream
+        // throws; split-K counters are per stream). Opt-in memory outside footprint(): reported at admission below.
+        if (m.shared_stream != nullptr &&
+            std::any_of(m.plan.steps.begin(), m.plan.steps.end(), [&](const auto& ps) {
+                return ps.op == Op::shared_expert && !ps.weights.empty() && m.trellis_site(ps.weights[0]) != nullptr;
+            })) {
+            const auto before = m.trellis->staging_bytes() + m.trellis->library_workspace_bytes();
+            m.trellis->reserve(m.shared_stream, m.row_capacity);
+            m.shared_stream_trellis = true;
+            m.shared_stream_bytes = m.trellis->staging_bytes() + m.trellis->library_workspace_bytes() - before;
+        }
     }
     if (!m.trellis_replaced.empty()) {
         // STRIX_DS41_TRELLIS_PREFILL=1: every tensor the load skipped has its prepared sites (whole, or every rank slice
@@ -1127,6 +1145,24 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             check(hipEventCreateWithFlags(&m.prefetch_ready, hipEventDisableTiming), "prefetch event");
             const char* row = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_PREFETCH_ROW_MB");
             m.prefetch_row_bytes = (row && *row ? std::strtoull(row, nullptr, 10) : 3U) << 20U;
+        }
+    }
+    if (m.shared_stream != nullptr) {
+        // The overlap runs the replicated shared expert before the routed experts: shared_mode 0 without shexp-tp
+        // (world 1; world 2 only with STRIX_DS41_BATCH_SHARED=off, the default there hides it in the half-sum exchange).
+        const bool admitted = m.shared_mode == 0 && !m.shexp_tp;
+        std::fprintf(stderr, "ds41 shared overlap: %s rank=%u world=%u shared_mode=%d shexp_tp=%d trellis_bytes=%llu\n",
+                     admitted ? "active" : "declined", options.rank, options.world, m.shared_mode, m.shexp_tp ? 1 : 0,
+                     static_cast<unsigned long long>(m.shared_stream_bytes));
+        if (!admitted) {
+            if (m.shared_stream_trellis) m.trellis->release(m.shared_stream);
+            check(hipStreamDestroy(m.shared_stream), "shared overlap stream");
+            check(hipEventDestroy(m.shared_fork), "shared overlap fork event");
+            check(hipEventDestroy(m.shared_join), "shared overlap join event");
+            m.shared_stream = nullptr;
+            m.shared_fork = m.shared_join = nullptr;
+            m.shared_stream_trellis = false;
+            m.shared_stream_bytes = 0;
         }
     }
     // also STRIX_DS41_BATCH_ENGRAM_ASYNC=1 (ds41/batch-perf cd5e640, the same per-layer reads on a host thread)

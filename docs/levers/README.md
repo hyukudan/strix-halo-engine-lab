@@ -686,6 +686,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_SERVE_WARM` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_SHARED_DOWN_FUSED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_SHARED_GROUPED` | text | site | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_DS41_SHARED_OVERLAP` | flag | off | exact | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_SHEXP_TP` | flag | off | unclassified | `docs/models/deepseek-v4.1/trellis-k5-v1.md` |
 | `STRIX_DS41_SPEC_ARBITER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_SPLIT_SHARED` | text | site | unclassified | `docs/models/deepseek-v4.1/expert-tp2-i1152-v1.md` |
