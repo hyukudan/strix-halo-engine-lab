@@ -114,10 +114,12 @@ public:
     // BatchForward); `max_rows` rows per pass.
     [[nodiscard]] Experts share(std::uint32_t max_rows) const;
     // The prefill share: `rows` rows per pass, halved (to at least 64) while the workspace plus `slot_bytes_per_row` per
-    // row exceeds `budget`; 64 rows are taken even over the budget (with a warning on stderr).
+    // row exceeds `budget`; 64 rows are taken even over the budget (with a warning on stderr). `wmma` (single-node gfx11
+    // only, FAST k21-wmma-f16-v2): passes of at least 16 rows run the FP16 WMMA prompt form of the shared trellis family
+    // (split_trellis_kernels.hpp wmma_prefill: full-K sums, no split partials), shorter passes the scalar routed form.
     [[nodiscard]] Experts share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma = false) const;
-    // Bytes share_prefill(rows, ..., slot_bytes_per_row) needs at `rows` rows per pass (admission accounting).
-    [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const;
+    // Bytes share_prefill(rows, ..., slot_bytes_per_row, wmma) needs at `rows` rows per pass (admission accounting).
+    [[nodiscard]] std::uint64_t prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row, bool wmma = false) const;
     void release() noexcept;
 
     [[nodiscard]] bool active() const noexcept { return banks_ != nullptr; }

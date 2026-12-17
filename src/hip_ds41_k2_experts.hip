@@ -124,6 +124,30 @@ template <int Bits> void launch_entries(const DecodeView& v, hipStream_t s) {
     check(hipGetLastError(), "down launch");
 }
 
+// Workspace carving (256-byte aligned parts from `base`; null base: sizes only).
+struct Carver {
+    void* base;
+    std::size_t at = 0;
+    template <class T> T* take(std::size_t bytes) {
+        const std::size_t off = at;
+        at += (bytes + 255U) / 256U * 256U;
+        return base != nullptr ? reinterpret_cast<T*>(static_cast<std::uint8_t*>(base) + off) : nullptr;
+    }
+};
+// Route chunk tables of `entries` routes in chunks of up to max_r rows.
+kernels::RouteChunks route_parts(Carver& w, const DeviceLayer& L, std::uint32_t entries, unsigned max_r) {
+    kernels::RouteChunks rc;
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, max_r);
+    rc.counts = w.take<std::uint32_t>(4U * (std::size_t{L.expert_count} + 1U));
+    rc.offsets = w.take<std::uint32_t>(4U * std::size_t{L.expert_count});
+    rc.cursor = w.take<std::uint32_t>(4U * std::size_t{L.expert_count});
+    rc.order = w.take<std::uint32_t>(4U * std::size_t{entries});
+    rc.chunk_expert = w.take<std::uint32_t>(4U * std::size_t{chunks});
+    rc.chunk_first = w.take<std::uint32_t>(4U * std::size_t{chunks});
+    rc.chunk_n = w.take<std::uint32_t>(4U * std::size_t{chunks});
+    return rc;
+}
+
 // Routed workspace parts (256-byte aligned): route chunks, gu_part, h, down_part.
 struct RoutedParts {
     kernels::RouteChunks rc;
@@ -134,73 +158,96 @@ struct RoutedParts {
 };
 RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
     RoutedParts p;
-    std::size_t at = 0;
-    auto take = [&](std::size_t n) {
-        const std::size_t off = at;
-        at += (n + 255U) / 256U * 256U;
-        return base != nullptr ? static_cast<std::uint8_t*>(base) + off : nullptr;
-    };
-    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
-    p.rc.counts = reinterpret_cast<std::uint32_t*>(take(4U * (std::size_t{L.expert_count} + 1U)));
-    p.rc.offsets = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{L.expert_count}));
-    p.rc.cursor = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{L.expert_count}));
-    p.rc.order = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{entries}));
-    p.rc.chunk_expert = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
-    p.rc.chunk_first = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
-    p.rc.chunk_n = reinterpret_cast<std::uint32_t*>(take(4U * std::size_t{chunks}));
-    p.gu_part = reinterpret_cast<float*>(take(4U * gu_part_floats(L, entries)));
-    p.h = reinterpret_cast<_Float16*>(take(2U * std::size_t{entries} * L.local));
-    p.down_part = reinterpret_cast<float*>(take(4U * down_part_floats(L, entries)));
-    p.bytes = at;
+    Carver w{base};
+    p.rc = route_parts(w, L, entries, kRowChunk);
+    p.gu_part = w.take<float>(4U * gu_part_floats(L, entries));
+    p.h = w.take<_Float16>(2U * std::size_t{entries} * L.local);
+    p.down_part = w.take<float>(4U * down_part_floats(L, entries));
+    p.bytes = w.at;
     return p;
 }
 
-template <int Bits, int Chunk> void launch_routed(const RoutedView& v, const RoutedParts& p, hipStream_t s) {
-    constexpr int Waves = Chunk == 16 ? 8 : kWaves;
+// FP16 WMMA prompt workspace (256-byte aligned): route chunks of up to wmma_prefill::kRows rows, the transformed inputs
+// xt [entries][2][H] F16 and h [entries][local] F16; no split partials.
+struct WmmaParts {
+    kernels::RouteChunks rc;
+    _Float16* xt = nullptr;
+    _Float16* h = nullptr;
+    std::size_t bytes = 0;
+};
+WmmaParts wmma_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
+    WmmaParts p;
+    Carver w{base};
+    p.rc = route_parts(w, L, entries, kernels::wmma_prefill::kRows);
+    p.xt = w.take<_Float16>(2U * 2U * std::size_t{entries} * L.hidden);
+    p.h = w.take<_Float16>(2U * std::size_t{entries} * L.local);
+    p.bytes = w.at;
+    return p;
+}
+
+// Chunk list of the routes (route_parts) on the stream.
+template <int Chunk> void launch_route_chunks(const DeviceLayer& L, const std::uint32_t* ids, unsigned entries, const kernels::RouteChunks& rc,
+                                              hipStream_t s) {
+    if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
+        kernels::build_route_chunks_kernel<DeviceLayer, Chunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, ids, entries, rc);
+    } else {
+        check(hipMemsetAsync(rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
+        kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, ids, entries, rc);
+        kernels::plan_chunks_kernel<DeviceLayer, Chunk><<<1, 32, 0, s>>>(L, rc);
+        kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, ids, entries, rc);
+    }
+    check(hipGetLastError(), "route launches");
+}
+
+template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p, hipStream_t s) {
+    constexpr int kChunk = static_cast<int>(kRowChunk);
     const DeviceLayer& L = *v.layer;
     const unsigned entries = v.rows * v.top_k;
-    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, Chunk);
-    if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
-        kernels::build_route_chunks_kernel<DeviceLayer, Chunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, v.ids, entries, p.rc);
-    } else {
-        check(hipMemsetAsync(p.rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
-        kernels::count_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
-        kernels::plan_chunks_kernel<DeviceLayer, Chunk><<<1, 32, 0, s>>>(L, p.rc);
-        if constexpr (Chunk != 16)
-            kernels::scatter_routes_kernel<DeviceLayer><<<(entries + 255U) / 256U, 256, 0, s>>>(L, v.ids, entries, p.rc);
-    }
-    if constexpr (Chunk == 16)
-        kernels::stable_scatter_kernel<DeviceLayer><<<L.expert_count, 32, 0, s>>>(L, v.ids, entries, p.rc);
-    check(hipGetLastError(), "route launches");
-    unsigned launch = chunks, group = 1U;  // chunk slots launched; gate splits per gate/up CTA
-    if constexpr (Chunk != 16) {
-        const ChunkGeometry& geometry = chunk_geometry();
-        if (geometry.tight) launch = std::min(chunks, entries);
-        group = gate_group(L, geometry.gate_group);
-    }
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
+    launch_route_chunks<kChunk>(L, v.ids, entries, p.rc, s);
+    const ChunkGeometry& geometry = chunk_geometry();
+    const unsigned launch = geometry.tight ? std::min(chunks, entries) : chunks;
+    const unsigned group = gate_group(L, geometry.gate_group);
     const auto gate_up = [&](auto g) {
         constexpr unsigned G = decltype(g)::value;
         constexpr unsigned Halves = kernels::gate_group_row_halves(G, kRowHalves, kGateGroupSplitHalves);
-        kernels::gate_up_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, Halves, G>
-            <<<dim3(L.local / 16U / Waves, L.plan.gate_splits / G, launch * 2U), 32 * Waves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
+        kernels::gate_up_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, Halves, G>
+            <<<dim3(L.local / 16U / kWaves, L.plan.gate_splits / G, launch * 2U), 32 * kWaves, 0, s>>>(L, v.x, v.top_k, p.rc, p.gu_part);
     };
-    if constexpr (Chunk != 16) {
-        if (group == 4U) gate_up(std::integral_constant<unsigned, 4>{});
-        else if (group == 2U) gate_up(std::integral_constant<unsigned, 2>{});
-        else gate_up(std::integral_constant<unsigned, 1>{});
-    } else {
-        gate_up(std::integral_constant<unsigned, 1>{});
-    }
+    if (group == 4U) gate_up(std::integral_constant<unsigned, 4>{});
+    else if (group == 2U) gate_up(std::integral_constant<unsigned, 2>{});
+    else gate_up(std::integral_constant<unsigned, 1>{});
     check(hipGetLastError(), "routed gate/up launch");
-    kernels::finish_gate_up_rows_kernel<DeviceLayer, Chunk><<<dim3(L.local / 128U, launch * Chunk), 32, 0, s>>>(
+    kernels::finish_gate_up_rows_kernel<DeviceLayer, kChunk><<<dim3(L.local / 128U, launch * kRowChunk), 32, 0, s>>>(
         L, p.rc, v.swiglu_limit, p.gu_part, p.h);
     check(hipGetLastError(), "routed finish launch");
-    kernels::down_rows_kernel<DeviceLayer, Bits, Chunk, Waves, kDepth, kRowHalves>
-        <<<dim3(L.hidden / 16U / Waves, L.plan.down_end - L.plan.down_first, launch), 32 * Waves, 0, s>>>(L, p.rc, p.h, p.down_part);
+    kernels::down_rows_kernel<DeviceLayer, Bits, kChunk, kWaves, kDepth, kRowHalves>
+        <<<dim3(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, launch), 32 * kWaves, 0, s>>>(L, p.rc, p.h, p.down_part);
     check(hipGetLastError(), "routed down launch");
-    kernels::finish_down_rows_raw_kernel<DeviceLayer, Chunk><<<dim3(L.hidden / 128U, launch * Chunk), 32, 0, s>>>(
+    kernels::finish_down_rows_raw_kernel<DeviceLayer, kChunk><<<dim3(L.hidden / 128U, launch * kRowChunk), 32, 0, s>>>(
         L, p.rc, p.down_part, v.raw);
     check(hipGetLastError(), "routed down finish launch");
+}
+
+// The WMMA prompt form streams every k tile of each matrix: a single-node layer whose sizes are whole 128-blocks.
+bool wmma_admitted(const DeviceLayer& L) noexcept {
+    return L.local == L.inter && L.plan.down_k_tile0 == 0U && L.hidden % 128U == 0U && L.local % 128U == 0U &&
+           (L.hidden / 16U) % 4U == 0U && (L.inter / 16U) % 4U == 0U;
+}
+
+template <int Bits> void launch_wmma(const RoutedView& v, const WmmaParts& p, hipStream_t s) {
+    namespace wp = kernels::wmma_prefill;
+    const DeviceLayer& L = *v.layer;
+    const unsigned entries = v.rows * v.top_k;
+    const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, wp::kRows);
+    launch_route_chunks<static_cast<int>(wp::kRows)>(L, v.ids, entries, p.rc, s);
+    kernels::wmma_transform_kernel<DeviceLayer><<<dim3((L.hidden / 128U + wp::kWaves - 1U) / wp::kWaves, entries), wp::kThreads, 0, s>>>(
+        L, v.x, v.ids, v.top_k, p.rc, p.xt);
+    check(hipGetLastError(), "wmma transform launch");
+    kernels::wmma_gate_up_kernel<DeviceLayer, Bits><<<dim3(L.local / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, v.swiglu_limit, p.xt, p.h);
+    check(hipGetLastError(), "wmma gate/up launch");
+    kernels::wmma_down_kernel<DeviceLayer, Bits><<<dim3(L.hidden / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, p.h, v.raw);
+    check(hipGetLastError(), "wmma down launch");
 }
 
 }  // namespace
@@ -280,20 +327,43 @@ std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entri
     return routed_parts(layer, entries, nullptr).bytes;
 }
 
-template <int Chunk> static void enqueue_chunks(const RoutedView& v, void* stream) {
+void enqueue_routed(const RoutedView& v, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
     const RoutedParts p = routed_parts(*v.layer, entries, v.workspace);
     if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: routed workspace too small");
     switch (v.layer->bits) {
-    case 1: launch_routed<1, Chunk>(v, p, s); break;
-    case 2: launch_routed<2, Chunk>(v, p, s); break;
-    default: launch_routed<kernels::kMixedBits, Chunk>(v, p, s); break;
+    case 1: launch_routed<1>(v, p, s); break;
+    case 2: launch_routed<2>(v, p, s); break;
+    default: launch_routed<kernels::kMixedBits>(v, p, s); break;
     }
 }
 
-void enqueue_routed(const RoutedView& v, void* stream) { enqueue_chunks<kRowChunk>(v, stream); }
+// The FP16 WMMA prompt form (k21-wmma-f16-v2) of one pass: the raw slots of enqueue_routed with full-K WMMA sums.
+static void enqueue_wmma(const RoutedView& v, void* stream) {
+    const auto s = static_cast<hipStream_t>(stream);
+    const unsigned entries = v.rows * v.top_k;
+    if (entries == 0U) return;
+    if (!wmma_admitted(*v.layer)) throw std::runtime_error("ds41 k2 experts: the WMMA prompt form needs a single-node layer");
+    const WmmaParts p = wmma_parts(*v.layer, entries, v.workspace);
+    if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: WMMA workspace too small");
+    switch (v.layer->bits) {
+    case 1: launch_wmma<1>(v, p, s); break;
+    case 2: launch_wmma<2>(v, p, s); break;
+    default: launch_wmma<kernels::kMixedBits>(v, p, s); break;
+    }
+}
+
+// Passes of at least this many rows run the WMMA form of a WMMA share; shorter ones the scalar routed form.
+constexpr std::uint32_t kWmmaMinRows = 16;
+
+// Workspace of a prefill share of `rows` rows per pass: a WMMA share also holds the scalar form of a short last pass.
+static std::size_t prefill_workspace_bytes(const DeviceLayer& layer, std::uint32_t rows, std::uint32_t top_k, bool wmma) {
+    if (!wmma) return routed_workspace_bytes(layer, rows * top_k);
+    return std::max(wmma_parts(layer, rows * top_k, nullptr).bytes,
+                    routed_workspace_bytes(layer, std::min(rows, kWmmaMinRows - 1U) * top_k));
+}
 
 // ---------------------------------------------------------------- Experts (engine bank)
 
@@ -373,9 +443,16 @@ Experts Experts::share(std::uint32_t max_rows) const {
 
 Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma) const {
     if (!active() || !rows || rows > 2048U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
-    for (; rows > 64U; rows = smaller_pass(rows)) {
-        const auto bytes = routed_workspace_bytes(banks_->layers.front(), rows * top_k_);
-        if (bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) continue;
+    if (wmma && !wmma_admitted(banks_->layers.front())) throw std::invalid_argument("ds41 k2 experts: WMMA prefill needs a single-node bank");
+    for (;; rows = smaller_pass(rows)) {
+        const auto bytes = prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma);
+        if (rows <= 64U || bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) {
+            if (rows > 64U) continue;
+            if (const auto need = bytes + std::uint64_t{rows} * slot_bytes_per_row; need > budget)
+                std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller "
+                             "width; allocated unchecked)\n", rows, static_cast<unsigned long long>(need),
+                             static_cast<unsigned long long>(budget));
+        }
         Experts out;
         out.banks_ = banks_;
         out.top_k_ = top_k_;
@@ -384,20 +461,14 @@ Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::ui
         out.workspace_bytes_ = bytes;
         const auto status = hipMalloc(&out.workspace_, bytes);
         if (status == hipSuccess) return out;
-        if (status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
+        if (rows <= 64U || status != hipErrorOutOfMemory) check(status, "prefill routed workspace");
         if (const auto last = hipGetLastError(); last != status) check(last, "prefill routed workspace retry");
     }
-    if (const auto need = prefill_share_bytes(rows, slot_bytes_per_row); need > budget)
-        std::fprintf(stderr, "ds41 k2 prefill: warning: %u rows per pass need %llu bytes over a budget of %llu (no smaller width; "
-                     "allocated unchecked)\n", rows, static_cast<unsigned long long>(need), static_cast<unsigned long long>(budget));
-    auto out = share(rows);
-    out.wmma_ = wmma;
-    return out;
 }
 
-std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row) const {
+std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row, bool wmma) const {
     if (!active()) return 0U;
-    return routed_workspace_bytes(banks_->layers.front(), rows * top_k_) + std::uint64_t{rows} * slot_bytes_per_row;
+    return prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma) + std::uint64_t{rows} * slot_bytes_per_row;
 }
 
 bool Experts::replaces(std::uint32_t layer) const noexcept {
@@ -462,7 +533,7 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
         v.raw = raw + std::size_t{r0} * top_k_ * L.hidden;
         v.workspace = workspace_;
         v.workspace_bytes = workspace_bytes_;
-        if (wmma_ && n >= 16U) enqueue_chunks<16>(v, stream);
+        if (wmma_ && n >= kWmmaMinRows) enqueue_wmma(v, stream);
         else enqueue_routed(v, stream);
     }
 }

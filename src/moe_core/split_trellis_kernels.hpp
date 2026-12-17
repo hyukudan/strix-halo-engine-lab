@@ -40,6 +40,42 @@ __device__ __forceinline__ void with_matrix(const Layer& L, const std::uint32_t*
     }
 }
 
+// The gate / up finish of one 128-block of the rank's I range for local expert e, from the full gate and up sums of the
+// block (lane + 32 j): H32 each, x svh, clamped SwiGLU, x down suh, RN32 then RN16, H32 -> h[row][block * 128 + ...] (F16).
+template <class Layer>
+__device__ __forceinline__ void finish_gate_up_block(const Layer& L, unsigned e, unsigned block, unsigned lane, float limit,
+                                                     float (&g)[4], float (&u)[4], _Float16* h, unsigned row) {
+    hadamard128(g, lane);
+    hadamard128(u, lane);
+    const std::size_t eo = static_cast<std::size_t>(e) * L.local;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned i = block * 128U + lane + 32U * static_cast<unsigned>(j);
+        const float act = ::strix::moe::declared_math::swiglu_clamped(g[j] * half_bits(L.gate_svh[eo + i]), u[j] * half_bits(L.up_svh[eo + i]), limit);
+        const float scaled = materialize(act * half_bits(L.down_suh[eo + i]));
+        v[j] = static_cast<float>(static_cast<_Float16>(scaled));
+    }
+    hadamard128(v, lane);
+    _Float16* out = h + static_cast<std::size_t>(row) * L.local;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[block * 128U + lane + 32U * static_cast<unsigned>(j)] = static_cast<_Float16>(v[j]);
+}
+
+// The unweighted down finish of one 128-block of H for local expert e from the block's full sums: H32, x svh, RN32
+// -> raw[entry][block * 128 + ...].
+template <class Layer>
+__device__ __forceinline__ void finish_down_block(const Layer& L, unsigned e, unsigned block, unsigned lane, float (&acc)[4], float* raw,
+                                                  unsigned entry) {
+    hadamard128(acc, lane);
+    float* out = raw + static_cast<std::size_t>(entry) * L.hidden;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned i = block * 128U + lane + 32U * static_cast<unsigned>(j);
+        out[i] = materialize(acc[j] * half_bits(L.down_svh[static_cast<std::size_t>(e) * L.hidden + i]));
+    }
+}
+
 // Precondition of every kernel below: `ids` holds only this shard's experts, expert_first <= id < expert_first +
 // local experts (the adapter filters the routes before launch). The local index is unsigned: an unfiltered global id
 // below expert_first would wrap and address the shard's tables out of range.
@@ -83,21 +119,7 @@ __global__ __launch_bounds__(32) void finish_gate_up_kernel(Layer L, const std::
             g[j] += pg[static_cast<std::size_t>(s) * L.local + 32U * static_cast<unsigned>(j)];
             u[j] += pu[static_cast<std::size_t>(s) * L.local + 32U * static_cast<unsigned>(j)];
         }
-    hadamard128(g, lane);
-    hadamard128(u, lane);
-    const std::size_t eo = static_cast<std::size_t>(e) * L.local;
-    float v[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned i = block * 128U + lane + 32U * static_cast<unsigned>(j);
-        const float act = ::strix::moe::declared_math::swiglu_clamped(g[j] * half_bits(L.gate_svh[eo + i]), u[j] * half_bits(L.up_svh[eo + i]), limit);
-        const float scaled = materialize(act * half_bits(L.down_suh[eo + i]));
-        v[j] = static_cast<float>(static_cast<_Float16>(scaled));
-    }
-    hadamard128(v, lane);
-    _Float16* out = h + static_cast<std::size_t>(entry) * L.local;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) out[block * 128U + lane + 32U * static_cast<unsigned>(j)] = static_cast<_Float16>(v[j]);
+    finish_gate_up_block(L, e, block, lane, limit, g, u, h, entry);
 }
 
 // grid (H / 16 / Waves, down_end - down_first, entries), block 32 * Waves.
@@ -205,7 +227,7 @@ __global__ __launch_bounds__(32) void plan_chunks_kernel(Layer L, RouteChunks rc
 // expert the offset and chunk list the serial walk gives: the same counts[expert_count], chunk_expert / first / n
 // (same chunk indices) and per-expert position ranges. The order of the entries inside one expert's range comes from
 // LDS atomics, as the global atomics of scatter_routes_kernel left it unspecified: every row keeps its own chains and
-// the raw output is written per entry, so no output bit depends on it. The WMMA plan writes offsets for stable scatter.
+// the raw output is written per entry, so no output bit depends on it. offsets / cursor are not written (LDS only).
 template <class Layer, int MaxR, unsigned MaxExperts, unsigned Threads>
 __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, const std::uint32_t* __restrict__ ids, unsigned entries,
                                                                      RouteChunks rc) {
@@ -238,8 +260,7 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
     unsigned pos = scan_n[t] - n_sum, chunk = scan_c[t] - c_sum;
     for (unsigned e = e0; e < e1; ++e) {
         const unsigned n = at[e];
-        if constexpr (MaxR == 16) rc.offsets[e] = pos;
-        else at[e] = pos;
+        at[e] = pos;
         for (unsigned f = 0; f < n; f += static_cast<unsigned>(MaxR)) {
             rc.chunk_expert[chunk] = e;
             rc.chunk_first[chunk] = pos + f;
@@ -249,7 +270,6 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
         pos += n;
     }
     if (t == Threads - 1U) rc.counts[experts] = scan_c[t];
-    if constexpr (MaxR == 16) return;  // stable scatter follows
     __syncthreads();
     for (unsigned i = t; i < entries; i += Threads) rc.order[atomicAdd(at + (ids[i] - first_id), 1U)] = i;
 }
@@ -261,63 +281,6 @@ __global__ __launch_bounds__(256) void scatter_routes_kernel(Layer L, const std:
     if (i >= entries) return;
     const unsigned e = ids[i] - L.expert_first;
     rc.order[rc.offsets[e] + atomicAdd(rc.cursor + e, 1U)] = i;
-}
-
-// One wave per expert. Keep the scalar tail on the same tokens across reruns:
-// atomic scatter can otherwise change which entries use WMMA.
-template <class Layer>
-__global__ __launch_bounds__(32) void stable_scatter_kernel(Layer L, const std::uint32_t* ids, unsigned entries, RouteChunks rc) {
-    const unsigned lane = threadIdx.x, e = blockIdx.x;
-    unsigned pos = rc.offsets[e];
-    for (unsigned base = 0; base < entries; base += 32U) {
-        const unsigned i = base + lane;
-        const bool match = i < entries && ids[i] == L.expert_first + e;
-        const unsigned mask = static_cast<unsigned>(__ballot(match));
-        if (match) rc.order[pos + static_cast<unsigned>(__popc(mask & ((1U << lane) - 1U)))] = i;
-        pos += static_cast<unsigned>(__popc(mask));
-    }
-}
-
-// A full prefill chunk is one FP16 wave tile. Keep the existing split boundaries,
-// FP32 partial layout and finishes. Short chunks retain the scalar reduction tree.
-template <int Bits, int MaxR, int Depth>
-__device__ __forceinline__ void routed_split(const std::uint32_t* w, unsigned output, unsigned kt, unsigned splits,
-                                             unsigned col, unsigned split, unsigned channels, const _Float16* xs,
-                                             unsigned n, unsigned lane, float* part, std::size_t stride) {
-    if constexpr (MaxR == 16) {
-        if (n == 16U) {
-            using Reader = core::trellis::Fragment<Bits>;
-            using Half16 = _Float16 __attribute__((ext_vector_type(16)));
-            using Float8 = float __attribute__((ext_vector_type(8)));
-            const unsigned c = lane & 15U;
-            const Reader reader(static_cast<int>(c));
-            const unsigned tiles = channels / 16U;
-            const std::size_t pitch = (output / 16U) * (8U * Bits);
-            const auto* base = w + split * tiles * pitch + col * (8U * Bits);
-            Float8 sum{};
-            std::uint32_t raw[Reader::kLoads];
-            reader.issue(base, raw);
-            for (unsigned k = 0; k < tiles; ++k) {
-                std::uint32_t norm[Reader::kNormalized], frag[8];
-                reader.normalize(raw, norm);
-                if (k + 1U < tiles) reader.issue(base + (k + 1U) * pitch, raw);
-                Reader::decode16(norm, frag);
-                Half16 a;
-#pragma unroll
-                for (unsigned j = 0; j < 16U; ++j) a[j] = xs[c * channels + k * 16U + j];
-                sum = STRIX_HIP_WMMA_F16(a, __builtin_bit_cast(Half16, frag), sum);
-            }
-#pragma unroll
-            for (unsigned j = 0; j < 8U; ++j)
-                part[(2U * j + lane / 16U) * stride + col * 16U + c] = sum[j];
-            return;
-        }
-        for (unsigned r = 0; r < n; r += 4U)
-            expert_split_partials<Bits, 4, 4>(w, output, kt, splits, col, split, channels, xs + r * channels,
-                                              n - r < 4U ? n - r : 4U, lane, part + r * stride, stride);
-    } else {
-        expert_split_rows<Bits, MaxR, Depth>(w, output, kt, splits, col, split, channels, xs, n, lane, part, stride);
-    }
 }
 
 // ---------------------------------------------------------------- decode / verify chunks (MaxR <= 8): primed weight ring
@@ -461,7 +424,7 @@ __global__ __launch_bounds__(32 * Waves) void gate_up_rows_kernel(Layer L, const
     const unsigned col = blockIdx.x * Waves + wave;
     float* part = gu_part + ((static_cast<std::size_t>(first) * 2U + m) * splits + split) * L.local;
     with_matrix<Layer, Bits>(L, m == 0 ? L.gate : L.up, e, m, 0, [&](auto k, const std::uint32_t* w) {
-        routed_split<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
+        expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.local, L.hidden / 16U, splits, col, split, split_ch, xs, n, lane, part,
                                                            static_cast<std::size_t>(2U) * splits * L.local);
     });
     }
@@ -485,6 +448,7 @@ __global__ __launch_bounds__(32) void finish_gate_up_rows_kernel(Layer L, RouteC
             g[j] += pg[static_cast<std::size_t>(s) * L.local + 32U * static_cast<unsigned>(j)];
             u[j] += pu[static_cast<std::size_t>(s) * L.local + 32U * static_cast<unsigned>(j)];
         }
+    // finish_gate_up_block's arithmetic, kept inline: the call schedules this kernel's machine code differently.
     hadamard128(g, lane);
     hadamard128(u, lane);
     const std::size_t eo = static_cast<std::size_t>(e) * L.local;
@@ -567,7 +531,7 @@ __global__ __launch_bounds__(32 * Waves) void down_rows_kernel(Layer L, RouteChu
     const std::uint64_t back_per_bit = static_cast<std::uint64_t>(L.plan.down_k_tile0) * (L.hidden / 16U) * 32U;
     float* part = down_part + (static_cast<std::size_t>(first) * splits + split) * L.hidden;
     with_matrix<Layer, Bits>(L, L.down, e, 2U, back_per_bit, [&](auto k, const std::uint32_t* w) {
-        routed_split<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
+        expert_split_rows<decltype(k)::value, MaxR, Depth>(w, L.hidden, inter / 16U, splits, col, split, split_ch, xs, n, lane, part,
                                                            static_cast<std::size_t>(splits) * L.hidden);
     });
     }
@@ -595,12 +559,241 @@ __global__ __launch_bounds__(32) void finish_down_rows_raw_kernel(Layer L, Route
     for (unsigned s = 0; s < splits; ++s)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[j] += p[static_cast<std::size_t>(s) * L.hidden + 32U * static_cast<unsigned>(j)];
-    hadamard128(acc, lane);
-    float* out = raw + static_cast<std::size_t>(entry) * L.hidden;
+    finish_down_block(L, e, block, lane, acc, raw, entry);
+}
+
+// ---------------------------------------------------------------- FP16 WMMA prompt form (k21-wmma-f16-v2, gfx11 wave32)
+// FAST form of the routed chunks for prompt passes. It uses the same chunk list (up to wmma_prefill::kRows rows of one
+// expert), the same input transform bits and the same finishes (finish_gate_up_block, finish_down_block). Every gate,
+// up and down sum is one full-K FP32 accumulation of 16x16x16 FP16 WMMA products instead of the split partial chains.
+// The sums of a row depend only on that row: rows past the chunk count are zero in LDS and never stored, so the way the
+// rows of an expert are grouped into chunks does not change any bit.
+//   transform  once per position, x row -> H(suh (.) x) of gate and of up (RN16 on the store): xt [pos][2][H] F16
+//   gate / up  CTA (128-output block of I, chunk), 8 waves with one 16-column tile each, gate then up over all of K;
+//              every decoded weight tile feeds each 16-row tile of the chunk. Epilogue: finish_gate_up_block per row
+//              -> h [pos][I] F16 (no split partials, no finish launch)
+//   down       CTA (128-output block of H, chunk), the same tile over h; finish_down_block -> raw [order[pos]][H]
+// A weight fragment is decoded once for a pair of k tiles: lanes 0-15 decode tile k, lanes 16-31 tile k + 1 of the same
+// column, and one v_permlanex16 per word hands each half the other tile (the replicated B layout of gfx11 WMMA).
+// Single node only: the matrices hold every k tile (L.local == L.inter, down_k_tile0 == 0; the adapter checks).
+namespace wmma_prefill {
+inline constexpr unsigned kRows = 64;           // rows per chunk: four 16-row WMMA tiles per decoded weight tile
+inline constexpr unsigned kWaves = 8;           // one 16-column tile per wave: a CTA covers one 128-output H32 block
+inline constexpr unsigned kThreads = 32U * kWaves;
+inline constexpr unsigned kWavesPerSimd = 10;  // occupancy target of the GEMM kernels (<= 152 VGPRs on gfx1151)
+inline constexpr unsigned kStage = 64;          // channels per LDS stage: four k tiles, two lane-half pairs
+inline constexpr unsigned kPitch = kStage + 8;  // A row pitch in halves (144 B: the 16-byte row reads hit distinct banks)
+inline constexpr unsigned kOutPitch = 144;      // epilogue row pitch in floats (the two lane halves on distinct banks)
+inline constexpr unsigned kStageHalves = 2U * kRows * kPitch;  // double-buffered A stage
+static_assert(kStageHalves * 2U == 2U * 16U * kOutPitch * 4U, "the epilogue (gate and up rows of one tile) reuses the stage");
+using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Float8 = float __attribute__((ext_vector_type(8)));
+using Word4 = unsigned __attribute__((ext_vector_type(4)));
+
+// One k tile for the chunk's RT row tiles: A rows from the LDS stage (row tile r at a_row + r * 16 rows, all read before
+// the first product), B the decoded weight fragment of the lane's column.
+template <unsigned RT>
+__device__ __forceinline__ void tile(const _Float16* a_row, const std::uint32_t (&b)[8], Float8 (&acc)[4]) {
+    const Half16 bv = __builtin_bit_cast(Half16, b);
+    Word4 lo[RT], hi[RT];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned i = block * 128U + lane + 32U * static_cast<unsigned>(j);
-        out[i] = materialize(acc[j] * half_bits(L.down_svh[static_cast<std::size_t>(e) * L.hidden + i]));
+    for (unsigned r = 0; r < RT; ++r) {
+        const auto* p = reinterpret_cast<const Word4*>(a_row + r * 16U * kPitch);
+        lo[r] = p[0];
+        hi[r] = p[1];
+    }
+#pragma unroll
+    for (unsigned r = 0; r < RT; ++r)
+        acc[r] = STRIX_HIP_WMMA_F16(__builtin_bit_cast(Half16, __builtin_shufflevector(lo[r], hi[r], 0, 1, 2, 3, 4, 5, 6, 7)), bv, acc[r]);
+}
+
+// acc[r] (+)= rows [16 r, 16 r + 16) of A times weight tile column `col` over all kt k tiles of one matrix, r < RT. A: n
+// rows of kt * 16 halves at a + r * a_stride (rows n .. 16 RT - 1 are staged as zeros). The whole CTA calls it (barriers).
+template <int Bits, unsigned RT>
+__device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, const _Float16* a,
+                                            std::size_t a_stride, unsigned n, _Float16* stage, Float8 (&acc)[4]) {
+    using Reader = core::trellis::Fragment<Bits>;
+    const unsigned t = threadIdx.x, lane = t & 31U, c = lane & 15U, upper = lane >> 4U;
+    const Reader reader(static_cast<int>(c));
+    const std::size_t pitch = static_cast<std::size_t>(output / 16U) * (8U * Bits);  // words per k tile row
+    // The lane's k tile of each pair, read as global words: flat loads would share lgkmcnt with the LDS reads of A, and
+    // every wait on those would also drain the next stage's weight words.
+    const auto* tiles = (core::trellis::GlobalU32*)(w + col * (8U * Bits) + upper * pitch);
+    auto issue = [&](std::size_t k, std::uint32_t (&words)[Reader::kLoads]) {
+#pragma unroll
+        for (int i = 0; i < Reader::kLoads; ++i) words[i] = tiles[k * pitch + static_cast<unsigned>(reader.word(i))];
+    };
+    const unsigned rows = RT * 16U, stages = kt / 4U;
+    Word4 pre[2];
+    auto load = [&](unsigned s) {
+#pragma unroll
+        for (unsigned i = 0; i < 2U; ++i) {
+            const unsigned idx = t + kThreads * i, r = idx >> 3U, q = idx & 7U;
+            pre[i] = Word4{0U, 0U, 0U, 0U};
+            if (r < n) pre[i] = *reinterpret_cast<const Word4*>(a + r * a_stride + s * kStage + q * 8U);
+        }
+    };
+    auto store = [&](unsigned buf) {
+#pragma unroll
+        for (unsigned i = 0; i < 2U; ++i) {
+            const unsigned idx = t + kThreads * i, r = idx >> 3U, q = idx & 7U;
+            if (r < rows) *reinterpret_cast<Word4*>(stage + buf * (kRows * kPitch) + r * kPitch + q * 8U) = pre[i];
+        }
+    };
+    std::uint32_t raw[2][Reader::kLoads];
+    issue(0U, raw[0]);
+    issue(2U, raw[1]);
+    load(0U);
+    store(0U);
+    __syncthreads();
+    for (unsigned s = 0; s < stages; ++s) {
+        // Next stage's words and A rows in flight during this stage (the last stage re-reads its own: never stored).
+        const unsigned sn = s + 1U < stages ? s + 1U : s;
+        std::uint32_t next[2][Reader::kLoads];
+        issue(4U * sn, next[0]);
+        issue(4U * sn + 2U, next[1]);
+        load(sn);
+        const _Float16* a_row = stage + (s & 1U) * (kRows * kPitch) + c * kPitch;
+#pragma unroll
+        for (unsigned p = 0; p < 2U; ++p) {
+            std::uint32_t norm[Reader::kNormalized], own[8], even[8], odd[8];
+            reader.normalize(raw[p], norm);
+            Reader::decode16(norm, own);
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const std::uint32_t other = __builtin_amdgcn_permlanex16(own[j], own[j], 0x76543210U, 0xfedcba98U, false, false);
+                even[j] = upper == 0U ? own[j] : other;
+                odd[j] = upper == 0U ? other : own[j];
+            }
+            tile<RT>(a_row + 32U * p, even, acc);
+            tile<RT>(a_row + 32U * p + 16U, odd, acc);
+        }
+        if (s + 1U < stages) store((s + 1U) & 1U);
+#pragma unroll
+        for (unsigned p = 0; p < 2U; ++p)
+#pragma unroll
+            for (int i = 0; i < Reader::kLoads; ++i) raw[p][i] = next[p][i];
+        __syncthreads();
+    }
+}
+
+// matrix_rows for the chunk's rt = ceil(n / 16) row tiles (uniform): one branch-free K loop per row tile count.
+template <int Bits>
+__device__ __forceinline__ void matrix(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, const _Float16* a,
+                                       std::size_t a_stride, unsigned n, unsigned rt, _Float16* stage, Float8 (&acc)[4]) {
+    switch (rt) {
+    case 1: matrix_rows<Bits, 1>(w, output, kt, col, a, a_stride, n, stage, acc); break;
+    case 2: matrix_rows<Bits, 2>(w, output, kt, col, a, a_stride, n, stage, acc); break;
+    case 3: matrix_rows<Bits, 3>(w, output, kt, col, a, a_stride, n, stage, acc); break;
+    default: matrix_rows<Bits, 4>(w, output, kt, col, a, a_stride, n, stage, acc); break;
+    }
+}
+
+// Row tile r (uniform, < 4) of the accumulators without dynamic register indexing (the epilogue loop stays rolled).
+__device__ __forceinline__ Float8 pick(const Float8 (&acc)[4], unsigned r) {
+    return r == 0U ? acc[0] : r == 1U ? acc[1] : r == 2U ? acc[2] : acc[3];
+}
+
+// WMMA accumulator element j of the lane: row 2 j + lane / 16, column lane % 16 of the wave's 16-column tile.
+__device__ __forceinline__ unsigned out_at(unsigned j, unsigned lane, unsigned wave) {
+    return (2U * j + (lane >> 4U)) * kOutPitch + wave * 16U + (lane & 15U);
+}
+}  // namespace wmma_prefill
+
+// grid (ceil(H / 128 / kWaves), entries), block kThreads: one wave per 128-block of one position, gate and up suh.
+template <class Layer>
+__global__ __launch_bounds__(wmma_prefill::kThreads) void wmma_transform_kernel(Layer L, const float* x, const std::uint32_t* ids,
+                                                                                 std::uint32_t top_k, RouteChunks rc, _Float16* xt) {
+    const unsigned lane = threadIdx.x & 31U, b = blockIdx.x * wmma_prefill::kWaves + (threadIdx.x >> 5U), pos = blockIdx.y;
+    if (b * 128U >= L.hidden) return;
+    const unsigned entry = rc.order[pos], e = ids[entry] - L.expert_first;
+    const float* row = x + static_cast<std::size_t>(entry / top_k) * L.hidden;
+    float xv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) xv[j] = row[b * 128U + lane + 32U * static_cast<unsigned>(j)];
+    _Float16* out = xt + static_cast<std::size_t>(pos) * 2U * L.hidden;
+    const std::size_t eo = static_cast<std::size_t>(e) * L.hidden;
+    transform_block_values(xv, L.gate_suh + eo, out, b * 128U, b * 128U, lane);
+    transform_block_values(xv, L.up_suh + eo, out + L.hidden, b * 128U, b * 128U, lane);
+}
+
+// grid (local / 128, max_chunks), block kThreads.
+template <class Layer, int Bits>
+__global__ __launch_bounds__(wmma_prefill::kThreads) __attribute__((amdgpu_waves_per_eu(wmma_prefill::kWavesPerSimd))) void wmma_gate_up_kernel(Layer L, RouteChunks rc, float limit, const _Float16* xt,
+                                                                               _Float16* h) {
+    using namespace wmma_prefill;
+    __shared__ __attribute__((aligned(16))) _Float16 lds[kStageHalves];
+    const unsigned c = blockIdx.y;
+    if (c >= rc.counts[L.expert_count]) return;
+    const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, block = blockIdx.x;
+    const unsigned e = rc.chunk_expert[c], first = rc.chunk_first[c], n = rc.chunk_n[c];
+    const auto rt = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>((n + 15U) / 16U)));
+    const unsigned col = block * kWaves + wave, kt = L.hidden / 16U;
+    const std::size_t stride = 2U * static_cast<std::size_t>(L.hidden);
+    const _Float16* a = xt + static_cast<std::size_t>(first) * stride;
+    Float8 gate[4] = {}, up[4] = {};
+    with_matrix<Layer, Bits>(L, L.gate, e, 0U, 0, [&](auto k, const std::uint32_t* w) {
+        matrix<decltype(k)::value>(w, L.local, kt, col, a, stride, n, rt, lds, gate);
+    });
+    with_matrix<Layer, Bits>(L, L.up, e, 1U, 0, [&](auto k, const std::uint32_t* w) {
+        matrix<decltype(k)::value>(w, L.local, kt, col, a + L.hidden, stride, n, rt, lds, up);
+    });
+    // Epilogue per row tile: the gate and up sums of the 16 rows x 128 outputs into LDS, then each wave finishes two rows.
+    float* gs = reinterpret_cast<float*>(lds);
+    float* us = gs + 16U * kOutPitch;
+#pragma unroll 1
+    for (unsigned r = 0; r < rt; ++r) {
+        const Float8 gr = pick(gate, r), ur = pick(up, r);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            gs[out_at(j, lane, wave)] = gr[j];
+            us[out_at(j, lane, wave)] = ur[j];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned rr = 2U * wave; rr < 2U * wave + 2U && 16U * r + rr < n; ++rr) {
+            float g[4], u[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                g[j] = gs[rr * kOutPitch + lane + 32U * j];
+                u[j] = us[rr * kOutPitch + lane + 32U * j];
+            }
+            finish_gate_up_block(L, e, block, lane, limit, g, u, h, first + 16U * r + rr);
+        }
+        __syncthreads();
+    }
+}
+
+// grid (H / 128, max_chunks), block kThreads: raw[order[pos]] = the unweighted expert output (finish_down_block bits).
+template <class Layer, int Bits>
+__global__ __launch_bounds__(wmma_prefill::kThreads) __attribute__((amdgpu_waves_per_eu(wmma_prefill::kWavesPerSimd))) void wmma_down_kernel(Layer L, RouteChunks rc, const _Float16* h, float* raw) {
+    using namespace wmma_prefill;
+    __shared__ __attribute__((aligned(16))) _Float16 lds[kStageHalves];
+    const unsigned c = blockIdx.y;
+    if (c >= rc.counts[L.expert_count]) return;
+    const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, block = blockIdx.x;
+    const unsigned e = rc.chunk_expert[c], first = rc.chunk_first[c], n = rc.chunk_n[c];
+    const auto rt = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>((n + 15U) / 16U)));
+    const unsigned col = block * kWaves + wave;
+    Float8 acc[4] = {};
+    with_matrix<Layer, Bits>(L, L.down, e, 2U, 0, [&](auto k, const std::uint32_t* w) {
+        matrix<decltype(k)::value>(w, L.hidden, L.inter / 16U, col, h + static_cast<std::size_t>(first) * L.local, L.local, n, rt, lds, acc);
+    });
+    float* ds = reinterpret_cast<float*>(lds);
+#pragma unroll 1
+    for (unsigned r = 0; r < rt; ++r) {
+        const Float8 ar = pick(acc, r);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) ds[out_at(j, lane, wave)] = ar[j];
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned rr = 2U * wave; rr < 2U * wave + 2U && 16U * r + rr < n; ++rr) {
+            float v[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) v[j] = ds[rr * kOutPitch + lane + 32U * j];
+            finish_down_block(L, e, block, lane, v, raw, rc.order[first + 16U * r + rr]);
+        }
+        __syncthreads();
     }
 }
 

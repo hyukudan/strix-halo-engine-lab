@@ -89,11 +89,18 @@ can reduce it. The startup line reports the admitted width. Use 64 for the
 reference comparison. Scalar passes retain eight-row expert tiles.
 
 On gfx1151 FAST or TURBO, `STRIX_DS41_K2_PREFILL_WMMA=1` opts into
-`k21-wmma-f16-v1` and requests 2048 rows unless the row limit is set.
-Full 16-row expert chunks use FP16 WMMA with FP32 accumulation. This changes
-reduction order. Short chunks use scalar arithmetic. Restart with the switch
-unset or set to 0 to restore the scalar path. Device parity, quality and
-throughput checks are pending.
+`k21-wmma-f16-v2` and requests 2048 rows unless the row limit is set.
+Passes of at least 16 rows run the FP16 WMMA prompt form of the shared
+trellis family: each row's gate and up inputs are transformed once, and every
+gate, up and down sum is one full-K FP32 accumulation over expert chunks of up
+to 64 rows (zero-padded 16-row tiles). The SwiGLU and output finishes run in
+the same kernels, so there are no split partials: the pass workspace at 2048
+rows is 308,342,272 bytes instead of 4,687,211,776. This changes reduction
+order. A row's sums use only its own inputs; the device test checks that its bits
+do not depend on which rows share its expert chunk.
+Shorter passes use scalar arithmetic. Restart with the switch unset or set to
+0 to restore the scalar path. Device parity, quality and throughput checks are
+pending.
 
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.
