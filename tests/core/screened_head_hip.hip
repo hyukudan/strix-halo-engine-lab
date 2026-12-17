@@ -269,7 +269,7 @@ int main() {
     const Case cases[] = {{"random", 6000U, 0}, {"tie", 6000U, 1},   {"peaked", 6000U, 2},
                           {"nan-x", 3000U, 3},  {"overflow", 20000U, 4}};
     for (const unsigned width : {2304U, 512U})
-        for (const unsigned bits : {8U, 4U})
+        for (const unsigned bits : {8U, 6U, 4U})
             for (const auto& c : cases) run(c, width, 30.0F, bits, rng);
     bench(rng);
     if (failures != 0) {

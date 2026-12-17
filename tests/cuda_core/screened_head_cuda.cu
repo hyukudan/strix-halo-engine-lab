@@ -773,10 +773,10 @@ bool run_tests() {
     const Case cases[] = {{"random", 6000U, 0}, {"tie", 6000U, 1},      {"peaked", 6000U, 2},
                           {"nan-x", 3000U, 3},  {"capacity", 20000U, 4}, {"overflow", 3000U, 5}};
     for (const unsigned width : {2304U, 512U})
-        for (const unsigned bits_per_code : {8U, 4U, 2U})
+        for (const unsigned bits_per_code : {8U, 6U, 4U, 2U})
             for (const auto& c : cases) run(c, width, 30.0F, bits_per_code, rng);
     for (const unsigned lanes : {1U, 2U, 3U, 4U, 8U})
-        for (const unsigned bits_per_code : {8U, 4U, 2U}) lanes_case(lanes, 2304U, bits_per_code, rng);
+        for (const unsigned bits_per_code : {8U, 6U, 4U, 2U}) lanes_case(lanes, 2304U, bits_per_code, rng);
     for (const unsigned lanes : {33U, 64U}) lanes_case(lanes, 2304U, 8U, rng);
     lanes_case(5U, 512U, 8U, rng);
     fused_verify_rows(rng);

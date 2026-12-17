@@ -193,7 +193,11 @@ __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(Plane
             float q[TileRows][8], s[TileRows];
 #pragma unroll
             for (unsigned r = 0; r < TileRows; ++r) {
-                if constexpr (Bits < 8U) {
+                if constexpr (Bits == 6U) {
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j)
+                        q[r][j] = static_cast<float>(sh::six_bit_code(base[r], 8U * u + j));
+                } else if constexpr (Bits < 8U) {
                     using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
                     const unsigned word = ::strix::core::streaming_weight_load(
                         reinterpret_cast<const Word*>(base[r] + sizeof(Word) * u), StreamWeights);
