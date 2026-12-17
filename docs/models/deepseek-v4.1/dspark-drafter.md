@@ -136,6 +136,10 @@ shared planner's window at R rows. The target decides every committed token.
   (packed passes). Native batch reports draft totals at shutdown. The device test
   `strix-hip-ds41-dspark-tests` needs both model files for the eager/replay comparison.
   Pair identity and complete-workload timing remain open.
+- On single-node HIP with `--serve-route native`, `STRIX_DS41_DSPARK_BATCH_1PASS=1` also
+  batches rounds with at least two selected model drafts. Each selected slot flushes its
+  context before submission. Replies follow selection order. Singleton drafts and the
+  default setting retain serial execution. Native batch parity and timing await device checks.
 - **Batched draft (opt-in, `STRIX_DS41_DSPARK_BATCH_1PASS=1`):** `DeviceDrafter::draft_batch` with two or more
   contexts runs one forward per pass of up to `STRIX_DS41_DSPARK_BATCH_LANES` contexts (default 16, at most 48)
   instead of one draft per context. The stateless operations (hyper-connection sites, norms, A8 quantization, the

@@ -754,7 +754,33 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
         }
         (void)swap_packets<DraftReply>(options_.exchange, round);
     }
-    for (std::uint32_t k = 0; k < nd; ++k) {
+    // Native single-rank rounds have neither remote nor cooperative lanes.
+    // Preserve the controller's sparse selection and scatter replies in request order.
+    static const bool batch_native = [] {
+        const auto* value = ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (options_.world == 1U && batch_native && std::count(drafting.begin(), drafting.end(), true) > 1) {
+        const auto td = clock_type::now();
+        std::vector<ds::DeviceDrafter::DraftRequest> requests;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            if (!drafting[k]) continue;
+            in_step_[slots[k]] = false;
+            flush(slots[k]);
+            requests.push_back({slots[k], seqs[dec[k]]->generated.back(), ds::block_size});
+        }
+        const auto replies = drafter_->draft_batch(requests);
+        const double elapsed = since(td);
+        stats_.draft_seconds += elapsed;
+        if (chunks.empty() && (!calib_ || seen_draft_))
+            accumulate(draft_mean_, draft_n_, elapsed / static_cast<double>(requests.size()));
+        seen_draft_ = true;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            if (!drafting[k]) continue;
+            drafts_[dec[k]] = drafts[k] = replies[ndraft++];
+            drafted_[dec[k]] = true;
+        }
+    } else for (std::uint32_t k = 0; k < nd; ++k) {
         if (!drafting[k]) continue;
         if (k != coop_k) in_step_[slots[k]] = false;  // drafted (flushed) on one rank only
         if (options_.world == 2U && k != coop_k && owner(slots[k]) == 1U) {
