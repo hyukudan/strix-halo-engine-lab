@@ -5859,10 +5859,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
-    (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
     if (a.transport == "single") a.world = 1U;  // world 1: one process, every expert, no peer
+    // TP attention is a two-rank form: world 1 resolves it off unless --tp-attention was given (then refused below).
+    if (a.single() && !tp_set) a.tp = false;
     if (a.cohort() && !route_explicit && a.pool != 0U && a.slots <= BatchForward::configured_row_limit()) {
         a.decode_route = serve::DecodeRoute::native;
         std::fprintf(stderr, "serve route: native (manifest KV pool)\n");

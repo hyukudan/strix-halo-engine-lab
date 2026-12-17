@@ -16,6 +16,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefill_target.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/ds41_k2_slim.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -1549,6 +1550,12 @@ bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
     return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
 }
 
+// A slim target's routed banks when the batch forward lends its K2 bank: the same pack (STRIX_DS41_K2_PACK) binds every
+// layer (validate_prefill_target); else the rot-lut overlay and mask as before.
+SlimRoutedBinder prefill_slim_binder(const PrefillOptions& o) {
+    return o.k2_experts != nullptr ? ds41::k2::slim_binder(ds41::k2::pack_from_env()) : SlimRoutedBinder{};
+}
+
 bool prefill_expert_tp(const PrefillOptions& options) {
     const auto* forced = options.world == 2U ? ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP") : nullptr;
     return ds41::expert_tp::prefill_partition(options.expert_tp, forced ? forced : "", ds41::expert_tp::packed_from_env(),
@@ -1596,7 +1603,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         throw std::invalid_argument("deepseek41 prefill: moe_chunk_rows a multiple of chunk_rows");
     if (options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 prefill: first_layer must be < layers");
-    m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get());
+    m.model = validate_prefill_target(read_file(gguf), options.hybrid_layers, options.hybrid_overlay.get(), prefill_slim_binder(options));
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers);
     if (options.hybrid_banks) {
         if (options.stream_experts || options.expert_tp != requested.expert_tp ||
@@ -2133,7 +2140,7 @@ std::uint64_t DevicePrefill::whole_prompt_row_savings(const PrefillOptions& o) {
 std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& o,
                                                 std::uint64_t* hybrid_scratch) {
     const bool tp = prefill_expert_tp(o);
-    const auto model = validate_prefill_target(read_file(gguf), o.hybrid_layers, o.hybrid_overlay.get());
+    const auto model = validate_prefill_target(read_file(gguf), o.hybrid_layers, o.hybrid_overlay.get(), prefill_slim_binder(o));
     const auto plan = build_decode_plan(model, o.first_layer, o.layers);
     const auto& c = model.config;
     std::map<std::string, std::uint64_t> sizes;

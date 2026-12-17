@@ -1,5 +1,6 @@
 #include "strix/ds41_k2_experts.hpp"
 
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_trellis.hpp"
 
 #include "moe_core/exl3_lane_window.hpp"
@@ -234,6 +235,40 @@ std::uint64_t planned_device_bytes(const std::filesystem::path& root, const Geom
         total += layout.bytes() + 8U * layout.bits.size();
     }
     return total;
+}
+
+std::string pack_fingerprint(const std::filesystem::path& root) { return trellis_dir_fingerprint(root, true); }
+
+void require_source_revision(const std::filesystem::path& root, const std::filesystem::path& gguf) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(root / "source_revision.txt", ec) && !std::filesystem::is_regular_file(root / "SOURCE_REVISION", ec))
+        return;
+    const std::string pack_rev = deepseek41::read_trellis_dir_source_revision(root);
+    const std::string base_rev = deepseek41::read_gguf_source_revision(gguf);
+    auto name = root;
+    if (!name.has_filename()) name = name.parent_path();  // "dir/" -> "dir"
+    if (!deepseek41::pack_matches_base_revision(base_rev, gguf.string(), pack_rev, name.filename().string()))
+        throw std::invalid_argument("ds41 k2 experts: pack '" + root.string() + "' checkpoint source revision mismatch (pack='" +
+                                    (pack_rev.empty() ? std::string("<empty>") : pack_rev) + "', base='" +
+                                    (base_rev.empty() ? deepseek41::infer_source_revision_from_filename(gguf.string()) : base_rev) +
+                                    "', base file " + gguf.filename().string() + ")");
+}
+
+std::string slim_banks_receipt(const std::filesystem::path& root, const Geometry& g, std::uint32_t layers) {
+    if (layers == 0U) fail("a slim target binds no layer");
+    Pack pack(root, g);
+    const RankSlice s = rank_slice(g, 0, 1);
+    std::uint32_t bits = 0;
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        LayerLayout layout;
+        try {
+            layout = pack.plan_layer(l, s);
+        } catch (const std::exception& e) {
+            fail("the pack " + root.string() + " does not bind layer " + std::to_string(l) + " of the slim target: " + e.what());
+        }
+        bits = l == 0U ? layout.uniform_bits : bits == layout.uniform_bits ? bits : 0U;
+    }
+    return "k2:" + step_identity(1, bits) + ":" + pack_fingerprint(root);
 }
 
 std::filesystem::path pack_from_env() {

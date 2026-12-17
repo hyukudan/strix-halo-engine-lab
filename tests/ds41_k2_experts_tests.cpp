@@ -3,6 +3,7 @@
 // the single-node and two-rank forms, a synthetic K2 pack written as safetensors and read back per rank (tile bytes,
 // suh / svh slices bitwise against an independent extraction), the refusals (K3 tensor, wrong codebook, missing expert),
 // byte accounting and the lever row.
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_k2_experts.hpp"
 
 #include "moe_core/exl3_lane_window.hpp"
@@ -311,12 +312,54 @@ void test_mixed_pack() {
         } catch (const std::exception& ex) { k2_only = std::string(ex.what()).find("K1") != std::string::npos; }
         CHECK(k2_only);
     }
+    // A slim target's routed banks: every layer [0, layers) must plan; the receipt names the K mix and the pack content.
+    const auto receipt = k2::slim_banks_receipt(root, g, 2);
+    CHECK(receipt == "k2:ds41-expert-k21-v1:single:" + k2::pack_fingerprint(root));
+    CHECK(k2::pack_fingerprint(root).starts_with("files:"));
+    bool slim_refused = false;
+    try {
+        (void)k2::slim_banks_receipt(root, g, 3);
+    } catch (const std::exception& ex) { slim_refused = std::string(ex.what()).find("layer 2") != std::string::npos; }
+    CHECK(slim_refused);
+    bool no_layer = false;
+    try {
+        (void)k2::slim_banks_receipt(root, g, 4);  // L3 missing (L2 refused first)
+    } catch (const std::exception&) { no_layer = true; }
+    CHECK(no_layer);
+    {  // the fingerprint follows the layer directories and prefers the <root>.sha256 manifest
+        const auto before = k2::pack_fingerprint(root);
+        { std::ofstream(root / "L1" / "extra.bin", std::ios::binary) << "x"; }
+        CHECK(k2::pack_fingerprint(root) != before);
+        std::filesystem::remove(root / "L1" / "extra.bin");
+        CHECK(k2::pack_fingerprint(root) == before);
+        const auto manifest = root.parent_path() / (root.filename().string() + ".sha256");
+        { std::ofstream(manifest, std::ios::binary) << "00  L0/x.L0.c00.safetensors\n"; }
+        CHECK(k2::pack_fingerprint(root).starts_with("sha256-manifest:"));
+        std::filesystem::remove(manifest);
+    }
+    {  // the source revision is checked only when the pack root declares one
+        const auto ok_1214 = std::filesystem::path("DeepSeek-V4.1-Flash-1214-slim-base.gguf");
+        const auto base_1017 = std::filesystem::path("DeepSeek-V4.1-Flash-1017-Q2.gguf");
+        const auto refuses = [&](const std::filesystem::path& gguf) {
+            try {
+                k2::require_source_revision(root, gguf);
+            } catch (const std::invalid_argument& ex) { return std::string(ex.what()).find("revision mismatch") != std::string::npos; }
+            return false;
+        };
+        CHECK(!refuses(ok_1214) && !refuses(base_1017));  // unversioned root: not checked
+        { std::ofstream(root / "source_revision.txt") << strix::deepseek41::pinned_source_revision_1214 << "\n"; }
+        CHECK(!refuses(ok_1214));
+        CHECK(refuses(base_1017));
+        { std::ofstream(root / "source_revision.txt") << "0000000000000000000000000000000000000000\n"; }
+        CHECK(refuses(ok_1214));
+        std::filesystem::remove(root / "source_revision.txt");
+    }
     std::error_code ec;
     std::filesystem::remove_all(root, ec);  // the test's own temporary pack
     CHECK(k2::step_identity(1, 1) == "ds41-expert-k1-v1:single" && k2::step_identity(1, 0) == "ds41-expert-k21-v1:single");
     CHECK(k2::admitted_bits(1) && k2::admitted_bits(2) && !k2::admitted_bits(0) && !k2::admitted_bits(3));
     std::puts("PASS K1 / K2+K1 packs: per-matrix K, offsets and descriptors, per-rank images bitwise, uniform K1 detection, "
-              "K3 refusal, planned device bytes, identities");
+              "K3 refusal, planned device bytes, identities, slim receipt, fingerprint, source revision");
 }
 
 void test_lever() {

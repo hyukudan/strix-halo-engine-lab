@@ -187,6 +187,17 @@ private:
 [[nodiscard]] std::uint64_t planned_device_bytes(const std::filesystem::path& root, const Geometry& g, std::uint32_t first_layer,
                                                  std::uint32_t end_layer);
 
+// The pack's fingerprint: ds41_trellis.hpp trellis_dir_fingerprint over the root and every layer directory below it.
+[[nodiscard]] std::string pack_fingerprint(const std::filesystem::path& root);
+// When the pack root declares its checkpoint source revision (source_revision.txt or SOURCE_REVISION), it must match the
+// base model's (general.source.revision of `gguf`, else the revision its file name names; ds41_checkpoint_revision.hpp
+// pack_matches_base_revision); throws std::invalid_argument otherwise. A root without that file is not checked.
+void require_source_revision(const std::filesystem::path& root, const std::filesystem::path& gguf);
+// The routed banks of a slim target (deepseek41_model.hpp SlimRoutedBinder): plans every layer [0, layers) of the pack
+// from its headers (throws on the first layer it cannot bind) and returns the receipt
+// "k2:<step_identity(1, K)>:<pack_fingerprint>", K the one K of every matrix, else 0 (mixed).
+[[nodiscard]] std::string slim_banks_receipt(const std::filesystem::path& root, const Geometry& g, std::uint32_t layers);
+
 // STRIX_DS41_K2_EXPERTS (lever decode_k2_experts) with STRIX_DS41_K2_PACK: the pack root, or empty when the lever is off.
 // Throws when the lever is on without an existing pack directory. Backend neutral: the HIP engines and the CUDA decode
 // site resolve the same switch.

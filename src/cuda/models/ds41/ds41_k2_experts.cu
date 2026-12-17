@@ -1,5 +1,6 @@
 // deepseek41 CUDA routed experts from a K2 / K1 / mixed trellis pack (strix/cuda/ds41_k2_experts.hpp).
 #include "strix/cuda/ds41_k2_experts.hpp"
+#include "strix/ds41_k2_slim.hpp"
 
 #include "../../core/trellis_experts.hpp"
 
@@ -210,6 +211,7 @@ void K2Experts::bind(CudaPrefillOptions& o) const {
     if (std::max(o.moe_chunk_rows, o.step_capacity()) > k.capacity_rows)
         throw std::invalid_argument("ds41 k2 experts: capacity below the object's MoE chunk / step rows");
     o.routed_site = [this](const CudaMoeSite& s) { enqueue(s); };
+    o.routed_slim_banks = k2::slim_binder(k.pack);
     o.routed_site_owns_workspace = true;
     o.routed_site_graphs = true;  // fixed buffers per layer: every launch stays valid across replays
     o.routed_site_epoch = 0x4b32U;
@@ -243,9 +245,10 @@ std::string K2Experts::describe() const {
     return s.str();
 }
 
-std::filesystem::path k2_pack_from(const std::string& cli) {
-    if (!cli.empty()) return cli;
-    return k2::pack_from_env();
+std::filesystem::path k2_pack_from(const std::string& cli, const std::filesystem::path& gguf) {
+    std::filesystem::path pack = cli.empty() ? k2::pack_from_env() : std::filesystem::path(cli);
+    if (!pack.empty()) k2::require_source_revision(pack, gguf);
+    return pack;
 }
 
 }  // namespace strix::ds41::cuda

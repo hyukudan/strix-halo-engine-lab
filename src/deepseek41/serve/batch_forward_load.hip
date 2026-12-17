@@ -1,4 +1,5 @@
 #include "batch_forward_impl.hpp"
+#include "strix/ds41_k2_slim.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
@@ -55,10 +56,14 @@ std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
     return pack;
 }
 bool k2_skips(const std::filesystem::path& pack, const std::string& name) { return !pack.empty() && name.ends_with("_exps.weight"); }
-ds41::k2::Geometry k2_geometry(const TargetModel& model) {
-    const auto& c = model.config;
-    return {static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size),
-            static_cast<std::uint32_t>(c.n_routed_experts), 0U};
+ds41::k2::Geometry k2_geometry(const TargetModel& model) { return ds41::k2::target_geometry(model.config); }
+// A slim target's routed banks: the rot-lut overlay (slim_probe) or the K2 pack (STRIX_DS41_K2_EXPERTS), never both
+// (k2_pack_for refuses the overlay).
+TargetModel validate_for_batch(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const hy::Overlay slim_probe = hy::process_request().on()
+        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
+    return validate_batch_target(read_file(gguf), slim_probe, ds41::k2::slim_binder(k2_pack_for(options)));
 }
 
 std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
@@ -402,9 +407,7 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay slim_probe = hy::process_request().on()
-        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), slim_probe);
+    const auto model = validate_for_batch(gguf, options);
     const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
     const auto tb = trellis_bytes_for(model, plan, options);
     const hy::Overlay hybrid_ov = batch_overlay(model, options);
@@ -436,12 +439,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
     strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
     const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-    {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        const hy::Overlay slim_probe = hy::process_request().on()
-            ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-        m.model = validate_batch_target(read_file(gguf), slim_probe);
-    }
+    m.model = validate_for_batch(gguf, options);
+    if (!m.model.slim_banks.empty()) std::fprintf(stderr, "deepseek41 batch forward: slim-banks=%s\n", m.model.slim_banks.c_str());
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
     if (strix::weight::hybrid_rot_lut::process_request().on())
         hybrid_overlay = batch_overlay(m.model, options, &hybrid_regime);
@@ -1012,6 +1011,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         }
     }
     if (!k2_pack.empty()) {
+        ds41::k2::require_source_revision(k2_pack, gguf);
         ds41::k2::Experts::Options ko;
         ko.pack = k2_pack;
         ko.first_layer = options.first_layer;
@@ -1266,9 +1266,7 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay slim_probe = hy::process_request().on()
-        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), slim_probe);
+    const auto model = validate_for_batch(gguf, options);
     const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {

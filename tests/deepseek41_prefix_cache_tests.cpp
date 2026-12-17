@@ -838,6 +838,21 @@ void test_complete_asset_keys() {
     unsetenv("STRIX_DS41_OVERLAY");
     expect(ds::prefix_namespace_from_env(true).text.find("prefill=ds41-expert-tp2-i1152-v1;") != std::string::npos,
            "the served namespace labels TP prefill with its actual layout");
+    {  // the trellis routed-expert pack (STRIX_DS41_K2_EXPERTS) is part of the namespace, by content of its layer directories
+        const auto k2 = dir / "k2pack";
+        fs::create_directories(k2 / "L0");
+        { std::ofstream(k2 / "L0" / "k21.L0.safetensors", std::ios::binary) << "ab"; }
+        expect(base.text.find("k2=") == std::string::npos, "no K2 pack term while the lever is off");
+        setenv("STRIX_DS41_K2_EXPERTS", "1", 1);
+        setenv("STRIX_DS41_K2_PACK", k2.c_str(), 1);
+        const auto with_k2 = ds::prefix_namespace_from_env(false);
+        expect(with_k2.text.find("k2=files:") != std::string::npos && with_k2.tag != base.tag, "a K2 pack changes the namespace");
+        { std::ofstream(k2 / "L0" / "k21.L0.safetensors", std::ios::binary) << "abc"; }
+        expect(ds::prefix_namespace_from_env(false).tag != with_k2.tag, "another K2 pack layer file changes the namespace");
+        unsetenv("STRIX_DS41_K2_EXPERTS");
+        unsetenv("STRIX_DS41_K2_PACK");
+        expect(ds::prefix_namespace_from_env(false).tag == base.tag, "lever off restores the namespace");
+    }
     std::mt19937 rng(31);
     const auto tokens = random_tokens(600, rng);
     auto options = disk_options(dir / "tier");

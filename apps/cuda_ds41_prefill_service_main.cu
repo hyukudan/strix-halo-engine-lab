@@ -1601,7 +1601,7 @@ int main(int argc, char** argv) {
         if (c.timing) usage("--pass-rows cannot be combined with --timing (yet)");
     }
     std::filesystem::path k2_pack;
-    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg); } catch (const std::exception& e) { usage(e.what()); }
+    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
     if (!k2_pack.empty()) {
         if (o.pass_rows != 0U || !tiers.empty() || o.expert_tp) usage("--k2-experts is not available with --pass-rows, --tiers or --expert-tp");

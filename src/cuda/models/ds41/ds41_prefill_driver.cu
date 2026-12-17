@@ -1515,9 +1515,13 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                     std::all_of(o.tiers.begin() + o.first_layer, o.tiers.begin() + o.end_layer, [](ExpertTier t) { return t == ExpertTier::file; }),
                 "routed_site requires every tier file, no slots, no expert streamer / expert_tp / prompt sweep / host promotion / overlay");
     }
+    // A slim GGUF loads only with a routed binder: the rot-lut overlay, or the routed site's pack (K2Experts::bind).
     m.model = std::make_unique<deepseek41::TargetModel>(o.routed_overlay
         ? deepseek41::validate_batch_target(m.file->info(), *o.routed_overlay)
+        : o.routed_site && o.routed_slim_banks
+        ? deepseek41::validate_routed_batch_target(m.file->info(), o.routed_slim_banks)
         : deepseek41::validate_target(m.file->info()));
+    if (!m.model->slim_banks.empty()) std::fprintf(stderr, "ds41 prefill: slim-banks=%s\n", m.model->slim_banks.c_str());
     m.plan = ds41::attn::plan_from_contract(m.model->layers);
     require(o.pass_rows != 0U || at::decode_selection_fits(m.plan, o.first_layer, o.end_layer, o.max_positions),
             "context exceeds the short index selector capacity (512K entries per source); use bounded prefill for long contexts");
@@ -1582,9 +1586,9 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     m.last_batch_ctx.assign(1, 0U);
     m.attn_options = ao;
 
-    // A resident overlay supplies all banks. Slim GGUF entries are manifest placeholders only.
+    // A resident overlay or a slim target's routed site supplies all banks. Slim GGUF entries are manifest placeholders only.
     std::vector<ExpertExtent> extents(c.num_hidden_layers);
-    for (std::uint32_t l = o.first_layer; !o.routed_overlay && l < o.end_layer; ++l) {
+    for (std::uint32_t l = o.first_layer; !o.routed_overlay && m.model->slim_banks.empty() && l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int k = 0; k < 3; ++k) {

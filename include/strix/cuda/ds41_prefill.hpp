@@ -19,6 +19,7 @@
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/deepseek41_model.hpp"
 #include "strix/ds41_host_pin_plan.hpp"
 #include "strix/ds41_host_pin_admission.hpp"
 #include "strix/ds41_weight_read_options.hpp"
@@ -98,6 +99,9 @@ struct CudaPrefillOptions {
     // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp, prompt sweep or routed_overlay.
     // In run() the shared expert is already in site.shared (shared_expert empty, no join) and the hc fields are null.
     std::function<void(const CudaMoeSite&)> routed_site;
+    // The routed site's binder of a slim target's placeholder banks (K2Experts::bind; deepseek41_model.hpp
+    // SlimRoutedBinder): with routed_site, a slim GGUF loads and records its receipt. Empty: slim targets are refused.
+    deepseek41::SlimRoutedBinder routed_slim_banks;
     bool routed_site_owns_workspace = false;  // bounded runs only: omit the unused GGUF MoE scratch
     bool routed_site_graphs = false;     // routed_site enqueues only capturable work that stays valid across replays
     std::uint32_t routed_site_epoch = 0;
