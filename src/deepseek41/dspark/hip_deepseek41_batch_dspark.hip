@@ -418,9 +418,14 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
         }
         // No host wait: the kernels that read `remote` are later on the same stream, and coop_event keeps i alive and
         // unchanged until the copy has read it (same bytes, same order: the draft is unchanged).
-        check(hipMemcpyAsync(remote, i.data(), bytes, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)), "coop candidate");
+        // The fence exists before the copy is submitted; a failed record drains the stream before reporting, so no
+        // error path leaves a submitted copy reading i unfenced.
         if (!S.coop_event) check(hipEventCreateWithFlags(&S.coop_event, hipEventDisableTiming), "coop candidate fence");
-        check(hipEventRecord(S.coop_event, static_cast<hipStream_t>(stream)), "coop candidate fence");
+        check(hipMemcpyAsync(remote, i.data(), bytes, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)), "coop candidate");
+        if (const auto status = hipEventRecord(S.coop_event, static_cast<hipStream_t>(stream)); status != hipSuccess) {
+            (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
+            check(status, "coop candidate fence");
+        }
         S.coop_pending = true;
     });
     struct OneRank {  // the drafter scans the whole head again however the draft ends

@@ -936,11 +936,17 @@ struct DeviceDrafter::Impl {
     }
 
     ~Impl() {
-        if (group_open || !programs.empty()) (void)hipStreamSynchronize(stream);
+        const bool fenced = std::any_of(rope_ring.begin(), rope_ring.end(), [](const RopeSlot& r) { return r.armed; }) ||
+                            std::any_of(append_fences.begin(), append_fences.end(), [](const AppendFence& f) { return f.armed; });
+        if (group_open || !programs.empty() || fenced) (void)hipStreamSynchronize(stream);
         programs.clear();
         if (group_event) (void)hipEventDestroy(group_event);
-        for (auto* e : append_events)
-            if (e) (void)hipEventDestroy(e);
+        for (auto& r : rope_ring)
+            if (r.done) (void)hipEventDestroy(r.done);
+        for (auto& f : append_fences) {
+            if (f.producer) (void)hipEventDestroy(f.producer);
+            if (f.done) (void)hipEventDestroy(f.done);
+        }
         (void)hipStreamDestroy(stream);
     }
 
@@ -983,7 +989,19 @@ struct DeviceDrafter::Impl {
     // kernel when the staged rows do not fit in LDS, 2 = the wide-row kernel for every multi-row linear.
     unsigned wide_rows = 1;
     bool gpu_routes = true;     // STRIX_DS41_DSPARK_GPU_ROUTES=0 builds the MoE routes on the host
-    std::vector<float> rope_host;
+    // Ungrouped RoPE uploads stage their host rows in a small ring retired by events: a slot's host vector is
+    // rewritten only after the event recorded behind its previous upload has completed (normally long ago), in
+    // place of a whole-stream host wait per append, which also waited for the producer dependency, the main
+    // projection and the norm the append had just enqueued. EXACT: the same rows, the same upload, the same stream
+    // order; only the host's wait moves.
+    struct RopeSlot {
+        std::vector<float> host;
+        hipEvent_t done = nullptr;
+        bool armed = false;
+    };
+    static constexpr std::size_t rope_slots = 4U;
+    std::array<RopeSlot, rope_slots> rope_ring{};
+    std::size_t rope_cursor = 0;
     static void fill_rope(std::uint64_t first, std::uint32_t rows, std::span<float> t) {
         for (std::uint32_t r = 0; r < rows; ++r) {
             const auto row = rope_row(first + r);
@@ -997,7 +1015,16 @@ struct DeviceDrafter::Impl {
     // upload keeps its own wait and the shared staging vectors below.
     bool group_open = false;
     hipEvent_t group_event = nullptr;
-    hipEvent_t append_events[2] = {nullptr, nullptr};  // append_hidden_device: producer -> drafter, append -> producer
+    // append_hidden_device: producer -> drafter (`producer`) and append -> producer (`done`) events. A pair is
+    // re-recorded only after its previous `done` completed (which implies its `producer` did, as the drafter's stream
+    // waited for it), so no event is recorded while an earlier record of it may still be pending.
+    struct AppendFence {
+        hipEvent_t producer = nullptr;
+        hipEvent_t done = nullptr;
+        bool armed = false;
+    };
+    std::array<AppendFence, 4> append_fences{};
+    std::size_t append_cursor = 0;
     std::deque<std::vector<float>> leased_rope;
     std::deque<std::vector<std::uint32_t>> leased_ids;
     void settle_group() {
@@ -1015,10 +1042,21 @@ struct DeviceDrafter::Impl {
             rope_table.upload(host.data(), host.size(), stream);
             return;
         }
-        check(hipStreamSynchronize(stream), "rope table reuse");
-        rope_host.resize(static_cast<std::size_t>(rows) * rope_dim);
-        fill_rope(first, rows, rope_host);
-        rope_table.upload(rope_host.data(), rope_host.size(), stream);
+        auto& slot = rope_ring[rope_cursor];
+        rope_cursor = (rope_cursor + 1U) % rope_slots;
+        if (!slot.done) check(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming), "rope slot event");
+        if (slot.armed) {
+            check(hipEventSynchronize(slot.done), "rope slot reuse");
+            slot.armed = false;
+        }
+        slot.host.resize(static_cast<std::size_t>(rows) * rope_dim);
+        fill_rope(first, rows, slot.host);
+        rope_table.upload(slot.host.data(), slot.host.size(), stream);
+        if (const auto status = hipEventRecord(slot.done, stream); status != hipSuccess) {
+            (void)hipStreamSynchronize(stream);  // the submitted copy may still read the slot: drain before reporting
+            check(status, "rope slot record");
+        }
+        slot.armed = true;
     }
     // kv entries of `rows` rows whose kv projection is already in kv.data: into the ring or `linear`.
     void kv_entries_from_kv(const DeviceStage& s, std::uint32_t rows, std::uint64_t first, std::uint8_t* linear) {
@@ -2031,17 +2069,28 @@ void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t
     // far (the staged rows), and the producer's stream runs behind this append, so a later write of the staging rows
     // on the producer's stream (DeviceTapStaging::stage, SpecTailDrafter::stage) cannot overtake their reads. Work the
     // host enqueues next on the drafter's stream (the draft) is ordered after the append by the stream itself. The RoPE
-    // rows' host vector is reused only after upload_rope's own stream wait.
-    if (!m.append_events[0]) {
-        for (auto& e : m.append_events) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "append event");
+    // rows' host vector is retired by its ring slot's event and the event pair by its own completion, so nothing here
+    // waits on the host.
+    auto& fence = m.append_fences[m.append_cursor];
+    m.append_cursor = (m.append_cursor + 1U) % m.append_fences.size();
+    if (!fence.producer) check(hipEventCreateWithFlags(&fence.producer, hipEventDisableTiming), "append event");
+    if (!fence.done) check(hipEventCreateWithFlags(&fence.done, hipEventDisableTiming), "append event");
+    if (fence.armed) {
+        check(hipEventSynchronize(fence.done), "append event reuse");
+        fence.armed = false;
     }
-    check(hipEventRecord(m.append_events[0], as_stream(stream)), "append producer event");
-    check(hipStreamWaitEvent(m.stream, m.append_events[0], 0U), "append producer dependency");
+    check(hipEventRecord(fence.producer, as_stream(stream)), "append producer event");
+    check(hipStreamWaitEvent(m.stream, fence.producer, 0U), "append producer dependency");
+    fence.armed = true;  // from here the drafter's stream may hold a wait on `producer`: retire before re-recording
     m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
     enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
     m.append_device(m.main_x.data, rows);
-    check(hipEventRecord(m.append_events[1], m.stream), "append done event");
-    check(hipStreamWaitEvent(as_stream(stream), m.append_events[1], 0U), "append consumer dependency");
+    if (const auto status = hipEventRecord(fence.done, m.stream); status != hipSuccess) {
+        (void)hipStreamSynchronize(m.stream);  // `producer` is retired once the drafter's stream drained
+        fence.armed = false;
+        check(status, "append done event");
+    }
+    check(hipStreamWaitEvent(as_stream(stream), fence.done, 0U), "append consumer dependency");
 }
 
 DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,

@@ -215,6 +215,10 @@ struct BatchForward::Impl {
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
     // tr_p1 = rank 1's partial when one process runs both
     bool shexp_tp = false;
+    // STRIX_DS41_HALF_SUM_ADD=1 (default off until a same-build pair identity receipt): where the shared expert's
+    // partial joins this rank's MoE half sum (shexp-tp, shared split), one fused launch (enqueue_half_sum_add) in place
+    // of the half sum and an in-place add over the coherent TX rows. Same fp32 sum + partial (EXACT).
+    bool half_sum_add = false;
     std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
     Dev<float> tr_p1;
     // trellis attention projections (as DeviceForward): per layer, this process's linears in rank-slice order

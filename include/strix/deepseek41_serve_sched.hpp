@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/ds41_prefill_budget.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/prompt_service.hpp"
 #include "strix/serve/short_first.hpp"
@@ -53,6 +54,9 @@ struct Options {
     // (serve::AdmitFirst; STRIX_SERVE_ADMIT_FIRST=auto|0|1, _MIN_LIVE, _GAP_MS). Same prefill path, pieces and units
     // either way, so the same tokens.
     serve::AdmitFirst admit_first;
+    // interleave: persistent decode deadline (serve::DecodeDeadline; STRIX_SERVE_DUE_FIRST_MS, default 0 = off). An
+    // overdue decode step runs before the next prefill start or admit-first hold. Same pieces and units, same tokens.
+    serve::DecodeDeadline due_first;
     double tdev_a = 0.17, tdev_b = 0.00169;  // T_dev(P) = a + b P seconds (measured on the two-node pair)
     std::uint32_t unit_rows = 256;           // interleave: rows of one unit while requests decode
     // interleave: prompts shorter than this run their whole prefill at once (no task). On the pair T_dev(64) ~ 0.28 s:
@@ -141,10 +145,13 @@ inline Options options_from(bool device_prefill, Env env) {
 }
 
 inline Options options_from_env(bool device_prefill) {
-    return options_from(device_prefill, [](const char* k) -> std::string {
+    auto o = options_from(device_prefill, [](const char* k) -> std::string {
         const char* v = std::getenv(k);
         return v ? std::string(v) : std::string();
     });
+    // STRIX_SERVE_DUE_FIRST_MS (milliseconds, 0..60000; default 0 = off): serve::DecodeDeadline::due_ms, interleave only
+    o.due_first.due_ms = ::strix::envcfg::number<double>("STRIX_SERVE_DUE_FIRST_MS", 0.0, 0.0, 60000.0);
+    return o;
 }
 
 // --prefill-rows auto (serve): the device prefill's piece size. Each piece re-reads every routed expert and replays the

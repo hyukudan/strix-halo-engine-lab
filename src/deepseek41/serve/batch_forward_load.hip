@@ -802,6 +802,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                      m.trellis_replaced.size(), static_cast<double>(m.trellis_replaced_bytes) / 1073741824.0);
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
+    m.half_sum_add = ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_ADD", false, EnvFlagMatch::exact);
     ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;

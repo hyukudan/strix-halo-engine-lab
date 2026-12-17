@@ -2780,6 +2780,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                  strix::deepseek41::sched::mode_name(sched.mode), sched.service_ms, sched.budget_source(), sched.short_first ? 1U : 0U);
     std::fprintf(stderr, "sched: admit-first %s (from %zu live requests, decode gap <= %.0f ms)\n", sched.admit_first.name(), sched.admit_first.min_live,
                  sched.admit_first.max_decode_gap_ms);
+    if (sched.due_first.enabled())
+        std::fprintf(stderr, "sched: due-first on (decode due after %.1f ms; %s)\n", sched.due_first.due_ms,
+                     sched.mode == strix::deepseek41::sched::Mode::interleave ? "interleave" : "inactive: interleave only");
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     // the drafter is loaded before READY (requests may come as soon as READY is out)
     std::unique_ptr<strix::ds41::dspark::DeviceDrafter> drafter;
@@ -2859,6 +2862,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         policy.set("admit_first", serve::Json(sched.admit_first.name()));
         policy.set("admit_first_min_live", serve::Json(static_cast<std::uint64_t>(sched.admit_first.min_live)));
         policy.set("admit_first_max_decode_gap_ms", serve::Json(sched.admit_first.max_decode_gap_ms));
+        policy.set("due_first_ms", serve::Json(sched.due_first.due_ms));
         policy.set("short_first", serve::Json(sched.short_first));
         policy.set("nested_prefill", serve::Json(false));
         policy.set("direct_prefill_below_rows", serve::Json(static_cast<std::uint64_t>(sched.min_rows)));
@@ -4545,8 +4549,14 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 if (swapped) publish();
                 // the decode gap starts when requests are ready to step, not while nothing decodes
                 if (std::none_of(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; })) decode_gap_from = Clock::now();
+                // due-first (serve::DecodeDeadline, STRIX_SERVE_DUE_FIRST_MS): decode_gap_from survives a terminal unit,
+                // a cancellation and every admission, so an overdue decode step runs before the next prefill start (task
+                // begin, direct short prefill or group) and before an admit-first hold; that step restarts the clock.
+                const auto decoding_now = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; }));
+                const bool decode_due = sched.due_first.due(decoding_now, std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
+                if (decode_due && step_trace) std::fprintf(stderr, "steptrace due t %.1f seqs %zu\n", trace_ms(Clock::now()), decoding_now);
                 bool prefilled_now = false;
-                if (!active) {
+                if (!active && !decode_due) {
                     std::vector<Running*> waiting;
                     for (auto& r : running)
                         if (r->device_prefill) waiting.push_back(r.get());
@@ -4625,7 +4635,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 // still in the queue after a prefill counts once: the loop admits it before the others step.
                 const std::size_t queued = sched.admit_first.select == serve::AdmitFirst::Select::never ? 0U : static_cast<std::size_t>(queue.snapshot().queued);
                 const auto waiting_prefill = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return r->device_prefill; }));
-                const bool hold = sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
+                const bool hold = !decode_due && sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
                     seqs.size(), std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
                 if (hold) {
                     if (run_on) run_window.hold();

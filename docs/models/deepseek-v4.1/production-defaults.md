@@ -528,6 +528,12 @@ See the [transport routing guide](../../coord/transport-routing.md).
   startup line `ds41 decode half-sum chunks` reports requested and effective values. Other exchange routes keep one
   message. The predicted C8/C16 gain is not measured yet, so the lever stays opt-in until an interleaved pair A/B with
   identical ids and logits gives a receipt.
+- `STRIX_DS41_HALF_SUM_ADD=1` (default off) fuses the shared expert's partial (shexp-tp, shared split) into the MoE
+  half sum: one launch writes `half sum + partial` into the exchange row instead of the half sum followed by an
+  in-place add over the coherent TX rows (one launch and one read-modify-write of `R x H` floats per chunk or
+  message). It is the same single fp32 addition of the same two values, so the bits are unchanged (EXACT); the
+  incumbent half-sum kernel is untouched. It stays opt-in until a same-build pair comparison with identical ids and
+  logits on both ranks gives a receipt.
 
 ### One node: `--transport single` (world 1, unqualified)
 

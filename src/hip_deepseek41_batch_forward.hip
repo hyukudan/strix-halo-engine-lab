@@ -1940,6 +1940,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         }
         case Op::combine: {
             const bool partial_shared = m.shexp_tp || m.shared_mode == 2;
+            // The half sum, plus the shared expert's partial when one joins it (addend rows as out's): one fused
+            // launch under STRIX_DS41_HALF_SUM_ADD=1, else the half sum then the in-place add (same fp32 bits).
+            const auto half_sum_plus = [&](const ds41::HalfSumView& hv, const float* addend) {
+                if (addend && m.half_sum_add) return ds41::enqueue_half_sum_add(hv, addend, st);
+                ds41::enqueue_half_sum(hv, st);
+                if (addend) ds41::enqueue_add_inplace_f32(hv.out, addend, std::size_t{hv.rows} * hv.hidden, st);
+            };
             if (m.distributed()) {
                 ds41::HalfSumView v;
                 v.raw = m.raw.p;
@@ -1975,8 +1982,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             part.low_counts = v.low_counts + r0;
                             part.rows = rn;
                             part.out = own;
-                            ds41::enqueue_half_sum(part, st);
-                            if (partial_shared) ds41::enqueue_add_inplace_f32(own, m.shared.p + std::size_t{r0} * H, std::size_t{rn} * H, st);
+                            half_sum_plus(part, partial_shared ? m.shared.p + std::size_t{r0} * H : nullptr);
                             chunk_own[parts] = own;
                             posted[parts].emplace(wire, st, own, part_bytes,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, parts});
@@ -2002,8 +2008,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                     auto* own = static_cast<float*>(wire.send_staging(bytes));
                     v.out = own;
-                    ds41::enqueue_half_sum(v, st);
-                    if (partial_shared) ds41::enqueue_add_inplace_f32(own, m.shared.p, std::size_t{R} * H, st);
+                    half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
                         dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
                             if (partial_shared) return;
@@ -2045,9 +2050,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         break;
                     }
                 v.out = m.half_own.p;
-                ds41::enqueue_half_sum(v, st);
+                half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
                 if (partial_shared) {  // S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
-                    ds41::enqueue_add_inplace_f32(m.half_own.p, m.shared.p, std::size_t{R} * H, st);
                     xport::ds41_exchange_half_sum(wire, st, m.half_own.p, m.half_other.p,
                         std::size_t{R} * H * 4U, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [] {});
                     const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
@@ -2083,11 +2087,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.hidden = H;
                 v.half = half;
                 v.out = half == 0U ? m.low.p : m.high.p;
-                ds41::enqueue_half_sum(v, st);
+                // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
+                if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
+                else ds41::enqueue_half_sum(v, st);
             }
             if (m.shexp_tp) {  // shexp-tp, both ranks here: y = (S0 + P0) + (S1 + P1)
-                ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
-                ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                if (!m.half_sum_add) {
+                    ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
+                    ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                }
                 ds41::enqueue_add_f32(m.low.p, m.high.p, std::size_t{R} * H, m.y.p, st);
                 break;
             }

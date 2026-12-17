@@ -2013,6 +2013,19 @@ token 1.6 s against 1.8 s; one to four concurrent requests run the same order (n
 `STRIX_DS41_SERVE_STEP_TRACE=1` prints one line per decode step, device prefill and held step. The rule is
 `serve::AdmitFirst` in `include/strix/serve/prompt_service.hpp`, engine neutral.
 
+**Due-first decode deadline (opt-in).** `STRIX_SERVE_DUE_FIRST_MS=D` (milliseconds, default 0 = off; interleave
+schedule only) holds a persistent decode deadline: the time since the decoding requests last advanced. The clock
+restarts only when a decode step runs or no request decodes, so a terminal prefill unit, a cancellation or an
+admission never erases the obligation of a decoder that is already waiting. Once that gap reaches `D`, the lead
+runs one decode step before it starts another prefill (task begin, direct short prefill or prefill group) and before
+an admit-first hold; the step restarts the clock, so the yielded prompt work runs on the next tick and cannot starve.
+A unit that is already running is not interrupted (`STRIX_DS41_SERVE_SERVICE_MS` bounds it), so the visible gap is
+about `max(D, unit) + one direct prefill` at worst instead of a terminal unit followed by a new prompt's prefill.
+Every prompt keeps its prefill path, pieces and units, so the generated tokens are the same in either order. The
+startup line `sched: due-first on` and the `due_first_ms` policy field report the value; `STRIX_DS41_SERVE_STEP_TRACE=1`
+prints a `steptrace due` line for every yielded tick. No C4/C8 gap receipt exists yet, so the switch stays opt-in.
+The rule is `serve::DecodeDeadline` in `include/strix/serve/prompt_service.hpp`, engine neutral.
+
 **Prefill chunks grouped by the decode cohort.** A server that prefills a new prompt in chunks between decode rounds
 pays a cost per prefill call on top of the cost per token, so many small chunks cost more per token than a few large
 ones; a chunk also stalls every decoding request while it runs. `serve::PrefillInterleave`

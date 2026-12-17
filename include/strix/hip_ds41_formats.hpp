@@ -208,6 +208,9 @@ struct HalfSumView {
     float* out = nullptr;
 };
 void enqueue_half_sum(const HalfSumView& view, void* stream);
+// out[row] = the half sum + addend[row] (rows x hidden, same row indexing as out) in one launch: the bits of
+// enqueue_half_sum followed by an elementwise in-place add of addend (one fp32 rounding of sum + addend).
+void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream);
 // out = (shared + low) + high elementwise: the combine from the two half sums.
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream);
 // Ready forms of the MoE half-sum exchange (STRIX_DS41_MOE_READY=1, staged_ready.hpp lean releases): the half sum
