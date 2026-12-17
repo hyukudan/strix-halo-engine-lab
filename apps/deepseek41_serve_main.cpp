@@ -5813,6 +5813,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             a.hetero_groups = u32();
             if (a.hetero_groups != 1U && a.hetero_groups != 2U) throw std::invalid_argument("--hetero-groups is 1 or 2");
         }
+        else if (s == "--dense-u6-onfly" || s.starts_with("--dense-u6-onfly=")) {
+            // opt-in onfly U6 dense weights (strix/ds41_dense_u6.hpp): the load reads STRIX_DS41_DENSE_U6
+            const std::string v = s.size() > 16U ? s.substr(17) : std::string("1");
+            if (v != "1" && v != "head" && v != "0" && v != "off") throw std::invalid_argument("--dense-u6-onfly[=head|off]");
+            (void)::setenv("STRIX_DS41_DENSE_U6", v == "off" ? "0" : v.c_str(), 1);
+        }
         else if (s == "--tp-attention") a.tp = tp_set = true;
         else if (s == "--no-tp-attention") a.tp = false, tp_set = true;
         else if (s == "--engram-direct") a.engram_direct = true;

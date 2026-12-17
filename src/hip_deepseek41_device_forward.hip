@@ -18,6 +18,7 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_trellis.hpp"
@@ -258,6 +259,7 @@ struct DeviceForward::Impl {
     std::unique_ptr<ds41::WeightOverlay> overlay;
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     std::set<std::string> router_bf16;                         // routers held as their exact BF16 copy
     std::set<std::string> f8;                                  // F16 tensors held as their exact F8 rows
     std::set<std::string> planar;                              // packed site weights in the planar layout
@@ -615,6 +617,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         checkpoint = std::make_unique<ds41::SafetensorsCheckpoint>(options.native_fp8);
         fp8_classes = ds41::parse_fp8_site_classes(options.native_fp8_sites);
     }
+    // Opt-in onfly U6 dense weights (default off: no tensor below takes the branch, every load unchanged)
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();
+    ds41::RequantU6Stats u6_stats;
+    std::size_t u6_tensors = 0;
+    std::uint64_t u6_q8_bytes = 0, u6_bytes = 0;
     for (const auto& n : names) {
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         const auto* t = m.tensors.at(n);
@@ -721,11 +728,25 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 continue;
             }
         }
+        if (over == nullptr && t->ggml_type == 8U && ds41::dense_u6::site(n, dense_u6)) {
+            // onfly U6 (STRIX_DS41_DENSE_U6): this rank's Q8_0 range requantized and packed, read as packed = 6 rows
+            const auto packed = ds41::dense_u6::convert(m.host_tensor(n).subspan(offset - t->absolute_offset, bytes), t->dimensions[0], u6_stats);
+            Dev<std::uint8_t> d(packed.size());
+            check(hipMemcpy(d.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "onfly U6 weight upload");
+            m.uniform.emplace(n, static_cast<std::uint32_t>(ds41::PackedKind::u6));
+            ++u6_tensors;
+            u6_q8_bytes += bytes;
+            u6_bytes += packed.size();
+            m.weights.emplace(n, std::move(d));
+            continue;
+        }
         Dev<std::uint8_t> d(bytes);
         (over != nullptr ? *overlay_loader : loader).load(offset, bytes, d.p);
         m.weights.emplace(n, std::move(d));
     }
     loaded();  // end-of-load publication: the one wait for every tensor queued above
+    ds41::dense_u6::report("deepseek41 device forward", dense_u6, u6_tensors, u6_q8_bytes, u6_bytes, u6_stats);
+    if (u6_tensors != 0U) m.dense_u6_suffix = ds41::dense_u6::identity_suffix(dense_u6);
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
     // The declared identities of the steps on native FP8 weights (the shared expert only with all three tensors).
@@ -1208,7 +1229,7 @@ std::string DeviceForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
                impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
-           impl_->routed_rot_lut.identity_suffix();
+           impl_->routed_rot_lut.identity_suffix() + impl_->dense_u6_suffix;
 }
 
 std::string DeviceForward::storage_description() const {

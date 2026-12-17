@@ -91,7 +91,7 @@ std::string BatchForward::hybrid_head_identity() const {
                impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
            impl_->routed_rot_lut.identity_suffix() + impl_->hybrid_linear_identity +
            (impl_->shared_mode == 2 ? ";ds41-shared-k2-v1" : "") +
-           (impl_->k2.active() ? ";" + impl_->k2.identity() : std::string{});
+           (impl_->k2.active() ? ";" + impl_->k2.identity() : std::string{}) + impl_->dense_u6_suffix;
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
     return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->hybrid_scratch.n * sizeof(float) +

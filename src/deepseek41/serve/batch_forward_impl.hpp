@@ -28,6 +28,7 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
@@ -502,6 +503,7 @@ struct BatchForward::Impl {
     // at every R <= max_rows.
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
     void site_weight(ds41::Q8A8View& v, const std::string& name) const {  // Q8_0 rows, or the packed rows of an overlay tensor
         v.weight = dev(name);

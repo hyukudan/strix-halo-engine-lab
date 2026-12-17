@@ -3,6 +3,10 @@
 Status: **draft**. The kernels are bit-exact against their Q8_0 counterparts; the quality of a
 6-bit dense checkpoint and its speed are measured separately and are not qualified by this note.
 
+`--dense-q6p-pack` belongs to the Qwen decode CLI. DeepSeek V4.1 HIP uses its own six-bit U6 site rows
+(an overlay, or the opt-in onfly requantization of
+[`STRIX_DS41_DENSE_U6`](../../models/deepseek-v4.1/production-defaults.md#onfly-u6-dense-weights---dense-u6-onfly-strix_ds41_dense_u6)).
+
 ## Format
 
 Q6P32 stores blocks of 32 weights `w = d * q` with `q` in [-32, 31] and `d` an f16: 6.5 bits per

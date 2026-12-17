@@ -162,6 +162,39 @@ The server records the effective sites, split mode, row cap and pack
 digest in rank agreement and cache identity. This changes logits and needs
 a quality gate and measured gain before promotion.
 
+### Onfly U6 dense weights (`--dense-u6-onfly`, `STRIX_DS41_DENSE_U6`)
+
+`STRIX_DS41_DENSE_U6=1` (serve: `--dense-u6-onfly`) requantizes the dense Q8_0
+sites of a native checkpoint at load into 6.5 bpw U6 rows: `attn_q_a`,
+`attn_kv`, `attn_q_b`, `attn_output_a`, `attn_output_b` and
+`ffn_{gate,up,down}_shexp`. `=head` (`--dense-u6-onfly=head`) also converts
+`output.weight`, which the drafter head reads too. Default `0`: no tensor is
+converted and every load and kernel is unchanged. `STRIX_DS41_BASELINE=1`
+resolves it off. Restart both ranks.
+
+The requantizer `ds41-dense-u6-rtn-v1`
+([strix/ds41_packed.hpp](../../../include/strix/ds41_packed.hpp),
+binding [strix/ds41_dense_u6.hpp](../../../include/strix/ds41_dense_u6.hpp))
+copies a block whose codes already lie in [-32, 31] bit for bit. Other blocks
+get a new f16 scale `d * amax / s`, with `s` in {31, 31.5, 32, 30.5, 30}
+chosen by least squared error, and codes rounded and clamped to [-32, 31]. The
+result is packed with the same `pack_rows` U6 layout as a six-bit overlay, so
+decode reads it through the existing `packed = 6` site kernels (`q8_0_a8` and
+`rn_wide`). Both `BatchForward` and `DeviceForward` bind it. A tensor that an
+overlay already supplies (for example an auto-discovered `c-u6` overlay) keeps
+the overlay's form. The importance-weighted offline overlay
+(`requant.py --spec attn=u6,sh=u6`) is the calibrated alternative. The converted
+tensors are not lent to the device prefill, which loads its own Q8_0 copies, so
+device prompt windows keep their bits. The load prints one `dense u6 onfly`
+line with the tensor count, the bytes before and after, the share of
+requantized blocks and the relative RMS weight error. The weight identity
+(`hybrid_head_identity`, which feeds the rank agreement, the execution
+identity and the prefix-cache namespace) gains `;ds41-dense-u6-rtn-v1`
+(`+head`).
+
+This option changes bits. The quality gate has not been run and no device
+timing exists, so it is unqualified and opt-in only.
+
 ### Dense 4.5 bpw overlay (CB4 / LM4) for revision-tagged checkpoints
 
 The dense trunk (`attn_q_a`, `attn_kv`, `attn_q_b`, `attn_output_a`,

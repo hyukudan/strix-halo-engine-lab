@@ -540,6 +540,11 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool use_router_bf16 = strix::env_flag_default_on("STRIX_DS41_ROUTER_BF16", strix::EnvFlagMatch::first_character);
     const bool use_f16_as_f8 = strix::env_flag_default_on("STRIX_DS41_F16_AS_F8", strix::EnvFlagMatch::first_character);
     const bool use_packed = strix::env_flag_default_on("STRIX_DS41_BATCH_PACKED", strix::EnvFlagMatch::first_character);  // P11: +4-7.5 % at N <= 4 with c-u6, same bits
+    // Opt-in onfly U6 dense weights (default off: no tensor below takes the branch, every load unchanged)
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();
+    ds41::RequantU6Stats u6_stats;
+    std::size_t u6_tensors = 0;
+    std::uint64_t u6_q8_bytes = 0, u6_bytes = 0;
     m.trellis_replaced = trellis_replaced_names(m.plan, options);
     const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
@@ -644,6 +649,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             }
             m.compact_saved += bytes - packed.size();
             bytes = packed.size();
+        } else if (over == nullptr && t->ggml_type == 8U && ds41::dense_u6::site(n, dense_u6)) {
+            // onfly U6 (STRIX_DS41_DENSE_U6): this rank's Q8_0 range requantized and packed, read as packed = 6 rows
+            const auto packed = ds41::dense_u6::convert(m.host_tensor(n).subspan(offset - t->absolute_offset, bytes), t->dimensions[0], u6_stats);
+            d = Dev<std::uint8_t>(packed.size());
+            check(hipMemcpy(d.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "onfly U6 weight upload");
+            m.uniform.emplace(n, static_cast<std::uint32_t>(ds41::PackedKind::u6));
+            ++u6_tensors;
+            u6_q8_bytes += bytes;
+            u6_bytes += packed.size();
+            m.compact_saved += bytes - packed.size();
+            bytes = packed.size();
         } else {
             d = Dev<std::uint8_t>(bytes);
             (over != nullptr ? *overlay_loader : loader).load(offset, bytes, d.p);
@@ -657,6 +673,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.weights.emplace(n, std::move(d));
     }
     loaded();  // end-of-load publication: the one wait for every tensor queued above
+    ds41::dense_u6::report("deepseek41 batch forward", dense_u6, u6_tensors, u6_q8_bytes, u6_bytes, u6_stats);
+    if (u6_tensors != 0U) m.dense_u6_suffix = ds41::dense_u6::identity_suffix(dense_u6);
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
     m.expert_bytes /= std::max<std::uint32_t>(options.layers - options.first_layer, 1U);  // per active layer (every layer has the same expert shapes)
@@ -1340,8 +1358,10 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     const bool may_pack = (!options.weights_overlay.empty() || (overlay != nullptr && *overlay != 0 && std::string(overlay) != "0")) &&
                           env_on("STRIX_DS41_BATCH_PACKED");
     const bool router_bf16 = env_on("STRIX_DS41_ROUTER_BF16"), f16_as_f8 = env_on("STRIX_DS41_F16_AS_F8");
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();  // onfly U6 sites are converted too (default off: none)
     std::erase_if(sizes, [&](const auto& entry) {
         const std::string& n = entry.first;
+        if (ds41::dense_u6::site(n, dense_u6)) return true;
         if (router_bf16 && n.ends_with("ffn_gate_inp.weight")) return true;
         if (f16_as_f8 && n.ends_with("engram_kv.weight")) return true;
         return may_pack && (n.ends_with("attn_q_a.weight") || n.ends_with("attn_q_b.weight") || n.ends_with("attn_kv.weight") ||

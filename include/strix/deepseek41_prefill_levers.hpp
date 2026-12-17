@@ -27,6 +27,7 @@ inline constexpr std::string_view kPrefillLeverSources[] = {
     "apps/deepseek41_prefill_main.cpp",
     "include/strix/deepseek41_batch_forward.hpp",
     "include/strix/deepseek41_pair_profile_table.hpp",
+    "include/strix/ds41_dense_u6.hpp",
     "include/strix/ds41_engram.hpp",
     "include/strix/ds41_engram_tp.hpp",
     "include/strix/ds41_exact_flags.hpp",
@@ -89,6 +90,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_DENSE_STATS", PrefillLeverClass::cached},
     {"STRIX_DS41_DENSE_TALL", PrefillLeverClass::cached},
     {"STRIX_DS41_DENSE_TALL_ROTATE", PrefillLeverClass::cached},
+    {"STRIX_DS41_DENSE_U6", PrefillLeverClass::reload},  // onfly U6 dense weights (ds41_dense_u6.hpp): converted at load
     {"STRIX_DS41_DSPARK_CALIB", PrefillLeverClass::reload},
     {"STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", PrefillLeverClass::reload},
     {"STRIX_DS41_DSPARK_SHORTLIST", PrefillLeverClass::reload},

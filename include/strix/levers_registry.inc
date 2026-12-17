@@ -278,6 +278,7 @@
 {"STRIX_DS41_DENSE_STATS", "flag", "off", "diagnostic", ""},
 {"STRIX_DS41_DENSE_TALL", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_DS41_DENSE_TALL_ROTATE", "flag", "off", "unclassified", ""},
+{"STRIX_DS41_DENSE_U6", "text", "site", "unclassified", "docs/engine/kernels/dense-q6p32-weights.md"},
 {"STRIX_DS41_DISK_QUEUE", "text", "site", "unclassified", "docs/models/deepseek-v4.1/rtx-standalone.md"},
 {"STRIX_DS41_DRAFTER", "text", "site", "unclassified", "docs/models/deepseek-v4.1/rtx-standalone.md"},
 {"STRIX_DS41_DRAFT_VOCAB", "text", "site", "unclassified", "docs/models/deepseek-v4.1/rtx-standalone.md"},
