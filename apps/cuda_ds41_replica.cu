@@ -2231,7 +2231,8 @@ int main(int argc, char** argv) {
             if (native && tplan.three_tier) {
                 // A RAM cap can be tighter than --max-pinned-gib. Do not let
                 // optional load buffers grow beyond the admitted plan.
-                const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0);
+                // Account for W-A dedicated hint-reader bounce buffers while still bounded by --max-pinned-gib.
+                const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0) + (std::uint64_t{256} << 20);
                 to.host_bytes = std::min<std::uint64_t>(to.host_bytes, planned - p.pinned_bytes() - capture_reserve);
             }
             if (direct_pairs) {
