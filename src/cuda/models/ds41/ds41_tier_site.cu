@@ -993,6 +993,7 @@ void TierSite::set_winpf(const TierWinpf& w) {
     p.top_k = m.K;  // an export holds rows x top_k ids, the prediction rows x predict (row-major)
     p.l1_cap = w.l1_cap;
     p.l1_pmin = w.l1_pmin;
+    p.prior_layers = 5;
     p.prior_cap = w.prior_cap;
     p.prior_pmin = w.prior_pmin;
     p.revert_unused = w.revert_unused ? 1U : 0U;
@@ -1279,6 +1280,10 @@ std::string TierSite::tier3_json() const {
       << ",\"disk_drops\":" << s.disk_drops << ",\"disk_discards\":" << s.disk_discards << ",\"inclusive_kept\":" << s.inclusive_kept
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
       << ",\"lookups\":" << s.lookups << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
+#ifdef SS_DG_LANDING
+    j << ",\"landing_issued\":" << s.landing_issued << ",\"landing_promoted\":" << s.landing_promoted
+      << ",\"landing_late\":" << s.landing_late << ",\"landing_dropped_full\":" << s.landing_dropped_full;
+#endif
     if (!m.prompt_layers.empty() || m.native_act.size())
         j << ",\"prompt_prefetches\":" << m.prompt_prefetches
           << ",\"prompt_prefetch_declines\":" << m.prompt_prefetch_declines;

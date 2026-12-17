@@ -138,6 +138,8 @@ public:
     [[nodiscard]] bool draft_next();
     [[nodiscard]] std::uint32_t choose(const Draft& d);
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted);
+    [[nodiscard]] std::uint32_t safe_drafts(const Draft& draft, std::uint32_t drafts,
+                                            double verify_seconds, double wait_per_row) const;
     [[nodiscard]] double verify_cost(std::uint32_t rows) const;
     [[nodiscard]] double probability(std::uint32_t depth, float confidence) const;
     [[nodiscard]] double pooled(std::uint32_t depth) const;

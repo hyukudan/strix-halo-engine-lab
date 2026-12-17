@@ -108,6 +108,7 @@
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ds41_replica_census.hpp"
+#include "strix/ds41_tier_order.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/cuda/ds41_dspark.hpp"
 #include "strix/cuda/ds41_attention.hpp"
@@ -212,7 +213,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (0)\n"
-                         "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch (native three-tier zero-K chat phases use --predict, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -432,7 +433,8 @@ int main(int argc, char** argv) {
     std::uint32_t bank_keep = 0;
     try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
-    bool disk_prefetch = false;       // --disk-prefetch: predictions may read file-tier experts (default: demand only)
+    bool suffix_truncate = true;
+    bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
     std::uint32_t disk_landings = 32;
     bool winpf_on = false;
     std::uint32_t disk_staging = 8;   // --disk-staging N: pinned staging buffers of the file reads
@@ -747,8 +749,11 @@ int main(int argc, char** argv) {
             if (disk_landings > 4096) usage("--disk-landings must be 0..4096");
         }
         else if (a == "--winpf") { winpf_on = true; winpf_off = false; }
-        else if (a == "--disk-prefetch") disk_prefetch = true;
-        else if (a == "--no-disk-prefetch") disk_prefetch = false;
+        else if (a == "--no-suffix-truncate") suffix_truncate = false;
+        else if (a == "--disk-prefetch" || a == "--no-disk-prefetch") {
+            disk_explicit = true;
+            disk_prefetch = a == "--disk-prefetch";
+        }
         else if (a == "--disk-staging") {
             disk_staging = u32();
             if (disk_staging < 1 || disk_staging > 256) usage("--disk-staging must be 1..256");
@@ -806,7 +811,10 @@ int main(int argc, char** argv) {
         else if (a == "--winpf-l1-cap") winpf_knobs.l1_cap = u32();
         else if (a == "--winpf-pmin") winpf_knobs.l1_pmin = std::stof(next());
         else if (a == "--winpf-prior-cap") winpf_knobs.prior_cap = u32();
-        else if (a == "--winpf-prior-pmin") winpf_knobs.prior_pmin = std::stof(next());
+        else if (a == "--winpf-prior-pmin") {
+            prior_floor_explicit = true;
+            winpf_knobs.prior_pmin = std::stof(next());
+        }
         else if (a == "--winpf-revert") winpf_knobs.revert_unused = u32() != 0U;
         else if (a == "--no-winpf") { winpf_off = true; winpf_on = false; }
         else if (a == "--prompt-rows") {
@@ -943,6 +951,11 @@ int main(int argc, char** argv) {
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
     const bool native = !native_path.empty();
+    if (native && file_tier && !baseline_arena && !winpf_off && !winpf_prior_file.empty()) {
+        if (!disk_explicit) disk_prefetch = true;
+        if (!prior_floor_explicit)
+            winpf_knobs.prior_pmin = static_cast<float>(strix::spec::PrefetchGatePolicy{}.p_min_disk);
+    }
 #ifdef _WIN32
     // A device wait can be the last work submitted while WDDM batches
     // the demand stream's ready write. Query after publication to kick it.
@@ -1299,6 +1312,7 @@ int main(int argc, char** argv) {
         field("ce_pacing", ce_pacing);
         field("wb_stream", wb_stream);
         field("file_tier", file_tier);
+        field("suffix_truncate", native && file_tier && suffix_truncate && !baseline_arena);
         const auto gib_str = [](double g) {
             if (g < 0) return std::string("auto");
             std::ostringstream gs;
@@ -2072,6 +2086,7 @@ int main(int argc, char** argv) {
                << ",\"ram_experts\":" << tplan.pinned << ",\"ram_auto\":" << (tplan.ram_auto ? "true" : "false") << ",\"file_gib\":" << tplan.file_gib
                << ",\"file_experts\":" << tplan.disk << ",\"file_tier\":" << (tplan.three_tier ? "true" : "false") << ",\"file_tier_allowed\":" << (tin.file_tier ? "true" : "false")
                << ",\"spare_blocks\":" << tplan.spare_blocks << ",\"inclusive_experts\":" << tplan.inclusive << ",\"inclusive_gib\":" << tplan.inclusive_gib
+               << ",\"suffix_truncate\":" << (native && tplan.three_tier && suffix_truncate && !baseline_arena ? "true" : "false")
                << ",\"staging\":" << tplan.staging << ",\"disk_landings\":" << (tplan.three_tier ? landings : 0U) << ",\"ram_room_gib\":" << tplan.room_gib << ",\"disk_prefetch\":" << (disk_prefetch ? "true" : "false")
                << ",\"weight_dirs\":" << rs::json_str(o.weight_read.weight_dirs) << "}";
             emit(ts.str());
@@ -2136,6 +2151,8 @@ int main(int argc, char** argv) {
                 to.seed = std::move(keys);
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(seeded_residency) + "}");
             }
+            if (native && tplan.three_tier && !baseline_arena)
+                to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units);
             to.split = E / 2U;
             to.native_mxfp4_fast = native_fast;
             to.prompt_rows = native || pack_plan || k2 ? o.prompt_rows : 0U;
@@ -2967,6 +2984,7 @@ int main(int argc, char** argv) {
             std::chrono::steady_clock::time_point prev_t0{};
             bool prev_counted = false;
             std::uint32_t prev_kept = 0;
+            double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
             bool prev_drafted = false;
@@ -3024,6 +3042,9 @@ int main(int argc, char** argv) {
                     k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d);
                     k = std::min({k, max_rows - 1U, remaining - 1U, strix::ds41::dspark::block_size});
                 }
+                const auto proposed = k;
+                if (drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
+                    k = controller.safe_drafts(d, k, prev_verify * 1e-3, wait_per_row_ms * 1e-3);
                 std::vector<std::uint32_t> rows{next};
                 for (std::uint32_t j = 1; j <= k; ++j) rows.push_back(d.tokens[j]);
                 if (choice.source == strix::spec::Source::lookup) {
@@ -3031,8 +3052,8 @@ int main(int argc, char** argv) {
                     rows.insert(rows.end(), copy.begin(), copy.end());
                     k = static_cast<std::uint32_t>(copy.size());
                 }
+                hint_rows(rows.data() + 1, k);  // before Engram staging and verify
                 if (drafted && k && window_engram_prefetch) p.prefetch_engram(rows);
-                hint_rows(rows.data() + 1, k);  // winpf: the drafts, right after the draft step
                 WindowTimes wt;
                 census_phase = phase;
                 const auto s = run_window(rows, wt);
@@ -3118,6 +3139,7 @@ int main(int argc, char** argv) {
                 if (drafted && (!seeded || controller_learn)) ewma(costs.draft, draft_samples, draft_ms * 1e-3);
                 costs.extra = 0.0F;
                 controller.set_costs(costs);
+                os << ",\"suffix_dropped\":" << (drafted ? proposed - k : 0U);
                 os << ",\"cycle_prev_ms\":" << cycle << ",\"ms\":" << win_ms << ",\"draft_ms\":" << draft_ms << ",\"step_ms\":" << wt.step_ms << ",\"finish_ms\":" << wt.finish_ms
                    << ",\"boundary_ms\":" << wt.boundary_ms << ",\"append_ms\":" << append_ms << ",\"device_ms\":" << s.device_ms
                    << ",\"engram_wait_ms\":" << s.engram_wait_seconds * 1e3 << ",\"engram_wait_first_ms\":" << s.engram_wait_first_seconds * 1e3
@@ -3152,6 +3174,7 @@ int main(int argc, char** argv) {
                 prev_a = a;
                 prev_drafted = drafted;
                 prev_draft = draft_ms;
+                wait_per_row_ms = static_cast<double>(wt.st.disk_wait_ns) * 1e-6 / static_cast<double>(rows.size());
                 prev_verify = wt.step_ms + wt.finish_ms + wt.boundary_ms;
                 prev_append = append_ms;
                 prev_misses = wt.st.misses;
@@ -3328,7 +3351,7 @@ int main(int argc, char** argv) {
                 TierWinpf w = winpf_knobs;
                 w.enable = !winpf_off && !baseline_arena &&
                     (winpf_phase(ph) || !winpf_prior_file.empty() ||
-                     ((disk_prefetch || winpf_on) && ph.starts_with("schats0")));
+                     ((disk_prefetch || winpf_on) && ph.starts_with("schats")));
                 tier->set_winpf(w);
             }
             engram_check_on = engram_check_env && ph.find("chats") == std::string::npos;

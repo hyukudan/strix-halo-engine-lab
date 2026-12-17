@@ -123,6 +123,23 @@ double WindowController::probability(std::uint32_t depth, float confidence) cons
     return (static_cast<double>(hits_[depth][b]) + 4.0 * q) / (static_cast<double>(seen_[depth][b]) + 4.0);
 }
 
+// Price before packing. Only a prefix is exported, so all later state and
+// acceptance accounting use the same row count, including the anchor.
+std::uint32_t WindowController::safe_drafts(const Draft& draft, std::uint32_t drafts,
+                                             double verify_seconds, double wait_per_row) const {
+    if (drafts < 3 || drafts > block_size || !(wait_per_row > 0)) return drafts;
+    std::array<double, max_rows> survival{1.0}, stall{};
+    double expected = 1;
+    for (unsigned j = 1; j <= drafts; ++j) {
+        survival[j] = survival[j - 1] * probability(j - 1, draft.confidence[j - 1]);
+        expected += survival[j];
+        stall[j] = wait_per_row;
+    }
+    const auto cut = spec::causal_suffix_truncate_row(std::span(survival).first(drafts + 1),
+        verify_seconds / expected, std::span(stall).first(drafts + 1));
+    return static_cast<std::uint32_t>(cut - 1);
+}
+
 double WindowController::pooled(std::uint32_t depth) const {
     std::uint64_t s = 0, h = 0;
     for (std::uint32_t b = 0; b < bins; ++b) s += seen_[depth][b], h += hits_[depth][b];

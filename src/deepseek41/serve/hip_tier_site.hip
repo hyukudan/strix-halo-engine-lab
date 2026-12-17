@@ -1,6 +1,7 @@
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
 #include <hip/hip_runtime.h>
 #include "ds41_strix.hpp"
+#include "strix/ds41_tier_order.hpp"
 #include "strix/serve/json.hpp"
 #include <recipes/ds41_strix.hpp>
 #include <recipes/ds41_strix_ep2.hpp>
@@ -99,10 +100,14 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     ts_budget b;
     ts_options o;
     std::vector<std::uint32_t> hot(layers * slice.count);
-    // Without a trace, distribute the startup prefix evenly over layers.
+    // plan_strix applies its own weighted quotas. EP2 consumes a ranked prefix.
+    const auto config = slice.lookahead(doc);
+    constexpr spec::PrefetchGatePolicy policy;
+    constexpr unsigned landing_count = 5;
     for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * slice.count + i / layers;
     ts_plan* raw = nullptr;
     if (slice.world == 2) {
+        hot = ::strix::ds41::native_tier_order(hot, slice.count, layers * slice.count, 0);
         ::ds41::strix_ep2::Rank ep{};
         require_ts(::ds41::strix_ep2::plan(d, slice.rank, rows_per_part, free, hot, ep, &raw));
         b = ep.budget;
@@ -111,18 +116,12 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
     }
     std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
-    // make_resident preserves the dynamic spare target. Both holds must
-    // fit in the planned resident count alone, excluding ring and spares.
     ts_plan_totals totals{};
     ts_plan_get_totals(raw, &totals);
-    if (totals.n_resident < 2 * slice.count)
-        throw std::runtime_error("native experts: insufficient UMA for two held layers");
     require_hip(hipGetDevice(&o.device));
     // The prior is bound to the sliced descriptor (including file offsets).
     // ts_open validates its identity and copies the table.
-    constexpr spec::PrefetchGatePolicy policy;
     std::string prior;
-    const auto config = slice.lookahead(doc);
     s.min_rows = config.min_rows;
     if (!config.prior.empty()) {
         std::ifstream file(path.parent_path() / config.prior, std::ios::binary);
@@ -131,8 +130,34 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         o.dg_prior = prior.data();
         o.dg_prior_len = prior.size();
         // The native queue covers demand and speculation together.
-        if (totals.n_disk) o.dg_disk_queue = policy.max_inflight_disk_prefetch;
+        if (totals.n_disk) {
+            o.dg_disk_queue = policy.max_inflight_disk_prefetch;
+            o.dg_landing_blocks = landing_count;
+            // Each multipart layer ends a TierStream token. Keep early
+            // layer landings across those boundaries through layer four.
+            o.dg_landing_ttl = landing_count;
+        }
     }
+    // EP2 fills the aperture up to its margin. The open also bills the
+    // reader pool against that same aperture. Keep the original cap and
+    // remove those slots from the end of the weighted resident prefix.
+    // The single-rank recipe already reserves reset and reader buffers.
+    if (slice.world == 2 && totals.n_disk) {
+        constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
+        constexpr std::uint64_t mib = 1ULL << 20;
+        const auto buffers = stride * (1 + o.dg_landing_blocks) + ((1 + o.dg_disk_queue) * 16 + 1) * mib;
+        const auto reserve = (buffers + stride - 1) / stride;
+        if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
+        std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
+        for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
+        ts_plan* adjusted = nullptr;
+        require_ts(ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), &adjusted));
+        plan.reset(adjusted);
+        ts_plan_get_totals(adjusted, &totals);
+    }
+    // Both holds must fit without ring or spare slots.
+    if (totals.n_resident < 2 * slice.count)
+        throw std::runtime_error("native experts: insufficient UMA for two held layers");
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);

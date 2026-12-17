@@ -509,6 +509,9 @@ void test_controller() {
     expect(std::abs(w.verify_cost(2) - 0.050 * 1.15) < 1e-6, "controller: only R1 measured, +15 % per row");
     // Sweep: the first five windows verify 5, 4, 3, 2, 1 drafts whatever the drafts say.
     Draft d{};
+    expect(w.safe_drafts(d, 5, 1, 0) == 5 && w.safe_drafts(d, 5, 0, 1) == 5, "no unpriced suffix cut");
+    expect(w.safe_drafts(d, 5, 1, 0.02) == 4, "only last draft fails survival price");
+    expect(w.safe_drafts(d, 5, 1, 1) == 2 && w.safe_drafts(d, 1, 1, 1) == 1, "preserve safe prefix");
     for (std::uint32_t k = 5; k >= 1; --k) {
         expect(w.draft_next(), "controller: the sweep drafts");
         expect(w.choose(d) == k, "controller: sweep order");

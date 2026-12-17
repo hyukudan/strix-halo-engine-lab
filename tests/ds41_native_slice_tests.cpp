@@ -1,3 +1,4 @@
+#include "strix/ds41_tier_order.hpp"
 #include "deepseek41/serve/ds41_strix.hpp"
 #include "strix/ds41_prefill.hpp"
 #include <vector>
@@ -8,6 +9,20 @@ using strix::serve::Json;
 int main() {
     constexpr std::int64_t bytes = 18800640;
     for (unsigned world : {1U, 2U}) {
+        const unsigned width = 384 / world;
+        const std::uint32_t seed[]{width - 1, width - 1, 0};
+        const auto order = strix::ds41::native_tier_order(seed, width, 2000, 2000);
+        if (order.front() != width - 1 || order.size() != width * 40) return 20;
+        std::vector<bool> seen(order.size());
+        for (auto key : order) {
+            if (key >= seen.size() || seen[key]) return 21;
+            seen[key] = true;
+        }
+        for (unsigned start : {0U, 2000U}) {
+            unsigned counts[40]{};
+            for (unsigned i = start; i < start + 2000; ++i) ++counts[order[i] / width];
+            if (!(counts[0] > counts[14] && counts[14] > counts[15] && counts[39] > counts[15])) return 22;
+        }
         for (unsigned rank = 0; rank < world; ++rank) {
             const NativeExpertSlice slice{world, rank, rank * 192, 384 / world};
             slice.validate();

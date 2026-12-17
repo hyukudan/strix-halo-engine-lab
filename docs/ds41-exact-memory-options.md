@@ -80,8 +80,10 @@ the original schedule. Reload after changing the descriptor.
 Before layer zero, each rank hints the packed tokens for layers zero through
 four. A warm-only placement uses a probability floor of 0.055 and at most
 three copies per layer. With disk units the single table uses 0.12 for all
-units and one candidate per layer. The native queue then caps **all** reads
-at two, including demand reads. This can reduce demand concurrency.
+units. The copy cap is one per layer. File predictions use a separate pool
+of five landing blocks with a lifetime of five layer tokens. The native
+queue then caps **all** reads at two, including demand reads. This can
+reduce demand concurrency.
 
 For adaptive DSpark windows the planner estimates exposed wait per row
 from the last layer observations. It cuts before the first eligible row
@@ -95,3 +97,28 @@ batch. Fixed windows bypass this prediction. No device gain is established.
 Qualification is pending. Run the synthetic reversed-slot HIP prefill test,
 then compare tokens, logits and state with a contiguous b17 reference.
 Recheck GGUF, K2/K1 and rot-lut identities separately before promotion.
+
+### Native three-tier CUDA verification
+
+The speculative chat loop estimates the next window's disk wait per row
+from the preceding verify and uses the controller's conditional survival
+probabilities. The first window has no estimate. A cut keeps at least
+three rows including the anchor and can shorten a fixed draft proposal.
+Use `--no-suffix-truncate` for the full proposal. Check `suffix_truncate`
+in the tier plan and `suffix_dropped` per window. This decision precedes
+route export and cannot detect an unexpected miss in the current window.
+
+Provide `--winpf-prior FILE` for a descriptor-matched token prior through
+layer four. Native file-tier runs with a prior request disk prefetch
+unless disabled by `--no-disk-prefetch`. The default prior floor there is
+0.12. Override it with `--winpf-prior-pmin`. Use `--no-winpf` to skip
+window hints. A serial reader or zero landing capacity disables file
+speculation. Inspect `landing_issued`, `landing_promoted`, `landing_late`
+and `landing_dropped_full` separately from copy counts.
+
+Native CUDA three-tier placement and HIP rank-local placement weight
+layers 0–1, 2–14, 15–37 and 38–39 by 165, 130, 100 and 115 respectively.
+The weights divide the admitted slots at startup. CUDA retains the seed
+order within each layer and apportions pinned slots after resident slots.
+HIP uses shared memory with no separate pinned expert tier. Runtime
+eviction may change this distribution. Device qualification is pending.
