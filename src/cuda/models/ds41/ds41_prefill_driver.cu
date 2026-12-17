@@ -9,6 +9,7 @@
 #include "strix/cuda/ds41_router_v2.hpp"
 
 #include "ds41_engram_io.hpp"
+#include "../../core/engram_rows.cuh"
 #include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/cuda/ds41_core.hpp"
@@ -1070,7 +1071,8 @@ struct CudaPrefill::Impl::Decode {
     // Separate position, token and candidate planes. Graphs retain their
     // addresses, so size them once for the largest admitted step.
     const std::size_t param_rows;
-    // Engram reads (o.engram == "file"); a prefetched job for the token `pf_token` at position `pf_position`
+    // Engram reads (o.engram == "file"); a prefetched job for `pf_tokens` at position `pf_position`
+    PinnedBuffer engram, gate;  // destroyed after the reader joins
     std::unique_ptr<EngramIoThread> engram_io;
     // STRIX_DS41_CUDA_ENGRAM_CHECK=1 (diagnostics): every job's records read again through a plain buffered stream once
     // the step has consumed them, compared byte for byte (CudaStepResult::engram_checked / engram_check_mismatches)
@@ -1078,10 +1080,42 @@ struct CudaPrefill::Impl::Decode {
     std::vector<std::uint8_t*> check_outs;
     std::unique_ptr<std::ifstream> check_file;
     bool pf_pending = false;
-    std::uint32_t pf_position = 0, pf_token = 0;
+    std::uint32_t pf_position = 0;
+    std::vector<std::uint32_t> pf_tokens;
+    // the job of `nrows` rows `rows` ([row][layer][column]) of the Engram layers `lis` into engram from row `r0` on
+    // (r0 = 1: row 0 came with a prefetch; its records stay in the re-read check)
+    void submit_engram(Impl& m, const std::vector<std::uint64_t>& rows, std::uint32_t nrows, const std::vector<std::uint32_t>& lis,
+                       std::uint32_t r0) {
+        const auto ecols = m.g.engram_cols;
+        const auto per = m.cfg.engram_layer_ids.size() * ecols;
+        const auto erow_bytes = std::size_t{ecols} * 264U;
+        std::vector<std::vector<std::uint64_t>> offs(lis.size());
+        std::vector<std::uint8_t*> outs(lis.size());
+        for (std::size_t i = 0; i < lis.size(); ++i) {
+            const std::uint32_t li = lis[i];
+            outs[i] = engram.get() + (std::size_t{li} * m.o.step_capacity() + r0) * erow_bytes;
+            offs[i].resize(std::size_t{nrows} * ecols);
+            for (std::uint32_t r = 0; r < nrows; ++r)
+                for (std::uint32_t k = 0; k < ecols; ++k) {
+                    const std::uint64_t row = rows[std::size_t{r} * per + std::size_t{li} * ecols + k];
+                    if (row >= m.engram_tables[li].rows) throw std::runtime_error("ds41 cuda decode: Engram row out of range");
+                    offs[i][std::size_t{r} * ecols + k] = m.engram_tables[li].file_offset + row * 264U;
+                }
+        }
+        if (m.engram_check) {
+            if (r0 == 0U) {
+                check_offsets = offs;
+                check_outs = outs;
+            } else {
+                check_offsets.insert(check_offsets.end(), offs.begin(), offs.end());
+                check_outs.insert(check_outs.end(), outs.begin(), outs.end());
+            }
+        }
+        engram_io->submit(std::move(offs), std::move(outs));
+    }
     void cancel_pending_engram(Impl& m) {
         if (engram_io) engram_io->wait_idle();
-        // Both R1 lookahead and explicit prefetch push one predicted token.
+        // Lookahead may have pushed an entire verify window.
         // Retire that push while the selected slot still owns its hasher.
         if (pf_pending) m.hasher->truncate(m.seq0().last_T);
         pf_pending = false;
@@ -1089,7 +1123,6 @@ struct CudaPrefill::Impl::Decode {
         check_outs.clear();
     }
     PinnedBuffer params;         // positions, tokens, candidates for the largest prompt tile
-    PinnedBuffer engram;         // [engram layer][row][col][264]
     PinnedBuffer io_in, io_out;  // stream R x 4H then mix R x 24
     PinnedBuffer logits;         // R x vocab
     DeviceBuffer<std::uint64_t> pos;
@@ -1834,7 +1867,7 @@ std::size_t CudaPrefill::pinned_bytes() const noexcept {
     std::size_t decode = 0;
     if (m.dec) {
         const auto& d = *m.dec;
-        decode = d.params.size() + d.engram.size() + d.io_in.size() + d.io_out.size() + d.logits.size() + d.sec_host.size();
+        decode = d.params.size() + d.gate.size() + d.engram.size() + d.io_in.size() + d.io_out.size() + d.logits.size() + d.sec_host.size();
         if (d.staging) decode += d.staging->size();
     }
     return (m.streamer ? m.streamer->pinned_bytes() : m.experts->pinned_bytes()) + m.engram_pinned_bytes() + decode + (m.sweep ? m.sweep->pinned_bytes() : 0U);
@@ -2005,7 +2038,8 @@ std::string CudaPrefill::describe() const {
       << ",\"dense_gib\":" << m.dense_gib << ",\"used_before_experts_gib\":" << m.used_before_experts_gib << ",\"free_at_plan_gib\":" << m.free_at_plan_gib
       << ",\"device_expert_gib\":" << m.expert_budget_gib << ",\"host_expert_gib\":" << m.o.host_expert_gib << "}";
     s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib
-      << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false");
+      << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false")
+      << ",\"engram_device_gate_requested\":" << (m.o.engram_device_gate ? "true" : "false");
     s << weight_io_fields();
     s << ",\"gpu\":" << to_json(m.gpu) << ",\"code\":\"sm_" << m.dev.binary_version << "\",\"load_s\":" << m.load_seconds << "}";
     return s.str();
@@ -3678,8 +3712,8 @@ std::uint32_t CudaPrefill::context_positions(std::size_t k) const noexcept {
 // A step of R rows on the LayerCore buffers (R <= step_capacity) and the attention's decode sequence
 // (AttentionState::enqueue_layer): the same kernels, in the same order, as the reference's decode step; the attention
 // caches the prefill (or an import) left are continued in place (ring slots by position, compressed entries by
-// position / ratio, the ratio-2 carry). The step is cut into segments at its Engram layers (one launch each): the host reads
-// an Engram layer's rows for the step's tokens while the segments before it run.
+// position / ratio, the ratio-2 carry). The host reads Engram rows during earlier layers. Device gates keep
+// the waits inside one graph. Other steps split at Engram layers for host waits.
 namespace {
 
 void wait_event(cudaEvent_t e, bool spin) {
@@ -4066,6 +4100,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     if (!cap_ptr) cap_ptr = std::make_unique<Impl::Decode::Captured>();
     auto& cap = *cap_ptr;
     const bool use_graphs = extras.empty() && !sweep && o.decode_graphs && (hooked ? io.moe_site_graphs : resident) && !o.stream_hashes && cap.eager_steps >= o.decode_graph_warmup;
+    const bool gated = use_graphs && o.engram_device_gate && o.engram_overlap && o.engram == "file";
     result.graphs = use_graphs;
     bool capturing = false;
 
@@ -4123,8 +4158,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             op("engram");
             const auto offset = std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes;
             EngramView e;
-            // Keep the gated pack's demand queue independent of later segments.
-            // As in the prompt sweep, wait_engram has already published these rows.
+            if (gated) {
+                const auto* words = reinterpret_cast<const std::uint64_t*>(D.gate.device());
+                const auto ordinal = std::count_if(engram_li.begin() + first, engram_li.begin() + layer,
+                                                   [](auto li) { return li != ~0U; });
+                STRIX_CUDA_CHECK(::strix::engram::cuda::wait_engram(words + 1 + ordinal, words, st));
+            }
             if (o.routed_overlay && o.decode_graphs) e.row_bytes = D.engram.device() + offset;
             else {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + offset,
@@ -4590,13 +4629,13 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }
     };
 
-    // ---- segments: [first, e1), [e1, e2), ... cut at the step's Engram layers (prologue in the first, head in the last)
+    // Host waits split the step at Engram layers. Device waits are captured in layer_body.
     std::vector<std::uint32_t> cuts{first};
     for (std::uint32_t l = first + 1U; l < stop; ++l)
-        if (engram_li[l] != ~0U) cuts.push_back(l);
+        if (!gated && engram_li[l] != ~0U) cuts.push_back(l);
     cuts.push_back(stop);
     const std::size_t nseg = cuts.size() - 1U;
-    if (cap.exec.size() != nseg) cap.exec.assign(nseg, nullptr);
+    if (use_graphs && cap.exec.size() != nseg) cap.exec.assign(nseg, nullptr);
     const auto segment_body = [&](std::size_t j) {
         if (j == 0U) {
             STRIX_CUDA_CHECK(cudaMemcpyAsync(D.pos.get(), hpos, std::size_t{R} * 8U, cudaMemcpyHostToDevice, st));
@@ -4697,43 +4736,23 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             object_li.push_back(engram_li[l]);
             if (l < stop) step_li.push_back(engram_li[l]);
         }
-    if (file_engram && !D.engram_io)
+    if (file_engram && !D.engram_io) {
+        std::span<std::uint64_t> words;
+        // Graphs may be enabled after an eager prompt on this reader.
+        if (o.engram_device_gate && o.engram_overlap) {
+            D.gate.resize((1U + elayers) * sizeof(std::uint64_t), true);
+            words = {reinterpret_cast<std::uint64_t*>(D.gate.get()), 1U + elayers};
+        }
         D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U,
-                                                        o.engram_overlap);
-    // the job of `nrows` rows `rows` ([row][layer][column]) of the Engram layers `lis` into D.engram from row `r0` on
-    // (r0 = 1: row 0 came with a prefetch; its records stay in the re-read check)
-    const auto submit_engram = [&](const std::vector<std::uint64_t>& rows, std::uint32_t nrows, const std::vector<std::uint32_t>& lis,
-                                   std::uint32_t r0) {
-        std::vector<std::vector<std::uint64_t>> offs(lis.size());
-        std::vector<std::uint8_t*> outs(lis.size());
-        for (std::size_t i = 0; i < lis.size(); ++i) {
-            const std::uint32_t li = lis[i];
-            outs[i] = D.engram.get() + (std::size_t{li} * o.step_capacity() + r0) * erow_bytes;
-            offs[i].resize(std::size_t{nrows} * ecols);
-            for (std::uint32_t r = 0; r < nrows; ++r)
-                for (std::uint32_t k = 0; k < ecols; ++k) {
-                    const std::uint64_t row = rows[std::size_t{r} * per + std::size_t{li} * ecols + k];
-                    if (row >= m.engram_tables[li].rows) throw std::runtime_error("ds41 cuda decode: Engram row out of range");
-                    offs[i][std::size_t{r} * ecols + k] = m.engram_tables[li].file_offset + row * 264U;
-                }
-        }
-        if (m.engram_check) {
-            if (r0 == 0U) {
-                D.check_offsets = offs;
-                D.check_outs = outs;
-            } else {
-                D.check_offsets.insert(D.check_offsets.end(), offs.begin(), offs.end());
-                D.check_outs.insert(D.check_outs.end(), outs.begin(), outs.end());
-            }
-        }
-        D.engram_io->submit(std::move(offs), std::move(outs));
-    };
+                                                        o.engram_overlap, words);
+    }
     bool prefetched = false, row0 = false;
     if (D.pf_pending) {
         D.pf_pending = false;
-        const bool same = P == D.pf_position && history_token(0) == D.pf_token;
-        prefetched = R == 1U && same;
-        row0 = R > 1U && same;  // a window whose row 0 was prefetched: rows 1..R-1 follow
+        const bool same = P == D.pf_position && history_token(0) == D.pf_tokens.front();
+        prefetched = same && R == D.pf_tokens.size();
+        for (std::uint32_t r = 1; prefetched && r < R; ++r) prefetched = history_token(r) == D.pf_tokens[r];
+        row0 = R > 1U && same && D.pf_tokens.size() == 1U;  // a window whose row 0 was prefetched: rows 1..R-1 follow
         if (!prefetched && !row0) {
             // another token at this position: the prefetched rows are dropped (its job ends first: same buffer)
             const auto tw = std::chrono::steady_clock::now();
@@ -4769,7 +4788,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 result.engram_wait_seconds += waited;
                 result.engram_wait_first_seconds += waited;
             }
-            submit_engram(all, R - r0, step_li, r0);
+            D.submit_engram(m, all, R - r0, step_li, r0);
         } else {
             for (const auto li : step_li) std::memset(D.engram.get() + std::size_t{li} * o.step_capacity() * erow_bytes, 0, std::size_t{R} * erow_bytes);
         }
@@ -4792,7 +4811,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     STRIX_CUDA_CHECK(cudaEventRecord(D.start->e, st));
     if (io.before_segments) io.before_segments(st);
     for (std::size_t j = 0; j < nseg; ++j) {
-        wait_engram(cuts[j]);
+        if (!gated) wait_engram(cuts[j]);
         run_segment(j);
     }
     if (io.after_segments) io.after_segments(st);
@@ -4840,10 +4859,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         const std::uint32_t next = hcand[1];
         std::vector<std::uint64_t> rows(per);
         m.hasher->push(next, std::span<std::uint64_t>(rows.data(), per));
-        submit_engram(rows, 1U, object_li, 0U);
+        D.submit_engram(m, rows, 1U, object_li, 0U);
         D.pf_pending = true;
         D.pf_position = P + 1U;
-        D.pf_token = next;
+        D.pf_tokens.assign(1, next);
     }
     if (engram_early) wait_event(D.logits_ready->e, o.decode_spin);
 
@@ -4942,20 +4961,29 @@ void CudaPrefill::wait_io() {
 }
 
 void CudaPrefill::prefetch_engram(std::uint32_t token) {
+    prefetch_engram(std::span<const std::uint32_t>(&token, 1));
+}
+
+void CudaPrefill::prefetch_engram(std::span<const std::uint32_t> tokens) {
     auto& m = *impl_;
     const auto& o = m.o;
     const auto& c = m.cfg;
     auto* D = m.dec.get();
-    if (!D || !D->engram_io || o.engram != "file" || !o.engram_prefetch) return;
+    if (!D || !D->engram_io || !o.engram_prefetch || tokens.empty()) return;
+    if (tokens.size() > 1 && (!o.decode_graphs || !D->gate.size() || tokens.size() > o.decode_rows)) return;
     require(m.last_step_rows == 0U, "prefetch_engram after commit_window");
-    require(token < c.vocab_size, "prefetch_engram: token in the vocabulary");
-    const std::uint32_t P = m.seq0().last_T;
-    if (P + 1U >= o.max_positions) return;
+    for (auto t : tokens) require(t < c.vocab_size, "prefetch_engram: token in the vocabulary");
+    const auto P = m.seq0().last_T;
+    if (P + tokens.size() > o.max_positions || (tokens.size() == 1 && P + 1U == o.max_positions)) return;
+    std::uint32_t r0 = 0;
     if (D->pf_pending) {
-        if (D->pf_position == P && D->pf_token == token) return;  // the head step issued it already
-        D->engram_io->wait_idle();
-        D->pf_pending = false;
-        m.hasher->truncate(P);
+        if (D->pf_position == P && std::ranges::equal(D->pf_tokens, tokens)) return;
+        if (D->pf_position == P && D->pf_tokens.size() == 1 && D->pf_tokens.front() == tokens.front()) {
+            D->engram_io->wait_idle_checked();
+            r0 = 1;
+        } else {
+            D->cancel_pending_engram(m);
+        }
     }
     const std::uint32_t ecols = m.g.engram_cols, elayers = static_cast<std::uint32_t>(c.engram_layer_ids.size());
     const std::size_t per = std::size_t{elayers} * ecols, erow_bytes = std::size_t{ecols} * 264U;
@@ -4965,28 +4993,20 @@ void CudaPrefill::prefetch_engram(std::uint32_t token) {
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l)
         for (std::uint32_t li = 0; li < elayers; ++li)
             if (c.engram_layer_ids[li] == l) lis.push_back(li);
-    std::vector<std::uint64_t> rows(per);
-    m.hasher->push(token, std::span<std::uint64_t>(rows.data(), per));
-    std::vector<std::vector<std::uint64_t>> offs(lis.size());
-    std::vector<std::uint8_t*> outs(lis.size());
-    for (std::size_t i = 0; i < lis.size(); ++i) {
-        const std::uint32_t li = lis[i];
-        outs[i] = D->engram.get() + std::size_t{li} * o.step_capacity() * erow_bytes;
-        offs[i].resize(ecols);
-        for (std::uint32_t k = 0; k < ecols; ++k) {
-            const std::uint64_t row = rows[std::size_t{li} * ecols + k];
-            if (row >= m.engram_tables[li].rows) throw std::runtime_error("ds41 cuda decode: Engram row out of range");
-            offs[i][k] = m.engram_tables[li].file_offset + row * 264U;
-        }
+    const auto n = static_cast<std::uint32_t>(tokens.size()) - r0;
+    std::vector<std::uint64_t> rows(n * per);
+    try {
+        D->pf_tokens.assign(tokens.begin(), tokens.end());
+        for (std::uint32_t r = 0; r < n; ++r)
+            m.hasher->push(tokens[r0 + r], std::span<std::uint64_t>(rows.data() + r * per, per));
+        D->submit_engram(m, rows, n, lis, r0);
+    } catch (...) {
+        D->pf_pending = false;
+        m.hasher->truncate(P);
+        throw;
     }
-    if (m.engram_check) {
-        D->check_offsets = offs;
-        D->check_outs = outs;
-    }
-    D->engram_io->submit(std::move(offs), std::move(outs));
     D->pf_pending = true;
     D->pf_position = P;
-    D->pf_token = token;
 }
 
 void CudaPrefill::commit_window(std::uint32_t kept, std::uint32_t next_token) {

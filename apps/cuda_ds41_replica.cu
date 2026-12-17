@@ -788,6 +788,7 @@ int main(int argc, char** argv) {
         else if (a == "--engram-cache-mb") o.engram_cache_mb = u32();  // Engram records kept in RAM (default 512; 0 = off)
         // every Engram layer's rows of a step in one I/O queue, each layer released as its rows land, and the greedy
         // prefetch issued before the logits download (same bytes; default off pending A/B)
+        else if (a == "--engram-device-gate") o.engram_device_gate = true;
         else if (a == "--engram-overlap") o.engram_overlap = true;
         else if (a == "--no-engram-overlap") o.engram_overlap = false;
         else if (a == "--winpf-prior") winpf_prior_file = next();
@@ -1329,6 +1330,7 @@ int main(int argc, char** argv) {
         field("hc_cluster", dsrtxk_on || hc_cluster);
         field("hc_pdl", hc_pdl);
         field("engram_overlap", o.engram_overlap);
+        field("engram_device_gate", o.engram_device_gate);
         field("decode_pdl", pdl_on || o.decode_pdl);
         str("winpf_prior", winpf_prior_file);
         field("winpf_l1_cap", winpf_knobs.l1_cap); field("winpf_pmin", winpf_knobs.l1_pmin);
@@ -2968,6 +2970,7 @@ int main(int argc, char** argv) {
                     rows.insert(rows.end(), copy.begin(), copy.end());
                     k = static_cast<std::uint32_t>(copy.size());
                 }
+                if (drafted && k && window_engram_prefetch) p.prefetch_engram(rows);
                 hint_rows(rows.data() + 1, k);  // winpf: the drafts, right after the draft step
                 WindowTimes wt;
                 census_phase = phase;
@@ -4372,6 +4375,7 @@ int main(int argc, char** argv) {
                                     k=std::min(c.fixed,c.steps-at-1);
                                     for(std::uint32_t j=1;j<=k;++j)rows.push_back(d.tokens[j]);
                                 }
+                                if (k && window_engram_prefetch) p.prefetch_engram(rows);
                                 WindowTimes wt;const auto result=run_window(rows,wt);
                                 const auto accepted = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                                     std::span<const std::uint32_t>(rows).subspan(1), result.tokens));

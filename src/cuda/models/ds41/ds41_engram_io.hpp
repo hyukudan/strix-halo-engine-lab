@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -34,8 +35,9 @@ namespace strix::ds41::cuda {
 // layers' read latency). The cache then fills after the job, so a job's hits are the records cached before it.
 class EngramIoThread {
 public:
-    explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0, bool issue_all = false)
-        : reader_(reader), cache_(cache_records), issue_all_(issue_all), th_([this] { loop(); }) {}
+    explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0, bool issue_all = false,
+                            std::span<std::uint64_t> gate = {})
+        : reader_(reader), cache_(cache_records), issue_all_(issue_all), gate_(gate), th_([this] { loop(); }) {}
     ~EngramIoThread() {
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -52,6 +54,13 @@ public:
     void submit(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs) {
         std::lock_guard<std::mutex> g(mu_);
         if (busy_) throw std::logic_error("ds41 cuda decode: Engram job submitted while one is in flight");
+        if (!gate_.empty()) {
+            if (gate_.size() <= offsets.size() || generation_ == UINT64_MAX - 1)
+                throw std::logic_error("invalid Engram gate capacity or sequence");
+            // Previous consumer has completed. Clear any discarded job's abort.
+            for (std::size_t i = 1; i < gate_.size(); ++i) gate_[i] = 0;
+            gate_[0] = generation_ + 1U;
+        }
         offsets_ = std::move(offsets);
         outs_ = std::move(outs);
         error_ = nullptr;
@@ -178,6 +187,7 @@ private:
         const auto release = [&](std::size_t i) {
             for (std::size_t j = i ? miss_layer_end_[i - 1U] : 0U; j < miss_layer_end_[i]; ++j)
                 std::memcpy(outs[i] + miss_at_[j] * kRecord, miss_rows_.data() + j * kRecord, kRecord);
+            publish(i);
             {
                 std::lock_guard<std::mutex> g(mu_);
                 layers_done_.store(static_cast<std::uint32_t>(i + 1U), std::memory_order_release);
@@ -191,6 +201,11 @@ private:
         reader_.read_records_queued_staged(miss_off_, kRecord, miss_rows_.data(), miss_layer_end_, release);
         if (cache_.cap)
             for (std::size_t j = 0; j < miss_off_.size(); ++j) cache_.insert(miss_off_[j], miss_rows_.data() + j * kRecord);
+    }
+
+    void publish(std::size_t i, bool failed = false) noexcept {
+        if (!gate_.empty())
+            std::atomic_ref<std::uint64_t>(gate_[1 + i]).store(failed ? UINT64_MAX : generation_, std::memory_order_release);
     }
 
     void loop() {
@@ -223,6 +238,7 @@ private:
                             // last release (cache insertion) stays for wait_idle_checked
                     {
                         std::lock_guard<std::mutex> g(mu_);
+                        for (std::size_t i = layers_done_.load(); i < offsets.size(); ++i) publish(i, true);
                         if (!error_) error_ = err;
                         layers_done_.store(static_cast<std::uint32_t>(offsets.size()), std::memory_order_release);
                     }
@@ -237,6 +253,7 @@ private:
                 }
                 {
                     std::lock_guard<std::mutex> g(mu_);
+                    publish(i, err != nullptr);
                     if (err && !error_) error_ = err;
                     layers_done_.store(static_cast<std::uint32_t>(i + 1U), std::memory_order_release);
                 }
@@ -269,6 +286,7 @@ private:
     std::vector<std::uint8_t> miss_rows_;
     std::vector<std::size_t> miss_layer_end_;  // read_job_staged: the misses of layers [0, i] end at miss_layer_end_[i]
     bool issue_all_ = false;
+    std::span<std::uint64_t> gate_;  // target, then ready words in job order
     std::thread th_;  // last: starts after the members above exist
 };
 

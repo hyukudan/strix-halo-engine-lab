@@ -103,7 +103,8 @@ void run(const Case& c, const fs::path& path, const std::vector<std::uint8_t>& d
     const std::string n = c.name();
     const std::uint64_t size = data.size();
     FileReader reader(path, c.direct, 2);
-    EngramIoThread io(reader, c.cache ? 64U : 0U, c.staged);
+    std::uint64_t gate[kLayers + 1]{};
+    EngramIoThread io(reader, c.cache ? 64U : 0U, c.staged, gate);
     constexpr std::uint64_t kWarm = 5, kPredicted = 11, kOther = 12;
     constexpr std::size_t R = 3;  // the verify window's rows
     {   // a good job first (fills the cache when on): the failure below is not the thread's first job
@@ -116,6 +117,7 @@ void run(const Case& c, const fs::path& path, const std::vector<std::uint8_t>& d
         Buffers buf;
         submit(io, buf, kPredicted, 0, 1, size, c.fail_layer);  // the head step's prefetch of row 0
         check(throws([&] { io.wait_idle_checked(); }), n + ": failed prefetch reported where row 0 is reused");
+        check(gate[1 + c.fail_layer] == UINT64_MAX, n + ": failed layer aborts the gate");
         check(throws([&] { io.wait_idle_checked(); }), n + ": the error stays until the next submit");
         // the old drain hid it: the plain drain is for discarded jobs only and stays non-throwing
         io.wait_idle();
@@ -149,6 +151,8 @@ void run(const Case& c, const fs::path& path, const std::vector<std::uint8_t>& d
         io.wait_idle_checked();
         submit(io, buf, kPredicted, 1, R, size);
         consume(io, c.spin);
+        for (std::size_t i = 1; i <= kLayers; ++i)
+            check(gate[i] == gate[0] && gate[0] > 1, n + ": all layers published the latest job");
         check(rows_match(buf, data, kPredicted, 0, R), n + ": reused row 0 and rows 1..R-1");
     }
 }
