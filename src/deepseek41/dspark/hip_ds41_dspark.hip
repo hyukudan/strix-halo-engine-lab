@@ -1402,26 +1402,39 @@ struct DeviceDrafter::Impl {
     // than C positions, or a row of either half has a nonfinite logit (its count is not C). Both ranks decide alike:
     // same domain, and the counts of both halves are in both ranks' payloads.
     bool cand_head(std::uint32_t rows, const HeadIo& io) {
+        auto* own = cs.pay[0].data;
+        auto* peer = cs.pay[1].data;
+        const auto bytes = select_payload(rows, io.logits, own, peer);
+        if (!bytes) return false;
+        if (world > 1U) exchange(stream, own, peer, bytes);
+        read_counts(own, peer, cs.counts.data());
+        check(hipStreamSynchronize(stream), "markov cand counts");
+        if (!gate::admitted(cs.counts.data(), cs.counts.data() + block_size, rows, mcfg.C)) return false;
+        chain_payload(rows, io, own, peer);
+        return true;
+    }
+    std::size_t select_payload(std::uint32_t rows, const float* row_logits, unsigned char* own, unsigned char* peer) {
         const auto size = core + static_cast<std::uint32_t>(extra_host.size()), half = (size + 1U) / 2U;
-        if (size - half < mcfg.C) return false;
+        if (size - half < mcfg.C) return 0U;
         cand_h(half);
         const auto l = local_rows();
-        unsigned char *own = cs.pay[0].data, *peer = cs.pay[1].data;
-        const std::uint32_t mine = world == 1U ? 0U : rank, other = 1U - mine;
+        const std::uint32_t mine = world == 1U ? 0U : rank;
         if (world == 1U) {
-            cand_select(half_view(0U, half, l, io.logits), rows, 0U, own);
-            cand_select(half_view(half, size, l, io.logits), rows, 1U, peer);
+            cand_select(half_view(0U, half, l, row_logits), rows, 0U, own);
+            cand_select(half_view(half, size, l, row_logits), rows, 1U, peer);
         } else {
-            cand_select(rank == 0U ? half_view(0U, half, l, io.logits) : half_view(half, size, l, io.logits), rows, mine, own);
+            cand_select(rank == 0U ? half_view(0U, half, l, row_logits) : half_view(half, size, l, row_logits), rows, mine, own);
         }
         check(hipGetLastError(), "markov cand select");
-        if (world > 1U) exchange(stream, own, peer, mc::payload_bytes(mcfg.C, block_size, cs.hmax));
+        return mc::payload_bytes(mcfg.C, block_size, cs.hmax);
+    }
+    void read_counts(const unsigned char* own, const unsigned char* peer, std::uint32_t* counts) {
         const std::size_t counts_at = std::size_t{block_size} * mcfg.C * 4U;  // Payload::counts
-        check(hipMemcpyAsync(cs.counts.data(), own + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
-        check(hipMemcpyAsync(cs.counts.data() + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
-        check(hipStreamSynchronize(stream), "markov cand counts");
-        for (std::uint32_t k = 0; k < rows; ++k)
-            if (cs.counts[k] != mcfg.C || cs.counts[block_size + k] != mcfg.C) return false;
+        check(hipMemcpyAsync(counts, own + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
+        check(hipMemcpyAsync(counts + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
+    }
+    void chain_payload(std::uint32_t rows, const HeadIo& io, unsigned char* own, unsigned char* peer) {
+        const std::uint32_t mine = world == 1U ? 0U : rank, other = 1U - mine;
         const auto nh_own = static_cast<std::uint32_t>(cs.hid[mine].size()), nh_peer = static_cast<std::uint32_t>(cs.hid[other].size());
         const std::uint32_t nb = (2U * mcfg.C + nh_own + nh_peer + 7U) / 8U;
         for (std::uint32_t k = 0; k < rows; ++k) {
@@ -1431,7 +1444,6 @@ struct DeviceDrafter::Impl {
         }
         STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
         check(hipGetLastError(), "markov cand chain");
-        return true;
     }
     // The candidate chain admitted on the device (one rank): the same selection, chain kernels and markov rows as
     // cand_head, with no host wait; both payloads' counts go to `counts` on the stream. A refused chain writes no token
@@ -1769,9 +1781,34 @@ struct DeviceDrafter::Impl {
                 }
             }
         }
-        for (std::uint32_t i = 0; i < lanes; ++i) {
+        // A lane's domain determines its H width. Pack just its actual payload,
+        // skipping small domains (the ordinary full chain on both ranks).
+        const bool pair = world == 2U && mcfg.cand && lanes >= 2U && lanes <= 4U;
+        std::array<std::size_t, 5> offsets{};
+        const auto lane_logits = [&](std::uint32_t i, const LocalRows& local) {
             const auto& lane = pass.lanes[i];
             const auto& g = pass.groups[lane.group];
+            return b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * local.core_count;
+        };
+        if (pair) {
+            for (std::uint32_t i = 0; i < lanes; ++i) {
+                const auto& lane = pass.lanes[i];
+                select_context(lane.sequence);
+                std::optional<FullHead> full_scope;
+                if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
+                offsets[i + 1U] = offsets[i] + select_payload(lane.depth, lane_logits(i, local_rows()),
+                    cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i]);
+            }
+            if (offsets[lanes]) {
+                exchange(stream, cs.pay[0].data, cs.pay[1].data, offsets[lanes]);
+                for (std::uint32_t i = 0; i < lanes; ++i)
+                    if (offsets[i] != offsets[i + 1U])
+                        read_counts(cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i], gate_counts.slot(i));
+                check(hipStreamSynchronize(stream), "markov batch cand counts");
+            }
+        }
+        for (std::uint32_t i = 0; i < lanes; ++i) {
+            const auto& lane = pass.lanes[i];
             select_context(lane.sequence);
             std::optional<FullHead> full_scope;
             if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
@@ -1779,10 +1816,21 @@ struct DeviceDrafter::Impl {
             std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
             float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
             float* lane_confidence = b.confidence.data + lane.row0;
-            const bool lane_gated =
-                head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * local.core_count, lane_token, lane_markov,
-                                              b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence},
-                           counts_on ? gate_counts.slot(lane.request) : nullptr);
+            const HeadIo io{lane_logits(i, local), lane_token, lane_markov,
+                            b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence};
+            bool lane_gated = false;
+            if (pair) {
+                if (offsets[i] != offsets[i + 1U] && gate_counts.admitted(i, lane.depth, mcfg.C)) {
+                    // Selection of a subsequent lane may have replaced the H tables.
+                    cand_h((core + static_cast<std::uint32_t>(extra_host.size()) + 1U) / 2U);
+                    chain_payload(lane.depth, io, cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i]);
+                } else {
+                    full_chain(lane.depth, io);
+                }
+                enqueue_confidence(confidence.data, io.x, io.markov, lane.depth, io.confidence_out, stream);
+            } else {
+                lane_gated = head_chain(lane.depth, io, counts_on ? gate_counts.slot(lane.request) : nullptr);
+            }
             gated[lane.request] = static_cast<std::uint8_t>(lane_gated);
             auto* storage = reinterpret_cast<std::byte*>(replies + lane.request);
             check(hipMemcpyAsync(storage + offsetof(DraftReply, tokens), lane_token, (lane.depth + 1U) * sizeof(std::uint32_t),
@@ -2275,6 +2323,15 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     m.bstats.reason = schedule.reason;
     // Device-admitted candidate chains: lane i's counts in pinned slot i, tested once after the replies' wait.
     const bool counts_on = m.device_gate();
+    if (schedule.batched && m.world == 2U && m.mcfg.cand) {
+        std::size_t width = 0;
+        for (const auto& pass : schedule.passes)
+            if (pass.lanes.size() >= 2U && pass.lanes.size() <= 4U) width = std::max(width, pass.lanes.size());
+        m.gate_counts.reserve(width);
+        const auto bytes = width * mc::payload_bytes(m.mcfg.C, block_size, m.mcfg.H);
+        for (auto& pay : m.cs.pay)
+            if (pay.count < bytes) pay = Buffer<unsigned char>(bytes);
+    }
     if (counts_on) m.gate_counts.reserve(count);
     std::vector<std::uint8_t> gated(count, 0U);
     const auto slot = [&](std::size_t i) { return counts_on ? m.gate_counts.slot(i) : nullptr; };
