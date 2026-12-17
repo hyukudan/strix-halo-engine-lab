@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "strix/cuda/core/nvfp4_a8.hpp"
 
@@ -65,11 +67,22 @@ __device__ __forceinline__ void decode_group(uint2 c, std::uint32_t (&w)[4]) {
 // Rows GEMV. Policy: outputs() -> N; operand(n) -> Row{codes, scales, half_ts}; store(row, n, float y).
 // One warp computes OUT consecutive outputs for the RMAX-row chunk blockIdx.y of rows [0, rows). Activation codes row r at
 // a + r * a_stride (16-byte aligned, a_stride multiple of 16); deltas[b * pitch + r].
+// Optional operand-layout traits of the Policy (absent: the layout above, and the kernel's code is unchanged); they move
+// where an activation value is read, never the arithmetic:
+//   static constexpr bool kDeltasRowMajor = true: deltas[r * pitch + b] (one row's block deltas contiguous).
+//   column(n) -> first activation column of output n's K slice (a multiple of 32, equal for the OUT outputs of a warp,
+//                i.e. constant over aligned runs of OUT outputs): grouped sites whose outputs read different K slices of
+//                one activation row.
 struct Row {
     const std::uint8_t* codes;
     const std::uint8_t* scales;
     float half_ts;   // 0.5 * tensor scale
 };
+template <class P, class = void> struct DeltasRowMajor : std::false_type {};
+template <class P> struct DeltasRowMajor<P, std::void_t<decltype(P::kDeltasRowMajor)>> : std::bool_constant<P::kDeltasRowMajor> {};
+template <class P, class = void> struct HasColumn : std::false_type {};
+template <class P>
+struct HasColumn<P, std::void_t<decltype(std::declval<const P&>().column(std::uint32_t{}))>> : std::true_type {};
 template <class Policy, std::uint32_t OUT, std::uint32_t RMAX, std::uint32_t WARPS>
 __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::uint32_t rows, std::uint32_t k,
                                                               const std::int8_t* a, std::uint32_t a_stride,
@@ -78,12 +91,20 @@ __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::ui
     const std::uint32_t r0 = blockIdx.y * RMAX;
     if (r0 >= rows) return;
     rows = rows - r0 < RMAX ? rows - r0 : RMAX;
+    constexpr bool kRowMajor = DeltasRowMajor<Policy>::value;
     a += static_cast<std::uint64_t>(r0) * a_stride;
-    deltas += r0;
+    if constexpr (kRowMajor) deltas += static_cast<std::uint64_t>(r0) * pitch;
+    else deltas += r0;
     const std::uint32_t lane = threadIdx.x & 31U;
     const std::uint32_t n0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * OUT;
     const std::uint32_t outputs = p.outputs();
     if (n0 >= outputs) return;
+    if constexpr (HasColumn<Policy>::value) {
+        const std::uint32_t c = p.column(n0);
+        a += c;
+        if constexpr (kRowMajor) deltas += c / kBlock;
+        else deltas += static_cast<std::uint64_t>(c / kBlock) * pitch;
+    }
     Row op[OUT];
 #pragma unroll
     for (std::uint32_t o = 0; o < OUT; ++o) op[o] = p.operand(n0 + o < outputs ? n0 + o : n0);
@@ -106,7 +127,9 @@ __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::ui
         for (std::uint32_t r = 0; r < RMAX; ++r) {
             if (r < rows) {
                 const int4 x = *reinterpret_cast<const int4*>(a + static_cast<std::uint64_t>(r) * a_stride + g * kGroup);
-                const float delta = deltas[static_cast<std::uint64_t>(g >> 1) * pitch + r];
+                float delta;
+                if constexpr (kRowMajor) delta = deltas[static_cast<std::uint64_t>(r) * pitch + (g >> 1)];
+                else delta = deltas[static_cast<std::uint64_t>(g >> 1) * pitch + r];
 #pragma unroll
                 for (std::uint32_t o = 0; o < OUT; ++o) {
                     int dot = __dp4a(static_cast<int>(w[o][0]), x.x, 0);
