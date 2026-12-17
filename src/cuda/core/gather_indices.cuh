@@ -9,6 +9,21 @@ __global__ void gather_indices(const T* table, const unsigned* ids, T* out, unsi
         out[i] = ids[i] < limit ? table[ids[i]] : static_cast<T>(ids[i]);
 }
 
+// Single-writer mapped mailbox. The host acquires count before reading IDs.
+// Never make device progress depend on the host consuming speculative data.
+template<unsigned Capacity>
+struct RouteMailbox {
+    unsigned count;
+    unsigned ids[Capacity];
+};
+template<unsigned Capacity>
+__global__ void publish_routes(RouteMailbox<Capacity>* dst, const unsigned* ids, unsigned count) {
+    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) dst->ids[i] = ids[i];
+    __syncthreads();
+    if (!threadIdx.x)
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&dst->count), "r"(count) : "memory");
+}
+
 // Freeze only the held IDs before a provider can republish the slot table.
 template<class Lookup>
 __global__ void snapshot_slots(Lookup lookup, const unsigned* ids, int* slots, unsigned count) {

@@ -440,6 +440,7 @@ struct CudaStepIo {
     // Called by step() once its device work is enqueued, before it waits for it: caller host work that may overlap the
     // step (e.g. the previous step's records). Not called by a step that fails before that point.
     std::function<void()> after_launch;
+    std::function<void()> poll_step;  // engine-thread progress while polling completion
     // Once per execution (including graph replay), outside capture. Allows a
     // device-gated provider to fence even an incomplete sequence of segments.
     std::function<void(cudaStream_t)> before_segments, after_segments;

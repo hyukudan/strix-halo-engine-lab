@@ -3718,7 +3718,7 @@ std::uint32_t CudaPrefill::context_positions(std::size_t k) const noexcept {
 // the waits inside the captured segments. Eager steps use host waits.
 namespace {
 
-void wait_event(cudaEvent_t e, bool spin) {
+void wait_event(cudaEvent_t e, bool spin, const std::function<void()>& progress = {}) {
     if (!spin) {
         STRIX_CUDA_CHECK(cudaEventSynchronize(e));
         return;
@@ -3727,6 +3727,7 @@ void wait_event(cudaEvent_t e, bool spin) {
         const cudaError_t q = cudaEventQuery(e);
         if (q == cudaSuccess) return;
         if (q != cudaErrorNotReady) STRIX_CUDA_CHECK(q);
+        if (progress) progress();
     }
 }
 
@@ -4848,7 +4849,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // engram_overlap: the job's end and the next token's prefetch as soon as the step's work is done (hcand is stored
     // before D.done), while the logits download completes; otherwise after the last requested output
     const bool engram_early = o.engram_overlap && want_logits;
-    wait_event(want_logits && !engram_early ? D.logits_ready->e : D.done->e, o.decode_spin);
+    wait_event(want_logits && !engram_early ? D.logits_ready->e : D.done->e, o.decode_spin, io.poll_step);
     if (!use_graphs) ++cap.eager_steps;
     if (file_engram && job_li.size() == step_li.size()) {
         // every layer of the job is in already (the segments waited for each); an error after the last layer's release

@@ -2502,6 +2502,8 @@ int main(int argc, char** argv) {
         io.after_segments = [&](cudaStream_t st) { tier->finish_segments(st); };
         io.moe_site_graphs = true;
         io.after_launch = [&]() { flush_deferred(); };
+        if (disk_prefetch && tplan.three_tier && landings)
+            io.poll_step = [&]() { tier->poll_landings(); };
         std::vector<float> stream_out;
         std::uint64_t last_stream_fnv = 0;
         const std::size_t row_floats = std::size_t{4} * shape.hidden;

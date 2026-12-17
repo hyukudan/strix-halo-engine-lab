@@ -41,6 +41,15 @@ struct HipTierSite::State {
     std::array<double, layers> wait_per_row{};
     unsigned min_rows = 0;
     bool prior_enabled = false, hint_pending = false;
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // Last observed routes are already rank-local, including EP unions.
+    struct History {
+        std::array<std::uint32_t, top_k> ids{};
+        unsigned count = 0;
+    };
+    std::array<History, layers> history{};
+    bool rolling = false;
+#endif
     double bandwidth = 0;
     std::string identity;
     unsigned held = layers, local_count = experts;
@@ -161,6 +170,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    s.rolling = totals.n_disk && o.dg_landing_blocks;
+#endif
     if (!prior.empty()) {
         ts_dg_winpf_params params{};
         ts_dg_winpf_defaults(&params);
@@ -272,7 +284,12 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         // export API takes a host count and accepts no padding or empty part.
         require_hip(hipMemcpyAsync(&count, gate.routes.counts, sizeof(count), hipMemcpyDeviceToHost, queue));
         require_hip(hipStreamSynchronize(queue));
-        if (!count) return;
+        if (!count) {
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+            s.history[layer].count = 0;
+#endif
+            return;
+        }
         if (count > s.local_count || count > rows * top_k)
             throw std::runtime_error("native expert route count out of range");
         ids = gate.routes.experts;
@@ -281,6 +298,17 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
     require_ts(ts_dg_begin_layer(ctx, g, parts));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // begin_layer clears queued hints. Submit nearest first on the owner
+    // thread, before the first part export, while the layer token is open.
+    if (s.rolling) {
+        for (unsigned ahead = 1; ahead <= 2 && layer + ahead < layers; ++ahead) {
+            const auto& hint = s.history[layer + ahead];
+            if (hint.count)
+                require_ts(ts_dg_landing_hint(ctx, layer + ahead, hint.ids.data(), hint.count));
+        }
+    }
+#endif
     s.hint_pending = false;
     require_ts(ts_dg_enqueue_begin(ctx, stream));
     for (int p = 0; p < parts; ++p) {
@@ -297,8 +325,17 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         ds41::enqueue_routes_product(w.down_format, down, stream);
     }
     require_ts(ts_dg_enqueue_end_layer(ctx, stream));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // Bound advice to one row and reuse the existing end-of-layer fence.
+    auto& history = s.history[layer];
+    const unsigned saved = s.rolling ? std::min(count, top_k) : 0U;
+    if (saved) require_hip(hipMemcpyAsync(history.ids.data(), ids, saved * sizeof(*ids), hipMemcpyDeviceToHost, queue));
+#endif
     require_hip(hipStreamSynchronize(queue));
     require_ts(ts_dg_end_rows(ctx, rows));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    history.count = saved;
+#endif
     require_ts(ts_stats_dg(ctx, &after));
     // Use exposed wall wait, not the summed durations of overlapped reads.
     if (rows && after.disk_wait_ns > before.disk_wait_ns)

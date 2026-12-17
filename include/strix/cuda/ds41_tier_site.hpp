@@ -173,6 +173,7 @@ public:
     [[nodiscard]] bool winpf() const noexcept;
 
     void begin_token(cudaStream_t stream);
+    void poll_landings();
     void finish_segments(cudaStream_t stream);
     void abort_token() noexcept;  // terminal: closes the context without accepting partial exports
     // After the step returned: ts_end (service, boundary, write-backs). Throws if the token was refused.

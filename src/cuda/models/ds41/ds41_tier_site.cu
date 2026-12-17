@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <atomic>
 #include <deque>
 #include <random>
 #include <type_traits>
@@ -254,6 +255,11 @@ struct TierSite::Impl {
     }
 
     DeviceBuffer<std::uint32_t> d_pred;
+    using Hint = ::strix::cuda::core::RouteMailbox<kMaxPred>;
+    Handle<Hint*, cudaFreeHost> hints;
+    Hint* device_hints = nullptr;
+    unsigned next_hint = 2;
+    std::uint64_t hint_ids = 0;
     DeviceBuffer<float> d_scores, d_pred_w;
     DeviceBuffer<std::uint8_t> rot_lut_ws_buf;  // allocated only when s.is_rot_lut(); stable across CUDA Graph replays
     RotLutWorkspace rot_lut_ws;
@@ -486,6 +492,13 @@ struct TierSite::Impl {
 #ifdef SS_DG_LANDING
             so.dg_landing_blocks = o.disk_prefetch ? o.disk_landings : 0U;
             so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+            // Grouped/permuted sites only expose a logical L+1 router.
+            if (so.dg_landing_blocks && native && !physical.size() && L > 2) {
+                STRIX_CUDA_CHECK(cudaHostAlloc(&hints.value, L * sizeof(Hint), cudaHostAllocMapped));
+                STRIX_CUDA_CHECK(cudaHostGetDevicePointer(&device_hints, hints.value, 0));
+            }
+#endif
 #endif
             so.dg_disk_staging = o.disk_staging;
 #if defined(SS_DG_DISK_QUEUE_ADAPT) && defined(SS_DG_DISK_QUEUE_AUTO)
@@ -788,6 +801,16 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
             route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
             ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()), "enqueue predict");
+            if (m.device_hints && l + 2U < m.L) {
+                // Reuse side scratch only after the promised L+1 export.
+                // Bound speculative file traffic to the strongest two
+                // predictions per row. L+1 keeps the full configured width.
+                const unsigned width = std::min(2U, m.predict);
+                route_other(l + 2U, width, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
+                ::strix::cuda::core::publish_routes<<<1, kMaxPred, 0, m.side.get()>>>(
+                    m.device_hints + l + 2U, pred, rows * width);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+            }
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
         }
         const unsigned* permutation = m.physical.size() ? m.physical.get() + l * s.experts : nullptr;
@@ -1045,11 +1068,31 @@ void TierSite::begin_token(cudaStream_t stream) {
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
     if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     m.release_prompt();
+    if (m.device_hints) {
+        m.next_hint = 2;
+        for (unsigned g = 2; g < m.L; ++g) m.hints.value[g].count = 0;
+    }
     if (!m.resident()) ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
     m.step = stream;
     m.fenced = false;
     if (!m.resident()) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
+}
+
+void TierSite::poll_landings() {
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    auto& m = *impl_;
+    if (!m.device_hints || !m.in_token || !m.predict) return;
+    // The side stream publishes in order, including on graph replay.
+    while (m.next_hint < m.L) {
+        auto& hint = m.hints.value[m.next_hint];
+        const auto n = std::atomic_ref<unsigned>(hint.count).load(std::memory_order_acquire);
+        if (!n) break;
+        ts_check(ts_dg_landing_hint(m.c, m.next_hint, hint.ids, n), "rolling landing");
+        m.hint_ids += n;
+        ++m.next_hint;
+    }
+#endif
 }
 
 void TierSite::finish_segments(cudaStream_t stream) {
@@ -1285,6 +1328,7 @@ std::string TierSite::tier3_json() const {
     j << ",\"landing_issued\":" << s.landing_issued << ",\"landing_promoted\":" << s.landing_promoted
       << ",\"landing_late\":" << s.landing_late << ",\"landing_dropped_full\":" << s.landing_dropped_full;
 #endif
+    if (m.device_hints) j << ",\"landing_l2_ids_submitted\":" << m.hint_ids;
     if (!m.prompt_layers.empty() || m.native_act.size())
         j << ",\"prompt_prefetches\":" << m.prompt_prefetches
           << ",\"prompt_prefetch_declines\":" << m.prompt_prefetch_declines;
