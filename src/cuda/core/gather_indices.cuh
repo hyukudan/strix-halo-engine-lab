@@ -9,6 +9,13 @@ __global__ void gather_indices(const T* table, const unsigned* ids, T* out, unsi
         out[i] = ids[i] < limit ? table[ids[i]] : static_cast<T>(ids[i]);
 }
 
+// Freeze only the held IDs before a provider can republish the slot table.
+template<class Lookup>
+__global__ void snapshot_slots(Lookup lookup, const unsigned* ids, int* slots, unsigned count) {
+    for (unsigned i = threadIdx.x; i < count; i += blockDim.x)
+        slots[ids[i]] = lookup(ids[i]);
+}
+
 // One block builds the physical union. Bit limit is the invalid-ID sentinel.
 __global__ void gather_index_set(const unsigned* table, const unsigned* ids, unsigned* bits,
                                  unsigned count, unsigned limit) {
