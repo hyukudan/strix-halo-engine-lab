@@ -63,6 +63,17 @@ struct Groups {
     std::uint32_t max_union = 0;
 };
 
+// Single-pass ordered combine. order contains absolute raw slots in ascending
+// expert order. The optional four-stream HC output can alias its residual.
+struct Combine {
+    const float *shared, *weights;
+    const std::uint32_t *order, *low_counts;
+    std::uint32_t top_k;
+    float* out;
+    const float *hc_residual, *hc_mixes;
+    float *hc_out, *hc_pre_carry;
+};
+
 struct View {
     Table table;
     Groups groups;
@@ -81,6 +92,7 @@ struct Scratch {
     float* gate_up_part = nullptr;
     std::uint16_t* down_in = nullptr;
     float* down_part = nullptr;
+    std::uint32_t* inverse = nullptr;  // [slot] -> grouped entry
 };
 [[nodiscard]] std::size_t workspace_bytes(const Table& t, std::uint32_t entries) noexcept;
 [[nodiscard]] Scratch scratch_views(const Table& t, std::uint32_t entries, void* workspace) noexcept;
@@ -88,5 +100,9 @@ struct Scratch {
 // Throws std::invalid_argument on a geometry the kernels do not cover.
 void validate(const Table& t);
 void enqueue(const View& v, cudaStream_t stream);
+// Instead of enqueue: production through down partials, then the shared
+// expert join on the caller's stream, then the fused finish (no raw slots).
+void enqueue_partials(const View& v, cudaStream_t stream);
+void enqueue_combine(const View& v, const Combine& c, cudaStream_t stream);
 
 }  // namespace strix::cuda::core::trellis_experts

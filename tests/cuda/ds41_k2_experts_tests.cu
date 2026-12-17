@@ -428,9 +428,39 @@ std::vector<float> site_y(const std::filesystem::path& dir, unsigned pass_rows, 
     s.raw = raw.p;
     s.y = y.p;
     s.x_f32 = dx.p;
+    // Exercise aliasing HC expansion and carry on the single-pass path.
+    Dev<float> residual(shared.size() * 4U), mixes(rows * 24U), carry(rows * 4U);
+    std::vector<float> res(shared.size() * 4U), mix(rows * 24U);
+    for (std::size_t i = 0; i < res.size(); ++i) res[i] = x[(i * 13U) % x.size()];
+    for (std::size_t i = 0; i < mix.size(); ++i) mix[i] = shared[i % shared.size()];
+    residual.put(res);
+    mixes.put(mix);
+    s.hc_residual = s.hc_out = residual.p;
+    s.hc_mixes = mixes.p;
+    s.hc_pre_carry = carry.p;
     k.enqueue(s);
     CK(cudaDeviceSynchronize());
-    return y.get();
+    const auto out = y.get(), expanded = residual.get(), pre = carry.get();
+    for (unsigned r = 0; r < rows; ++r) {
+        const auto* m = mix.data() + r * 24U;
+        for (unsigned q = 0; q < 4; ++q) {
+            if (pre[r * 4U + q] != m[q]) std::exit(1);
+            for (unsigned n = 0; n < H; ++n) {
+                volatile float sum = 0.0F;
+                for (unsigned j = 0; j < 4; ++j) {
+                    volatile float term = m[8U + j * 4U + q] * res[(r * 4U + j) * H + n];
+                    sum = sum + term;
+                }
+                volatile float term = m[4U + q] * out[r * H + n];
+                const float expected = term + sum;
+                if (std::memcmp(&expected, &expanded[(r * 4U + q) * H + n], sizeof(float))) {
+                    std::fprintf(stderr, "HC mismatch row %u stream %u channel %u\n", r, q, n);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    return out;
 }
 
 // (shared + low) + high per row over the slots in ascending expert id, low = id < experts / 2; each step one product

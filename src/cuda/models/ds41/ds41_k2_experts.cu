@@ -163,6 +163,10 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
     rv.split = E / 2U;
     rv.scratch = static_cast<std::uint32_t*>(m.scratch.p);
     rv.out = m.all.r;
+    const auto join_shared = [&] {
+        if (site.shared_expert) site.shared_expert(st);
+        else if (site.shared_join) ok(cudaStreamWaitEvent(st, site.shared_join, 0), "shared join");
+    };
     enqueue_moe_routes(rv, st);
     for (std::uint32_t p0 = 0; p0 < R; p0 += pass_rows) {
         const std::uint32_t n = std::min(pass_rows, R - p0);
@@ -190,10 +194,16 @@ void K2Experts::enqueue(const CudaMoeSite& site) const {
         v.limit = o.limit;
         v.raw = site.raw + std::size_t{p0} * K * H;
         v.workspace = work;
+        if (n == R) {
+            tx::enqueue_partials(v, st);
+            join_shared();
+            tx::enqueue_combine(v, {site.shared, site.weights, use.order, use.low_counts, K, site.y,
+                                    site.hc_residual, site.hc_mixes, site.hc_out, site.hc_pre_carry}, st);
+            return;
+        }
         tx::enqueue(v, st);
     }
-    if (site.shared_expert) site.shared_expert(st);
-    else if (site.shared_join) ok(cudaStreamWaitEvent(st, site.shared_join, 0), "shared join");
+    join_shared();
     MoeCombineView c;
     c.raw = site.raw;
     c.shared = site.shared;

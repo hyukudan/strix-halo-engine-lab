@@ -54,13 +54,14 @@ __device__ __forceinline__ void h128(float (&v)[4], unsigned lane) {
 
 // Warp w of the launch -> (entry i, matrix m of {gate, up}, 128-block b) of the gate / up inputs.
 __global__ void input_kernel(Table t, const std::uint32_t* rows, const std::uint32_t* slots, const std::uint32_t* ids, const float* x,
-                             unsigned entries, std::uint16_t* out) {
+                             unsigned entries, std::uint16_t* out, std::uint32_t* inverse) {
     const unsigned lane = threadIdx.x & 31U;
     const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
     const unsigned nb = t.hidden / 128U;
     if (warp >= entries * 2U * nb) return;  // whole warps
     const unsigned b = warp % nb, mi = warp / nb, m = mi % 2U, i = mi / 2U;
     const unsigned e = ids[slots[i]];
+    if (inverse && m == 0U && b == 0U && lane == 0U) inverse[slots[i]] = i;
     const float* xr = x + std::size_t{rows[i]} * t.hidden;
     const std::uint16_t* suh = (m == 0U ? t.suh[0] : t.suh[1]) + std::size_t{e} * t.hidden;  // no indexed param copy
     float v[4];
@@ -320,15 +321,11 @@ __global__ void finish_gate_up_kernel(Table t, const std::uint32_t* slots, const
     for (int j = 0; j < 4; ++j) down_in[std::size_t{i} * I + b * 128U + lane + 32U * static_cast<unsigned>(j)] = fh(act[j]);
 }
 
-// Warp -> (entry i, 128-block b of H): the down finish into the entry's raw slot.
-template <bool Mixed = false>
-__global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const std::uint32_t* ids, unsigned entries, const float* part,
-                                   float* raw, const std::uint32_t* begins, const std::uint32_t* counts) {
-    const unsigned lane = threadIdx.x & 31U;
-    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
-    const unsigned H = t.hidden, nb = H / 128U;
-    if (warp >= entries * nb) return;
-    const unsigned b = warp % nb, i = warp / nb;
+template <bool Mixed>
+__device__ __forceinline__ void down_values(Table t, const std::uint32_t* ids, unsigned entries, const float* part,
+                                            const std::uint32_t* begins, const std::uint32_t* counts, unsigned i,
+                                            unsigned slot, unsigned b, float (&y)[4]) {
+    const unsigned H = t.hidden, lane = threadIdx.x & 31U;
     unsigned S = t.down_splits;
     if constexpr (Mixed) {
         if (mma_entry(begins, counts, i, t.mma_min_rows)) S = 1U;
@@ -336,8 +333,8 @@ __global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const st
         (void)begins;
         (void)counts;
     }
-    const unsigned slot = slots[i], e = ids[slot];
-    float y[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // splits outermost, each output summed in split order
+    const unsigned e = ids[slot];
+    for (float& value : y) value = 0.0F;  // each output summed in split order
     const float* pd = part + std::size_t{i} * H + b * 128U + lane;
 #pragma unroll 4
     for (unsigned s = 0; s < S; ++s) {
@@ -349,7 +346,67 @@ __global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const st
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned n = b * 128U + lane + 32U * static_cast<unsigned>(j);
-        raw[std::size_t{slot} * H + n] = __fmul_rn(y[j], hf(t.svh[2][std::size_t{e} * H + n]));
+        y[j] = __fmul_rn(y[j], hf(t.svh[2][std::size_t{e} * H + n]));
+    }
+}
+
+// Warp -> (entry i, 128-block b of H): the down finish into the entry's raw slot.
+template <bool Mixed = false>
+__global__ void finish_down_kernel(Table t, const std::uint32_t* slots, const std::uint32_t* ids, unsigned entries, const float* part,
+                                   float* raw, const std::uint32_t* begins, const std::uint32_t* counts) {
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
+    const unsigned H = t.hidden, nb = H / 128U;
+    if (warp >= entries * nb) return;
+    const unsigned b = warp % nb, i = warp / nb;
+    float y[4];
+    down_values<Mixed>(t, ids, entries, part, begins, counts, i, slots[i], b, y);
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) raw[std::size_t{slots[i]} * H + b * 128U + lane + 32U * j] = y[j];
+}
+
+// A warp owns a row's 128 channels across all slots. Only the indexing
+// changes: finish every slot before weighting, and fold each half from +0.
+template <bool Mixed>
+__global__ void finish_combine_kernel(View v, Combine c, Scratch s) {
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5U;
+    const unsigned H = v.table.hidden, nb = H / 128U, r = warp / nb, b = warp % nb;
+    if (r >= v.entries / c.top_k) return;
+    float low[4] = {}, high[4] = {};
+    for (unsigned k = 0; k < c.top_k; ++k) {
+        const unsigned slot = c.order[r * c.top_k + k];
+        float y[4];
+        down_values<Mixed>(v.table, v.ids, v.entries, s.down_part, v.groups.begins, v.groups.counts,
+                           s.inverse[slot], slot, b, y);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const float term = __fmul_rn(c.weights[slot], y[j]);
+            if (k < c.low_counts[r]) low[j] = __fadd_rn(low[j], term);
+            else high[j] = __fadd_rn(high[j], term);
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned n = b * 128U + (threadIdx.x & 31U) + 32U * j;
+        const auto i = std::size_t{r} * H + n;
+        const float y = __fadd_rn(__fadd_rn(c.shared[i], low[j]), high[j]);
+        c.out[i] = y;
+        if (c.hc_out) {
+            const float* mix = c.hc_mixes + std::size_t{r} * 24U;
+            const auto base = std::size_t{r} * 4U * H;
+            float expanded[4];
+#pragma unroll
+            for (unsigned q = 0; q < 4; ++q) {
+                float sum = 0.0F;
+#pragma unroll
+                for (unsigned l = 0; l < 4; ++l)
+                    sum = __fadd_rn(sum, __fmul_rn(mix[8U + l * 4U + q], c.hc_residual[base + l * H + n]));
+                expanded[q] = __fadd_rn(__fmul_rn(mix[4U + q], y), sum);
+                if (c.hc_pre_carry && !n) c.hc_pre_carry[std::size_t{r} * 4U + q] = mix[q];
+            }
+#pragma unroll
+            for (unsigned q = 0; q < 4; ++q) c.hc_out[base + q * H + n] = expanded[q];
+        }
     }
 }
 
@@ -359,7 +416,7 @@ unsigned warp_blocks(std::size_t warps) { return static_cast<unsigned>((warps * 
 
 std::size_t workspace_bytes(const Table& t, std::uint32_t entries) noexcept {
     const std::size_t E = entries, H = t.hidden, I = t.inter;
-    return align256(2U * E * H * 2U) + align256(2U * t.gate_splits * E * I * 4U) + align256(E * I * 2U) + align256(std::size_t{t.down_splits} * E * H * 4U);
+    return align256(2U * E * H * 2U) + align256(2U * t.gate_splits * E * I * 4U) + align256(E * I * 2U) + align256(std::size_t{t.down_splits} * E * H * 4U) + align256(E * sizeof(unsigned));
 }
 
 Scratch scratch_views(const Table& t, std::uint32_t entries, void* workspace) noexcept {
@@ -373,6 +430,8 @@ Scratch scratch_views(const Table& t, std::uint32_t entries, void* workspace) no
     s.down_in = reinterpret_cast<std::uint16_t*>(p);
     p += align256(E * I * 2U);
     s.down_part = reinterpret_cast<float*>(p);
+    p += align256(std::size_t{t.down_splits} * E * H * 4U);
+    s.inverse = reinterpret_cast<std::uint32_t*>(p);
     return s;
 }
 
@@ -392,14 +451,14 @@ void validate(const Table& t) {
     if (smem_gate > 48U * 1024U || smem_down > 48U * 1024U) fail("split inputs exceed 48 KiB of shared memory");
 }
 
-void enqueue(const View& v, cudaStream_t stream) {
+static void project(const View& v, cudaStream_t stream, bool fused) {
     const Table& t = v.table;
     validate(t);
     if (v.entries == 0U) return;
     if (v.groups.max_union == 0U || v.groups.max_union > 32767U) throw std::invalid_argument("trellis experts: max_union 1..32767");
     const Scratch s = scratch_views(t, v.entries, v.workspace);
     input_kernel<<<warp_blocks(std::size_t{v.entries} * 2U * (t.hidden / 128U)), kFinishThreads, 0, stream>>>(
-        t, v.groups.rows, v.groups.slots, v.ids, v.x, v.entries, s.gate_up_in);
+        t, v.groups.rows, v.groups.slots, v.ids, v.x, v.entries, s.gate_up_in, fused ? s.inverse : nullptr);
     check(cudaGetLastError(), "input");
     CoreArgs a;
     a.t = t;
@@ -448,6 +507,27 @@ void enqueue(const View& v, cudaStream_t stream) {
         grouped_mma<true><<<dim3(grid_d.x, 1U, grid_d.z), kWarps * 32U, 0, stream>>>(a);
     }
     check(cudaGetLastError(), "down");
+}
+
+void enqueue_partials(const View& v, cudaStream_t stream) { project(v, stream, true); }
+
+void enqueue_combine(const View& v, const Combine& c, cudaStream_t stream) {
+    if (!v.entries) return;
+    if (!c.top_k || v.entries % c.top_k || (c.hc_out && (!c.hc_residual || !c.hc_mixes)))
+        throw std::invalid_argument("trellis experts: invalid combine geometry or HC inputs");
+    const auto s = scratch_views(v.table, v.entries, v.workspace);
+    const auto blocks = warp_blocks(std::size_t{v.entries / c.top_k} * (v.table.hidden / 128U));
+    if (v.table.mma_min_rows) finish_combine_kernel<true><<<blocks, kFinishThreads, 0, stream>>>(v, c, s);
+    else finish_combine_kernel<false><<<blocks, kFinishThreads, 0, stream>>>(v, c, s);
+    check(cudaGetLastError(), "down combine");
+}
+
+void enqueue(const View& v, cudaStream_t stream) {
+    project(v, stream, false);
+    if (!v.entries) return;
+    const auto& t = v.table;
+    const auto s = scratch_views(t, v.entries, v.workspace);
+    const bool mixed = t.mma_min_rows != 0U;
     const unsigned fd = warp_blocks(std::size_t{v.entries} * (t.hidden / 128U));
     if (!mixed)
         finish_down_kernel<<<fd, kFinishThreads, 0, stream>>>(t, v.groups.slots, v.ids, v.entries, s.down_part, v.raw, nullptr, nullptr);

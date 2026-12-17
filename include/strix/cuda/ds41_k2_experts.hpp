@@ -3,9 +3,10 @@
 // codec as the HIP path; FAST lever decode_k2_experts, default OFF). The layers' images live on the device; every
 // routed-expert site of the CUDA object (CudaPrefillOptions::routed_site: run() chunks and step() sites) runs
 // - the engine's routes (enqueue_moe_routes), split in passes of at most pass_rows rows;
-// - the shared CUDA trellis experts (src/cuda/core/trellis_experts.hpp) into the raw slot vectors;
+// - the shared CUDA trellis experts (src/cuda/core/trellis_experts.hpp) through down partials;
 // - the shared expert (site.shared_expert, or the wait for site.shared_join);
-// - the engine's combine (enqueue_moe_combine: (shared + low) + high, ascending expert id, with the site's hc fields).
+// - the fused down finish and (shared + low) + high in ascending expert order, including optional HC expansion.
+// Multiple passes materialize raw slots and use enqueue_moe_combine after all passes.
 // The object then reads no GGUF routed-expert bytes (bind() sets every tier to file, no slots, no streamer).
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/ds41_k2_experts.hpp"
