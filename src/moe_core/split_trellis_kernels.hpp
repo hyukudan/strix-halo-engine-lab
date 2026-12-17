@@ -632,10 +632,38 @@ __device__ __forceinline__ void tile(const _Float16* a_row, const std::uint32_t 
         acc[r] = STRIX_HIP_WMMA_F16(__builtin_bit_cast(Half16, __builtin_shufflevector(lo[r], hi[r], 0, 1, 2, 3, 4, 5, 6, 7)), bv, acc[r]);
 }
 
+// Fold one H128 into the two 64-channel stage buffers. Each wave owns whole
+// rows so every butterfly has all lanes active, including on short chunks.
+struct RoutedInput {
+    const float* x;
+    unsigned top_k;
+};
+struct FoldedRows {
+    RoutedInput input;
+    const std::uint32_t* order;
+    const std::uint16_t* suh;
+};
+
+template <unsigned Rows>
+__device__ __forceinline__ void stage_pair(FoldedRows a, unsigned hidden, unsigned n, unsigned begin, _Float16* stage) {
+    const unsigned lane = threadIdx.x & 31U;
+#pragma unroll 1
+    for (unsigned r = threadIdx.x >> 5U; r < Rows; r += kWaves) {
+        float v[4] = {};
+        if (r < n) {
+            const std::size_t row = a.order[r] / a.input.top_k;
+            transform_values_batched(a.input.x + row * hidden, a.suh, begin, lane, v);
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j)
+            stage[(j / 2U * kRows + r) * kPitch + lane + (j % 2U) * 32U] = static_cast<_Float16>(v[j]);
+    }
+}
+
 // acc[r] (+)= rows [16 r, 16 r + 16) of A times weight tile column `col` over all kt k tiles of one matrix, r < RT. A: n
 // rows of kt * 16 halves at a + r * a_stride (rows n .. 16 RT - 1 are staged as zeros). The whole CTA calls it (barriers).
-template <int Bits, unsigned RT>
-__device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, const _Float16* a,
+template <int Bits, unsigned RT, class A>
+__device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, A a,
                                             std::size_t a_stride, unsigned n, _Float16* stage, Float8 (&acc)[4]) {
     using Reader = core::trellis::Fragment<Bits>;
     const unsigned t = threadIdx.x, lane = t & 31U, c = lane & 15U, upper = lane >> 4U;
@@ -649,13 +677,16 @@ __device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned out
         for (int i = 0; i < Reader::kLoads; ++i) words[i] = tiles[k * pitch + static_cast<unsigned>(reader.word(i))];
     };
     const unsigned rows = RT * 16U, stages = kt / 4U;
+    constexpr bool folded = std::is_same_v<A, FoldedRows>;
     Word4 pre[2];
     auto load = [&](unsigned s) {
 #pragma unroll
         for (unsigned i = 0; i < 2U; ++i) {
             const unsigned idx = t + kThreads * i, r = idx >> 3U, q = idx & 7U;
             pre[i] = Word4{0U, 0U, 0U, 0U};
-            if (r < n) pre[i] = *reinterpret_cast<const Word4*>(a + r * a_stride + s * kStage + q * 8U);
+            if constexpr (!folded) {
+                if (r < n) pre[i] = *reinterpret_cast<const Word4*>(a + r * a_stride + s * kStage + q * 8U);
+            }
         }
     };
     auto store = [&](unsigned buf) {
@@ -668,16 +699,26 @@ __device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned out
     std::uint32_t raw[2][Reader::kLoads];
     issue(0U, raw[0]);
     issue(2U, raw[1]);
-    load(0U);
-    store(0U);
-    __syncthreads();
+    if constexpr (!folded) {
+        load(0U);
+        store(0U);
+        __syncthreads();
+    }
     for (unsigned s = 0; s < stages; ++s) {
         // Next stage's words and A rows in flight during this stage (the last stage re-reads its own: never stored).
         const unsigned sn = s + 1U < stages ? s + 1U : s;
         std::uint32_t next[2][Reader::kLoads];
         issue(4U * sn, next[0]);
         issue(4U * sn + 2U, next[1]);
-        load(sn);
+        if constexpr (folded) {
+            // The loop-end barrier retires all reads before reusing both buffers.
+            if ((s & 1U) == 0U) {
+                stage_pair<rows>(a, kt * 16U, n, s * kStage, stage);
+                __syncthreads();
+            }
+        } else {
+            load(sn);
+        }
         const _Float16* a_row = stage + (s & 1U) * (kRows * kPitch) + c * kPitch;
 #pragma unroll
         for (unsigned p = 0; p < 2U; ++p) {
@@ -693,7 +734,9 @@ __device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned out
             tile<RT>(a_row + 32U * p, even, acc);
             tile<RT>(a_row + 32U * p + 16U, odd, acc);
         }
-        if (s + 1U < stages) store((s + 1U) & 1U);
+        if constexpr (!folded) {
+            if (s + 1U < stages) store((s + 1U) & 1U);
+        }
 #pragma unroll
         for (unsigned p = 0; p < 2U; ++p)
 #pragma unroll
@@ -703,8 +746,8 @@ __device__ __forceinline__ void matrix_rows(const std::uint32_t* w, unsigned out
 }
 
 // matrix_rows for the chunk's rt = ceil(n / 16) row tiles (uniform): one branch-free K loop per row tile count.
-template <int Bits>
-__device__ __forceinline__ void matrix(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, const _Float16* a,
+template <int Bits, class A>
+__device__ __forceinline__ void matrix(const std::uint32_t* w, unsigned output, unsigned kt, unsigned col, A a,
                                        std::size_t a_stride, unsigned n, unsigned rt, _Float16* stage, Float8 (&acc)[4]) {
     switch (rt) {
     case 1: matrix_rows<Bits, 1>(w, output, kt, col, a, a_stride, n, stage, acc); break;
@@ -746,8 +789,8 @@ __global__ __launch_bounds__(wmma_prefill::kThreads) void wmma_transform_kernel(
 }
 
 // grid (local / 128, max_chunks), block kThreads.
-template <class Layer, int Bits>
-__global__ __launch_bounds__(wmma_prefill::kThreads) __attribute__((amdgpu_waves_per_eu(wmma_prefill::kWavesPerSimd))) void wmma_gate_up_kernel(Layer L, RouteChunks rc, float limit, const _Float16* xt,
+template <class Layer, int Bits, class Input>
+__global__ __launch_bounds__(wmma_prefill::kThreads) __attribute__((amdgpu_waves_per_eu(wmma_prefill::kWavesPerSimd))) void wmma_gate_up_kernel(Layer L, RouteChunks rc, float limit, Input xt,
                                                                                _Float16* h) {
     using namespace wmma_prefill;
     __shared__ __attribute__((aligned(16))) _Float16 lds[kStageHalves];
@@ -758,13 +801,25 @@ __global__ __launch_bounds__(wmma_prefill::kThreads) __attribute__((amdgpu_waves
     const auto rt = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>((n + 15U) / 16U)));
     const unsigned col = block * kWaves + wave, kt = L.hidden / 16U;
     const std::size_t stride = 2U * static_cast<std::size_t>(L.hidden);
-    const _Float16* a = xt + static_cast<std::size_t>(first) * stride;
+    constexpr bool folded = std::is_same_v<Input, RoutedInput>;
+    const _Float16* a = nullptr;
+    if constexpr (!folded) a = xt + static_cast<std::size_t>(first) * stride;
     Float8 gate[4] = {}, up[4] = {};
     with_matrix<Layer, Bits>(L, L.gate, e, 0U, 0, [&](auto k, const std::uint32_t* w) {
-        matrix<decltype(k)::value>(w, L.local, kt, col, a, stride, n, rt, lds, gate);
+        if constexpr (folded) {
+            const FoldedRows rows{xt, rc.order + first, L.gate_suh + static_cast<std::size_t>(e) * L.hidden};
+            matrix<decltype(k)::value>(w, L.local, kt, col, rows, stride, n, rt, lds, gate);
+        } else {
+            matrix<decltype(k)::value>(w, L.local, kt, col, a, stride, n, rt, lds, gate);
+        }
     });
     with_matrix<Layer, Bits>(L, L.up, e, 1U, 0, [&](auto k, const std::uint32_t* w) {
-        matrix<decltype(k)::value>(w, L.local, kt, col, a + L.hidden, stride, n, rt, lds, up);
+        if constexpr (folded) {
+            const FoldedRows rows{xt, rc.order + first, L.up_suh + static_cast<std::size_t>(e) * L.hidden};
+            matrix<decltype(k)::value>(w, L.local, kt, col, rows, stride, n, rt, lds, up);
+        } else {
+            matrix<decltype(k)::value>(w, L.local, kt, col, a + L.hidden, stride, n, rt, lds, up);
+        }
     });
     // Epilogue per row tile: the gate and up sums of the 16 rows x 128 outputs into LDS, then each wave finishes two rows.
     float* gs = reinterpret_cast<float*>(lds);
