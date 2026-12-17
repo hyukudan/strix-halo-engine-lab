@@ -126,7 +126,7 @@ void test_layer(c::TensorFile& f, std::uint32_t layer, bool timing, cudaStream_t
     const auto gu = tile(f, {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"}, 2U * I, H, guw, s);
     const auto down = tile(f, {p + "ffn_down_shexp.weight"}, H, I, dw, s);
     c::DeviceBuffer<std::uint8_t> flush(timing ? 256U << 20 : 0U);
-    for (const auto R : {1U, 2U, 4U, 6U, 8U, 9U, 16U}) {
+    for (const auto R : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U}) {
         c::Workspace ws(64U << 20);
         const auto floats = [&](std::size_t n) { return ws.take<float>(n); };
         const auto put = [&](std::vector<float> v) {
@@ -255,7 +255,7 @@ void test_chain(c::TensorFile& f, cudaStream_t s) {
     const auto g = core.geometry();
     auto& b = core.buffers();
     struct Tap { std::string label; std::vector<float> values; };
-    for (const auto rows : {1U, 4U, 8U}) {
+    for (const auto rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
         core.set_rows(rows);
         const auto attention = random_values(std::size_t{rows} * g.q_out, 0.1F);
         const std::vector<std::uint8_t> engram(std::size_t{rows} * g.engram_cols * 264U, 0x38U);

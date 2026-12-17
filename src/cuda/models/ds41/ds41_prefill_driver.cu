@@ -4435,7 +4435,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             if (onfly) enqueue_shared_expert_nvfp4(e, w.gate_up4.view(), w.down4.view(), s);
             else if (fast_prompt) fdn::enqueue_shared_expert(e, s);
             else if (pq8_prompt) pk::enqueue_shared_expert(e, s);
-            else if (o.decode_fuse_shared && R == 1U) enqueue_shared_expert_fused(e, s);
+            else if (o.decode_fuse_shared && R <= 8U) enqueue_shared_expert_fused(e, s);
             else enqueue_shared_expert(e, s);
         };
         if (shared_fork) {

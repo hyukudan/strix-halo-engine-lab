@@ -210,7 +210,7 @@ struct CudaPrefillOptions {
     // stop layer, io); the bucket bounds the indexer launches (blocks past a row's count exit at once: same bits).
     // Exact launch fusions of decode sites only (qualified bitwise on sm_120; PDL self-gates on sm_90+).
     bool decode_fuse_hc = true;
-    bool decode_fuse_shared = true;  // two-launch shared at R1; wider rows retain the legacy plan
+    bool decode_fuse_shared = true;  // two-launch shared for decode and verify through R8
     // router of decode steps (and the predictor's route_other) as one launch with the weight rows streamed at full
     // width and the selection in the last block (cuda_ds41_router_v2.hpp, same bits); rows 1..8
     bool decode_router_v2 = true;

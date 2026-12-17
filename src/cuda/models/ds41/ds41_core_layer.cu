@@ -412,7 +412,7 @@ void LayerCore::ffn_core(std::uint32_t layer, cudaStream_t s) {
     e.x.rows = rows_;
     e.out = b_.shared.get();
     e.workspace = b_.workspace.get();
-    if (fuse_shared_ && rows_ == 1U) enqueue_shared_expert_fused(e, s);
+    if (fuse_shared_ && rows_ <= 8U) enqueue_shared_expert_fused(e, s);
     else enqueue_shared_expert(e, s);
     tap(label("shared_expert", layer, "", "shared"), b_.shared.get(), g_.hidden);
 }

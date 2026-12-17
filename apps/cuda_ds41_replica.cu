@@ -697,7 +697,7 @@ int main(int argc, char** argv) {
         else if (a == "--pressure-free") pressure_free = u32();
         else if (a == "--pressure-recent") pressure_recent = u32();
         else if (a == "--fuse-hc") o.decode_fuse_hc = true;          // bitwise (cuda-decode-fuse gates)
-        else if (a == "--fuse-shared") o.decode_fuse_shared = true;  // bitwise at R1 (cuda-decode-fuse gates)
+        else if (a == "--fuse-shared") o.decode_fuse_shared = true;  // bitwise through R8 (cuda-decode-fuse gates)
         else known = false;
         if (known) continue;
         known = true;  // three-tier placement (its own chain: MSVC C1061)
