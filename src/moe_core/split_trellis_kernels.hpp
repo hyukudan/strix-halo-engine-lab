@@ -77,7 +77,8 @@ __device__ __forceinline__ void finish_down_block(const Layer& L, unsigned e, un
 }
 
 // Precondition of every kernel below: `ids` holds only this shard's experts, expert_first <= id < expert_first +
-// local experts (the adapter filters the routes before launch). The local index is unsigned: an unfiltered global id
+// local experts (the adapter filters the routes before launch; the chunk kernels read only the entries a route builder
+// listed, so a route_shard_v layer's build_route_chunks_kernel is that filter for them). The local index is unsigned: an unfiltered global id
 // below expert_first would wrap and address the shard's tables out of range.
 // grid (local / 16 / Waves, gate_splits, entries * 2), block 32 * Waves.
 template <class Layer, int Bits, int Waves, int Depth, unsigned StageHalves>
@@ -196,6 +197,13 @@ __host__ __device__ constexpr unsigned max_route_chunks(unsigned entries, unsign
     return (entries + max_r - 1U) / max_r + (entries < experts ? entries : experts);
 }
 
+// Shard trait of a Layer type (a `static constexpr bool route_shard = true` member): `ids` are global over every rank's
+// experts (an expert-parallel rank of a world-2 engine). build_route_chunks_kernel then leaves the entries outside
+// [expert_first, expert_first + expert_count) out of the chunk list (their raw slots are not written: the engine's half
+// sum reads only this rank's slots) and stores the routed entry count at counts[experts + 1] (counts holds experts + 2
+// words), and wmma_transform_kernel returns on the positions past it. Without the member every kernel is unchanged.
+template <class Layer> inline constexpr bool route_shard_v = requires { requires Layer::route_shard; };
+
 // grid ceil(entries / 256), block 256. counts must be zero (the caller clears [experts + 1]).
 template <class Layer>
 __global__ __launch_bounds__(256) void count_routes_kernel(Layer L, const std::uint32_t* ids, unsigned entries, RouteChunks rc) {
@@ -237,7 +245,14 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
     const unsigned t = threadIdx.x, experts = L.expert_count, first_id = L.expert_first;
     for (unsigned e = t; e < experts; e += Threads) at[e] = 0U;
     __syncthreads();
-    for (unsigned i = t; i < entries; i += Threads) atomicAdd(at + (ids[i] - first_id), 1U);
+    for (unsigned i = t; i < entries; i += Threads) {
+        if constexpr (route_shard_v<Layer>) {
+            const unsigned e = ids[i] - first_id;  // below expert_first wraps above expert_count
+            if (e < experts) atomicAdd(at + e, 1U);
+        } else {
+            atomicAdd(at + (ids[i] - first_id), 1U);
+        }
+    }
     __syncthreads();
     const unsigned per = (experts + Threads - 1U) / Threads;
     const unsigned e0 = t * per < experts ? t * per : experts, e1 = e0 + per < experts ? e0 + per : experts;
@@ -269,9 +284,19 @@ __global__ __launch_bounds__(Threads) void build_route_chunks_kernel(Layer L, co
         }
         pos += n;
     }
-    if (t == Threads - 1U) rc.counts[experts] = scan_c[t];
+    if (t == Threads - 1U) {
+        rc.counts[experts] = scan_c[t];
+        if constexpr (route_shard_v<Layer>) rc.counts[experts + 1U] = scan_n[t];
+    }
     __syncthreads();
-    for (unsigned i = t; i < entries; i += Threads) rc.order[atomicAdd(at + (ids[i] - first_id), 1U)] = i;
+    for (unsigned i = t; i < entries; i += Threads) {
+        if constexpr (route_shard_v<Layer>) {
+            const unsigned e = ids[i] - first_id;
+            if (e < experts) rc.order[atomicAdd(at + e, 1U)] = i;
+        } else {
+            rc.order[atomicAdd(at + (ids[i] - first_id), 1U)] = i;
+        }
+    }
 }
 
 // grid ceil(entries / 256), block 256.
@@ -706,6 +731,9 @@ __global__ __launch_bounds__(wmma_prefill::kThreads) void wmma_transform_kernel(
                                                                                  std::uint32_t top_k, RouteChunks rc, _Float16* xt) {
     const unsigned lane = threadIdx.x & 31U, b = blockIdx.x * wmma_prefill::kWaves + (threadIdx.x >> 5U), pos = blockIdx.y;
     if (b * 128U >= L.hidden) return;
+    if constexpr (route_shard_v<Layer>) {
+        if (pos >= rc.counts[L.expert_count + 1U]) return;  // past the shard's routed entries
+    }
     const unsigned entry = rc.order[pos], e = ids[entry] - L.expert_first;
     const float* row = x + static_cast<std::size_t>(entry / top_k) * L.hidden;
     float xv[4];

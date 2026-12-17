@@ -1633,10 +1633,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
     if (options.k2_experts) {
-        if (options.world != 1U || options.stream_experts || options.hybrid_banks ||
+        // One node holds every expert; two ranks are expert parallel (the bank's shard of whole experts, every row on both
+        // ranks: the F32 MoE input rows the bank reads, then the half-sum exchange of this rank's slots). The row split
+        // carries only the A8 staged rows to the peer, so it is refused (BatchForward::share_prefill_weights clears it).
+        const bool ep2 = options.world == 2U && options.k2_experts->shard() && !options.expert_tp && !options.row_split;
+        if ((options.world != 1U && !ep2) || (options.world == 1U && options.k2_experts->shard()) || options.stream_experts ||
+            options.hybrid_banks ||
             ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
-            throw std::invalid_argument("ds41 prefill: the trellis routed bank (STRIX_DS41_K2_EXPERTS) is a one-node resident "
-                                        "partition without stream_experts, rot-lut banks or W4A4");
+            throw std::invalid_argument("ds41 prefill: the trellis routed bank (STRIX_DS41_K2_EXPERTS) is a one-node or expert-parallel "
+                                        "(no row split, no expert TP) resident partition without stream_experts, rot-lut banks or W4A4");
         if (!options.k2_experts->covers_layers(options.first_layer, options.layers))
             throw std::invalid_argument("ds41 prefill: the trellis routed bank does not cover the prefill's layers");
         // All layers use external slots. Allocate the routed workspace after
@@ -5409,7 +5414,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const bool w4a4_full = use_w4a4 && w4a4_layer[layer] == ds41::w4a4_cache::kRouteFull;
                 const bool external = w.external_slots || use_w4a4;
                 const ds41::PrefillMoe::SlotPass slot_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
-                    if (w.external_slots && m.k2.replaces(layer)) {  // one node: the F32 rows, passes of the bank's rows
+                    if (w.external_slots && m.k2.replaces(layer)) {  // the F32 rows, passes of the bank's rows (EP2: own experts' slots)
                         m.k2.enqueue(layer, piece.source_rows, piece.ids, moe.raw_slots(), piece.rows, w.limit, st);
                         return;
                     }

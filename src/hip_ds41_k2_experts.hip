@@ -52,6 +52,13 @@ unsigned gate_group(const DeviceLayer& L, unsigned requested) {
     return L.plan.gate_splits % requested == 0U && gate_ch <= kGateGroupSplitHalves ? requested : 1U;
 }
 
+// The routing view of an expert-parallel rank's layer (moe_core::split_trellis::route_shard_v): the same image, read
+// from global ids.
+struct ShardLayer : DeviceLayer {
+    static constexpr bool route_shard = true;
+};
+static_assert(kernels::route_shard_v<ShardLayer> && !kernels::route_shard_v<DeviceLayer>);
+
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("ds41 k2 experts: ") + what + ": " + hipGetErrorString(e));
 }
@@ -134,11 +141,12 @@ struct Carver {
         return base != nullptr ? reinterpret_cast<T*>(static_cast<std::uint8_t*>(base) + off) : nullptr;
     }
 };
-// Route chunk tables of `entries` routes in chunks of up to max_r rows.
-kernels::RouteChunks route_parts(Carver& w, const DeviceLayer& L, std::uint32_t entries, unsigned max_r) {
+// Route chunk tables of `entries` routes in chunks of up to max_r rows. A shard (expert-parallel rank: global ids of every
+// rank's experts) also holds the routed entry count at counts[expert_count + 1] (build_route_chunks_kernel on ShardLayer).
+kernels::RouteChunks route_parts(Carver& w, const DeviceLayer& L, std::uint32_t entries, unsigned max_r, bool shard) {
     kernels::RouteChunks rc;
     const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, max_r);
-    rc.counts = w.take<std::uint32_t>(4U * (std::size_t{L.expert_count} + 1U));
+    rc.counts = w.take<std::uint32_t>(4U * (std::size_t{L.expert_count} + (shard ? 2U : 1U)));
     rc.offsets = w.take<std::uint32_t>(4U * std::size_t{L.expert_count});
     rc.cursor = w.take<std::uint32_t>(4U * std::size_t{L.expert_count});
     rc.order = w.take<std::uint32_t>(4U * std::size_t{entries});
@@ -156,10 +164,10 @@ struct RoutedParts {
     float* down_part = nullptr;
     std::size_t bytes = 0;
 };
-RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
+RoutedParts routed_parts(const DeviceLayer& L, std::uint32_t entries, void* base, bool shard = false) {
     RoutedParts p;
     Carver w{base};
-    p.rc = route_parts(w, L, entries, kRowChunk);
+    p.rc = route_parts(w, L, entries, kRowChunk, shard);
     p.gu_part = w.take<float>(4U * gu_part_floats(L, entries));
     p.h = w.take<_Float16>(2U * std::size_t{entries} * L.local);
     p.down_part = w.take<float>(4U * down_part_floats(L, entries));
@@ -175,20 +183,24 @@ struct WmmaParts {
     _Float16* h = nullptr;
     std::size_t bytes = 0;
 };
-WmmaParts wmma_parts(const DeviceLayer& L, std::uint32_t entries, void* base) {
+WmmaParts wmma_parts(const DeviceLayer& L, std::uint32_t entries, void* base, bool shard) {
     WmmaParts p;
     Carver w{base};
-    p.rc = route_parts(w, L, entries, kernels::wmma_prefill::kRows);
+    p.rc = route_parts(w, L, entries, kernels::wmma_prefill::kRows, shard);
     p.xt = w.take<_Float16>(2U * 2U * std::size_t{entries} * L.hidden);
     p.h = w.take<_Float16>(2U * std::size_t{entries} * L.local);
     p.bytes = w.at;
     return p;
 }
 
-// Chunk list of the routes (route_parts) on the stream.
+// Chunk list of the routes (route_parts) on the stream. A shard lists only its own experts' entries (one launch).
 template <int Chunk> void launch_route_chunks(const DeviceLayer& L, const std::uint32_t* ids, unsigned entries, const kernels::RouteChunks& rc,
-                                              hipStream_t s) {
-    if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
+                                              hipStream_t s, bool shard) {
+    if (shard) {
+        if (L.expert_count > kRouteExperts) throw std::runtime_error("ds41 k2 experts: an expert shard above the LDS route table");
+        kernels::build_route_chunks_kernel<ShardLayer, Chunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(
+            ShardLayer{L}, ids, entries, rc);
+    } else if (L.expert_count <= kRouteExperts) {  // one launch: LDS counts, parallel prefix, scatter (same chunk list)
         kernels::build_route_chunks_kernel<DeviceLayer, Chunk, kRouteExperts, kRouteThreads><<<1, kRouteThreads, 0, s>>>(L, ids, entries, rc);
     } else {
         check(hipMemsetAsync(rc.counts, 0, 4U * (std::size_t{L.expert_count} + 1U), s), "route counts clear");
@@ -204,7 +216,7 @@ template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p
     const DeviceLayer& L = *v.layer;
     const unsigned entries = v.rows * v.top_k;
     const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, kRowChunk);
-    launch_route_chunks<kChunk>(L, v.ids, entries, p.rc, s);
+    launch_route_chunks<kChunk>(L, v.ids, entries, p.rc, s, v.shard);
     const ChunkGeometry& geometry = chunk_geometry();
     const unsigned launch = geometry.tight ? std::min(chunks, entries) : chunks;
     const unsigned group = gate_group(L, geometry.gate_group);
@@ -229,7 +241,8 @@ template <int Bits> void launch_routed(const RoutedView& v, const RoutedParts& p
     check(hipGetLastError(), "routed down finish launch");
 }
 
-// The WMMA prompt form streams every k tile of each matrix: a single-node layer whose sizes are whole 128-blocks.
+// The WMMA prompt form streams every k tile of each matrix: a layer holding the whole I range of its experts (one node,
+// or an expert-parallel rank: expert_first only offsets the expert index) whose sizes are whole 128-blocks.
 bool wmma_admitted(const DeviceLayer& L) noexcept {
     return L.local == L.inter && L.plan.down_k_tile0 == 0U && L.hidden % 128U == 0U && L.local % 128U == 0U &&
            (L.hidden / 16U) % 4U == 0U && (L.inter / 16U) % 4U == 0U;
@@ -240,9 +253,12 @@ template <int Bits> void launch_wmma(const RoutedView& v, const WmmaParts& p, hi
     const DeviceLayer& L = *v.layer;
     const unsigned entries = v.rows * v.top_k;
     const unsigned chunks = kernels::max_route_chunks(entries, L.expert_count, wp::kRows);
-    launch_route_chunks<static_cast<int>(wp::kRows)>(L, v.ids, entries, p.rc, s);
-    kernels::wmma_transform_kernel<DeviceLayer><<<dim3((L.hidden / 128U + wp::kWaves - 1U) / wp::kWaves, entries), wp::kThreads, 0, s>>>(
-        L, v.x, v.ids, v.top_k, p.rc, p.xt);
+    launch_route_chunks<static_cast<int>(wp::kRows)>(L, v.ids, entries, p.rc, s, v.shard);
+    const dim3 transform_grid((L.hidden / 128U + wp::kWaves - 1U) / wp::kWaves, entries);
+    if (v.shard)
+        kernels::wmma_transform_kernel<ShardLayer><<<transform_grid, wp::kThreads, 0, s>>>(ShardLayer{L}, v.x, v.ids, v.top_k, p.rc, p.xt);
+    else
+        kernels::wmma_transform_kernel<DeviceLayer><<<transform_grid, wp::kThreads, 0, s>>>(L, v.x, v.ids, v.top_k, p.rc, p.xt);
     check(hipGetLastError(), "wmma transform launch");
     kernels::wmma_gate_up_kernel<DeviceLayer, Bits><<<dim3(L.local / 128U, chunks), wp::kThreads, 0, s>>>(L, p.rc, v.swiglu_limit, p.xt, p.h);
     check(hipGetLastError(), "wmma gate/up launch");
@@ -323,15 +339,15 @@ void enqueue_k2_down_finish(const DecodeView& v, void* stream) {
     check(hipGetLastError(), "down finish launch");
 }
 
-std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entries) noexcept {
-    return routed_parts(layer, entries, nullptr).bytes;
+std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entries, bool shard) noexcept {
+    return routed_parts(layer, entries, nullptr, shard).bytes;
 }
 
 void enqueue_routed(const RoutedView& v, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
-    const RoutedParts p = routed_parts(*v.layer, entries, v.workspace);
+    const RoutedParts p = routed_parts(*v.layer, entries, v.workspace, v.shard);
     if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: routed workspace too small");
     switch (v.layer->bits) {
     case 1: launch_routed<1>(v, p, s); break;
@@ -345,8 +361,8 @@ static void enqueue_wmma(const RoutedView& v, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
     const unsigned entries = v.rows * v.top_k;
     if (entries == 0U) return;
-    if (!wmma_admitted(*v.layer)) throw std::runtime_error("ds41 k2 experts: the WMMA prompt form needs a single-node layer");
-    const WmmaParts p = wmma_parts(*v.layer, entries, v.workspace);
+    if (!wmma_admitted(*v.layer)) throw std::runtime_error("ds41 k2 experts: the WMMA prompt form needs a full-I layer");
+    const WmmaParts p = wmma_parts(*v.layer, entries, v.workspace, v.shard);
     if (p.bytes > v.workspace_bytes) throw std::runtime_error("ds41 k2 experts: WMMA workspace too small");
     switch (v.layer->bits) {
     case 1: launch_wmma<1>(v, p, s); break;
@@ -359,16 +375,27 @@ static void enqueue_wmma(const RoutedView& v, void* stream) {
 constexpr std::uint32_t kWmmaMinRows = 16;
 
 // Workspace of a prefill share of `rows` rows per pass: a WMMA share also holds the scalar form of a short last pass.
-static std::size_t prefill_workspace_bytes(const DeviceLayer& layer, std::uint32_t rows, std::uint32_t top_k, bool wmma) {
-    if (!wmma) return routed_workspace_bytes(layer, rows * top_k);
-    return std::max(wmma_parts(layer, rows * top_k, nullptr).bytes,
-                    routed_workspace_bytes(layer, std::min(rows, kWmmaMinRows - 1U) * top_k));
+static std::size_t prefill_workspace_bytes(const DeviceLayer& layer, std::uint32_t rows, std::uint32_t top_k, bool wmma, bool shard) {
+    if (!wmma) return routed_workspace_bytes(layer, rows * top_k, shard);
+    return std::max(wmma_parts(layer, rows * top_k, nullptr, shard).bytes,
+                    routed_workspace_bytes(layer, std::min(rows, kWmmaMinRows - 1U) * top_k, shard));
 }
 
 // ---------------------------------------------------------------- Experts (engine bank)
 
+std::pair<std::uint32_t, std::uint32_t> expert_range(const Experts::Options& o) {
+    if (o.ranks == 0U || o.ranks > 2U) throw std::invalid_argument("ds41 k2 experts: one node or two expert-parallel ranks");
+    const std::uint32_t end = o.expert_end == 0U ? o.geometry.experts : o.expert_end;
+    if (o.expert_first >= end || end > o.geometry.experts)
+        throw std::invalid_argument("ds41 k2 experts: expert range outside the pack's experts");
+    if ((o.ranks == 1U) != (o.expert_first == 0U && end == o.geometry.experts))
+        throw std::invalid_argument("ds41 k2 experts: one node binds every expert, an expert-parallel rank a proper range");
+    return {o.expert_first, end};
+}
+
 struct Experts::Banks {
     std::uint32_t first_layer = 0;
+    std::uint32_t ranks = 1;  // Options::ranks; 2: this rank's expert shard, routed from global ids (RoutedView::shard)
     std::vector<DeviceLayer> layers;  // [layer - first_layer]; memory null = not bound
     std::uint64_t bytes = 0;
     ~Banks() {
@@ -406,26 +433,29 @@ void Experts::load(const Options& o) {
     auto banks = std::make_shared<Banks>();
     banks->first_layer = o.first_layer;
     banks->layers.resize(o.layers - o.first_layer);
+    const auto range = expert_range(o);
+    const std::uint32_t expert_count = range.second - range.first;
+    banks->ranks = o.ranks;
     Pack pack(o.pack, o.geometry);
-    const RankSlice slice = rank_slice(o.geometry, 0, 1);
+    const RankSlice slice = rank_slice(o.geometry, 0, 1);  // expert parallel: every rank holds whole experts
     std::array<std::uint64_t, 3> by_bits{};
     for (std::uint32_t l = o.first_layer; l < o.layers; ++l) {
         auto& L = banks->layers[l - o.first_layer];
-        L = upload_layer(pack, l, slice);
+        L = upload_layer(pack, l, slice, range.first, expert_count);
         banks->bytes += L.bytes;
-        const auto lay = pack.plan_layer(l, slice);
+        const auto lay = pack.plan_layer(l, slice, range.first, expert_count);
         const auto n = lay.matrices_by_bits();
         for (std::size_t b = 0; b < 3; ++b) by_bits[b] += n[b];
     }
     banks_ = std::move(banks);
     max_rows_ = o.max_rows;
     top_k_ = o.top_k;
-    workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), max_rows_ * top_k_);
+    workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), max_rows_ * top_k_, shard());
     check(hipMalloc(&workspace_, workspace_bytes_), "routed workspace");
     if (o.verbose)
-        std::fprintf(stderr, "ds41 k2 experts: %s layers [%u, %u) from %s: %.2f GiB (K2 %llu, K1 %llu matrices), workspace %.1f MiB "
-                     "(%u rows / pass), base routed tensors not loaded\n",
-                     identity().c_str(), o.first_layer, o.layers, o.pack.string().c_str(),
+        std::fprintf(stderr, "ds41 k2 experts: %s layers [%u, %u) experts [%u, %u) from %s: %.2f GiB (K2 %llu, K1 %llu matrices), "
+                     "workspace %.1f MiB (%u rows / pass), base routed tensors not loaded\n",
+                     identity().c_str(), o.first_layer, o.layers, range.first, range.second, o.pack.string().c_str(),
                      static_cast<double>(banks_->bytes) / 1073741824.0, static_cast<unsigned long long>(by_bits[2]),
                      static_cast<unsigned long long>(by_bits[1]), static_cast<double>(workspace_bytes_) / 1048576.0, max_rows_);
 }
@@ -436,16 +466,16 @@ Experts Experts::share(std::uint32_t max_rows) const {
     out.banks_ = banks_;
     out.max_rows_ = std::max(1U, max_rows);
     out.top_k_ = top_k_;
-    out.workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), out.max_rows_ * top_k_);
+    out.workspace_bytes_ = routed_workspace_bytes(banks_->layers.front(), out.max_rows_ * top_k_, shard());
     check(hipMalloc(&out.workspace_, out.workspace_bytes_), "routed workspace");
     return out;
 }
 
 Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::uint64_t slot_bytes_per_row, bool wmma) const {
     if (!active() || !rows || rows > 2048U) throw std::invalid_argument("ds41 k2 experts: invalid prefill share");
-    if (wmma && !wmma_admitted(banks_->layers.front())) throw std::invalid_argument("ds41 k2 experts: WMMA prefill needs a single-node bank");
+    if (wmma && !wmma_admitted(banks_->layers.front())) throw std::invalid_argument("ds41 k2 experts: WMMA prefill needs a full-I bank");
     for (;; rows = smaller_pass(rows)) {
-        const auto bytes = prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma);
+        const auto bytes = prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma, shard());
         if (rows <= 64U || bytes > budget || slot_bytes_per_row > (budget - bytes) / rows) {
             if (rows > 64U) continue;
             if (const auto need = bytes + std::uint64_t{rows} * slot_bytes_per_row; need > budget)
@@ -468,7 +498,7 @@ Experts Experts::share_prefill(std::uint32_t rows, std::uint64_t budget, std::ui
 
 std::uint64_t Experts::prefill_share_bytes(std::uint32_t rows, std::uint64_t slot_bytes_per_row, bool wmma) const {
     if (!active()) return 0U;
-    return prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma) + std::uint64_t{rows} * slot_bytes_per_row;
+    return prefill_workspace_bytes(banks_->layers.front(), rows, top_k_, wmma, shard()) + std::uint64_t{rows} * slot_bytes_per_row;
 }
 
 bool Experts::replaces(std::uint32_t layer) const noexcept {
@@ -483,6 +513,8 @@ bool Experts::covers_layers(std::uint32_t first, std::uint32_t end) const noexce
 }
 
 std::uint64_t Experts::device_bytes() const noexcept { return banks_ != nullptr ? banks_->bytes : 0U; }
+
+bool Experts::shard() const noexcept { return banks_ != nullptr && banks_->ranks > 1U; }
 
 std::uint32_t Experts::layer_bits(std::uint32_t layer) const noexcept {
     return replaces(layer) ? banks_->layers[layer - banks_->first_layer].bits : 0U;
@@ -502,7 +534,8 @@ std::string Experts::identity_suffix() const {
 
 std::string Experts::identity() const {
     const auto suffix = identity_suffix();
-    return step_identity(1, suffix == ":k2" ? 2U : suffix == ":k1" ? 1U : 0U);
+    const std::uint32_t bits = suffix == ":k2" ? 2U : suffix == ":k1" ? 1U : 0U;
+    return shard() ? ep_step_identity(banks_->ranks, bits) : step_identity(1, bits);
 }
 
 void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* ids, float* raw, std::uint32_t rows, float swiglu_limit,
@@ -510,7 +543,7 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
     if (!replaces(layer)) throw std::invalid_argument("ds41 k2 experts: layer " + std::to_string(layer) + " is not bound");
     const DeviceLayer& L = banks_->layers[layer - banks_->first_layer];
     static const bool direct_r1 = envcfg::flag("STRIX_DS41_K2_DIRECT_R1", false);
-    if (rows == 1U && direct_r1) {
+    if (rows == 1U && direct_r1 && !shard()) {  // the direct decode view reads every entry: one node only
         const auto p = routed_parts(L, top_k_, workspace_);
         // The decode view reads the same in-range global IDs through their signed counterpart.
         const DecodeView v{&L, rows, top_k_, swiglu_limit, x, reinterpret_cast<const std::int32_t*>(ids),
@@ -533,6 +566,7 @@ void Experts::enqueue(std::uint32_t layer, const float* x, const std::uint32_t* 
         v.raw = raw + std::size_t{r0} * top_k_ * L.hidden;
         v.workspace = workspace_;
         v.workspace_bytes = workspace_bytes_;
+        v.shard = shard();
         if (wmma_ && n >= kWmmaMinRows) enqueue_wmma(v, stream);
         else enqueue_routed(v, stream);
     }

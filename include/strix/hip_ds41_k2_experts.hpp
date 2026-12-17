@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix::ds41::k2 {
@@ -86,12 +87,18 @@ struct RoutedView {
     float* raw = nullptr;                  // [rows * top_k][H]
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0;
+    // An expert-parallel rank: `ids` are global over every rank's experts; only this layer's experts
+    // [expert_first, expert_first + expert_count) are run and their raw slots written (the others stay untouched).
+    bool shard = false;
 };
-[[nodiscard]] std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entries) noexcept;
+[[nodiscard]] std::size_t routed_workspace_bytes(const DeviceLayer& layer, std::uint32_t entries, bool shard = false) noexcept;
 void enqueue_routed(const RoutedView& view, void* stream);
 
 // The routed-expert bank of an engine (BatchForward, DevicePrefill): one DeviceLayer per bound layer, streamed from a
-// pack at load, and its routed workspace. Single node (world 1): the expert-TP rank slice is not bound here.
+// pack at load, and its routed workspace. One node (ranks 1: every expert) or one rank of two expert-parallel ranks
+// (ranks 2: whole experts [expert_first, expert_end), the engine's uniform rank range; the router's global ids are
+// filtered on the device and the engine's half-sum exchange adds the two ranks' slots). Each expert's raw output has the
+// bits of one node. The expert-TP rank slice (intermediate split) is not bound here.
 class Experts {
 public:
     struct Options {
@@ -101,6 +108,8 @@ public:
         std::uint32_t top_k = 6;
         std::uint32_t max_rows = 64;               // rows per routed pass (the workspace; more rows run in passes)
         bool verbose = true;
+        std::uint32_t ranks = 1;                    // 1: one node, 2: expert-parallel rank
+        std::uint32_t expert_first = 0, expert_end = 0;  // this rank's experts; expert_end 0 = to the last expert
     };
     Experts() = default;
     ~Experts();
@@ -126,6 +135,7 @@ public:
     [[nodiscard]] bool replaces(std::uint32_t layer) const noexcept;
     [[nodiscard]] bool covers_layers(std::uint32_t first, std::uint32_t end) const noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;     // the layers' images
+    [[nodiscard]] bool shard() const noexcept;                     // an expert-parallel rank's bank (Options::ranks 2)
     [[nodiscard]] std::uint64_t workspace_bytes() const noexcept { return workspace_bytes_; }
     [[nodiscard]] std::uint32_t max_rows() const noexcept { return max_rows_; }
     [[nodiscard]] std::uint32_t layer_bits(std::uint32_t layer) const noexcept;  // K, 0 mixed (replaces(layer) only)
@@ -144,5 +154,9 @@ private:
     std::size_t workspace_bytes_ = 0;
     std::uint32_t max_rows_ = 0, top_k_ = 0;
 };
+
+// The checked expert range [first, end) of Experts::Options (throws on a range that is not every expert at ranks 1, or
+// is every expert / empty / past the pack at ranks 2).
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(const Experts::Options& options);
 
 }  // namespace strix::ds41::k2

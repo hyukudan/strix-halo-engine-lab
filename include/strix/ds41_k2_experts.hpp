@@ -182,11 +182,16 @@ private:
 // Announced identity of a configuration: the identity of the pack's K mix plus the TP form, e.g.
 // "ds41-expert-k2-v1:tp2", "ds41-expert-k21-v1:single". uniform_bits 0 = mixed.
 [[nodiscard]] std::string step_identity(std::uint32_t ranks, std::uint32_t uniform_bits = 2);
+// Identity of an expert-parallel rank's routed step (whole experts per rank, the per-expert bits of one node), e.g.
+// "ds41-expert-k21-v1:ep2".
+[[nodiscard]] std::string ep_step_identity(std::uint32_t ranks, std::uint32_t uniform_bits = 2);
 
 // Device bytes of the routed layers [first_layer, end_layer) of a pack on one node (the images plus their descriptor
-// tables, as hip_ds41_k2_experts.hpp Experts allocates them), from the pack headers only.
+// tables, as hip_ds41_k2_experts.hpp Experts allocates them), from the pack headers only; with an expert range, the bytes
+// of an expert-parallel rank holding the whole experts [expert_first, expert_first + expert_count) (count 0: to the last).
 [[nodiscard]] std::uint64_t planned_device_bytes(const std::filesystem::path& root, const Geometry& g, std::uint32_t first_layer,
-                                                 std::uint32_t end_layer);
+                                                 std::uint32_t end_layer, std::uint32_t expert_first = 0,
+                                                 std::uint32_t expert_count = 0);
 
 // The pack's fingerprint: ds41_trellis.hpp trellis_dir_fingerprint over the root and every layer directory below it.
 [[nodiscard]] std::string pack_fingerprint(const std::filesystem::path& root);

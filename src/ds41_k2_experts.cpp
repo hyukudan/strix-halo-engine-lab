@@ -225,13 +225,18 @@ std::string step_identity(std::uint32_t ranks, std::uint32_t uniform_bits) {
     return std::string(id) + (ranks > 1U ? ":tp" + std::to_string(ranks) : ":single");
 }
 
+std::string ep_step_identity(std::uint32_t ranks, std::uint32_t uniform_bits) {
+    const char* id = uniform_bits == 2U ? identity : uniform_bits == 1U ? identity_k1 : identity_mixed;
+    return std::string(id) + ":ep" + std::to_string(ranks);
+}
+
 std::uint64_t planned_device_bytes(const std::filesystem::path& root, const Geometry& g, std::uint32_t first_layer,
-                                   std::uint32_t end_layer) {
+                                   std::uint32_t end_layer, std::uint32_t expert_first, std::uint32_t expert_count) {
     Pack pack(root, g);
     const RankSlice s = rank_slice(g, 0, 1);
     std::uint64_t total = 0;
     for (std::uint32_t l = first_layer; l < end_layer; ++l) {
-        const auto layout = pack.plan_layer(l, s);
+        const auto layout = pack.plan_layer(l, s, expert_first, expert_count);
         total += layout.bytes() + 8U * layout.bits.size();
     }
     return total;

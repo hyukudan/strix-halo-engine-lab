@@ -155,6 +155,7 @@
 #include "strix/core/pack_residency.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_k2_experts.hpp"
 #include "strix/ds41_pipeline_identity.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -5956,7 +5957,10 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const char* base = strix::envcfg::text("STRIX_DS41_BASELINE");
         const bool baseline_on = base != nullptr && *base != '\0' && base[0] != '0';
         const auto& resolved = strix::deepseek41::pair_defaults::profile_resolution();
-        tp::set_decode_default(!baseline_on && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
+        // STRIX_DS41_K2_EXPERTS=1: two ranks bind the trellis bank expert parallel (whole experts per rank), so expert TP
+        // defaults off there (an explicit STRIX_DS41_EXPERT_TP=1 is refused by the batch forward's load).
+        const bool k2_bank = !strix::ds41::k2::pack_from_env().empty();
+        tp::set_decode_default(!baseline_on && !k2_bank && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
     }
     if (a.device_prefill) {
         const auto* forced = strix::envcfg::text("STRIX_DS41_PREFILL_EXPERT_TP");

@@ -307,8 +307,9 @@ struct BatchForward::Impl {
     // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
     // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
     ds41::hip_routed_rot_lut::State routed_rot_lut;
-    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off, world 1): the routed experts of
-    // every layer run the EXL3 trellis pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
+    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off; world 1, or world 2 expert
+    // parallel: this rank's whole experts [expert_first, expert_end)): the routed experts of every layer run the EXL3 trellis
+    // pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
     ds41::k2::Experts k2;
     std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay> prefill_overlay;
     // The slices of a head step that went to head_rows.

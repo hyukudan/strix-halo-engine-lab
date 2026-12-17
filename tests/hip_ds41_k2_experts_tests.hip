@@ -317,6 +317,44 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
                     cs.name, rows, vs_scalar, vs_f64, scalar_vs_f64, wmma_repeat ? 1 : 0, grouping ? 1 : 0, short_scalar ? 1 : 0,
                     wmma_ok ? "PASS" : "FAIL");
         if (!wmma_ok) same_routed = false;
+        // Two expert-parallel ranks (Experts::Options ranks 2): each shard holds whole experts and reads the global ids;
+        // the slots of its experts are the one-node bank's bits (scalar routed form, one-row decode and the WMMA prompt
+        // form), every other slot stays untouched (the engine's half sum reads only the rank's own slots).
+        bool ep2_ok = true;
+        for (const auto& [first, end] : {std::pair{0U, 2U}, std::pair{2U, kExperts}}) {
+            k2::Experts::Options so{dir, 0U, 1U, g, kTopK, 64U, false};
+            so.ranks = 2U;
+            so.expert_first = first;
+            so.expert_end = end;
+            k2::Experts shard;
+            shard.load(so);
+            const auto compare = [&](const std::vector<float>& want, const std::vector<float>& got, unsigned n) {
+                bool same = shard.shard();
+                for (unsigned entry = 0; entry < n * kTopK && same; ++entry) {
+                    const std::size_t at = std::size_t{entry} * g.hidden;
+                    if (routes[entry] >= first && routes[entry] < end) {
+                        same = std::memcmp(want.data() + at, got.data() + at, g.hidden * sizeof(float)) == 0;
+                    } else {
+                        for (unsigned i = 0; i < g.hidden && same; ++i) {
+                            std::uint32_t bits = 0;
+                            std::memcpy(&bits, got.data() + at + i, sizeof(bits));
+                            same = bits == 0xffffffffU;
+                        }
+                    }
+                }
+                return same;
+            };
+            const bool scalar = compare(reference, run_tiled(shard, rows), rows);
+            const bool one_row = compare(reference, run_tiled(shard, 1U), 1U);
+            const auto shard_tiled = shard.share_prefill(2048U, UINT64_MAX, 0U, true);
+            const bool tiled_same = compare(wmma, run_tiled(shard_tiled, rows), rows);
+            const bool identity = shard.identity().ends_with(":ep2");
+            std::printf("K2GPU %-6s ep2 experts=[%u,%u) scalar_equal=%d r1_equal=%d wmma_equal=%d identity=%s %s\n", cs.name, first, end,
+                        scalar ? 1 : 0, one_row ? 1 : 0, tiled_same ? 1 : 0, shard.identity().c_str(),
+                        scalar && one_row && tiled_same && identity ? "PASS" : "FAIL");
+            ep2_ok = ep2_ok && scalar && one_row && tiled_same && identity;
+        }
+        if (!ep2_ok) same_routed = false;
         HIP_OK(hipFree(source)); HIP_OK(hipFree(route)); HIP_OK(hipFree(slots));
     }
     std::vector<double> ref(ny, 0.0);

@@ -45,12 +45,17 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
 }
 
 // STRIX_DS41_K2_EXPERTS=1 (lever decode_k2_experts, default off) with STRIX_DS41_K2_PACK: the trellis pack whose routed
-// experts replace every layer's _exps.weight banks (one node only), or empty. The load, the residency ledger, the host
-// sizing and the prefill's binding read this one switch.
+// experts replace every layer's _exps.weight banks, or empty. One node holds every expert; two ranks are expert parallel
+// (rank r the whole experts of plan::uniform_rank_range, 192 + 192 at DS41, combined by the half-sum exchange as the
+// incumbent EP2 banks), so the intermediate-split expert TP (STRIX_DS41_EXPERT_TP) is refused. The load, the residency
+// ledger, the host sizing and the prefill's binding read this one switch.
 std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
     auto pack = ds41::k2::pack_from_env();
-    if (!pack.empty() && options.world != 1U)
-        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node (--transport single) only");
+    if (!pack.empty() && options.world != 1U && options.world != 2U)
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node or two expert-parallel ranks");
+    if (!pack.empty() && options.world == 2U && ds41::expert_tp::decode_enabled(options.world, ds41::expert_tp::inter, false))
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS on two ranks is expert parallel (whole experts "
+                                    "per rank); set STRIX_DS41_EXPERT_TP=0");
     if (!pack.empty() && strix::weight::hybrid_rot_lut::process_request().on())
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS does not combine with a hybrid rot-lut overlay");
     return pack;
@@ -370,13 +375,17 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
     }
     if (const auto k2_pack = k2_pack_for(options); !k2_pack.empty()) {  // the images and the routed workspace of W rows
         const auto g = k2_geometry(model);
+        // world 2: this rank's whole experts (the load's Experts::Options range), routed from global ids (shard)
+        const auto resident = plan::uniform_rank_range(g.experts, options.world, options.rank);
+        const std::uint32_t first = resident.begin, count = resident.count();
         ds41::k2::DeviceLayer shape;
-        shape.expert_count = g.experts;
+        shape.expert_first = first;
+        shape.expert_count = count;
         shape.hidden = g.hidden;
         shape.inter = shape.local = g.inter;
         shape.plan = ds41::k2::split_plan(g, ds41::k2::rank_slice(g, 0, 1));
-        out.k2 = ds41::k2::planned_device_bytes(k2_pack, g, options.first_layer, options.layers) +
-                 ds41::k2::routed_workspace_bytes(shape, W * static_cast<std::uint32_t>(c.num_experts_per_tok));
+        out.k2 = ds41::k2::planned_device_bytes(k2_pack, g, options.first_layer, options.layers, first, count) +
+                 ds41::k2::routed_workspace_bytes(shape, W * static_cast<std::uint32_t>(c.num_experts_per_tok), distributed);
     }
     return out;
 }
@@ -1062,6 +1071,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         ko.geometry = k2_geometry(m.model);
         ko.top_k = static_cast<std::uint32_t>(c.num_experts_per_tok);
         ko.max_rows = static_cast<std::uint32_t>(W);
+        if (m.distributed()) {  // expert parallel (k2_pack_for refused expert TP): this rank's whole experts
+            if (m.expert_tp) throw std::logic_error("deepseek41 batch forward: K2 experts with expert TP");
+            ko.ranks = options.world;
+            ko.expert_first = m.expert_first;
+            ko.expert_end = m.expert_end;
+        }
         m.k2.load(ko);
         for (auto& s : m.plan.steps)
             if (s.op == Op::routed_experts && s.layer >= 0 && m.k2.replaces(static_cast<std::uint32_t>(s.layer))) {
@@ -1330,6 +1345,9 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     out.hybrid_head = m.hybrid_head.size() == 1U ? &m.hybrid_head.front().second.view : nullptr;
     out.trellis = m.prefill_trellis;  // STRIX_DS41_TRELLIS_PREFILL=1 only (else nullptr: Q8_0 as before)
     out.k2_experts = m.k2.active() ? &m.k2 : nullptr;  // STRIX_DS41_K2_EXPERTS=1 only
+    // K2 on two expert-parallel ranks: the bank reads F32 MoE input rows, which the row split does not send to the peer, so
+    // the prefill keeps every row on both ranks (tensor-parallel attention, the half-sum exchange of each rank's slots).
+    if (m.k2.shard()) out.row_split = false;
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,
