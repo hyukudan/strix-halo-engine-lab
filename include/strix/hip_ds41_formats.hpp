@@ -28,7 +28,7 @@ struct ResidentRoutesView {
     bool hits = false;
 #if defined(__HIPCC__)
     template<WeightFormat Format>
-    __device__ __forceinline__ std::uint64_t offset(std::uint32_t expert, std::uint64_t stride) const {
+    __device__ inline std::uint64_t offset(std::uint32_t expert, std::uint64_t stride) const {
         if constexpr (Format == WeightFormat::mxfp4) {
             if (slot_of) {
                 if (abort && *static_cast<const volatile std::uint32_t*>(abort)) return guard * slot_stride;
