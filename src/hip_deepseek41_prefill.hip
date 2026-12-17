@@ -2100,6 +2100,26 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const auto budget = room > pending ? room - pending : 0U;
         const auto slot_bytes = ds41::prefill_external_layout(1U, c.num_experts_per_tok, c.hidden_size).bytes;
         m.k2 = options.k2_experts->share_prefill(rows, budget, slot_bytes, k2_wmma);
+        if (options.world == 2U) {
+            // EP2: the pass width sets the MoE chunk (MC) and so the half-sum exchange sizes and tags; each rank admitted its
+            // width from its own free memory, so both take the narrower one (a narrower width needs fewer bytes and fits).
+            const std::array<std::uint32_t, 1> mine{m.k2.max_rows()};
+            std::array<std::uint32_t, 1> peer{};
+            options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
+                strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4B325057U, 0U});
+            if (peer[0] < mine[0]) {
+                m.k2.release();
+                m.k2 = options.k2_experts->share_prefill(peer[0], budget, slot_bytes, k2_wmma);
+                std::fprintf(stderr, "ds41 k2 prefill: EP2 pass width %u -> %u (the peer's admitted width)\n", mine[0], m.k2.max_rows());
+            }
+            // confirm on both ranks (a re-share could narrow again on an allocation failure): both throw, neither hangs
+            const std::array<std::uint32_t, 1> held{m.k2.max_rows()};
+            std::array<std::uint32_t, 1> peer_held{};
+            options.communicator->exchange_host(std::as_bytes(std::span(held)), std::as_writable_bytes(std::span(peer_held)),
+                strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4B325057U, 1U});
+            if (held[0] != peer_held[0])
+                throw std::runtime_error("ds41 k2 prefill: EP2 ranks could not agree on the routed pass width");
+        }
         if (k2_wmma) std::fprintf(stderr, "ds41 k2 prefill: experimental k21-wmma-f16-v2 enabled\n");
         m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, m.k2.max_rows(), c.num_experts_per_tok, c.hidden_size);
         // need: the requested width's workspace + raw slots; a width below the request means need > budget (budget = the
