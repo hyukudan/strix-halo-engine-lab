@@ -1997,6 +1997,22 @@ bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
 
 } // namespace
 
+#if defined(STRIX_HAVE_TIERSTREAM_HIP) && !defined(STRIX_DS41_FORMATS_VARIANT)
+// Readiness is monotone within a device-gated token. A system acquire
+// pairs with publication of the landed bytes before the first projection.
+static __global__ void resident_snapshot_kernel(ResidentRoutesView view, unsigned count, std::uint8_t* ready) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= count) return;
+    const unsigned base = view.unit_base ? view.unit_base[view.layer] : 0U;
+    ready[id] = __hip_atomic_load(view.slot_of + base + id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= 0;
+}
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, resident_snapshot_kernel, dim3((count + 255U) / 256U), dim3(256),
+                         0, static_cast<hipStream_t>(stream), view, count, ready);
+    check(hipGetLastError(), "resident expert snapshot");
+}
+#endif
+
 #if !defined(STRIX_DS41_FORMATS_VARIANT)  // one tuning state, shared by both instances
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {

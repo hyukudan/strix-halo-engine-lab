@@ -6197,6 +6197,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         PATH_SUFFIXES lib lib64
         REQUIRED
     )
+    if(TARGET strix_tierstream AND NOT STRIX_ENABLE_CUDA_DS41)
+        target_link_libraries(strix_tierstream INTERFACE "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_check_tierstream()
+    endif()
     add_library(strix_hip_tiered_head STATIC src/hip_tiered_head_launcher.hip)
     target_include_directories(strix_hip_tiered_head PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_tiered_head PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math

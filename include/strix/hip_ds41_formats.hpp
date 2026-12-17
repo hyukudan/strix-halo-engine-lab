@@ -44,6 +44,10 @@ struct ResidentRoutesView {
     }
 #endif
 };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream);
+#endif
+
 
 inline constexpr std::uint32_t product_max_rows = 8;
 // The most rows one route entry (one expert of a step) holds, and the most rows of one router / route-builder view:
