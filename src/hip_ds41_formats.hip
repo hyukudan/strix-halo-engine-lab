@@ -561,11 +561,13 @@ __global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProdu
     if constexpr (Format == WeightFormat::cb4) load_table(grid, view.table);
     const auto range = entry_range(view.routes, dense_rows);
     if (range.count == 0U) return; // padded union slot without entries (routes built on the device)
+    if constexpr (Format == WeightFormat::mxfp4)
+        if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) return;
     auto* lds_codes = reinterpret_cast<signed char*>(staged);
     auto* lds_deltas = reinterpret_cast<float*>(lds_codes + static_cast<unsigned long long>(MaxRows) * view.width);
     const unsigned first = (blockIdx.x * Waves + threadIdx.x / 32U) * W;
     const bool active = first < view.outputs;
-    const auto* base = static_cast<const unsigned char*>(view.weights) + range.expert * view.expert_stride_bytes;
+    const auto* base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
     const unsigned char* rows[W];
 #pragma unroll
     for (unsigned w = 0; w < W; ++w) rows[w] = base + static_cast<unsigned long long>(min(first + w, view.outputs - 1U)) * view.row_bytes;
@@ -606,10 +608,12 @@ __global__ __launch_bounds__(32U * Waves) void gate_up_kernel(GateUpView view) {
     if constexpr (Format == WeightFormat::cb4) load_table(grid, view.table);
     const auto range = entry_range(view.routes, 0U);
     if (range.count == 0U) return; // padded union slot without entries (routes built on the device)
+    if constexpr (Format == WeightFormat::mxfp4)
+        if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) return;
     auto* lds_codes = reinterpret_cast<signed char*>(staged);
     auto* lds_deltas = reinterpret_cast<float*>(lds_codes + static_cast<unsigned long long>(MaxRows) * view.hidden);
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, first = blockIdx.x * 32U + wave * outs;
-    const unsigned long long expert_base = range.expert * view.expert_stride_bytes;
+    const unsigned long long expert_base = view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
     const unsigned char* rows[2U * outs];
 #pragma unroll
     for (unsigned w = 0; w < outs; ++w) {
@@ -673,7 +677,9 @@ __global__ __launch_bounds__(32U * Waves) void routes_product_slots_kernel(Route
     for (unsigned j = blockIdx.y; j < union_count; j += gridDim.y) {
         if (j != blockIdx.y) __syncthreads();
         const EntryRange range{view.routes.begins[j], view.routes.begins[j + 1U] - view.routes.begins[j], view.routes.experts[j]};
-        const auto* base = static_cast<const unsigned char*>(view.weights) + range.expert * view.expert_stride_bytes;
+        if constexpr (Format == WeightFormat::mxfp4)
+            if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) continue;
+        const auto* base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
         const unsigned char* rows[W];
 #pragma unroll
         for (unsigned w = 0; w < W; ++w) rows[w] = base + static_cast<unsigned long long>(min(first + w, view.outputs - 1U)) * view.row_bytes;
@@ -712,7 +718,9 @@ __global__ __launch_bounds__(32U * Waves) void gate_up_slots_kernel(GateUpView v
     for (unsigned j = blockIdx.y; j < union_count; j += gridDim.y) {
         if (j != blockIdx.y) __syncthreads();
         const EntryRange range{view.routes.begins[j], view.routes.begins[j + 1U] - view.routes.begins[j], view.routes.experts[j]};
-        const unsigned long long expert_base = range.expert * view.expert_stride_bytes;
+        if constexpr (Format == WeightFormat::mxfp4)
+            if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) continue;
+        const unsigned long long expert_base = view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
         const unsigned char* rows[2U * outs];
 #pragma unroll
         for (unsigned w = 0; w < outs; ++w) {

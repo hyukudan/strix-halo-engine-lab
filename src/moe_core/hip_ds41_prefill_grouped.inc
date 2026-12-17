@@ -162,7 +162,7 @@ __global__ __launch_bounds__(32U * prefill_waves) void prefill_gate_up_kernel(Pr
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, matrix = wave & 1U, tile = wave >> 1U;
     const unsigned out = blockIdx.y * 64U + 16U * tile + (lane & 15U), h = lane >> 4U;
     const auto* weights = static_cast<const unsigned char*>(matrix == 0U ? view.gate : view.up) +
-        batch.expert * view.expert_stride_bytes + static_cast<unsigned long long>(out) * view.row_bytes;
+        view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) + static_cast<unsigned long long>(out) * view.row_bytes;
     float v[MT][8];
     wave_products<Format, MT, J>(lds, layout, weights, view.hidden, row_of, batch.count, view.codes, view.deltas, grid, v);
     __syncthreads(); // every wave is done with the stage: the tile reuses it
@@ -208,7 +208,7 @@ __global__ __launch_bounds__(32U * prefill_waves) void prefill_down_kernel(Prefi
     if (threadIdx.x < batch.count) slot_of[threadIdx.x] = view.routes.entry_slots[batch.begin + threadIdx.x];
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, h = lane >> 4U;
     const unsigned out = blockIdx.y * 128U + 16U * wave + (lane & 15U);
-    const auto* weights = static_cast<const unsigned char*>(view.weights) + batch.expert * view.expert_stride_bytes +
+    const auto* weights = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) +
         static_cast<unsigned long long>(out) * view.row_bytes;
     float v[MT][8];
     wave_products<Format, MT, J>(lds, layout, weights, view.width, slot_of, batch.count, view.codes, view.deltas, nullptr, v);
@@ -674,9 +674,9 @@ __global__ __launch_bounds__(split_threads) __attribute__((amdgpu_waves_per_eu(S
     }
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, m = wave & 1U, q = wave >> 1U, h = lane >> 4U;
     const unsigned own_out = blockIdx.y * 32U + lane; // lane i of half h: output 16h + i
-    const auto* weights = static_cast<const unsigned char*>(m == 0U ? view.gate : view.up) + batch.expert * view.expert_stride_bytes +
+    const auto* weights = static_cast<const unsigned char*>(m == 0U ? view.gate : view.up) + view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) +
         static_cast<unsigned long long>(own_out) * view.row_bytes;
-    const std::uint64_t expert_at = batch.expert * view.expert_stride_bytes + static_cast<std::uint64_t>(blockIdx.y) * 32U * view.row_bytes;
+    const std::uint64_t expert_at = view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) + static_cast<std::uint64_t>(blockIdx.y) * 32U * view.row_bytes;
     const TileRows rows{{static_cast<const unsigned char*>(view.gate) + expert_at, static_cast<const unsigned char*>(view.up) + expert_at},
                         view.row_bytes};
     float leaf[split_classes][2][8];
@@ -722,9 +722,9 @@ __global__ __launch_bounds__(split_threads) __attribute__((amdgpu_waves_per_eu(S
     if (threadIdx.x < batch.count) slot_of[threadIdx.x] = view.routes.entry_slots[batch.begin + threadIdx.x];
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, p = wave & 1U, q = wave >> 1U, h = lane >> 4U;
     const unsigned first = blockIdx.y * 64U + 32U * p, own_out = first + lane;
-    const auto* weights = static_cast<const unsigned char*>(view.weights) + batch.expert * view.expert_stride_bytes +
+    const auto* weights = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) +
         static_cast<unsigned long long>(own_out) * view.row_bytes;
-    const auto* tile_base = static_cast<const unsigned char*>(view.weights) + batch.expert * view.expert_stride_bytes +
+    const auto* tile_base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) +
         static_cast<std::uint64_t>(blockIdx.y) * 64U * view.row_bytes;
     const TileRows rows{{tile_base, tile_base + 32U * view.row_bytes}, view.row_bytes};
     float leaf[split_classes][2][8];

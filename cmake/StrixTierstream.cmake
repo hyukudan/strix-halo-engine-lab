@@ -1,7 +1,7 @@
 # Keep the cache entry for explicit overrides only. An override belongs to one
 # source tree and backend, including across disabled/re-enabled configurations.
 set(STRIX_TIERSTREAM_LIBRARY "" CACHE FILEPATH "Matching tierstream archive (empty uses the in-tree build)")
-set(_package "${STRIX_TIERSTREAM_DIR}|${STRIX_ENABLE_CUDA_DS41}")
+set(_package "${STRIX_TIERSTREAM_DIR}|${STRIX_ENABLE_CUDA_DS41}|${STRIX_ENABLE_HIP_RUNTIME}")
 if(NOT STRIX_TIERSTREAM_DIR OR
    (DEFINED STRIX_TS_PACKAGE AND NOT STRIX_TS_PACKAGE STREQUAL _package AND
     STRIX_TIERSTREAM_LIBRARY STREQUAL STRIX_TS_OVERRIDE))
@@ -16,15 +16,26 @@ endif()
 set(_backend cpu)
 if(STRIX_ENABLE_CUDA_DS41)
     set(_backend cuda)
+elseif(STRIX_ENABLE_HIP_RUNTIME)
+    set(_backend hip)
+    if(STRIX_TIERSTREAM_LIB)
+        set(STRIX_TIERSTREAM_LIBRARY "${STRIX_TIERSTREAM_LIB}")
+    endif()
 endif()
 if(NOT STRIX_TIERSTREAM_LIBRARY)
     set(STRIX_TIERSTREAM_LIBRARY "${STRIX_TIERSTREAM_DIR}/build-${_backend}/tierstream${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    if(NOT EXISTS "${STRIX_TIERSTREAM_LIBRARY}")
+        set(STRIX_TIERSTREAM_LIBRARY "${STRIX_TIERSTREAM_DIR}/build-${_backend}/${CMAKE_STATIC_LIBRARY_PREFIX}tierstream${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
 endif()
 # An adjacent build cache identifies out-of-tree archives (including overrides
 # saved by builds predating STRIX_TS_PACKAGE). Installed archives need no cache.
 get_filename_component(_archive_dir "${STRIX_TIERSTREAM_LIBRARY}" DIRECTORY)
 if(EXISTS "${_archive_dir}/CMakeCache.txt")
-    load_cache("${_archive_dir}" READ_WITH_PREFIX _ts_ CMAKE_HOME_DIRECTORY TS_CUDA)
+    load_cache("${_archive_dir}" READ_WITH_PREFIX _ts_ CMAKE_HOME_DIRECTORY TS_CUDA TS_HIP)
+    if(_backend STREQUAL "hip" AND DEFINED _ts_TS_HIP AND NOT _ts_TS_HIP)
+        message(FATAL_ERROR "HIP requires a HIP build of tierstream")
+    endif()
     if(STRIX_ENABLE_CUDA_DS41 AND DEFINED _ts_TS_CUDA AND NOT _ts_TS_CUDA)
         message(FATAL_ERROR "The replica requires a CUDA build of STRIX_TIERSTREAM_LIBRARY")
     endif()

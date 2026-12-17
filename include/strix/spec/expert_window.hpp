@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <cstdint>
 
 namespace strix::spec {
@@ -12,6 +13,17 @@ struct ExpertWindow {
     std::uint32_t experts = 0, active = 0;
     double bytes_per_expert = 0.0;  // rank-local share summed across routed layers
     double bytes_per_second = 0.0;
+
+    // Aggregate the expected cold bytes of one additional expert per
+    // layer. Unmeasured layers contribute no speculative I/O penalty.
+    [[nodiscard]] static ExpertWindow streamed(std::uint32_t count, std::uint32_t top_k, double unit_bytes,
+                                               std::span<const double> hit_rates, double nvme_gbps) {
+        if (!(nvme_gbps > 0.0) || !std::isfinite(nvme_gbps)) return {};
+        double cold = 0.0;
+        for (const double hit : hit_rates)
+            if (hit >= 0.0 && hit <= 1.0) cold += 1.0 - hit;
+        return {count, top_k, cold * unit_bytes, nvme_gbps * 1.0e9};
+    }
 
     [[nodiscard]] double missed(std::uint32_t rows) const {
         return std::pow(1.0 - static_cast<double>(active) / experts, static_cast<double>(rows));

@@ -169,7 +169,7 @@ __device__ __forceinline__ TileRegs2<Format> load_tile2(const TileRows& t, unsig
             }
         }
     } else {
-        const unsigned used = ((left + 7U) / 8U * block + 3U) / 4U; // words of the chunk's blocks in each row (uniform)
+        const unsigned used = Format == WeightFormat::mxfp4 ? left * mxfp4_block_bytes / 4U : ((left + 7U) / 8U * block + 3U) / 4U; // words of the chunk's blocks in each row (uniform)
 #pragma unroll
         for (unsigned i = 0; i < run_loads<Format>; ++i) {
             const unsigned word = threadIdx.x + split_threads * i;
@@ -310,6 +310,7 @@ __device__ __forceinline__ void class_wave_v2(unsigned char* lds, unsigned q, un
             } else if constexpr (Format == WeightFormat::iq2_xxs && (L & v2_decode) != 0U) own = decode_v2(cur, grid2);
             else if constexpr (Format == WeightFormat::iq2_xxs && (L & v2_signs16) != 0U) own = decode_signs(cur, grid, reinterpret_cast<const SignEntry*>(signs2));
             else if constexpr (Format == WeightFormat::iq2_xxs && (L & v2_signs) != 0U) own = decode_signs2(cur, grid, signs2);
+            else if constexpr (Format == WeightFormat::mxfp4) own = decode(cur, grid);
             else own = decode_lean(cur, grid);
             const v4i x0 = v2_other_half(own.b0), x1 = v2_other_half(own.b1);
             const unsigned x_dm = q2 ? static_cast<unsigned>(v2_other_half(static_cast<int>(own.dm_bits))) : 0U;
@@ -451,7 +452,7 @@ __global__ __launch_bounds__(split_threads) __attribute__((amdgpu_waves_per_eu(S
         slot_of[threadIdx.x] = view.routes.entry_slots[batch.begin + threadIdx.x];
     }
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, m = wave & 1U, q = wave >> 1U, h = lane >> 4U;
-    const std::uint64_t expert_at = batch.expert * view.expert_stride_bytes + static_cast<std::uint64_t>(yb) * 32U * view.row_bytes;
+    const std::uint64_t expert_at = view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) + static_cast<std::uint64_t>(yb) * 32U * view.row_bytes;
     const TileRows rows{{static_cast<const unsigned char*>(view.gate) + expert_at, static_cast<const unsigned char*>(view.up) + expert_at},
                         view.row_bytes};
     float leaf[split_classes][2][8];
@@ -497,7 +498,7 @@ __global__ __launch_bounds__(split_threads) __attribute__((amdgpu_waves_per_eu(S
     if (threadIdx.x < batch.count) slot_of[threadIdx.x] = view.routes.entry_slots[batch.begin + threadIdx.x];
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, p = wave & 1U, q = wave >> 1U, h = lane >> 4U;
     const unsigned first = yb * 64U + 32U * p;
-    const auto* tile_base = static_cast<const unsigned char*>(view.weights) + batch.expert * view.expert_stride_bytes +
+    const auto* tile_base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(batch.expert, view.expert_stride_bytes) +
         static_cast<std::uint64_t>(yb) * 64U * view.row_bytes;
     const TileRows rows{{tile_base, tile_base + 32U * view.row_bytes}, view.row_bytes};
     float leaf[split_classes][2][8];
@@ -821,6 +822,7 @@ __global__ __launch_bounds__(w2_threads) __attribute__((amdgpu_waves_per_eu(8)))
             const Raw<Format> cur = load_raw<Format>(tile + tile_row * chunk_row_bytes<Format>, q + 8U * (2U * p + h));
             Operands own;
             if constexpr (sg) own = decode_signs2(cur, grid, signs2);
+            else if constexpr (Format == WeightFormat::mxfp4) own = decode(cur, grid);
             else own = decode_lean(cur, grid);
             const v4i x0 = v2_other_half(own.b0), x1 = v2_other_half(own.b1);
             const float x_scale = v2_other_half(own.scale);
