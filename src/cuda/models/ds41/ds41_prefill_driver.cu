@@ -3973,7 +3973,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     const bool want_out = io.stream_out != nullptr || io.mix_out != nullptr || io.stream_view;
     if (want_out && D.io_out.size() < io_bytes) D.io_out.resize(io_bytes, true);
-    const bool last_head = io.routed_prompt && !io.logits && !io.prompt_all_tokens;
+    const bool last_head = (io.routed_prompt || io.prompt_layer_acquire) && !io.logits && !io.prompt_all_tokens;
     const std::uint32_t head_rows = last_head ? 1U : R;
     const bool want_all_logits = head && io.logits;
     const bool want_last_logits = head && !io.logits && io.logits_last_row;

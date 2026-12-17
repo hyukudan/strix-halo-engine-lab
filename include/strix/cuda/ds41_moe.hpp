@@ -37,6 +37,7 @@ enum class RoutedFormat : std::uint8_t {
     rot_lut225 = 4,      // gate/up/down rot-lut225 (576 B/tile; 9,953,280 B/expert at DS41 5120x2304)
     rot_lut225_275 = 5,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut275 (10,690,560 B/expert)
     rot_lut225_325 = 6,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut325 (11,427,840 B/expert)
+    native_mxfp4 = 7,    // planar gate/down/up then UE8M0 scales
 };
 
 // Geometry of the routed experts of one layer. hidden and inter are multiples of 256.
@@ -47,7 +48,7 @@ struct MoeShape {
     std::uint32_t top_k = 6;
     float limit = 10.0F;  // swiglu_limit
     RoutedFormat format = RoutedFormat::gguf_iq2_q2k;
-    [[nodiscard]] constexpr bool is_rot_lut() const noexcept { return format != RoutedFormat::gguf_iq2_q2k; }
+    [[nodiscard]] constexpr bool is_rot_lut() const noexcept { return format != RoutedFormat::gguf_iq2_q2k && format != RoutedFormat::native_mxfp4; }
     [[nodiscard]] constexpr unsigned gate_up_bits() const noexcept {
         return format == RoutedFormat::rot_lut325 ? 325U
              : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut275_325) ? 275U
@@ -60,8 +61,8 @@ struct MoeShape {
              : (format == RoutedFormat::rot_lut325 || format == RoutedFormat::rot_lut275_325 ||
                 format == RoutedFormat::rot_lut225_325) ? 325U : 0U;
     }
-    [[nodiscard]] std::uint64_t gate_row_bytes() const noexcept { return std::uint64_t{hidden} / 256U * 66U; }  // IQ2_XXS
-    [[nodiscard]] std::uint64_t down_row_bytes() const noexcept { return std::uint64_t{inter} / 256U * 84U; }   // Q2_K
+    [[nodiscard]] std::uint64_t gate_row_bytes() const noexcept { return format == RoutedFormat::native_mxfp4 ? std::uint64_t{hidden} / 32U * 17U : std::uint64_t{hidden} / 256U * 66U; }  // IQ2_XXS
+    [[nodiscard]] std::uint64_t down_row_bytes() const noexcept { return format == RoutedFormat::native_mxfp4 ? std::uint64_t{inter} / 32U * 17U : std::uint64_t{inter} / 256U * 84U; }   // Q2_K
     [[nodiscard]] std::uint64_t gate_expert_bytes() const noexcept {
         if (gate_up_bits() == 225U) return ::strix::core::rot_lut225::Shape{inter, hidden, 1U}.bytes();
         if (gate_up_bits() == 275U) return ::strix::core::rot_lut275::Shape{inter, hidden, 1U}.bytes();

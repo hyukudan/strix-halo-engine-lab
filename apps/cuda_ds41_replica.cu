@@ -116,6 +116,7 @@
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "tierstream/ts.h"
 #include "strix/cuda/ds41_k2_experts.hpp"
 #include "strix/ds41_k2_slim.hpp"
 #include "strix/cuda/core/l2_policy.hpp"
@@ -208,6 +209,7 @@ struct OnflyPromptScope {
 [[noreturn]] void usage(const char* why) {
     if (g_serving) throw rs::RequestReject(why);
     std::fprintf(stderr, "strix-cuda-ds41-replica: %s\n", why);
+    std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (0)\n"
                          "         --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch --disk-staging N (8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
@@ -398,7 +400,8 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { usage(e.what()); }
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
-    std::string vision_path, image_file, routed_pack, k2_arg;
+    std::string vision_path, image_file, routed_pack, k2_arg, native_path;
+    bool native_fast = false;
     bool stream_pairs = false, trusted_slim = false, k2_mma = false;
     std::uint32_t k2_pass_rows = 256, k2_prompt_pass_rows = 0, k2_mma_min_rows = 0;
     bool k2_prompt_pass_auto = true, k2_prompt_pass_given = false;  // default auto: the EXACT wide prompt passes
@@ -645,6 +648,11 @@ int main(int argc, char** argv) {
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
         else if (a == "--rot-lut-pack") routed_pack = next();
+        else if (a == "--native-experts") {
+            native_path = next();
+            if (native_path.empty()) usage("--native-experts needs DIR/desc.json");
+        }
+        else if (a == "--native-mxfp4-fast") native_fast = true;
         else if (a == "--k2-experts") k2_arg = next();
         else if (a == "--k2-pass-rows") k2_pass_rows = u32();
         else if (a == "--k2-mma") k2_mma = true;
@@ -921,7 +929,14 @@ int main(int argc, char** argv) {
     const bool pairs = !routed_pack.empty();
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
-    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
+    const bool native = !native_path.empty();
+    if (native && (pairs || stream_pairs || !k2_arg.empty() || layers_arg != 40U || verify_n))
+        usage("--native-experts needs all layers and excludes K2, rot-lut and GGUF --verify");
+    if (native) session_config.off("native experts require a distinct state identity");
+    if (native_fast && (!native || baseline_arena || (prof.name != rprof::Name::fast && prof.name != rprof::Name::turbo)))
+        usage("--native-mxfp4-fast needs --native-experts and --profile fast or turbo without baseline");
+    if (o.engram_cache_mb > 32768U) usage("--engram-cache-mb must be in 0..32768");
+    try { if (!native) k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
     const bool k2_on = !k2_pack.empty();
     if (k2_mma && !k2_on) usage("--k2-mma requires a K2 expert pack");
     if ((k2_mma_min_rows || k2_prompt_pass_given) && !k2_on)
@@ -1034,6 +1049,11 @@ int main(int argc, char** argv) {
             } catch (const std::exception&) {
                 in.expert_bytes = 0;  // unknown: the drafter stays
             }
+            if (native) {
+                MoeShape shape;
+                shape.format = RoutedFormat::native_mxfp4;
+                in.expert_bytes = shape.expert_bytes() * shape.experts * layers_arg;
+            }
         }
         in.vram_room = dsel::drafter_room(caps.device_capped() ? dsel::budget_bytes(caps.vram_total_gib) : 0U,
                                           caps.device_capped() ? dsel::budget_bytes(caps.vram_margin_gib) : 0U, trunk, vtier);
@@ -1061,8 +1081,8 @@ int main(int argc, char** argv) {
     const bool strict_target_pin = strix::deepseek41::is_pinned_filename(
         strix::deepseek41::PinnedFileKind::target_q2, fs::path(model).filename().string());
     std::string target_sha256 = std::string(strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex);
-    if (trusted_slim && (!(pairs || k2_on) || strict_target_pin || receipt.empty() || o.weight_read.weight_verify == "always"))
-        usage("--trust-local-slim needs a local slim receipt, --rot-lut-pack or --k2-experts, and cached verification");
+    if (trusted_slim && (!(pairs || k2_on || native) || strict_target_pin || receipt.empty() || o.weight_read.weight_verify == "always"))
+        usage("--trust-local-slim needs a local slim receipt, --rot-lut-pack, --native-experts or --k2-experts, and cached verification");
     if (trusted_slim) std::fprintf(stderr, "trusted local slim: receipt metadata and pinned pack trailer only, no full SHA-256\n");
     if (!strict_target_pin && !receipt.empty()) {
         try { target_sha256 = strix::weight::read_receipt_sha256(receipt); }
@@ -1155,14 +1175,14 @@ int main(int argc, char** argv) {
         max_rows = windows ? 6U : 1U;
     }
     // Enable hits_first automatically for multi-row verify windows (R >= 2) when not explicitly configured or baseline.
-    if (!hits_first_explicit && !baseline_arena && max_rows >= 2U) hits_first = true;
+    if (!hits_first_explicit && !baseline_arena && (native || max_rows >= 2U)) hits_first = true;
     if (pairs || k2_on) hits_first = false;  // pack slot translation follows the demand fence; K2: no arena
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
     o.prompt_rows = prompt_rows_override.value_or(!stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
     const bool wide_prefill = o.prompt_rows != 0U;
     if (stream_pairs && wide_prefill) usage("streamed pairs exclude wide prompts");
-    if (!pairs && !k2_on && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack or --k2-experts");
+    if (!native && !pairs && !k2_on && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack, --native-experts or --k2-experts");
     if (wide_prefill && layers_arg != 40U) usage("wide prefill needs the full target");
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
     const auto profile_json = [&]() {
@@ -1284,7 +1304,9 @@ int main(int argc, char** argv) {
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
         str("routed_format", stream_pairs ? "staged-pair-a8g64-v1-unqualified" : pairs ? "auto-tiered-pair-a8g64-v1-unqualified"
-            : k2_on ? "k2-trellis-resident-unqualified" : "gguf");
+            : k2_on ? "k2-trellis-resident-unqualified"
+            : native ? (native_fast ? "cuda-ds41-mxfp4-e8m0-fp8-v1" : "cuda-ds41-mxfp4-e8m0-v1") : "gguf");
+        if (native) str("native_experts", native_path);
         str("k2_experts", k2_on ? k2_pack.string() : "off");
         field("k2_pass_rows", k2_pass_rows); field("k2_mma", k2_mma); field("k2_mma_min_rows", k2_mma_min_rows);
         if (k2_prompt_pass_auto) str("k2_prompt_pass_rows", "auto");
@@ -1392,7 +1414,7 @@ int main(int argc, char** argv) {
     strix::ds41::cuda::attn::set_attention_prefetch(attn_pf_on);
     std::fprintf(stderr, "decode options: fuse %s, dsrtxk %s\n", fuse_on ? "on" : "off", dsrtxk_on ? "on (default)" : "off");
     // A pack chat can start at position zero without importing a different arithmetic identity.
-    const bool fresh_chat = (pairs || k2_on) && state_file.empty() &&
+    const bool fresh_chat = (pairs || k2_on || native) && state_file.empty() &&
         std::ranges::all_of(split(phase_list(), ','), [](const auto& phase) {
             return phase.starts_with("chats") || phase.starts_with("schats");
         });
@@ -1695,6 +1717,30 @@ int main(int argc, char** argv) {
             if (!o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
         }
         // routed experts from a K2 / K1 trellis pack, resident on this device (declared before the objects that call it)
+        std::unique_ptr<ss_budget_ledger, decltype(&ss_budget_ledger_free)> tier_ledger(nullptr, ss_budget_ledger_free);
+        std::unique_ptr<TierSite> tier;
+        const auto route_site = [&](const CudaMoeSite& s, bool prompt) {
+            tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
+                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt, s.prompt_position);
+        };
+        std::unique_ptr<ts_desc, decltype(&ts_desc_free)> descriptor(nullptr, ts_desc_free);
+        if (native) {
+            ts_desc* parsed = nullptr;
+            if (ts_desc_from_file(native_path.c_str(), &parsed) != TS_OK)
+                throw std::invalid_argument(std::string("native descriptor: ") + ts_last_error());
+            descriptor.reset(parsed);
+            o.routed_slim_banks = [parsed, native_fast](const strix::deepseek41::Config& c) {
+                if (c.hidden_size != 5120 || c.moe_intermediate_size != 2304 || c.num_experts_per_tok != 6 ||
+                    c.n_routed_experts != 384 || c.num_hidden_layers != 40 || c.swiglu_limit != 10 ||
+                    ts_desc_n_layers(parsed) != int(c.num_hidden_layers))
+                    throw std::invalid_argument("native MXFP4 trunk geometry mismatch");
+                for (int l = 0; l < ts_desc_n_layers(parsed); ++l)
+                    if (ts_desc_layer_units(parsed, l) != 384 || ts_desc_unit_bytes(parsed, l) != 18800640)
+                        throw std::invalid_argument("native MXFP4 bank mismatch");
+                return std::string(native_fast ? "cuda-ds41-mxfp4-e8m0-fp8-v1" : "cuda-ds41-mxfp4-e8m0-v1");
+            };
+            o.routed_site = [&](const CudaMoeSite& s) { route_site(s, false); };
+        }
         std::unique_ptr<strix::ds41::cuda::K2Experts> k2;
         if (k2_on) {
             strix::ds41::cuda::K2Experts::Options ko;
@@ -1775,10 +1821,11 @@ int main(int argc, char** argv) {
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             meter->stage("drafter");
         }
-        auto reader = pairs || k2_on ? nullptr : std::make_unique<GgufExpertReader>(model);
+        auto reader = native || pairs || k2_on ? nullptr : std::make_unique<GgufExpertReader>(model);
         const auto& cfg = p.target().config;
         auto shape = reader ? reader->shape() : MoeShape{cfg.hidden_size, cfg.moe_intermediate_size,
             cfg.n_routed_experts, cfg.num_experts_per_tok, static_cast<float>(cfg.swiglu_limit)};
+        if (native) shape.format = RoutedFormat::native_mxfp4;
         if (shape.top_k == 0) shape.top_k = 6;
         DeviceBuffer<float> hidden_dev, hidden_raw;
         // the drafter on another GPU: the step's capture writes the rows straight into portable mapped pinned memory
@@ -1872,10 +1919,11 @@ int main(int argc, char** argv) {
         // Predictor runs concurrently. Route scratch already landed in the step owner.
         const auto pair_rows = std::max(max_rows, o.prompt_rows);
         const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
+            (native ? 4ULL * (std::uint64_t{pair_rows} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         // Fixed expert budgets also need the per-arena wide pair scratch.
-        const auto fixed_site_reserve = o.prompt_rows > max_rows ? site_reserve : 0ULL;
+        const auto fixed_site_reserve = native || o.prompt_rows > max_rows ? site_reserve : 0ULL;
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
         if (arena_auto && !resident_routes) {
             std::size_t free_b = 0, total_b = 0;
@@ -1983,8 +2031,7 @@ int main(int argc, char** argv) {
         // library bills its live arena, table and controls and releases them on close.
         ss_budget_ledger* ledger = nullptr;
         strix::ds41::rtx::budget_check(ss_budget_ledger_create(0, 0, &ledger));
-        std::unique_ptr<ss_budget_ledger, decltype(&ss_budget_ledger_free)> tier_ledger(ledger, ss_budget_ledger_free);
-        std::unique_ptr<TierSite> tier;
+        tier_ledger.reset(ledger);
         bool tier_test_hooks = false;
         const std::uint64_t commit_before_tiers = meter ? replica_budget::host_mem().commit : 0U;
         {
@@ -2035,7 +2082,8 @@ int main(int argc, char** argv) {
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(to.seed.size()) + "}");
             }
             to.split = E / 2U;
-            to.prompt_rows = pack_plan || k2 ? o.prompt_rows : 0U;
+            to.native_mxfp4_fast = native_fast;
+            to.prompt_rows = native || pack_plan || k2 ? o.prompt_rows : 0U;
             to.max_rows = max_rows;  // verify windows: banks and dg_max_ids of R rows (R x top_k <= 64)
             to.max_predict = std::max(predict, 8U);
             to.moe_v1b3 = moe_v1b3;
@@ -2075,8 +2123,9 @@ int main(int argc, char** argv) {
             if (pack_plan) {
                 to.routed_overlay = o.routed_overlay;
                 tier = std::make_unique<TierSite>(shape, to, *pack_plan);
-            } else tier = resident_routes ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
-            if (pairs) emit("{\"event\":\"routed_pack\",\"trusted\":" + std::string(trusted_slim ? "true" : "false") + ",\"qualified\":false,\"identity\":" +
+            } else if (native) tier = std::make_unique<TierSite>(descriptor.get(), shape, to);
+            else tier = resident_routes ? std::make_unique<TierSite>(shape, to) : std::make_unique<TierSite>(*reader, to);
+            if (pairs || native) emit("{\"event\":\"routed_pack\",\"trusted\":" + std::string(trusted_slim ? "true" : "false") + ",\"qualified\":false,\"identity\":" +
                             rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
         DecodeGraphReset graph_destinations{p};
@@ -2350,10 +2399,6 @@ int main(int argc, char** argv) {
             io.stream_out = stream_out.data();
             io.logits = false;
         }
-        const auto route_site = [&](const CudaMoeSite& s, bool prompt) {
-            tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
-                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt, s.prompt_position);
-        };
         io.moe_site = [&](const CudaMoeSite& s) { route_site(s, false); };
         std::map<std::uint32_t, std::uint32_t> epoch_of;  // predict K -> graph epoch
         const auto set_predict = [&](std::uint32_t k) {
@@ -2644,7 +2689,7 @@ int main(int argc, char** argv) {
             if (prompt_op_timing) p.set_timing(true, true);
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
-                const bool packed = (pack_plan || k2) && o.prompt_rows && count > max_rows;
+                const bool packed = (native || pack_plan || k2) && o.prompt_rows && count > max_rows;
                 const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
@@ -2685,7 +2730,7 @@ int main(int argc, char** argv) {
                 }
             };
             // The diagnostic census requires a TierSite transaction per window.
-            if (!pack_plan && !k2 && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
+            if (!native && !pack_plan && !k2 && o.prompt_rows && !census && count > max_rows) tier->with_prompt_layer_experts(ingest);
             else ingest({});
             if (prompt_op_timing) {
                 p.set_timing(timing, false);
@@ -2706,7 +2751,7 @@ int main(int argc, char** argv) {
                      ",\"tok_s\":" + std::to_string(count / elapsed) + "}");
                 // Snapshot after the timer stops. Each arena reports cumulative
                 // transfers since open, independently of interleaved decode.
-                if (pack_plan && o.prompt_rows && count > max_rows) {
+                if ((native || pack_plan) && o.prompt_rows && count > max_rows) {
                     const auto counters = tier->tier3_json();
                     if (!counters.empty()) emit("{\"event\":\"prompt_tier_total\"," + counters + "}");
                 }

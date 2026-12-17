@@ -5,7 +5,7 @@
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 
-#include <strix_stream/ss.h>
+#include <tierstream/ts.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -532,11 +532,82 @@ void exercise_rot_lut(const dc::GgufExpertReader& reader, dc::RoutedFormat fmt, 
             "rot-lut ExpertSweep (VRAM+pinned+file) raw output must match CPU routed_reference bit for bit");
     std::printf("EXACT rot-lut (%s): TierSite (R=1, R=4 eager+graph) & ExpertSweep (VRAM+pinned+file) bitwise == CPU ref\n", label);
 }
+// A real direct-I/O descriptor with a smaller expert count. Six persistent
+// slots force the 16-expert prompt through both halves of the ring repeatedly.
+void exercise_native() {
+    constexpr unsigned rows = 704, H = 5120, I = 2304, plane = H*I/2;
+    dc::MoeShape shape{H, I, experts, k, 10.f, dc::RoutedFormat::native_mxfp4};
+    require(shape.expert_bytes() == 18800640, "native unit bytes");
+    Fixture file;
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        std::vector<unsigned char> unit(shape.expert_bytes());
+        unit[0] = unit[plane] = unit[2*plane] = 2;  // +1 at (0,0)
+        std::fill(unit.begin()+3*plane, unit.end(), 127);
+        for (unsigned e = 0; e < 2*experts; ++e) {
+            unit[3*plane + H*I/32] = static_cast<unsigned char>(119+e%experts);
+            out.write(reinterpret_cast<const char*>(unit.data()), unit.size());
+        }
+    }
+    const auto json = std::string(R"({"schema":"strix-stream/desc-v1","engine":"ds41","unit_align":256,"sources":[{"path":")")
+        + file.path.generic_string() + R"(","align":4096}],"layers":[{"index":0,"kind":"moe","n_units":16,"top_k":6,)"
+        R"("parts":[{"name":"expert","source":0,"format":"x-ds41-mxfp4-e8m0","offset":0,"stride":18800640,"bytes":18800640}]},)"
+        R"({"index":1,"kind":"moe","n_units":16,"top_k":6,"parts":[{"name":"expert","source":0,)"
+        R"("format":"x-ds41-mxfp4-e8m0","offset":300810240,"stride":18800640,"bytes":18800640}]}]})";
+    ts_desc* parsed = nullptr;
+    if (ts_desc_from_json(json.data(), json.size(), &parsed) != TS_OK) throw std::runtime_error(ts_last_error());
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> descriptor(parsed, ts_desc_free);
+    dc::TierSiteOptions opts;
+    opts.layers = 2;
+    opts.max_rows = max_rows;
+    opts.prompt_rows = rows;
+    opts.slots = 8;
+    opts.spare_slots = opts.spare_target = opts.host_spares = 2;
+    opts.pinned_units = 2;
+    opts.device_bytes = 3ULL << 30;
+    opts.host_bytes = 1ULL << 30;
+    opts.hits_first = true;
+    dc::TierSite site(parsed, shape, opts);
+    dc::Stream stream;
+    dc::DeviceBuffer<float> x, weights, shared, raw, y;
+    dc::DeviceBuffer<unsigned> ids;
+    dc::DeviceBuffer<std::uint8_t> workspace;
+    x.upload(std::vector<float>(rows*H, 1.f));
+    weights.upload(std::vector<float>(rows*k, 1.f));
+    shared.upload(std::vector<float>(rows*H, 0.f));
+    raw.resize(rows*k*H);
+    y.resize(rows*H);
+    workspace.resize(dc::moe_layer_workspace_bytes(rows, shape));
+    std::vector<unsigned> route(rows*k);
+    for (unsigned i = 0; i < route.size(); ++i) route[i] = (5*i)%experts;
+    ids.upload(route);
+    for (unsigned n : {1U, rows, 4U, 6U}) {
+        const bool prompt = n == rows;
+        if (!prompt) site.begin_token(stream.get());
+        for (unsigned l = 0; l < opts.layers; ++l)
+            site.enqueue(l, n, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), prompt);
+        if (!prompt) site.finish_segments(stream.get());
+        stream.sync();
+        if (!prompt) site.end_token(n);
+        const auto result = raw.download(n*k*H);
+        for (unsigned i = 0; i < n*k; ++i) {
+            float ref = std::ldexp(1.f/(1.f+std::exp(-1.f)), int(route[i])-8);
+            require(std::abs(result[i*H]-ref) < ref*1.e-5f, "native routed contribution mismatch");
+        }
+    }
+    std::puts("native MXFP4 direct-I/O decode and grouped prompt passed");
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
     const auto device = dc::select_device(0);
     std::printf("device %s sm_%d%d\n", device.name.c_str(), device.major, device.minor);
+    if (argc > 1 && std::string(argv[1]) == "--native") {
+        exercise_native();
+        return 0;
+    }
     Fixture fixture;
     fixture.write();
     dc::GgufExpertReader reader(fixture.path.string());

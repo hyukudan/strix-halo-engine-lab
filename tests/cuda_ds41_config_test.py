@@ -104,6 +104,15 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert call(["--prompt-rows", str(rows)], base=pack)["wide_prefill_rows"] == rows
     call(["--prompt-rows", "4097"], base=pack, ok=False)
     call(["--prompt-rows", "129"], ok=False)
+    if not baseline_exe:
+        native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
+        cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
+        assert cfg["wide_prefill_rows"] == 4096 and cfg["engram_cache_mb"] == 32768
+        assert cfg["routed_format"] == "cuda-ds41-mxfp4-e8m0-v1" and cfg["tier_hits_first"]
+        assert not call(native, extra={"STRIX_DS41_TIER_HITS_FIRST": "0"})["tier_hits_first"]
+        call(native + ["--engram-cache-mb", "32769"], ok=False)
+        call(native + ["--native-mxfp4-fast"], ok=False)
+        call(native + ["--k2-experts", "K2"], ok=False)
     assert default["trusted"] is False
     call(["--trust-local-slim"], base=pack, ok=False)
     call(["--trust-local-slim", "--receipt", "R", "--weight-verify", "always"], base=pack, ok=False)

@@ -330,7 +330,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_QK_ROPE_STORE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_READAHEAD_LANE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROTLUT_IMMA` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
-| `STRIX_CUDA_ROTLUT_PREFETCH` | flag | off | unclassified | `docs/engine/cuda-backend.md` |
+| `STRIX_CUDA_ROTLUT_PREFETCH` | flag | on | unclassified | `docs/engine/cuda-backend.md` |
 | `STRIX_CUDA_ROUTE_TOPK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROWGROUP_PAIRED` | flag | off | exact | `docs/engine/kernels/qsa-rowgroup.md` |
 | `STRIX_CUDA_ROW_SPLIT_COMPACT` | integer | site | unclassified | `docs/optimizations.json` |
@@ -702,7 +702,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TIER_BANK_KEEP` | number | site | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_TIER_CLEAN_EVICT` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_TIER_DISK_QUEUE_ADAPT` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
-| `STRIX_DS41_TIER_HITS_FIRST` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_TIER_HITS_FIRST` | flag | off | exact | `docs/engine/cuda-backend.md` |
 | `STRIX_DS41_TIER_REVERT_UNUSED` | flag | off | exact | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_TOUCH_BATCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS` | text | site | unclassified | `docs/deployment.es.md` |

@@ -38,6 +38,9 @@ struct ss_budget_ledger;
 
 namespace strix::weight::hybrid_rot_lut { class Overlay; }
 
+struct ss_desc;
+using ts_desc = ss_desc;
+
 namespace strix::ds41::cuda {
 
 class GgufExpertReader;
@@ -81,7 +84,7 @@ struct TierSiteOptions {
     std::vector<std::uint32_t> seed;       // keys (layer * experts + id) by priority: the first slots - spares start resident
     std::uint32_t split = 192;
     std::uint32_t max_rows = 1;
-    std::uint32_t prompt_rows = 0;  // Outside token transactions, tiered pair banks only.
+    std::uint32_t prompt_rows = 0;  // Outside token transactions, tiered pair or native MXFP4 banks.
     std::uint32_t max_predict = 8;         // predicted experts per row at most (set_predict)
     std::uint32_t prefetch_per_layer = 4;
     std::uint32_t prefetch_per_token = 48;
@@ -114,6 +117,7 @@ struct TierSiteOptions {
     // Routed expert storage format (default gguf_iq2_q2k keeps incumbent IQ2_XXS/Q2_K bit-identical).
     // rot_lut275 / rot_lut325 / rot_lut275_325 pack H64 pair tiles per slot and dispatch the shared
     // cuda::core::rot_lut275 / rot_lut325 walks (PRMT + __dp4a + swiglu_clamped_a8).
+    bool native_mxfp4_fast = false;
     RoutedFormat routed_format = RoutedFormat::gguf_iq2_q2k;
     // Optional per-layer [gate, up, down] byte offsets into `model` when rot-lut slots live in a binary slot
     // container rather than GGUF tensors (empty: use GgufExpertReader offsets).
@@ -137,6 +141,7 @@ struct TierPackPlan {
 
 class TierSite {
 public:
+    TierSite(const ts_desc*, const MoeShape&, const TierSiteOptions&);
     TierSite(const GgufExpertReader& reader, const TierSiteOptions& options);
     TierSite(const MoeShape& shape, const TierSiteOptions& options);
     TierSite(const MoeShape&, const TierSiteOptions&, const TierPackPlan&);

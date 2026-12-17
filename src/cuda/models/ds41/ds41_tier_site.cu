@@ -12,6 +12,8 @@
 #include <iostream>
 
 #include "tierstream/ts.h"
+#include "strix/cuda/moe_mxfp4.hpp"
+#include "strix/serve/json.hpp"
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
 #include "../../core/moe_resident_first.cuh"
 #endif
@@ -58,6 +60,12 @@ struct ReadySlot {
     }
 };
 #endif
+
+struct HeldSlot {
+    ss_dg_device_view view;
+    unsigned layer;
+    __device__ int operator()(unsigned id) const { return ts_dg_slot(&view, layer, static_cast<int>(id)); }
+};
 
 constexpr std::uint32_t kMaxPred = 64;  // rows * predict
 
@@ -146,6 +154,7 @@ struct TierSite::Impl {
     std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
     DeviceBuffer<unsigned> physical, exported;
     DeviceBuffer<int> logical_slots;
+    DeviceBuffer<float> native_act;
     TierSiteOptions o;
     using Pairs = ::strix::cuda::core::RoutedPairs<DeviceBuffer>;
     std::unique_ptr<Pairs> pairs;
@@ -180,6 +189,71 @@ struct TierSite::Impl {
         ts_check(ts_dg_keep(c, pending_layer, nullptr, 0), "release routed prompt");
         pending_layer = -1;
     }
+    void native_prompt(unsigned layer, unsigned rows, ::strix::cuda::core::Mxfp4Routes view, cudaStream_t stream) {
+        const int g = static_cast<int>(layer);
+        if (pending_layer >= 0) STRIX_CUDA_CHECK(cudaStreamWaitEvent(stream, prompt_done, 0));
+        auto* ids = prompt_bits.value;
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, view.experts, view.groups * sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(ids + s.experts, view.counts, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
+        STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
+        release_prompt(true);
+        const unsigned n = ids[s.experts];
+        if (!n || n > view.groups || *std::max_element(ids, ids+n) >= s.experts)
+            throw std::invalid_argument("invalid MXFP4 prompt union");
+        std::vector<std::int32_t> demand(ids, ids+n);
+        // Keep at most two consecutive groups. The first call holds A. While
+        // compute reads A's frozen slots, request A+B. Only drop A after its
+        // consumer event. The next iteration reuses its capacity for C.
+        const unsigned width = std::min({40U, residents / 2, s.experts});
+        if (!width) throw std::runtime_error("MXFP4 prompt needs two persistent slots");
+        const auto hold = [&](unsigned first, unsigned end) {
+            ts_check(ts_dg_make_resident(c, g, demand.data()+first, int(end-first)), "hold MXFP4 group");
+        };
+        hold(0, std::min(n, width));
+        try {
+            view.slot_of = logical_slots.get();
+            for (unsigned first = 0; first < n; first += width) {
+                const unsigned end = std::min(first+width, n);
+                view.first = first;
+                view.groups = end-first;
+                ::strix::cuda::core::snapshot_slots<<<1,64,0,stream>>>(
+                    HeldSlot{v, layer}, view.experts+first, logical_slots.get(), view.groups);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+                STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
+                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(view, stream, o.native_mxfp4_fast));
+                STRIX_CUDA_CHECK(cudaEventRecord(prompt_done, stream));
+                if (end == n) {
+                    // A long prompt usually touches the whole next layer. Warm
+                    // only its first group in the idle half of the ring. The
+                    // actual next union is always checked independently.
+                    if (rows >= 512 && layer+1 < L) {
+                        STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
+                        std::array<std::int32_t, 40> next{};
+                        for (unsigned j = 0; j < width; ++j) next[j] = static_cast<std::int32_t>(j);
+                        const auto status = ts_dg_make_resident(c, g+1, next.data(), int(width));
+                        if (status == TS_OK) {
+                            ts_check(ts_dg_keep(c, g+1, nullptr, 0), "release native prompt lookahead");
+                            ++prompt_prefetches;
+                        } else if (status == TS_E_CAPACITY) ++prompt_prefetch_declines;
+                        else ts_check(status, "native prompt lookahead");
+                    }
+                    break;
+                }
+                STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
+                const unsigned next = std::min(end+width, n);
+                hold(first, next);
+                STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
+                ts_check(ts_dg_keep(c, g, demand.data()+end, int(next-end)), "retire MXFP4 group");
+            }
+            pending_layer = g;
+        } catch (...) {
+            (void)cudaStreamSynchronize(stream);
+            (void)ts_dg_keep(c, g, nullptr, 0);
+            throw;
+        }
+    }
+
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
     DeviceBuffer<std::uint8_t> rot_lut_ws_buf;  // allocated only when s.is_rot_lut(); stable across CUDA Graph replays
@@ -192,10 +266,33 @@ struct TierSite::Impl {
     bool three_tier = false, inclusive = false;  // the file tier / the inclusive share are on
 
     Impl(const MoeShape& shape, const TierSiteOptions& options) : o(options), s(shape), L(o.layers), K(shape.top_k) {}
-    Impl(const GgufExpertReader* reader, const MoeShape& shape, const TierSiteOptions& opt)
+    Impl(const GgufExpertReader* reader, const MoeShape& shape, const TierSiteOptions& opt, const ts_desc* native = nullptr)
         : o(opt), s(shape), L(opt.layers), K(shape.top_k ? shape.top_k : 6) {
         s.top_k = K;
-        s.format = o.routed_format;
+        s.format = native ? RoutedFormat::native_mxfp4 : o.routed_format;
+        if (native) {
+            if (o.routed_storage != TierSiteOptions::RoutedStorage::tiered || !o.physical_ids.empty() ||
+                s.hidden != 5120 || s.inter != 2304 || s.experts < K || s.experts > 1024 || K != 6 || s.limit != 10 ||
+                o.max_rows > 8 || o.prompt_rows > kMaxTierPromptRows || ts_desc_n_layers(native) != int(L))
+                throw std::invalid_argument("native MXFP4 shape or layer mismatch");
+            identity = o.native_mxfp4_fast ? "cuda-ds41-mxfp4-e8m0-fp8-v1" : "cuda-ds41-mxfp4-e8m0-v1";
+            if (o.native_mxfp4_fast) {
+                int device = 0;
+                cudaDeviceProp props{};
+                STRIX_CUDA_CHECK(cudaGetDevice(&device));
+                STRIX_CUDA_CHECK(cudaGetDeviceProperties(&props, device));
+                if (props.major != 12 || props.minor != 0)
+                    throw std::invalid_argument("MXFP4 FP8 candidate requires sm_120a");
+            }
+            native_act.resize(std::size_t{std::max(o.max_rows, o.prompt_rows)} * K * s.inter);
+            if (o.prompt_rows) {
+                logical_slots.resize(s.experts);
+                STRIX_CUDA_CHECK(cudaMallocHost(&prompt_bits.value, (s.experts + 1U) * sizeof(unsigned)));
+                STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&prompt_done.value, cudaEventDisableTiming));
+            }
+        } else if (s.format == RoutedFormat::native_mxfp4) {
+            throw std::invalid_argument("native MXFP4 requires a descriptor");
+        }
         if (o.routed_storage == TierSiteOptions::RoutedStorage::external) {
             if (!o.external_site) throw std::invalid_argument("ds41 tier site: external storage needs an external site");
             external = true;
@@ -213,7 +310,7 @@ struct TierSite::Impl {
             residents = o.stream_selected ? 0U : L * s.experts;
             return;
         }
-        if (!reader && o.rot_lut_layer_offsets.empty()) throw std::invalid_argument("tiered storage requires a GGUF expert reader");
+        if (!native && !reader && o.rot_lut_layer_offsets.empty()) throw std::invalid_argument("tiered storage requires a GGUF expert reader");
         if (!o.physical_ids.empty()) {
             if (o.physical_ids.size() != std::size_t{L} * s.experts || o.hits_first)
                 throw std::invalid_argument("invalid pack permutation or early routes");
@@ -253,14 +350,39 @@ struct TierSite::Impl {
         for (const std::uint32_t k : o.seed)
             if (k < keys) seed.push_back(ss_dg_unit{static_cast<std::int32_t>(k / E), static_cast<std::int32_t>(k % E)});
 
-        if (!o.source) {
-            if (auto status = weight::open_source(o.model, o.source); !status) throw std::runtime_error(status.detail);
+        ss_file_identity expected{};
+        int sources = 0;
+        if (native) {
+            Handle<char*, ts_free> json;
+            std::size_t length = 0;
+            ts_check(ts_desc_to_json(native, &json.value, &length), "native descriptor");
+            const auto root = ::strix::serve::parse_json_unique({json.value, length});
+            const auto field = [](const ::strix::serve::Json& obj, const char* name) -> const ::strix::serve::Json& {
+                const auto* value = obj.find(name);
+                if (!value) throw std::invalid_argument(std::string("native descriptor missing ") + name);
+                return *value;
+            };
+            const auto& layers = field(root, "layers").as_array();
+            sources = static_cast<int>(field(root, "sources").size());
+            for (unsigned l = 0; l < L; ++l) {
+                const auto& layer = layers.at(l);
+                const auto& parts = field(layer, "parts").as_array();
+                if (parts.size() != 1 || field(parts[0], "format").as_string() != "x-ds41-mxfp4-e8m0" ||
+                    field(layer, "top_k").as_int() != K || ts_desc_layer_units(native, int(l)) != int(E) ||
+                    ts_desc_unit_bytes(native, int(l)) != s.expert_bytes())
+                    throw std::invalid_argument("invalid native MXFP4 layer " + std::to_string(l));
+            }
+        } else {
+            if (!o.source) {
+                if (auto status = weight::open_source(o.model, o.source); !status) throw std::runtime_error(status.detail);
+            }
+            const auto key = weight::source_file_key(*o.source);
+            if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
+            expected = {key->device, key->file, o.source->size()};
+            const std::string json = descriptor(reader, s, o.model, L, o.rot_lut_layer_offsets, o.source_strides, o.verify_hash ? o.source.get() : nullptr);
+            ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
         }
-        const auto key = weight::source_file_key(*o.source);
-        if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
-        const ss_file_identity expected{key->device, key->file, o.source->size()};
-        const std::string json = descriptor(reader, s, o.model, L, o.rot_lut_layer_offsets, o.source_strides, o.verify_hash ? o.source.get() : nullptr);
-        ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
+        const ts_desc* layout = native ? native : desc.value;
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
         std::uint32_t placed = 0;
@@ -313,7 +435,7 @@ struct TierSite::Impl {
         b.dynamic_slots_per_layer = 2;  // the plan's billing only: dg_spare_slots sets the arena's D
         b.ring_slots = static_cast<std::uint32_t>(TierSite::bank_slots(o.max_rows, K));
         b.host_spare_units = o.host_spares;  // (+ the inclusive share: the replica adds it)
-        ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan.value), "plan");
+        ts_check(ts_plan_from_tiers(layout, &b, tiers.data(), tiers.size(), &plan.value), "plan");
         ss_options so;
         ts_options_defaults(&so);
 #ifdef STRIX_HAVE_TIERSTREAM_MFILE
@@ -333,8 +455,11 @@ struct TierSite::Impl {
 #endif
         so.forward_mode = TS_FORWARD_DEVICE_GATED;
         so.pin_planned = 0;
-        so.source_identity_n = 1;
-        so.source_identities = &expected;
+        if (native) so.direct_io = 1;
+        else {
+            so.source_identity_n = 1;
+            so.source_identities = &expected;
+        }
         so.verify_hash = o.verify_hash ? 1 : 0;
         so.dg_max_ids = o.max_rows * K;
         so.dg_prefetch_per_layer = o.prefetch_per_layer;
@@ -396,15 +521,17 @@ struct TierSite::Impl {
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
         so.budget = o.ledger;
-        (void)weight::source_mtime_ns(*o.source);
-        ts_check(ts_open(desc, &b, plan, &so, &c.value), "open");
-        (void)weight::source_mtime_ns(*o.source);
+        if (!native) (void)weight::source_mtime_ns(*o.source);
+        ts_check(ts_open(layout, &b, plan, &so, &c.value), "open");
+        for (int i = 0; i < sources; ++i)
+            if (ts_source_direct(c, i) != 1) throw std::runtime_error("native shard requires direct I/O: " + std::to_string(i));
+        if (!native) (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_dg_get_device_view(c, &v), "device view");
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
         // the routed GEMVs derive the slot stride from the shape: the library's arena must match it exactly
-        const std::uint64_t want[3] = {s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
-        if (v.protocol != SS_DG_PROTOCOL || v.n_parts != 3 || v.n_gated != L) throw std::runtime_error("ds41 tier site: unexpected device view");
-        for (int p = 0; p < 3; ++p)
+        const std::uint64_t want[3] = {native ? s.expert_bytes() : s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
+        if (v.protocol != SS_DG_PROTOCOL || v.n_parts != (native ? 1U : 3U) || v.n_gated != L) throw std::runtime_error("ds41 tier site: unexpected device view");
+        for (int p = 0; p < (native ? 1 : 3); ++p)
             if (v.parts[p].stride != want[p] || v.parts[p].bytes != want[p]) throw std::runtime_error("ds41 tier site: part " + std::to_string(p) + " stride != the engine's part bytes");
         for (std::uint32_t l = 0; l < L; ++l)
             if (ts_dg_gated_index(c, static_cast<int>(l)) != static_cast<int>(l)) throw std::runtime_error("ds41 tier site: layer " + std::to_string(l) + " is not gated in order");
@@ -445,6 +572,8 @@ struct TierSite::Impl {
     }
 };
 
+TierSite::TierSite(const ts_desc* desc, const MoeShape& shape, const TierSiteOptions& options)
+    : impl_(std::make_unique<Impl>(nullptr, shape, options, desc)) {}
 TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(&reader, reader.shape(), options)) {}
 TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(nullptr, shape, options)) {}
 
@@ -544,7 +673,7 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
         m.groups.push_back(std::make_unique<TierSite>(local, child));
         m.residents += m.groups.back()->device_experts();
     }
-    if (opt.prompt_rows > 256 && envcfg::flag("STRIX_CUDA_ROTLUT_PREFETCH", false, EnvFlagMatch::exact)) {
+    if (opt.prompt_rows > 256 && envcfg::flag("STRIX_CUDA_ROTLUT_PREFETCH", true, EnvFlagMatch::exact)) {
         for (auto& site : m.groups) site->impl_->prompt_layers.resize(site->impl_->L);
         for (unsigned l = 1; l < m.L; ++l) {
             const auto [a, i] = m.location[l - 1];
@@ -588,7 +717,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         return;
     }
     const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
-    if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size())))
+    if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size() && !m.native_act.size())))
         throw std::invalid_argument("invalid tiered pack prompt");
     if (rows == 0 || rows > capacity || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
     if (!m.groups.empty()) {
@@ -615,7 +744,17 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
     const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
     const bool fork = !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
-    if (m.pairs) {
+    const auto native_view = [&] {
+        const auto& r = scratch.routes;
+        return ::strix::cuda::core::Mxfp4Routes{static_cast<const std::uint8_t*>(m.v.parts[0].base),
+            r.experts, r.begins, r.rows, r.slots, r.counts, x_f32, m.native_act.get(), raw,
+            s.hidden, s.inter, std::min(rows*m.K, s.experts), s.limit};
+    };
+    if (prompt && m.native_act.size()) {
+        enqueue_moe_routes({ids, rows, m.K, s.experts, m.o.split, 0, 0, 0, scratch.routes_scratch, scratch.routes}, st);
+        if (shared_expert && !shared_join) shared_expert(st);
+        m.native_prompt(l, rows, native_view(), st);
+    } else if (m.pairs) {
         if (shared_expert && !shared_join) shared_expert(st);
         MoeRoutesView routes;
         routes.ids = ids;
@@ -688,8 +827,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         if (!prompt && shared_expert && !shared_join) shared_expert(st);
         ExpertWeights w;
         w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
-        w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
-        w.down = static_cast<const std::uint8_t*>(m.v.parts[2].base);
+        if (!m.native_act.size()) {
+            w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
+            w.down = static_cast<const std::uint8_t*>(m.v.parts[2].base);
+        }
         ResidentRoutesView rv;
         rv.ids = ids;
         rv.slot_of = m.v.slot_of + m.unit_base[l];
@@ -724,6 +865,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // Both passes address act and raw by original contribution slot. Only
         // the compact route arrays are reused after down has consumed them.
         const auto routed = [&](cudaStream_t stream) {
+            if (m.native_act.size()) {
+                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(native_view(), stream, m.o.native_mxfp4_fast));
+                return;
+            }
             if (s.is_rot_lut()) {
                 const auto l2_keep = ::strix::cuda::core::l2::ScopedWindow::persisting(
                     stream, m.rot_lut_ws_buf.get(), m.rot_lut_ws_buf.size());
@@ -928,7 +1073,7 @@ void TierSite::end_token(std::uint32_t rows) {
     (void)rows;
     ts_check(ts_end(m.c), "token not accepted");
 #endif
-    (void)weight::source_mtime_ns(*m.o.source);
+    if (m.s.format != RoutedFormat::native_mxfp4) (void)weight::source_mtime_ns(*m.o.source);
     m.in_token = false;
 }
 
@@ -1122,7 +1267,7 @@ std::string TierSite::tier3_json() const {
       << ",\"disk_drops\":" << s.disk_drops << ",\"disk_discards\":" << s.disk_discards << ",\"inclusive_kept\":" << s.inclusive_kept
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
       << ",\"lookups\":" << s.lookups << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
-    if (!m.prompt_layers.empty())
+    if (!m.prompt_layers.empty() || m.native_act.size())
         j << ",\"prompt_prefetches\":" << m.prompt_prefetches
           << ",\"prompt_prefetch_declines\":" << m.prompt_prefetch_declines;
     j << ",\"bank_keep\":" << (m.three_tier ? m.o.bank_keep : 0U);
@@ -1170,7 +1315,7 @@ std::vector<std::uint32_t> TierSite::residency() const {
 }
 
 void TierSite::with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume) {
-    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (impl_->resident() || !impl_->groups.empty() || impl_->native_act.size()) throw std::logic_error("no GGUF arena");
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
     m.release_prompt();
@@ -1253,7 +1398,7 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
 
 void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLayerAcquire&)>& consume) {
     auto& m = *impl_;
-    if (m.resident() || !m.groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (m.resident() || !m.groups.empty() || m.native_act.size()) throw std::logic_error("no GGUF arena");
     if (m.in_token) throw std::logic_error("prompt sweep inside a token");
     m.release_prompt();
 #if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
@@ -1449,7 +1594,7 @@ void TierSite::reset_cache() {
 }
 
 std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
-    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (impl_->resident() || !impl_->groups.empty() || impl_->native_act.size()) throw std::logic_error("no GGUF arena");
     auto& m = *impl_;
     m.release_prompt();
     std::mt19937_64 rng(seed);
@@ -1472,7 +1617,7 @@ std::uint64_t TierSite::predictor_bytes() const noexcept {
         return total;
     }
     const auto& m = *impl_;
-    return m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
+    return m.native_act.size() * sizeof(float) + m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
 }
 std::uint64_t TierSite::device_bytes() const noexcept {
     if (!impl_->groups.empty()) {
@@ -1491,7 +1636,7 @@ std::uint64_t TierSite::host_bytes() const noexcept {
         return total;
     }
     return impl_->before.blocks * impl_->s.expert_bytes() +
-           (impl_->prompt_bits.value ? (impl_->s.experts / 32 + 1) * sizeof(unsigned) : 0U);
+           (impl_->prompt_bits.value ? (impl_->s.experts / (impl_->native_act.size() ? 1 : 32) + 1) * sizeof(unsigned) : 0U);
 }
 
 }  // namespace strix::ds41::cuda
