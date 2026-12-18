@@ -17,7 +17,13 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x5f83b98beca0c1b5ULL},
+// CMakeLists.txt after the tier planner, prefix ring, screened head and reference-test folds: shared
+// tier and prefix libraries, DS41 targets and the isolated reference build switch only.
+// cmake/families/builtin.cmake adds one inspection-only family. No MiniMax row changed.
+// src/moe_core/grouped_integer_decode.hpp takes its E2M1 byte decode from
+// include/strix/moe/b17_decode.cuh. The moved body is unchanged.
+// src/moe_core/hip_b17_short.inc is included only by the DS41 HIP format unit.
+{"CMakeLists.txt", 0xb0c2b69b2ce93a4cULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -25,7 +31,7 @@
 {"cmake/StrixModelFamilies.cmake", 0xdec7ef5398476e98ULL},
 {"cmake/StrixServeSources.cmake", 0x92e09cc992251317ULL},
 {"cmake/StrixSession.cmake", 0x1cd326b5d4d7d724ULL},
-{"cmake/families/builtin.cmake", 0x8b7643bd027f40e1ULL},
+{"cmake/families/builtin.cmake", 0xad17f257eeb78950ULL},
 {"include/strix/bp_codec.hpp", 0x879520c3a673e0acULL},
 {"include/strix/core/parse_number.hpp", 0xb07e5386eb9b92c8ULL},
 {"include/strix/dist/block_partials.hpp", 0xceb7fc6a92d69f39ULL},
@@ -333,7 +339,7 @@
 {"src/moe_core/grouped_dispatch.hpp", 0xd3b6ac25030dce94ULL},
 {"src/moe_core/grouped_f16.hpp", 0xefe554d29e14f2baULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
-{"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
+{"src/moe_core/grouped_integer_decode.hpp", 0x4ae31d36f171b316ULL},
 {"src/moe_core/grouped_integer_projection.hpp", 0x1dc1017e4afddcb6ULL},
 {"src/moe_core/grouped_iu4_g64.hpp", 0x2e5382361059af75ULL},
 {"src/moe_core/grouped_iu4a4.hpp", 0xf2af2b423f11a5beULL},
@@ -358,6 +364,7 @@
 {"src/moe_core/grouped_w4a4.hpp", 0xad0588268b89b7f7ULL},
 {"src/moe_core/hip_bf16_dot2.hpp", 0x7afe1c164e505a82ULL},
 {"src/moe_core/half_sum.hpp", 0xa95e4d59f3f5da53ULL},
+{"src/moe_core/hip_b17_short.inc", 0x50d2a1d91b206c59ULL},
 {"src/moe_core/hip_ds41_prefill_grouped.inc", 0x18c06b35d0e3ea2dULL},
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0xd81e7d1e7c46af6cULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x04011d86bb8b184eULL},
