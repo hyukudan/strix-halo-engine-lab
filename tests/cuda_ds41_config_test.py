@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
         cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
         assert not cfg["ooo_subset"]
-        assert cfg["controller_learn"] and cfg["controller_costs"].startswith("86.8,")
+        assert cfg["controller_learn"] and cfg["controller_costs"] == "38,62,88,114,140,166,1.6"
         assert not call(native + ["--no-controller-learn"])["controller_learn"]
         assert not call(native + ["--no-file-tier"])["controller_learn"]
         assert call(native + ["--controller-costs", "none"])["controller_costs"] == "none"

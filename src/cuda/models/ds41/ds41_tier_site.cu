@@ -527,6 +527,7 @@ struct TierSite::Impl {
     RotLutWorkspace rot_lut_ws;
     std::vector<ss_dg_unit> seed;  // the seed keys as (gated, unit), read by ts_open
     ss_dg_stats before{};
+    bool prompt_stats_pending = false;
     TierTokenStats last{};
     bool in_token = false;
     bool winpf = false;
@@ -832,9 +833,11 @@ struct TierSite::Impl {
             // budget falls back to demand reads, never speculative arena slots.
 #ifdef SS_DG_LANDING
             so.dg_landing_blocks = !subsets && o.disk_prefetch ? o.disk_landings : 0U;
-            if (so.dg_landing_blocks)
+            if (so.dg_landing_blocks) {
+                so.dg_landing_ttl = ::strix::envcfg::number<unsigned>("STRIX_DS41_LANDING_TTL", 4U);
                 so.dg_landing_max_queued = ::strix::ds41::landing_readers(
                     ::strix::ds41::read_location_count(o.weight_read.weight_dirs));
+            }
             so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
             // Grouped/permuted sites only expose a logical L+1 router.
@@ -1141,6 +1144,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (m.physical.size()) scratch_shape.format = RoutedFormat::gguf_iq2_q2k;
     if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
     const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
+    if (prompt) m.prompt_stats_pending = true;
     const bool fork = !m.subsets && !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
     const auto native_view = [&] {
         const auto& r = scratch.routes;
@@ -1180,19 +1184,27 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         const int g = static_cast<int>(l);
         // TierStream publishes this count as n_pred_promised before the export flag.
         // The side producer and main export must capture the same count.
+        const bool filter = m.device_hints && rows > 1;
         const int n_pred = fork ? static_cast<int>(rows * m.predict) : 0;
         if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
             std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
             route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
+            const auto filter_votes = [&](unsigned width) {
+                if (!filter) return;
+                ::strix::cuda::core::filter_route_votes<<<1, kMaxPred, 0, m.side.get()>>>(pred, rows * width, width);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+            };
+            filter_votes(m.predict);
             ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()), "enqueue predict");
             if (m.device_hints && l + 2U < m.L) {
                 // Reuse side scratch only after the promised L+1 export.
                 // Bound speculative file traffic to the strongest two
-                // predictions per row. L+1 keeps the full configured width.
+                // predictions per row before voting.
                 const unsigned width = std::min(2U, m.predict);
                 route_other(l + 2U, width, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
+                filter_votes(width);
                 ::strix::cuda::core::publish_routes<<<1, kMaxPred, 0, m.side.get()>>>(
                     m.device_hints + l + 2U, pred, rows * width);
                 STRIX_CUDA_CHECK(cudaGetLastError());
@@ -1484,6 +1496,10 @@ void TierSite::begin_token(cudaStream_t stream) {
     if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     m.release_prompt();
     m.release_warm();
+    if (m.prompt_stats_pending && !m.resident()) {
+        ts_check(ts_stats_dg(m.c, &m.before), "post-prompt stats");
+        m.prompt_stats_pending = false;
+    }
     if (m.device_shadow) *m.shadow.value = Impl::Shadow{m.shadow.value->prices};
     if (m.device_hints) {
         m.next_hint = 2;
@@ -1506,8 +1522,14 @@ void TierSite::poll_landings() {
         auto& hint = m.hints.value[m.next_hint];
         const auto n = std::atomic_ref<unsigned>(hint.count).load(std::memory_order_acquire);
         if (!n) break;
-        ts_check(ts_dg_landing_hint(m.c, m.next_hint, hint.ids, n), "rolling landing");
-        m.hint_ids += n;
+        unsigned unique = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned id = hint.ids[i];
+            if (id < m.s.experts && std::find(hint.ids, hint.ids + unique, id) == hint.ids + unique)
+                hint.ids[unique++] = id;
+        }
+        if (unique) ts_check(ts_dg_landing_hint(m.c, m.next_hint, hint.ids, unique), "rolling landing");
+        m.hint_ids += unique;
         ++m.next_hint;
     }
 #endif

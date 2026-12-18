@@ -175,7 +175,8 @@ double WindowController::window_rate(std::uint32_t drafts, const std::array<doub
     return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
 }
 
-void WindowController::observe_verify(unsigned rows, double seconds) {
+void WindowController::observe_verify(unsigned rows, double seconds, bool captured) {
+    if (captured) return;
     if (!rows || rows > max_rows || !(seconds > 0)) return;
     auto& value = costs_.verify[rows];
     auto& samples = costs_.samples[rows];
@@ -186,7 +187,8 @@ void WindowController::observe_verify(unsigned rows, double seconds) {
 spec::HybridArbiter::Prices WindowController::hybrid_prices(const Draft& draft, unsigned depth) const {
     spec::HybridArbiter::Prices prices;
     for (unsigned k = 0; k < prices.seconds.size(); ++k)
-        prices.seconds[k] = costs_.draft + verify_cost(k + 1) + costs_.extra;
+        prices.seconds[k] = verify_cost(k + 1) + costs_.extra;
+    prices.neural_draft_seconds = costs_.draft;
     spec::WindowExpectation<double> expected;
     for (unsigned j = 0; j < std::min(depth, block_size); ++j)
         expected.extend(probability(j, draft.confidence[j]));
@@ -719,8 +721,9 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     }
     while (out.size() < count) {
         t0 = clock::now();
-        const auto cap = policy.controller ? policy.controller->incremental_limit(policy.incremental_stop, block_size) : block_size;
+        auto cap = policy.controller ? policy.controller->incremental_limit(policy.incremental_stop, block_size) : block_size;
         if (hybrid) hybrid->prepare(count - static_cast<unsigned>(out.size()));
+        if (hybrid && hybrid->skip_neural_draft()) cap = 0;
         const auto d = cap ? drafter.draft_prefix(t, cap) : Draft{};
         st.draft_seconds += since(t0);
         std::uint32_t k = 0;
@@ -773,7 +776,11 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         // the window policy learns block 1 only (its depths 1..5); a chained window's block-1 part is a full window
         const auto depth = hybrid ? hybrid->neural_count() : block_size;
         if (depth && cap) policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), depth), std::min(accepted, depth));
-        if (hybrid) hybrid->observe(accepted);
+        if (hybrid) {
+            auto verified = std::span(proposal.tokens).subspan(1);
+            if (out.size() < count) verified[accepted] = g;
+            hybrid->observe(accepted, verified.first(accepted + (out.size() < count ? 1U : 0U)));
+        }
         if (chained) {
             ++st.chain_windows;
             st.chain_accepted += accepted;

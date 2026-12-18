@@ -487,7 +487,7 @@ void test_driver() {
         const std::vector<std::uint32_t> seed{1,2,3,4,1,2,3,4,1,2,3,4};
         SpeculativeStats stats;
         const auto generated = generate_speculative(repeat, model, seed, 65, policy, &stats);
-        expect(model.calls == stats.windows && stats.accepted > 40, "priced retrieval beats incorrect neural drafts");
+        expect(model.calls == 0 && stats.accepted > 40, "confident retrieval avoids neural drafts");
         expect(generated == generate_greedy(repeat, seed, 65), "hybrid windows equal greedy");
     }
     for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller", "hybrid"}) {

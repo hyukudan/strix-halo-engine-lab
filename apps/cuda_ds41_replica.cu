@@ -980,8 +980,8 @@ int main(int argc, char** argv) {
         if (!disk || controller_costs_given || controller_costs.empty() || controller_costs == "none")
             return controller_costs;
         return strix::ds41::read_location_count(o.weight_read.weight_dirs) > 1
-            ? "37.8,58.3,82.7,101.6,122.4,143.1,1.6"
-            : "86.8,142.5,202.3,256.4,312.6,368.5,1.6";
+            ? "26,42,58,74,90,106,1.6"
+            : "38,62,88,114,140,166,1.6";
     };
     const bool bounded_share = native_file && !clean_evict && inclusive_given && ram_inclusive_gib < 0.0;
     if (native_file) {
@@ -3144,14 +3144,14 @@ int main(int argc, char** argv) {
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
-            bool prev_drafted = false;
+            bool prev_drafted = false, prev_captured = false;
             std::uint32_t prev_rows = 0;
             bool aborted = false;
             std::size_t prev_census_id = std::size_t(-1);
             const auto credit = [&](double cycle) {
                 if (census && prev_census_id != std::size_t(-1)) census_records[prev_census_id].cycle_ms = cycle;  // the previous window's full cycle
                 if (cycle > 0 && prev_rows > 0 && prev_rows <= dspark_rows() && learn_costs) {  // controller: verify[R] = the window's full cycle minus its draft step
-                    controller.observe_verify(prev_rows, (cycle - prev_draft) * 1e-3);
+                    controller.observe_verify(prev_rows, (cycle - prev_draft) * 1e-3, prev_captured);
                     costs = controller.costs();
                 }
                 if (!prev_counted) return;
@@ -3189,7 +3189,8 @@ int main(int argc, char** argv) {
                 const auto head_rows = stop.enabled && !fixed_drafts && !probe_here
                     ? controller.incremental_limit(stop, std::min(max_rows, remaining) - 1U)
                     : strix::ds41::dspark::block_size;
-                const bool want = head_rows && drafter && (fixed_drafts || probe_here || controller.draft_next());
+                const bool want = head_rows && drafter && !(active && hybrid->skip_neural_draft()) &&
+                                  (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
                     : strix::spec::CohortDraftArms::Choice{};
@@ -3210,7 +3211,12 @@ int main(int argc, char** argv) {
                 std::vector<std::uint32_t> rows{next};
                 const auto suffix_dropped = proposed - k;
                 const auto prefix = std::span<const std::uint32_t>(d.tokens).subspan(1, k);
-                const auto candidates = active ? hybrid->select(prefix, controller.hybrid_prices(d, k)) : prefix;
+                auto candidates = prefix;
+                if (active) {
+                    auto prices = controller.hybrid_prices(d, k);
+                    prices.prefer_full_copy = native && tplan.three_tier;
+                    candidates = hybrid->select(prefix, prices);
+                }
                 const auto neural = active ? hybrid->neural_count() : k;
                 rows.insert(rows.end(), candidates.begin(), candidates.end());
                 k = static_cast<unsigned>(candidates.size());
@@ -3302,7 +3308,7 @@ int main(int argc, char** argv) {
                     arms->observe(choice, emitted, win_ms);
                 }
                 if (hybrid) {
-                    if (active) hybrid->observe(a);
+                    if (active) hybrid->observe(a, s.tokens);
                     hybrid->commit(std::span<const std::uint32_t>(s.tokens).first(kept));
                     os << ",\"neural_prefix\":" << neural << ",\"retrieved\":" << k - neural;
                 }
@@ -3324,6 +3330,7 @@ int main(int argc, char** argv) {
                    << ",\"engram_prefetched\":" << (s.engram_prefetched ? "true" : "false") << ",\"draft_dev_ms\":" << dtimes.device_ms
                    << ",\"draft_wall_ms\":" << dtimes.wall_ms << ",\"graph_captures\":" << s.graph_captures << ",\"lookups\":" << wt.st.lookups
                    << ",\"misses\":" << wt.st.misses << ",\"miss_layers\":" << wt.st.miss_layers << ",\"covered\":" << wt.st.covered << ",\"fetched\":" << wt.st.fetched
+                   << ",\"landing_promoted\":" << wt.st.landing_promoted << ",\"disk_reads\":" << wt.st.disk_reads
                    << ",\"predict_k\":" << active_predict << ",\"predicted\":" << wt.st.predicted
                    << ",\"prefetched\":" << wt.st.prefetched << ",\"bank\":" << wt.st.ring << ",\"resurrected\":" << wt.st.resurrected
                    << ",\"stalled\":" << wt.st.stalled << ",\"evicted\":" << wt.st.evicted << ",\"writebacks\":" << wt.st.writebacks_done
@@ -3360,6 +3367,7 @@ int main(int argc, char** argv) {
                 prev_k = k;
                 prev_a = a;
                 prev_drafted = drafted;
+                prev_captured = s.graph_captures != 0;
                 prev_draft = draft_ms;
                 if (native && tplan.three_tier && wt.st.lookups) {
                     // ExpertWindow only sums cold fractions. Uniform rates give
@@ -3996,6 +4004,10 @@ int main(int argc, char** argv) {
                     }
                     qual_chat_end("spec:" + arm_key, name, outv);
                     spec_summary(name, tot);
+                    if (prompt_timing) {
+                        const auto counters = tier->tier3_json();
+                        if (!counters.empty()) emit("{\"event\":\"spec_tier_total\"," + counters + "}");
+                    }
                     emit_route_stats(name);
                 }
                 fixed_drafts = run_fixed;
@@ -4736,7 +4748,7 @@ int main(int argc, char** argv) {
                                     const auto cap = std::min({c.fixed, c.steps-at-1, strix::ds41::dspark::block_size});
                                     strix::ds41::dspark::Draft d{};
                                     if (turn_hybrid) turn_hybrid->prepare(cap);
-                                    {
+                                    if (!turn_hybrid || !turn_hybrid->skip_neural_draft()) {
                                         DeviceScope ds(ddev);
                                         d = drafter->draft(next);
                                         k = cap;
@@ -4758,7 +4770,7 @@ int main(int argc, char** argv) {
                                 session_request->session_output.insert(session_request->session_output.end(),rows.begin(),rows.begin()+kept);
                                 save_rows(rows,result,kept,true);p.commit_window(kept,next);
                                 if (turn_hybrid && propose) {
-                                    turn_hybrid->observe(accepted);
+                                    turn_hybrid->observe(accepted, result.tokens);
                                     turn_hybrid->commit(std::span<const std::uint32_t>(rows).subspan(1, accepted));
                                 }
                                 if(c.dspark)append_committed(kept);at+=kept;f.emitted+=kept;

@@ -635,7 +635,13 @@ void exercise_native() {
     opts.layer_span = strix::exec::SpanPolicy::native_file();
     opts.slots = 14;
     opts.spare_slots = opts.spare_target = 8;
+    opts.disk_prefetch = true;
+    opts.disk_queue = 4;
+    opts.disk_landings = 8;
     dc::TierSite span(parsed, shape, opts);
+    opts.disk_prefetch = false;
+    opts.disk_queue = 0;
+    opts.disk_landings = 0;
     const auto warm = span.residency();
     for (unsigned l = 0; l < opts.layers; ++l)
         span.enqueue(l, rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
@@ -646,6 +652,16 @@ void exercise_native() {
     const auto after = span.residency();
     for (auto e : warm) require(std::find(after.begin(), after.end(), e) != after.end(), "span evicted warm expert");
     require(span.tier3_json().find("\"prompt_prefetches\":1") != std::string::npos, "missing span lookahead");
+    // With no decode predictions, prompt promotions must stay out of the first delta.
+    span.begin_token(stream.get());
+    for (unsigned l = 0; l < opts.layers; ++l)
+        span.enqueue(l, 1, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                     raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get());
+    span.finish_segments(stream.get());
+    stream.sync();
+    span.end_token();
+    (void)span.collect();
+    require(span.stats().landing_promoted == 0, "prompt landings billed to decode");
     opts.slots = opts.spare_slots + experts;
     for (unsigned e = 0; e < experts; ++e) opts.seed.push_back(experts + e);
     dc::TierSite covered(parsed, shape, opts);

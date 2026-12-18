@@ -6,8 +6,8 @@
 int main() {
     using namespace strix::ds41::dspark;
     using strix::ds41::default_landing_readers;
-    static_assert(default_landing_readers(1) == 4 && default_landing_readers(3) == 6 &&
-                  default_landing_readers(6) == 8);
+    static_assert(default_landing_readers(1) == 1 && default_landing_readers(3) == 3 &&
+                  default_landing_readers(6) == 3);
     if (strix::ds41::read_location_count("dir1;;dir2;") != 3) throw std::runtime_error("stripe count");
     WindowController c;
     WindowController::Table table{};
@@ -24,6 +24,10 @@ int main() {
     c.set_costs(seed);
     Draft d{};
     if (!c.draft_next() || c.choose(d) < 3) throw std::runtime_error("warm window");
+    c.observe_verify(5, .192, true);
+    const auto prices = c.hybrid_prices(d, 1);
+    if (c.costs().samples[5] != 1 || prices.seconds[4] != seed.verify[5] ||
+        prices.neural_draft_seconds != seed.draft) throw std::runtime_error("capture or draft charge");
     c.observe_verify(1, .130);
     if (c.costs().samples[1] != 2 || c.verify_cost(1) < .037 || c.verify_cost(1) > .039)
         throw std::runtime_error("verify EWMA");

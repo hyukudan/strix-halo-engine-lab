@@ -17,11 +17,12 @@ inline unsigned read_location_count(std::string_view dirs) {
 }
 
 constexpr unsigned default_landing_readers(unsigned locations) {
-    return 2U * std::clamp(locations, 2U, 4U);
+    return std::clamp(locations, 1U, 3U);
 }
 
 inline unsigned landing_readers(unsigned locations) {
     const auto fallback = default_landing_readers(locations);
-    return envcfg::number<unsigned>("DG_LANDING_MAX_QUEUED", fallback, 1U, 64U);
+    return envcfg::number<unsigned>("STRIX_DS41_LANDING_MAX_QUEUED",
+        envcfg::number<unsigned>("DG_LANDING_MAX_QUEUED", fallback, 1U, 64U), 1U, 64U);
 }
 } // namespace strix::ds41

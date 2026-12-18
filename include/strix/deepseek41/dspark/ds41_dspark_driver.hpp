@@ -138,7 +138,7 @@ public:
     void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
-    void observe_verify(unsigned rows, double seconds);
+    void observe_verify(unsigned rows, double seconds, bool captured = false);
     [[nodiscard]] spec::HybridArbiter::Prices hybrid_prices(const Draft& draft, unsigned depth) const;
     void observe_native_io(std::span<const double> hits, std::uint64_t bytes, std::uint64_t promoted,
                            std::uint64_t wait_ns);
