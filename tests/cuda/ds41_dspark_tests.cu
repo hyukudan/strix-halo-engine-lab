@@ -293,6 +293,68 @@ void test_real(const Files& f) {
     }
 }
 
+void test_batch(const Files& f) {
+    const auto model = load_model(f);
+    auto options = drafter_options();
+    options.max_append_rows = 8;
+    CudaDrafter device(model->w, options);
+    device.reserve_slots(9);
+    std::vector<CudaDrafter::DraftRequest> requests;
+    for (unsigned i = 0; i < 8; ++i) {
+        device.reset(127U + i);
+        device.append_hidden(normal_values((i + 1U) * main_width, 1.0F, 73 + i), i + 1U);
+        device.save_slot(i);
+        requests.push_back({i, 1000U + i, 1});
+    }
+    const auto check = [&](std::span<const CudaDrafter::DraftRequest> lanes) {
+        const auto serial = [&] {
+            std::vector<Draft> out;
+            for (const auto& r : lanes) {
+                device.load_slot(r.sequence);
+                out.push_back(device.draft(r.token, false, nullptr, r.depth));
+            }
+            return out;
+        };
+        const auto ref = serial();
+        auto changed = std::vector<CudaDrafter::DraftRequest>(lanes.begin(), lanes.end());
+        for (auto& r : changed) ++r.token;
+        (void)device.draft_batch(changed);  // Same shape, different staged inputs on replay.
+        const auto got = device.draft_batch(lanes);
+        for (unsigned i = 0; i < lanes.size(); ++i) {
+            expect(got.at(i).tokens == ref[i].tokens, "batch tokens " + std::to_string(i));
+            expect(got[i].candidates == ref[i].candidates, "batch candidates");
+            for (unsigned j = 0; j < lanes[i].depth; ++j)
+                expect(std::bit_cast<unsigned>(got[i].confidence[j]) == std::bit_cast<unsigned>(ref[i].confidence[j]),
+                       "batch confidence " + std::to_string(i) + "/" + std::to_string(j));
+        }
+        if (failures || lanes.front().depth != 1) return;
+        (void)serial();
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        for (int i = 0; i < 10; ++i) (void)serial();
+        const auto mid = Clock::now();
+        (void)device.draft_batch(lanes);
+        const auto batch_start = Clock::now();
+        for (int i = 0; i < 10; ++i) (void)device.draft_batch(lanes);
+        const auto end = Clock::now();
+        using Ms = std::chrono::duration<double, std::milli>;
+        std::cout << "C=" << lanes.size() << " depth=1 serial_ms=" << Ms(mid - start).count() / 10
+                  << " batch_ms=" << Ms(end - batch_start).count() / 10 << std::endl;
+    };
+    for (unsigned n : {1U, 4U, 8U}) check(std::span<const CudaDrafter::DraftRequest>(requests).first(n));
+    for (auto& r : requests) r.depth = block_size;
+    check(requests);
+    device.set_vocabulary(Vocab{4096, {5012, 8192}});
+    std::reverse(requests.begin(), requests.end());
+    for (unsigned i = 0; i < requests.size(); ++i) requests[i].depth = block_size - i % block_size;
+    check(requests);
+    device.save_slot(8);
+    requests.push_back({8, 2000, 3});
+    check(requests);  // One full pass and a serial tail.
+    requests.push_back(requests.front());
+    check(requests);
+}
+
 void bench(const Files& f) {
     const auto model = load_model(f);
     CudaDrafter device(model->w, drafter_options());
@@ -327,7 +389,7 @@ void bench(const Files& f) {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     Files f;
     if (const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF")) f.q2 = q2;
     if (const char* d = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF")) f.dspark = d;
@@ -339,7 +401,8 @@ int main() try {
         bench(f);
         return 0;
     }
-    test_real(f);
+    if (argc == 2 && std::string(argv[1]) == "--batch") test_batch(f);
+    else test_real(f);
     if (failures) {
         std::cerr << failures << " failure(s)" << std::endl;
         return 1;
