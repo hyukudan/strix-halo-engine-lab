@@ -1,6 +1,7 @@
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
 #include <hip/hip_runtime.h>
 #include "ds41_strix.hpp"
+#include "../../hip/core/subset_streamer.hpp"
 #include "strix/ds41_tier_order.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
@@ -80,6 +81,8 @@ struct HipTierSite::State {
     std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
     std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
     ts_dg_device_view view{};
+    std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
+    std::vector<::strix::moe::SubsetSource> sources;
     std::mutex boundary;
     std::uint8_t* ready = nullptr;
     std::array<double, layers> hits{};
@@ -136,7 +139,7 @@ struct HipTierSite::State {
     }
 };
 HipTierSite::~HipTierSite() = default;
-HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice) : state_(std::make_unique<State>()) {
+HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice, bool ooo_subset) : state_(std::make_unique<State>()) {
     auto& s = *state_;
     slice.validate();
     s.local_count = slice.count;
@@ -152,6 +155,17 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         require_ts(ts_desc_from_json(local.data(), local.size(), &d));
         s.desc.reset(d);
         s.identity += "-ep2-r" + std::to_string(slice.rank);
+    }
+    if (ooo_subset) {
+        using Spans = std::vector<::strix::moe::SubsetSpan>;
+        s.subsets = std::make_unique<::strix::hip::core::SubsetStreamer>(
+            Spans{{0,matrix},{2*matrix,matrix}}, Spans{{matrix,matrix}});
+        for (const auto& bank : field(doc, "layers").as_array()) {
+            const auto& part = field(bank, "parts").as_array().front();
+            const auto& file = field(doc, "sources").as_array().at(field(part,"source").as_int());
+            s.sources.push_back(::strix::moe::SubsetSource::open(field(file,"path").as_string().c_str(),
+                field(part,"offset").as_int(), field(part,"stride").as_int(), 3*matrix, slice.count));
+        }
     }
     require_hip(hipMalloc(&s.ready, slice.count));
     std::size_t free = 0, total = 0;
@@ -469,6 +483,54 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         return;
     }
     gate.resident.ready = down.resident.ready = s.ready;
+    if (s.subsets) {
+        // Snapshot the stationary arena outside a DG layer token. The union
+        // is already rank-local, and its begins still address original slots.
+        std::vector<unsigned> groups(std::min(rows*top_k, s.local_count));
+        std::vector<std::uint8_t> ready(s.local_count);
+        unsigned n = 0;
+        ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
+        require_hip(hipMemcpyAsync(&n, gate.routes.counts, sizeof(n), hipMemcpyDeviceToHost, queue));
+        require_hip(hipMemcpyAsync(groups.data(), gate.routes.experts, groups.size()*sizeof(unsigned), hipMemcpyDeviceToHost, queue));
+        require_hip(hipMemcpyAsync(ready.data(), s.ready, ready.size(), hipMemcpyDeviceToHost, queue));
+        require_hip(hipStreamSynchronize(queue));
+        if (n > groups.size()) throw std::runtime_error("invalid native subset union");
+        std::vector<unsigned> misses;
+        for (unsigned j = 0; j < n; ++j) if (!ready.at(groups[j])) misses.push_back(j);
+        s.hits[layer] = n ? 1.0 - double(misses.size())/n : 1.0;
+        gate.resident.hits = down.resident.hits = true;
+        s.subsets->run(s.sources.at(layer), groups.data(), misses, queue,
+            [&](unsigned j, const unsigned char* base, bool first) {
+                // A zero expert stride selects this single mapped weight slot.
+                const auto narrow = [j](auto& v) {
+                    v.resident = {};
+                    v.expert_stride_bytes = 0;
+                    v.routes.begins += j;
+                    v.routes.experts += j;
+                    v.routes.expert_count = 1;
+                    v.routes.counts = nullptr;
+                };
+                if (first) {
+                    auto v = gate;
+                    narrow(v);
+                    v.gate = base;
+                    v.up = base + 2*matrix;
+                    ds41::enqueue_gate_up(w.gate_up_format, v, stream);
+                } else {
+                    auto v = down;
+                    narrow(v);
+                    v.weights = base + matrix;
+                    ds41::enqueue_routes_product(w.down_format, v, stream);
+                }
+            }, [&] {
+                if (misses.size() < n) {
+                    ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+                    ds41::enqueue_routes_product(w.down_format, down, stream);
+                }
+            });
+        require_hip(hipStreamSynchronize(queue));
+        return;
+    }
     unsigned count = rows * top_k;
     if (s.local_count != experts) {
         // BuildRoutesView has already filtered and rebased the union. The

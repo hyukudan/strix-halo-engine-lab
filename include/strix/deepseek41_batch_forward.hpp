@@ -97,6 +97,7 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 struct BatchForwardOptions {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
+    bool ooo_subset = false;
 #endif
     bool allow_graphs = true;
     bool cohort_graphs = false;  // receipt owner for the shared decoder

@@ -214,7 +214,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
-                         "         --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -405,6 +405,7 @@ int main(int argc, char** argv) {
     std::string vision_path, image_file, routed_pack, k2_arg, native_path;
     bool native_fast = false;
     bool no_decode_graphs = false;
+    bool ooo_subset = false;
     bool stream_pairs = false, trusted_slim = false, k2_mma = false;
     std::uint32_t k2_pass_rows = 256, k2_prompt_pass_rows = 0, k2_mma_min_rows = 0;
     bool k2_prompt_pass_auto = true, k2_prompt_pass_given = false;  // default auto: the EXACT wide prompt passes
@@ -895,6 +896,8 @@ int main(int argc, char** argv) {
         else if (a == "--qual") qual = true;                          // qualification records (runtime)
         else if (a == "--residency-save") residency_save = next();    // write the residency at exit
         else if (a == "--residency-seed") residency_seed = next();    // seed the placement from such a file
+        else if (a == "--ooo-subset") ooo_subset = true;
+        else if (a == "--no-ooo-subset") ooo_subset = false;
         else if (a == "--no-decode-graphs") no_decode_graphs = true;
         else if (a == "--warmup-graphs") warmup_graphs = next();      // capture the common graphs at load
         else if (a == "--test-hooks") test_hooks_arg = true;          // open tierstream with dg_test_hooks (pressure)
@@ -965,6 +968,17 @@ int main(int argc, char** argv) {
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
     const bool native = !native_path.empty();
+    if (ooo_subset && !native) usage("--ooo-subset requires --native-experts");
+    if (ooo_subset) {
+        no_decode_graphs = true;
+        ram_inclusive_gib = 0;
+        inclusive_given = true;
+        disk_explicit = true;
+        disk_prefetch = false;
+        winpf_off = true;
+        winpf_on = false;
+        predict = 0;
+    }
     const bool native_file = native && file_tier && !baseline_arena;
     const bool bounded_share = native_file && !clean_evict && (!inclusive_given || ram_inclusive_gib < 0.0);
     if (native_file) {
@@ -1349,6 +1363,7 @@ int main(int argc, char** argv) {
         str("ram_expert_gib", gib_str(ram_expert_gib));
         str("ram_inclusive_gib", bounded_share ? "auto" : gib_str(ram_inclusive_gib));
         field("tier_hits_first", hits_first);
+        field("ooo_subset", ooo_subset);
         field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
         field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
         field("disk_landings", disk_landings); field("winpf", winpf_on);
@@ -1993,6 +2008,7 @@ int main(int argc, char** argv) {
         // Predictor runs concurrently. Route scratch already landed in the step owner.
         const auto pair_rows = std::max(max_rows, o.prompt_rows);
         const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
+            (ooo_subset ? 2ULL * unit_bytes : 0ULL) +
             (native ? 4ULL * (std::uint64_t{pair_rows} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
@@ -2039,7 +2055,7 @@ int main(int argc, char** argv) {
             tin.inclusive_gib = ram_inclusive_gib;
             tin.host_avail_gib = have_host;
             tin.host_margin_gib = host_margin_gib;
-            tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
+            tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes() + (ooo_subset ? 2ULL*unit_bytes : 0ULL)) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
             tin.file_tier = file_tier && TierSite::can_disk_tier();
             // Reserve demand staging before speculative landings. An explicit
@@ -2188,6 +2204,7 @@ int main(int argc, char** argv) {
             to.disk_landings = tplan.three_tier ? landings : 0U;
             to.disk_queue = disk_queue;
             to.hits_first = hits_first;
+            to.ooo_subset = ooo_subset;
             to.marginal_shadow = census && native && !baseline_arena;
             to.diag = !timeline_out.empty() || census;
             to.disk_queue_adapt = disk_queue_adapt;

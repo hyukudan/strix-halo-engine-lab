@@ -105,6 +105,7 @@ struct TierSiteOptions {
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
     bool marginal_shadow = false;
+    bool ooo_subset = false;
     bool hits_first = false;  // mixed routed windows only, frozen at open
     bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
     std::uint32_t bank_keep = 0;

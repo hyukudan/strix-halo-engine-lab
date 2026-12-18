@@ -100,7 +100,7 @@ namespace strix::deepseek41 {
 // One context per target. Prefill borrows the target's slot arena.
 class HipTierSite {
 public:
-    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice);
+    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice, bool ooo_subset = false);
     ~HipTierSite();
     static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
