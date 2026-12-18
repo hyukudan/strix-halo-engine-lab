@@ -1,5 +1,7 @@
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#include "cuda/core/arch/sm120/fractional_rows.cuh"
+#include "cuda/core/arch/sm120/gqa_rows.cuh"
 #endif
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
@@ -54,6 +56,8 @@ int main() try {
     for (unsigned i = 0; i < k*tokens; ++i) x[i] = static_cast<float>(i / k + 1);
 #ifdef STRIX_PACKED_ROWS_SM120
     // Distinct row scales exercise both halves of each MMA fragment.
+    auto* tiled=buffer<float>(tokens*128);
+    auto* fractional=buffer<float>(tokens*64);
     auto* a=buffer<unsigned>(64*8);
     auto* sa=buffer<unsigned>(64);
     auto* b=buffer<unsigned>(tokens*8);
@@ -86,7 +90,11 @@ int main() try {
     op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
     op::capped_argmax<<<tokens,256,0,stream>>>(query,128,.19611614F,20,winner);
 #ifdef STRIX_PACKED_ROWS_SM120
-    strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(1,2),128,0,stream>>>(a,sa,b,sb,mma,64,tokens,.25F);
+    strix::cuda::core::sm120::causal_rows<<<dim3(1,2),256,0,stream>>>(tiled,gate,cache,pos,20,4,1,1,tokens-1);
+    // Two 256-column panels, with a different scale per output channel.
+    strix::cuda::core::nvfp4::sm120::fractional_rows<<<1,128,0,stream>>>(
+        reinterpret_cast<unsigned char*>(codes),scales,offsets,x,fractional,512,tokens,2);
+    strix::cuda::core::nvfp4::sm120::packed_rows<2><<<1,128,0,stream>>>(a,sa,b,sb,mma,64,tokens,.25F);
     strix::cuda::core::nvfp4::sm120::packed_rows<<<1,128,0,stream>>>(a,sa,b,sb,mma+64*tokens,64,1,.25F);
 #endif
     check(GPU(StreamEndCapture)(stream,&graph));
@@ -95,9 +103,24 @@ int main() try {
         // Replay after keeping only the first two rows, across wrap.
         *pos=18+pass*2;
         for (unsigned i=0; i<tokens*128; ++i) query[i]=0;
+#ifdef STRIX_PACKED_ROWS_SM120
+        for (unsigned i=0; i<tokens*128; ++i) tiled[i]=0;
+#endif
         x[0] = 1 + static_cast<float>(pass);
         check(GPU(GraphLaunch)(exec,stream));
         check(GPU(StreamSynchronize)(stream));
+#ifdef STRIX_PACKED_ROWS_SM120
+        for (unsigned i=0; i<(tokens-1)*128; ++i)
+            if (tiled[i]!=query[i]) throw std::runtime_error("tiled GQA rollback mismatch");
+        for (unsigned r=0; r<tokens; ++r)
+            for (unsigned i=0; i<64; ++i) {
+                float sum=0;
+                for (unsigned j=0; j<512; ++j)
+                    sum+=(float(j%8)-.25F)*x[r*512+j];
+                if (fractional[r*64+i]!=strix::weight::scalar_float::bf16_round(sum*(i%2?.5F:1.F)))
+                    throw std::runtime_error("fractional MMA panel mismatch");
+            }
+#endif
         if (query[0]!=(pass?1.F:.25F) || query[15*128]!=14.5F || winner[0]!=0)
             throw std::runtime_error("GQA rollback or argmax mismatch");
         for (unsigned i = 0; i < n*tokens; ++i) {
@@ -120,7 +143,7 @@ int main() try {
             float expected=16.F*(i%2?1.F:.5F)*(i%16<8?1.F:2.F)*(row%2?.5F:1.F)*(row<8?1.F:2.F);
             if (mma[64*r+i]!=expected) throw std::runtime_error("native FP4 projection mismatch");
         }
-    for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma}) check(GPU(Free)(p));
+    for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma,tiled,fractional}) check(GPU(Free)(p));
 #endif
     check(GPU(GraphExecDestroy)(exec));
     check(GPU(GraphDestroy)(graph));

@@ -2,6 +2,7 @@
 #include "strix/weight/formats/packed_four_tile.hpp"
 #if defined(__CUDACC__) && __CUDACC_VER_MAJOR__ >= 13 && defined(STRIX_PACKED_ROWS_SM120)
 #include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#include "cuda/core/arch/sm120/fractional_rows.cuh"
 #define BENCH_NATIVE_FP4
 #endif
 #include <string_view>
@@ -41,7 +42,7 @@ void run() {
 #endif
     check(GPU(GetDeviceProperties)(&prop,device));
     std::printf("%s K=%u N=%u R=%u %s\n",prop.name,k,n,Rows,
-        Native?"NVFP4 W4A4":Nv?"NVFP4 W4A16":"fractional INT4");
+        Native?(Nv?"NVFP4 W4A4":"fractional INT4 MMA"):Nv?"NVFP4 W4A16":"fractional INT4");
     std::vector<unsigned> data(n*k/8);
     unsigned seed=42;
     for (auto& word:data) word=seed=1664525U*seed+1013904223U;
@@ -66,7 +67,13 @@ void run() {
     auto launch=[&] {
 #ifdef BENCH_NATIVE_FP4
         if constexpr (Native) {
-            strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(n/64,(Rows+7)/8),128>>>(
+            if constexpr (!Nv) {
+                strix::cuda::core::nvfp4::sm120::fractional_rows<<<dim3(n/64,(Rows+15)/16),128>>>(
+                    reinterpret_cast<unsigned char*>(codes),static_cast<__half*>(scales),offsets,x,y,k,Rows,1);
+                return;
+            }
+            constexpr unsigned fragments=Rows>16?4:Rows>8?2:1;
+            strix::cuda::core::nvfp4::sm120::packed_rows<fragments><<<dim3(n/64,(Rows+8*fragments-1)/(8*fragments)),128>>>(
                 codes,static_cast<unsigned*>(scales),a,blocks,y,k,Rows,1.F);
             return;
         }
@@ -116,7 +123,16 @@ int main(int argc,char** argv) try {
         run<true,16>();
 #ifdef BENCH_NATIVE_FP4
         run<true,1,true>();
+        run<true,4,true>();
+        run<true,8,true>();
         run<true,16,true>();
+        run<true,64,true>();
+        run<true,256,true>();
+        run<false,4,true>();
+        run<false,8,true>();
+        run<false,16,true>();
+        run<false,64,true>();
+        run<false,256,true>();
 #endif
     } else throw std::invalid_argument("expected --matrix or no arguments");
     return 0;

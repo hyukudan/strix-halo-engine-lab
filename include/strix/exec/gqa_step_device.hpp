@@ -58,6 +58,22 @@ __global__ void store_heads(float* q, const float* k, const float* v, __half* ca
 }
 
 // One wave per query head, online softmax without a context-sized score buffer.
+__device__ __forceinline__ void accumulate_kv(const float* a, const __half* entry,
+                                               float* acc, float& peak, float& denom) {
+    float dot=0;
+#pragma unroll
+    for (int d=0; d<4; ++d) dot+=a[d]*__half2float(entry[32*d]);
+    for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
+    float score=dot*0.08838834764831844F;
+    float next=fmaxf(peak,score);
+    float old=expf(peak-next), add=expf(score-next);
+    denom=denom*old+add;
+#pragma unroll
+    for (int d=0; d<4; ++d)
+        acc[d]=acc[d]*old+add*__half2float(entry[128+32*d]);
+    peak=next;
+}
+
 // Capacity includes the entire uncommitted block so advancing start by just
 // the accepted prefix is sufficient to roll back, even across ring wrap.
 __global__ void causal_gate(float* q, const float* gate, const __half* cache,
@@ -72,18 +88,7 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
     unsigned last=noncausal ? *start+noncausal-1 : pos;
     for (unsigned p=first; p<=last; ++p) {
         unsigned j=((p%capacity)*kv+h/(heads/kv))*256+t;
-        float dot=0;
-#pragma unroll
-        for (int d=0; d<4; ++d) dot+=a[d]*__half2float(cache[j+32*d]);
-        for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-        float score=dot*0.08838834764831844F;
-        float next=fmaxf(peak,score);
-        float old=expf(peak-next), add=expf(score-next);
-        denom=denom*old+add;
-#pragma unroll
-        for (int d=0; d<4; ++d)
-            acc[d]=acc[d]*old+add*__half2float(cache[j+128+32*d]);
-        peak=next;
+        accumulate_kv(a,cache+j,acc,peak,denom);
     }
 #pragma unroll
     for (int d=0; d<4; ++d) {

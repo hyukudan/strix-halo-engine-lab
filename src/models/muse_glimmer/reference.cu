@@ -3,6 +3,9 @@
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#include "cuda/core/arch/sm120/fractional_rows.cuh"
+#include "cuda/core/arch/sm120/gqa_rows.cuh"
+#include <cstdio>
 #endif
 #include "spec/dflash/packed_step.hpp"
 #include "strix/exec/dense_step_device.hpp"
@@ -303,7 +306,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     std::shared_ptr<Resident> packed_draft_;
     df::Config draft_config_;
     std::map<std::string,float> draft_scales_;
-    bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false;
+    bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
     WindowPrices prices_{};
 #if defined(__HIPCC__)
     std::unique_ptr<dist::MappedReduction> mapped_;
@@ -338,15 +341,23 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             auto& globals=assistant_matrix?draft_scales_:scales_;
             float global = !assistant_matrix && nv && name.find(".mlp.")!=name.npos ? scales_.at(name+".input_scale") : 0.F;
 #ifdef STRIX_PACKED_ROWS_SM120
-            if (global>0) {
+            // Non-MLP and assistant weights have no activation scale.
+            // Use an explicit power-of-two unit for dynamic E4M3 blocks.
+            if (tensor_ && nv && !global) global=0x1p-8F;
+            if (global>0 && n%64==0 && width%64==0) {
                 auto packed=reinterpret_cast<unsigned char*>(input_.data());
                 auto blocks=packed+count*width/2;
                 op::quantize<<<count*width/16,16,0,stream>>>(src,nullptr,16,global,packed,blocks);
-                strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(n/64,(count+7)/8),128,0,stream>>>(
-                    reinterpret_cast<const unsigned*>(ptr(name+".weight")),
-                    reinterpret_cast<const unsigned*>(ptr(name+".weight_scale")),
-                    reinterpret_cast<const unsigned*>(packed),reinterpret_cast<const unsigned*>(blocks),
-                    dst,width,count,global*outer(name));
+                auto project = [&]<unsigned F>() {
+                    strix::cuda::core::nvfp4::sm120::packed_rows<F><<<dim3(n/64,(count+8*F-1)/(8*F)),128,0,stream>>>(
+                        reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight").data()),
+                        reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight_scale").data()),
+                        reinterpret_cast<const unsigned*>(packed),reinterpret_cast<const unsigned*>(blocks),
+                        dst,width,count,global*globals.at(name+".weight_scale_2"));
+                };
+                if (count>16) project.template operator()<4>();
+                else if (count>8) project.template operator()<2>();
+                else project.template operator()<1>();
                 return;
             }
 #endif
@@ -368,6 +379,15 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             }
             auto codes = reinterpret_cast<const uint4*>(matrix.tensor(name+(nv?".weight":".weight_packed")).data());
             auto scale = matrix.tensor(name+".weight_scale").data();
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (tensor_ && !nv && n%64==0 && width%(split?512:256)==0) {
+                strix::cuda::core::nvfp4::sm120::fractional_rows<<<dim3(n/64,(count+15)/16),128,0,stream>>>(
+                    reinterpret_cast<const unsigned char*>(codes),reinterpret_cast<const __half*>(scale),
+                    reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    src,dst,width,count,split?2:1);
+                return;
+            }
+#endif
             // Only the remainder needs the one-row form. Keep row order and
             // the reduction tree of each dot product independent of its tile.
             auto launch = [&]<bool Nv, int R>(unsigned begin,unsigned take) {
@@ -528,6 +548,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 unsigned capacity=layer.window ? layer.window+scratch : w.capacity;
                 op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+#ifdef STRIX_PACKED_ROWS_SM120
+                if (wide_ && rows>=64)
+                    strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+7)/8),256,0,stream>>>(
+                        w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
+                else
+#endif
                 op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
                     cache,w.command.data(),capacity,layer.window,heads,kv);
                 cache+=capacity*512;
@@ -657,13 +683,14 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 
 public:
     Engine(const std::filesystem::path& target, const std::filesystem::path& draft,
-           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices)
+           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices, bool tensor)
         : peer_(peer), rank_(rank), plan_(inspect(target)),
           owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
         device_target_=device_target;
         adaptive_=adaptive;
         prices_=prices;
         wide_=wide;
+        tensor_=tensor;
         direct_=direct!=nullptr;
         if (peer_) {
 #if defined(__HIPCC__)
@@ -713,6 +740,7 @@ public:
         adaptive_=first.adaptive_;
         prices_=first.prices_;
         wide_=first.wide_;
+        tensor_=first.tensor_;
         packed_draft_=first.packed_draft_;
         draft_config_=first.draft_config_;
         draft_scales_=first.draft_scales_;
@@ -755,6 +783,9 @@ public:
             throw std::invalid_argument("Muse requires a complete prompt within context");
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
+#endif
             if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_));
         }
         if (packed_draft_) {
@@ -808,6 +839,37 @@ public:
             pos += count;
             if (sampled && pos==prompt.size()) pending=bonus(count>block?0:count-1,pos);
         }
+#ifdef STRIX_PACKED_ROWS_SM120
+        // Explicit calibration uses the uncommitted suffix. Every probe
+        // restarts at pos, just like replay after a rejected draft. Only
+        // the prompt prefix is visible to the next selector. Charge the
+        // one-time warmup to the first request and keep file prices fixed.
+        if (planned && !prices_[1] && work_->capacity-pos>=block) {
+            WindowPrices measured{};
+            for (unsigned r=1; r<=block; ++r) {
+                std::array<double,3> samples{};
+                for (unsigned trial=0; trial<=samples.size(); ++trial) {
+                    const auto tick=Clock::now();
+                    Tokens probe{pending};
+                    if (r>1) {
+                        PackedSelector selector;
+                        resident_forward(probe,pos,true,&selector);
+                        selector.forecast(std::span(forecasts).first(r-1),policy);
+                        auto proposal=selector.propose(pos+1,r-1,policy,choose);
+                        probe.insert(probe.end(),proposal.tokens.begin(),proposal.tokens.end());
+                    }
+                    forward(probe,pos);
+                    if (trial) samples[trial-1]=std::chrono::duration<double,std::milli>(Clock::now()-tick).count();
+                }
+                std::ranges::sort(samples);
+                measured[r]=samples[1];
+            }
+            prices_=measured;
+            std::string receipt="Muse selector and target window-ms";
+            for (unsigned r=1; r<=block; ++r) receipt+=" "+std::to_string(prices_[r]);
+            std::fprintf(stderr,"%s\n",receipt.c_str());
+        }
+#endif
         stats.prompt_tokens = pos;
         const auto decode = Clock::now();
         stats.prefill_ms = std::chrono::duration<double,std::milli>(decode-begin).count();
@@ -891,8 +953,8 @@ public:
 
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
-                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices) {
-    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices);
+                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices, bool tensor) {
+    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices,tensor);
 }
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
     return std::make_unique<Engine>(dynamic_cast<Engine&>(engine));
