@@ -20,6 +20,7 @@
 //     next windows without a second pass only after a fully accepted window whose next id is the drafted one; every
 //     other outcome drops the waiting ids; the same greedy token identity on 4- and 8-row routes with a block of 16.
 #include "strix/spec/dflash/block_proposal.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/verify/block_proposer.hpp"
 
@@ -340,6 +341,7 @@ struct Adaptive {
     std::uint32_t depth = 7U;
     std::uint32_t owner_drafts = 0U;
     std::uint32_t owner_wrong_every = 0U;
+    strix::spec::GreedyArmSelector* selector = nullptr;
 };
 
 // The greedy cycle loop: the proposer first, the owner's own (empty) drafts when it declines.
@@ -379,14 +381,19 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
             drop_tap_at.reset();
         }
         const auto passes_before = script.next;
-        proposer.propose(pending, position, depth, proposal);
+        using Arms = strix::spec::GreedyArmSelector;
+        auto* selector = adaptive ? adaptive->selector : nullptr;
+        const auto arm = selector ? selector->begin() : Arms::block;
+        const double start = now;
+        proposal.clear();
+        if (arm == Arms::block) proposer.propose(pending, position, depth, proposal);
         const bool passed = script.next != passes_before;  // a carried cycle proposes without a drafter pass
         if (proposal.tokens.size() > depth || proposal.acceptance.size() != proposal.tokens.size())
             check(false, "loop: a proposal exceeds its depth or misses its acceptance");
         const bool proposed = !proposal.tokens.empty();
         // A cycle the proposer leaves to the owner: the owner's own drafts (the true continuation, at times wrong).
         std::vector<std::uint32_t> candidates = proposal.tokens;
-        if (!proposed && adaptive && adaptive->owner_drafts != 0U) {
+        if (!proposed && arm != Arms::plain && adaptive && adaptive->owner_drafts != 0U) {
             ++owner_cycles;
             const bool wrong = adaptive->owner_wrong_every != 0U && owner_cycles % adaptive->owner_wrong_every == 0U;
             auto copy = owner.target;
@@ -407,6 +414,7 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
         proposer.committed(BlockCycle{pending, position, emitted,
                                       static_cast<std::uint32_t>(candidates.size()), accepted, proposed});
         stream.insert(stream.end(), emitted.begin(), emitted.end());
+        if (selector) selector->finish(arm, emitted, now - start);
         ++owner.cycles;
     }
     // The pending id is never computed: the reference stream ends at the same id.
@@ -418,6 +426,27 @@ std::vector<std::uint32_t> prompt_ids() {
     std::vector<std::uint32_t> p;
     for (std::uint32_t i = 0U; i < 24U; ++i) p.push_back((i * 13U + 5U) % (kVocab - 1U));
     return p;
+}
+
+void identity_switching_arms() {
+    using Arms = strix::spec::GreedyArmSelector;
+    const auto prompt = prompt_ids();
+    const auto reference = greedy_reference(prompt, 768U, false);
+    for (const bool replay : {false, true}) {
+        Arms policy(Arms::Pricing::measured);
+        Adaptive config;
+        config.owner_drafts = 2U;
+        config.owner_wrong_every = 3U;
+        config.selector = &policy;
+        Script script;
+        for (unsigned j = 0; j < 256; ++j)
+            script.wrong_at.push_back(j % 4U == 0U ? std::optional{0U} : std::nullopt);
+        const auto run = run_speculative(prompt, reference.size(), script, false, replay, std::nullopt, 8U, &config);
+        check(run.stream == reference && run.mismatches == 0U, "switches preserve greedy ids and committed taps");
+        check(policy.selector().switches() && run.restarts > 1U, "block resumes after foreign commits");
+        for (auto arm : {Arms::mtp, Arms::block, Arms::plain})
+            check(policy.selector().stats(arm).passes > 1U, "each source verifies multiple windows");
+    }
 }
 
 void identity_rejection_positions() {
@@ -1312,6 +1341,7 @@ int main() {
     producer_fence_rules();
     controller_rules();
     controller_hooks();
+    identity_switching_arms();
     identity_rejection_positions();
     identity_full_blocks();
     identity_eos_and_narrow_windows();

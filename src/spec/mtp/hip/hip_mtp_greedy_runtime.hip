@@ -1,4 +1,5 @@
 #include "strix/env_flags.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/cohort_step_plan.hpp"
@@ -168,8 +169,10 @@ struct HipMtpGreedyRuntime::Impl {
             lookup_drafts.push_back(sampler->draft_point(candidates[r],session->next_position+1U+r));
         return true;
     }
+    std::optional<spec::GreedyArmSelector> selector;
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
     struct DraftState {
+        std::optional<spec::GreedyArmSelector::Arm> arm;
         std::uint32_t depth=0,pending=0;bool cost_model=false,survival=false,full_chain=false,open=false,copy_first=false;
         bool history_first=false,cohort_lookup_hit=false,paged_first=false;
         bool block_first=false; // the block proposer supplied the candidates (set_block_proposer)
@@ -296,6 +299,12 @@ void HipMtpGreedyRuntime::set_block_proposer(std::shared_ptr<spec::BlockProposer
     auto& i=*impl_;
     require(!i.busy,"MTP block proposer binds to an idle owner");
     i.block=std::move(proposer);
+    i.selector.reset();
+    if(i.block) {
+        const auto mode=envcfg::choice("STRIX_ARM_SELECTOR",{"off","measured","deterministic","1"},0);
+        using Pricing=spec::GreedyArmSelector::Pricing;
+        if(mode) i.selector.emplace(mode==1?Pricing::measured:Pricing::deterministic);
+    }
 }
 bool HipMtpGreedyRuntime::block_proposed_cycle() const noexcept {return impl_->ds.block_first;}
 bool HipMtpGreedyRuntime::enable_history_copy(std::span<const std::uint32_t> prompt) {
@@ -523,7 +532,11 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         // An external block proposal (set_block_proposer) takes the cycle as a gated context span does: no predictor
         // forward, external rows sized by the proposer's acceptance, the target verifies every row. Empty: the
         // cycle drafts as without the proposer.
-        if(i.block && !sampler && !full_chain && i.window && depth) {
+        const bool can_block=i.block && !sampler && !full_chain && i.window && depth;
+        if(can_block && i.selector && i.mtp->draft_head() && !multi_lane && cost_model)
+            i.ds.arm=i.selector->begin();
+        if(can_block && (!i.ds.arm || i.ds.arm==spec::GreedyArmSelector::block)) {
+            i.block_proposal.clear();
             i.block->propose(pending,i.ds.position,depth,i.block_proposal);
             const auto& b=i.block_proposal;
             require(b.acceptance.size()==b.tokens.size(),"block proposal acceptance does not match its ids");
@@ -533,13 +546,18 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                     require(b.tokens[r]<i.mtp->resources().model().vocab_size,"block proposal id is outside the vocabulary");
                 i.candidates.assign(b.tokens.begin(),b.tokens.begin()+static_cast<std::ptrdiff_t>(n));
                 i.ngram_acceptance.assign(b.acceptance.begin(),b.acceptance.begin()+static_cast<std::ptrdiff_t>(n));
-                i.probabilities.resize(n);
-                for(std::size_t r=0;r<n;++r) {
-                    i.ngram_acceptance[r]=std::clamp(i.ngram_acceptance[r],0.0,1.0);
-                    i.probabilities[r]=static_cast<float>(i.ngram_acceptance[r]);
-                }
+                // The common copy path below publishes these probabilities once.
+                for(auto& p:i.ngram_acceptance) p=std::clamp(p,0.0,1.0);
                 i.ds.block_first=i.ds.history_first=i.ds.copy_first=true;
             }
+        }
+        if(i.ds.arm==spec::GreedyArmSelector::plain) {
+            // Like an external span with no candidates: retain the anchor
+            // checkpoint for teacher KV replay, suppress every copy extension.
+            i.ds.history_first=i.ds.copy_first=true;
+            i.ds.depth=i.ds.room=0U;
+            i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,0U,i.min_probability,{});
+            return 0U;
         }
         if(i.ds.block_first) {
             // The block proposer's ids (above).
@@ -665,9 +683,11 @@ void HipMtpGreedyRuntime::draft_end() {
             if (i.ngram) (void)i.ngram->begin_cycle(pending,{},0,0,unused);
             if (i.context) (void)i.context->begin_cycle_view(pending,{},0,0,unused);
             // A block proposer's cycle is one block pass: the window controller may size it adaptively.
-            i.window->set_external_rows(0U,i.ngram_acceptance,i.ds.block_first);
-            i.external_first=0U;
-            i.cohort_external=true;
+            if(!i.candidates.empty()) {
+                i.window->set_external_rows(0U,i.ngram_acceptance,i.ds.block_first);
+                i.external_first=0U;
+                i.cohort_external=true;
+            }
             host_phase_mark("2 draft chain");
             finish_draft_proposal(i.draft);
             host_phase_mark("3 finish proposal");
@@ -965,6 +985,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
             }
         }
         host_phase_mark("9 cycle bookkeeping");
+        // Replay only committed teacher pairs into MTP KV. Block taps stay
+        // owned by the target and advance via committed() even on idle rounds.
         i.mtp->set_reconciliation_rows(replay,out.final_target);
         i.next_device_seed=std::move(verified.device_seed);
         if(i.next_device_seed.packet) {
@@ -1011,6 +1033,19 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         if(i.block) i.block->committed({initial.predicted_token(),i.ds.position,
             verified.discarded_slot?std::span<const std::uint32_t>{}:std::span<const std::uint32_t>(out.emitted_tokens),
             verified.verified_candidates,out.accepted_candidates,i.ds.block_first});
+        if(i.ds.arm && !verified.discarded_slot) {
+            const double wall=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-i.ds.start).count();
+            const auto arm=*i.ds.arm;
+            const auto& policy=i.selector->selector();
+            const bool probe=policy.probing()==arm;
+            i.selector->finish(arm,out.emitted_tokens,wall);
+            static const bool trace=envcfg::flag("STRIX_SPEC_ARM_TRACE",false,EnvFlagMatch::exact);
+            if(trace) std::fprintf(stderr,"strix-greedy-arm-pass/v1 arm=%s probe=%u block_proposed=%u "
+                "emitted=%zu wall_ms=%.4f rate=%.6f active=%s\n",policy.stats(arm).name.c_str(),
+                unsigned(probe),unsigned(i.ds.block_first),out.emitted_tokens.size(),wall,policy.rate(arm),
+                policy.stats(policy.active()).name.c_str());
+        }
         i.busy=false;return out;
     } catch(...) {fail_cycle();throw;}
 }
