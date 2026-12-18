@@ -76,7 +76,7 @@ __global__ __launch_bounds__(256) void fast_index_keys_kernel(FastIndexKeysView 
 __global__ __launch_bounds__(1024) void fast_index_prep_kernel(FastIndexView v) {
     const unsigned r = blockIdx.x, h = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     FastQPrep* out = reinterpret_cast<FastQPrep*>(v.qprep) + r;
-    const RopeRow& rope = v.rope[v.pos[r]];
+    const RopePhase rope{v.rope, v.pos[r]};
     float q[4];
     const float* src = v.q + (std::size_t{r} * kIdxHeads + h) * kIdxDim + 4 * lane;
 #pragma unroll
@@ -85,7 +85,9 @@ __global__ __launch_bounds__(1024) void fast_index_prep_kernel(FastIndexView v) 
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
             const unsigned pair = 2U * (lane - 16U) + i;
-            rope_pair(q[2 * i], q[2 * i + 1], rope.c[pair], rope.s[pair], false);
+            float cosine, sine;
+            rope.pair(pair, cosine, sine);
+            rope_pair(q[2 * i], q[2 * i + 1], cosine, sine, false);
         }
     }
     float amax = 0.0F;

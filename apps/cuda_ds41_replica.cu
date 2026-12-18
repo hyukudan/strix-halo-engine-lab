@@ -1839,7 +1839,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<TierSite> tier;
         const auto route_site = [&](const CudaMoeSite& s, bool prompt) {
             tier->enqueue(s.layer, s.rows, s.workspace, s.x, s.ids, s.weights, s.shared, s.raw, s.y, s.shared_expert, s.route_other, s.stream,
-                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt, s.prompt_position);
+                          s.shared_join, s.hc_residual, s.hc_mixes, s.hc_out, s.hc_pre_carry, s.x_f32, prompt, s.prompt_position, s.shadow);
         };
         std::unique_ptr<ts_desc, decltype(&ts_desc_free)> descriptor(nullptr, ts_desc_free);
         if (native) {

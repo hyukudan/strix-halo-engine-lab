@@ -47,6 +47,8 @@ struct LayerCoreWeights {
     const float *attn_norm = nullptr, *q_a_norm = nullptr, *ffn_norm = nullptr;
     const std::uint16_t *hc_attn_fn = nullptr, *hc_ffn_fn = nullptr;
     const float *hc_attn_base = nullptr, *hc_attn_scale = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
+    DeviceBuffer<std::uint8_t> router_band;
+    std::size_t router_pitch = 0;
     const float *router = nullptr, *bias = nullptr, *bias_image = nullptr;
     const std::uint16_t* engram_kv = nullptr;
     const float *engram_q_norm = nullptr, *engram_k_norm = nullptr;

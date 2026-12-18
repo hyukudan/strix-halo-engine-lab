@@ -938,7 +938,7 @@ struct CudaPrefill::Impl {
     cudaStream_t st = nullptr;
     double load_seconds = 0.0;
     // device accounting (DeviceBuffer byte deltas around each load): dense weights (LayerCore tensor-core forms,
-    // embedding / head, attention weights), row and chunk buffers, attention state (rings, caches, RoPE tables)
+    // embedding / head, attention weights), row and chunk buffers, attention state (rings, caches, RoPE frequencies)
     std::size_t dense_bytes = 0, buffer_bytes = 0, state_bytes = 0;
     std::size_t device_in_use_at_load = 0;  // cudaMemGetInfo after the load (every process on the device)
     DeviceInfo dev;
@@ -1594,15 +1594,15 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
         w.kv_norm = m.file->device_f32_async(p + "attn_kv_a_norm.weight");
         w.sinks = m.file->device_f32_async(p + "attn_sinks.weight");
         if (r.owns_kv) {
-            w.compressor_kv = m.file->device_f16_async(p + "attn_compressor_kv.weight");
-            if (r.ratio == 2U) w.compressor_gate = m.file->device_f16_async(p + "attn_compressor_gate.weight");
+            w.compressor_kv = m.file->projection(p + "attn_compressor_kv.weight", w.compressor_kv_band);
+            if (r.ratio == 2U) w.compressor_gate = m.file->projection(p + "attn_compressor_gate.weight", w.compressor_gate_band);
             w.compressor_norm = m.file->device_f32_async(p + "attn_compressor_norm.weight");
-            w.index_k = m.file->device_f16_async(p + "indexer.attn_k.weight");
+            w.index_k = m.file->projection(p + "indexer.attn_k.weight", w.index_k_band);
             w.index_k_norm = m.file->device_f32_async(p + "indexer.k_norm.weight");
         }
         if (r.owns_index) {
-            w.index_q_b = m.file->device_f16_async(p + "indexer.attn_q_b.weight");
-            w.index_proj = m.file->device_f16_async(p + "indexer.proj.weight");
+            w.index_q_b = m.file->projection(p + "indexer.attn_q_b.weight", w.index_q_b_band);
+            w.index_proj = m.file->projection(p + "indexer.proj.weight", w.index_proj_band);
         }
     }
     if (m.has_embed()) m.token_embedding = m.file->device_f16_async("token_embd.weight");  // the embedding run() reads (LayerCore holds it)
@@ -2919,6 +2919,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         p.job_count = v.job_count;
         for (std::uint32_t j = 0; j < v.job_count; ++j) {
             const auto& a = v.jobs[j];
+            if (a.band) return at::enqueue_f16_rows(v, st);
             p.jobs[j] = pk::LaneDotJob{a.weight, a.width, a.count, a.x, a.x_stride, a.out, a.out_stride};
         }
         pk::enqueue_lane_dot(p, st);
@@ -3086,7 +3087,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         });
 
         // ---- attention: window K/V (rows from k0) and compressor (rows from x0) in row order
-        const at::RopeRow* rope = Q->attn->rope().table(r.rope);
+        const at::RopeFreqs32* rope = Q->attn->rope().table(r.rope);
         const std::uint64_t* pos = m.pos64.get() + base;
         for (std::uint32_t w0 = std::min(R0.x0, R0.k0); w0 < T; w0 += C) {
             const std::uint32_t n = std::min(C, T - w0);
@@ -3095,8 +3096,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                 const std::uint32_t a0 = std::max(w0, R0.x0), an = w0 + n - a0;
                 at::F16RowsView v{};
                 v.rows = an;
-                v.jobs[v.job_count++] = at::F16Job{aw.compressor_kv, H, D, Q->x.get() + std::size_t{a0} * H, H, m.ckv.get(), D};
-                if (r.ratio == 2U) v.jobs[v.job_count++] = at::F16Job{aw.compressor_gate, H, D, Q->x.get() + std::size_t{a0} * H, H, m.cscore.get(), D};
+                v.jobs[v.job_count++] = at::F16Job{aw.compressor_kv, H, D, Q->x.get() + std::size_t{a0} * H, H, m.ckv.get(), D, aw.compressor_kv_band};
+                if (r.ratio == 2U) v.jobs[v.job_count++] = at::F16Job{aw.compressor_gate, H, D, Q->x.get() + std::size_t{a0} * H, H, m.cscore.get(), D, aw.compressor_gate_band};
                 f16_rows(v);
             }
             op("window_compress");
@@ -3114,6 +3115,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                     v.score = m.cscore.get() + std::size_t{s0 - std::max(w0, R0.x0)} * D;
                     v.norm = aw.compressor_norm;
                     v.wk = aw.index_k;
+                    v.wk_band = aw.index_k_band;
                     v.knorm = aw.index_k_norm;
                     v.rope = Q->attn->rope().table(ds41::attn::RopeKind::compressed);
                     v.pos = pos + s0;
@@ -3163,8 +3165,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                 at::F16RowsView v{};
                 v.rows = n;
                 v.jobs[v.job_count++] = at::F16Job{aw.index_q_b, QA, at::kIdxHeads * at::kIdxDim, Q->qr.get() + std::size_t{r0} * QA, QA,
-                                                   m.iq.get(), at::kIdxHeads * at::kIdxDim};
-                v.jobs[v.job_count++] = at::F16Job{aw.index_proj, H, at::kIdxHeads, Q->x.get() + std::size_t{r0} * H, H, m.iw.get(), at::kIdxHeads};
+                                                   m.iq.get(), at::kIdxHeads * at::kIdxDim, aw.index_q_b_band};
+                v.jobs[v.job_count++] = at::F16Job{aw.index_proj, H, at::kIdxHeads, Q->x.get() + std::size_t{r0} * H, H, m.iw.get(), at::kIdxHeads, aw.index_proj_band};
                 f16_rows(v);
             }
             if (fa) {
@@ -3415,6 +3417,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             rv.x = Q->x.get() + std::size_t{r0} * H;
             rv.rows = n;
             rv.weight = {lw.router, g.experts, H};
+            rv.band = lw.router_band.get();
+            rv.pitch = lw.router_pitch;
             rv.bias = lw.bias;
             rv.bias_image = lw.bias_image;
             if (!runs[cur].extras.empty()) rv.image_rows = Q->image.flags.get() + r0;
@@ -3575,6 +3579,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                     rv.x_stride = (n/512)*H;
                     rv.rows = 512;
                     rv.weight = {next.router,g.experts,H};
+                    rv.band = next.router_band.get();
+                    rv.pitch = next.router_pitch;
                     rv.bias = next.bias;
                     rv.top_k = K;
                     rv.route_scale = g.route_scale;
@@ -4670,6 +4676,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.x = b.x.get();
             rv.rows = R;
             rv.weight = {w.router, g.experts, H};
+            rv.band = w.router_band.get();
+            rv.pitch = w.router_pitch;
             rv.bias = w.bias;
             rv.bias_image = w.bias_image;
             if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();
@@ -4804,12 +4812,21 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 site.hc_pre_carry = o.decode_fuse_hc ? b.pre_carry.get() : nullptr;
             }
             site.x_f32 = b.x.get();
+            if (!io.routed_prompt && layer + 1 < stop && m.seqs.size() == 1 && extras.empty()) {
+                const auto& next = core.weights(layer + 1);
+                const auto& state = *m.seq0().attn;
+                site.shadow = {residual_rows, b.mix_ffn.get(), site.shared, next.ffn_norm, next.router, next.bias,
+                               next.router_band.get(), state.caches(layer + 1).ring, D.pos.get(), next.router_pitch,
+                               state.ring_capacity(), H, g.experts};
+            }
             site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H, probe = io.routed_prompt && io.prompt_probe && R > 512U](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
                 const auto& w2 = core.weights(ly);
                 RouterView rv;
                 rv.x = b.x.get();
                 rv.rows = probe ? 512U : R;
                 rv.weight = {w2.router, g.experts, H};
+                rv.band = w2.router_band.get();
+                rv.pitch = w2.router_pitch;
                 rv.bias = w2.bias;
                 rv.bias_image = w2.bias_image;
                 if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();

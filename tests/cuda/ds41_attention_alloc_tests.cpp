@@ -46,11 +46,11 @@ void table(std::uint32_t p, bool lean, double expected_mib) {
     check(named(a, "block_keys") == 4U * w * s, "block keys full key axis");
     check(named(a, "survivors") == survivors, "survivor full slice axis");
     check(named(a, "partial") == 4U * w * 64U * 5160U, "partial stride table");
-    check(named(a, "rope_window") + named(a, "rope_compressed") == 512U * apos, "full RoPE tables");
+    check(named(a, "rope_window") + named(a, "rope_compressed") == 512U, "fixed RoPE frequencies");
     check(a.total(at::AllocationClass::persistent_history) == history, "history class");
     check(a.total(at::AllocationClass::bounded_window) == ring, "window class");
     const auto working = rows * (3U * 4096U + 8U * 2052U + s + 2U * 2048U + 16384U + 128U) +
-                         w * (4736U + 4U * apos + 4U * s + 4U * 64U * 5160U) + survivors + 512U * apos;
+                         w * (4736U + 4U * apos + 4U * s + 4U * 64U * 5160U) + survivors + 512U;
     check(a.total(at::AllocationClass::working) == working, "working class");
     check(a.total() == history + ring + working, "total table");
     const double mib = double(a.total()) / 1048576.0;
@@ -168,9 +168,9 @@ void bounds() {
 }  // namespace
 int main() {
     try {
-        table(8192, false, 655.726); table(8192, true, 24.741);
-        table(32768, false, 2467.634); table(32768, true, 58.655);
-        table(131072, false, 11155.265); table(131072, true, 194.312);
+        table(8192, false, 651.726); table(8192, true, 20.741);
+        table(32768, false, 2451.634); table(32768, true, 42.655);
+        table(131072, false, 11091.265); table(131072, true, 130.312);
         prefill(8192); prefill(32768); prefill(131072);
         bounds();
         std::cout << "PASS: allocation tables, classes, key axes, opt-out, range sources, scratch minimum and R1..R8 ring rollback\n";

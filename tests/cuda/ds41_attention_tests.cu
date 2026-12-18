@@ -115,7 +115,7 @@ void caches_case(unsigned ratio, unsigned positions, const std::vector<unsigned>
     dstate.zero();
     DeviceBuffer<std::uint32_t> dvalid(1);
     dvalid.zero();
-    ca::RopeTables rope(positions + 1);
+    ca::RopeFrequencies rope;
     unsigned p0 = 0, k = 0;
     bool ok = true;
     while (p0 < positions) {
@@ -196,7 +196,7 @@ void index_case(unsigned ratio, std::uint64_t last, unsigned R, a::Pool first, S
     const unsigned count_max = static_cast<unsigned>((last + 1) / ratio);
     const auto entries = random_idx_entries(count_max + 1);
     auto dentries = dev(entries);
-    ca::RopeTables rope(static_cast<std::uint32_t>(last + 1));
+    ca::RopeFrequencies rope;
     std::vector<std::uint64_t> pos(R);
     for (unsigned r = 0; r < R; ++r) pos[r] = last + 1 - R + r;
     auto dpos = dev(pos);
@@ -311,7 +311,7 @@ void attention_case(std::uint64_t last, unsigned R, bool compressed, unsigned ra
                               compressed ? std::span<const std::uint32_t>(cnt.data() + r0, n) : std::span<const std::uint32_t>{}, a::kTopK};
         a::attention(args, ring, kv, std::span<float>(o.data() + std::size_t{r0} * 32768, std::size_t{n} * 32768));
     }
-    ca::RopeTables rope(static_cast<std::uint32_t>(last + 1));
+    ca::RopeFrequencies rope;
     auto dring = dev(ring), dkv = dev(kv);
     auto dq = dev(q), dsink = dev(sink);
     auto dpos = dev(pos);
@@ -1095,7 +1095,7 @@ void kernel_bench(unsigned H, unsigned QA, unsigned R, std::uint64_t last) {
     std::vector<std::uint64_t> pos(R);
     for (unsigned r = 0; r < R; ++r) pos[r] = last + 1 - R + r;
     auto dpos = dev(pos);
-    ca::RopeTables rope(count);
+    ca::RopeFrequencies rope;
     auto dring = dev(random_ring(capacity));
     auto dkvc = dev(random_kv(count + 1));
     auto didxc = dev(random_idx_entries(count + 1));

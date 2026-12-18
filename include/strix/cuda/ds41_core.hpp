@@ -166,6 +166,8 @@ struct RouterView {
     float* scores = nullptr;             // [row][experts] (scratch or output)
     std::uint32_t* ids = nullptr;        // [row][top_k]
     float* weights = nullptr;            // [row][top_k]
+    const std::uint8_t* band = nullptr;  // replaces weight.data for exact BF16 rows
+    std::size_t pitch = 0;
 };
 void enqueue_router(const RouterView& view, cudaStream_t stream);
 

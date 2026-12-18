@@ -108,10 +108,6 @@ struct AllocationLedger {
     }
 };
 
-[[nodiscard]] constexpr std::size_t rope_table_bytes(std::uint32_t positions) {
-    return std::max<std::size_t>(positions, 1) * sizeof(RopeRow);
-}
-
 inline AllocationLedger attention_allocations(std::span<const ds41::attn::LayerAttention> plan, const LayerAttentionOptions& o) {
     AllocationLedger a;
     if (o.first_layer >= o.end_layer || o.end_layer > plan.size() || !o.max_positions || !o.max_rows || !o.window_rows ||
@@ -166,8 +162,8 @@ inline AllocationLedger attention_allocations(std::span<const ds41::attn::LayerA
         a.add("survivors", W, -1, select_survivor_words(static_cast<std::uint32_t>(w), o.max_positions, kTopK), 4);
         a.add("partial", W, -1, w * kHeads * kMaxChunks * (4U + kHeadDim), 4);
     }
-    a.add("rope_window", W, -1, rope_table_bytes(o.max_positions));
-    a.add("rope_compressed", W, -1, rope_table_bytes(o.max_positions));
+    a.add("rope_window", W, -1, sizeof(::strix::attn::RopeFreqs32));
+    a.add("rope_compressed", W, -1, sizeof(::strix::attn::RopeFreqs32));
     return a;
 }
 

@@ -1,3 +1,4 @@
+#include "strix/cuda/core/lossless_rows.cuh"
 #include "../../core/attn_index_bf16.cuh"
 #include "ops/norm/row_reduction.hpp"
 #include "strix/attn/index_fp4_operands.hpp"
@@ -36,12 +37,14 @@ __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned
     ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return warp_sum(sum); });
 }
 // lanes 28..31 own dims 448..511 = RoPE pairs 8(lane - 28) .. +7
-__device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
+__device__ __forceinline__ void rope512(float (&x)[16], const RopePhase& rope, unsigned lane, bool inverse) {
     if (lane < 28U) return;
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
         const unsigned pair = 8U * (lane - 28U) + i;
-        rope_pair(x[2 * i], x[2 * i + 1], rope.c[pair], rope.s[pair], inverse);
+        float cosine, sine;
+        rope.pair(pair, cosine, sine);
+        rope_pair(x[2 * i], x[2 * i + 1], cosine, sine, inverse);
     }
 }
 
@@ -68,7 +71,7 @@ __global__ __launch_bounds__(kF16Warps * 32) void f16_rows_kernel(F16Launch L) {
     const F16Job job = L.v.jobs[j];
     const unsigned o0 = g - (j == 0U ? 0U : L.end[j - 1U]);
     const unsigned r0 = blockIdx.y * RT, nr = min(RT, L.v.rows - r0);
-    const uint4* wrow = reinterpret_cast<const uint4*>(job.weight + std::size_t{o0} * job.width);
+    const uint4* wrow = job.band ? nullptr : reinterpret_cast<const uint4*>(job.weight + std::size_t{o0} * job.width);
     const unsigned row_u4 = job.width / 8U, xs = job.x_stride;
     const float* x = job.x + std::size_t{r0} * xs;
     float acc[OW][RT];
@@ -80,13 +83,13 @@ __global__ __launch_bounds__(kF16Warps * 32) void f16_rows_kernel(F16Launch L) {
     const __half* hs = reinterpret_cast<const __half*>(&stage[w][0][0]);
     uint4 nxt[OW];
 #pragma unroll
-    for (unsigned o = 0; o < OW; ++o) nxt[o] = __ldg(wrow + std::size_t{o} * row_u4 + lane);
+    for (unsigned o = 0; o < OW; ++o) nxt[o] = job.band ? uint4{} : __ldg(wrow + std::size_t{o} * row_u4 + lane);
     for (unsigned sg = 0; sg < segs; ++sg) {
 #pragma unroll
         for (unsigned o = 0; o < OW; ++o) stage[w][o][lane] = nxt[o];
         if (sg + 1U < segs) {
 #pragma unroll
-            for (unsigned o = 0; o < OW; ++o) nxt[o] = __ldg(wrow + std::size_t{o} * row_u4 + (sg + 1U) * 32U + lane);
+            for (unsigned o = 0; o < OW; ++o) nxt[o] = job.band ? uint4{} : __ldg(wrow + std::size_t{o} * row_u4 + (sg + 1U) * 32U + lane);
         }
         __syncwarp();
         const float* xc = x + sg * 256U + lane;
@@ -94,7 +97,9 @@ __global__ __launch_bounds__(kF16Warps * 32) void f16_rows_kernel(F16Launch L) {
         for (unsigned k = 0; k < 8; ++k) {
             float wf[OW];
 #pragma unroll
-            for (unsigned o = 0; o < OW; ++o) wf[o] = __half2float(hs[o * 256U + lane + 32U * k]);
+            for (unsigned o = 0; o < OW; ++o) wf[o] = job.band
+                ? ::strix::cuda::core::BandRows{job.band, ::strix::weight::bf16_band::row_bytes(job.width)}.at(o0 + o, sg * 256U + lane + 32U * k)
+                : __half2float(hs[o * 256U + lane + 32U * k]);
 #pragma unroll
             for (unsigned r = 0; r < RT; ++r) {
                 if (r < nr) {
@@ -123,7 +128,7 @@ __global__ __launch_bounds__(32) void window_write_kernel(WindowView v) {
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) x[i] = v.kv[std::size_t{r} * kHeadDim + 16 * lane + i];
     norm512(x, v.norm, lane);
-    rope512(x, v.rope[p], lane, false);
+    rope512(x, RopePhase{v.rope, p}, lane, false);
     float amax = 0.0F;
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(x[i]));
@@ -195,13 +200,13 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
     {
         const unsigned o = tid & 127U, rh = (tid >> 7U) * 4U;
         if ((active[rh] | active[rh + 1U] | active[rh + 2U] | active[rh + 3U]) != 0U) {
-            const uint4* wr = reinterpret_cast<const uint4*>(v.wk + std::size_t{o} * kHeadDim);
+            const uint4* wr = v.wk_band ? nullptr : reinterpret_cast<const uint4*>(v.wk + std::size_t{o} * kHeadDim);
             float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
             uint4 cur[8], nxt[8];
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) cur[i] = __ldg(wr + i);
+            for (unsigned i = 0; i < 8; ++i) cur[i] = v.wk_band ? uint4{} : __ldg(wr + i);
             for (unsigned d0 = 0; d0 < kHeadDim; d0 += 64U) {
-                if (d0 + 64U < kHeadDim) {
+                if (!v.wk_band && d0 + 64U < kHeadDim) {
 #pragma unroll
                     for (unsigned i = 0; i < 8; ++i) nxt[i] = __ldg(wr + (d0 + 64U) / 8U + i);
                 }
@@ -216,7 +221,9 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
                         for (unsigned q = 0; q < 4; ++q) lv[q] = *reinterpret_cast<const float4*>(&lat[rh + q][d]);
 #pragma unroll
                         for (unsigned k = 0; k < 4; ++k) {
-                            const float wv = __half2float(h[4 * k4 + k]);
+                            const float wv = v.wk_band
+                                ? ::strix::cuda::core::BandRows{v.wk_band, ::strix::weight::bf16_band::row_bytes(kHeadDim)}.at(o, d + k)
+                                : __half2float(h[4 * k4 + k]);
 #pragma unroll
                             for (unsigned q = 0; q < 4; ++q) {
                                 const float lk = k == 0 ? lv[q].x : k == 1 ? lv[q].y : k == 2 ? lv[q].z : lv[q].w;
@@ -226,7 +233,7 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
                     }
                 }
 #pragma unroll
-                for (unsigned i = 0; i < 8; ++i) cur[i] = nxt[i];
+                for (unsigned i = 0; i < 8; ++i) if (!v.wk_band) cur[i] = nxt[i];
             }
 #pragma unroll
             for (unsigned q = 0; q < 4; ++q) ks[rh + q][o] = acc[q];
@@ -237,7 +244,7 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
     if (active[w] == 0U) return;
     const std::uint64_t p = v.pos[r];
     const std::uint64_t slot = p / v.ratio, rope_pos = slot * v.ratio;
-    const RopeRow& rope = v.rope[rope_pos];
+    const RopePhase rope{v.rope, rope_pos};
     {
         float k[4];
         float acc = 0.0F;
@@ -250,7 +257,9 @@ __global__ __launch_bounds__(256) void compress_kernel(CompressView v) {
 #pragma unroll
             for (unsigned i = 0; i < 2; ++i) {
                 const unsigned pair = 2U * (lane - 16U) + i;
-                rope_pair(k[2 * i], k[2 * i + 1], rope.c[pair], rope.s[pair], false);
+                float cosine, sine;
+                rope.pair(pair, cosine, sine);
+                rope_pair(k[2 * i], k[2 * i + 1], cosine, sine, false);
             }
         }
         float amax = 0.0F;
@@ -360,7 +369,7 @@ struct Bf16Index {
 __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
     const unsigned r = blockIdx.x, h = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     QPrep* out = reinterpret_cast<QPrep*>(v.qprep) + r;
-    const RopeRow& rope = v.rope[v.pos[r]];
+    const RopePhase rope{v.rope, v.pos[r]};
     float q[4];
     const float* src = v.q + (std::size_t{r} * kIdxHeads + h) * kIdxDim + 4 * lane;
 #pragma unroll
@@ -369,7 +378,9 @@ __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
             const unsigned pair = 2U * (lane - 16U) + i;
-            rope_pair(q[2 * i], q[2 * i + 1], rope.c[pair], rope.s[pair], false);
+            float cosine, sine;
+            rope.pair(pair, cosine, sine);
+            rope_pair(q[2 * i], q[2 * i + 1], cosine, sine, false);
         }
     }
     float amax = 0.0F;
@@ -716,7 +727,7 @@ __global__ __launch_bounds__(Warps * 32) void attention_chunk_kernel(AttentionVi
     const unsigned n = nw + nc;
     if (c * kChunk >= n) return;
     if (tid < 16U) lut[tid] = e2m1_value(static_cast<std::uint8_t>(tid));
-    const RopeRow& rope = v.rope[p];
+    const RopePhase rope{v.rope, p};
     float q[H][16];
 #pragma unroll
     for (unsigned hh = 0; hh < H; ++hh) {
@@ -981,7 +992,7 @@ __global__ __launch_bounds__(32) void attention_combine_kernel(AttentionView v) 
     }
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) o[i] = o[i] / lsum;
-    rope512(o, v.rope[p], lane, true);
+    rope512(o, RopePhase{v.rope, p}, lane, true);
     float4* dst = reinterpret_cast<float4*>(v.o + (std::size_t{r} * v.heads + h) * kHeadDim + 16 * lane);
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i) dst[i] = make_float4(o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]);
@@ -1131,20 +1142,11 @@ void enqueue_attention(const AttentionView& v, cudaStream_t stream) {
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 
-// ---- RoPE tables ----------------------------------------------------------------------------------------------------
-RopeTables::RopeTables(std::uint32_t positions) : positions_(positions) {
-    std::vector<RopeRow> h(positions);
-    for (int k = 0; k < 2; ++k) {
-        const RopeKind kind = k == 0 ? RopeKind::window : RopeKind::compressed;
-        for (std::uint32_t p = 0; p < positions; ++p) h[p] = rope_row(kind, p);
-        RopeRow*& d = k == 0 ? window_ : compressed_;
-        STRIX_CUDA_CHECK(cudaMalloc(&d, rope_table_bytes(positions)));
-        STRIX_CUDA_CHECK(cudaMemcpy(d, h.data(), sizeof(RopeRow) * positions, cudaMemcpyHostToDevice));
-    }
-}
-RopeTables::~RopeTables() {
-    cudaFree(window_);
-    cudaFree(compressed_);
+// ---- RoPE frequencies ----------------------------------------------------------------------------------------------------
+RopeFrequencies::RopeFrequencies() {
+    const RopeFreqs32 host[] = {RopeFreqs32::make(kWindowTheta),
+                                RopeFreqs32::make(kCompressedTheta, &kCompressedYarn)};
+    frequencies_.upload(host, 2);
 }
 
 }  // namespace strix::ds41::cuda::attn

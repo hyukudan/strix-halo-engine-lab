@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/tier/shadow_probe.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 // deepseek41 CUDA prefill (sm_120): T prompt rows of layers [first, end) at once on one device, the plan of the HIP
 // DevicePrefill (deepseek41_prefill.hpp) on the CUDA layer kernels (cuda_ds41_core / _attention / _moe): every row gets
@@ -365,6 +366,7 @@ struct CudaPrefillResult {
 // object's pinned buffers).
 // One routed-expert site of a decode step, handed to CudaStepIo::moe_site (a parts-host computes the layer's MoE).
 struct CudaMoeSite {
+    ::strix::tier::ShadowInputs shadow{};
     std::uint32_t prompt_position = 0;  // start of an eager routed prompt window
     std::uint32_t layer = 0, rows = 0;
     cudaStream_t stream = nullptr;     // the step's stream: the router has been enqueued on it

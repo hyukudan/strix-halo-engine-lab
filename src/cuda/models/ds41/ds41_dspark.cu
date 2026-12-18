@@ -1,3 +1,4 @@
+#include "strix/weight/formats/bf16_exponent_band.hpp"
 // deepseek41 DSpark drafter on CUDA: the kernels of hip_ds41_dspark.hip (wave32 = one CUDA warp, same reduction
 // trees) and the resident drafter, on the CUDA layer core for the operations it shares with the target.
 #include "strix/device/graph_inspection.hpp"
@@ -430,6 +431,8 @@ struct DeviceStage {
     DeviceBuffer<float> hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base, attn_norm, ffn_norm, sinks, q_norm, kv_norm;
     Q8TiledBuffer q_a, q_b, kv, out_a, out_b;
     DeviceBuffer<float> router, bias, bias_image;
+    DeviceBuffer<std::uint8_t> router_band;
+    std::size_t router_pitch = 0;
     DeviceBuffer<std::uint8_t> routed_gate, routed_up, routed_down;
     std::uint64_t routed_gate_row = 0, routed_down_row = 0, routed_gate_expert = 0, routed_down_expert = 0;
     DeviceBuffer<std::uint32_t> remap;  // pruned stage: expert id -> compact index (empty: identity)
@@ -440,7 +443,7 @@ struct DeviceStage {
 
     [[nodiscard]] std::size_t device_bytes() const noexcept {
         return owned_bytes(hc_attn_fn, hc_ffn_fn, hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base,
-                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, router, bias, bias_image, routed_gate, routed_up, routed_down,
+                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, router, router_band, bias, bias_image, routed_gate, routed_up, routed_down,
                            remap, ring) +
                tiled_bytes(q_a) + tiled_bytes(q_b) + tiled_bytes(kv) + tiled_bytes(out_a) + tiled_bytes(out_b) +
                tiled_bytes(shared_gate_up) + tiled_bytes(shared_down);
@@ -590,8 +593,13 @@ struct CudaDrafter::Impl {
             d.kv = tile_q8(h.kv, ring, st);
             d.out_a = tile_q8(h.out_a, ring, st);
             d.out_b = tile_q8(h.out_b, ring, st);
-            d.router = upload_span(h.router, ring);
             d.experts = stage_experts(h);
+            const auto band = ::strix::weight::bf16_band::pack_expanded(h.router, d.experts, hidden);
+            if (band.bytes.empty()) d.router = upload_span(h.router, ring);
+            else {
+                d.router_band = upload_span(std::span<const std::uint8_t>(band.bytes), ring);
+                d.router_pitch = band.plan.pitch;
+            }
             const std::uint32_t experts = d.experts;
             d.routed_gate_row = h.routed.gate_row_bytes(); d.routed_down_row = h.routed.down_row_bytes();
             d.routed_gate_expert = d.routed_gate_row * inter; d.routed_down_expert = d.routed_down_row * hidden;
@@ -770,6 +778,8 @@ struct CudaDrafter::Impl {
         constexpr std::uint32_t rows = block_size;
         RouterView rv;
         rv.x = xin; rv.rows = rows; rv.weight = {s.router.get(), s.experts, hidden}; rv.bias = s.bias.get(); rv.bias_image = s.bias_image.get();
+        rv.band = s.router_band.get();
+        rv.pitch = s.router_pitch;
         rv.top_k = top_k; rv.route_scale = route_scale; rv.scores = scores.get(); rv.ids = ids.get(); rv.weights = route_weights.get();
         enqueue_router(rv, st);
         if (route_stats) {

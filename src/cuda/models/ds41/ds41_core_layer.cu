@@ -138,7 +138,9 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
         w->hc_ffn_fn = f.device_f16_async(p + "hc_ffn_fn.weight");
         w->hc_ffn_base = f.device_f32_async(p + "hc_ffn_base.weight");
         w->hc_ffn_scale = f.device_f32_async(p + "hc_ffn_scale.weight");
-        w->router = f.device_f32_async(p + "ffn_gate_inp.weight");
+        const auto router = p + "ffn_gate_inp.weight";
+        if (!f.try_band(router, g_.experts, g_.hidden, w->router_band, w->router_pitch))
+            w->router = f.device_f32_async(router);
         w->bias = f.device_f32_async(p + "exp_probs_b.bias");
         w->bias_image = f.device_f32_async(p + "exp_probs_b_vl.bias");
         for (const auto e : cfg.engram_layer_ids)
@@ -402,6 +404,8 @@ void LayerCore::ffn_core(std::uint32_t layer, cudaStream_t s) {
     r.x = b_.x.get();
     r.rows = rows_;
     r.weight = {w.router, g_.experts, g_.hidden};
+    r.band = w.router_band.get();
+    r.pitch = w.router_pitch;
     r.bias = w.bias;
     r.bias_image = w.bias_image;
     r.top_k = g_.top_k;

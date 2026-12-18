@@ -137,7 +137,7 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
     const unsigned nw = static_cast<unsigned>(p + 1U < kWindow ? p + 1U : kWindow);
     const unsigned nc = v.idx_count != nullptr ? v.idx_count[r] : 0U;
     const unsigned n = nw + nc;
-    const RopeRow& rope = v.rope[p];
+    const RopePhase rope{v.rope, p};
     const std::uint32_t* idx = v.idx != nullptr ? v.idx + std::size_t{r} * v.topk : nullptr;
     const __half* win16 = reinterpret_cast<const __half*>(v.win16) + (p + 1U - nw - v.win_first) * kHeadDim;
     const __half* kv16 = reinterpret_cast<const __half*>(v.kv16);
@@ -159,7 +159,9 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
                 const unsigned pair = 8U * (lane - 28U) + i;
-                rope_pair(x[2 * i], x[2 * i + 1], rope.c[pair], rope.s[pair], false);
+                float cosine, sine;
+                rope.pair(pair, cosine, sine);
+                rope_pair(x[2 * i], x[2 * i + 1], cosine, sine, false);
             }
         }
         float amax = 0.0F;
@@ -318,7 +320,9 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
             const unsigned d = 8U * kPTiles * pd + 8U * t + cq;
             if (d >= kHeadDim - kRopeDim) {
                 const unsigned pair = (d - (kHeadDim - kRopeDim)) / 2U;
-                rope_pair(o[t][0], o[t][1], rope.c[pair], rope.s[pair], true);
+                float cosine, sine;
+                rope.pair(pair, cosine, sine);
+                rope_pair(o[t][0], o[t][1], cosine, sine, true);
             }
         }
         const std::size_t col0 = std::size_t{hb0 + h} * kHeadDim + 8U * kPTiles * pd;

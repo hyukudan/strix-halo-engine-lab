@@ -7,6 +7,7 @@
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_dense_nvfp4.hpp"
 
+#include "strix/cuda/core/lossless_rows.cuh"
 #include <cmath>
 
 namespace strix::ds41::cuda {
@@ -21,16 +22,17 @@ constexpr std::uint32_t kRouterWarps = 8;
 template <int RR>
 __global__ void __launch_bounds__(kRouterWarps * 32)
 router_scores_kernel(const float* __restrict__ x, std::uint32_t x_stride, const float* __restrict__ w, std::uint32_t experts,
-                     std::uint32_t hidden, float* __restrict__ scores) {
+                     std::uint32_t hidden, float* __restrict__ scores, const std::uint8_t* band, std::size_t pitch) {
     const std::uint32_t e = blockIdx.x * kRouterWarps + threadIdx.x / 32U, lane = threadIdx.x & 31U;
     if (e >= experts) return;
-    const float* wr = w + std::size_t{e} * hidden;
+    const float* wr = band ? nullptr : w + std::size_t{e} * hidden;
     float acc[RR];
 #pragma unroll
     for (int r = 0; r < RR; ++r) acc[r] = 0.0F;
 #pragma unroll 8
     for (std::uint32_t i = lane; i < hidden; i += 32U) {
-        const float wv = __ldg(wr + i);
+        const float wv = band ? ::strix::cuda::core::BandRows{band, pitch}.at(e, i)
+                              : __ldg(wr + i);
 #pragma unroll
         for (int r = 0; r < RR; ++r) acc[r] = acc[r] + wv * x[std::size_t(r) * x_stride + i];
     }
@@ -45,7 +47,7 @@ template <int RR>
 void launch_router_scores(const RouterView& v, std::uint32_t x_stride, std::uint32_t r0, cudaStream_t stream) {
     const std::uint32_t experts = v.weight.rows;
     router_scores_kernel<RR><<<(experts + kRouterWarps - 1U) / kRouterWarps, kRouterWarps * 32U, 0, stream>>>(
-        v.x + std::size_t{r0} * x_stride, x_stride, v.weight.data, experts, v.weight.width, v.scores + std::size_t{r0} * experts);
+        v.x + std::size_t{r0} * x_stride, x_stride, v.weight.data, experts, v.weight.width, v.scores + std::size_t{r0} * experts, v.band, v.pitch);
 }
 
 constexpr std::uint32_t kSwigluThreads = 256, kMaxInter = 8192;

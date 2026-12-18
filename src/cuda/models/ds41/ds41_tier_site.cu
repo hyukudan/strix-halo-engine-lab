@@ -1,4 +1,6 @@
 #include "strix/ds41_landing.hpp"
+#include "strix/ds41_moe.hpp"
+#include "../../core/shadow_probe.cuh"
 #include "strix/tier/runtime_tier_plan.hpp"
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
@@ -42,6 +44,10 @@
 namespace strix::ds41::cuda {
 
 namespace {
+struct ShadowScore {
+    __device__ float operator()(float z) const { return router_score(z); }
+};
+
 
 // All acquisitions write directly into their owner, even during construction.
 template<class T, auto Release>
@@ -1090,7 +1096,8 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
                        cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
-                       const float* x_f32, bool prompt, std::uint32_t prompt_position) {
+                       const float* x_f32, bool prompt, std::uint32_t prompt_position,
+                       ::strix::tier::ShadowInputs shadow) {
     auto& m = *impl_;
     if (m.external) {  // the caller's resident bank: the whole site (routes, experts, shared expert, combine) is its own
         if (rows == 0 || rows > std::max(m.o.max_rows, m.o.prompt_rows) || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
@@ -1145,6 +1152,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
     const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
     if (prompt) m.prompt_stats_pending = true;
+    bool probe_join = false;
     const bool fork = !m.subsets && !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
     const auto native_view = [&] {
         const auto& r = scratch.routes;
@@ -1186,7 +1194,11 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // The side producer and main export must capture the same count.
         const bool filter = m.device_hints && rows > 1;
         const int n_pred = fork ? static_cast<int>(rows * m.predict) : 0;
-        if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
+        const auto* file_misses = ::strix::tier::ShadowProbePolicy::counters(m.v);
+        const bool probe = fork && file_misses && m.o.disk_prefetch && m.o.hits_first && shadow.ring &&
+                           shadow.hidden >= 512 && shadow.capacity >= 128 && shadow.experts >= m.predict &&
+                           (shadow.hidden + shadow.experts) <= 8192 && (shared_join || shared_expert);
+        if (fork && !probe) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
             std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
@@ -1340,6 +1352,26 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 routed, [](cudaError_t status) { STRIX_CUDA_CHECK(status); });
         }
 #endif
+        if (probe) {
+            probe_join = true;
+            shadow.frozen = m.frozen.get();
+            shadow.ids = ids;
+            shadow.weights = weights;
+            shadow.raw = raw;
+            shadow.top_k = m.K;
+            // Gate only after export and resident work. Join before combine,
+            // which can overwrite the residual in place.
+            auto* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
+            STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
+            if (shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), shared_join, 0));
+            ::strix::cuda::core::shadow_probe<<<rows, 256, (shadow.hidden + shadow.experts) * sizeof(float), m.side.get()>>>(
+                shadow, file_misses + g, m.predict, pred, ShadowScore{});
+            STRIX_CUDA_CHECK(cudaGetLastError());
+            ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()),
+                     "enqueue shadow prediction");
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
+        }
         if (!prompt) ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
         if (permutation) {
             ::strix::cuda::core::gather_indices<<<1, 256, 0, st>>>(rv.slot_of, permutation, m.logical_slots.get(), s.experts, s.experts);
@@ -1404,9 +1436,10 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     c.hc_mixes = hc_mixes;
     c.hc_out = hc_out;
     c.hc_pre_carry = hc_pre_carry;
+    if (probe_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.ev_join[l], 0));
     if (shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, shared_join, 0));  // the shared expert's side branch
     enqueue_moe_combine(c, st);
-    if (fork) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.ev_join[l], 0));  // join before the next layer's export
+    if (fork && !probe_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.ev_join[l], 0));
 }
 
 std::string TierSite::routed_identity() const { return impl_->identity; }

@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
 }  // namespace
 
 bool router_v2_supported(const RouterView& v) noexcept {
-    return v.rows >= 1U && v.rows <= 8U && v.weight.rows > 0U && v.weight.rows <= 32U * kMaxExpertsPerLane && v.weight.width % 256U == 0U &&
+    return !v.band && v.rows >= 1U && v.rows <= 8U && v.weight.rows > 0U && v.weight.rows <= 32U * kMaxExpertsPerLane && v.weight.width % 256U == 0U &&
            v.weight.width <= kMaxHidden && v.top_k > 0U && v.top_k <= 32U && v.top_k <= v.weight.rows &&
            reinterpret_cast<std::uintptr_t>(v.weight.data) % 16U == 0U;
 }

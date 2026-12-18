@@ -7,7 +7,7 @@
 //
 // Two levels:
 //  - kernel views (enqueue_*): device pointers only; nothing allocates or synchronizes;
-//  - AttentionState: the per-layer caches of a contiguous layer range, the workspace and the RoPE tables, and
+//  - AttentionState: the per-layer caches of a contiguous layer range, the workspace and the RoPE frequencies, and
 //    enqueue_layer(), which runs one layer's attention from the outputs of the Q8_0 sites (x after attn_norm, qr after
 //    q_a_norm, q = attn_q_b, kv = attn_kv) to o (after the inverse RoPE, the input of attn_output_a).
 #include "strix/cuda/ds41_common.hpp"
@@ -30,12 +30,14 @@ struct AttentionFrame;  // its in-place serialization
 
 namespace strix::ds41::cuda::attn {
 
+using ::strix::attn::RopeFreqs32;
+using ::strix::attn::RopePhase;
 using namespace ::strix::ds41::attn;  // shapes, formats, RopeRow, Pool, the host references
 
 class ExportCapture;  // capture_state
 
 // ---- kernel views -------------------------------------------------------------------------------------------------
-// RoPE tables are indexed by position: rope[pos] = rope_row(kind, pos) (host double, rounded once); a call reads the
+// RoPE uses one double frequency per pair. A call reads the
 // rows' positions from pos[] on the device, so a captured graph replays with new positions.
 
 // F16 x FP32 rows, declared order of f16_rows (ds41_layer.hpp): lane class c = element index mod 32 sums
@@ -48,6 +50,7 @@ struct F16Job {
     std::uint32_t x_stride = 0;
     float* out = nullptr;                   // rows x out_stride
     std::uint32_t out_stride = 0;
+    const std::uint8_t* band = nullptr;
 };
 struct F16RowsView {
     F16Job jobs[4]{};
@@ -58,7 +61,7 @@ void enqueue_f16_rows(const F16RowsView& v, cudaStream_t stream);
 struct WindowView {
     const float* kv;              // R x 512, attn_kv (before kv_norm)
     const float* norm;            // 512, attn_kv_a_norm
-    const RopeRow* rope;          // table of the layer's kind, by position
+    const RopeFreqs32* rope;          // frequencies for this layer
     const std::uint64_t* pos;     // R
     std::uint32_t rows, capacity; // capacity >= 128 + rows, slot = pos % capacity
     std::uint8_t* ring;           // capacity x 528
@@ -72,13 +75,14 @@ struct CompressView {
     const float* norm;            // 512
     const std::uint16_t* wk;      // 128 x 512 F16, indexer attn_k
     const float* knorm;           // 128
-    const RopeRow* rope;          // compressed table, by position (read at pos / ratio * ratio)
+    const RopeFreqs32* rope;          // compressed frequencies (read at pos / ratio * ratio)
     const std::uint64_t* pos;     // R
     float* state;                 // ratio 2: 1024 floats (kv, score) of the pending group's first token, in place
     std::uint32_t* state_valid;   // ratio 2: 1 when state holds a pending token
     std::uint8_t* kv_cache;       // 288 B entries at pos / ratio
     std::uint8_t* idx_cache;      // 68 B entries at pos / ratio
     float* stash = nullptr;       // ratio 2, optional: rows x 1024 floats, every row's (kv, score) (partial commit)
+    const std::uint8_t* wk_band = nullptr;
 };
 // Writes every completed group's entries, then (ratio 2) the pending group after the last row into state. A row at an
 // odd position whose group's first token is not in the call reads state (the caller keeps it valid; see the docs).
@@ -91,7 +95,7 @@ struct IndexView {
     std::uint32_t rows, ratio, max_count;  // max_count >= every row's (pos + 1) / ratio
     const float* q;               // R x 32 x 128, indexer attn_q_b(qr)
     const float* w;               // R x 32, indexer proj(x)
-    const RopeRow* rope;          // table of the layer's kind, by position
+    const RopeFreqs32* rope;          // frequencies for this layer
     const std::uint64_t* pos;     // R
     const std::uint8_t* idx_cache;
     float* scores;                // R x max_count
@@ -120,7 +124,7 @@ struct AttentionView {
     std::uint32_t rows, capacity, topk;
     const float* q;               // R x heads x 512, attn_q_b before RoPE
     const float* sink;            // heads
-    const RopeRow* rope;          // table of the layer's kind, by position
+    const RopeFreqs32* rope;          // frequencies for this layer
     const std::uint64_t* pos;     // R
     const std::uint8_t* ring;
     const std::uint8_t* kv_cache; // null for a window-only layer
@@ -139,21 +143,16 @@ void set_attention_chunk_warps(unsigned warps);
 void set_attention_prefetch(bool on);
 void enqueue_attention(const AttentionView& v, cudaStream_t stream);
 
-// ---- RoPE tables ----------------------------------------------------------------------------------------------------
-// Device rope_row tables of both kinds for positions [0, positions).
-class RopeTables {
+// ---- RoPE frequencies ----------------------------------------------------------------------------------------------------
+// Device frequencies for both regimes.
+class RopeFrequencies {
 public:
-    explicit RopeTables(std::uint32_t positions);
-    ~RopeTables();
-    RopeTables(const RopeTables&) = delete;
-    RopeTables& operator=(const RopeTables&) = delete;
-    [[nodiscard]] const RopeRow* table(RopeKind kind) const { return kind == RopeKind::window ? window_ : compressed_; }
-    [[nodiscard]] std::uint32_t positions() const { return positions_; }
-
+    RopeFrequencies();
+    [[nodiscard]] const RopeFreqs32* table(RopeKind kind) const {
+        return frequencies_.get() + (kind == RopeKind::compressed);
+    }
 private:
-    std::uint32_t positions_;
-    RopeRow* window_ = nullptr;
-    RopeRow* compressed_ = nullptr;
+    DeviceBuffer<RopeFreqs32> frequencies_{2};
 };
 
 // ---- layer level ----------------------------------------------------------------------------------------------------
@@ -170,6 +169,7 @@ struct LayerWeights {
     // index sources
     const std::uint16_t* index_q_b = nullptr;        // indexer.attn_q_b.weight, 4096 x q_lora_rank F16
     const std::uint16_t* index_proj = nullptr;       // indexer.proj.weight, 32 x hidden F16
+    const std::uint8_t *compressor_kv_band{}, *compressor_gate_band{}, *index_k_band{}, *index_q_b_band{}, *index_proj_band{};
 };
 
 // One call's rows (consecutive positions), device buffers.
@@ -227,7 +227,7 @@ public:
     [[nodiscard]] std::uint32_t candidate_row0() const { return candidate_row0_; }
     // Logical row origin for compact decoder selections and candidates (one pass; caches remain global).
     void set_decoder_row0(std::uint32_t row0);
-    [[nodiscard]] const RopeTables& rope() const { return *rope_; }
+    [[nodiscard]] const RopeFrequencies& rope() const { return *rope_; }
     [[nodiscard]] std::size_t device_bytes() const { return bytes_; }
     // Zeroes every cache, carry and selection (a new sequence).
     void reset(cudaStream_t stream);
@@ -275,7 +275,7 @@ private:
     std::uint32_t ring_capacity_ = 0, cand_stride_ = 0;
     std::uint32_t candidate_row0_ = 0;
     std::uint8_t* candidates_ = nullptr;
-    std::unique_ptr<RopeTables> rope_;
+    std::unique_ptr<RopeFrequencies> rope_;
     std::size_t bytes_ = 0;
 };
 

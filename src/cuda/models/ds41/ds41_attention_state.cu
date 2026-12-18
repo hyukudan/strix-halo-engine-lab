@@ -46,7 +46,7 @@ AttentionState::AttentionState(std::vector<ds41::attn::LayerAttention> plan, con
         throw std::invalid_argument("ds41 cuda attention state: options (layers, positions, rows, hidden, q_lora_rank)");
     const auto ledger = attention_allocations(I.plan, o);
     ring_capacity_ = ledger.ring_rows;
-    rope_ = std::make_unique<RopeTables>(o.max_positions);
+    rope_ = std::make_unique<RopeFrequencies>();
     // layers needing caches: the range and every source it reads
     std::vector<bool> need(I.plan.size(), false);
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
@@ -161,7 +161,7 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         throw std::invalid_argument("ds41 cuda attention: rows 1..max_rows, positions below max_positions");
     const auto& r = I.plan[layer];
     const auto& c = I.caches[layer];
-    const RopeRow* rope = rope_->table(r.rope);
+    const RopeFreqs32* rope = rope_->table(r.rope);
     const bool prep = phase != Phase::attend, attend = phase != Phase::prep;
     // select_kernel emits the whole pool in order through kTopK. Only the candidate
     // source still reads scores to build its mask. Use the graph's position bound,
@@ -172,23 +172,23 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
     if (prep) {
         F16RowsView v{};
         v.rows = io.rows;
-        const auto job = [&](const std::uint16_t* wt, std::uint32_t width, std::uint32_t count, const float* x, float* out, bool active = true) {
-            if (wt == nullptr) throw std::invalid_argument("ds41 cuda attention: missing F16 weight");
+        const auto job = [&](const std::uint16_t* wt, const std::uint8_t* band, std::uint32_t width, std::uint32_t count, const float* x, float* out, bool active = true) {
+            if (!wt && !band) throw std::invalid_argument("ds41 cuda attention: missing F16 weight");
             if (!active) {
                 if ((reinterpret_cast<std::uintptr_t>(wt) & 15U) != 0U)
                     throw std::invalid_argument("ds41 cuda f16 rows: width % 256, 16-byte aligned weights");
                 return;
             }
-            v.jobs[v.job_count++] = F16Job{wt, width, count, x, width, out, count};
+            v.jobs[v.job_count++] = F16Job{wt, width, count, x, width, out, count, band};
         };
         if (r.owns_kv) {
-            job(w.compressor_kv, o.hidden, kHeadDim, io.x, I.ckv);
-            if (r.ratio == 2U) job(w.compressor_gate, o.hidden, kHeadDim, io.x, I.cscore);
+            job(w.compressor_kv, w.compressor_kv_band, o.hidden, kHeadDim, io.x, I.ckv);
+            if (r.ratio == 2U) job(w.compressor_gate, w.compressor_gate_band, o.hidden, kHeadDim, io.x, I.cscore);
         }
         if (r.owns_index) {
             const bool project = needs_scores((io.pos_bound + 1U) / index_ratio);
-            job(w.index_q_b, o.q_lora_rank, kIdxHeads * kIdxDim, io.qr, I.iq, project);
-            job(w.index_proj, o.hidden, kIdxHeads, io.x, I.iw, project);
+            job(w.index_q_b, w.index_q_b_band, o.q_lora_rank, kIdxHeads * kIdxDim, io.qr, I.iq, project);
+            job(w.index_proj, w.index_proj_band, o.hidden, kIdxHeads, io.x, I.iw, project);
         }
         if (v.job_count != 0U) enqueue_f16_rows(v, stream);
     }
@@ -201,6 +201,7 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         v.score = I.cscore;
         v.norm = w.compressor_norm;
         v.wk = w.index_k;
+        v.wk_band = w.index_k_band;
         v.knorm = w.index_k_norm;
         v.rope = rope_->table(RopeKind::compressed);
         v.pos = io.pos;
