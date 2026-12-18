@@ -1,3 +1,4 @@
+#include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/weight/admission.hpp"
 #include "strix/levers.hpp"
 // deepseek41 CUDA prefill driver (cuda_ds41_prefill.hpp): the DevicePrefill plan on the CUDA layer kernels, with the
@@ -4867,11 +4868,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                                next.router_band.get(), state.caches(layer + 1).ring, D.pos.get(), next.router_pitch,
                                state.ring_capacity(), H, g.experts};
             }
-            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H, probe = io.routed_prompt && io.prompt_probe && R > 512U](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
+            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H, probe = io.routed_prompt && io.prompt_probe && R > ::strix::exec::prompt_probe_rows](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
                 const auto& w2 = core.weights(ly);
                 RouterView rv;
                 rv.x = b.x.get();
-                rv.rows = probe ? 512U : R;
+                rv.rows = probe ? ::strix::exec::prompt_probe_rows : R;
                 rv.weight = {w2.router, g.experts, H};
                 rv.band = w2.router_band.get();
                 rv.pitch = w2.router_pitch;

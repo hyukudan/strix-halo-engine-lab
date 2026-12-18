@@ -108,6 +108,10 @@ struct HipTierSite::State {
     ::strix::tier::Protection protection;
     unsigned prompt_experts = 0, prompt_prefix = 0;
     hipEvent_t consumer_done = nullptr, map_ready = nullptr;
+    void consumer_fence(void* stream) {
+        if (!consumer_done) require_hip(hipEventCreateWithFlags(&consumer_done, hipEventDisableTiming));
+        require_hip(hipEventRecord(consumer_done, static_cast<hipStream_t>(stream)));
+    }
     void snapshot_fence(void* stream) {
         auto queue = static_cast<hipStream_t>(stream);
         if (local_count != experts) return require_hip(hipStreamSynchronize(queue));
@@ -744,32 +748,24 @@ void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
         const auto present = s.prompt_residents(layer);
         std::array<unsigned, experts> local{};
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
-        auto budget = native_prefix_budget(s.prompt_experts, rows, s.local_count);
-        // Full encoder attention can hide about 0.5 s of reads. Borrow
-        // unused capacity from a short final partition, leaving at least
-        // 80 of the 256 slots for the first exact demand pass.
-        if (s.local_count == experts && s.prompt_experts == 256U && rows >= 8192U)
-            budget = std::min(176U, s.prompt_experts - s.consumer_misses);
+        const ::strix::exec::PrefillLookahead policy{s.prompt_experts, s.consumer_misses};
+        const auto budget = policy.prefix(rows, s.local_count == experts, 8192U,
+                                          s.prompt_experts == 256U ? 80U : 0U, 64U);
         const auto prefix = std::span(local).first(s.local_count);
         const auto fits = [&](unsigned id) { return present[id]; };
-        auto width = native_prompt_width(prefix, budget, fits);
         std::array<std::int32_t, experts> ids{};
         std::iota(ids.begin(), ids.begin() + s.local_count, 0);
-        const auto acquire = [&] {
-            return s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
-                                      ids.data(), static_cast<int>(width));
-        };
-        auto status = acquire();
-        const auto bank = native_prompt_bank(s.prompt_experts);
-        if (status == TS_E_CAPACITY && budget > bank) {
-            width = native_prompt_width(prefix, bank, fits);
-            status = acquire();
-        }
-        if (status == TS_E_CAPACITY) {
+        const auto width = ::strix::exec::admit_prompt_prefix(prefix, policy, budget, fits, [&](unsigned n) {
+            const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                                                   ids.data(), static_cast<int>(n));
+            if (status == TS_E_CAPACITY) return false;
+            require_ts(status);
+            return true;
+        });
+        if (!width) {
             ++s.prompt_refused;
             return;
         }
-        require_ts(status);
         s.consumer_misses = static_cast<unsigned>(std::count(present.begin(), present.begin() + width, false));
         s.prompt_prefix = width;
         s.staged = layer;
@@ -810,7 +806,7 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
     s.snapshot_fence(stream);
     std::lock_guard lock(s.boundary);
     const auto present = s.prompt_residents(layer);
-    const auto bank = std::min(native_prompt_bank(s.prompt_experts), s.prompt_experts - s.consumer_misses);
+    const auto bank = ::strix::exec::PrefillLookahead{s.prompt_experts, s.consumer_misses}.partition();
     const auto width = native_prompt_width(remaining, bank, [&](unsigned id) {
         return present.at(id - s.first_expert);
     });
@@ -837,10 +833,14 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
     return width;
 }
 void HipTierSite::join_chunk(void* stream) {
-    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
     auto& s = *state_;
+    s.consumer_fence(stream);
     s.loading.get();
+    // On success the next producer waits for the next snapshot, ordered
+    // after this consumer on the same stream. Only a refused handoff must
+    // retire the lease here, before replacing it outside that ordering.
     if (s.deferred_chunk.empty()) return;
+    require_hip(hipEventSynchronize(s.consumer_done));
     std::lock_guard lock(s.boundary);
     auto demand = std::exchange(s.deferred_chunk, {});
     const auto layer = static_cast<int>(s.held);
@@ -933,8 +933,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
 void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     auto& s = *state_;
     if (s.prompt_pending != layers && s.local_count == experts) {
-        if (!s.consumer_done) require_hip(hipEventCreateWithFlags(&s.consumer_done, hipEventDisableTiming));
-        require_hip(hipEventRecord(s.consumer_done, static_cast<hipStream_t>(stream)));
+        s.consumer_fence(stream);
         return;
     }
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));

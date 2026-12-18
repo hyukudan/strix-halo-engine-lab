@@ -1,5 +1,6 @@
 #include "strix/deepseek41/serve/cuda_batch_forward.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include <iostream>
 #include <thread>
@@ -30,7 +31,50 @@ std::shared_ptr<const sv::BpeTokenizer> byte_tokenizer() {  // bytes, no merges:
 
 // Deterministic next-id function. The next input must match the preceding
 // committed output, including after a wrong draft and after slot reuse.
+static void test_draft_batch() {
+    Bridge bridge;
+    bridge.slots = 8;
+    unsigned calls = 0, singles = 0;
+    bridge.draft_batch = [&](std::span<const Bridge::DraftRequest> requests) {
+        ++calls;
+        std::vector<Bridge::Draft> out;
+        for (auto r : requests) {
+            check(r.token == 100U + r.sequence && r.depth == 1U + r.sequence % 2U);
+            auto& d = out.emplace_back();
+            for (unsigned j = 0; j <= r.depth; ++j) d.tokens[j] = r.token + j;
+        }
+        return out;
+    };
+    bridge.draft = [&](unsigned, unsigned, unsigned, auto&, auto&) { ++singles; };
+    for (unsigned width : {4U, 8U}) {
+        std::vector<sv::CohortProposal> lanes;
+        for (unsigned i = width; i; --i) {
+            auto& p = lanes.emplace_back();
+            p.lane = i - 1U;
+            p.pending = 100U + p.lane;
+            p.room = 1U + p.lane % 2U;
+        }
+        bridge.propose_round(lanes);
+        std::vector<unsigned> ids;
+        std::vector<double> prob;
+        for (auto p : lanes) {
+            bridge.propose(p, ids, prob);
+            check(ids.size() == p.room && ids.back() == p.pending + p.room);
+            check(prob.size() == p.room && prob.front() == 0.5);
+        }
+        bridge.propose(lanes.front(), ids, prob);
+    }
+    check(calls == 2 && singles == 2);
+}
+
 int main(int argc, char**) {
+    test_draft_batch();
+    sv::WindowPrice price;
+    check(!price.admit(8, 15, true) && price.admit(8, 16, true));
+    price.observe(true, 0.1, 16);
+    check(!price.admit(8, 16, false));
+    price.observe(false, 0.1, 8);
+    check(price.admit(8, 16, false));
     Bridge b;
     b.slots = 4;
     b.rows = 16;
@@ -66,6 +110,18 @@ int main(int argc, char**) {
             probs.push_back(0.99);
         }
     };
+    unsigned batches = 0;
+    b.draft_batch = [&](std::span<const Bridge::DraftRequest> requests) {
+        ++batches;
+        std::vector<Bridge::Draft> result;
+        for (auto r : requests) {
+            check(r.token == next[r.sequence]);
+            auto& d = result.emplace_back();
+            for (unsigned j = 0; j <= r.depth; ++j) d.tokens[j] = r.token + j + unsigned(j == 2);
+            d.confidence.fill(5.0F);
+        }
+        return result;
+    };
     // Check a fresh packed prompt transaction separately from long tiled prompts.
     b.reset = [&](unsigned lane) { next[lane] = lane + 1; };
     const unsigned a[] = {1, 2, 3}, c[] = {2, 3};
@@ -99,7 +155,7 @@ int main(int argc, char**) {
     q.shutdown();
     worker.join();
     std::cout << "width=" << width << " continuations=" << pieces << " drafts=" << drafts << std::endl;
-    check(width > 1 && pieces && drafts);
+    check(width > 1 && pieces && batches);
     bool refused = false;
     try { b.commit({}); } catch (const std::logic_error&) { refused = true; }
     check(refused);

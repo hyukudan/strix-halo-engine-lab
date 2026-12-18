@@ -2,6 +2,7 @@
 #include "cycle_host_usage.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/greedy_row_selection.hpp"
 #include "strix/device_allocation_error.hpp"
@@ -850,6 +851,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint8_t> slot_gate_warmup;
     // Post-draft priced rounds: the depth class drafted, priced before the drafter (round_class_price.hpp).
     RoundClassPrices class_prices;
+    std::vector<WindowPrice> window_prices;
     std::vector<RoundClassLane> class_lanes;
     // Tail rounds of the fixed served depth (tail_round_depth.hpp): live walls by (width, pass rows), the
     // round's startup quotes and lane views.
@@ -5263,6 +5265,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         if (round_kind == 2U) draft_cap = 0U;
     }
     const bool drafts_on_device = device_on && round_kind == 0U;
+    const bool balance = config_.balance_verify_windows && balanced_width(n) && riders.empty() && !prompt_rows;
+    if (balance) {
+        if (round.window_prices.size() <= n) round.window_prices.resize(n + 1U);
+        if (drafts_on_device && draft_cap) {
+            const bool fresh = std::any_of(run.begin(), run.end(), [](const auto* l) { return l->result.ids.size() == 1U; });
+            draft_cap = round.window_prices[n].admit(n, uniform ? batch_rows : backend_rows, fresh) ? 1U : 0U;
+        }
+    }
     auto& device = round.device;
     auto& device_p = round.device_p;
     auto& acc = round.acc;
@@ -6732,6 +6742,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A round that captured a graph prices the capture, not the rows (mixed_why): out of the row fit and the regime walls.
     const bool captured = riders.empty() && work.captures != 0U;
     const bool drafted = total_rows - window_round_rows > static_cast<std::uint32_t>(n);
+    if (balance && !captured && !window_step) {
+        std::size_t emitted = 0;
+        for (std::size_t k = 0; k < n; ++k) emitted += round.decode[k].chosen.size();
+        round.window_prices[n].observe(drafted, decode_ms * 0.001, emitted);
+    }
     const double target_ms = std::max(0.0, decode_ms - proposal_ms);
     if (class_choice) {
         if (captured || window_step) {
