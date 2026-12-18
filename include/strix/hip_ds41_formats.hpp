@@ -27,6 +27,7 @@ struct ResidentRoutesView {
     // routes even when a cold slot becomes ready between projections.
     const std::uint8_t* ready = nullptr;
     bool hits = false;
+    bool frozen = false;
 #if defined(__HIPCC__)
     template<WeightFormat Format>
     __device__ inline std::uint64_t offset(std::uint32_t expert, std::uint64_t stride) const {
@@ -35,7 +36,8 @@ struct ResidentRoutesView {
                 if (abort && *static_cast<const volatile std::uint32_t*>(abort)) return guard * slot_stride;
                 const auto base = unit_base ? unit_base[layer] : 0U;
                 if (unit_base && expert >= unit_base[layer + 1U] - base) return guard * slot_stride;
-                const auto slot = static_cast<const volatile std::int32_t*>(slot_of)[base + expert];
+                const auto slot = frozen ? slot_of[base + expert]
+                                         : static_cast<const volatile std::int32_t*>(slot_of)[base + expert];
                 if (slot >= 0) return static_cast<std::uint32_t>(slot) * slot_stride;
                 if (absent_err) __atomic_fetch_or(absent_err, 1U, __ATOMIC_RELAXED);
                 return guard * slot_stride;
