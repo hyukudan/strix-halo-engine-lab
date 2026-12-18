@@ -18,6 +18,7 @@ include(cmake/StrixPython.cmake)
 include(cmake/StrixCompilerLauncher.cmake)
 include(cmake/StrixJobPools.cmake)
 include(cmake/StrixHostFp.cmake)
+include(cmake/StrixDist.cmake)
 cmake_language(DEFER CALL strix_host_reference_fp)
 option(STRIX_REFERENCE_TESTS_ONLY "Build isolated CPU contract tests" OFF)
 if(NOT STRIX_REFERENCE_TESTS_ONLY)
@@ -302,7 +303,7 @@ endif()
 
 # One TCP stream socket home (POSIX or Winsock) for the framed request/answer wires over a byte stream (DeepSeek's
 # pipeline stages and expert servers): options, gathered writes, bounded exact reads, busy polling, listener, connect.
-add_library(strix_dist_stream STATIC src/dist_stream_socket.cpp src/xport/run_ahead.cpp)
+add_library(strix_dist_stream STATIC ${STRIX_DIST_STREAM_SOURCES})
 target_include_directories(strix_dist_stream PUBLIC include)
 target_compile_features(strix_dist_stream PUBLIC cxx_std_20)
 strix_target_warnings(strix_dist_stream)
@@ -8774,9 +8775,7 @@ endif()
 
 if(STRIX_ENABLE_HIP_RUNTIME)
     # Two-rank distributed runtime: transports and the device-buffer communicator.
-    add_library(strix_dist STATIC src/dist_communicator.cpp src/dist_rdma.cpp src/dist_gpu_direct.cpp src/dist_gpu_direct_setup.cpp
-        src/dist_gpu_direct_copy.hip src/dist_host_copy.hip src/dist_staged_ready.hip src/linux_gpu_queue.cpp
-        src/xport/device_crc32c.hip)
+    add_library(strix_dist STATIC ${STRIX_DIST_SOURCES})
     target_include_directories(strix_dist PUBLIC include)
     target_include_directories(strix_dist PRIVATE src)
     target_include_directories(strix_dist SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")

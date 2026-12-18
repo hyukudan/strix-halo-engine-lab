@@ -1,0 +1,75 @@
+#pragma once
+#include "strix/exec/tierstream_rows.cuh"
+#ifdef __HIPCC__
+#include <recipes/nemochonk_strix.hpp>
+#include <recipes/nemochonk_strix_ep2.hpp>
+#else
+#include <recipes/nemochonk_rtx6000.hpp>
+#endif
+
+namespace strix::nemochonk {
+namespace gpu = exec::gpu_rows;
+namespace recipe = ::nemochonk;
+
+// A split keeps one residency file per rank, named as on the pair engines.
+inline std::string rank_file(const std::string &path, unsigned rank, unsigned world) {
+    return path.empty() || world == 1 ? path : path + ".rank" + std::to_string(rank);
+}
+
+// Place the units of one rank in the memory that rank was given. Host
+// planning only: the same call sizes a bank before it opens and in tests.
+// local counts the ranks this process keeps on one device.
+inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &seed,
+                           const gpu::TierOptions &options, unsigned layers, uint64_t device, uint64_t host,
+                           unsigned rank, unsigned world, unsigned local, ts_budget &b, ts_options &o,
+                           ts_plan **p) {
+    recipe::Limits limits;
+    limits.layers = layers;
+    limits.weights.resize(layers);
+    limits.max_pinned_bytes = options.pinned;
+    limits.vram_total_bytes = device;
+    limits.ram_total_bytes = options.explicit_ram ? host : 0;
+    limits.skew_aware = !seed.hot.empty();
+    limits.fixed_ids = seed.pinned;
+    auto hot = seed.order();
+#ifdef __HIPCC__
+    auto pool = std::min(device, host);
+    if (world == 1)
+        return recipe::plan_strix(d, pool, hot, b, o, p, 1, limits);
+    // The EP2 recipe geometry on its shared planner, which also takes a pinned
+    // cap, fixed units and a partial descriptor. The pool is the measured share
+    // of this rank, so no node size bounds it, and ranks that share a device
+    // split one safety margin between them.
+    if (!local || local > world)
+        return TS_E_INVALID;
+    tierstream::moe::Rank r{};
+    limits.weights.clear();
+    limits.world = recipe::strix_ep2::world;
+    limits.rank = rank;
+    limits.reserve_only = true;
+    limits.vram_margin_bytes /= local;
+    auto status = tierstream::moe::plan_uma_ep(d, 1, pool, hot, r, p, limits);
+    b = r.budget;
+    o = r.options;
+    return status;
+#else
+    (void)rank;
+    (void)world;
+    (void)local;
+    return recipe::plan(d, device, host, hot, b, o, p, 1, nullptr, limits);
+#endif
+}
+
+inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::TierOptions options,
+                                                unsigned layers, uint64_t device, uint64_t host,
+                                                unsigned rank = 0, unsigned world = 1, unsigned local = 1) {
+    options.seed = rank_file(options.seed, rank, world);
+    options.save = rank_file(options.save, rank, world);
+    unsigned units = recipe::experts / world;
+    return std::make_unique<gpu::GatedBank>(
+        path, options, rank * units, units, recipe::unit_bytes,
+        [&](const ts_desc *d, const tierstream::ResidencySeed &seed, ts_budget &b, ts_options &o, ts_plan **p) {
+            return plan_bank(d, seed, options, layers, device, host, rank, world, local, b, o, p);
+        });
+}
+} // namespace strix::nemochonk
