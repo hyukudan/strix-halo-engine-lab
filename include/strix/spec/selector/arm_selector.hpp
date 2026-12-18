@@ -324,6 +324,50 @@ private:
     }
 };
 
+// Adapter for a verifier that owns all three proposal sources and publishes
+// committed rows itself. Only call begin on rounds where all arms have room.
+class GreedyArmSelector {
+public:
+    enum Arm : std::size_t { mtp, block, plain };
+    enum class Pricing { measured, deterministic };
+    explicit GreedyArmSelector(Pricing pricing) : pricing_(pricing), selector_(policy()) {
+        selector_.add("mtp");
+        selector_.add("block");
+        selector_.add("plain");
+        selector_.set_base(plain);
+    }
+    [[nodiscard]] Arm begin() {
+        return static_cast<Arm>(selector_.begin_pass());
+    }
+    void finish(Arm arm, std::span<const std::uint32_t> emitted, double wall_ms) {
+        // Frozen relative work units: one target pass plus a short predictor
+        // chain or a wider block pass. No device timings enter this prior.
+        constexpr std::array<double, 3> work{2.0, 3.0, 1.0};
+        const double price = pricing_ == Pricing::deterministic ? work[arm] : 0.0;
+        selector_.end_pass(arm, emitted, std::max(wall_ms, 1e-9), {}, arm != plain, price);
+    }
+    [[nodiscard]] const ArmSelector& selector() const noexcept { return selector_; }
+
+private:
+    static ArmSelectorConfig policy() {
+        ArmSelectorConfig c;
+        c.decay = 0.65;
+        c.switch_in = 1.06;
+        c.first_probe = 3;
+        c.probe_passes = c.probe_passes_max = 2;
+        c.probe_every = 16;
+        c.probe_max = 32;
+        // Bound exploration by cadence alone. A loss ledger, retirement or
+        // repeated immediate drop probes can starve the last registered arm.
+        c.probe_loss = 1.0;
+        c.drop = std::numeric_limits<double>::min();
+        c.exit_after = c.retire_after = 0;
+        return c;
+    }
+    Pricing pricing_;
+    ArmSelector selector_;
+};
+
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's
 // receipt (passes / tokens / probes / wall per arm), printed alike by the command line and the served lane.
 [[nodiscard]] std::string selector_receipt(const ArmSelector& selector);
