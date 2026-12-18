@@ -231,6 +231,44 @@ vision = [
     "ffn_norm.weight",
 ]
 
+# Checkpoint storage by role. Routed experts are packed MXFP4 codes with block scales.
+[weights.role]
+attention = "bf16"
+head = "bf16"
+dense = "bf16"
+experts = ["mxfp4"]
+
+# Shared resolver columns only. No lever is qualified for this model.
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+[multi_device.partition]
+# Host planning geometry from [params]. No multi-device route is bound.
+# Weight byte counts are derived from the selected tensor table.
+layers = 92
+width = 5632
+mixer_units = 32
+dense_units = 1
+experts = 512
+top_k = 10
+vocab_units = 262144
+# One FP32 residual row joins a divided stage. A layer cut carries the three wide residual rows.
+join_bytes_per_row = 22528
+seam_bytes_per_row = 67584
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true
+
 [tierstream]
 extra_banks = 1 # MTP follows the hybrid backbone
 # Descriptor order. Pins are [layer, expert] pairs. Layer IDs here are bank indices.

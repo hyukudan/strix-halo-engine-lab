@@ -610,6 +610,28 @@ sources = ["src/ernie/serve/session_service.cpp","src/ernie/serve/hip_session.hi
 entrypoint = "strix-serve --model ernie-5.5-flash-preview -- --rank R --model RANK_COPY_DIR"
 note = "The common shell runs HTTP on rank 0. Rank 1 follows. Host transforms require current final scores. Served device qualification is pending."
 
+[[support]]
+family = "nemochonk"
+format = "safetensors-mxfp4-bf16"
+backend = "cpu"
+arch = "x86_64"
+os = "linux"
+function = "inventory"
+state = "implemented"
+sources = ["tests/nemochonk_config_tests.cpp","src/nemochonk/reference.hpp","src/tokenizer/tekken.cpp"]
+note = "Host checkpoint inventory, Tekken tokenizer and operator references only, in the isolated STRIX_REFERENCE_TESTS_ONLY build."
+
+[[support]]
+family = "nemochonk"
+format = "safetensors-mxfp4-bf16"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "decode"
+state = "implemented"
+sources = ["src/models/nemochonk/run.cu","include/strix/exec/gpu_rows.cuh","tests/nemochonk_gpu.cu"]
+note = "Experimental 92-slot row runner with NumPy oracle and greedy regression tests in the isolated reference build. No installed entry point, serving route or performance qualification."
+
 [[consumer]]
 component = "FP16 tall dense core"
 operation = "Pack activation tiles"
