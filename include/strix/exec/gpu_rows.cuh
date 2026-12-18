@@ -431,11 +431,11 @@ inline Vec project(Row matrix, Row x, unsigned rows, float clamp = -1) {
     return y.get();
 }
 template <Layout L>
-void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
+void device_expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
     static_assert(L == Layout::planar || L == Layout::b17);
     if (!hidden || x.empty() || x.size() % 32 || hidden % 32 || bytes.size() != x.size() / 32 * hidden * 34)
         throw std::invalid_argument("expert shape");
-    Buffer<Byte> w(bytes);
+    auto weights = bytes.data();
     if (out.n != x.size())
         throw std::invalid_argument("expert output");
     Buffer<> input(x), act(hidden);
@@ -443,7 +443,7 @@ void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Bu
     if constexpr (L == Layout::planar) {
         if (hidden % 64 == 0 && x.size() % 64 == 0) {
             cuda::core::Mxfp4Routes route{};
-            route.arena = w.p;
+            route.arena = weights;
             route.input = input.p;
             route.act = act.p;
             route.raw = out.p;
@@ -455,8 +455,13 @@ void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Bu
         }
     }
 #endif
-    matvec<L><<<hidden, 256>>>(w.p, input.p, act.p, x.size(), hidden, clamp);
-    matvec<L><<<x.size(), 256>>>(w.p + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
+    matvec<L><<<hidden, 256>>>(weights, input.p, act.p, x.size(), hidden, clamp);
+    matvec<L><<<x.size(), 256>>>(weights + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
+}
+template <Layout L>
+void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
+    Buffer<Byte> device(bytes);
+    device_expert<L>({device.p, device.n}, x, hidden, clamp, out);
 }
 static __global__ void accumulate(float *result, const float *y, unsigned n, float scale,
                                   const float *weights, unsigned i) {
@@ -486,24 +491,39 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
 }
 template <class Fetch>
 Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidden, float clamp, Layout layout,
-            Fetch fetch) {
+            Fetch &&fetch) {
     if (!k || k > logits.size() || bias.size() != logits.size() ||
         (layout != Layout::planar && layout != Layout::b17))
         throw std::invalid_argument("routing");
     Buffer<> l(logits), b(bias), w(k);
     Buffer<unsigned> ids(k);
     route<<<1, 1>>>(l.p, b.p, logits.size(), k, ids.p, w.p);
-    auto order = ids.get();
+    std::vector<unsigned> order;
+    constexpr bool gated = requires { fetch.begin(ids); };
+    if constexpr (gated)
+        fetch.begin(ids);
+    else
+        order = ids.get();
     Buffer<> result(z.size()), y(z.size());
     result.zero();
     for (unsigned i = 0; i < k; i++) {
-        auto bytes = fetch(order[i]);
-        if (layout == Layout::planar)
-            expert<Layout::planar>(bytes, z, hidden, clamp, y);
-        else
-            expert<Layout::b17>(bytes, z, hidden, clamp, y);
+        if constexpr (gated) {
+            auto bytes = fetch.device(i);
+            if (layout == Layout::planar)
+                device_expert<Layout::planar>(bytes, z, hidden, clamp, y);
+            else
+                device_expert<Layout::b17>(bytes, z, hidden, clamp, y);
+        } else {
+            auto bytes = fetch(order[i]);
+            if (layout == Layout::planar)
+                expert<Layout::planar>(bytes, z, hidden, clamp, y);
+            else
+                expert<Layout::b17>(bytes, z, hidden, clamp, y);
+        }
         accumulate<<<(z.size() + 255) / 256, 256>>>(result.p, y.p, z.size(), scale, w.p, i);
     }
+    if constexpr (gated)
+        fetch.end();
     return result.get();
 }
 static __global__ void accept(const unsigned *drafts, unsigned n, const unsigned *target,
