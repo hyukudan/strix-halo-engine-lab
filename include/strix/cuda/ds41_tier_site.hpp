@@ -105,6 +105,7 @@ struct TierSiteOptions {
     // keys by seed priority (then key order) take the pinned tier and the rest stay in the model file (read on demand,
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
+    std::vector<std::uint64_t> seed_heat;
     bool marginal_shadow = false;
     bool ooo_subset = false;
     bool hits_first = false;  // mixed routed windows only, frozen at open
@@ -204,6 +205,7 @@ public:
     // Between tokens: the device-resident experts (layer * experts + id) in recency order, most recent first
     // (ts_dg_residency). With for_seed, request restart priority across both tiers
     // when supported. Those keys need not be device-resident.
+    [[nodiscard]] std::vector<std::uint64_t> residency_heat() const;
     [[nodiscard]] std::vector<std::uint32_t> residency(bool for_seed = false) const;
     static bool can_set_policy() noexcept;
     static bool can_auto_evict() noexcept;

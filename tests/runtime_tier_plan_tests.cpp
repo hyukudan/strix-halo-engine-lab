@@ -56,6 +56,17 @@ fixed_layers = [2]
     rejects([&] { read_seed(path, units, "abc"); });
     std::ofstream(path) << "# seq 0\n0:0,1\n# seq 1\n1:2,2,1\n";
     require(seed_from_routes(path, "2:0", 2, 3) == Keys{5, 4, 0, 1, 2, 3});
+    Heat heat{7, 0, 0, UINT64_MAX, 0, 7}, loaded;
+    std::ofstream(path) << encode_seed(keys, units, "abc", heat);
+    require(read_seed(path, units, "abc", &loaded) == Keys{3, 5, 0} && loaded == heat);
+    heat[2] = 8; // observed but no longer resident
+    std::ofstream(path) << encode_seed(keys, units, "abc", heat);
+    require(read_seed(path, units, "abc") == Keys{3, 2, 5, 0});
+    require(order(Keys{5, 4, 3, 0}, units, Keys{165, 100}, 2, 2, {}, true) == Keys{5, 4, 3, 0, 1, 2});
+    std::ofstream(path) << "tierstream/residency-v2 sha256=abc layers=2 units_per_layer=3,3 n=2\n1:2 0:1\n";
+    require(read_seed(path, units, "abc") == Keys{5, 1});
+    std::ofstream(path) << "residency-v2 sha256=abc layers=2 units_per_layer=3,3 n=1\n1:2:18446744073709551616\n";
+    rejects([&] { read_seed(path, units, "abc"); });
     std::filesystem::remove(path);
     Protection protection;
     protection.assign(Keys{1, 2}, 3);

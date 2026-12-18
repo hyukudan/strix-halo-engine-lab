@@ -216,9 +216,9 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --residency-seed FILE --residency-save FILE --pin-experts L:E[,L:E...]\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
-    std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
+    std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (default 0, exclusive)\n"
                          "         --screened-lm-head|--no-screened-lm-head (off, greedy token-only windows of 1-8 rows)\n"
-                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --dspark-incremental-stop --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -391,6 +391,7 @@ int main(int argc, char** argv) {
     try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
     std::optional<bool> hybrid_request;
+    bool incremental_stop = false;
     bool suffix_truncate = true;
     bool staging_given = false, inclusive_given = false, overlap_given = false, gate_given = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
@@ -728,6 +729,7 @@ int main(int argc, char** argv) {
         else if (a == "--winpf") { winpf_on = true; winpf_off = false; }
         else if (a == "--hybrid-proposer") hybrid_request = true;
         else if (a == "--no-hybrid-proposer") hybrid_request = false;
+        else if (a == "--dspark-incremental-stop") incremental_stop = true;
         else if (a == "--no-suffix-truncate") suffix_truncate = false;
         else if (a == "--disk-prefetch" || a == "--no-disk-prefetch") {
             disk_explicit = true;
@@ -946,7 +948,7 @@ int main(int argc, char** argv) {
         predict = 0;
     }
     const bool native_file = native && file_tier && !baseline_arena;
-    const bool bounded_share = native_file && !clean_evict && (!inclusive_given || ram_inclusive_gib < 0.0);
+    const bool bounded_share = native_file && !clean_evict && inclusive_given && ram_inclusive_gib < 0.0;
     if (native_file) {
         // The next router supplies predictions even without a window prior.
         if (!staging_given) disk_staging = 32;
@@ -1329,6 +1331,7 @@ int main(int argc, char** argv) {
         field("wb_stream", wb_stream);
         field("file_tier", file_tier);
         field("hybrid_proposer", hybrid_on);
+        field("dspark_incremental_stop", incremental_stop);
         field("suffix_truncate", native && file_tier && suffix_truncate && !baseline_arena);
         const auto gib_str = [](double g) {
             if (g < 0) return std::string("auto");
@@ -2145,7 +2148,7 @@ int main(int argc, char** argv) {
                << ",\"host_need_gib\":" << need_host << ",\"session_capture_reserve_bytes\":" << capture_reserve << "}";
             emit(os.str());
             std::ostringstream ts;  // the plan: GiB and experts per tier (also for 'auto')
-            const bool file_backed = native && tplan.three_tier && clean_evict;
+            const bool file_backed = native && tplan.three_tier && clean_evict && tplan.inclusive && !ooo_subset;
             if (file_backed && !residency_seed.empty())
                 std::fprintf(stderr, "tier: file-backed eviction can retain pinned copies during residency seeding\n");
             ts << "{\"event\":\"tier_plan\",\"file_backed\":" << (file_backed ? "true" : "false") << ",\"vram_gib\":" << tplan.vram_gib << ",\"vram_experts\":" << tplan.resident << ",\"ram_gib\":" << tplan.ram_gib
@@ -2200,28 +2203,32 @@ int main(int argc, char** argv) {
             to.disk_queue = disk_queue;
             to.hits_first = hits_first;
             to.ooo_subset = ooo_subset;
-            to.marginal_shadow = census && native && !baseline_arena;
+            to.marginal_shadow = (census || incremental_stop) && native && !baseline_arena;
             to.diag = !timeline_out.empty() || census;
             to.disk_queue_adapt = disk_queue_adapt;
             to.bank_keep = bank_keep;
             to.clean_evict = clean_evict;
             to.revert_unused = revert_unused;
             if (!routes.empty()) to.seed = strix::tier::seed_from_routes(routes, seqmod, L, E);
+            if (!residency_save.empty()) to.seed_heat.resize(L * E);
+            bool skew_aware = false;
             if (!residency_seed.empty()) {  // the last session's residency first (validated), then the routes' order
                 std::vector<std::uint32_t> keys;
-                try { keys = strix::tier::read_seed(residency_seed, seed_units, target_sha256); }
+                try { keys = strix::tier::read_seed(residency_seed, seed_units, target_sha256,
+                                                   residency_save.empty() ? nullptr : &to.seed_heat); }
                 catch (const std::exception& e) {
                     if (!residency_auto) usage(e.what());
                     std::fprintf(stderr, "residency: %s; using routes order\n", e.what());
                 }
                 const auto seeded_residency = keys.size();
+                skew_aware = seeded_residency != 0;
                 keys.insert(keys.end(), to.seed.begin(), to.seed.end());
                 to.seed = std::move(keys);
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(seeded_residency) + "}");
             }
             to.fixed = fixed_keys;
             if (native && tplan.three_tier && !baseline_arena)
-                to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units, fixed_keys);
+                to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units, fixed_keys, skew_aware);
             else if (!fixed_keys.empty())
                 to.seed = strix::tier::order(to.seed, seed_units, {}, slots - spare_reserve, 0, fixed_keys);
             to.split = E / 2U;
@@ -3085,6 +3092,8 @@ int main(int argc, char** argv) {
             bool prev_counted = false;
             std::uint32_t prev_kept = 0;
             strix::spec::MarginalMissCutter cutter;
+            strix::spec::IncrementalStop stop;
+            stop.enabled = incremental_stop && tier->marginal_shadow();
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
@@ -3130,7 +3139,10 @@ int main(int argc, char** argv) {
                     if (!n.empty() && (phase == n || phase.rfind(n + "#", 0) == 0)) probe_here = true;
                 const bool active = hybrid && !probe_here;
                 const bool launch = !active || hybrid->begin(std::min(max_rows, remaining) - 1U);
-                const bool want = launch && drafter && (fixed_drafts || probe_here || controller.draft_next());
+                const auto head_rows = stop.enabled && !fixed_drafts && !probe_here
+                    ? controller.incremental_limit(stop, std::min(max_rows, remaining) - 1U)
+                    : strix::ds41::dspark::block_size;
+                const bool want = launch && head_rows && drafter && (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
                     : strix::spec::CohortDraftArms::Choice{};
@@ -3139,11 +3151,11 @@ int main(int argc, char** argv) {
                                                choice.source == strix::spec::Source::model)) {
                     DeviceScope ds(ddev);
                     const auto td = std::chrono::steady_clock::now();
-                    d = drafter->draft(next, false, &dtimes);
+                    d = drafter->draft(next, false, &dtimes, head_rows);
                     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
                     drafted = true;
-                    k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d);
-                    k = std::min({k, max_rows - 1U, remaining - 1U, strix::ds41::dspark::block_size});
+                    k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d, head_rows);
+                    k = std::min({k, max_rows - 1U, remaining - 1U, head_rows});
                 }
                 if (active && drafted) k = controller.hybrid_depth(d, k);
                 const auto proposed = k;
@@ -3247,6 +3259,9 @@ int main(int argc, char** argv) {
                     hybrid->commit(std::span<const std::uint32_t>(s.tokens).first(kept));
                     os << ",\"neural_prefix\":" << neural << ",\"retrieved\":" << k - neural;
                 }
+                if (stop.enabled && shadow && shadow->rows == rows.size())
+                    stop.observe(shadow->rows, shadow->cold, (win_ms - draft_ms) * 1e-3,
+                                 static_cast<double>(wt.st.disk_wait_ns) * 1e-9);
                 if (drafted && neural) controller.observe(d, neural, std::min(neural, a));
                 // costs: draft = every draft step run (also when it chose no draft); verify[R] = the window's full cycle (start
                 // to the next start: target, commit, append, vocabulary, controller, JSON) minus its draft step, set when the
@@ -4923,7 +4938,7 @@ int main(int argc, char** argv) {
         }
         if (!residency_save.empty()) {  // after the terminal drain
             const auto keys = tier->residency(/*for_seed=*/true);
-            rs::write_atomic(residency_save, strix::tier::encode_seed(keys, seed_units, target_sha256));
+            rs::write_atomic(residency_save, strix::tier::encode_seed(keys, seed_units, target_sha256, tier->residency_heat()));
             emit("{\"event\":\"residency_saved\",\"keys\":" + std::to_string(keys.size()) + "}");
         }
     } catch (const std::exception& e) {

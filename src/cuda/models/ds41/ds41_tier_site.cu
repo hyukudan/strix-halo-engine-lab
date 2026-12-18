@@ -1,6 +1,7 @@
 #include "strix/tier/runtime_tier_plan.hpp"
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/tier/route_heat.cuh"
 #include "strix/cuda/ds41_prefill.hpp"
 
 #include "strix/cuda/ds41_hot_residency.hpp"
@@ -157,6 +158,7 @@ struct TierSite::Impl {
     };
     std::vector<PromptLayer> prompt_layers;
     std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
+    DeviceBuffer<unsigned long long> heat;
     DeviceBuffer<unsigned> physical, exported;
     DeviceBuffer<int> logical_slots;
     DeviceBuffer<float> native_act;
@@ -798,6 +800,11 @@ struct TierSite::Impl {
         so.dg_spare_target = o.spare_target;
         so.dg_spare_slots = D;
         so.dg_flush_ready = o.flush_ready ? 1U : 0U;
+        if (!o.seed_heat.empty()) {
+            if (o.seed_heat.size() != std::size_t{L} * s.experts) throw std::invalid_argument("seed heat geometry");
+            heat = DeviceBuffer<unsigned long long>(o.seed_heat.size());
+            STRIX_CUDA_CHECK(cudaMemcpy(heat.get(), o.seed_heat.data(), o.seed_heat.size() * sizeof(*heat.get()), cudaMemcpyHostToDevice));
+        }
         so.dg_seed = seed.empty() ? nullptr : seed.data();
         so.dg_seed_n = static_cast<std::uint32_t>(seed.size());
         so.dg_prior = o.prior.empty() ? nullptr : o.prior.data();  // read during ts_open only
@@ -845,7 +852,10 @@ struct TierSite::Impl {
 #endif
 #ifdef SS_DG_CLEAN_EVICT
 #ifdef SS_DG_FILE_BACKED_EVICT
-            so.dg_clean_evict = native && three_tier && o.clean_evict ? SS_DG_FILE_BACKED_EVICT : unsigned(o.clean_evict);
+            // Mode 2 retains the source even with zero inclusive blocks.
+            // Mode 1 keeps clean eviction while releasing promoted homes.
+            so.dg_clean_evict = native && three_tier && o.clean_evict && inclusive && !subsets
+                ? SS_DG_FILE_BACKED_EVICT : unsigned(o.clean_evict);
 #else
             so.dg_clean_evict = o.clean_evict;
 #endif
@@ -978,6 +988,7 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
         child.model = overlay.request().pack;
         child.source = pack.source();
         child.seed.clear();
+        child.seed_heat.clear(); // grouped packs have no flat residency export
         child.fixed.clear();
         child.rot_lut_layer_offsets.clear();
         child.source_strides.clear();
@@ -1221,8 +1232,13 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             hold.layer = g;
             if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
         } else {
+            if (m.heat.get()) {
+                ::strix::tier::record_heat<<<(rows * m.K + 127) / 128, 128, 0, st>>>(
+                    permutation ? m.exported.get() : ids, rows * m.K, s.experts, m.heat.get() + l * s.experts);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+            }
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
-            if (m.device_shadow && l < 8U && rows > 1U && rows <= ::strix::spec::MarginalMissCutter::max_rows) {
+            if (m.device_shadow && rows > 0U && rows <= ::strix::spec::MarginalMissCutter::max_rows) {
                 ::strix::cuda::core::marginal_miss_shadow<<<1, 32, 0, st>>>(
                     permutation ? m.exported.get() : ids, rows, m.K, s.experts, ReadySlot{m.v, l}, m.device_shadow);
                 STRIX_CUDA_CHECK(cudaGetLastError());
@@ -1742,6 +1758,13 @@ std::string TierSite::tier3_json() const {
 #else
     return {};
 #endif
+}
+
+std::vector<std::uint64_t> TierSite::residency_heat() const {
+    std::vector<std::uint64_t> result(impl_->heat.size());
+    if (!result.empty())
+        STRIX_CUDA_CHECK(cudaMemcpy(result.data(), impl_->heat.get(), result.size() * sizeof(result[0]), cudaMemcpyDeviceToHost));
+    return result;
 }
 
 std::vector<std::uint32_t> TierSite::residency(bool for_seed) const {

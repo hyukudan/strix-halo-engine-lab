@@ -60,7 +60,9 @@ std::vector<std::string> split(const std::string& text, char delimiter) {
         out.push_back(s);
     return out;
 }
-std::string geometry(View units) {
+std::string geometry(View units, bool compact = false) {
+    if (compact && std::all_of(units.begin(), units.end(), [&](auto n) { return n == units.front(); }))
+        return std::to_string(units.front());
     std::string s;
     for (auto n : units) {
         if (!s.empty()) s += ',';
@@ -180,7 +182,7 @@ Keys fixed_keys(const Profile& p, const Options& opts) {
     return keys;
 }
 
-Keys read_seed(const std::string& path, View units, std::string_view sha) {
+Keys read_seed(const std::string& path, View units, std::string_view sha, Heat* heat) {
     auto base = offsets(units);
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot read residency seed " + path);
@@ -189,38 +191,80 @@ Keys read_seed(const std::string& path, View units, std::string_view sha) {
     std::istringstream header(line);
     header >> format >> hash >> layers >> shape;
     bool legacy = format == "ds41-residency-v1";
-    check(legacy || format == "tierstream/residency-v2" || format == "residency-v2", "unknown residency format");
+    const bool canonical = format == "tierstream-residency-v2";
+    check(legacy || canonical || format == "tierstream/residency-v2" || format == "residency-v2", "unknown residency format");
     check(hash == "sha256=" + std::string(sha) && layers == "layers=" + std::to_string(units.size()) &&
               (legacy ? shape == "experts=" + std::to_string(units.front()) &&
                             std::all_of(units.begin(), units.end(), [&](auto n) { return n == units.front(); })
+                      : canonical ? shape == "experts=" + geometry(units, true)
                       : shape == "units_per_layer=" + geometry(units)),
           "residency model / geometry mismatch");
     std::optional<unsigned> count;
-    while (header >> token)
+    unsigned pins = 0;
+    while (header >> token) {
         if (token.starts_with("n=")) count = number(token.substr(2));
+        if (canonical && token.starts_with("pinned=")) pins = number(token.substr(7));
+    }
+    check(!canonical || count.has_value(), "missing residency count");
+    Keys pinned;
+    std::vector<bool> is_pin(base.back());
+    for (unsigned i = 0; i < pins; ++i) {
+        check(bool(in >> token), "missing residency pin");
+        auto key = pair_key(base, token);
+        check(!is_pin[key], "duplicate residency pin");
+        is_pin[key] = true;
+        pinned.push_back(key);
+    }
     Keys result;
     std::vector<bool> seen(base.back());
+    Heat counts(base.back());
+    bool scored = false;
     while (in >> token) {
-        auto key = legacy ? number(token) : pair_key(base, token);
+        const auto first = token.find(':');
+        const auto split = legacy || first == token.npos ? token.npos : token.find(':', first + 1);
+        auto key = legacy ? number(token) : pair_key(base, std::string_view(token).substr(0, split));
+        if (result.empty()) scored = split != token.npos;
+        check(scored == (split != token.npos), "mixed residency heat");
+        if (scored) {
+            const auto end = token.data() + token.size();
+            const auto parsed = std::from_chars(token.data() + split + 1, end, counts.at(key));
+            check(parsed.ec == std::errc{} && parsed.ptr == end, "invalid residency heat");
+        }
         check(key < base.back() && !seen[key], "invalid or duplicate residency key");
         seen[key] = true;
         result.push_back(key);
     }
-    check(in.eof() && !result.empty() && (!count || result.size() == *count), "incomplete residency seed");
+    check(in.eof() && (!result.empty() || !pinned.empty()) && (!count || result.size() == *count), "incomplete residency seed");
+    // Equal-size units at uniform transfer cost: the global heat prefix
+    // maximizes saved traffic at both cuts. Preserve seed rank on ties.
+    if (scored) std::stable_sort(result.begin(), result.end(), [&](auto a, auto b) { return counts[a] > counts[b]; });
+    if (!pinned.empty()) {
+        for (auto k : result) if (!is_pin[k]) pinned.push_back(k);
+        result.swap(pinned);
+    }
+    if (heat) *heat = std::move(counts);
     return result;
 }
-std::string encode_seed(View keys, View units, std::string_view sha) {
+std::string encode_seed(View keys, View units, std::string_view sha, std::span<const std::uint64_t> heat) {
     auto base = offsets(units);
-    check(!keys.empty(), "empty residency");
-    std::ostringstream out;
-    out << "tierstream/residency-v2 sha256=" << sha << " layers=" << units.size()
-        << " units_per_layer=" << geometry(units) << " n=" << keys.size() << '\n';
+    check(heat.empty() || heat.size() == base.back(), "invalid residency heat geometry");
+    // The device API can truncate its order at the hot + warm capacity.
+    // Keep observed file keys too so the next cut considers their mass.
+    Keys ranked(keys.begin(), keys.end());
     std::vector<bool> seen(base.back());
-    for (auto key : keys) {
+    for (auto k : keys) {
+        check(k < base.back() && !seen[k], "invalid or duplicate residency key");
+        seen[k] = true;
+    }
+    for (unsigned k = 0; k < heat.size(); ++k)
+        if (heat[k] && !seen[k]) ranked.push_back(k);
+    check(!ranked.empty(), "empty residency");
+    std::ostringstream out;
+    out << "tierstream-residency-v2 sha256=" << sha << " layers=" << units.size()
+        << " experts=" << geometry(units, true) << " pinned=0 n=" << ranked.size() << '\n';
+    for (auto key : ranked) {
         auto l = bank(base, key);
-        check(!seen[key], "duplicate residency key");
-        seen[key] = true;
-        out << l << ':' << key - base[l] << '\n';
+        out << l << ':' << key - base[l] << ':' << (heat.empty() ? 0 : heat[key]) << '\n';
     }
     return out.str();
 }
@@ -243,7 +287,7 @@ Keys Slice::global(View local_keys) const {
     return result;
 }
 
-Keys order(View seed, View units, View weights, unsigned resident, unsigned pinned, View fixed) {
+Keys order(View seed, View units, View weights, unsigned resident, unsigned pinned, View fixed, bool skew_aware) {
     auto base = offsets(units);
     const auto size = base.back();
     check(resident <= size && pinned <= size - resident && fixed.size() <= resident, "invalid tier sizes");
@@ -269,12 +313,27 @@ Keys order(View seed, View units, View weights, unsigned resident, unsigned pinn
         else
             ranked[bank(base, k)].push_back(k);
     };
-    for (auto k : seed)
-        add(k);
+    // Fix both hot and warm prefixes in global rank order. Only unranked
+    // keys compete for the remaining quota when a seed is partial.
+    if (skew_aware && !seed.empty()) {
+        if (result.size() == resident) std::fill(allocated.begin(), allocated.end(), 0);
+        for (auto k : seed) {
+            check(k < size, "invalid seed key");
+            if (seen[k]) continue;
+            seen[k] = true;
+            result.push_back(k);
+            ++allocated[bank(base, k)];
+            if (result.size() == resident || result.size() == resident + pinned)
+                std::fill(allocated.begin(), allocated.end(), 0);
+        }
+    } else {
+        for (auto k : seed) add(k);
+    }
     for (unsigned k = 0; k < size; ++k)
         add(k);
     // D'Hondt restarts for each tier. Fixed slots count toward the hot quota.
     for (auto limit : {resident, resident + pinned, size}) {
+        if (result.size() > limit) continue;
         while (result.size() < limit) {
             auto best = units.size();
             for (unsigned l = 0; l < units.size(); ++l) {

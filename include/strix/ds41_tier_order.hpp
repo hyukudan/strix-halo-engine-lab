@@ -4,8 +4,8 @@
 namespace strix::ds41 {
 const tier::Profile& tier_profile();
 inline tier::Keys native_tier_order(tier::View seed, unsigned width, unsigned resident,
-                                    unsigned pinned, tier::View fixed = {}) {
+                                    unsigned pinned, tier::View fixed = {}, bool skew_aware = true) {
     const auto& p = tier_profile();
-    return tier::order(seed, tier::Keys(p.units.size(), width), p.layer_weights, resident, pinned, fixed);
+    return tier::order(seed, tier::Keys(p.units.size(), width), p.layer_weights, resident, pinned, fixed, skew_aware);
 }
 } // namespace strix::ds41

@@ -70,7 +70,8 @@ public:
     // by the next blocking append, draft or state drain.
     void enqueue_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer);
     // One draft step from `token` at position next(): five drafted tokens and their confidences.
-    [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr);
+    [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr,
+                                     std::uint32_t heads = dspark::block_size);
     [[nodiscard]] std::uint64_t next() const noexcept;
     // Draft vocabulary (default: all ids); extra ids gather their head rows from the output tensor.
     void set_vocabulary(const dspark::Vocab& vocabulary);
@@ -94,7 +95,7 @@ public:
 
 private:
     struct Impl;
-    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out);
+    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads);
     std::unique_ptr<Impl> impl_;
 };
 

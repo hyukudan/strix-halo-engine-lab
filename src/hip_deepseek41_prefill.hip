@@ -3018,9 +3018,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         hipStream_t stream;
         ~NativeDrain() { if (site) site->drain(stream); }
     } native_drain{m.options.native, st};
-    // A sliced task may yield to a decode and requires full layer holds.
+    // Transient leases end before any task boundary.
+    const auto transient_rows = m.options.native ? m.options.native->prompt_rows() : 0U;
     std::vector<unsigned> predictions;
-    const bool native_span = m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
+    const bool native_span = !transient_rows && m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
     const bool stage_full = native_span && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
     const bool native_union = native_span && !stage_full;
     const auto local_experts = c.n_routed_experts / m.options.world;
@@ -4119,7 +4120,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             cut_layer = s.layer;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
             const auto end = defer ? first_decoder : m.options.layers;
-            if (m.options.native && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
+            if (m.options.native && !transient_rows && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
 #endif
         }
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
@@ -5286,7 +5287,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
         case Op::router: {
             const std::uint32_t peer_count = split ? Tp - local_of(peer, R0.o0) : 0U;
-            want_joint = split && (m.moe_joint || joint_sel || ds41::moe_joint_layer(peer_count, no, auto_joint_cap) ||
+            want_joint = split &&
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                !transient_rows &&
+#endif
+                (m.moe_joint || joint_sel || ds41::moe_joint_layer(peer_count, no, auto_joint_cap) ||
                 (prefill_joint_layer() && ds41::moe_joint_layer(peer_count, no, prefill_joint_layer_rows())));
             // Reuse the peer arrays as [peer; own] without growing the arena. The send reads
             // max(np, no) rows, but unpack must never write padding over the first own row.
@@ -5498,7 +5503,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const auto finish_moe = [&](bool streamed) {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                     if (m.options.native) {
-                        m.options.native->advance(layer, st, native_union);
+                        if (!transient_rows) m.options.native->advance(layer, st, native_union);
                         return;
                     }
 #endif
@@ -5620,7 +5625,24 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                        moe, st, {spare.p, spare.n}, w4a4_full);
                     if (!w4a4_full) moe.down_from_slots(piece, st);
                 };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                const auto transient_pass = [&](const ds41::PrefillMoeInputs& input, float* out, bool combine) {
+                    for (unsigned r = 0; r < input.rows; r += transient_rows) {
+                        const auto piece = view(input, r, transient_rows);
+                        const auto ids = download(piece.ids, std::size_t{piece.rows} * K, st);
+                        m.options.native->hold_union(layer, ids, K, 1.0, 0, {});
+                        auto* dst = out + std::size_t{r} * H;
+                        if (combine) moe.enqueue_combine(piece, 0U, dst, st);
+                        else moe.enqueue_half(piece, 0U, moe_half, dst, st);
+                        m.options.native->advance(layer, st, true);
+                    }
+                };
+#endif
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (transient_rows)
+                        return transient_pass(view(a, k * TMC), out + std::size_t{k} * TMC * H, false);
+#endif
                     if (external) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
                         const auto piece = view(a, k * TMC);
                         slot_pass(piece, st);
@@ -5880,6 +5902,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                        if (transient_rows) {
+                            transient_pass(view(in, ch * TMC), y + std::size_t{ch} * TMC * H, true);
+                            continue;
+                        }
+#endif
                         if (external) {
                             const auto piece = view(in, ch * TMC);
                             slot_pass(piece, st);
@@ -5892,6 +5920,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 }
                 const std::uint32_t chunks = moe.chunks(no);
                 for (std::uint32_t ch = 0; ch < chunks; ++ch) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (transient_rows) transient_pass(view(in, ch * MC, MC), own + std::size_t{ch} * MC * H, false);
+                    else
+#endif
                     if (external) {  // chunk ch of MC rows (enqueue_half's chunk), the half sum of the W4A4 slots
                         const auto piece = view(in, ch * MC, MC);
                         slot_pass(piece, st);

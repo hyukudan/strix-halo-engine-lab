@@ -586,6 +586,8 @@ void exercise_native() {
     for (bool split : {false, true}) {
         opts.ooo_subset = split;
         unsigned sample = 0;
+        opts.marginal_shadow = !split;
+        opts.seed_heat.assign(layers * experts, 7);
         dc::TierSite site(parsed, shape, opts);
         for (unsigned n : {1U, rows, 4U, 6U}) {
             const bool prompt = n == rows;
@@ -613,8 +615,22 @@ void exercise_native() {
             if (!prompt) site.finish_segments(stream.get());
             stream.sync();
             if (!prompt) site.end_token(n);
+            if (!prompt && !split && site.marginal_shadow() && n >= 4) {
+                const auto& shadow = *site.marginal_shadow();
+                require(shadow.rows == n && shadow.cold[3] == 0, "repeated IDs charged twice");
+            }
+        }
+        if (!split) {
+            auto counts = site.residency_heat();
+            std::vector<std::uint64_t> expected(layers * experts, 7);
+            for (unsigned l = 0; l < layers; ++l)
+                for (auto n : {1U, 4U, 6U})
+                    for (unsigned i = 0; i < n * k; ++i) ++expected[l * experts + route[i]];
+            require(counts == expected, "decode heat by physical ID");
         }
     }
+    opts.seed_heat.clear();
+    opts.marginal_shadow = false;
     opts.ooo_subset = false;
     opts.layer_span = strix::exec::SpanPolicy::native_file();
     opts.slots = 14;

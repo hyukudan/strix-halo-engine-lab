@@ -31,8 +31,9 @@ struct Profile {
 };
 Profile profile(const model_description::ModelDescription& model);
 Keys fixed_keys(const Profile&, const Options&);
-Keys read_seed(const std::string& path, View units, std::string_view sha);
-std::string encode_seed(View keys, View units, std::string_view sha);
+using Heat = std::vector<std::uint64_t>;
+Keys read_seed(const std::string& path, View units, std::string_view sha, Heat* heat = nullptr);
+std::string encode_seed(View keys, View units, std::string_view sha, std::span<const std::uint64_t> heat = {});
 Keys seed_from_routes(const std::string& path, const std::string& fold, unsigned layers, unsigned width);
 
 // Global keys use prefix sums of layer widths. EP slices use contiguous local IDs.
@@ -41,7 +42,8 @@ struct Slice {
     Keys local(View global) const;
     Keys global(View local_keys) const;
 };
-Keys order(View seed, View units, View weights, unsigned resident, unsigned pinned, View fixed = {});
+Keys order(View seed, View units, View weights, unsigned resident, unsigned pinned, View fixed = {},
+           bool skew_aware = false);
 
 // Both keep and make_resident replace a whole layer's protection.
 struct Protection {

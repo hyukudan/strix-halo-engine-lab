@@ -113,7 +113,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert not call(native + ["--ooo-subset", "--no-ooo-subset"])["ooo_subset"]
         call(["--ooo-subset"], ok=False)
         assert cfg["disk_prefetch"] and cfg["predict"] == 8 and cfg["disk_staging"] == 32
-        assert cfg["ram_inclusive_gib"] == "auto" and not cfg["tier_clean_evict"]
+        assert not cfg["dspark_incremental_stop"]
+        assert call(native + ["--dspark-incremental-stop"])["dspark_incremental_stop"]
+        assert call(native + ["--ram-inclusive-gib", "auto"])["ram_inclusive_gib"] == "auto"
+        assert cfg["ram_inclusive_gib"] == "0" and not cfg["tier_clean_evict"]
         assert cfg["engram_overlap"] and cfg["engram_device_gate"]
         off = call(native + ["--no-disk-prefetch", "--disk-staging", "8", "--ram-inclusive-gib", "0",
                              "--no-engram-overlap", "--predict", "0"])

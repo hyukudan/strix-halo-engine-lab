@@ -10,6 +10,14 @@ int main() {
     using strix::deepseek41::native_exposed_gbps;
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
+    using strix::deepseek41::native_slot_budget;
+    constexpr auto off = native_slot_budget(5221, 37, false, 240, 6);
+    constexpr auto on = native_slot_budget(5221, 37, true, 240, 6);
+    static_assert(off.residents == on.residents && on.residents == 5184);
+    static_assert(off.prompt_rows == 0 && on.prompt_rows == 10);
+    static_assert(native_slot_budget(5296, 48, true, 80, 6).residents * 2 == 10496);
+    static_assert(native_slot_budget(5296, 48, true, 27, 6).prompt_rows == 4);
+    static_assert(strix::deepseek41::uma_floor == 11776ULL << 20);
     constexpr auto test_stride = 16ULL << 20;
     static_assert(native_buffer_slots(1, test_stride, 5, 8) == 37);
     static_assert(native_buffer_slots(2, test_stride, 5, 8) == 48);
@@ -25,9 +33,11 @@ int main() {
             if (key >= seen.size() || seen[key]) return 21;
             seen[key] = true;
         }
+        if (order[1] != 0) return 26;
+        const auto fallback = strix::ds41::native_tier_order({}, width, 2000, 2000);
         for (unsigned start : {0U, 2000U}) {
             unsigned counts[40]{};
-            for (unsigned i = start; i < start + 2000; ++i) ++counts[order[i] / width];
+            for (unsigned i = start; i < start + 2000; ++i) ++counts[fallback[i] / width];
             if (!(counts[0] > counts[14] && counts[14] > counts[15] && counts[39] > counts[15])) return 22;
         }
         for (unsigned rank = 0; rank < world; ++rank) {

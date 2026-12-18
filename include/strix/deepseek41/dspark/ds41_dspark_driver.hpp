@@ -20,6 +20,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/spec/chain_window.hpp"
+#include "strix/spec/marginal_miss_cutter.hpp"
 #include "strix/spec/expert_window.hpp"
 #include <string_view>
 
@@ -48,6 +49,7 @@ public:
     // Appends committed rows (main_hidden [rows][main_width]) at the next positions.
     virtual void append(std::span<const float> main_hidden, std::uint32_t rows) = 0;
     virtual Draft draft(std::uint32_t token) = 0;
+    virtual Draft draft_prefix(std::uint32_t token, std::uint32_t) { return draft(token); }
     // Context tokens (prompt, committed tokens) for a restricted draft vocabulary; ignored by default.
     virtual void add_context(std::span<const std::uint32_t> ids) { (void)ids; }
     // Chained windows (STRIX_DS41_DSPARK_CHAIN2): enable_chain(context) returns whether this drafter can draft a second
@@ -68,6 +70,7 @@ public:
     explicit HostDrafter(const Weights& weights, Vocab vocabulary = {}) : weights_(weights), vocabulary_(std::move(vocabulary)) {}
     void append(std::span<const float> main_hidden, std::uint32_t rows) override;
     Draft draft(std::uint32_t token) override;
+    Draft draft_prefix(std::uint32_t token, std::uint32_t rows) override;
     void add_context(std::span<const std::uint32_t> ids) override;
     bool enable_chain(ChainContext context) override;
     Draft draft_next_block(std::uint32_t token, ChainContext context) override;
@@ -135,8 +138,9 @@ public:
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
     void set_native_io(std::span<const double> hit_rates, double nvme_gbps);
+    [[nodiscard]] unsigned incremental_limit(const spec::IncrementalStop&, unsigned limit) const;
     [[nodiscard]] bool draft_next();
-    [[nodiscard]] std::uint32_t choose(const Draft& d);
+    [[nodiscard]] std::uint32_t choose(const Draft& d, unsigned limit = block_size);
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted);
     // Keep an admitted neural prefix only if it pays for the launch against a single target step.
     [[nodiscard]] std::uint32_t hybrid_depth(const Draft& draft, std::uint32_t limit) const;
@@ -256,6 +260,7 @@ struct WindowPolicy {
     std::array<float, block_size + 1U> cost{1.0F, 1.15F, 1.3F, 1.45F, 1.6F, 1.75F};
     std::shared_ptr<SurvivalController> survival;       // STRIX_DS41_DSPARK_WINDOW=survival[:c0,..,c5]
     std::shared_ptr<WindowController> controller;       // STRIX_DS41_DSPARK_WINDOW=controller
+    spec::IncrementalStop incremental_stop{};
     bool hybrid_proposer = false;
     [[nodiscard]] std::uint32_t choose(const Draft& d) const;
     void observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) const;

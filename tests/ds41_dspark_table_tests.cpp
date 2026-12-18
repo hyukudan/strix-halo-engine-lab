@@ -3,6 +3,7 @@
 // CPU only (no weights, no device).
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 
+#include "strix/spec/verify/wide_prefix.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,11 @@ struct ToyDrafter final : Drafter {
     explicit ToyDrafter(float p) : p_ok(p) {}
     void append(std::span<const float> rows, std::uint32_t count) override {
         for (std::uint32_t r = 0; r < count; ++r) history.push_back(static_cast<std::uint32_t>(rows[static_cast<std::size_t>(r) * main_width + 1U]));
+    }
+    unsigned max_heads = 0;
+    Draft draft_prefix(std::uint32_t token, std::uint32_t rows) override {
+        max_heads = std::max(max_heads, rows);
+        return draft(token);
     }
     Draft draft(std::uint32_t token) override {
         Draft d;
@@ -211,11 +217,53 @@ void test_seeded() {
     std::cout << "seeded controller: no sweep, no exploration, tokens == greedy\n";
 }
 
+void test_incremental_stop() {
+    strix::spec::IncrementalStop price;
+    const unsigned cold[]{2, 0, 0, 10, 0, 0};
+    price.observe(6, cold, 13., 12.);
+    auto limit = [&] {
+        return price.limit(5, 0., [](unsigned) { return 0.8; }, [](unsigned) { return 1.; });
+    };
+    expect(limit() == 5, "incremental stop defaults off");
+    price.enabled = true;
+    expect(limit() == 2, "two shared rows before costly new union");
+    price.observe(2, cold, 3., 2.);
+    expect(limit() == 2, "unobserved suffix survives short verification");
+    WindowPolicy policy;
+    policy.incremental_stop = price;
+    policy.controller = std::make_shared<WindowController>();
+    ToyTarget plain, target;
+    ToyDrafter drafter(0.55F);
+    const std::vector<std::uint32_t> prompt{1, 2, 3};
+    auto greedy = generate_greedy(plain, prompt, 100);
+    SpeculativeStats stats;
+    auto tokens = generate_speculative(target, drafter, prompt, 100, policy, &stats);
+    expect(tokens == greedy && target.seq == plain.seq, "incremental tokens and committed state");
+    expect(drafter.max_heads == 2, "cap before draft launch");
+    expect(stats.verified > stats.accepted && !stats.verified_at_depth[2], "rejections inside bounded window");
+
+    // Simulate a wide target that wrote the whole speculative suffix.
+    for (unsigned accepted = 0; accepted <= limit(); ++accepted) {
+        const std::vector<std::uint32_t> inputs{1, 2, 3};
+        std::vector<std::uint32_t> emitted{2, 3, 4};
+        emitted.resize(accepted + 1);
+        emitted.back() = 9;
+        auto state = inputs;
+        const auto result = strix::spec::commit_wide_prefix(inputs, emitted, 3, {}, true,
+            [&] { state.clear(); },
+            [&](auto, auto input, auto) { state.push_back(input); return true; });
+        expect(result != strix::spec::WideCommit::restored &&
+               state == std::vector<std::uint32_t>(inputs.begin(), inputs.begin() + accepted + 1),
+               "rollback retains only confirmed input rows");
+    }
+}
+
 int main() {
     try {
         test_table_io();
         test_token_identity();
         test_seeded();
+        test_incremental_stop();
     } catch (const std::exception& e) {
         std::cerr << "exception: " << e.what() << "\n";
         return 2;

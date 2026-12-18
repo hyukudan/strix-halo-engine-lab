@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
+#include "strix/tier/route_heat.cuh"
 #include "../../hip/core/subset_streamer.hpp"
 #include "strix/moe/hip_b17_short.hpp"
 #include "strix/ds41_tier_order.hpp"
@@ -87,6 +88,8 @@ struct HipTierSite::State {
     std::vector<::strix::moe::SubsetSource> sources;
     std::mutex boundary;
     ::strix::tier::Protection protection;
+    unsigned prompt_rows = 0;
+    unsigned long long* heat = nullptr;
     std::string save_path, sha;
 
     void save() const {
@@ -98,7 +101,11 @@ struct HipTierSite::State {
         for (auto u : units)
             keys.push_back(static_cast<unsigned>(u.gated)*local_count + static_cast<unsigned>(u.unit));
         const ::strix::tier::Slice slice{experts, first_expert, local_count};
-        const auto text = ::strix::tier::encode_seed(slice.global(keys), ::strix::ds41::tier_profile().units, sha);
+        ::strix::tier::Heat counts(layers * experts);
+        require_hip(hipMemcpy(counts.data(), heat, counts.size() * sizeof(*heat), hipMemcpyDeviceToHost));
+        for (unsigned k = 0; k < counts.size(); ++k)
+            if (k % experts < first_expert || k % experts >= first_expert + local_count) counts[k] = 0;
+        const auto text = ::strix::tier::encode_seed(slice.global(keys), ::strix::ds41::tier_profile().units, sha, counts);
         const auto temp = save_path + ".tmp";
         std::ofstream out(temp, std::ios::binary);
         out << text;
@@ -162,6 +169,7 @@ struct HipTierSite::State {
                          static_cast<unsigned long long>(stats.landing_promoted),
                          static_cast<unsigned long long>(stats.landing_late));
 #endif
+        if (heat) (void)hipFree(heat);
         graphs.reset();
         if (ready) (void)hipFree(ready);
     }
@@ -245,7 +253,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // DSpark uses ~8.2 GiB and 8192-row prefill estimates ~4 GiB.
     // Leave room for transients in addition to the recipe's 2 GiB margin.
     constexpr std::size_t gib = 1ULL << 30;
-    const auto deferred = ::strix::env_bytes("STRIX_DS41_UMA_RESERVE", 14 * gib, 14 * gib);
+    const auto deferred = ::strix::env_bytes("STRIX_DS41_UMA_RESERVE", uma_floor, uma_floor);
     if (std::min(free, device_free) <= deferred)
         throw std::runtime_error("native experts: insufficient UMA for serving");
     // Credit at most the measured drafter allocation. Keep the remaining
@@ -271,8 +279,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         if (save != "none") save += suffix;
     }
     ::strix::tier::Keys ranked;
+    ::strix::tier::Heat counts(layers * experts);
     if (seed != "none") {
-        ranked = partition.local(::strix::tier::read_seed(seed, profile.units, sha));
+        ranked = partition.local(::strix::tier::read_seed(seed, profile.units, sha, &counts));
         std::fprintf(stderr, "native experts: rank %u seeded %zu local keys\n", slice.rank, ranked.size());
     }
     auto hot = ::strix::ds41::native_tier_order(ranked, slice.count, layers * slice.count, 0, fixed);
@@ -286,6 +295,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         o = ep.options;
     } else {
         ::ds41::Limits limits;
+        limits.skew_aware = !ranked.empty();
         limits.weights.clear(); // hot is already apportioned, including fixed slots
         require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part, limits));
     }
@@ -334,10 +344,18 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // The single-rank recipe already reserves reset and reader buffers.
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
+        const bool transient = ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT");
         const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
-        if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
+        // Keep the already billed global pool even for fully seeded layers.
+        if (transient)
+            o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
+                                                  static_cast<unsigned>(totals.n_disk + reserve));
+        const auto budget = native_slot_budget(totals.n_resident, reserve, transient, o.dg_spare_slots, top_k);
+        s.prompt_rows = budget.prompt_rows;
+        if (transient && !s.prompt_rows) throw std::runtime_error("native experts: insufficient transient slots");
+        if (!budget.residents) throw std::runtime_error("native experts: insufficient UMA for readers");
         std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
-        for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
+        for (std::size_t i = 0; i < budget.residents; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
         ts_plan* adjusted = nullptr;
         require_ts(ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), &adjusted));
         plan.reset(adjusted);
@@ -361,13 +379,13 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
     o.dg_seed = initial.data();
     o.dg_seed_n = static_cast<unsigned>(initial.size());
-    // Both holds must fit without ring or spare slots.
-    if (totals.n_resident < 2 * slice.count)
+    const unsigned holds = s.prompt_rows ? 0U : 2U * slice.count;
+    if (totals.n_resident < holds)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
-    if (totals.n_disk && fixed.size() > totals.n_resident - 2*slice.count)
+    if (totals.n_disk && fixed.size() > totals.n_resident - holds)
         throw std::invalid_argument("fixed experts leave insufficient UMA for two held layers");
     const auto available = totals.n_resident - fixed.size();
-    s.warm_cap = available <= 2*slice.count ? 0U :
+    s.warm_cap = s.prompt_rows || available <= 2*slice.count ? 0U :
         static_cast<unsigned>(std::min<std::uint64_t>(24,(available-2*slice.count)/layers));
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
@@ -404,7 +422,12 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         s.mapped_slots = static_cast<const std::int32_t*>(attr.hostPointer);
     s.hits.fill(1.0);
     s.sha = sha;
-    if (save != "none") s.save_path = save;
+    if (save != "none") {
+        const auto bytes_needed = counts.size() * sizeof(*s.heat);
+        require_hip(hipMalloc(reinterpret_cast<void**>(&s.heat), bytes_needed));
+        require_hip(hipMemcpy(s.heat, counts.data(), bytes_needed, hipMemcpyHostToDevice));
+        s.save_path = save;
+    }
 }
 const std::string& HipTierSite::identity() const { return state_->identity; }
 ds41::PrefillMoeWeights HipTierSite::weights(unsigned layer, float limit) const {
@@ -485,6 +508,7 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
         s.staged = next;
     });
 }
+unsigned HipTierSite::prompt_rows() const { return state_->prompt_rows; }
 void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                              std::span<const unsigned> predictions) {
     auto& s = *state_;
@@ -623,6 +647,11 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     const auto queue = static_cast<hipStream_t>(stream);
     const int g = static_cast<int>(layer);
     const auto w = weights(layer, gate.limit);
+    if (s.heat && rows) {
+        ::strix::tier::record_heat<<<(rows * top_k + 127) / 128, 128, 0, queue>>>(
+            ids, rows * top_k, experts, s.heat + layer * experts);
+        require_hip(hipGetLastError());
+    }
     s.wait_per_row[layer] = 0;
     gate.gate = w.gate;
     gate.up = w.up;

@@ -135,6 +135,16 @@ void test_real(const Files& f) {
     CudaDraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);
     compare_drafts(dev1, host1, "draft at position 130");
+    const auto partial = draft_block(w, state, 1000U, state.rings[0].next, nullptr, nullptr, false, {}, 2);
+    expect(partial.tokens[2] == host1.tokens[2] && partial.confidence[1] == host1.confidence[1] &&
+           partial.candidates[2] == 0, "host capped head prefix");
+    for (unsigned cap : {1U, 3U, 2U}) {
+        const auto prefix = device.draft(1000U, false, nullptr, cap);
+        for (unsigned j = 0; j < cap; ++j)
+            expect(prefix.tokens[j + 1] == dev1.tokens[j + 1] && prefix.confidence[j] == dev1.confidence[j],
+                   "capped head prefix");
+        expect(!prefix.candidates[cap], "no suffix head work");
+    }
     compare_graph(device, 1000U, host1, "draft at position 130");
     // Route statistics (diagnostics): the draft is unchanged with them on (a recaptured graph), every stage counts the
     // block's rows x top_k routes once per draft, and turning them off restores the previous graph's result.

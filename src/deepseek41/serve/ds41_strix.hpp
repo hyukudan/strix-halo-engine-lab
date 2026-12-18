@@ -2,6 +2,7 @@
 #include "strix/tier/runtime_tier_plan.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -15,6 +16,19 @@ constexpr std::uint64_t native_buffer_slots(unsigned world, std::uint64_t stride
     const auto extra = world == 2 ? stride + ((1ULL + queue) * 16 + 1) * mib : 0ULL;
     return landings + (extra + 512 * mib + stride - 1) / stride;
 }
+
+// make_resident can lease billed spares, but bank and guard slots
+// remain reserved for decode. Never subtract prompt holds from residency.
+struct NativeSlotBudget {
+    std::uint64_t residents;
+    unsigned prompt_rows;
+};
+constexpr NativeSlotBudget native_slot_budget(std::uint64_t planned, std::uint64_t readers,
+                                               bool transient, unsigned spares, unsigned top_k) {
+    return {planned > readers ? planned - readers : 0,
+            transient && top_k ? std::min(64U, spares) / top_k : 0U};
+}
+constexpr std::uint64_t uma_floor = 23ULL << 29;
 
 // One previous local row per layer. Empty EP unions invalidate stale advice.
 struct NativeRouteHistory {
@@ -111,6 +125,7 @@ public:
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
     void bind_warm(const ::strix::exec::SpanPolicy& policy);
     void hold(unsigned layer, unsigned end, bool lookahead);
+    unsigned prompt_rows() const;
     void hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                     std::span<const unsigned> predictions);
     void hint_window(std::span<const std::uint32_t> tokens);

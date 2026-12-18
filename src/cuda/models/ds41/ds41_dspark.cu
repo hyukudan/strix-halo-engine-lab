@@ -521,7 +521,7 @@ struct CudaDrafter::Impl {
     SourceGraph graph_source{nullptr, cudaGraphDestroy};
     cudaGraphNode_t extra_node = nullptr;
     Q8A8View graph_extra{};
-    std::uint32_t graph_core = 0, graph_capacity = 0;
+    std::uint32_t graph_core = 0, graph_capacity = 0, graph_rows = 0;
     bool graph_extras = false, graph_stats = false;
     bool route_stats = false;
     DeviceBuffer<std::uint32_t> route_counts;  // [stage][expert] when route_stats
@@ -1025,7 +1025,9 @@ void CudaDrafter::enqueue_hidden_device(const float* main_hidden, std::uint32_t 
     impl_->append_from_device(main_hidden, rows, producer, true);
 }
 
-Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* times) {
+Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* times, std::uint32_t head_rows) {
+    if (!head_rows || head_rows > block_size || (keep_logits && head_rows != block_size))
+        throw std::invalid_argument("dspark output head rows");
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
@@ -1066,7 +1068,7 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
         };
         const auto ec = m.params_host->extra;
         const bool extras = ec != 0U;
-        bool rebuild = !m.graph || m.graph_core != m.core || m.graph_capacity != m.extra_capacity ||
+        bool rebuild = !m.graph || m.graph_rows != head_rows || m.graph_core != m.core || m.graph_capacity != m.extra_capacity ||
                        m.graph_extras != extras || m.graph_stats != m.route_stats;
         if (!rebuild && extras && m.graph_extra.count != ec) {
             // Ask the shared launcher for the new grid and arguments, without
@@ -1091,9 +1093,10 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
             m.graph = nullptr;
             m.graph_source.reset();
             m.extra_node = nullptr;
-            auto g = capture([&] { enqueue_draft_step(m, false, out); });
+            auto g = capture([&] { enqueue_draft_step(m, false, out, head_rows); });
             STRIX_CUDA_CHECK(::strix::device::native::instantiate_segment_graph(&m.graph, g.get(), 0));
             if (m.extra_node) m.graph_source = std::move(g);
+            m.graph_rows = head_rows;
             m.graph_core = m.core;
             m.graph_capacity = m.extra_capacity;
             m.graph_extras = extras;
@@ -1101,15 +1104,15 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
         }
         STRIX_CUDA_CHECK(cudaGraphLaunch(m.graph, m.st));
     } else {
-        enqueue_draft_step(m, keep_logits, out);
+        enqueue_draft_step(m, keep_logits, out, head_rows);
     }
     if (times) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_end, m.st));
     m.staged_mark();
     m.wait_staging();  // the CPU needs tokens and confidence before verification
-    std::copy(m.tokens_host, m.tokens_host + rows + 1U, out.tokens.begin());
-    std::copy(m.conf_host, m.conf_host + rows, out.confidence.begin());
+    std::copy(m.tokens_host, m.tokens_host + head_rows + 1U, out.tokens.begin());
+    std::copy(m.conf_host, m.conf_host + head_rows, out.confidence.begin());
     const auto local = m.local_rows();
-    out.candidates.fill(local.core_count + local.extra_count);
+    std::fill_n(out.candidates.begin(), head_rows, local.core_count + local.extra_count);
     if (keep_logits) {
         const auto cc = local.core_count, ec = local.extra_count, size = cc + ec;
         out.logits.resize(static_cast<std::size_t>(rows) * size);
@@ -1131,7 +1134,7 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
 
 // Everything a draft step enqueues on the drafter's stream (capturable: no host synchronisation; the host parameters
 // come from the pinned buffers through the step's own copies). keep_logits (eager only) downloads every stage's streams.
-void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out) {
+void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out, std::uint32_t head_rows) {
     constexpr std::uint32_t rows = block_size;
     m.rope_table.upload_async(m.rope_host, static_cast<std::size_t>(rows) * rope_dim, m.st);
     STRIX_CUDA_CHECK(cudaMemcpyAsync(m.params_dev.get(), m.params_host, sizeof(DraftParams), cudaMemcpyHostToDevice, m.st));
@@ -1172,9 +1175,9 @@ void CudaDrafter::enqueue_draft_step(Impl& m, bool keep_logits, Draft& out) {
     // Head: hc_pre with the last stage's FFN pre coefficients, final norm, target output head, Markov chain.
     m.hc_pre(m.streams.get(), rows, pre, m.x.get());
     m.rms(m.x.get(), rows, hidden, m.final_norm.get(), m.xn.get());
-    m.head(rows, m.use_graph && !keep_logits);
-    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens_host, m.tokens.get(), (rows + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, m.st));
-    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.conf_host, m.confidence_out.get(), rows * sizeof(float), cudaMemcpyDeviceToHost, m.st));
+    m.head(head_rows, m.use_graph && !keep_logits);
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens_host, m.tokens.get(), (head_rows + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, m.st));
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(m.conf_host, m.confidence_out.get(), head_rows * sizeof(float), cudaMemcpyDeviceToHost, m.st));
 }
 
 }  // namespace strix::ds41::cuda

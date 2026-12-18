@@ -33,8 +33,12 @@ void HostDrafter::append(std::span<const float> main_hidden, std::uint32_t rows)
     }
 }
 Draft HostDrafter::draft(std::uint32_t token) {
-    if (!capture_tail_) return dspark::draft(weights_, state_, token, false, vocabulary_);
-    return draft_block(weights_, state_, token, state_.rings[0].next, nullptr, &tail_, false, vocabulary_);
+    return draft_prefix(token, block_size);
+}
+
+Draft HostDrafter::draft_prefix(std::uint32_t token, std::uint32_t rows) {
+    return draft_block(weights_, state_, token, state_.rings[0].next, nullptr,
+                       capture_tail_ ? &tail_ : nullptr, false, vocabulary_, rows);
 }
 bool HostDrafter::enable_chain(ChainContext context) {
     capture_tail_ = context == ChainContext::tail;
@@ -180,6 +184,12 @@ void WindowController::set_native_io(std::span<const double> hit_rates, double n
     }
 }
 
+unsigned WindowController::incremental_limit(const spec::IncrementalStop& stop, unsigned limit) const {
+    return stop.limit(std::min(limit, block_size), costs_.draft + costs_.extra,
+                      [&](unsigned depth) { return pooled(depth); },
+                      [&](unsigned rows) { return fitted_verify_cost(rows); });
+}
+
 bool WindowController::draft_next() {
     explore_ = false;
     ++decisions_;
@@ -197,18 +207,20 @@ bool WindowController::draft_next() {
     return draft;
 }
 
-std::uint32_t WindowController::choose(const Draft& d) {
-    if (sweep_ < block_size) return block_size - sweep_++;
+std::uint32_t WindowController::choose(const Draft& d, unsigned limit) {
+    limit = std::min(limit, block_size);
+    if (!limit) return 0;
+    if (sweep_ < block_size) return std::min(limit, block_size - sweep_++);
     if (explore_) {
         std::uint32_t k = 1;
-        for (std::uint32_t c = 2; c <= block_size; ++c)
+        for (std::uint32_t c = 2; c <= limit; ++c)
             if (costs_.samples[c + 1U] < costs_.samples[k + 1U]) k = c;
         return k;
     }
     std::array<double, block_size + 1U> cost{};
     for (std::uint32_t k = 0; k <= block_size; ++k)
         cost[k] = costs_.draft + verify_cost(k + 1U) + costs_.extra;
-    return spec::best_window_rate(std::span<const double>(cost), 1U, block_size, 0U, 1.0 / cost[0],
+    return spec::best_window_rate(std::span<const double>(cost), 1U, limit, 0U, 1.0 / cost[0],
         [&](std::uint32_t depth) { return probability(depth, d.confidence[depth]); });
 }
 
@@ -680,10 +692,12 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     }
     while (out.size() < count) {
         t0 = clock::now();
-        const bool launch = !hybrid || hybrid->begin(count - static_cast<unsigned>(out.size()));
-        const auto d = launch ? drafter.draft(t) : Draft{};
+        const auto cap = policy.controller ? policy.controller->incremental_limit(policy.incremental_stop, block_size) : block_size;
+        const bool launch = (!hybrid || hybrid->begin(count - static_cast<unsigned>(out.size()))) && cap;
+        const auto d = launch ? drafter.draft_prefix(t, cap) : Draft{};
         st.draft_seconds += since(t0);
-        std::uint32_t k = launch ? policy.choose(d) : 0U;
+        std::uint32_t k = 0;
+        if (launch) k = policy.controller ? policy.controller->choose(d, cap) : policy.choose(d);
         // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
         ChainDraft proposal = chain_draft(d, nullptr);
         if (hybrid) {
@@ -693,7 +707,7 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
             k = static_cast<unsigned>(copy.size());
         }
         bool chained = false;
-        if (chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
+        if (cap == block_size && chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
             t0 = clock::now();
             const auto second = drafter.draft_next_block(d.tokens[block_size], chain->context);
             st.draft_seconds += since(t0);
