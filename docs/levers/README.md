@@ -714,6 +714,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TRELLIS_PREFILL` | text | site | unclassified | `docs/models/deepseek-v4.1/trellis-k5-v1.md` |
 | `STRIX_DS41_TRELLIS_QAKV_PAIR` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_SITES` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_UMA_RESERVE` | bytes | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_VRAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_W4A4_A8_LAYERS` | text | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_W4A4_CACHE_LAYERS` | number | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
