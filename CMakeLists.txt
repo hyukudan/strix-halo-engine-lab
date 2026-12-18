@@ -12199,6 +12199,12 @@ if(STRIX_ENABLE_HIP_RUNTIME AND BUILD_TESTING AND STRIX_FAMILY_QWEN35_HIP
 endif()
 
 if(BUILD_TESTING AND TARGET strix_spec)
+    add_executable(spec_suffix_tail_tests tests/spec_suffix_tail_tests.cpp)
+    target_link_libraries(spec_suffix_tail_tests PRIVATE strix_lookup strix_token_sampling)
+    strix_target_warnings(spec_suffix_tail_tests)
+    add_test(NAME spec_suffix_tail_tests COMMAND spec_suffix_tail_tests)
+    set_tests_properties(spec_suffix_tail_tests PROPERTIES LABELS "cpu")
+
     add_executable(hybrid_proposer_tests tests/hybrid_proposer_tests.cpp)
     target_link_libraries(hybrid_proposer_tests PRIVATE strix_spec)
     strix_target_warnings(hybrid_proposer_tests)
