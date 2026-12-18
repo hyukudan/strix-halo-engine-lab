@@ -9,6 +9,7 @@
 #include "strix/spec/lookup/index.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/spec/selector/cohort_arms.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include "strix/spec/selector/drafting.hpp"
 
 #include <array>
@@ -68,6 +69,7 @@ struct BatchSpecOptions {
     // request from measured survival (no draft time). Exact: verification decides every token. STRIX_DS41_LOOKUP=0
     // turns it off; rank 1 needs no setting (the rows carry the tokens).
     bool lookup = true;
+    bool hybrid_proposer = false;
     // The wall time of the last target step for the cost model (empty: target.last_stats().seconds). A split decode
     // (ds41_hetero_stage.hpp) passes the step it waited for: the FRONT's boundaries, the forward and the TAIL step.
     std::function<double()> step_seconds;
@@ -150,6 +152,13 @@ public:
     // world 2, rank 0: the slots whose window in the current plan came from prompt lookup (bit s); the server sends it
     // with the step. Rank 1: that mask for the step about to run, so follow_stage keeps those requests' cooperative
     // state (a lookup window flushes no drafter on either rank: the contexts stay identical).
+    // A hybrid window can have a neural prefix and a retrieval tail.
+    [[nodiscard]] std::uint64_t neural_proposals(std::uint32_t slot, std::uint64_t proposed) const {
+        if (slot < 32U && (lookup_mask_ & (1U << slot))) return 0;
+        if (slot < lookup_slots_.size() && lookup_slots_[slot].hybrid)
+            return std::min<std::uint64_t>(proposed, lookup_slots_[slot].hybrid->neural_count());
+        return proposed;
+    }
     [[nodiscard]] std::uint32_t lookup_window_slots() const noexcept { return lookup_mask_; }
     void follow_lookup_windows(std::uint32_t mask) noexcept { lookup_mask_follow_ = mask; }
     void forget(std::uint32_t slot) {
@@ -277,6 +286,7 @@ private:
         [[nodiscard]] double mean_tokens() const { return n > 0.0 ? sum / n : 0.0; }
     };
     struct LookupSlot {
+        std::unique_ptr<strix::spec::HybridArbiter> hybrid;
         std::unique_ptr<strix::lookup::Index> index;  // null: no lookup for this request
         std::vector<std::uint32_t> backlog;           // tokens to index before it is current (the prompt, then commits)
         std::size_t backlog_at = 0;

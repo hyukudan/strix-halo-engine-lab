@@ -9,6 +9,11 @@ using strix::serve::Json;
 int main() {
     using strix::deepseek41::native_exposed_gbps;
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
+    using strix::deepseek41::native_buffer_slots;
+    constexpr auto test_stride = 16ULL << 20;
+    static_assert(native_buffer_slots(1, test_stride, 5, 8) == 37);
+    static_assert(native_buffer_slots(2, test_stride, 5, 8) == 48);
+    static_assert(native_buffer_slots(1, test_stride, 0, 0) == 32);
     constexpr std::int64_t bytes = 18800640;
     for (unsigned world : {1U, 2U}) {
         const unsigned width = 384 / world;

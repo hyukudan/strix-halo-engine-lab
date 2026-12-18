@@ -131,8 +131,12 @@ void routing() {
 }
 
 void streaming() {
-    SpanPolicy policy;
-    policy.dense_coverage = 0.75;
+    auto policy = SpanPolicy::native_file();
+    check(policy.warm_per_layer == 24);
+    const auto warm = SpanJob::make(policy, 1, 8, 1, std::vector<unsigned>(1024, 3), true);
+    check(warm.plan.reads == std::vector<unsigned>{3} && warm.hot.size() == 1 && warm.hot[0].expert == 3);
+    const std::array<unsigned, 6> dense{0, 1, 2, 3, 4, 5};
+    check(SpanJob::make(policy, 1, 8, 1, dense, false).plan.reads.size() == 8);
     policy.warm_per_layer = 2;
     SpanStream stream(3, 8, 2, 2);
     check(stream.slots() == 10);

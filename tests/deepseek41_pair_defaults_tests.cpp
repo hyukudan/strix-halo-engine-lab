@@ -223,6 +223,13 @@ void test_serve_route() {
     check(flags(automatic.args).at("--serve-route") == "auto" &&
           automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
           "inspection resolves the default grouped prompt geometry");
+    const auto file = run({"--native-experts", "desc.json"});
+    check(!has_arg(file, "--serve-route") && has_arg(file, "--layer-span-prefill"),
+          "native experts select native device spans");
+    check(!has_arg(run({"--native-experts", "desc.json", "--no-layer-span-prefill"}), "--layer-span-prefill"),
+          "native span override");
+    check(!has_arg(run({"--hybrid-proposer"}), "--serve-route"), "hybrid uses the native batch verifier");
+    check(has_arg(run({"--hybrid-proposer", "--no-hybrid-proposer"}), "--serve-route"), "hybrid last switch wins");
     const auto cohort = run({"--serve-route", "cohort"});
     check(flags(cohort.args).at("--serve-route") == "cohort" &&
           env_of(cohort).at("STRIX_DS41_BATCH_ROWS16") == "1", "explicit cohort disables live routing");

@@ -243,6 +243,8 @@ using Clock = std::chrono::steady_clock;
 namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
 
 struct Args : strix::deepseek41::ServeCachePolicy {
+    bool hybrid_proposer = false, layer_span_prefill = false;
+    std::optional<bool> span_request;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
 #endif
@@ -670,6 +672,7 @@ std::string execution_identity(const Args& a, const std::string& hybrid_head) {
         "|context=" + std::to_string(a.context) + "|slots=" + std::to_string(a.slots) + "|pool=" + std::to_string(a.pool) +
         "|rows=" + std::to_string(BatchForward::configured_row_limit()) + "|prefill=" + std::to_string(a.device_prefill) +
         ":" + std::to_string(a.prefill_rows) + ":" + std::to_string(a.piece_rows()) + ":" + std::to_string(a.prefill_min) +
+        (a.layer_span_prefill ? "|span=1" : "") + (a.hybrid_proposer ? "|hybrid=1" : "") +
         "|draft=" + std::to_string(a.dspark_seed_rows) + ":" + std::to_string(a.dspark_max_inflight) +
         "|acceptance=" + std::to_string(static_cast<unsigned>(a.sampler_options.acceptance)) +
         "|max_tokens=" + std::to_string(a.default_max_tokens) + "|head=" + std::to_string(hybrid_head.size()) +
@@ -694,7 +697,8 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
         (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort() ? 1024U : 0U) |
         (a.cohort() && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U) |
-        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U) | (a.cohort_sample_batch ? 16384U : 0U);
+        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U) | (a.cohort_sample_batch ? 16384U : 0U) |
+        (a.layer_span_prefill ? 32768U : 0U) | (a.hybrid_proposer ? 65536U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -993,6 +997,20 @@ public:
                 std::fprintf(stderr, "rank %u: prefill_group off (fixed capacity, local or peer refusal)\n", rank);
                 o.group_members = o.group_rows = 0U;
             }
+        }
+        if (a.layer_span_prefill) {
+            // The scheduler already voted the piece size. Admit that entire
+            // piece or decline together, never silently shrink a rank's rows.
+            auto& span = o.layer_span;
+            span = strix::exec::SpanPolicy::native_file();
+            span.planner.unified = true;
+            span.planner.tile = o.max_rows;
+            auto& ledger = span.planner.device;
+            ledger.budget = fwd.device_memory().first;
+            if (const auto host = mem_available_mb() << 20U; host && host < ledger.budget) ledger.budget = host;
+            ledger.weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o);
+            ledger.kv.fixed = strix::deepseek41::DevicePrefill::group_state_bytes(o);
+            ledger.scratch[0].fixed = strix::deepseek41::sched::prefill_piece_bytes(o.max_rows, a.context, o.row_split);
         }
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
         if (a.prefix_cache_mb != 0U) {
@@ -2116,6 +2134,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         const auto free_before = dspark_free_before = fwd.device_memory().first;
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         strix::deepseek41::BatchSpecOptions so;
+        so.hybrid_proposer = a.hybrid_proposer;
         so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.rank = 1U;
@@ -2812,6 +2831,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
+        so.hybrid_proposer = a.hybrid_proposer;
         so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
@@ -2992,6 +3012,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
         pf.set("fallback_reason", serve::Json(sched.mode != strix::deepseek41::sched::Mode::interleave ? "scheduler-not-interleave" :
             sched.legacy_units ? "explicit-legacy-budget" : sched.service_ms == 0.0 ? "service-disabled" : ""));
+        pf.set("layer_span_prefill", serve::Json(a.layer_span_prefill));
+        pf.set("hybrid_proposer", serve::Json(a.hybrid_proposer));
         pf.set("path", serve::Json(a.device_prefill ? "device" : "rows"));
         pf.set("prefills", serve::Json(st.prefills));
         pf.set("prefill_tokens", serve::Json(st.prefill_tokens));
@@ -4004,11 +4026,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             for (std::size_t i = 0; i < seqs.size(); ++i) {
                 const auto d = tally.after(i, *seqs[i]);
                 const auto slot = seqs[i]->slot;
-                if (!d.proposed || (slot < 32U && (spec->lookup_window_slots() & (1U << slot)))) continue;
+                const auto neural = spec->neural_proposals(slot, d.proposed);
+                if (!neural) continue;
                 for (auto& r : running) {
                     if (&r->seq != seqs[i]) continue;
-                    r->proposed += d.proposed;
-                    r->accepted += d.accepted;
+                    r->proposed += neural;
+                    r->accepted += std::min(neural, d.accepted);
                     break;
                 }
             }
@@ -5680,6 +5703,8 @@ void describe(const Args& a) {
     mode.set("world", serve::Json(static_cast<std::uint64_t>(a.world)));
     // What the two-rank forward of this launch would run (the serve default keeps the exact partition; an expert-TP
     // request, STRIX_DS41_EXPERT_TP=1, changes the bits and is named as such).
+    mode.set("layer_span_prefill", serve::Json(a.layer_span_prefill));
+    mode.set("hybrid_proposer", serve::Json(a.hybrid_proposer));
     mode.set("numerical_profile", serve::Json(strix::ds41::pipe::describe_numerical_profile(serve_expert_tp_requested())));
     if (const auto ns = strix::ds41::trellis_weights_namespace(); !ns.empty()) mode.set("trellis", serve::Json(ns));
     mode.set("transports", serve::Json(serve::Json::Array{serve::Json("usb4_host_auto"), serve::Json("usb4_gpu_auto")}));
@@ -5743,8 +5768,10 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+                     "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
                      "  --native-experts DIR/desc.json (b17, single or EP2)\n"
 #endif
+                     "  --hybrid-proposer | --no-hybrid-proposer (native DSpark, default off)\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
                      "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
@@ -5805,11 +5832,15 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--deploy-check") a.deploy_check = true;
         else if (strix::pair::is_mode_option(s)) strix::pair::take_mode(a.pair_mode, s, next);
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+        else if (s == "--layer-span-prefill") a.span_request = true;
+        else if (s == "--no-layer-span-prefill") a.span_request = false;
         else if (s == "--native-experts") {
             a.native_experts = next();
             if (a.native_experts.empty()) throw std::invalid_argument("--native-experts needs a b17 descriptor");
         }
 #endif
+        else if (s == "--hybrid-proposer") a.hybrid_proposer = true;
+        else if (s == "--no-hybrid-proposer") a.hybrid_proposer = false;
         else if (s == "--rank") a.rank = u32();
         else if (s == "--transport") a.transport = next();
         else if (s == "--group-manifest") a.manifest = next();
@@ -6005,6 +6036,14 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             tp::set_packed(0);
     }
     if (!a.deploy.empty()) prepare_deployment(a);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    const bool span_available = !a.native_experts.empty() && a.device_prefill;
+    if (a.span_request.value_or(false) && !span_available)
+        throw std::invalid_argument("--layer-span-prefill requires --native-experts and device prefill");
+    a.layer_span_prefill = a.span_request.value_or(span_available);
+#endif
+    if (a.hybrid_proposer && (a.cohort() || a.dspark.empty()))
+        throw std::invalid_argument("--hybrid-proposer requires native serving with --dspark");
     if (a.session_ram_bytes && a.session_ram_bytes < (16ULL << 20U) + std::uint64_t{a.context} * 2048ULL) {
         a.session_ram_bytes = 0; a.session_dir.clear();
         std::fprintf(stderr, "session cache: off (effective manifest context exceeds RAM budget)\n");

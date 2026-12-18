@@ -171,15 +171,6 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
     free -= deferred;
     constexpr unsigned landing_count = 5;
-#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
-    // The single-rank recipe accounts for readers but not landing blocks.
-    // EP2 subtracts the actual block count below.
-    if (slice.world == 1) {
-        constexpr auto bytes = landing_count * ((3 * matrix + 4095) / 4096 * 4096);
-        if (free <= bytes) throw std::runtime_error("native experts: insufficient UMA for landings");
-        free -= bytes;
-    }
-#endif
     ts_budget b;
     ts_options o;
     std::vector<std::uint32_t> hot(layers * slice.count);
@@ -236,14 +227,16 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.
     // The single-rank recipe already reserves reset and reader buffers.
-    if (slice.world == 2 && totals.n_disk) {
+    if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
-        constexpr std::uint64_t mib = 1ULL << 20;
-        const auto buffers = stride * (1 + o.dg_landing_blocks) + ((1 + o.dg_disk_queue) * 16 + 1) * mib;
-        const auto reserve = (buffers + stride - 1) / stride;
+        const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
         if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
         std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
-        for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
+        if (slice.world == 1) {
+            require_ts(::ds41::assign(hot, ::ds41::Limits{}.weights, totals.n_resident - reserve, 0, tiers));
+        } else {
+            for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
+        }
         ts_plan* adjusted = nullptr;
         require_ts(ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), &adjusted));
         plan.reset(adjusted);

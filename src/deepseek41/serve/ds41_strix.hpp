@@ -5,6 +5,16 @@
 #include <limits>
 
 namespace strix::deepseek41 {
+// Reduce residency inside the recipe budget so the shared UMA check sees
+// landing space and 512 MiB of transient headroom in addition to deferred
+// allocations. Only EP2 still owes the reset, reader and control buffers.
+constexpr std::uint64_t native_buffer_slots(unsigned world, std::uint64_t stride,
+                                            unsigned landings, unsigned queue) {
+    constexpr std::uint64_t mib = 1ULL << 20;
+    const auto extra = world == 2 ? stride + ((1ULL + queue) * 16 + 1) * mib : 0ULL;
+    return landings + (extra + 512 * mib + stride - 1) / stride;
+}
+
 // One previous local row per layer. Empty EP unions invalidate stale advice.
 struct NativeRouteHistory {
     struct Row {

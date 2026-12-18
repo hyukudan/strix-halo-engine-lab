@@ -214,7 +214,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
-                         "         --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -473,6 +473,7 @@ int main(int argc, char** argv) {
     bool flush_ready_explicit = false;
     bool chat_logits = false, moe_v1b3 = false, router_form0 = false, qakv_auto = false, dsrtxk_on = true, fuse_on = true, flush_ready = false;
     bool pdl_on = true, attn_pf_on = true, winpf_off = false;
+    std::optional<bool> span_request;
     std::optional<std::uint32_t> prompt_rows_override;
     std::uint32_t wb_alt = 0;  // --wb-alt N: chats phases alternate the spare target --spares / 0 every N decode tokens
     // window prefetch (tierstream winpf): on in phases whose name ends in 'w' (wforce<K>w, wforcep<K>w, spec<K>w,
@@ -745,6 +746,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ram-expert-gib") ram_expert_gib = gib_or_auto(-1.0);
         else if (a == "--ram-inclusive-gib") { inclusive_given = true; ram_inclusive_gib = gib_or_auto(-1.0); }
+        else if (a == "--layer-span-prefill") span_request = true;
+        else if (a == "--no-layer-span-prefill") span_request = false;
         else if (a == "--file-tier") file_tier = true;
         else if (a == "--no-file-tier") file_tier = false;
         else if (a == "--disk-landings") {
@@ -1234,7 +1237,12 @@ int main(int argc, char** argv) {
     if (pairs || k2_on) hits_first = false;  // pack slot translation follows the demand fence; K2: no arena
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
-    o.prompt_rows = prompt_rows_override.value_or(!stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
+    const bool span_available = native_file && layers_arg == 40U && prompt_rows_override.value_or(1U) != 0U;
+    if (span_request.value_or(false) && !span_available)
+        usage("--layer-span-prefill needs full native file-tier prompts without baseline");
+    const bool layer_span_prefill = span_request.value_or(span_available);
+    o.prompt_rows = prompt_rows_override.value_or(layer_span_prefill ? 1024U :
+        !stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
     const bool wide_prefill = o.prompt_rows != 0U;
     if (stream_pairs && wide_prefill) usage("streamed pairs exclude wide prompts");
     if (!native && !pairs && !k2_on && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack, --native-experts or --k2-experts");
@@ -1318,6 +1326,7 @@ int main(int argc, char** argv) {
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
         field("decode_graphs", !stream_pairs && !no_decode_graphs && !o.stream_hashes);
+        field("layer_span_prefill", layer_span_prefill);
         field("wide_prefill_rows", o.prompt_rows);
         field("max_rows", max_rows); str("window", window_arg); field("pressure_spares", pressure_spares);
         field("pressure_free", pressure_free); field("pressure_recent", pressure_recent);
@@ -2202,6 +2211,9 @@ int main(int argc, char** argv) {
                 to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units);
             to.split = E / 2U;
             to.native_mxfp4_fast = native_fast;
+            // This replica routes prompts through the external site. The
+            // driver's internal file slots are deliberately disabled.
+            if (layer_span_prefill) to.layer_span = strix::exec::SpanPolicy::native_file();
             to.prompt_rows = native || pack_plan || k2 ? o.prompt_rows : 0U;
             to.max_rows = max_rows;  // verify windows: banks and dg_max_ids of R rows (R x top_k <= 64)
             to.max_predict = std::max(predict, 8U);

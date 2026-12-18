@@ -100,6 +100,17 @@ int main() {
         check(h.begin(7));
         expect(h.finish(Ids{1,2,3,4,5,6,7,8}), {1,2,3,4,5,6,7});
     }
+    {
+        // Independent simultaneous HTTP lanes, including a target-only step.
+        Arbiter copy, model;
+        copy.commit(Ids{1,2,3,4,5,6,7,8,9,10,1,2,3,4});
+        model.commit(Ids{1,2,3,4});
+        check(!copy.begin(5) && model.begin(2));
+        expect(copy.finish({}), {5,6,7,8,9});
+        expect(model.finish(Ids{42,43}), {42,43});
+        check(copy.neural_count() == 0 && model.neural_count() == 2);
+        check(!copy.begin(0) && copy.finish({}).empty());
+    }
     // A diverging copy must publish only the verified prefix and correction.
     Arbiter h;
     h.commit(Ids{1,2,3,4,5,6,7,8,1,2,3,4});

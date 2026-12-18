@@ -180,6 +180,14 @@ struct TierSite::Impl {
     Handle<unsigned*, cudaFreeHost> prompt_bits;
     Event prompt_done;
     int pending_layer = -1;
+    std::vector<std::int32_t> pending_hot;
+    std::vector<unsigned> warm_layers;
+
+    void release_warm() {
+        for (auto layer : warm_layers)
+            ts_check(ts_dg_keep(c, static_cast<int>(layer), nullptr, 0), "release native warm set");
+        warm_layers.clear();
+    }
 
     // One outstanding hold per arena. The next demand fence normally covers
     // this event too. Other consumers must drain it before mutating the cache.
@@ -187,12 +195,24 @@ struct TierSite::Impl {
         if (pending_layer < 0) return;
         if (!ordered) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
         if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
-        ts_check(ts_dg_keep(c, pending_layer, nullptr, 0), "release routed prompt");
+        ts_check(ts_dg_keep(c, pending_layer, pending_hot.empty() ? nullptr : pending_hot.data(),
+                            static_cast<int>(pending_hot.size())), "release routed prompt");
+        if (!pending_hot.empty()) warm_layers.push_back(static_cast<unsigned>(pending_layer));
+        pending_hot.clear();
         pending_layer = -1;
     }
-    void native_prompt(unsigned layer, unsigned rows, ::strix::cuda::core::Mxfp4Routes view, cudaStream_t stream) {
+    void native_prompt(unsigned layer, unsigned rows, const unsigned* routes, ::strix::cuda::core::Mxfp4Routes view, cudaStream_t stream) {
         const int g = static_cast<int>(layer);
         if (pending_layer >= 0) STRIX_CUDA_CHECK(cudaStreamWaitEvent(stream, prompt_done, 0));
+        // Reserve one whole layer plus the persistent warm sets. Smaller
+        // arenas keep the bounded double-buffered group path below.
+        const bool span = o.layer_span.dense_coverage > 0 && residents >= s.experts;
+        std::vector<unsigned> route_ids;
+        if (span) {
+            route_ids.resize(std::size_t{rows} * K);
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(route_ids.data(), routes, route_ids.size() * sizeof(unsigned),
+                                             cudaMemcpyDeviceToHost, stream));
+        }
         auto* ids = prompt_bits.value;
         STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, view.experts, view.groups * sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
         STRIX_CUDA_CHECK(cudaMemcpyAsync(ids + s.experts, view.counts, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
@@ -206,12 +226,23 @@ struct TierSite::Impl {
         // Keep at most two consecutive groups. The first call holds A. While
         // compute reads A's frozen slots, request A+B. Only drop A after its
         // consumer event. The next iteration reuses its capacity for C.
-        const unsigned width = std::min({40U, residents / 2, s.experts});
+        const unsigned width = span ? n : std::min({40U, residents / 2, s.experts});
         if (!width) throw std::runtime_error("MXFP4 prompt needs two persistent slots");
         const auto hold = [&](unsigned first, unsigned end) {
             ts_check(ts_dg_make_resident(c, g, demand.data()+first, int(end-first)), "hold MXFP4 group");
         };
-        hold(0, std::min(n, width));
+        std::vector<std::int32_t> hot;
+        if (span) {
+            if (layer == 0) release_warm();
+            const auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, route_ids, true);
+            demand.assign(job.plan.reads.begin(), job.plan.reads.end());
+            const unsigned cap = (residents - s.experts) / L;
+            for (const auto& rank : job.hot) {
+                if (hot.size() == cap) break;
+                hot.push_back(static_cast<std::int32_t>(rank.expert));
+            }
+            hold(0, static_cast<unsigned>(demand.size()));
+        } else hold(0, std::min(n, width));
         try {
             view.slot_of = logical_slots.get();
             for (unsigned first = 0; first < n; first += width) {
@@ -228,7 +259,7 @@ struct TierSite::Impl {
                     // A long prompt usually touches the whole next layer. Warm
                     // only its first group in the idle half of the ring. The
                     // actual next union is always checked independently.
-                    if (rows >= 512 && layer+1 < L) {
+                    if (!span && rows >= 512 && layer+1 < L) {
                         STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
                         std::array<std::int32_t, 40> next{};
                         for (unsigned j = 0; j < width; ++j) next[j] = static_cast<std::int32_t>(j);
@@ -247,6 +278,7 @@ struct TierSite::Impl {
                 STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
                 ts_check(ts_dg_keep(c, g, demand.data()+end, int(next-end)), "retire MXFP4 group");
             }
+            pending_hot = std::move(hot);
             pending_layer = g;
         } catch (...) {
             (void)cudaStreamSynchronize(stream);
@@ -789,7 +821,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (prompt && m.native_act.size()) {
         enqueue_moe_routes({ids, rows, m.K, s.experts, m.o.split, 0, 0, 0, scratch.routes_scratch, scratch.routes}, st);
         if (shared_expert && !shared_join) shared_expert(st);
-        m.native_prompt(l, rows, native_view(), st);
+        m.native_prompt(l, rows, ids, native_view(), st);
     } else if (m.pairs) {
         if (shared_expert && !shared_join) shared_expert(st);
         MoeRoutesView routes;
@@ -1090,6 +1122,7 @@ void TierSite::begin_token(cudaStream_t stream) {
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
     if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
     m.release_prompt();
+    m.release_warm();
     if (m.device_shadow) *m.shadow.value = Impl::Shadow{m.shadow.value->prices};
     if (m.device_hints) {
         m.next_hint = 2;
@@ -1675,6 +1708,7 @@ void TierSite::reset_cache() {
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: reset_cache inside a token");
     m.release_prompt();
+    m.release_warm();
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
     ts_check(ts_stats_dg(m.c, &m.before), "stats");  // the per-token deltas start from the rebased counters

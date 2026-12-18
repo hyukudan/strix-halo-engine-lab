@@ -603,7 +603,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             has(user, "--prefix-session-snapshots");
         const auto pool = last_value(user, "--pool-positions");
         const auto frames = last_value(user, "--import-frames");
-        const bool native_features = last_value(user, "--prefill-path") == "rows" ||
+        bool hybrid_proposer = false;
+        for (const auto& arg : user) {
+            if (arg == "--hybrid-proposer") hybrid_proposer = true;
+            if (arg == "--no-hybrid-proposer") hybrid_proposer = false;
+        }
+        const bool native_features = hybrid_proposer || has(user, "--native-experts") ||
+            last_value(user, "--prefill-path") == "rows" ||
             has(user, "--vision") || has(user, "--hetero-listen") ||
             has(user, "--prompt-rows") || has(user, "--import-parked") || has(user, "--import-timeout-ms") ||
             (!frames.empty() && frames != "0") || (!pool.empty() && pool != "0") ||
@@ -804,6 +810,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         if (vision_rows)
             notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
                    "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");
+        if (has(user, "--native-experts") && !hetero_tail && last_value(user, "--prefill-path") != "rows" &&
+            !has(user, "--layer-span-prefill") && !has(user, "--no-layer-span-prefill"))
+            def.emplace_back("--layer-span-prefill");
         if (automatic_cohort)
             def.insert(def.end(), {"--serve-route", std::string(serve::decode_route_name(serve::DecodeRoute::automatic))});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||

@@ -119,6 +119,13 @@ struct SpanPolicy {
     std::string warm_manifest{};
     std::uint64_t manifest_identity = 0; // supplied by the session's asset binding
 
+    static SpanPolicy native_file() {
+        SpanPolicy policy;
+        policy.dense_coverage = 0.75;
+        policy.warm_per_layer = 24;
+        return policy;
+    }
+
     unsigned capacity(unsigned limit, unsigned world) const {
         if (!planner.device.budget)
             return limit;
