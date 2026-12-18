@@ -189,7 +189,8 @@ public:
     void enqueue_begin(void* stream);
     unsigned last_misses(unsigned layer) const;
     void export_routes(unsigned layer, const ds41::BuildRoutesView& routes, void* stream, bool predict);
-    void predict(unsigned layer, const unsigned* ids, unsigned count, void* stream);
+    unsigned live_probe(unsigned layer, unsigned planned, void* stream);
+    void predict(unsigned layer, unsigned* ids, const float* weights, unsigned count, void* stream);
     void enqueue_end(void* stream);
     void retire_pass(unsigned rows, bool graphed);
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,

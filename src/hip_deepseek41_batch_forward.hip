@@ -2011,8 +2011,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (native_pass && probe[layer]) {
                     m.native->decode(layer, m.ids.p, R, gu, down, st, true, true);
                     join_shared();
-                    m.shadow_probe(layer + 1, segment.slot, R, segment.position, stream_now(), probe[layer] == 2, st);
-                    m.native->predict(layer, m.shadow.ids.p, R * K, st);
+                    const auto level = m.native->live_probe(layer, probe[layer], st);
+                    if (level) m.shadow_probe(layer + 1, segment.slot, R, segment.position, stream_now(), level == 2, st);
+                    m.native->predict(layer, m.shadow.ids.p, level ? m.shadow.weights.p : nullptr, R * K, st);
                     m.native->decode(layer, m.ids.p, R, gu, down, st, true, false, true);
                 } else m.native->decode(layer, m.ids.p, R, gu, down, st, native_pass);
                 break;
