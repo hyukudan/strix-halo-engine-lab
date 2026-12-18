@@ -3019,14 +3019,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         ~NativeDrain() { if (site) site->drain(stream); }
     } native_drain{m.options.native, st};
     // Transient leases end before any task boundary.
-    const auto transient_rows = m.options.native ? m.options.native->prompt_rows() : 0U;
+    const auto transient_experts = m.options.native ? m.options.native->prompt_experts() : 0U;
+    Dev<unsigned> partition_ids;
+    Dev<float> partition_slots;
     std::vector<unsigned> predictions;
-    const bool native_span = !transient_rows && m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
+    const bool native_span = !transient_experts && m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
     const bool stage_full = native_span && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
     const bool native_union = native_span && !stage_full;
     const auto local_experts = c.n_routed_experts / m.options.world;
     Dev<std::uint32_t> held_map;
-    if (stage_full) held_map = Dev<std::uint32_t>(3U + local_experts);
+    const bool stage_prompt = transient_experts && !m.task && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
+    if (stage_full || transient_experts) held_map = Dev<std::uint32_t>(3U + local_experts);
     Dev<float> sample_x, sample_weights;
     Dev<unsigned> sample_ids;
     if (native_union && T >= 1024) {
@@ -4120,7 +4123,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             cut_layer = s.layer;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
             const auto end = defer ? first_decoder : m.options.layers;
-            if (m.options.native && !transient_rows && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
+            if (stage_prompt && layer < end) m.options.native->stage_prompt(layer);
+            if (m.options.native && !transient_experts && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
 #endif
         }
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
@@ -5289,7 +5293,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const std::uint32_t peer_count = split ? Tp - local_of(peer, R0.o0) : 0U;
             want_joint = split &&
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                !transient_rows &&
+                !transient_experts &&
 #endif
                 (m.moe_joint || joint_sel || ds41::moe_joint_layer(peer_count, no, auto_joint_cap) ||
                 (prefill_joint_layer() && ds41::moe_joint_layer(peer_count, no, prefill_joint_layer_rows())));
@@ -5500,10 +5504,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (m.slots[layer % 2U].layer != static_cast<std::int32_t>(layer))
                         throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                const unsigned staged_prefix = stage_prompt ? m.options.native->join_prompt(layer) : 0U;
+                const bool partitioned = transient_experts && staged_prefix < local_experts;
+#endif
                 const auto finish_moe = [&](bool streamed) {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                     if (m.options.native) {
-                        if (!transient_rows) m.options.native->advance(layer, st, native_union);
+                        if (!partitioned) m.options.native->advance(layer, st, native_union);
                         return;
                     }
 #endif
@@ -5511,8 +5519,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 };
                 auto w = m.moe_weights(layer);
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                if (stage_full)
+                if (stage_full || staged_prefix == local_experts)
                     check(::strix::moe_core::stage_held_routes(w.resident, local_experts, held_map.p, st), "held expert map");
+                if (stage_prompt && !partitioned)
+                    m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
 #endif
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
@@ -5626,23 +5636,66 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!w4a4_full) moe.down_from_slots(piece, st);
                 };
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                const auto transient_pass = [&](const ds41::PrefillMoeInputs& input, float* out, bool combine) {
-                    for (unsigned r = 0; r < input.rows; r += transient_rows) {
-                        const auto piece = view(input, r, transient_rows);
-                        const auto ids = download(piece.ids, std::size_t{piece.rows} * K, st);
-                        m.options.native->hold_union(layer, ids, K, 1.0, 0, {});
-                        auto* dst = out + std::size_t{r} * H;
-                        if (combine) moe.enqueue_combine(piece, 0U, dst, st);
-                        else moe.enqueue_half(piece, 0U, moe_half, dst, st);
-                        m.options.native->advance(layer, st, true);
+                // Sweep the union of peer and own routes once. A lease spans all
+                // row windows, but never a task boundary or a wire exchange.
+                const auto transient_pass = [&](const ds41::PrefillMoeInputs& a, float* dst_a,
+                                                const ds41::PrefillMoeInputs& b, float* dst_b) {
+                    const unsigned rows = a.rows + b.rows;
+                    if (!rows) {
+                        if (staged_prefix) m.options.native->advance(layer, st, true);
+                        return;
                     }
+                    const auto n = std::size_t{rows} * K;
+                    auto ids = a.rows ? download(a.ids, std::size_t{a.rows} * K, st) : std::vector<unsigned>{};
+                    if (b.rows) {
+                        const auto more = download(b.ids, std::size_t{b.rows} * K, st);
+                        ids.insert(ids.end(), more.begin(), more.end());
+                    }
+                    const unsigned first = m.distributed() ? m.expert_first : 0U;
+                    // Reuse the normal raw arena for the first window. Only
+                    // later windows need extra storage between partitions.
+                    const unsigned head = std::min(MC, a.rows ? a.rows : b.rows);
+                    const auto extra = std::size_t{rows - head} * K * H;
+                    if (partition_slots.n < extra) partition_slots = Dev<float>(extra);
+                    if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
+                    bool carried = false;
+                    const auto bank = native_prompt_bank(transient_experts);
+                    native_prompt_groups(ids, c.n_routed_experts, first, local_experts, bank, staged_prefix,
+                                         [&](auto group, const auto& masked, auto remaining, bool ready) {
+                        const bool last = remaining.empty();
+                        if (!ready && !carried) m.options.native->hold_union(layer, group, K, 1.0, 0, {});
+                        // The lease covers every unmasked route. Snapshot again
+                        // after each publication, before either view consumes it.
+                        auto leased = w;
+                        check(::strix::moe_core::stage_held_routes(leased.resident, local_experts, held_map.p, st),
+                              "transient expert map");
+                        moe.set_weights(leased);
+                        carried = !last && transient_experts > 1U;
+                        auto next = std::min<std::size_t>(bank, remaining.size());
+                        if (carried) next = m.options.native->stage_chunk(layer, remaining, st);
+                        else if (last && stage_prompt && transient_experts > 1U)
+                            m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
+                        partition_ids.upload(masked, st);
+                        const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
+                            for (unsigned r = 0; r < input.rows; r += MC) {
+                                const auto original = view(input, r, MC);
+                                auto part = original;
+                                const auto at = offset + r;
+                                part.ids = partition_ids.p + std::size_t{at} * K;
+                                auto* slots = at ? partition_slots.p + std::size_t{at - head} * K * H : moe.raw_slots();
+                                moe.enqueue_partition(part, original, slots, last ? out + std::size_t{r} * H : nullptr,
+                                                      moe_half, !m.distributed(), st);
+                            }
+                        };
+                        run(a, 0U, dst_a);
+                        run(b, a.rows, dst_b);
+                        if (carried) m.options.native->join_chunk(st);
+                        else m.options.native->advance(layer, st, true);
+                        return next;
+                    });
                 };
 #endif
                 const auto half_piece = [&](const ds41::PrefillMoeInputs& a, std::uint32_t k, float* out) {
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
-                    if (transient_rows)
-                        return transient_pass(view(a, k * TMC), out + std::size_t{k} * TMC * H, false);
-#endif
                     if (external) {  // the same pieces (TMC = MC: chunk k of MC rows), the half sum of the W4A4 slots
                         const auto piece = view(a, k * TMC);
                         slot_pass(piece, st);
@@ -5841,6 +5894,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, row / C}, work);
                         progress.next_row += count;
                     };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (partitioned) {
+                        cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
+                        transient_pass(pin, peer_half, in, m.half_own.p);
+                        check(hipEventRecord(m.half_ready[0], st), "peer half ready");
+                        if (staged) prefill_half_exchange.emplace(prefill_wire, st, peer_half, half_bytes, half_tag);
+                    } else
+#endif
                     if (joint) {  // one expert pass over [peer rows; own rows], the peer rows' half sums first
                         cut(PrefillUnitLevel::finest, s.layer, "moe.joint");
                         const std::function<void()> post_peer = [&] {
@@ -5900,14 +5961,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     return;
                 }
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    if (partitioned) {
+                        cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
+                        transient_pass(in, y, {}, nullptr);
+                        return;
+                    }
+#endif
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
-                        if (transient_rows) {
-                            transient_pass(view(in, ch * TMC), y + std::size_t{ch} * TMC * H, true);
-                            continue;
-                        }
-#endif
                         if (external) {
                             const auto piece = view(in, ch * TMC);
                             slot_pass(piece, st);
@@ -5918,17 +5980,22 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     finish_moe(m.options.stream_experts);
                     return;
                 }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                if (partitioned) transient_pass(in, own, {}, nullptr);
+#endif
                 const std::uint32_t chunks = moe.chunks(no);
                 for (std::uint32_t ch = 0; ch < chunks; ++ch) {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                    if (transient_rows) transient_pass(view(in, ch * MC, MC), own + std::size_t{ch} * MC * H, false);
-                    else
+                    if (!partitioned) {
 #endif
                     if (external) {  // chunk ch of MC rows (enqueue_half's chunk), the half sum of the W4A4 slots
                         const auto piece = view(in, ch * MC, MC);
                         slot_pass(piece, st);
                         moe.half_from_slots(piece, moe_half, own + std::size_t{ch} * MC * H, st);
                     } else moe.enqueue_half(in, ch, moe_half, own, st);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                    }
+#endif
                     check(hipEventRecord(m.half_ready[ch % 2U], st), "half ready");
                     if (ch > 0U) exchange_chunk(ch - 1U);
                 }
