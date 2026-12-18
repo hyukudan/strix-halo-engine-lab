@@ -247,6 +247,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::optional<bool> span_request;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
+    bool hip_hit_graphs = false;
 #endif
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
@@ -424,8 +425,9 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
     o.allow_graphs = a.allow_graphs;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     o.native_experts = a.native_experts;
+    o.hip_hit_graphs = a.hip_hit_graphs;
     // Native target steps publish multipart routes and wait on the host.
-    // Only the independent draft graph can honor the user's graph setting.
+    // The independent draft and all-hit projections have their own graph controls.
     if (!o.native_experts.empty()) o.allow_graphs = false;
 #endif
     o.cohort_graphs = a.cohort();
@@ -5769,6 +5771,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                      "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
+                     "  --hip-hit-graphs (capture native all-hit projections, default off)\n"
                      "  --native-experts DIR/desc.json (b17, single or EP2)\n"
 #endif
                      "  --hybrid-proposer | --no-hybrid-proposer (native DSpark, default off)\n"
@@ -5834,6 +5837,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
         else if (s == "--layer-span-prefill") a.span_request = true;
         else if (s == "--no-layer-span-prefill") a.span_request = false;
+        else if (s == "--hip-hit-graphs") a.hip_hit_graphs = true;
         else if (s == "--native-experts") {
             a.native_experts = next();
             if (a.native_experts.empty()) throw std::invalid_argument("--native-experts needs a b17 descriptor");
@@ -6037,6 +6041,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     }
     if (!a.deploy.empty()) prepare_deployment(a);
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (a.hip_hit_graphs && a.native_experts.empty())
+        throw std::invalid_argument("--hip-hit-graphs requires --native-experts");
     const bool span_available = !a.native_experts.empty() && a.device_prefill;
     if (a.span_request.value_or(false) && !span_available)
         throw std::invalid_argument("--layer-span-prefill requires --native-experts and device prefill");
