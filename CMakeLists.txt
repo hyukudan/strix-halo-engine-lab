@@ -3186,6 +3186,11 @@ if(BUILD_TESTING)
         set_tests_properties(${test_target} PROPERTIES LABELS "cpu" TIMEOUT 30)
     endforeach()
 
+    add_executable(strix-spec-calibration-tests tests/spec_calibration_tests.cpp)
+    target_link_libraries(strix-spec-calibration-tests PRIVATE strix_spec)
+    strix_target_warnings(strix-spec-calibration-tests)
+    add_test(NAME strix-spec-calibration-tests COMMAND strix-spec-calibration-tests)
+
     add_executable(strix-spec-drafting-tests tests/spec_drafting_tests.cpp)
     target_link_libraries(strix-spec-drafting-tests PRIVATE strix_spec)
     strix_target_warnings(strix-spec-drafting-tests)
