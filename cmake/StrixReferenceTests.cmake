@@ -22,3 +22,15 @@ target_link_libraries(tekken_tokenizer_tests PRIVATE strix_tekken)
 strix_reference_test(dsa_mqa_traits_tests)
 strix_reference_test(gdp_linear_attention_tests)
 strix_reference_test(latent_bottleneck_tests)
+
+set(STRIX_NEMOCHONK_PARAMS "" CACHE FILEPATH "Checkpoint params.json for host validation")
+set(STRIX_NEMOCHONK_INDEX "" CACHE FILEPATH "Checkpoint consolidated safetensors index")
+if(STRIX_NEMOCHONK_PARAMS OR STRIX_NEMOCHONK_INDEX)
+    if(NOT EXISTS "${STRIX_NEMOCHONK_PARAMS}" OR NOT EXISTS "${STRIX_NEMOCHONK_INDEX}")
+        message(FATAL_ERROR "NemoChonk validation needs both params and index files")
+    endif()
+    strix_reference_test(nemochonk_config_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/models/nemochonk_flash_422b.toml"
+        "${STRIX_NEMOCHONK_PARAMS}" "${STRIX_NEMOCHONK_INDEX}")
+    target_sources(nemochonk_config_tests PRIVATE src/model_description.cpp src/serve/json.cpp)
+endif()
