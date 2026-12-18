@@ -62,6 +62,8 @@ HybridArbiter::Match HybridArbiter::find(unsigned width) const {
                 peak = counts[i];
                 best = {p, n};
             }
+        } else if (n == best.length && n < 6 && token(p) != token(best.at)) {
+            best.ambiguous = true;
         } else if (n > best.length || (n == best.length && end_ - best.at < limit_ - size_)) {
             best = {p, n};
             if (n == 8 && end_ - p >= limit_ - size_) break;
@@ -118,10 +120,13 @@ void HybridArbiter::prepare(unsigned limit) {
     if (!limit_) return;
     if (pause_) {
         --pause_;
-        return;
+        // A short remaining suffix can be verified in one pass. Retry a
+        // fresh match after the correction instead of forcing serial steps.
+        if (limit_ >= 4) return;
     }
     const auto m = find(4);
     if (!m.length) return;
+    ambiguous_ = m.ambiguous;
     bucket_ = m.length - 4;
     append(m, limit_);
     candidate_ = output_;
@@ -129,22 +134,38 @@ void HybridArbiter::prepare(unsigned limit) {
     size_ = 0;
 }
 
+double HybridArbiter::probability(unsigned j) const noexcept {
+    constexpr double prior[] = {.82, .85, .88, .91, .94};
+    const auto& e = evidence_[bucket_][j];
+    return (e.hits + 4 * prior[bucket_]) / (e.seen + 4);
+}
+
+bool HybridArbiter::skip_neural_draft() const noexcept {
+    return priced_ && !ambiguous_ && limit_ && available_ >= std::min(limit_, 4U) &&
+           (bucket_ >= 2 || probability(0) >= .78);
+}
+
 HybridArbiter::Tokens HybridArbiter::select(Tokens neural, const Prices& prices) {
     neural_ = size_ = std::min(limit_, static_cast<unsigned>(neural.size()));
     std::copy_n(neural.begin(), neural_, output_.begin());
-    if (!available_ || !(prices.seconds[size_] > 0) || !(prices.seconds[0] > 0))
+    if (!available_ || (ambiguous_ && size_) || !(prices.seconds[size_] > 0) || !(prices.seconds[0] > 0))
         return Tokens(output_).first(size_);
-    double best = std::max(1. / prices.seconds[0], prices.neural_tokens / prices.seconds[size_]);
+    // A streamed verifier amortizes the anchor over a confident continuation.
+    // Per-row cold estimates assume independent routes and overprice repeated text.
+    if (!size_ && prices.prefer_full_copy && skip_neural_draft() && prices.seconds[available_] > 0) {
+        output_ = candidate_;
+        size_ = available_;
+        return Tokens(output_).first(size_);
+    }
+    double best = 1. / prices.seconds[0];
+    if (size_) best = std::max(best, prices.neural_tokens / (prices.seconds[size_] + prices.neural_draft_seconds));
     double tokens = 1., survival = 1.;
     unsigned winner = 0;
     for (unsigned j = 0; j < available_; ++j) {
-        const auto& e = evidence_[bucket_][j];
-        // Short matches need corroboration from verified neural prefixes.
-        const double prior = bucket_ == 4 ? .94 : .25 + .1 * bucket_;
-        survival *= (e.hits + 4 * prior) / (e.seen + 4);
+        survival *= probability(j);
         tokens += survival;
         const double cost = prices.seconds[j + 1];
-        if ((bucket_ == 4 || e.hits >= 3) && cost > 0 && tokens / cost > best) {
+        if (cost > 0 && tokens / cost > best) {
             best = tokens / cost;
             winner = j + 1;
         }
@@ -157,13 +178,14 @@ HybridArbiter::Tokens HybridArbiter::select(Tokens neural, const Prices& prices)
     return Tokens(output_).first(size_);
 }
 
-void HybridArbiter::observe(unsigned accepted) {
+void HybridArbiter::observe(unsigned accepted, Tokens verified) {
     if (priced_) {
-        // A neural rejection reveals nothing about a different copy token.
-        for (unsigned j = 0; j < std::min(size_, available_); ++j) {
-            if (j >= accepted && output_[j] != candidate_[j]) break;
+        // Only the accepted prefix and its greedy correction are on the target path.
+        for (unsigned j = 0; j < available_ && j <= accepted; ++j) {
+            const bool known = j < verified.size();
+            if (!known && (j >= size_ || (j == accepted && output_[j] != candidate_[j]))) break;
             auto& e = evidence_[bucket_][j];
-            const bool hit = j < accepted && output_[j] == candidate_[j];
+            const bool hit = known ? verified[j] == candidate_[j] : j < accepted && output_[j] == candidate_[j];
             e.seen = .9 * e.seen + 1;
             e.hits = .9 * e.hits + (hit ? 1 : 0);
             if (!hit) break;

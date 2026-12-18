@@ -20,7 +20,31 @@ static void expect(Arbiter::Tokens tokens, Ids expected) {
 }
 
 int main() {
-    // All times include the same draft charge, in milliseconds here.
+    for (unsigned length = 4; length <= 7; ++length) {
+        Arbiter h;
+        const std::array<unsigned, 8> block{1,2,3,4,5,6,7,8};
+        h.commit(block);
+        h.commit(Ids{9,10,11,12,13});
+        h.commit(std::span(block).first(length));
+        h.prepare(5);
+        check(h.skip_neural_draft());
+        Arbiter::Prices cold{{26,42,58,74,90,106}, 1., 25.};
+        const auto copy = h.select({}, cold);
+        check(!copy.empty() && copy.front() == length + 1);
+        h.prepare(5);
+        cold.seconds.fill(1000.);
+        cold.seconds[0] = 1.;
+        check(h.select({}, cold).empty());
+        cold.prefer_full_copy = true;
+        check(h.select({}, cold).size() == 5);
+        h.prepare(5);
+        cold.prefer_full_copy = false;
+        check(h.select({}, cold).empty());
+        h.observe(0, Ids{99});
+        h.prepare(5);
+        if (length < 6) check(!h.skip_neural_draft());
+    }
+    // Verification times in milliseconds.
     Arbiter::Prices prices{{27.7,39.7,55.7,66.1,78.5,90.7}, 1.668};
     {
         Arbiter h;
@@ -42,6 +66,9 @@ int main() {
         h.prepare(5);
         expect(h.select(Ids{99}, prices), {99});
         check(h.neural_count() == 1);
+        h.prepare(2);
+        check(h.skip_neural_draft());
+        check(h.select({}, prices).size() == 2);
     }
     {
         // A 2328-token synthetic history with repeated punctuation-like

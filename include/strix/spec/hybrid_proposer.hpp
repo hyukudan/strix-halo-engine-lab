@@ -26,10 +26,13 @@ public:
     struct Prices {
         std::array<double, 8> seconds{};
         double neural_tokens = 1.;
+        double neural_draft_seconds = 0.;
+        bool prefer_full_copy = false;
     };
     void prepare(unsigned limit);
+    [[nodiscard]] bool skip_neural_draft() const noexcept;
     [[nodiscard]] Tokens select(Tokens neural, const Prices& prices);
-    void observe(unsigned accepted);
+    void observe(unsigned accepted, Tokens verified = {});
     unsigned neural_count() const { return neural_; }
 
 private:
@@ -41,6 +44,7 @@ private:
     struct Match {
         Position at{};
         unsigned length{};
+        bool ambiguous{};
     };
     std::vector<Entry> ring_ = std::vector<Entry>(capacity);
     std::array<std::vector<Position>, 3> heads_{
@@ -52,7 +56,8 @@ private:
     std::array<std::array<Evidence, 7>, 5> evidence_{};
     std::array<Token, 7> candidate_{};
     unsigned bucket_{}, available_{}, pause_{};
-    bool priced_{};
+    double probability(unsigned j) const noexcept;
+    bool priced_{}, ambiguous_{};
     double survival_ = 1.;
     bool launch_{};
     Token token(Position p) const { return ring_[p % capacity].token; }
