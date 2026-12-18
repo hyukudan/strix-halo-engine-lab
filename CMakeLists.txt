@@ -3186,6 +3186,11 @@ if(BUILD_TESTING)
         set_tests_properties(${test_target} PROPERTIES LABELS "cpu" TIMEOUT 30)
     endforeach()
 
+    add_executable(strix-spec-exact-q-tests tests/spec_exact_q_tests.cpp)
+    target_link_libraries(strix-spec-exact-q-tests PRIVATE strix_spec)
+    strix_target_warnings(strix-spec-exact-q-tests)
+    add_test(NAME strix-spec-exact-q-tests COMMAND strix-spec-exact-q-tests)
+
     add_executable(strix-spec-drafting-tests tests/spec_drafting_tests.cpp)
     target_link_libraries(strix-spec-drafting-tests PRIVATE strix_spec)
     strix_target_warnings(strix-spec-drafting-tests)
