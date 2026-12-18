@@ -272,6 +272,7 @@ NATIVE_HEADERS = {
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
     "src/core/mxfp8_quant_hip.hpp",  # HIP expansion of MXFP8 rows (contract: mxfp8_quant.hpp).
     "src/xport/bf16_exchange_hip.hpp",  # HIP stream-ordered BF16 wire conversion.
+    "src/moe_core/hip_held_routes.hpp",  # HIP device snapshot of held expert routing metadata.
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""
