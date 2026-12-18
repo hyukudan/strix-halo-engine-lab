@@ -293,7 +293,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         unsigned capacity;
         gpu::Buffer<__half> kv;
 #if defined(__HIPCC__)
-        dist::MappedReduction::Graph direct_single, direct_verify, direct_speculative;
+        dist::MappedReduction::Graph direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
 #endif
         gpu::BasicStepGraph<> single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
@@ -555,11 +555,15 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             if (packed_draft_) assistant_step(true);
         };
         bool launched=false;
-        if (rows==1 || rows==block) {
+        if (rows==1 || rows==block || (direct_ && rows==4)) {
 #if defined(__HIPCC__)
-            if (direct_)
-                launched=mapped_->launch(proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify,
-                                         stream,52*4,step);
+            if (direct_) {
+                // Both ranks must replay the same widths even though only the
+                // owner performs verification and prefix selection.
+                auto& graph=rows==4 ? (proposals?w.direct_spec_four:w.direct_four)
+                                    : (proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify);
+                launched=mapped_->launch(graph,stream,52*4,step);
+            }
             else
 #endif
             if (!peer_)
@@ -667,7 +671,7 @@ public:
         direct_=direct!=nullptr;
         if (peer_) {
 #if defined(__HIPCC__)
-            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,scratch*hidden,direct);
+            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,(wide_?scratch:block)*hidden,direct);
 #else
             if (device_target_) throw std::invalid_argument("device TP2 requires HIP UMA");
 #endif
@@ -727,7 +731,7 @@ public:
         for (;;) {
             Command cmd{};
             peer_->receive(std::as_writable_bytes(std::span(&cmd,1)));
-            if (!cmd.rows || cmd.rows>(device_target_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
+            if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
                 (cmd.start && (cmd.start<=start || cmd.start>start+rows)))
                 throw std::runtime_error("invalid Muse TP2 frontier");
             if (device_target_) {

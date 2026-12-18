@@ -152,7 +152,7 @@ int main(int argc, char** argv) try {
             peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
         }
         if (rank) {
-            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct);
+            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct,false,wide);
             run_peer(*follower);
             return 0;
         }
