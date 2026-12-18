@@ -1,0 +1,106 @@
+#include "strix/deepseek41/serve/cuda_batch_forward.hpp"
+#include "strix/serve/engine.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
+#include <iostream>
+#include <thread>
+
+namespace sv = strix::serve;
+using Bridge = strix::deepseek41::serve::CudaBatchForward;
+static void check(bool condition) {
+    if (!condition) throw std::runtime_error("CUDA bridge contract failed");
+}
+std::shared_ptr<const sv::BpeTokenizer> byte_tokenizer() {  // bytes, no merges: one token per byte; the chat specials
+    std::vector<std::string> tokens;
+    std::vector<std::int32_t> types;
+    int extra = 0;
+    for (int b = 0; b < 256; ++b) {
+        int cp = b;
+        const bool direct = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+        if (!direct) cp = 256 + extra++;
+        std::string s;
+        if (cp < 0x80) s.push_back(static_cast<char>(cp));
+        else { s.push_back(static_cast<char>(0xC0 | (cp >> 6))); s.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+        tokens.push_back(s);
+        types.push_back(1);
+    }
+    for (const char* special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}) { tokens.push_back(special); types.push_back(3); }
+    for (const char* special : {"<tool_call>", "</tool_call>", "<think>", "</think>"}) { tokens.push_back(special); types.push_back(4); }
+    return sv::BpeTokenizer::from_parts(std::move(tokens), std::move(types), {}, "qwen35");
+}
+
+// Deterministic next-id function. The next input must match the preceding
+// committed output, including after a wrong draft and after slot reuse.
+int main(int argc, char**) {
+    Bridge b;
+    b.slots = 4;
+    b.rows = 16;
+    b.chunk = 4;
+    std::array<unsigned, 4> next{};
+    std::vector<Bridge::Group> staged;
+    unsigned width = 0, pieces = 0, drafts = 0;
+    b.ingest = [&](unsigned i, Bridge::Ids ids, bool first, Bridge::Ids, bool) {
+        if (!first) ++pieces;
+        return next[i] = argc > 1 ? 'A' : ids.back() + 1;
+    };
+    b.forward = [&](std::span<const Bridge::Group> groups, Bridge::Ids ids, std::span<unsigned> top) {
+        staged.assign(groups.begin(), groups.end());
+        width = std::max(width, unsigned(groups.size()));
+        unsigned at = 0;
+        for (auto g : groups) {
+            check(ids[at] == next[g.lane]);
+            for (unsigned j = 0; j < g.rows; ++j, ++at) top[at] = ids[at] + 1;
+        }
+    };
+    b.keep = [&](Bridge::Ids kept) {
+        for (unsigned i = 0; i < kept.size(); ++i) next[staged[i].lane] += kept[i];
+    };
+    if (argc > 1) {
+        b.listen(byte_tokenizer(), "127.0.0.1", 0, "test", 1);
+        return 0;
+    }
+    b.draft = [&](unsigned lane, unsigned anchor, unsigned room, auto& ids, auto& probs) {
+        check(anchor == next[lane]);
+        ++drafts;
+        for (unsigned j = 1; j <= room; ++j) {
+            ids.push_back(anchor + j + unsigned(j == 2));
+            probs.push_back(0.99);
+        }
+    };
+    // Check a fresh packed prompt transaction separately from long tiled prompts.
+    b.reset = [&](unsigned lane) { next[lane] = lane + 1; };
+    const unsigned a[] = {1, 2, 3}, c[] = {2, 3};
+    const sv::CohortPrompt group[] = {{0, a}, {1, c}};
+    b.prefill_group(group);
+    check(b.prefill_top(0) == 4 && b.prefill_top(1) == 4);
+    width = 0;
+    // A cached request resumes at a sealed tile and still runs its suffix.
+    b.lookup = [](unsigned, Bridge::Ids prompt) { return prompt.front() == 20 ? 4U : 0U; };
+    sv::GenerationQueue q;
+    std::vector<std::shared_ptr<sv::GenerationTicket>> jobs;
+    for (unsigned i = 0; i < 7; ++i) {
+        sv::GenerationJob job;
+        job.prompt.assign(9, i * 10);
+        job.max_tokens = i + 5;
+        jobs.push_back(q.submit(std::move(job)));
+    }
+    std::thread worker([&] { b.run(q); });
+    for (unsigned i = 0; i < jobs.size(); ++i) {
+        std::vector<unsigned> out;
+        bool done = false;
+        while (!done) {
+            auto part = jobs[i]->wait(std::chrono::seconds(2), done);
+            out.insert(out.end(), part.begin(), part.end());
+        }
+        check(jobs[i]->stats().cached_tokens == (i == 2 ? 4U : 0U));
+        check(jobs[i]->stats().prompt_tokens == 9);
+        check(jobs[i]->error().empty() && out.size() == i + 5);
+        for (unsigned j = 0; j < out.size(); ++j) check(out[j] == i * 10 + j + 1);
+    }
+    q.shutdown();
+    worker.join();
+    std::cout << "width=" << width << " continuations=" << pieces << " drafts=" << drafts << std::endl;
+    check(width > 1 && pieces && drafts);
+    bool refused = false;
+    try { b.commit({}); } catch (const std::logic_error&) { refused = true; }
+    check(refused);
+}

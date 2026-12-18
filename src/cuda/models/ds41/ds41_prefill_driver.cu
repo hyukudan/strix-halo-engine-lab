@@ -4175,7 +4175,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             used[slot] = true;
             const auto& q = m.sequences[slot];
             const auto pos = slot ? q.last_T : P;
-            require(pos && rows <= o.max_positions - pos, "slot context overflow");
+            require((io.fresh_slices ? pos == 0 : pos != 0) && rows <= o.max_positions - pos,
+                    "invalid slot frontier or context overflow");
             end_position = std::max(end_position, pos + rows);
             hashers.insert(hashers.end(), rows, slot ? q.hasher.get() : m.hasher.get());
         }
@@ -5396,6 +5397,22 @@ void CudaPrefill::seed_slot(unsigned slot) {
     dst.last_tokens = src.last_tokens;
     dst.last_step_rows = 0;
     std::swap(dst.hasher, m.hasher);
+}
+
+void CudaPrefill::resume_prompt(std::uint32_t slot) {
+    auto& m = *impl_;
+    require(!m.sequence && slot && slot < m.sequences.size(), "invalid prompt slot");
+    auto& src = m.sequences[slot];
+    auto& dst = m.seq0();
+    require(src.last_T && !src.last_step_rows, "resume requires committed prompt rows");
+    dst.attn->seed_slot(*src.attn, src.last_T, m.st);
+    dst.last_T = src.last_T;
+    dst.last_next = src.last_next;
+    dst.last_tokens.swap(src.last_tokens);
+    dst.has_splice = false;
+    m.last_step_rows = 0;
+    m.last_row = 0;
+    std::swap(src.hasher, m.hasher);
 }
 
 void CudaPrefill::commit_slice(DecodeSlice slice, unsigned offset, unsigned kept, unsigned next) {

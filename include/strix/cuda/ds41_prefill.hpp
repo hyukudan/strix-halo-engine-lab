@@ -462,7 +462,8 @@ struct CudaStepIo {
     // Outside capture, immediately before the final target row is downloaded.
     std::function<void(float*, unsigned, cudaStream_t)> transform_last_row;
     session::EmbedSplice embeds{};  // relative to this window
-    std::span<const DecodeSlice> slices{};  // packed decode only, in token order
+    std::span<const DecodeSlice> slices{};  // packed rows in token order
+    bool fresh_slices = false;  // all lanes reset, first short prompt pass
 };
 
 struct CudaStepSections {
@@ -585,6 +586,9 @@ public:
     // Selecting another slot synchronizes the stream; outputs of the last step (stream_view) stay valid until the next step.
     void set_sequences(std::uint32_t count, bool share_workspace = false);
     void seed_slot(std::uint32_t slot);
+    // Move the compact lane back into the full prompt ring for its next tile.
+    // The slot cannot decode again until seed_slot returns the history.
+    void resume_prompt(std::uint32_t slot);
     void commit_slice(DecodeSlice slice, std::uint32_t offset, std::uint32_t kept, std::uint32_t next);
     void select_sequence(std::uint32_t slot);
     [[nodiscard]] std::uint32_t sequences() const noexcept;
