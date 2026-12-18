@@ -111,6 +111,33 @@ int main(int argc, char** argv) try {
         }
     }
     require(weight::fractional_q4(1,.00390625F,1) == 1,"bf16 tie");
+    {
+        PackedSelector selector;
+        for (unsigned i=0;i<selector.ids.size();++i) selector.ids[i]=255-i;
+        for (unsigned i=0;i<16;++i) selector.edges[256+i*16+i]=100.F;
+        std::array<spec::DraftFeatures,2> features{};
+        selector.forecast(features,{});
+        require(features[0].confidence==0.0625 && features[1].confidence>0.99,"selector forecasts");
+        const auto rng=spec::ExactCounter({41,1,0});
+        const auto chain=selector.propose(12,2,TokenSamplingPolicy{1.F},rng);
+        require(chain.q.size()==2 && chain.q[0].support().size()==16 &&
+                chain.q[0].mass(255)==spec::ExactDistribution::denominator/16 &&
+                chain.tokens[1]+16==chain.tokens[0] &&
+                chain.q[1].mass(chain.tokens[1])==spec::ExactDistribution::denominator,
+                "sampled predecessor must choose its own conditional row");
+        const auto greedy=selector.propose(12,2,{},rng);
+        require(greedy.tokens==std::vector<unsigned>{255,239},"greedy selector path");
+        std::array<float,37> flat{};
+        const auto law=head_law(flat,{},TokenSamplingPolicy{1.F});
+        require(law.support().size()==37,"full target support");
+        bool fallback=false;
+        for (unsigned i=0;i<256;++i) {
+            const auto full=select_bonus(law,rng.key,i,false);
+            require(full==select_bonus(law,rng.key,i,true),"deferred bonus identity");
+            fallback|=full>=16;
+        }
+        require(fallback,"exercise bonus beyond first sixteen ids");
+    }
     std::array<std::uint32_t,15> draft{};
     std::array<std::uint32_t,16> target{};
     require(spec::greedy_verified_rows(draft,target,16) == 16,"bonus");

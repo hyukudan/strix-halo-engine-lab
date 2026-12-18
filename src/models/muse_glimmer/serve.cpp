@@ -83,7 +83,8 @@ int main(int argc, char** argv) try {
     serve::HttpServerConfig http;
     bool check = false, plain = false;
     unsigned slots = 1, rank = 0;
-    bool ranked = false, device_target = false;
+    bool ranked = false, device_target = false, adaptive = false, wide = false;
+    auto prices=packed_prices();
     std::string address, tier = "exact";
     auto number = [](std::string_view text, unsigned limit) {
         unsigned n = 0;
@@ -94,12 +95,23 @@ int main(int argc, char** argv) try {
     };
     for (int i=1; i<argc; ++i) {
         const std::string arg = argv[i];
+        if (arg=="--adaptive-draft") { adaptive=true; continue; }
+        if (arg=="--wide-prefill") { wide=true; continue; }
         if (arg=="--device-target") { device_target=true; continue; }
         if (arg=="--no-drafter") { plain = true; continue; }
         if (arg=="--check-template") { check = true; continue; }
         if (++i==argc) throw std::invalid_argument("missing value for "+arg);
         const std::string value = argv[i];
         if (arg=="--model") model = value;
+        else if (arg=="--window-ms") {
+            std::ifstream in(value);
+            for (unsigned r=1;r<=16;++r)
+                if (!(in>>prices[r]) || !(prices[r]>0 && std::isfinite(prices[r])))
+                    throw std::invalid_argument("--window-ms expects 16 positive complete round times");
+            std::string extra;
+            if (in>>extra) throw std::invalid_argument("extra --window-ms entries");
+            adaptive=true;
+        }
         else if (arg=="--drafter") draft = value;
         else if (arg=="--port") http.port = static_cast<std::uint16_t>(number(value,65535));
         else if (arg=="--slots") slots = number(value,65535);
@@ -168,7 +180,8 @@ int main(int argc, char** argv) try {
     }
     std::cerr << "Muse BASE, " << slots << " slot(s), draft "
               << (draft.empty() ? "off" : draft.string()) << '\n';
-    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct);
+    if ((adaptive || wide) && !device_target) throw std::invalid_argument("device options require --device-target");
+    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices);
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
     for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
     serve::GenerationQueue queue;
@@ -191,7 +204,7 @@ int main(int argc, char** argv) try {
     config.output_parser = [](const std::string& text,bool,const serve::Json& tools) {
         return parse_turn(text,tools);
     };
-    serve::ApiService api(config,bpe,queue,engine->context_tokens(),false);
+    serve::ApiService api(config,bpe,queue,engine->context_tokens(),engine->supports_sampling());
     serve::HttpServer server(http,[&](const auto& req,auto& res) { api.handle(req,res); });
     server.listen();
     std::cout << config.engine_description << " listening on " << server.port() << std::endl;

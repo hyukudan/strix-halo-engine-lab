@@ -1,5 +1,11 @@
 #pragma once
 #include "strix/serve/engine.hpp"
+#include "strix/spec/window_rate.hpp"
+#include "strix/spec/verify/predictable_depth.hpp"
+#include "strix/spec/verify/device_window_accept.hpp"
+#include "strix/token_sampling.hpp"
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <algorithm>
 #include <vector>
@@ -7,6 +13,96 @@
 
 namespace strix::dist { class DeviceExchange; }
 namespace strix::models::muse_glimmer {
+// Both the packed shortlist and the target head bind to the same 24-bit
+// law. Round cumulative boundaries so the final mass is exactly one.
+inline spec::ExactDistribution head_law(std::span<const float> scores,std::span<const unsigned> ids,
+                                         const TokenSamplingPolicy& policy) {
+    const auto dist=make_token_distribution(scores,ids,policy);
+    using Law=spec::ExactDistribution;
+    std::vector<Law::Entry> entries;
+    double cumulative=0;
+    unsigned previous=0;
+    for (std::size_t i=0;i<dist.tokens().size();++i) {
+        cumulative+=dist.probabilities()[i];
+        const unsigned end=i+1==dist.tokens().size()?Law::denominator:
+            static_cast<unsigned>(std::round(std::min(1.,cumulative)*Law::denominator));
+        if (end>previous) entries.push_back({dist.tokens()[i],end-previous});
+        previous=end;
+    }
+    std::ranges::sort(entries,{},&Law::Entry::token_id);
+    return Law(std::move(entries));
+}
+
+// One complete round price per target width, including the anchor.
+// Without a measured table use relative weight passes for the packed
+// projections. The five assistant layers always process the full block.
+using WindowPrices=std::array<double,17>;
+inline WindowPrices packed_prices() {
+    WindowPrices prices{};
+    for (unsigned r=1;r<=16;++r)
+        prices[r]=r/4+r%4+4.*5./52.;
+    return prices;
+}
+
+struct PackedSelector {
+    std::array<unsigned,15*16> ids{};
+    std::array<float,15*16*16> edges{};
+
+    // The modal predecessor is a forecast only. The sampled law below
+    // always uses the actual draw at the preceding position.
+    void forecast(std::span<spec::DraftFeatures> rows,TokenSamplingPolicy policy) const {
+        if (rows.size()>15) throw std::invalid_argument("Muse selector forecast depth");
+        if (policy.temperature==0) policy.temperature=1;
+        unsigned prev=0;
+        for (std::size_t j=0;j<rows.size();++j) {
+            const auto scores=std::span(edges).subspan((j*16+prev)*16,16);
+            const auto dist=make_token_distribution(scores,{},policy);
+            double peak=0,entropy=0;
+            for (double p:dist.probabilities()) {
+                peak=std::max(peak,p);
+                if (p>0) entropy-=p*std::log(p);
+            }
+            rows[j]={std::min(1.,peak),std::clamp(entropy/std::log(16.),0.,1.)};
+            prev=static_cast<unsigned>(std::ranges::max_element(scores)-scores.begin());
+        }
+    }
+
+    spec::BlockProposal propose(unsigned first,unsigned neural,const TokenSamplingPolicy& policy,
+                                spec::ExactCounter choose) const {
+        if (neural>15) throw std::invalid_argument("Muse selector proposal depth");
+        auto law=[&](std::span<const unsigned> prefix) {
+            const auto j=prefix.size();
+            auto candidates=std::span(this->ids).subspan(j*16,16);
+            std::size_t prev=0;
+            if (j) {
+                auto prior=std::span(this->ids).subspan((j-1)*16,16);
+                prev=static_cast<std::size_t>(std::ranges::find(prior,prefix.back())-prior.begin());
+                if (prev==16) throw std::logic_error("Muse predecessor missing");
+            }
+            auto scores=std::span(edges).subspan((j*16+prev)*16,16);
+            if (policy.temperature==0) return spec::ExactDistribution(candidates[static_cast<std::size_t>(std::ranges::max_element(scores)-scores.begin())]);
+            return head_law(scores,candidates,policy);
+        };
+        return spec::PredictableDepthPolicy(neural).propose(first,law,choose);
+    }
+};
+
+inline unsigned select_bonus(const spec::ExactDistribution& law,std::uint64_t key,unsigned position,bool enabled) {
+    std::vector<unsigned> tokens;
+    std::vector<double> probabilities;
+    tokens.reserve(law.support().size());
+    probabilities.reserve(law.support().size());
+    for (auto [id,mass]:law.support()) {
+        tokens.push_back(id);
+        probabilities.push_back(double(mass)/spec::ExactDistribution::denominator);
+    }
+    const spec::PreparedBonusRow row{tokens.data(),probabilities.data(),static_cast<unsigned>(tokens.size()),0};
+    const spec::BonusPolicy policy{enabled,true};
+    const auto summary=spec::capture_bonus_row<16>(row,policy);
+    return spec::resolve_window_bonus<16>(0,1,&summary,policy,key,position,
+        spec::PreparedBonusFallback{&row,policy}).bonus;
+}
+
 struct ReferenceCache {
     unsigned width = 256;
     std::vector<float> keys,values;
@@ -40,7 +136,8 @@ struct ReferenceCache {
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
                                                          dist::Transport* peer = nullptr, unsigned rank = 0, bool device_target = false,
-                                                         dist::DeviceExchange* direct = nullptr);
+                                                         dist::DeviceExchange* direct = nullptr, bool adaptive = false, bool wide = false,
+                                                         WindowPrices prices = packed_prices());
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine);
 void run_peer(serve::GenerationEngine& engine);
 }
