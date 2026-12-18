@@ -11,6 +11,10 @@ int main() {
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
     using strix::deepseek41::native_slot_budget;
+    using strix::deepseek41::native_prompt_bank;
+    using strix::deepseek41::native_prompt_width;
+    static_assert(native_prompt_bank(64) == 32 && native_prompt_bank(81) == 40);
+    static_assert(native_prompt_bank(1) == 1);
     constexpr auto off = native_slot_budget(5221, 37, false, 240);
     constexpr auto on = native_slot_budget(5221, 37, true, 240);
     static_assert(off.residents == on.residents && on.residents == 5184);
@@ -85,10 +89,10 @@ int main() {
             for (unsigned n : {1U, 8192U}) for (unsigned staged : {0U, 93U}) {
                 std::vector<unsigned> prompt(n * 6), visits(prompt.size()), loads(384);
                 for (unsigned i = 0; i < prompt.size(); ++i) prompt[i] = n == 1 ? i : ids[i % ids.size()];
-                unsigned reductions = 0;
-                strix::deepseek41::native_prompt_groups(prompt, 384, slice.first, slice.count, 60, staged,
-                    [&](auto group, const auto& masked, bool last, bool ready) {
-                        if (group.size() > (ready ? staged : 60U) || reductions) throw std::logic_error("lease");
+                unsigned reductions = 0, expected = native_prompt_bank(80);
+                strix::deepseek41::native_prompt_groups(prompt, 384, slice.first, slice.count, native_prompt_bank(80), staged,
+                    [&](auto group, const auto& masked, auto remaining, bool ready) {
+                        if (group.size() > (ready ? staged : expected) || reductions) throw std::logic_error("lease");
                         for (auto id : group) ++loads.at(id);
                         for (unsigned i = 0; i < masked.size(); ++i) {
                             if (masked[i] == 384) continue;
@@ -96,7 +100,14 @@ int main() {
                                 throw std::logic_error("slot");
                             ++visits[i];
                         }
-                        reductions += last;
+                        reductions += remaining.empty();
+                        const auto hit = [](unsigned id) { return id % 3U == 0; };
+                        expected = native_prompt_width(remaining, native_prompt_bank(80), hit);
+                        const auto batch = remaining.first(expected);
+                        const auto cold = std::count_if(batch.begin(), batch.end(), [&](auto id) { return !hit(id); });
+                        if (cold > 40 || (expected < remaining.size() && (cold != 40 || hit(remaining[expected]))))
+                            throw std::logic_error("bank capacity");
+                        return expected;
                     });
                 if (reductions != 1) return 26;
                 for (unsigned i = 0; i < prompt.size(); ++i) {

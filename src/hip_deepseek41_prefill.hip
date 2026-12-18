@@ -5658,15 +5658,23 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const auto extra = std::size_t{rows - head} * K * H;
                     if (partition_slots.n < extra) partition_slots = Dev<float>(extra);
                     if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
-                    native_prompt_groups(ids, c.n_routed_experts, first, local_experts, transient_experts, staged_prefix,
-                                         [&](auto group, const auto& masked, bool last, bool ready) {
-                        if (!ready) m.options.native->hold_union(layer, group, K, 1.0, 0, {});
+                    bool carried = false;
+                    const auto bank = native_prompt_bank(transient_experts);
+                    native_prompt_groups(ids, c.n_routed_experts, first, local_experts, bank, staged_prefix,
+                                         [&](auto group, const auto& masked, auto remaining, bool ready) {
+                        const bool last = remaining.empty();
+                        if (!ready && !carried) m.options.native->hold_union(layer, group, K, 1.0, 0, {});
                         // The lease covers every unmasked route. Snapshot again
                         // after each publication, before either view consumes it.
                         auto leased = w;
                         check(::strix::moe_core::stage_held_routes(leased.resident, local_experts, held_map.p, st),
                               "transient expert map");
                         moe.set_weights(leased);
+                        carried = !last && transient_experts > 1U;
+                        auto next = std::min<std::size_t>(bank, remaining.size());
+                        if (carried) next = m.options.native->stage_chunk(layer, remaining, st);
+                        else if (last && stage_prompt && transient_experts > 1U)
+                            m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
                         partition_ids.upload(masked, st);
                         const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
                             for (unsigned r = 0; r < input.rows; r += MC) {
@@ -5681,7 +5689,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         };
                         run(a, 0U, dst_a);
                         run(b, a.rows, dst_b);
-                        m.options.native->advance(layer, st, true);
+                        if (carried) m.options.native->join_chunk(st);
+                        else m.options.native->advance(layer, st, true);
+                        return next;
                     });
                 };
 #endif

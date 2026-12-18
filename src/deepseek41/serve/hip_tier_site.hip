@@ -90,8 +90,7 @@ struct HipTierSite::State {
     std::mutex boundary;
     ::strix::tier::Protection protection;
     unsigned prompt_experts = 0, prompt_prefix = 0;
-    unsigned prompt_room = 0;
-    std::vector<std::int32_t> prompt_ahead;
+    unsigned prompt_pending = layers;
     unsigned prompt_full = 0, prompt_split = 0, prompt_refused = 0;
     unsigned long long* heat = nullptr;
     std::string save_path, sha;
@@ -537,51 +536,36 @@ unsigned HipTierSite::prompt_experts() const { return state_->prompt_experts; }
 // capacity refusal changes no holds, so a conservative demand pass is safe.
 void HipTierSite::stage_prompt(unsigned layer) {
     auto& s = *state_;
-    if (s.loading.valid() || (s.held != layers && s.held != layer)) throw std::logic_error("overlapping prompt leases");
+    if (s.prompt_pending == layer) return; // already started by the previous MoE pass
+    if (s.loading.valid() || s.staged != layers || (s.held != layers && s.held + 1U != layer))
+        throw std::logic_error("overlapping prompt leases");
+    s.prompt_pending = layer;
     s.prompt_prefix = 0;
     s.loading = std::async(std::launch::async, [&s, layer] {
         require_hip(hipSetDevice(s.device));
         std::lock_guard lock(s.boundary);
         const auto present = s.prompt_residents(layer);
+        std::array<unsigned, experts> local{};
+        std::iota(local.begin(), local.begin() + s.local_count, 0U);
+        const auto width = native_prompt_width(std::span(local).first(s.local_count),
+            native_prompt_bank(s.prompt_experts), [&](unsigned id) { return present[id]; });
         std::array<std::int32_t, experts> ids{};
-        // The carried prefix is already present, but still occupies spares.
-        const auto carried = std::exchange(s.prompt_ahead, {});
-        unsigned width = 0, misses = static_cast<unsigned>(carried.size());
-        for (; width < s.local_count; ++width) {
-            if (!present[width] && ++misses > s.prompt_experts) break;
-            ids[width] = static_cast<std::int32_t>(width);
-        }
-        // Each borrowed id gets one demand. Asking again would train the
-        // promotion policy on a scheduling detail instead of route reuse.
-        std::vector<std::int32_t> demand;
-        std::set_difference(ids.begin(), ids.begin() + width, carried.begin(), carried.end(),
-                            std::back_inserter(demand));
-        const auto status = demand.empty() ? TS_OK :
-            s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
-                               demand.data(), static_cast<int>(demand.size()));
+        std::iota(ids.begin(), ids.begin() + s.local_count, 0);
+        const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                                               ids.data(), static_cast<int>(width));
         if (status == TS_E_CAPACITY) {
-            if (s.held == layer) {
-                require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(layer), nullptr, 0));
-                s.held = layers;
-            }
             ++s.prompt_refused;
             return;
         }
         require_ts(status);
-        if (!carried.empty())
-            require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(layer),
-                                          ids.data(), static_cast<int>(width)));
-        s.prompt_room = s.prompt_experts - std::min(misses, s.prompt_experts);
         s.prompt_prefix = width;
-        s.held = layer;
-        s.partial_hold = width != s.local_count;
-        if (s.partial_hold) ++s.prompt_split;
+        s.staged = layer;
+        if (width < s.local_count) ++s.prompt_split;
         else ++s.prompt_full;
 #ifdef STRIX_TS_PROMPT_LANDINGS
         // The landing queue is separate from slot ownership. Submit the
         // overflow while this prefix runs. Demand joins matching reads.
-        if (s.partial_hold) {
-            std::iota(ids.begin() + width, ids.end(), static_cast<std::int32_t>(width));
+        if (width < s.local_count) {
             require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer), ids.data() + width,
                                                static_cast<int>(s.local_count - width)));
         }
@@ -591,34 +575,51 @@ void HipTierSite::stage_prompt(unsigned layer) {
 unsigned HipTierSite::join_prompt(unsigned layer) {
     auto& s = *state_;
     s.loading.get();
-    if (s.prompt_prefix && s.held != layer) throw std::logic_error("wrong prompt lease");
+    std::lock_guard lock(s.boundary);
+    if (s.prompt_pending != layer || (s.prompt_prefix && s.staged != layer))
+        throw std::logic_error("wrong prompt lease");
+    // advance already fenced the previous consumer. Its hold stayed live
+    // through attention so the producer never had to wait at the boundary.
+    if (s.held != layers)
+        require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(s.held), nullptr, 0));
+    s.held = std::exchange(s.staged, layers);
+    s.partial_hold = s.prompt_prefix && s.prompt_prefix < s.local_count;
+    s.prompt_pending = layers;
     return s.prompt_prefix;
+}
+// make_resident protects the previous hold throughout the transfer and
+// replaces it on success. No further cache mutation is allowed until both
+// the old GPU consumer and this single producer have finished.
+unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> remaining, void* stream) {
+    auto& s = *state_;
+    if (s.held != layer || s.loading.valid() || remaining.empty()) throw std::logic_error("invalid prompt handoff");
+    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream))); // private map is complete
+    std::lock_guard lock(s.boundary);
+    const auto present = s.prompt_residents(layer);
+    const auto bank = native_prompt_bank(s.prompt_experts);
+    const auto width = native_prompt_width(remaining, bank, [&](unsigned id) {
+        return present.at(id - s.first_expert);
+    });
+    std::vector<std::int32_t> demand;
+    for (auto id : remaining.first(width)) demand.push_back(static_cast<std::int32_t>(id - s.first_expert));
+    s.loading = std::async(std::launch::async, [&s, layer, demand = std::move(demand)] {
+        require_hip(hipSetDevice(s.device));
+        std::lock_guard guard(s.boundary);
+        require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                                      demand.data(), static_cast<int>(demand.size())));
+    });
+    return width;
+}
+void HipTierSite::join_chunk(void* stream) {
+    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+    state_->loading.get();
 }
 void HipTierSite::lookahead_prompt(unsigned layer, unsigned end, void* stream) {
     auto& s = *state_;
-    // A whole-layer hold protects all its slots and table entries. Only
-    // unused spares can be leased by the next layer during this MoE pass.
-    // advance joins this work before releasing the current layer.
-    if (s.prompt_prefix == s.local_count && s.prompt_room && layer + 1U < end) {
-        // A merged keep can trigger a whole-table upload. The current
-        // kernels use a private snapshot, completed before any publication.
-        require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
-        s.loading = std::async(std::launch::async, [&s, next = layer + 1U] {
-            require_hip(hipSetDevice(s.device));
-            std::lock_guard lock(s.boundary);
-            const auto present = s.prompt_residents(next);
-            std::vector<std::int32_t> ahead;
-            for (unsigned e = 0; e < s.local_count && ahead.size() < s.prompt_room; ++e)
-                if (!present[e]) ahead.push_back(static_cast<std::int32_t>(e));
-            if (ahead.empty()) return;
-            const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(next),
-                                                   ahead.data(), static_cast<int>(ahead.size()));
-            if (status == TS_E_CAPACITY) return;
-            require_ts(status);
-            s.prompt_ahead = std::move(ahead);
-            s.staged = next;
-        });
-    }
+    if (s.held != layer || s.prompt_experts < 2U || layer + 1U >= end) return;
+    // Finish the private snapshot before the producer publishes a new map.
+    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+    stage_prompt(layer + 1U);
 }
 void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                              std::span<const unsigned> predictions) {
@@ -697,6 +698,9 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
 void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     auto& s = *state_;
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+    // A dense successor owns the other bank. Defer the host join until
+    // its routes are consumed, letting I/O overlap the next attention.
+    if (s.prompt_pending != layers) return;
     if (s.loading.valid()) s.loading.get();
     std::lock_guard lock(s.boundary);
     if (partial && s.held == layers) return; // empty replay cone
@@ -718,7 +722,7 @@ void HipTierSite::drain(void* stream) noexcept {
     }
     std::lock_guard lock(s.boundary);
     s.retiring.clear();
-    s.prompt_ahead.clear();
+    s.prompt_pending = layers;
     if (s.held == layers && s.staged == layers) return;
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
