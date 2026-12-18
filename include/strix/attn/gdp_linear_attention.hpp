@@ -1,0 +1,116 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <span>
+#include <stdexcept>
+#include <vector>
+namespace strix::attn {
+namespace gdp {
+using Row = std::span<const float>;
+inline float sigmoid(float x) {
+    return 1.f / (1.f + std::exp(-x));
+}
+inline float silu(float x) {
+    return x * sigmoid(x);
+}
+struct Geometry {
+    unsigned heads, key, value, taps, reflections;
+    float decay_floor, eps;
+};
+// One state per layer and sequence. Convolution history is channel-major, oldest first.
+class State {
+    Geometry g;
+    std::vector<float> memory, history;
+
+  public:
+    explicit State(Geometry dims) : g(dims) {
+        if (!g.heads || !g.key || !g.value || !g.taps || !g.reflections || !(g.eps > 0) ||
+            !(g.decay_floor <= 0))
+            throw std::invalid_argument("GDP geometry");
+        if (memory.max_size() / g.heads / g.key < g.value ||
+            history.max_size() / g.heads / g.taps < 2ULL * g.key + g.value)
+            throw std::length_error("GDP state size");
+        memory.resize(std::size_t(g.heads) * g.key * g.value);
+        history.resize(std::size_t(g.heads) * (2ULL * g.key + g.value) * g.taps);
+    }
+    Row recurrent() const { return memory; }
+    // Projected Q,K,V per head, depthwise kernel per channel. Draft convention:
+    // each reflection has its own beta and uses the same normalized key and value.
+    std::vector<float> step(Row qkv, Row kernel, Row beta, Row decay, Row a_log, Row dt_bias, Row gate,
+                            Row norm) {
+        const std::size_t k = g.key, v = g.value, h = g.heads, t = g.taps, width = 2 * k + v;
+        if (qkv.size() != h * width || kernel.size() != history.size() || beta.size() != h * g.reflections ||
+            decay.size() != h || a_log.size() != h || dt_bias.size() != h || gate.size() != h * v ||
+            norm.size() != v)
+            throw std::invalid_argument("GDP operands");
+        std::vector<float> x(qkv.size()), out(h * v);
+        for (std::size_t c = 0; c < x.size(); ++c) {
+            auto p = history.data() + c * t;
+            std::move(p + 1, p + t, p);
+            p[t - 1] = qkv[c];
+            for (std::size_t j = 0; j < t; ++j)
+                x[c] += p[j] * kernel[c * t + j];
+            x[c] = silu(x[c]);
+        }
+        for (std::size_t b = 0; b < h; ++b) {
+            auto q = x.data() + b * width, key = q + k, val = key + k;
+            for (auto row : {q, key}) {
+                float ss = g.eps;
+                for (std::size_t i = 0; i < k; ++i)
+                    ss += row[i] * row[i];
+                for (std::size_t i = 0; i < k; ++i)
+                    row[i] /= std::sqrt(ss);
+            }
+            float dt = decay[b] + dt_bias[b];
+            float softplus = std::max(dt, 0.f) + std::log1p(std::exp(-std::abs(dt)));
+            float retain = std::exp(std::max(g.decay_floor, -std::exp(a_log[b]) * softplus));
+            float ss = 0;
+            for (std::size_t j = 0; j < v; ++j) {
+                auto s = memory.data() + (b * v + j) * k;
+                for (std::size_t i = 0; i < k; ++i)
+                    s[i] *= retain;
+                for (unsigned r = 0; r < g.reflections; ++r) {
+                    float delta = val[j];
+                    for (std::size_t i = 0; i < k; ++i)
+                        delta -= key[i] * s[i];
+                    delta *= sigmoid(beta[b * g.reflections + r]);
+                    for (std::size_t i = 0; i < k; ++i)
+                        s[i] += key[i] * delta;
+                }
+                auto &y = out[b * v + j];
+                for (std::size_t i = 0; i < k; ++i)
+                    y += q[i] * s[i];
+                y /= std::sqrt(static_cast<float>(k));
+                ss += y * y;
+            }
+            for (std::size_t j = 0; j < v; ++j)
+                out[b * v + j] *=
+                    norm[j] * silu(gate[b * v + j]) / std::sqrt(ss / static_cast<float>(v) + g.eps);
+        }
+        return out;
+    }
+};
+} // namespace gdp
+// Softmax read and bounded-forget sigmoid write, lane-major FP32 reference.
+inline std::vector<float> wide_residual(std::span<float> lanes, gdp::Row read, gdp::Row write,
+                                        gdp::Row retention, gdp::Row update, float max_forget) {
+    const auto n = read.size();
+    if (!n || update.empty() || lanes.size() != n * update.size() || write.size() != n ||
+        retention.size() != n || !(max_forget >= 0 && max_forget <= 1))
+        throw std::invalid_argument("residual geometry");
+    auto peak = *std::max_element(read.begin(), read.end());
+    float total = 0;
+    for (float x : read)
+        total += std::exp(x - peak);
+    std::vector<float> result(update.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        float weight = std::exp(read[i] - peak) / total;
+        for (std::size_t j = 0; j < update.size(); ++j) {
+            auto &x = lanes[i * update.size() + j];
+            result[j] += weight * x;
+            x = (1 - max_forget * gdp::sigmoid(-retention[i])) * x + gdp::sigmoid(write[i]) * update[j];
+        }
+    }
+    return result;
+}
+} // namespace strix::attn
