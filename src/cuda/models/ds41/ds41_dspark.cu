@@ -321,7 +321,8 @@ __device__ __forceinline__ void unpack8(const uint4 q, float (&out)[8]) {
         out[2U * k + 1U] = f16_device(static_cast<std::uint16_t>(w[k] >> 16U));
     }
 }
-__global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned step) {
+template<bool export_scores = false>
+__global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned step, float* scores = nullptr) {
     __shared__ float values[8];
     __shared__ unsigned ids[8];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
@@ -343,6 +344,9 @@ __global__ __launch_bounds__(256) void markov_pass_kernel(HeadView v, unsigned s
         for (unsigned k = 0; k < 8U; ++k) acc = acc + h[k] * e[k];
         acc = butterfly(acc);
         const float value = head_logit(v, step, j) + acc;
+        if constexpr (export_scores) {
+            if (lane == 0U) scores[j] = value;
+        }
         if (better(value, id, best, best_id)) { best = value; best_id = id; }
     }
     if (lane == 0U) { values[wave] = best; ids[wave] = best_id; }
@@ -979,7 +983,7 @@ struct CudaDrafter::Impl {
                    extra_capacity, params_dev.get() + lane, 0U, extra_ids.get(), transition_token_embedding.get(),
                    markov_head.get(), tokens.get() + lane * (block_size + 1U), markov.get(), best_values.get(), best_ids.get()};
         for (std::uint32_t i = 0; i < rows; ++i) {
-            markov_pass_kernel<<<markov_blocks, 256, 0, st>>>(h, i);
+            markov_pass_kernel<false><<<markov_blocks, 256, 0, st>>>(h, i);
             markov_pick_kernel<<<1, markov_blocks, 0, st>>>(h, i);
         }
         launch_check("dspark markov");
@@ -1239,6 +1243,31 @@ void CudaDrafter::launch_step(Impl& m, bool keep_logits, Draft& out, std::uint32
         STRIX_CUDA_CHECK(cudaGraphLaunch(m.graph, m.st));
     } else {
         enqueue_draft_step(m, keep_logits, out, head_rows, pass);
+    }
+}
+
+void CudaDrafter::sample_markov(unsigned anchor, unsigned depth, CudaDraftTimes* times, const SampleRow& select) {
+    auto& m = *impl_;
+    // Reuse the normal forward and its resident pre-bias logits. The sampled
+    // pass replaces every predecessor before scoring its successor.
+    (void)draft(anchor, false, times, depth);
+    const auto vocabulary_rows = vocabulary();
+    std::vector<unsigned> ids(vocabulary_rows.size());
+    for (unsigned j = 0; j < ids.size(); ++j) ids[j] = vocabulary_rows.id(j);
+    DeviceBuffer<float> scores(ids.size());
+    std::vector<float> host(ids.size());
+    HeadView h{m.logits.get(), m.core, 0U, m.logits_extra.get(), m.extra_capacity, m.params_dev.get(),
+               0U, m.extra_ids.get(), m.transition_token_embedding.get(), m.markov_head.get(),
+               m.tokens.get(), m.markov.get(), m.best_values.get(), m.best_ids.get()};
+    for (unsigned i = 0; i < depth; ++i) {
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.tokens.get()+i, &anchor, sizeof(anchor), cudaMemcpyHostToDevice, m.st));
+        markov_pass_kernel<true><<<markov_blocks, 256, 0, m.st>>>(h, i, scores.get());
+        launch_check("sampled Markov scores");
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(host.data(), scores.get(), host.size()*sizeof(float), cudaMemcpyDeviceToHost, m.st));
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
+        anchor = select(host, ids);
+        if (anchor == vocab) break;
+        if (anchor > vocab) throw std::invalid_argument("invalid sampled DSpark token");
     }
 }
 
