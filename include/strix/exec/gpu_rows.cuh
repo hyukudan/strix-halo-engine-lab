@@ -12,6 +12,8 @@
 #include "strix/weight/formats/scalar_float.hpp"
 #include <algorithm>
 #include <cmath>
+#include <thrust/execution_policy.h>
+#include <thrust/sort.h>
 
 #include <span>
 #include <stdexcept>
@@ -44,10 +46,12 @@ template <class T = float> struct Buffer {
             throw std::invalid_argument("row size");
         check(STRIX_ROWS_API(Memcpy)(p, x.data(), x.size_bytes(), STRIX_ROWS_API(MemcpyHostToDevice)));
     }
-    std::vector<T> get() const {
-        std::vector<T> x(n);
+    std::vector<T> get(size_t count = 0) const {
+        if (count > n)
+            throw std::out_of_range("row read");
+        std::vector<T> x(count ? count : n);
         check(STRIX_ROWS_API(GetLastError)());
-        check(STRIX_ROWS_API(Memcpy)(x.data(), p, n * sizeof(T), STRIX_ROWS_API(MemcpyDeviceToHost)));
+        check(STRIX_ROWS_API(Memcpy)(x.data(), p, x.size() * sizeof(T), STRIX_ROWS_API(MemcpyDeviceToHost)));
         return x;
     }
 };
@@ -205,11 +209,9 @@ struct Cache {
             if (n > top) {
                 Buffer<> a(iq), b(weights), s(n);
                 index_scores<<<(n + 255) / 256, 256>>>(index.p, a.p, b.p, s.p, n, m, weights.size());
-                auto scores = s.get();
-                std::partial_sort(ids.begin(), ids.begin() + top, ids.end(), [&](unsigned i, unsigned j) {
-                    return scores[i] == scores[j] ? i < j : scores[i] > scores[j];
-                });
-                ids.resize(top);
+                Buffer<unsigned> ranked(ids);
+                thrust::stable_sort_by_key(thrust::device, s.p, s.p + n, ranked.p, thrust::greater<float>());
+                ids = ranked.get(top);
             }
         }
         if (ids.size() != std::min(n, top) || *std::max_element(ids.begin(), ids.end()) >= n)
@@ -325,12 +327,15 @@ inline Vec project(Row matrix, Row x, unsigned rows, float clamp = -1) {
     matvec<Layout::dense><<<rows, 256>>>(a.p, b.p, y.p, x.size(), rows, clamp);
     return y.get();
 }
-template <Layout L> Vec expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp) {
+template <Layout L>
+void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
     static_assert(L != Layout::dense);
     if (!hidden || x.empty() || x.size() % 32 || hidden % 32 || bytes.size() != x.size() / 32 * hidden * 34)
         throw std::invalid_argument("expert shape");
     Buffer<Byte> w(bytes);
-    Buffer<> input(x), act(hidden), out(x.size());
+    if (out.n != x.size())
+        throw std::invalid_argument("expert output");
+    Buffer<> input(x), act(hidden);
 #ifndef __HIPCC__
     if constexpr (L == Layout::planar) {
         if (hidden % 64 == 0 && x.size() % 64 == 0) {
@@ -343,13 +348,18 @@ template <Layout L> Vec expert(std::span<const Byte> bytes, Row x, unsigned hidd
             route.inter = hidden;
             route.limit = clamp;
             check(cuda::core::enqueue_mxfp4_squared_row(route, nullptr));
-            return out.get();
+            return;
         }
     }
 #endif
     matvec<L><<<hidden, 256>>>(w.p, input.p, act.p, x.size(), hidden, clamp);
     matvec<L><<<x.size(), 256>>>(w.p + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
-    return out.get();
+}
+static __global__ void accumulate(float *result, const float *y, unsigned n, float scale,
+                                  const float *weights, unsigned i) {
+    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n)
+        result[j] += scale * weights[i] * y[j];
 }
 static __global__ void route(float *logits, const float *bias, unsigned n, unsigned k, unsigned *ids,
                              float *weights) {
@@ -381,16 +391,17 @@ Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidde
     Buffer<unsigned> ids(k);
     route<<<1, 1>>>(l.p, b.p, logits.size(), k, ids.p, w.p);
     auto order = ids.get();
-    auto weights = w.get();
-    Vec result(z.size());
+    Buffer<> result(z.size()), y(z.size());
+    result.zero();
     for (unsigned i = 0; i < k; i++) {
         auto bytes = fetch(order[i]);
-        auto v = layout == Layout::planar ? expert<Layout::planar>(bytes, z, hidden, clamp)
-                                          : expert<Layout::b17>(bytes, z, hidden, clamp);
-        for (unsigned j = 0; j < z.size(); j++)
-            result[j] += scale * weights[i] * v[j];
+        if (layout == Layout::planar)
+            expert<Layout::planar>(bytes, z, hidden, clamp, y);
+        else
+            expert<Layout::b17>(bytes, z, hidden, clamp, y);
+        accumulate<<<(z.size() + 255) / 256, 256>>>(result.p, y.p, z.size(), scale, w.p, i);
     }
-    return result;
+    return result.get();
 }
 static __global__ void accept(const unsigned *drafts, unsigned n, const unsigned *target,
                               const unsigned *stop, spec::DeviceAcceptSlot *slot) {
