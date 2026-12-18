@@ -16,11 +16,16 @@ inline float silu(float x) {
 struct Geometry {
     unsigned heads, key, value, taps, reflections;
     float decay_floor, eps;
+    bool separate_reflections = false;
 };
 // One state per layer and sequence. Convolution history is channel-major, oldest first.
 class State {
     Geometry g;
     std::vector<float> memory, history;
+
+    std::size_t channels() const {
+        return g.key + (std::size_t(g.key) + g.value) * (g.separate_reflections ? g.reflections : 1U);
+    }
 
   public:
     explicit State(Geometry dims) : g(dims) {
@@ -28,20 +33,21 @@ class State {
             !(g.decay_floor <= 0))
             throw std::invalid_argument("GDP geometry");
         if (memory.max_size() / g.heads / g.key < g.value ||
-            history.max_size() / g.heads / g.taps < 2ULL * g.key + g.value)
+            history.max_size() / g.heads / g.taps < channels())
             throw std::length_error("GDP state size");
         memory.resize(std::size_t(g.heads) * g.key * g.value);
-        history.resize(std::size_t(g.heads) * (2ULL * g.key + g.value) * g.taps);
+        history.resize(std::size_t(g.heads) * (channels()) * g.taps);
     }
     Row recurrent() const { return memory; }
     // Projected Q,K,V per head, depthwise kernel per channel. Draft convention:
-    // each reflection has its own beta and uses the same normalized key and value.
+    // per head [Q, K..., V...], optional distinct K/V and per-head norm gains.
     std::vector<float> step(Row qkv, Row kernel, Row beta, Row decay, Row a_log, Row dt_bias, Row gate,
                             Row norm) {
-        const std::size_t k = g.key, v = g.value, h = g.heads, t = g.taps, width = 2 * k + v;
+        const std::size_t k = g.key, v = g.value, h = g.heads, t = g.taps, width = channels();
+        const auto copies = g.separate_reflections ? g.reflections : 1U;
         if (qkv.size() != h * width || kernel.size() != history.size() || beta.size() != h * g.reflections ||
             decay.size() != h || a_log.size() != h || dt_bias.size() != h || gate.size() != h * v ||
-            norm.size() != v)
+            norm.size() != (g.separate_reflections ? h * v : v))
             throw std::invalid_argument("GDP operands");
         std::vector<float> x(qkv.size()), out(h * v);
         for (std::size_t c = 0; c < x.size(); ++c) {
@@ -53,8 +59,9 @@ class State {
             x[c] = silu(x[c]);
         }
         for (std::size_t b = 0; b < h; ++b) {
-            auto q = x.data() + b * width, key = q + k, val = key + k;
-            for (auto row : {q, key}) {
+            auto q = x.data() + b * width;
+            for (std::size_t a = 0; a <= copies; ++a) {
+                auto row = q + a * k;
                 float ss = g.eps;
                 for (std::size_t i = 0; i < k; ++i)
                     ss += row[i] * row[i];
@@ -70,7 +77,9 @@ class State {
                 for (std::size_t i = 0; i < k; ++i)
                     s[i] *= retain;
                 for (unsigned r = 0; r < g.reflections; ++r) {
-                    float delta = val[j];
+                    auto a = g.separate_reflections ? r : 0U;
+                    auto key = q + (1 + a) * k;
+                    float delta = q[(1 + copies) * k + a * v + j];
                     for (std::size_t i = 0; i < k; ++i)
                         delta -= key[i] * s[i];
                     delta *= sigmoid(beta[b * g.reflections + r]);
@@ -85,7 +94,7 @@ class State {
             }
             for (std::size_t j = 0; j < v; ++j)
                 out[b * v + j] *=
-                    norm[j] * silu(gate[b * v + j]) / std::sqrt(ss / static_cast<float>(v) + g.eps);
+                    norm[g.separate_reflections ? b * v + j : j] * silu(gate[b * v + j]) / std::sqrt(ss / static_cast<float>(v) + g.eps);
         }
         return out;
     }
