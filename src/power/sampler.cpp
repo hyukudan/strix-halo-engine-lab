@@ -1,4 +1,5 @@
 #include "strix/power/sampler.hpp"
+#include "strix/device/linux_dpm_boost_guard.hpp"
 
 #include "strix/env_flags.hpp"
 
@@ -884,6 +885,8 @@ std::string block_json(const Block& block) {
     out += block.enabled ? "true" : "false";
     out += ",\"available\":";
     out += block.request.available ? "true," : "false,";
+    if (const auto* level = device::LinuxDpmBoostGuard::level())
+        out += std::string("\"dpm_level\":\"") + level + "\",";
     sources_json(out, block.sources);
     out += ",\"request\":"; receipt_json(out, block.request);
     out += ",\"prefill\":"; receipt_json(out, block.prefill);

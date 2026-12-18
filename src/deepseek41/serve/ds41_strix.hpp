@@ -169,6 +169,7 @@ struct NativeExpertSlice {
 #include "strix/spec/expert_window.hpp"
 #include <filesystem>
 #include <memory>
+#include <mutex>
 
 namespace strix::deepseek41 {
 // One context per target. Prefill borrows the target's slot arena.
@@ -176,12 +177,20 @@ class HipTierSite {
 public:
     HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice, unsigned row_capacity,
                 const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset = false,
-                bool hit_graphs = false);
+                bool hit_graphs = false, std::uint64_t reserve = uma_floor);
     ~HipTierSite();
     static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
+    std::unique_lock<std::mutex> prepare_pass(unsigned rows);
+    void begin_pass();
+    void enqueue_begin(void* stream);
+    unsigned last_misses(unsigned layer) const;
+    void export_routes(unsigned layer, const ds41::BuildRoutesView& routes, void* stream, bool predict);
+    void predict(unsigned layer, const unsigned* ids, unsigned count, void* stream);
+    void enqueue_end(void* stream);
+    void retire_pass(unsigned rows, bool graphed);
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
-                ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
+                ds41::GateUpView gate, ds41::RoutesProductView down, void* stream, bool pass = false, bool hits_only = false, bool misses_only = false);
     void bind_warm(const ::strix::exec::SpanPolicy& policy);
     void hold(unsigned layer, unsigned end, bool lookahead);
     unsigned prompt_experts() const;

@@ -477,7 +477,13 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.model = validate_for_batch(gguf, options);
     if (!m.model.slim_banks.empty()) std::fprintf(stderr, "deepseek41 batch forward: slim-banks=%s\n", m.model.slim_banks.c_str());
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
-    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
+    bool segments_allowed = options.allow_graphs;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    // A native FFN includes the device-gated export. It cannot be
+    // captured independently of the surrounding transaction.
+    segments_allowed = segments_allowed && options.native_experts.empty();
+#endif
+    if (segments_allowed && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
         // STRIX_DS41_BATCH_GRAPH_SPANS (default on with the graphs, =0 the two fixed segments per layer): every maximal
         // run of device-only steps between exchanges and position-dependent attention, one stage per first step.
         m.graph_spans = ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPH_SPANS", true, EnvFlagMatch::exact);
@@ -1352,12 +1358,39 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     if (!options.native_experts.empty()) {
-        if (m.segment_graphs || c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
+        if (c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
             c.n_routed_experts != 384 || c.num_experts_per_tok != 6)
-            throw std::invalid_argument("native b17 requires DS41 Flash geometry and uncaptured execution");
+            throw std::invalid_argument("native b17 requires DS41 Flash geometry");
+        // A priced plain forward owes prefill scratch and headroom, but
+        // no drafter. Keep the full floor for unpriced and drafting ranks.
+        auto reserve_bytes = uma_floor;
+        const auto& pending = options.resident_pending;
+        if (!options.capture_main_hidden && pending.entries.size() == 1 &&
+            pending.entries.front().owner == "device-prefill-scratch")
+            reserve_bytes = pending.total() + (std::uint64_t{3} << 30);
         m.native = std::make_unique<HipTierSite>(options.native_experts,
             NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first},
-            m.row_capacity, options.tier_options, options.tier_sha256, options.ooo_subset, options.hip_hit_graphs);
+            m.row_capacity, options.tier_options, options.tier_sha256, options.ooo_subset, options.hip_hit_graphs, reserve_bytes);
+        if (options.allow_graphs && options.world == 2 && !options.ooo_subset) {
+            m.graph_spans = true;
+            m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(m.plan.steps.size(), true);
+        }
+        if (options.allow_graphs && options.world == 1) {
+            const auto r = std::min<unsigned>(8, m.row_capacity);
+            m.shadow.residual = m.track<float>(r * hc * H);
+            m.shadow.expanded = m.track<float>(r * hc * H);
+            m.shadow.x = m.track<float>(r * H);
+            m.shadow.mix = m.track<ds41::HcMix>(r);
+            m.shadow.scores = m.track<float>(r * c.n_routed_experts);
+            m.shadow.weights = m.track<float>(r * K);
+            m.shadow.ids = m.track<unsigned>(r * K);
+            m.shadow.index = m.track<unsigned>(r * attn::kTopK);
+            std::vector<unsigned> prefix(m.shadow.index.n);
+            for (unsigned i = 0; i < prefix.size(); ++i) prefix[i] = i % attn::kTopK;
+            check(hipMemcpy(m.shadow.index.p, prefix.data(), m.shadow.index.bytes(), hipMemcpyHostToDevice), "probe index");
+            m.shadow.counts = m.track<unsigned>(r);
+            m.shadow.ring = m.track<std::uint8_t>(AttentionHost::ring_capacity * attn::kWindowEntryBytes);
+        }
         for (auto& step : m.plan.steps)
             if (step.op == Op::routed_experts) step.identity = m.native->identity();
     }

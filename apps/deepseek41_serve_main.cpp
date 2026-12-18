@@ -4,6 +4,7 @@
 #include "strix/token_sampling.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/device/hip_gate.hpp"
+#include "strix/device/linux_dpm_boost_guard.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/pair/mode.hpp"
@@ -238,6 +239,15 @@ using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
 namespace serve = strix::serve;
+
+strix::device::LinuxDpmBoostGuard& decode_power() {
+    static strix::device::LinuxDpmBoostGuard guard([]() -> std::string {
+        const auto* bound = strix::device::hip_bound();
+        if (!bound || bound->visible.arch != "gfx1151" || bound->visible.pci.empty()) return {};
+        return "/sys/bus/pci/devices/" + bound->visible.pci + "/power_dpm_force_performance_level";
+    }());
+    return guard;
+}
 using Clock = std::chrono::steady_clock;
 
 namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
@@ -300,6 +310,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // shared selector (strix/spec/selector/cohort_arms.hpp) without a drafter
     bool copy_windows = false;
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
+    bool decode_logits_fnv = false;
     bool allow_graphs = true;  // --no-graphs vetoes target and draft graphs on this rank
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
@@ -430,10 +441,7 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
     o.ooo_subset = a.ooo_subset;
     o.tier_options = a.tier_options;
     o.tier_sha256 = strix::model_content_identity_hex(a.assets.model);
-    o.hip_hit_graphs = a.hip_hit_graphs;
-    // Native target steps publish multipart routes and wait on the host.
-    // The independent draft and all-hit projections have their own graph controls.
-    if (!o.native_experts.empty()) o.allow_graphs = false;
+    o.hip_hit_graphs = a.allow_graphs && a.hip_hit_graphs;
 #endif
     o.cohort_graphs = a.cohort();
     o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
@@ -2190,11 +2198,16 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         std::uint32_t magic = 0;
         std::memcpy(&magic, in.data(), 4U);
         if (spec && magic == strix::deepseek41::BatchSpeculator::round_magic) {  // a draft round of rank 0's next step
+            strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
             (void)spec->follow_packet(std::span<const std::byte>(in.data(), strix::deepseek41::BatchSpeculator::round_bytes), spec_rows,
                                       last_tokens, spec_step, &round_commits);
             continue;
         }
         const auto c = accept_control_frame(fwd, reply, in);
+        std::optional<strix::device::LinuxDpmBoostGuard::Lease> boost;
+        const auto command = static_cast<Command>(c.command);
+        if (command == Command::step || command == Command::prefill || command == Command::prefill_group ||
+            command == Command::prefill_unit) boost.emplace(decode_power());
         std::array<std::uint32_t, 64> kept{};
         kept.fill(0xFFFFFFFFU);
         for (std::uint32_t i = 0; i < c.commits; ++i) {
@@ -3697,6 +3710,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         active.reset();
     };
     const auto device_prefill = [&](Running& r, bool as_task) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         const auto& prompt = r.seq.prompt;
         const auto t0 = Clock::now();
         const auto& embeds = request(r).job.embeds;  // null: a text prompt (everything image below is skipped)
@@ -3791,6 +3805,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // offers prompts shorter than one cache block), so no prepare / disk acknowledgement is needed. A throw propagates
     // exactly like a solo device_prefill failure (native_failed ends every running request).
     const auto device_prefill_group = [&](const std::vector<Running*>& members) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         const auto t0 = Clock::now();
         const auto n = static_cast<std::uint32_t>(members.size());
         const bool plan_capture = prefill->has_cache();
@@ -3850,6 +3865,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // interleave: the active task's next unit on both ranks (budget_rows 0: up to its next default piece end)
     // A resumable task stopped inside a piece continues that piece, including while idle.
     const auto run_unit = [&](std::uint32_t budget_rows, bool decoding) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         auto& at = *active;
         // A voted D1 chain yields between pieces. A resumable native task cannot consume its state.
         if (at.task->d1_chain()) budget_rows = 0U;
@@ -3957,6 +3973,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // pre (split decode, groups in flight): a plan made (and submitted to the FRONT) earlier, its DSpark state parked
     const auto batch_step = [&](std::vector<BatchSequence*>& seqs, const strix::deepseek41::PlannedStep* pre = nullptr,
                                 const std::shared_ptr<strix::deepseek41::BatchSpeculator::ParkedPlan>& parked_plan = {}) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         worked = true;
         const bool armed = serve::observe_armed();  // one load per step for communication diagnostics
         const auto t_loop = Clock::now();
@@ -4017,6 +4034,14 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         const strix::exec::GraphRouteScope target_route(c.plen ? strix::exec::GraphRoute::speculative_target
                                                               : strix::exec::GraphRoute::plain);
         const auto& tokens = stage ? stage->step(plan.rows) : fwd.step(plan.rows, c.pflags, samplers);
+        if (a.decode_logits_fnv) {
+            std::vector<float> logits(fwd.model().config.vocab_size);
+            for (std::uint32_t row = 0; row < tokens.size(); ++row) {
+                fwd.read_target_logits(row, {}, logits);
+                std::fprintf(stderr, "decode row %u token %u logits_fnv %016llx\n", row, tokens[row],
+                             static_cast<unsigned long long>(fnv_floats(logits)));
+            }
+        }
         step_tokens.add(tokens);
         step_profile.add(fwd.last_stats());
         dog.progress();
@@ -5038,6 +5063,7 @@ struct CohortEngineOps {
         overlap.bind_stream(fwd.stream(), forward);
     }
     std::span<const std::uint32_t> step(std::span<const strix::deepseek41::serve::CohortRow> r) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         step_rows.clear();
         logits.step(r);
         for (const auto& row : r) {
@@ -5078,6 +5104,7 @@ struct CohortEngineOps {
         dog.progress();
     }
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         auto& h = hist.at(slot);
         if (h.size() != at) throw std::logic_error("cohort route: prefill out of step with the slot");
         const auto start = Clock::now();
@@ -5148,6 +5175,7 @@ struct CohortEngineOps {
         task_slot = slot;
     }
     bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
+        strix::device::LinuxDpmBoostGuard::Lease boost(decode_power());
         if (!task || task_slot != slot) throw std::logic_error("cohort route: no stepped prefill task on the slot");
         while (!task->done() && task->rows() < rows) {
             (void)task->step(strix::deepseek41::sched::next_unit_end(task->rows(), task->default_ends(), 0U, kMinRows), 0U);
@@ -5581,7 +5609,11 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     dog.pause(true);  // loading the weights is not a round
     if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
     auto fwd_options = forward_options(a, comm, rank);
-    if (BatchForward::resolved_row_limit().wide()) fwd_options.resident_pending = pending_residency(a, rank);
+    bool price_pending = BatchForward::resolved_row_limit().wide();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    price_pending |= !a.native_experts.empty() && a.dspark.empty() && !a.prefill_rows_auto && a.device_prefill;
+#endif
+    if (price_pending) fwd_options.resident_pending = pending_residency(a, rank);
     BatchForward fwd(a.model, fwd_options);
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
                  static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(), a.slots, a.context,
@@ -5777,6 +5809,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+                     "  --decode-logits-fnv (single native qualification, includes host readback)\n"
                      "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
                      "  --hip-hit-graphs (capture native all-hit projections, default off)\n"
                      "  --native-experts DIR/desc.json (b17, single or EP2) [--ooo-subset|--no-ooo-subset]\n"
@@ -5794,6 +5827,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
     strix::device::bind_hip_main(argc, argv);
+    (void)decode_power();
     // Sampling environment (retired counter identity, acceptance switches): refused before any rank starts protocol work.
     // The pair verifier accepts a proposal only when it equals the sampled target token: an explicit rejection
     // acceptance is refused on every rank here, before protocol work, never replaced after admission.
@@ -5872,6 +5906,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();
         else if (s == "--no-graphs") a.allow_graphs = false;
+        else if (s == "--decode-logits-fnv") a.decode_logits_fnv = true;
         else if (s == "--dspark-max-inflight") a.dspark_max_inflight = u32();
         else if (s == "--dspark-seed-rows") a.dspark_seed_rows = u32();
         else if (s == "--hetero-listen") a.hetero_listen = next();
@@ -6070,6 +6105,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         a.session_ram_bytes = 0; a.session_dir.clear();
         std::fprintf(stderr, "session cache: off (effective manifest context exceeds RAM budget)\n");
     }
+    if (a.decode_logits_fnv && (!a.single() || !a.hetero_listen.empty() || a.cohort()))
+        throw std::invalid_argument("--decode-logits-fnv requires single native serving");
     apply_cache_profile(a);
     {
         const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
