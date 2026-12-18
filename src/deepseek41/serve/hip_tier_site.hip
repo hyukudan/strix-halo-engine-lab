@@ -170,7 +170,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     constexpr std::size_t deferred = 16ULL << 30;
     if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
     free -= deferred;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+    constexpr unsigned landing_count = ::strix::exec::SpanPolicy{}.bank_width;
+#else
     constexpr unsigned landing_count = 5;
+#endif
     ts_budget b;
     ts_options o;
     std::vector<std::uint32_t> hot(layers * slice.count);
@@ -220,7 +224,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             o.dg_landing_blocks = landing_count;
             // Each multipart layer ends a TierStream token. Keep early
             // layer landings across those boundaries through layer four.
-            o.dg_landing_ttl = landing_count;
+            o.dg_landing_ttl = 5;
         }
     }
     // EP2 fills the aperture up to its margin. The open also bills the
@@ -340,6 +344,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
     std::lock_guard lock(s.boundary);
     if ((s.held != layers && s.held != layer) || s.loading.valid())
         throw std::logic_error("invalid native span hold");
+    const auto previous = s.warm[layer];
     s.release_warm(layer);
     using Span = ::strix::exec::LayerSpanPrefill;
     bool dense = false;
@@ -352,7 +357,8 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
     s.held = layer;
     s.partial_hold = true;
     s.retiring.clear();
-    const auto ranks = warm ? ::strix::exec::HotPromoter::rank(layer,ids,k,experts,{},s.first_expert,s.local_count)
+    const auto tail = ids.last(std::min(ids.size(), std::size_t{2048} * k));
+    const auto ranks = warm ? ::strix::exec::HotPromoter::rank(layer,tail,k,experts,{},s.first_expert,s.local_count)
                             : std::vector<::strix::exec::HotPromoter::Rank>{};
     if (!s.manifest.path.empty() && !ranks.empty()) {
         std::erase_if(s.priority,[&](auto r){return r.layer==layer;});
@@ -362,11 +368,30 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
         if (s.retiring.size() >= std::min(warm,s.warm_cap)) break;
         s.retiring.push_back(static_cast<std::int32_t>(r.expert));
     }
+    // Only keep slots protected by this hold. A sparse union can omit old routes.
+    if (!previous.empty() && !s.retiring.empty()) {
+        ::strix::exec::SpanJob job;
+        job.active.assign(order.begin(), order.end());
+        std::sort(job.active.begin(), job.active.end());
+        job.hot = ranks;
+        std::vector<std::int32_t> live;
+        for (auto e : previous)
+            if (std::binary_search(job.active.begin(), job.active.end(), unsigned(e))) live.push_back(e);
+        for (auto e : s.retiring)
+            if (live.size() < s.retiring.size() && std::find(live.begin(), live.end(), e) == live.end())
+                live.push_back(e);
+        s.retiring = job.keep_ranked(live, s.warm_cap);
+    }
     std::vector<std::int32_t> ahead;
     for (auto e : predictions)
         if (e>=s.first_expert && e-s.first_expert<s.local_count)
             ahead.push_back(static_cast<std::int32_t>(e-s.first_expert));
     if (!ahead.empty() && layer+1 < layers) {
+#ifdef STRIX_TS_PROMPT_LANDINGS
+        // TierStream filters non-file homes and joins only requested landings.
+        require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer + 1),
+                                           ahead.data(), static_cast<int>(ahead.size())));
+#else
         s.loading = std::async(std::launch::async,[&s,next=layer+1,ahead=std::move(ahead)] {
             require_hip(hipSetDevice(s.device));
             std::lock_guard guard(s.boundary);
@@ -374,6 +399,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
             require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
             s.staged = next;
         });
+#endif
     }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     if (warm && s.rolling) {
