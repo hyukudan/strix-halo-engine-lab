@@ -59,14 +59,13 @@ template <class T = float> struct Buffer {
         return x;
     }
 };
-#undef STRIX_ROWS_API
 
 // Head-major multi-reflection recurrence. One CTA owns all state for a head.
 // Consecutive launches on the same stream advance a causal prefill or decode.
 template <int K, int V, int R, int T>
 __global__ void recurrence(float *memory, float *history, const float *input, const float *taps,
                            const float *beta, const float *decay, const float *log_a, const float *bias,
-                           const float *gate, const float *gain, float *out, float floor, float eps) {
+                           const float *gate, const float *gain, float *out, float floor, float eps, float qk_eps) {
     constexpr int W = K + (K + V) * R;
     __shared__ float x[W], y[V], inv[R + 1];
     int h = blockIdx.x, j = threadIdx.x;
@@ -82,7 +81,7 @@ __global__ void recurrence(float *memory, float *history, const float *input, co
     }
     __syncthreads();
     if (j <= R) {
-        float ss = eps;
+        float ss = qk_eps;
         for (int i = 0; i < K; i++)
             ss += x[j * K + i] * x[j * K + i];
         inv[j] = 1 / sqrtf(ss);
@@ -109,7 +108,8 @@ __global__ void recurrence(float *memory, float *history, const float *input, co
         float a = 0;
         for (int i = 0; i < K; i++)
             a += x[i] * s[i];
-        y[j] = a / sqrtf(float(K));
+        float g = gate[h * V + j];
+        y[j] = a / sqrtf(float(K)) * (g / (1 + expf(-g)));
     }
     __syncthreads();
     if (j < V) {
@@ -117,7 +117,7 @@ __global__ void recurrence(float *memory, float *history, const float *input, co
         for (int i = 0; i < V; i++)
             ss += y[i] * y[i];
         int b = h * V + j;
-        out[b] = y[j] * gain[b] * (gate[b] / (1 + expf(-gate[b]))) / sqrtf(ss / V + eps);
+        out[b] = y[j] * gain[b] / sqrtf(ss / V + eps);
     }
 }
 template <int K, int V, int R, int T> struct Recurrent {
@@ -130,27 +130,48 @@ template <int K, int V, int R, int T> struct Recurrent {
         history.zero();
     }
     Vec step(Row x, Row taps, Row beta, Row decay, Row log_a, Row bias, Row gate, Row gain, float floor = -20,
-             float eps = 1e-5f) {
+             float eps = 1e-5f, float qk_eps = 1e-6f) {
         if (x.size() != heads * W || taps.size() != history.n || beta.size() != heads * R ||
             decay.size() != heads || log_a.size() != heads || bias.size() != heads ||
             gate.size() != heads * V || gain.size() != gate.size())
             throw std::invalid_argument("recurrence");
         Buffer<> a(x), b(taps), c(beta), d(decay), e(log_a), f(bias), g(gate), l(gain), o(gate.size());
         recurrence<K, V, R, T>
-            <<<heads, 256>>>(memory.p, history.p, a.p, b.p, c.p, d.p, e.p, f.p, g.p, l.p, o.p, floor, eps);
+            <<<heads, 256>>>(memory.p, history.p, a.p, b.p, c.p, d.p, e.p, f.p, g.p, l.p, o.p, floor, eps, qk_eps);
         return o.get();
     }
 };
 
-// Single-query selected attention. Store separate K,V and optional index rows
-// in E4M3. Index selection is shared by adjacent layers.
-static __global__ void append(Byte *dst, const float *src, unsigned n) {
-    unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i < n)
-        dst[i] = sf::e4m3_encode(src[i]);
+// Scale each 128-element E4M3 group independently. The reference runner
+// already stages each new row on the host. Only transfer the appended groups.
+inline float group_scale(Row x) {
+    float peak = 0;
+    for (float v : x)
+        peak = std::max(peak, std::abs(v));
+    if (peak == 0)
+        return 1;
+    return std::exp2(std::ceil(std::log2(std::max(peak / 448.f, 0x1p-126f))));
 }
-static __global__ void index_scores(const Byte *keys, const float *q, const float *w, float *scores,
-                                    unsigned n, unsigned m, unsigned heads) {
+inline void append(Byte *dst, float *scales, Row x) {
+    std::vector<Byte> packed(x.size());
+    Vec factors;
+    for (size_t i = 0; i < x.size(); i += 128) {
+        auto group = x.subspan(i, std::min<size_t>(128, x.size() - i));
+        float scale = group_scale(group);
+        factors.push_back(scale);
+        for (size_t j = 0; j < group.size(); ++j)
+            packed[i + j] = sf::e4m3_encode(group[j] / scale);
+    }
+    check(STRIX_ROWS_API(Memcpy)(dst, packed.data(), packed.size(), STRIX_ROWS_API(MemcpyHostToDevice)));
+    check(STRIX_ROWS_API(Memcpy)(scales, factors.data(), factors.size() * sizeof(float),
+                                 STRIX_ROWS_API(MemcpyHostToDevice)));
+}
+static __device__ float cached(const Byte *data, const float *scales, unsigned row, unsigned width,
+                               unsigned col) {
+    return sf::e4m3(data[row * width + col]) * scales[row * ((width + 127) / 128) + col / 128];
+}
+static __global__ void index_scores(const Byte *keys, const float *scales, const float *q, const float *w,
+                                    float *scores, unsigned n, unsigned m, unsigned heads) {
     unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= n)
         return;
@@ -158,19 +179,19 @@ static __global__ void index_scores(const Byte *keys, const float *q, const floa
     for (unsigned h = 0; h < heads; h++) {
         float a = 0;
         for (unsigned j = 0; j < m; j++)
-            a += q[h * m + j] * sf::e4m3(keys[i * m + j]);
+            a += q[h * m + j] * cached(keys, scales, i, m, j);
         sum += w[h] * fmaxf(a, 0.f);
     }
-    scores[i] = sum;
+    scores[i] = sum / sqrtf(float(m * heads));
 }
-static __global__ void selected(const Byte *cache, const unsigned *ids, const float *q, float *out,
-                                unsigned n, unsigned d) {
+static __global__ void selected(const Byte *cache, const float *scales, const float *plain,
+                                const unsigned *ids, const float *q, float *out, unsigned n, unsigned d) {
     extern __shared__ float scores[];
     unsigned j = threadIdx.x, h = blockIdx.x;
     for (unsigned t = j; t < n; t += blockDim.x) {
         float a = 0;
         for (unsigned i = 0; i < d; i++)
-            a += q[h * d + i] * sf::e4m3(cache[ids[t] * 2 * d + i]);
+            a += q[h * d + i] * (plain ? plain[ids[t] * 2 * d + i] : cached(cache, scales, ids[t] * 2, d, i));
         scores[t] = a / sqrtf(float(d));
     }
     __syncthreads();
@@ -181,7 +202,8 @@ static __global__ void selected(const Byte *cache, const unsigned *ids, const fl
         for (unsigned i = 0; i < n; i++) {
             float a = expf(scores[i] - peak);
             total += a;
-            sum += a * sf::e4m3(cache[(ids[i] * 2 + 1) * d + j]);
+            sum +=
+                a * (plain ? plain[(ids[i] * 2 + 1) * d + j] : cached(cache, scales, ids[i] * 2 + 1, d, j));
         }
         out[h * d + j] = sum / total;
     }
@@ -190,8 +212,11 @@ using Ids = std::vector<unsigned>;
 struct Cache {
     unsigned capacity, d, m, top, used = 0;
     Buffer<Byte> kv, index;
-    Cache(unsigned cap, unsigned dim, unsigned idx, unsigned k)
-        : capacity(cap), d(dim), m(idx), top(k), kv(size_t(cap) * 2 * d), index(m ? size_t(cap) * m : 1) {
+    Buffer<> kv_scales, index_scales, plain;
+    Cache(unsigned cap, unsigned dim, unsigned idx, unsigned k, bool fp8 = true)
+        : capacity(cap), d(dim), m(idx), top(k), kv(fp8 ? size_t(cap) * 2 * d : 1),
+          index(m ? size_t(cap) * m : 1), kv_scales(fp8 ? size_t(cap) * 2 * ((d + 127) / 128) : 1),
+          index_scales(m ? size_t(cap) * ((m + 127) / 128) : 1), plain(fp8 ? 1 : size_t(cap) * 2 * d) {
         if (cap > 1048576 || dim > 256 || idx > 1024 || !top || top > 2048)
             throw std::invalid_argument("cache geometry");
     }
@@ -200,19 +225,32 @@ struct Cache {
             key.size() != m || (m && (weights.empty() || iq.size() != m * weights.size())))
             throw std::invalid_argument("cache append");
         unsigned n = used + 1;
-        Vec pair(k.begin(), k.end());
-        pair.insert(pair.end(), v.begin(), v.end());
-        Buffer<> src(pair), query(q), out(q.size());
-        append<<<2, 256>>>(kv.p + used * 2 * d, src.p, 2 * d);
+        Buffer<> query(q), out(q.size());
+        if (plain.n > 1) {
+            Vec pair(k.begin(), k.end());
+            pair.insert(pair.end(), v.begin(), v.end());
+            check(STRIX_ROWS_API(Memcpy)(plain.p + used * 2 * d, pair.data(), pair.size() * sizeof(float),
+                                         STRIX_ROWS_API(MemcpyHostToDevice)));
+        } else {
+            auto groups = (d + 127) / 128;
+            append(kv.p + used * 2 * d, kv_scales.p + used * 2 * groups, k);
+            append(kv.p + (used * 2 + 1) * d, kv_scales.p + (used * 2 + 1) * groups, v);
+        }
         if (m) {
-            Buffer<> ik(key);
-            append<<<(m + 255) / 256, 256>>>(index.p + used * m, ik.p, m);
+            append(index.p + used * m, index_scales.p + used * ((m + 127) / 128), key);
             ids.resize(n);
             for (unsigned i = 0; i < n; i++)
                 ids[i] = i;
             if (n > top) {
-                Buffer<> a(iq), b(weights), s(n);
-                index_scores<<<(n + 255) / 256, 256>>>(index.p, a.p, b.p, s.p, n, m, weights.size());
+                Vec rounded(iq.begin(), iq.end());
+                for (size_t i = 0; i < iq.size(); i += m) {
+                    auto scale = group_scale(iq.subspan(i, m));
+                    for (size_t j = i; j < i + m; ++j)
+                        rounded[j] = scale * sf::e4m3(sf::e4m3_encode(iq[j] / scale));
+                }
+                Buffer<> a(rounded), b(weights), s(n);
+                index_scores<<<(n + 255) / 256, 256>>>(index.p, index_scales.p, a.p, b.p, s.p, n, m,
+                                                       weights.size());
                 Buffer<unsigned> ranked(ids);
                 thrust::stable_sort_by_key(thrust::device, s.p, s.p + n, ranked.p, thrust::greater<float>());
                 ids = ranked.get(top);
@@ -221,13 +259,15 @@ struct Cache {
         if (ids.size() != std::min(n, top) || *std::max_element(ids.begin(), ids.end()) >= n)
             throw std::invalid_argument("selection");
         Buffer<unsigned> rows(ids);
-        selected<<<q.size() / d, 256, ids.size() * sizeof(float)>>>(kv.p, rows.p, query.p, out.p, ids.size(),
-                                                                    d);
+        selected<<<q.size() / d, 256, ids.size() * sizeof(float)>>>(
+            kv.p, kv_scales.p, plain.n > 1 ? plain.p : nullptr, rows.p, query.p, out.p, ids.size(), d);
         auto y = out.get();
         used = n;
         return y;
     }
 };
+
+#undef STRIX_ROWS_API
 
 // Tree reduction keeps the RMS sum independent of serial row length.
 static __device__ float row_sum(float local, float *work) {
@@ -426,22 +466,21 @@ static __global__ void accumulate(float *result, const float *y, unsigned n, flo
 }
 static __global__ void route(float *logits, const float *bias, unsigned n, unsigned k, unsigned *ids,
                              float *weights) {
-    for (unsigned i = 0; i < n; i++)
-        logits[i] += bias[i];
-    float sum = 0, peak = 0;
+    float sum = 0, peak = -sf::u2f(0x7f800000U);
     for (unsigned j = 0; j < k; j++) {
         unsigned best = 0;
         for (unsigned i = 1; i < n; i++)
-            if (logits[i] > logits[best])
+            if (logits[i] + bias[i] > logits[best] + bias[best])
                 best = i;
         ids[j] = best;
         float a = logits[best];
         logits[best] = -sf::u2f(0x7f800000U);
         a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
-        if (!j)
-            peak = a;
-        sum += weights[j] = expf(a - peak);
+        weights[j] = a;
+        peak = fmaxf(peak, a);
     }
+    for (unsigned j = 0; j < k; j++)
+        sum += weights[j] = expf(weights[j] - peak);
     for (unsigned j = 0; j < k; j++)
         weights[j] /= sum;
 }

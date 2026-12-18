@@ -11,11 +11,13 @@ int main() {
     float x[] = {1}, gate[] = {0, 0, 0}, bias[] = {0, std::log(3.f), -5}, shortcut[] = {2};
     Weights weights{gate, bias, ones, ones, select, select, select, experts};
     Contract c{1, 32, 32, 3, 2, 3.16f, 1.f, 0};
-    // RMS denominator sqrt(2), selected sigmoid masses 1/2 and 3/4.
-    if (std::abs(forward(c, weights, x, shortcut)[0] - (3 + 3.16f * 0.8f)) > 1e-5f)
+    // Bias selects IDs 1 and 0, but both have sigmoid mass 1/2.
+    // The shortcut drives the routed branch only. Normalize the mixture.
+    auto expected = [](float v) { return 1 + v / std::sqrt(1 + v * v / 32); };
+    if (std::abs(forward(c, weights, x, shortcut)[0] - expected(3.16f * 6)) > 1e-5f)
         return 1;
     c.top_k = 1;
-    if (std::abs(forward(c, weights, x)[0] - 4.16f) > 1e-5f)
+    if (std::abs(forward(c, weights, x)[0] - expected(3.16f * 2)) > 1e-5f)
         return 2;
     c.top_k = 4;
     try {
@@ -25,7 +27,7 @@ int main() {
     }
 
     // Equal, very negative logits select the first ten by ID without underflow.
-    Vector router(512), biases(512, -1000.f);
+    Vector router(512, -1000.f), biases(512);
     std::vector<Expert> group(512, Expert{b, b});
     std::fill_n(group.begin(), 10, Expert{a, a});
     weights.gate = router;
@@ -34,7 +36,7 @@ int main() {
     c.experts = 512;
     c.top_k = 10;
     auto result = forward(c, weights, x);
-    if (!(std::abs(result[0] - 2.58f) < 1e-5f))
+    if (!(std::abs(result[0] - expected(3.16f)) < 1e-5f))
         return 4;
     unit[0] = 0xa2;
     scale[0] = 128;

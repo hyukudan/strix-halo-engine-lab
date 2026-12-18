@@ -43,6 +43,11 @@ Vec round_cache(Vec x) {
     return x;
 }
 void dsa_test() {
+    Cache scaled(1, 256, 0, 1);
+    Ids first{0};
+    Vec extremes(256, 1024.f);
+    std::fill_n(extremes.begin(), 128, 0.0001220703125f);
+    compare(scaled.step(Vec(256), Vec(256), extremes, {}, {}, {}, first), extremes);
     attn::MqaHistory cpu;
     Cache cache(1048576, 256, 128, 3), reuse(131072, 256, 0, 3);
     Ids ids;
@@ -60,6 +65,8 @@ void boundary_test() {
     Cache cache(1048576, 256, 128, 2048);
     cache.kv.zero();
     cache.index.zero();
+    cache.kv_scales.zero();
+    cache.index_scales.zero();
     cache.used = cache.capacity - 1;
     Ids ids;
     Vec q(8192), k(256), v(256, 2.f), key(128, 1.f), iq(1024, 1.f), weights(8, 1.f);
@@ -75,6 +82,13 @@ void boundary_test() {
     throw std::runtime_error("prefix overflow");
 }
 void moe_test() {
+    // Bias ranks the second expert first, but its unbiased mass is smaller.
+    Buffer<> scores(Vec{0.f, -std::log(3.f), 2.f}), offsets(Vec{0.f, 2.f, -4.f}), mass(2);
+    Buffer<unsigned> ids(2);
+    route<<<1, 1>>>(scores.p, offsets.p, 3, 2, ids.p, mass.p);
+    if (ids.get() != Ids{1, 0})
+        throw std::runtime_error("biased ranking");
+    compare(mass.get(), Vec{1.f / 3, 2.f / 3});
     constexpr unsigned L = 1536, H = 7168, N = L * H / 32;
     std::vector<Byte> planar(N * 34), b17(N * 34);
     for (unsigned m = 0; m < 2; m++) {

@@ -13,6 +13,7 @@ struct Geometry {
     unsigned heads, key, value, taps, reflections;
     float decay_floor, eps;
     bool separate_reflections = false;
+    float qk_eps = 1e-6f;
 };
 // One state per layer and sequence. Convolution history is channel-major, oldest first.
 class State {
@@ -25,7 +26,7 @@ class State {
 
   public:
     explicit State(Geometry dims) : g(dims) {
-        if (!g.heads || !g.key || !g.value || !g.taps || !g.reflections || !(g.eps > 0) ||
+        if (!g.heads || !g.key || !g.value || !g.taps || !g.reflections || !(g.eps > 0) || !(g.qk_eps > 0) ||
             !(g.decay_floor <= 0))
             throw std::invalid_argument("GDP geometry");
         if (memory.max_size() / g.heads / g.key < g.value ||
@@ -58,7 +59,7 @@ class State {
             auto q = x.data() + b * width;
             for (std::size_t a = 0; a <= copies; ++a) {
                 auto row = q + a * k;
-                float ss = g.eps;
+                float ss = g.qk_eps;
                 for (std::size_t i = 0; i < k; ++i)
                     ss += row[i] * row[i];
                 for (std::size_t i = 0; i < k; ++i)
@@ -85,11 +86,11 @@ class State {
                 auto &y = out[b * v + j];
                 for (std::size_t i = 0; i < k; ++i)
                     y += q[i] * s[i];
-                y /= std::sqrt(static_cast<float>(k));
+                y *= silu(gate[b * v + j]) / std::sqrt(static_cast<float>(k));
                 ss += y * y;
             }
             for (std::size_t j = 0; j < v; ++j)
-                out[b * v + j] *= norm[g.separate_reflections ? b * v + j : j] * silu(gate[b * v + j]) /
+                out[b * v + j] *= norm[g.separate_reflections ? b * v + j : j] /
                                   std::sqrt(ss / static_cast<float>(v) + g.eps);
         }
         return out;
@@ -99,19 +100,15 @@ class State {
 inline std::vector<float> wide_read(gdp::Row lanes, gdp::Row read) {
     if (read.empty() || lanes.empty() || lanes.size() % read.size())
         throw std::invalid_argument("residual read geometry");
-    auto peak = *std::max_element(read.begin(), read.end());
-    float total = 0;
-    for (float x : read)
-        total += std::exp(x - peak);
     std::vector<float> result(lanes.size() / read.size());
     for (std::size_t i = 0; i < read.size(); ++i) {
-        float weight = std::exp(read[i] - peak) / total;
+        float weight = gdp::sigmoid(read[i]);
         for (std::size_t j = 0; j < result.size(); ++j)
             result[j] += weight * lanes[i * result.size() + j];
     }
     return result;
 }
-// Softmax read and bounded-forget sigmoid write, lane-major FP32 reference.
+// Independent sigmoid reads and bounded-forget sigmoid write, lane-major FP32 reference.
 inline std::vector<float> wide_residual(std::span<float> lanes, gdp::Row read, gdp::Row write,
                                         gdp::Row retention, gdp::Row update, float max_forget) {
     const auto n = read.size();
@@ -121,7 +118,7 @@ inline std::vector<float> wide_residual(std::span<float> lanes, gdp::Row read, g
     auto result = wide_read(lanes, read);
     for (std::size_t i = 0; i < n; ++i) {
         float retain = 1 - max_forget * gdp::sigmoid(-retention[i]);
-        float gain = gdp::sigmoid(write[i]);
+        float gain = 2 * gdp::sigmoid(write[i]);
         for (std::size_t j = 0; j < update.size(); ++j) {
             auto &x = lanes[i * update.size() + j];
             x = retain * x + gain * update[j];
