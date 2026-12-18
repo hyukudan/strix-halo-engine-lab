@@ -272,6 +272,18 @@ Launch-splitting kernel coverage does not establish this gate. Per-rank
 token-stream checksums are diagnostic only: they omit row/slot identity and step
 boundaries, can collide, and do not replace complete exactness comparisons.
 
+## Native HIP expert memory
+
+With `--native-experts`, `STRIX_DS41_UMA_RESERVE` sets the bytes held back
+before planning the expert pool. The default and minimum are 14 GiB for
+the drafter, prefill scratch and transient allocations. Set
+`STRIX_DS41_UMA_RESERVE=16GiB` to restore the previous allowance. The
+direct path budgets registered host pages against Linux MemAvailable
+and limits the extra capacity above the device-based plan to 8 GiB.
+The recipe applies its own margin after this deduction. Check the startup
+`native experts` line for the final resident count. Increase the reserve
+when other processes or larger serving workspaces need more headroom.
+
 ## Agent prefix policy (default)
 
 Serve now resolves no cache flags to `--cache-profile agent`: 512 MiB host per rank, block 256,

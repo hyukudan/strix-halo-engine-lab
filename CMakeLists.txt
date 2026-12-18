@@ -9461,7 +9461,10 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             # wrapping to its Linux ring dispatch, never process-wide pread.
             execute_process(COMMAND "${CMAKE_NM}" -u "${STRIX_TIERSTREAM_LIBRARY}"
                             OUTPUT_VARIABLE _tier_imports)
-            if(_tier_imports MATCHES " U _ZN2ts9ring_readEmiPvmm[\r\n]")
+            # Older HIP archives use driver pages for expert payloads. Those
+            # reject O_DIRECT under the default runtime host-memory policy.
+            if(_tier_imports MATCHES " U _ZN2ts9ring_readEmiPvmm[\r\n]" AND
+               _tier_imports MATCHES "dg_ctx_hip.cpp.o:[^:]* U hipHostRegister[\r\n]")
                 add_library(strix_hip_tier_read OBJECT src/core/hip_tier_read.cpp)
                 strix_target_warnings(strix_hip_tier_read)
                 target_sources(strix_ds41_hip PRIVATE $<TARGET_OBJECTS:strix_hip_tier_read>)
@@ -10013,7 +10016,7 @@ endif()
 
 # deepseek41 DSpark drafter: host reference (declared arithmetic) and device kernels.
 add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
-target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core strix_spec)
+target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core strix_weight_archive strix_spec)
 find_package(Threads REQUIRED)
 target_link_libraries(strix_ds41_dspark PUBLIC Threads::Threads)
 strix_target_warnings(strix_ds41_dspark)
@@ -10537,7 +10540,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     # the device drafter, bitwise against the host reference on the real weights
     if(STRIX_CUDA_DS41_ONLY)
         add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
-        target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core strix_spec Threads::Threads)
+        target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core strix_weight_archive strix_spec Threads::Threads)
         list(APPEND strix_ds41_cuda_targets strix_ds41_dspark)
         # the window controller's survival table + token identity under any table (CPU only)
         add_executable(strix-ds41-dspark-table-tests tests/ds41_dspark_table_tests.cpp)

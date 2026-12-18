@@ -1,5 +1,6 @@
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
 #include <hip/hip_runtime.h>
+#include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
 #include "../../hip/core/subset_streamer.hpp"
 #include "strix/ds41_tier_order.hpp"
@@ -185,19 +186,33 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     require_hip(hipMalloc(&s.ready, slice.count));
     std::size_t free = 0, total = 0;
     require_hip(hipMemGetInfo(&free, &total));
-    // On UMA the device aperture can exceed remaining physical memory.
+    // Registered host payloads consume physical RAM but do not debit the
+    // driver's free GTT counter. Bound the pool by both resources and
+    // charge the deferred allocations to physical RAM only once.
+    const std::size_t device_free = free;
     std::ifstream meminfo("/proc/meminfo");
     std::string key, unit;
     std::size_t kib = 0;
     while (meminfo >> key >> kib >> unit)
         if (key == "MemAvailable:") {
-            free = std::min(free, kib * 1024U);
+#ifdef STRIX_HIP_TIER_BUFFERED
+            free = std::min(device_free, kib * 1024U);
+#else
+            free = kib * 1024U;
+#endif
             break;
         }
     // The drafter and remaining serving workspaces are allocated after this
     // site. Neither recipe can see those allocations in hipMemGetInfo yet.
-    constexpr std::size_t deferred = 16ULL << 30;
-    if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
+    // DSpark uses ~8.2 GiB and 8192-row prefill estimates ~4 GiB.
+    // Leave room for transients in addition to the recipe's 2 GiB margin.
+    constexpr std::size_t gib = 1ULL << 30;
+    const auto deferred = ::strix::env_bytes("STRIX_DS41_UMA_RESERVE", 14 * gib, 14 * gib);
+    if (std::min(free, device_free) <= deferred)
+        throw std::runtime_error("native experts: insufficient UMA for serving");
+    // Credit at most the measured drafter allocation. Keep the remaining
+    // workspace allowance even on hosts reporting a large RAM surplus.
+    free = std::min(free, device_free + 8 * gib);
     free -= deferred;
     // Wide spans use the existing pair of holds for bulk I/O. Share
     // decode's small landing pool instead of reserving a prompt bank.
@@ -273,6 +288,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         plan.reset(adjusted);
         ts_plan_get_totals(adjusted, &totals);
     }
+    std::fprintf(stderr, "native experts: available=%zu MiB device=%zu MiB deferred=%zu MiB resident=%llu disk=%llu\n",
+                 (free + deferred) >> 20, device_free >> 20, deferred >> 20, static_cast<unsigned long long>(totals.n_resident),
+                 static_cast<unsigned long long>(totals.n_disk));
     // Both holds must fit without ring or spare slots.
     if (totals.n_resident < 2 * slice.count)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
