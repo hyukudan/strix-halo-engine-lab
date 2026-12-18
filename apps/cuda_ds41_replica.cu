@@ -215,6 +215,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
+                         "         --screened-lm-head|--no-screened-lm-head (off, greedy token-only windows of 1-8 rows)\n"
                          "         --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
@@ -472,6 +473,7 @@ int main(int argc, char** argv) {
     if (const char* v = ::strix::levers::raw("STRIX_DS41_RAM_TOTAL_GIB"); v && *v) ram_given = caps.ram_total_gib = total_gib_value("STRIX_DS41_RAM_TOTAL_GIB", v);
     std::string receipt, cache_kind = "tierstream";
     bool flush_ready_explicit = false;
+    bool screened_lm_head = false;
     bool chat_logits = false, moe_v1b3 = false, router_form0 = false, qakv_auto = false, dsrtxk_on = true, fuse_on = true, flush_ready = false;
     bool pdl_on = true, attn_pf_on = true, winpf_off = false;
     std::optional<bool> span_request;
@@ -714,6 +716,8 @@ int main(int argc, char** argv) {
         else if (a == "--layers") layers_arg = u32();
         else if (a == "--max-pinned-gib") max_pinned_gib = std::stod(next());
         else if (a == "--receipt") receipt = next();
+        else if (a == "--screened-lm-head") screened_lm_head = true;
+        else if (a == "--no-screened-lm-head") screened_lm_head = false;
         else if (a == "--chat-logits") chat_logits = true;
         else if (a == "--pressure-free") pressure_free = u32();
         else if (a == "--pressure-recent") pressure_recent = u32();
@@ -1747,6 +1751,7 @@ int main(int argc, char** argv) {
         o.slots = 0;  // no expert bytes of its own (and no background expert loader): the MoE sites are TierSite's
         o.decode_rows = 8;
         o.share_step_storage = true;
+        o.screened_lm_head = screened_lm_head && !request_sampler;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = !stream_pairs && !no_decode_graphs;
         // An eager first window waits on the host for file rows between
