@@ -26,7 +26,7 @@ __device__ void store(Mxfp4Routes v, unsigned entry, unsigned out, float a, floa
 
 // One warp shares a weight row across up to eight routed entries. Decode
 // the unscaled pair to half exactly, widen before scaling and accumulating.
-template<bool Gate, unsigned N>
+template<bool Gate, unsigned N, bool Single = false>
 __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, unsigned out) {
     const unsigned k = Gate ? v.hidden : v.inter, lane = threadIdx.x % 32;
     const unsigned size = v.hidden * v.inter;
@@ -34,7 +34,7 @@ __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
     for (unsigned i = lane * 2; i < k; i += 64) {
         float2 weight[2];
 #pragma unroll
-        for (unsigned p = 0; p < (Gate ? 2 : 1); ++p) {
+        for (unsigned p = 0; p < (Gate && !Single ? 2 : 1); ++p) {
             const unsigned pos = 2 * p * size + out * k + i;
             const unsigned bits = e2m1_half_pair(w.codes[pos / 2]);
             const float scale = Operand::decode_scale(w.scales[pos / 32]);
@@ -44,9 +44,9 @@ __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
 #pragma unroll
         for (unsigned t = 0; t < N; ++t) {
             if (first + t >= end) continue;
-            const float* x = Gate ? v.input + v.rows[first+t] * k : v.act + act_row(v, first+t) * k;
+            const float* x = Single ? (Gate ? v.input : v.act) : Gate ? v.input + v.rows[first+t] * k : v.act + act_row(v, first+t) * k;
 #pragma unroll
-            for (unsigned p = 0; p < (Gate ? 2 : 1); ++p)
+            for (unsigned p = 0; p < (Gate && !Single ? 2 : 1); ++p)
                 sum[p][t] = fmaf(weight[p].y, x[i+1], fmaf(weight[p].x, x[i], sum[p][t]));
         }
     }
@@ -54,10 +54,26 @@ __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
     for (unsigned t = 0; t < N; ++t) {
         if (first + t >= end) break;
 #pragma unroll
-        for (unsigned p = 0; p < (Gate ? 2 : 1); ++p)
+        for (unsigned p = 0; p < (Gate && !Single ? 2 : 1); ++p)
             for (int d = 16; d; d >>= 1) sum[p][t] += __shfl_down_sync(~0U, sum[p][t], d);
-        if (!lane) store<Gate>(v, first+t, out, sum[0][t], sum[1][t]);
+        if (!lane) {
+            if constexpr (Single && Gate) {
+                float a = fmaxf(sum[0][t], 0.f);
+                if (v.limit > 0) a = v.limit * tanhf(a / v.limit);
+                v.act[out] = a * a;
+            } else if constexpr (Single) v.raw[out] = sum[0][t];
+            else store<Gate>(v, first+t, out, sum[0][t], sum[1][t]);
+        }
     }
+}
+
+
+template<bool First>
+__global__ void two_matrix_row(Mxfp4Routes v) {
+    const unsigned size = v.hidden * v.inter;
+    const auto* base = v.arena + (First ? 0 : Operand::row_bytes(size));
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    fma_tile<First, 1, true>(v, {base, base + size/2}, 0, 1, row);
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
@@ -226,6 +242,15 @@ cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool 
         if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
         else grouped<false,false,false,true><<<blocks,128,0,st>>>(v);
     }
+    return cudaGetLastError();
+}
+
+cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes v, cudaStream_t st) {
+    if (!v.hidden || !v.inter || v.hidden % 64 || v.inter % 64 || v.hidden > UINT32_MAX / v.inter ||
+        !v.arena || !v.input || !v.act || !v.raw || !(v.limit >= 0)) return cudaErrorInvalidValue;
+    two_matrix_row<true><<<v.inter/4,128,0,st>>>(v);
+    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    two_matrix_row<false><<<v.hidden/4,128,0,st>>>(v);
     return cudaGetLastError();
 }
 

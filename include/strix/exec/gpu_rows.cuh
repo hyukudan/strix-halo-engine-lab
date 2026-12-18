@@ -1,0 +1,570 @@
+#pragma once
+#ifdef __HIPCC__
+#include "strix/moe/b17_decode.cuh"
+#include <hip/hip_runtime.h>
+#define STRIX_ROWS_API(x) hip##x
+#else
+#include "strix/cuda/moe_mxfp4.hpp"
+#include <cuda_runtime.h>
+#define STRIX_ROWS_API(x) cuda##x
+#endif
+#include "strix/spec/device_accept.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
+#include "strix/weight/source.hpp"
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <string>
+#include <thrust/execution_policy.h>
+#include <thrust/sort.h>
+
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace strix::exec::gpu_rows {
+using Vec = std::vector<float>;
+using Row = std::span<const float>;
+using Byte = std::uint8_t;
+namespace sf = weight::scalar_float;
+inline void check(STRIX_ROWS_API(Error_t) status) {
+    if (status != STRIX_ROWS_API(Success))
+        throw std::runtime_error(STRIX_ROWS_API(GetErrorString)(status));
+}
+template <class T = float> struct Buffer {
+    T *p = nullptr;
+    size_t n;
+    explicit Buffer(size_t count) : n(count) {
+        if (!n || n > SIZE_MAX / sizeof(T))
+            throw std::length_error("device row");
+        check(STRIX_ROWS_API(Malloc)((void **)&p, n * sizeof(T)));
+    }
+    explicit Buffer(std::span<const T> x) : Buffer(x.size()) { put(x); }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+    ~Buffer() { (void)STRIX_ROWS_API(Free)(p); }
+    void zero() { check(STRIX_ROWS_API(Memset)(p, 0, n * sizeof(T))); }
+    void put(std::span<const T> x) {
+        if (x.size() != n)
+            throw std::invalid_argument("row size");
+        check(STRIX_ROWS_API(Memcpy)(p, x.data(), x.size_bytes(), STRIX_ROWS_API(MemcpyHostToDevice)));
+    }
+    std::vector<T> get(size_t count = 0) const {
+        if (count > n)
+            throw std::out_of_range("row read");
+        std::vector<T> x(count ? count : n);
+        check(STRIX_ROWS_API(GetLastError)());
+        check(STRIX_ROWS_API(Memcpy)(x.data(), p, x.size() * sizeof(T), STRIX_ROWS_API(MemcpyDeviceToHost)));
+        return x;
+    }
+};
+
+// Head-major multi-reflection recurrence. One CTA owns all state for a head.
+// Consecutive launches on the same stream advance a causal prefill or decode.
+template <int K, int V, int R, int T>
+__global__ void recurrence(float *memory, float *history, const float *input, const float *taps,
+                           const float *beta, const float *decay, const float *log_a, const float *bias,
+                           const float *gate, const float *gain, float *out, float floor, float eps, float qk_eps) {
+    constexpr int W = K + (K + V) * R;
+    __shared__ float x[W], y[V], inv[R + 1];
+    int h = blockIdx.x, j = threadIdx.x;
+    for (int i = j; i < W; i += blockDim.x) {
+        int c = h * W + i;
+        float *p = history + c * T;
+        float a = 0;
+        for (int t = 0; t < T; t++) {
+            p[t] = t + 1 < T ? p[t + 1] : input[c];
+            a += p[t] * taps[c * T + t];
+        }
+        x[i] = a / (1 + expf(-a));
+    }
+    __syncthreads();
+    if (j <= R) {
+        float ss = qk_eps;
+        for (int i = 0; i < K; i++)
+            ss += x[j * K + i] * x[j * K + i];
+        inv[j] = 1 / sqrtf(ss);
+    }
+    __syncthreads();
+    for (int i = j; i < (1 + R) * K; i += blockDim.x)
+        x[i] *= inv[i / K];
+    __syncthreads();
+    if (j < V) {
+        float dt = decay[h] + bias[h];
+        float retain = expf(fmaxf(floor, -expf(log_a[h]) * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
+        float *s = memory + (h * V + j) * K;
+        for (int i = 0; i < K; i++)
+            s[i] *= retain;
+        for (int r = 0; r < R; r++) {
+            auto key = x + (r + 1) * K;
+            float d = x[(1 + R) * K + r * V + j];
+            for (int i = 0; i < K; i++)
+                d -= key[i] * s[i];
+            d /= 1 + expf(-beta[h * R + r]);
+            for (int i = 0; i < K; i++)
+                s[i] += key[i] * d;
+        }
+        float a = 0;
+        for (int i = 0; i < K; i++)
+            a += x[i] * s[i];
+        float g = gate[h * V + j];
+        y[j] = a / sqrtf(float(K)) * (g / (1 + expf(-g)));
+    }
+    __syncthreads();
+    if (j < V) {
+        float ss = 0;
+        for (int i = 0; i < V; i++)
+            ss += y[i] * y[i];
+        int b = h * V + j;
+        out[b] = y[j] * gain[b] / sqrtf(ss / V + eps);
+    }
+}
+template <int K, int V, int R, int T> struct Recurrent {
+    static_assert(K > 0 && V > 0 && V <= 256 && R > 0 && R < 256 && T > 0);
+    static constexpr unsigned W = K + (K + V) * R;
+    unsigned heads;
+    Buffer<> memory, history;
+    explicit Recurrent(unsigned h) : heads(h), memory(size_t(h) * K * V), history(size_t(h) * W * T) {
+        memory.zero();
+        history.zero();
+    }
+    Vec step(Row x, Row taps, Row beta, Row decay, Row log_a, Row bias, Row gate, Row gain, float floor = -20,
+             float eps = 1e-5f, float qk_eps = 1e-6f) {
+        if (x.size() != heads * W || taps.size() != history.n || beta.size() != heads * R ||
+            decay.size() != heads || log_a.size() != heads || bias.size() != heads ||
+            gate.size() != heads * V || gain.size() != gate.size())
+            throw std::invalid_argument("recurrence");
+        Buffer<> a(x), b(taps), c(beta), d(decay), e(log_a), f(bias), g(gate), l(gain), o(gate.size());
+        recurrence<K, V, R, T>
+            <<<heads, 256>>>(memory.p, history.p, a.p, b.p, c.p, d.p, e.p, f.p, g.p, l.p, o.p, floor, eps, qk_eps);
+        return o.get();
+    }
+};
+
+// Scale each 128-element E4M3 group independently. The reference runner
+// already stages each new row on the host. Only transfer the appended groups.
+inline float group_scale(Row x) {
+    float peak = 0;
+    for (float v : x)
+        peak = std::max(peak, std::abs(v));
+    if (peak == 0)
+        return 1;
+    return std::exp2(std::ceil(std::log2(std::max(peak / 448.f, 0x1p-126f))));
+}
+inline void append(Byte *dst, float *scales, Row x) {
+    std::vector<Byte> packed(x.size());
+    Vec factors;
+    for (size_t i = 0; i < x.size(); i += 128) {
+        auto group = x.subspan(i, std::min<size_t>(128, x.size() - i));
+        float scale = group_scale(group);
+        factors.push_back(scale);
+        for (size_t j = 0; j < group.size(); ++j)
+            packed[i + j] = sf::e4m3_encode(group[j] / scale);
+    }
+    check(STRIX_ROWS_API(Memcpy)(dst, packed.data(), packed.size(), STRIX_ROWS_API(MemcpyHostToDevice)));
+    check(STRIX_ROWS_API(Memcpy)(scales, factors.data(), factors.size() * sizeof(float),
+                                 STRIX_ROWS_API(MemcpyHostToDevice)));
+}
+static __device__ float cached(const Byte *data, const float *scales, unsigned row, unsigned width,
+                               unsigned col) {
+    return sf::e4m3(data[row * width + col]) * scales[row * ((width + 127) / 128) + col / 128];
+}
+static __global__ void index_scores(const Byte *keys, const float *scales, const float *q, const float *w,
+                                    float *scores, unsigned n, unsigned m, unsigned heads) {
+    unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n)
+        return;
+    float sum = 0;
+    for (unsigned h = 0; h < heads; h++) {
+        float a = 0;
+        for (unsigned j = 0; j < m; j++)
+            a += q[h * m + j] * cached(keys, scales, i, m, j);
+        sum += w[h] * fmaxf(a, 0.f);
+    }
+    scores[i] = sum / sqrtf(float(m * heads));
+}
+static __global__ void selected(const Byte *cache, const float *scales, const float *plain,
+                                const unsigned *ids, const float *q, float *out, unsigned n, unsigned d) {
+    extern __shared__ float scores[];
+    unsigned j = threadIdx.x, h = blockIdx.x;
+    for (unsigned t = j; t < n; t += blockDim.x) {
+        float a = 0;
+        for (unsigned i = 0; i < d; i++)
+            a += q[h * d + i] * (plain ? plain[ids[t] * 2 * d + i] : cached(cache, scales, ids[t] * 2, d, i));
+        scores[t] = a / sqrtf(float(d));
+    }
+    __syncthreads();
+    if (j < d) {
+        float peak = -sf::u2f(0x7f800000U), total = 0, sum = 0;
+        for (unsigned i = 0; i < n; i++)
+            peak = fmaxf(peak, scores[i]);
+        for (unsigned i = 0; i < n; i++) {
+            float a = expf(scores[i] - peak);
+            total += a;
+            sum +=
+                a * (plain ? plain[(ids[i] * 2 + 1) * d + j] : cached(cache, scales, ids[i] * 2 + 1, d, j));
+        }
+        out[h * d + j] = sum / total;
+    }
+}
+using Ids = std::vector<unsigned>;
+struct Cache {
+    unsigned capacity, d, m, top, used = 0;
+    Buffer<Byte> kv, index;
+    Buffer<> kv_scales, index_scales, plain;
+    Cache(unsigned cap, unsigned dim, unsigned idx, unsigned k, bool fp8 = true)
+        : capacity(cap), d(dim), m(idx), top(k), kv(fp8 ? size_t(cap) * 2 * d : 1),
+          index(m ? size_t(cap) * m : 1), kv_scales(fp8 ? size_t(cap) * 2 * ((d + 127) / 128) : 1),
+          index_scales(m ? size_t(cap) * ((m + 127) / 128) : 1), plain(fp8 ? 1 : size_t(cap) * 2 * d) {
+        if (cap > 1048576 || dim > 256 || idx > 1024 || !top || top > 2048)
+            throw std::invalid_argument("cache geometry");
+    }
+    Vec step(Row q, Row k, Row v, Row key, Row iq, Row weights, Ids &ids) {
+        if (used >= capacity || q.empty() || q.size() % d || k.size() != d || v.size() != d ||
+            key.size() != m || (m && (weights.empty() || iq.size() != m * weights.size())))
+            throw std::invalid_argument("cache append");
+        unsigned n = used + 1;
+        Buffer<> query(q), out(q.size());
+        if (plain.n > 1) {
+            Vec pair(k.begin(), k.end());
+            pair.insert(pair.end(), v.begin(), v.end());
+            check(STRIX_ROWS_API(Memcpy)(plain.p + used * 2 * d, pair.data(), pair.size() * sizeof(float),
+                                         STRIX_ROWS_API(MemcpyHostToDevice)));
+        } else {
+            auto groups = (d + 127) / 128;
+            append(kv.p + used * 2 * d, kv_scales.p + used * 2 * groups, k);
+            append(kv.p + (used * 2 + 1) * d, kv_scales.p + (used * 2 + 1) * groups, v);
+        }
+        if (m) {
+            append(index.p + used * m, index_scales.p + used * ((m + 127) / 128), key);
+            ids.resize(n);
+            for (unsigned i = 0; i < n; i++)
+                ids[i] = i;
+            if (n > top) {
+                Vec rounded(iq.begin(), iq.end());
+                for (size_t i = 0; i < iq.size(); i += m) {
+                    auto scale = group_scale(iq.subspan(i, m));
+                    for (size_t j = i; j < i + m; ++j)
+                        rounded[j] = scale * sf::e4m3(sf::e4m3_encode(iq[j] / scale));
+                }
+                Buffer<> a(rounded), b(weights), s(n);
+                index_scores<<<(n + 255) / 256, 256>>>(index.p, index_scales.p, a.p, b.p, s.p, n, m,
+                                                       weights.size());
+                Buffer<unsigned> ranked(ids);
+                thrust::stable_sort_by_key(thrust::device, s.p, s.p + n, ranked.p, thrust::greater<float>());
+                ids = ranked.get(top);
+            }
+        }
+        if (ids.size() != std::min(n, top) || *std::max_element(ids.begin(), ids.end()) >= n)
+            throw std::invalid_argument("selection");
+        Buffer<unsigned> rows(ids);
+        selected<<<q.size() / d, 256, ids.size() * sizeof(float)>>>(
+            kv.p, kv_scales.p, plain.n > 1 ? plain.p : nullptr, rows.p, query.p, out.p, ids.size(), d);
+        auto y = out.get();
+        used = n;
+        return y;
+    }
+};
+
+#undef STRIX_ROWS_API
+
+// Tree reduction keeps the RMS sum independent of serial row length.
+static __device__ float row_sum(float local, float *work) {
+    unsigned t = threadIdx.x;
+    work[t] = local;
+    for (unsigned stride = 128; stride; stride /= 2) {
+        __syncthreads();
+        if (t < stride)
+            work[t] += work[t + stride];
+    }
+    __syncthreads();
+    float result = work[0];
+    __syncthreads();
+    return result;
+}
+static __global__ void normalize(float *x, const float *gain, const float *bias, unsigned n, float eps) {
+    __shared__ float work[256];
+    float mean = 0, ss = 0;
+    if (bias) {
+        for (unsigned j = threadIdx.x; j < n; j += 256)
+            mean += x[j];
+        mean = row_sum(mean, work) / n;
+    }
+    for (unsigned j = threadIdx.x; j < n; j += 256) {
+        float a = x[j] - mean;
+        ss += a * a;
+    }
+    float rms = sqrtf(row_sum(ss, work) / n + eps);
+    for (unsigned j = threadIdx.x; j < n; j += 256)
+        x[j] = (x[j] - mean) * gain[j] / rms + (bias ? bias[j] : 0.f);
+}
+inline Vec norm(Row x, Row gain, Row bias, float eps) {
+    if (x.size() != gain.size() || (!bias.empty() && bias.size() != x.size()) || !(eps > 0))
+        throw std::invalid_argument("normalization");
+    Buffer<> row(x), g(gain), b(bias.empty() ? 1 : bias.size());
+    if (!bias.empty())
+        b.put(bias);
+    normalize<<<1, 256>>>(row.p, g.p, bias.empty() ? nullptr : b.p, x.size(), eps);
+    return row.get();
+}
+
+enum class Layout { dense, bf16, planar, b17 };
+// Rowwise FP32 accumulation for streamed weights. Both formats occupy
+// 17 bytes per group, with different nibble pairing and scale placement.
+template <Layout L>
+__global__ void matvec(const void *data, const float *x, float *y, unsigned k, unsigned rows, float clamp);
+
+// One immutable checkpoint per store. Reserve scratch and sequence state before
+// giving the store its budgets. First-touch admission avoids cyclic LRU churn
+// when the working set is larger than both tiers.
+class ProjectionStore {
+    using Word = std::uint16_t;
+    using Host = std::vector<Word>;
+    using Key = std::pair<std::string, size_t>;
+    std::map<Key, Buffer<Word>> device;
+    std::map<Key, Host> host;
+    size_t device_left, host_left;
+
+  public:
+    ProjectionStore(size_t device_bytes, size_t host_bytes)
+        : device_left(device_bytes), host_left(host_bytes) {}
+    Vec apply(const std::string &name, const weight::Slice &source, Row x, unsigned rows, float clamp = -1,
+              size_t first_row = 0) {
+        if (!rows || x.empty() || x.size() > UINT32_MAX || source.range.bytes / 2 / x.size() < rows ||
+            first_row > source.range.bytes / 2 / x.size() - rows)
+            throw std::invalid_argument("projection slice");
+        const size_t count = size_t(rows) * x.size(), bytes = count * 2;
+        Key key{name, first_row};
+        auto run = [&](const Buffer<Word> &matrix) {
+            if (matrix.n != count)
+                throw std::invalid_argument("projection key");
+            Buffer<> input(x), output(rows);
+            matvec<Layout::bf16><<<rows, 256>>>(matrix.p, input.p, output.p, x.size(), rows, clamp);
+            return output.get();
+        };
+        if (auto it = device.find(key); it != device.end())
+            return run(it->second);
+        if (auto it = host.find(key); it != host.end())
+            return run(Buffer<Word>(it->second));
+        weight::Slice tile;
+        auto status = weight::subslice(source, {first_row * x.size() * 2, bytes}, tile);
+        if (!status)
+            throw std::runtime_error(status.detail);
+        Host raw(count);
+        status = weight::read_slice(tile, std::as_writable_bytes(std::span(raw)));
+        if (!status)
+            throw std::runtime_error(status.detail);
+        if (bytes <= device_left) {
+            auto it = device.try_emplace(key, std::span<const Word>(raw)).first;
+            device_left -= bytes;
+            return run(it->second);
+        }
+        Buffer<Word> matrix(raw);
+        if (bytes <= host_left) {
+            host.emplace(key, std::move(raw));
+            host_left -= bytes;
+        }
+        return run(matrix);
+    }
+};
+
+template <Layout L>
+__global__ void matvec(const void *data, const float *x, float *y, unsigned k, unsigned rows, float clamp) {
+    unsigned r = blockIdx.x, t = threadIdx.x;
+    float sum = 0;
+#ifdef __HIPCC__
+    if constexpr (L == Layout::b17) {
+        for (unsigned j = t * 4; j < k; j += 1024) {
+            size_t i = size_t(r) * k + j;
+            auto p = static_cast<const Byte *>(data) + 17 * (i / 32);
+            unsigned packed;
+            __builtin_memcpy(&packed, p + 1 + i % 16, 4);
+            unsigned codes = moe_core::b17_e2m1_bytes(packed >> ((i % 32 >= 16) * 4));
+            float scale = sf::e8m0(p[0]);
+            for (unsigned b = 0; b < 4; b++) {
+                auto a = static_cast<signed char>(codes >> (8 * b));
+                sum += x[j + b] * (0.5f * a * scale);
+            }
+        }
+    } else
+#endif
+        for (unsigned j = t; j < k; j += 256) {
+            size_t i = size_t(r) * k + j;
+            float a;
+            if constexpr (L == Layout::dense)
+                a = static_cast<const float *>(data)[i];
+            else if constexpr (L == Layout::bf16)
+                a = sf::u2f(unsigned(static_cast<const std::uint16_t *>(data)[i]) << 16U);
+            else {
+                auto p = static_cast<const Byte *>(data);
+                Byte code, scale;
+                if constexpr (L == Layout::b17) {
+                    p += 17 * (i / 32);
+                    scale = p[0];
+                    code = p[1 + i % 16] >> ((i % 32 >= 16) * 4);
+                } else {
+                    scale = p[size_t(rows) * k / 2 + i / 32];
+                    code = p[i / 2] >> ((i % 2) * 4);
+                }
+                a = sf::e2m1(code & 15) * sf::e8m0(scale);
+            }
+            sum += x[j] * a;
+        }
+    __shared__ float part[256];
+    float v = row_sum(sum, part);
+    if (!t) {
+        if (clamp >= 0) {
+            v = fmaxf(v, 0.f);
+            if (clamp > 0)
+                v = clamp * tanhf(v / clamp);
+            v *= v;
+        }
+        y[r] = v;
+    }
+}
+inline Vec project(Row matrix, Row x, unsigned rows, float clamp = -1) {
+    if (x.empty() || matrix.size() != x.size() * rows)
+        throw std::invalid_argument("dense shape");
+    Buffer<> a(matrix), b(x), y(rows);
+    matvec<Layout::dense><<<rows, 256>>>(a.p, b.p, y.p, x.size(), rows, clamp);
+    return y.get();
+}
+template <Layout L>
+void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
+    static_assert(L == Layout::planar || L == Layout::b17);
+    if (!hidden || x.empty() || x.size() % 32 || hidden % 32 || bytes.size() != x.size() / 32 * hidden * 34)
+        throw std::invalid_argument("expert shape");
+    Buffer<Byte> w(bytes);
+    if (out.n != x.size())
+        throw std::invalid_argument("expert output");
+    Buffer<> input(x), act(hidden);
+#ifndef __HIPCC__
+    if constexpr (L == Layout::planar) {
+        if (hidden % 64 == 0 && x.size() % 64 == 0) {
+            cuda::core::Mxfp4Routes route{};
+            route.arena = w.p;
+            route.input = input.p;
+            route.act = act.p;
+            route.raw = out.p;
+            route.hidden = x.size();
+            route.inter = hidden;
+            route.limit = clamp;
+            check(cuda::core::enqueue_mxfp4_squared_row(route, nullptr));
+            return;
+        }
+    }
+#endif
+    matvec<L><<<hidden, 256>>>(w.p, input.p, act.p, x.size(), hidden, clamp);
+    matvec<L><<<x.size(), 256>>>(w.p + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
+}
+static __global__ void accumulate(float *result, const float *y, unsigned n, float scale,
+                                  const float *weights, unsigned i) {
+    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n)
+        result[j] += scale * weights[i] * y[j];
+}
+static __global__ void route(float *logits, const float *bias, unsigned n, unsigned k, unsigned *ids,
+                             float *weights) {
+    float sum = 0, peak = -sf::u2f(0x7f800000U);
+    for (unsigned j = 0; j < k; j++) {
+        unsigned best = 0;
+        for (unsigned i = 1; i < n; i++)
+            if (logits[i] + bias[i] > logits[best] + bias[best])
+                best = i;
+        ids[j] = best;
+        float a = logits[best];
+        logits[best] = -sf::u2f(0x7f800000U);
+        a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
+        weights[j] = a;
+        peak = fmaxf(peak, a);
+    }
+    for (unsigned j = 0; j < k; j++)
+        sum += weights[j] = expf(weights[j] - peak);
+    for (unsigned j = 0; j < k; j++)
+        weights[j] /= sum;
+}
+template <class Fetch>
+Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidden, float clamp, Layout layout,
+            Fetch fetch) {
+    if (!k || k > logits.size() || bias.size() != logits.size() ||
+        (layout != Layout::planar && layout != Layout::b17))
+        throw std::invalid_argument("routing");
+    Buffer<> l(logits), b(bias), w(k);
+    Buffer<unsigned> ids(k);
+    route<<<1, 1>>>(l.p, b.p, logits.size(), k, ids.p, w.p);
+    auto order = ids.get();
+    Buffer<> result(z.size()), y(z.size());
+    result.zero();
+    for (unsigned i = 0; i < k; i++) {
+        auto bytes = fetch(order[i]);
+        if (layout == Layout::planar)
+            expert<Layout::planar>(bytes, z, hidden, clamp, y);
+        else
+            expert<Layout::b17>(bytes, z, hidden, clamp, y);
+        accumulate<<<(z.size() + 255) / 256, 256>>>(result.p, y.p, z.size(), scale, w.p, i);
+    }
+    return result.get();
+}
+static __global__ void accept(const unsigned *drafts, unsigned n, const unsigned *target,
+                              const unsigned *stop, spec::DeviceAcceptSlot *slot) {
+    *slot = spec::device_accept_round(drafts, n, target, stop, 1, 1);
+}
+inline spec::DeviceAcceptSlot verify(std::span<const unsigned> drafts, std::span<const unsigned> target,
+                                     unsigned stop) {
+    if (drafts.empty() || target.size() != drafts.size() + 1)
+        throw std::invalid_argument("verify window");
+    Buffer<unsigned> a(drafts), b(target), s(std::span<const unsigned>(&stop, 1));
+    Buffer<spec::DeviceAcceptSlot> slot(1);
+    accept<<<1, 1>>>(a.p, drafts.size(), b.p, s.p, slot.p);
+    return slot.get()[0];
+}
+} // namespace strix::exec::gpu_rows
+
+namespace strix::exec::gpu_rows {
+// The pending selection has been emitted but has not entered the recurrent
+// target. Stop evaluating target rows at first mismatch so no GDP rollback
+// is needed. Truncate speculative cache entries beyond committed inputs.
+template <class Target, class Draft, class Select>
+Ids greedy(Vec hidden, unsigned limit, unsigned stop, unsigned depth, Target target, Draft draft,
+           Select select, unsigned &draft_used) {
+    Ids result;
+    if (!limit)
+        return result;
+    result.push_back(select(hidden));
+    while (result.size() < limit && result.back() != stop) {
+        unsigned pending = result.back();
+        if (!depth) {
+            hidden = target(pending);
+            result.push_back(select(hidden));
+            continue;
+        }
+        unsigned start = draft_used;
+        unsigned count = std::min<unsigned>(depth, limit - result.size());
+        Ids guesses, truth;
+        auto h = hidden;
+        for (unsigned i = 0; i < count; i++) {
+            h = draft(h, i ? guesses.back() : pending);
+            guesses.push_back(select(h));
+            if (guesses.back() == stop)
+                break;
+        }
+        for (unsigned i = 0; i <= guesses.size(); i++) {
+            unsigned input = i ? guesses[i - 1] : pending;
+            if (i == guesses.size())
+                draft(h, input);
+            hidden = target(input);
+            truth.push_back(select(hidden));
+            if (truth.back() == stop || i == guesses.size() || truth.back() != guesses[i])
+                break;
+        }
+        truth.resize(guesses.size() + 1, stop);
+        auto slot = verify(guesses, truth, stop);
+        draft_used = start + slot.accepted + 1;
+        result.insert(result.end(), guesses.begin(), guesses.begin() + slot.accepted);
+        if (result.size() < limit)
+            result.push_back(slot.bonus);
+    }
+    return result;
+}
+} // namespace strix::exec::gpu_rows

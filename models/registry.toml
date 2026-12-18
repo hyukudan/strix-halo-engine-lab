@@ -147,3 +147,10 @@ allow_pending_env = ""
 defaults = ["include/strix/model_data/inkling2_small.hpp"]
 apps = ["apps/strix_inspection_bindings.cpp"]
 adapter = ["src/inkling2/inkling2_small_spec.hpp"]
+
+[models.nemochonk_flash_422b]
+name = "nemochonk_flash_422b"
+description = "models/nemochonk_flash_422b.toml"
+family = "nemochonk"
+defaults = ["models/nemochonk_flash_422b.toml"]
+apps = ["tests/nemochonk_config_tests.cpp"]
