@@ -61,6 +61,14 @@ void launch_rw(const P& p, std::uint32_t rw, const A8Rows& x, cudaStream_t strea
 // above two rows; narrow sites half the rows per warp and one output per warp.
 template <class P>
 void launch(const P& p, const A8Rows& x, bool allow_two, cudaStream_t stream) {
+    if (x.rows >= 32) {
+        bool pairs = false;
+        if constexpr (a8::HasColumn<P>::value) pairs = p.per_group % 4 != 0;
+        if (pairs) a8::launch_prompt<2>(p, p.count, x.rows, p.width, x.codes, x.stride, x.deltas, x.stride / a8::kBlock, stream);
+        else a8::launch_prompt<4>(p, p.count, x.rows, p.width, x.codes, x.stride, x.deltas, x.stride / a8::kBlock, stream);
+        STRIX_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const bool wide = p.count >= 8192U;
     std::uint32_t p2 = 1;
     while (p2 < x.rows && p2 < 8U) p2 <<= 1U;

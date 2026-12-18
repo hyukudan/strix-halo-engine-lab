@@ -157,6 +157,7 @@ struct TierSite::Impl {
     DeviceBuffer<unsigned> physical, exported;
     DeviceBuffer<int> logical_slots;
     DeviceBuffer<float> native_act;
+    DeviceBuffer<std::uint8_t> native_fp8;
     TierSiteOptions o;
     using Pairs = ::strix::cuda::core::RoutedPairs<DeviceBuffer>;
     std::unique_ptr<Pairs> pairs;
@@ -245,6 +246,9 @@ struct TierSite::Impl {
         } else hold(0, std::min(n, width));
         try {
             view.slot_of = logical_slots.get();
+            view.packed_x = native_fp8.get();
+            view.input_rows = rows;
+            view.entries = rows * K;
             for (unsigned first = 0; first < n; first += width) {
                 const unsigned end = std::min(first+width, n);
                 view.first = first;
@@ -327,6 +331,9 @@ struct TierSite::Impl {
             }
             native_act.resize(std::size_t{std::max(o.max_rows, o.prompt_rows)} * K * s.inter);
             if (o.prompt_rows) {
+                if (o.native_mxfp4_fast)
+                    native_fp8.resize(::strix::cuda::core::mxfp4_prompt_bytes(
+                        o.prompt_rows, s.hidden, std::size_t{o.prompt_rows} * K, s.inter));
                 logical_slots.resize(s.experts);
                 STRIX_CUDA_CHECK(cudaMallocHost(&prompt_bits.value, (s.experts + 1U) * sizeof(unsigned)));
                 STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&prompt_done.value, cudaEventDisableTiming));
@@ -1742,7 +1749,7 @@ std::uint64_t TierSite::predictor_bytes() const noexcept {
         return total;
     }
     const auto& m = *impl_;
-    return m.native_act.size() * sizeof(float) + m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
+    return m.native_fp8.size() + m.native_act.size() * sizeof(float) + m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
 }
 std::uint64_t TierSite::device_bytes() const noexcept {
     if (!impl_->groups.empty()) {

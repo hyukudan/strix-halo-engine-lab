@@ -1,6 +1,6 @@
 // deepseek41 binding of nvfp4-a8-v1 (strix/cuda/ds41_dense_nvfp4.hpp): the two-tensor site image == the shared host
 // converter oracle per tensor, and the GEMV on ds41's A8 rows (row-major deltas, row stride wider than K, grouped
-// column slices) == the shared host GEMV oracle bit for bit at rows 1..9, 16 and 33, every row equal to its one-row value.
+// column slices) == the shared host GEMV oracle bit for bit at sizes through 65 rows, every row equal to its one-row value.
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -122,8 +122,9 @@ void test_site(std::mt19937& rng) {
 }
 
 // Grouped site (attn_output_a form): output o reads columns [(o / per_group) * k, + k) of the row.
+template<unsigned per_group>
 void test_grouped(std::mt19937& rng) {
-    constexpr std::uint32_t k = 1024, groups = 4, per_group = 64, n = groups * per_group, maxr = 9;
+    constexpr std::uint32_t k = 1024, groups = 4, n = groups * per_group, maxr = 65;
     const auto q = make_q8(n, k, 1.0F, rng);
     DeviceBuffer<std::uint8_t> dq(q.size());
     dq.upload(q);
@@ -136,7 +137,7 @@ void test_grouped(std::mt19937& rng) {
     make_a8(a, maxr, groups * k, rng);
     const auto hcodes = a.codes.download();
     const auto hdel = a.deltas.download();
-    for (const std::uint32_t rows : {1U, 2U, 6U, 9U}) {
+    for (const std::uint32_t rows : {1U, 2U, 6U, 9U, 32U, 65U}) {
         DeviceBuffer<float> out(std::size_t{rows} * n);
         Nvfp4A8View g;
         g.weight = site.view();
@@ -157,7 +158,7 @@ void test_grouped(std::mt19937& rng) {
             }
         CHECK(bad == 0, "grouped rows %u: %zu outputs differ from the host oracle", rows, bad);
     }
-    std::printf("grouped %u x %u (%u groups): GEMV == oracle at rows 1..9\n", n, k, groups);
+    std::printf("grouped %u x %u (%u groups): GEMV == oracle at rows 1..65\n", n, k, groups);
 }
 
 }  // namespace
@@ -171,7 +172,8 @@ int main() {
     std::mt19937 rng(20261217U);
     try {
         test_site(rng);
-        test_grouped(rng);
+        test_grouped<64>(rng);
+        test_grouped<6>(rng);
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

@@ -4241,10 +4241,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     //  - fast_dense (FAST, not the exact bits; cuda_ds41_dense_fast.hpp): the dense Q8_0 x A8 sites and the shared
     //    expert on the relaxed int8 GEMM (over prompt_tile_kernels for those sites).
     namespace fdn = ::strix::ds41::cuda::fast;
-    const bool prompt_tile = !onfly && (sweep || io.routed_prompt);
-    const bool fast_prompt = o.fast_dense && prompt_tile;
+    const bool prompt_tile = sweep || io.routed_prompt;
+    const bool q8_tile = prompt_tile && !onfly;
+    const bool fast_prompt = o.fast_dense && q8_tile;
     const bool pk_prompt = o.prompt_tile_kernels && prompt_tile && o.prefill_kernels && R >= o.prefill_kernels_min_rows;
-    const bool pq8_prompt = o.prompt_tile_kernels && prompt_tile && !fast_prompt && o.prefill_q8 && R >= o.prefill_q8_min_rows;
+    const bool pq8_prompt = o.prompt_tile_kernels && q8_tile && !fast_prompt && o.prefill_q8 && R >= o.prefill_q8_min_rows;
     const auto q8_site = [&](const Q8A8View& v) {
         if (fast_prompt) fdn::enqueue_q8_0_a8(v, st);
         else if (pq8_prompt) pk::enqueue_q8_0_a8_rows(v, st);
