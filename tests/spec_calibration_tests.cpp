@@ -45,8 +45,8 @@ void monotonicity() {
     AcceptanceCalibration model;
     std::mt19937 rng(873);
     for (int i = 0; i < 5000; ++i) {
-        const double t = (rng() % 4) * 0.35;
-        const double h = (rng() % 5) * 0.25;
+        const double t = static_cast<double>(rng() % 4) * 0.35;
+        const double h = static_cast<double>(rng() % 5) * 0.25;
         DraftFeatures q[4];
         for (auto& f : q) f = {static_cast<double>(rng() % 65) / 64, h};
         model.observe(t, q, rng() % 5);
@@ -133,7 +133,7 @@ void simulation() {
             q.fill({0.7, domain ? 0.45 : 0.15});
             for (int r = 0; r < 10000; ++r) {
                 std::size_t a = 0;
-                while (a < cap && rng() / 4294967296.0 < p) ++a;
+                while (a < cap && static_cast<double>(rng()) / 4294967296.0 < p) ++a;
                 model.observe(temp, q, a);
             }
         }

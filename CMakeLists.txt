@@ -6320,6 +6320,14 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_link_libraries(strix-hip-rot-lut325-bench PRIVATE strix_hip_rot_lut)
     strix_target_warnings(strix-hip-rot-lut325-bench)
     if(BUILD_TESTING)
+        add_executable(strix-hip-exact-selector-tests tests/hip_exact_selector_tests.hip)
+        set_target_properties(strix-hip-exact-selector-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-exact-selector-tests PRIVATE include "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-exact-selector-tests PRIVATE -fno-fast-math -ffp-contract=off)
+        add_test(NAME strix-hip-exact-selector-tests COMMAND strix-hip-exact-selector-tests)
+        set_tests_properties(strix-hip-exact-selector-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;hip")
+
         add_executable(strix-hip-rot-lut325-tests tests/hip_rot_lut325_tests.hip)
         set_target_properties(strix-hip-rot-lut325-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")

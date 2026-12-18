@@ -2133,7 +2133,9 @@ Options parse_options(
         m.sidecar_sha256=std::move(sha);
         if (assets == DecodeAssets::verify) strix::session::verify_qwen4_drafter(m.sidecar);
     }
-    options.mtp.sampler_options = validate_sampling_startup_environment(SampledAcceptance::coupled);
+    const bool sampled_block = options.dflash_speculate && mtp_sampling(options.mtp);
+    options.mtp.sampler_options = validate_sampling_startup_environment(
+        sampled_block ? SampledAcceptance::rejection : SampledAcceptance::coupled);
     resolve_http_route(options);
     validate_mtp_cli(options);
     apply_prefix_cache_environment(options, [](const char* name) -> std::optional<std::string_view> {
